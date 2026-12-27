@@ -6340,6 +6340,13 @@ its result is checked too. Use --no-build or nix.local_builds = false to only
 substitute.
 Offline, an earlier local build is verified and reused without building.
 
+After an update that changes how mise makes packages run outside
+/nix/store, the next build makes a new copy from the kept originals, once,
+without building again. It downloads only a flake input that a local build
+needs and that is no longer cached. The earlier copy stays where it is.
+If a local build can't be copied again, because an original is missing or
+there is too little space, mise warns and prints the earlier path.
+
 Prints the absolute path of a private copy that remains available after
 mise exits. On supported Linux filesystems and on macOS, repeated builds
 of a cached output verify and reuse a signed copy. Changes to a retained
@@ -10625,6 +10632,9 @@ Use `--path` for an explicit file or directory, `--global` for personal
 defaults, or `--env` to write `mise.ENV.toml` in the current directory (an
 existing `.mise.ENV.toml` is used instead). If you pass more than one, the
 last one wins.
+
+If one of several tools fails to install, mise saves the others and exits with an
+error. `--remove` then removes nothing.
 
 See https://mise.jdx.dev/configuration.html#target-file-for-write-operations
 for filename overrides and config precedence. The change takes effect in an

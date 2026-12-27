@@ -43,7 +43,8 @@ pub(super) fn first_use(state: &Path) -> Result<bool> {
     )
 }
 
-fn unavailable(error: &io::Error) -> bool {
+/// Whether a request got no answer, or only that the server is not available.
+pub(in crate::backend::nix_backend) fn is_outage(error: &io::Error) -> bool {
     let Some(cause) = error.get_ref() else {
         return false;
     };
@@ -90,7 +91,7 @@ pub(super) fn pointer(
     let mut bytes = Vec::new();
     let result = fetch(&key).and_then(|reader| reader.take(257).read_to_end(&mut bytes));
     match result {
-        Err(error) if bytes.is_empty() && unavailable(&error) => {
+        Err(error) if bytes.is_empty() && is_outage(&error) => {
             Err(eyre::Report::new(error).wrap_err(Unavailable))
         }
         Err(error) => Err(error.into()),

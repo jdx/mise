@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::args::BackendArg;
@@ -51,6 +52,9 @@ pub enum Error {
     InstallFailed {
         successful_installations: Vec<ToolVersion>,
         failed_installations: Vec<(ToolRequest, Report)>,
+        /// The requested tools among the failures, without the runtimes that only one of them
+        /// uses. A requested tool can have the same name as such a runtime.
+        failed_tools: HashSet<String>,
     },
 }
 

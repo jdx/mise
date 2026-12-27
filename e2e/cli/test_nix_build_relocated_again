@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+
+# An output of `mise nix build` that another version of mise relocated is
+# relocated again, once. The builder is the static BusyBox that nixpkgs starts
+# from, which the binary cache has (89 kB).
+detect_platform
+[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+# The store path of the harness directory is too long to relocate into.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project || exit
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    packages.x86_64-linux.default =
+      let
+        system = "x86_64-linux";
+        busybox = derivation {
+          inherit system;
+          name = "busybox";
+          builder = "/unused";
+          outputHashMode = "recursive";
+          outputHashAlgo = "sha256";
+          outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+        };
+        sh = script: { inherit system; builder = busybox; args = [ "sh" "-c" script ]; };
+        # The sandbox takes its /bin/sh from here.
+        stdenv = derivation (sh "echo > $out" // { name = "mise-e2e-stdenv"; shell = busybox; });
+      in
+      derivation (sh "echo $out > $out" // { name = "mise-e2e-relocated-again"; inherit stdenv; });
+  };
+}
+NIX
+
+built=$(mise nix build -o ../result)
+assert "cat '$built'" "$built"
+assert "mise nix build" "$built"
+
+# What mise 2026.12.20 leaves: a pin of the output without a version.
+older() {
+  assert_succeed "rm -f '$MISE_DATA_DIR'/nix-local-pins/*.transform"
+}
+export MISE_OFFLINE=1
+older
+again=$(mise nix build)
+[[ $again != "$built" ]] || fail "the output of another version was reused"
+assert "cat '$again'" "$again"
+assert "mise nix build" "$again"
+# The earlier output stays for whoever uses it.
+assert "cat ../result" "$built"
+
+# Without the originals, the earlier output is used, with a warning.
+older
+originals=$(echo "$MISE_NIX_ROOT"/runtime/local/*/*/builds)
+mkdir ../away
+mv "$originals"/* ../away
+assert_contains "mise nix build 2>&1 >/dev/null" "could not relocate"
+assert "mise nix build" "$again"
+mv ../away/* "$originals"
+last=$(mise nix build)
+[[ $last != "$again" ]] || fail "the output of another version was reused"
+assert "mise nix build" "$last"
+# Not if it was changed.
+older
+chmod u+w "$last"
+echo changed >"$last"
+assert_fail_contains "mise nix build" "was modified"

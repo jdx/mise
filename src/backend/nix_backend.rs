@@ -1,6 +1,7 @@
 //! Explicit, cache-only Nix outputs. Selection is trusted separately from
 //! cache signatures, which authenticate objects but not their package names.
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
 use eyre::{Result, ensure, eyre};
@@ -52,6 +53,43 @@ impl NixBackend {
         Self {
             ba: Arc::new(ba.with_registry_install().unwrap_or(ba)),
         }
+    }
+
+    /// The versions this process looked up, unless `refresh`. One command asks
+    /// for them several times, and each lookup costs a request to the hosted
+    /// index and reads all of nixpkgs again. Lookups of one tool wait for each
+    /// other. A new process always asks again, and installs check their version
+    /// themselves.
+    async fn versions(&self, refresh: bool) -> Result<CatalogVersions> {
+        type Known = Arc<tokio::sync::Mutex<Option<CatalogVersions>>>;
+        // `backend::get` makes a new backend for each call with a `nix:` name,
+        // so the result cannot live in the backend.
+        static KNOWN: LazyLock<Mutex<HashMap<String, Known>>> = LazyLock::new(Default::default);
+        let known = {
+            let mut tools = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(tools.entry(self.tool_name()).or_default())
+        };
+        let mut known = known.lock().await;
+        if let Some(versions) = known.as_ref().filter(|_| !refresh) {
+            return Ok(versions.clone());
+        }
+        let versions = Output::versions(&self.tool_name(), &self.get_platform_key()).await?;
+        *known = Some(versions.clone());
+        Ok(versions)
+    }
+
+    async fn version_infos(&self, refresh: bool) -> Result<Vec<VersionInfo>> {
+        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
+        Ok(self
+            .versions(refresh)
+            .await?
+            .versions
+            .into_iter()
+            .map(|version| VersionInfo {
+                version,
+                ..Default::default()
+            })
+            .collect())
     }
 
     async fn fetch(
@@ -155,29 +193,19 @@ impl Backend for NixBackend {
 
     async fn list_remote_versions_with_info_and_options(
         &self,
-        config: &Arc<Config>,
+        _config: &Arc<Config>,
         _listing_opts: &ToolVersionOptions,
         _selection_opts: &ToolVersionOptions,
-        _refresh: bool,
+        refresh: bool,
         _has_local_version_listing_override: bool,
     ) -> Result<Vec<VersionInfo>> {
-        // Hosted requests recheck the channel on every online listing.
-        self._list_remote_versions(config).await
+        // Every online command rechecks the hosted channel, so nothing is
+        // cached on disk.
+        self.version_infos(refresh).await
     }
 
     async fn _list_remote_versions(&self, _: &Arc<Config>) -> Result<Vec<VersionInfo>> {
-        Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
-        Ok(
-            Output::versions(&self.tool_name(), &self.get_platform_key())
-                .await?
-                .versions
-                .into_iter()
-                .map(|version| VersionInfo {
-                    version,
-                    ..Default::default()
-                })
-                .collect(),
-        )
+        self.version_infos(false).await
     }
 
     async fn list_versions_matching_with_selection_options(
@@ -186,11 +214,11 @@ impl Backend for NixBackend {
         query: &str,
         selection_opts: &ToolVersionOptions,
         before_date: Option<jiff::Timestamp>,
-        _refresh: bool,
+        refresh: bool,
     ) -> Result<Vec<String>> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
         let order = self.version_order(selection_opts)?;
-        let listing = Output::versions(&self.tool_name(), &self.get_platform_key()).await?;
+        let listing = self.versions(refresh).await?;
         let mut matches = order.order(self.catalog_matches(
             listing,
             query,
@@ -317,6 +345,11 @@ impl Backend for NixBackend {
             self.is_install_path_healthy(&tv.install_path()),
             "the Nix installation for {tv} disappeared before completion"
         );
+        // This also runs when a tool named by the user is already installed.
+        // The programs work without the links, except those that need them.
+        if let Err(err) = install::complete_slot(&tv.install_path()) {
+            warn!("cannot complete the Nix installation for {tv}: {err:#}");
+        }
         Ok(())
     }
 
@@ -346,6 +379,34 @@ impl Backend for NixBackend {
 #[cfg(all(test, nix_store))]
 mod tests {
     use super::*;
+
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
+    #[tokio::test]
+    async fn one_process_looks_up_the_versions_of_a_tool_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("source.nar");
+        let module = r#"{ system, ... }: { listed-once = derivation {
+          inherit system; name = "listed-once"; builder = "/unused";
+        } // { version = "2.3"; meta.mainProgram = "listed-once"; }; }"#;
+        let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])?;
+        std::fs::write(&file, &nar)?;
+        let mut env = mise_util::testing::EnvVarGuard::new();
+        env.set("MISE_NIX_INDEX", "nixpkgs");
+        env.set("MISE_NIXPKGS_NAR", &file);
+        env.set("MISE_NIXPKGS_NAR_HASH", jdix_store::source::nar_hash(&nar));
+        let backend = || NixBackend::from_arg("nix:listed-once".into());
+        assert_eq!(backend().versions(false).await?.versions, ["2.3"]);
+        // Any further lookup would fail.
+        std::fs::write(&file, b"bad")?;
+        assert_eq!(backend().versions(false).await?.versions, ["2.3"]);
+        assert!(backend().versions(true).await.is_err());
+        let other = NixBackend::from_arg("nix:listed-never".into());
+        assert!(other.versions(false).await.is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_accepts_the_indexed_narinfo() {

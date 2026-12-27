@@ -4,19 +4,22 @@ use std::{
 };
 
 use console::{Term, style};
-use eyre::{Result, WrapErr, bail, eyre};
-use indexmap::IndexSet;
+use eyre::{Report, Result, WrapErr, bail, eyre};
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use jiff::Timestamp;
 
 use crate::args::{BackendArg, ToolArg};
+use crate::cli::install::combine_install_and_rebuild;
 use crate::config::config_file::ConfigFile;
 use crate::config::{
     Config, ConfigPathOptions, GlobalWriteSection, Settings, config_file,
     resolve_target_config_path,
 };
+use crate::errors::{Error, split_install_result};
 use crate::file::display_path;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
+use crate::lockfile::generate::ChangedDuringInstall;
 use crate::toolset::{
     ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource,
     ToolVersion, ToolVersionOptions, ToolsetBuilder, apply_config_options_to_runtime_arg,
@@ -42,6 +45,9 @@ use crate::{config, env, exit, file};
 /// defaults, or `--env` to write `mise.ENV.toml` in the current directory (an
 /// existing `.mise.ENV.toml` is used instead). If you pass more than one, the
 /// last one wins.
+///
+/// If one of several tools fails to install, mise saves the others and exits with an
+/// error. `--remove` then removes nothing.
 ///
 /// See https://mise.jdx.dev/configuration.html#target-file-for-write-operations
 /// for filename overrides and config precedence. The change takes effect in an
@@ -313,6 +319,7 @@ impl Use {
             .build(&config)
             .await?;
         let mut cf = self.get_config_file(&config).await?;
+        let content_before = std::fs::read(cf.get_path()).ok();
         if self.tools.iter().any(|target| target.postinstall.is_some())
             && !matches!(cf.source(), ToolSource::MiseToml(_))
         {
@@ -441,7 +448,7 @@ impl Use {
                 }
             })
             .collect::<Result<_>>()?;
-        let mut versions = ts
+        let installed = ts
             .install_all_versions(
                 &mut config,
                 versions.clone(),
@@ -456,103 +463,175 @@ impl Use {
                     ..Default::default()
                 },
             )
-            .await?;
-
-        // Installation can take long enough for another `mise use` process to update this file.
-        // Serialize only the read-modify-write phase, then re-read under the lock so we apply our
-        // changes to the latest contents instead of overwriting them with the stale snapshot used
-        // during resolution and installation.
-        let mut config_lock = if self.is_dry_run() {
-            None
-        } else {
-            let (lock, latest_cf) = config_file::lock_and_parse_or_init(cf.get_path()).await?;
-            cf = latest_cf;
-            // The templates the file has are written back only if they render as they did above.
-            if let Some(view) = &target_view {
-                render_as_seen_from(cf.as_ref(), view).await?;
+            .await;
+        // A tool that failed does not keep the others out of the config. The command still
+        // fails, after saving them.
+        let (mut versions, failure) = split_install_result(installed);
+        let mut removals: Vec<String> = vec![];
+        if let Err(err) = &failure {
+            versions = self.versions_to_save(versions, err);
+            if versions.is_empty() || self.is_dry_run() {
+                return failure;
             }
-            if let Some(target) = unloaded_target {
-                cf.set_loaded_with_includes(target);
-            }
-            Some(lock)
-        };
-
-        // Tools named with a version and no options of their own.
-        let versioned: std::collections::HashSet<_> = self
-            .tools
-            .iter()
-            .filter(|target| !target.has_options())
-            .filter_map(|target| target.tool.tvr.as_ref())
-            .map(|tvr| &tvr.ba().short)
-            .collect();
-
-        for (ba, tvl) in &versions.iter().chunk_by(|tv| tv.ba()) {
-            let versions: Vec<_> = tvl
-                .into_iter()
-                .map(|tv| {
-                    let mut request = tv.request.clone();
-                    if pin
-                        && let ToolRequest::Version {
-                            version: _version,
-                            source,
-                            lockfile_scope,
-                            options,
-                            backend,
-                        } = request
-                    {
-                        request = ToolRequest::Version {
-                            version: tv.version.clone(),
-                            source,
-                            lockfile_scope,
-                            options,
-                            backend,
-                        };
-                    }
-                    // Alias options were for installing: copying them could put
-                    // one file's settings or credentials into another. Those of
-                    // a `[tools]` entry that applies are config options and stay.
-                    if versioned.contains(&ba.short) {
-                        request.remove_alias_options();
-                    }
-                    request
-                })
-                .collect();
-            cf.replace_versions(ba, versions)?;
+            // `mise use new --remove old` must not leave the project with neither.
+            removals = self.remove.drain(..).map(|ba| ba.short).collect();
         }
 
-        if self.global {
-            self.warn_if_hidden(&config, cf.get_path()).await;
-        }
-        for tool_name in &self.remove {
-            cf.remove_tool(tool_name)?;
-        }
-
-        if !self.is_dry_run() {
-            cf.save()?;
-            drop(config_lock.take());
-            for tv in &mut versions {
-                // update the source so the lockfile is updated correctly
-                tv.request.set_source(cf.source());
-            }
-
-            let config = Config::reset().await?;
-            let ts = config.get_toolset().await?;
-            config::rebuild_shims_and_runtime_symlinks(
-                &config,
-                ts,
-                &versions,
-                crate::lockfile::LockfileUpdateMode::Normal,
-            )
-            .await?;
-            if self.global {
-                crate::skills::auto_sync_global_skills(&config).await;
+        // An error from here on must not hide which tools failed.
+        let saved = async {
+            // Installation can take long enough for another `mise use` process to update this file.
+            // Serialize only the read-modify-write phase, then re-read under the lock so we apply our
+            // changes to the latest contents instead of overwriting them with the stale snapshot used
+            // during resolution and installation.
+            let mut config_lock = if self.is_dry_run() {
+                None
             } else {
-                crate::skills::auto_sync_skills(&config).await;
-            }
-        }
+                let (lock, latest_cf) = config_file::lock_and_parse_or_init(cf.get_path()).await?;
+                // After a failure, don't write over what a hook or another process has saved.
+                if failure.is_err() && std::fs::read(cf.get_path()).ok() != content_before {
+                    bail!(
+                        "{} changed during installation, so the tools that installed were not saved",
+                        display_path(cf.get_path())
+                    );
+                }
+                cf = latest_cf;
+                // The templates the file has are written back only if they render as they did above.
+                if let Some(view) = &target_view {
+                    render_as_seen_from(cf.as_ref(), view).await?;
+                }
+                if let Some(target) = unloaded_target {
+                    cf.set_loaded_with_includes(target);
+                }
+                Some(lock)
+            };
 
-        self.render_success_message(cf.as_ref(), &versions, &self.remove)?;
-        Ok(())
+            // Tools named with a version and no options of their own.
+            let versioned: std::collections::HashSet<_> = self
+                .tools
+                .iter()
+                .filter(|target| !target.has_options())
+                .filter_map(|target| target.tool.tvr.as_ref())
+                .map(|tvr| &tvr.ba().short)
+                .collect();
+
+            // `mise use a@1 b@1 a@2` saves both versions of `a`.
+            let mut by_tool: IndexMap<_, Vec<_>> = IndexMap::new();
+            for tv in &versions {
+                by_tool.entry(tv.ba()).or_default().push(tv);
+            }
+            for (ba, tvl) in by_tool {
+                let versions: Vec<_> = tvl
+                    .into_iter()
+                    .map(|tv| {
+                        let mut request = tv.request.clone();
+                        if pin
+                            && let ToolRequest::Version {
+                                version: _version,
+                                source,
+                                lockfile_scope,
+                                options,
+                                backend,
+                            } = request
+                        {
+                            request = ToolRequest::Version {
+                                version: tv.version.clone(),
+                                source,
+                                lockfile_scope,
+                                options,
+                                backend,
+                            };
+                        }
+                        // Alias options were for installing: copying them could put
+                        // one file's settings or credentials into another. Those of
+                        // a `[tools]` entry that applies are config options and stay.
+                        if versioned.contains(&ba.short) {
+                            request.remove_alias_options();
+                        }
+                        request
+                    })
+                    .collect();
+                cf.replace_versions(ba, versions)?;
+            }
+
+            if self.global {
+                self.warn_if_hidden(&config, cf.get_path()).await;
+            }
+            for tool_name in &self.remove {
+                cf.remove_tool(tool_name)?;
+            }
+
+            let mut rebuilt = Ok(());
+            if !self.is_dry_run() {
+                cf.save()?;
+                drop(config_lock.take());
+                for tv in &mut versions {
+                    // update the source so the lockfile is updated correctly
+                    tv.request.set_source(cf.source());
+                }
+
+                let config = Config::reset().await?;
+                let ts = config.get_toolset().await?;
+                rebuilt = config::rebuild_shims_and_runtime_symlinks(
+                    &config,
+                    ts,
+                    &versions,
+                    crate::lockfile::LockfileUpdateMode::Normal,
+                )
+                .await;
+                // With a failed tool, say first what was saved.
+                if failure.is_ok() {
+                    rebuilt?;
+                    rebuilt = Ok(());
+                }
+                if self.global {
+                    crate::skills::auto_sync_global_skills(&config).await;
+                } else {
+                    crate::skills::auto_sync_skills(&config).await;
+                }
+            }
+
+            self.render_success_message(cf.as_ref(), &versions, &self.remove)?;
+            if failure.is_err() {
+                let saved = versions.iter().map(|tv| tv.short()).collect_vec();
+                let added = self.added_tools();
+                let left_out = added
+                    .iter()
+                    .filter(|short| !saved.contains(&short.as_str()));
+                warn!(
+                    "{} was not changed for {}, as not everything installed",
+                    display_path(cf.get_path()),
+                    left_out.chain(&removals).unique().join(", ")
+                );
+            }
+            rebuilt
+        }
+        .await;
+        combine_install_and_rebuild(failure, saved)
+    }
+
+    /// Of the `installed` versions, those of tools that installed completely. The config keeps
+    /// the entry it has for a tool with a version that failed, and nothing is saved after an
+    /// interrupt, or when something else edited the config meanwhile.
+    fn versions_to_save(&self, installed: Vec<ToolVersion>, err: &Report) -> Vec<ToolVersion> {
+        let Some(Error::InstallFailed {
+            failed_installations,
+            failed_tools,
+            ..
+        }) = err.downcast_ref::<Error>()
+        else {
+            return vec![];
+        };
+        if mise_util::cancel::is_cancelled()
+            || failed_installations
+                .iter()
+                .any(|(_, err)| Error::is_sigint(err) || err.is::<ChangedDuringInstall>())
+        {
+            return vec![];
+        }
+        installed
+            .into_iter()
+            .filter(|tv| !failed_tools.contains(&tv.ba().short))
+            .collect()
     }
 
     async fn get_config_file(&self, config: &Config) -> Result<Arc<dyn ConfigFile>> {
