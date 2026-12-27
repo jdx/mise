@@ -336,14 +336,15 @@ impl ProjectLock {
     }
 
     /// The project's `own` exceptions to aube's release age, as aube prints
-    /// them, and the releases that fix an advisory.
+    /// them, the packages exempt from it, and the releases that fix an advisory.
     pub(super) fn aube_exceptions(&self, own: &str) -> String {
         let fixes = self.fixes.iter().map(|(name, versions)| {
             let versions = versions.iter().join(" || ");
             format!("{name}@{versions}")
         });
         let own = Some(own.to_string()).filter(|own| !matches!(own.trim(), "" | "undefined"));
-        own.into_iter().chain(fixes).join(",")
+        let exempt = self.age_exclude.iter().cloned();
+        own.into_iter().chain(exempt).chain(fixes).join(",")
     }
 
     /// Whether `version` of `name` is a release that need not reach the

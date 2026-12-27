@@ -13764,7 +13764,7 @@
               },
               "age_exclude": {
                 "type": "array",
-                "description": "packages exempt from minimum_release_age: crates, GitHub Actions repositories or Docker images",
+                "description": "packages exempt from minimum_release_age: crates, npm packages, GitHub Actions repositories or Docker images",
                 "items": {
                   "type": "string"
                 }
@@ -13778,8 +13778,15 @@
               },
               "exclude_packages": {
                 "type": "array",
-                "description": "GitHub Actions and Docker images this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, or image:tag); they do not go to a later group, and an excluded action is left alone by every group in the same directory",
+                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler and `plan` provider packages, or the exact name of an action, reusable workflow, image, or image:tag; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it",
                 "items": {
+                  "type": "string"
+                }
+              },
+              "allowed_versions": {
+                "type": "object",
+                "description": "the versions this group may take of cargo or npm packages, by a glob of package names: a range as Cargo or npm writes one, such as typescript = \"<7\". Newer releases within the range still arrive. Only for groups that take no other provider",
+                "additionalProperties": {
                   "type": "string"
                 }
               },

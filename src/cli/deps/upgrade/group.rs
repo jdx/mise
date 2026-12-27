@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail, eyre};
+use indexmap::IndexMap;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
+use super::limits::Limits;
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, ci, custom, discover,
     github_token_vars,
@@ -34,8 +36,11 @@ pub(in crate::cli) struct Request {
     pub minimum_release_age: Option<String>,
     pub age_exclude: Vec<String>,
     pub exclude_paths: Vec<PathBuf>,
-    /// GitHub Actions and Docker images to leave alone.
+    /// The packages to leave alone: names of GitHub Actions and Docker images,
+    /// and globs for the other providers.
     pub exclude_packages: Vec<String>,
+    /// The versions it may take of a cargo or npm package, by a glob of names.
+    pub allowed_versions: IndexMap<String, String>,
     /// Whether an action or image that names a tag stays on a tag.
     pub keep_tags: bool,
     pub dry_run: bool,
@@ -170,6 +175,7 @@ pub(in crate::cli) async fn package_names(
         age_exclude: vec![],
         exclude_paths: exclude_paths.to_vec(),
         exclude_packages: exclude_packages.to_vec(),
+        allowed_versions: IndexMap::new(),
         keep_tags: false,
         dry_run: true,
         breaking: None,
@@ -345,7 +351,7 @@ fn locked_names(lockfile: &str) -> Result<BTreeSet<String>> {
         .collect())
 }
 
-fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
+pub(super) fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Lock {
         #[serde(default)]
@@ -526,6 +532,7 @@ fn options(req: &Request) -> DepsUpgrade {
         },
         exclude_path: req.exclude_paths.clone(),
         exclude_package: req.exclude_packages.clone(),
+        allowed_version: vec![],
         keep_tags: req.keep_tags,
         age_exclude: req.age_exclude.clone(),
         json: false,
@@ -577,11 +584,14 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         };
         return Ok(ProviderPlan { packages, upgrades });
     }
+    let limits = Limits::new(provider, &req.exclude_packages, &req.allowed_versions)?;
+    let limits = std::sync::Arc::new(limits);
     let mut upgrades = discover(Some(provider), req.minimum_release_age.as_deref()).await?;
-    if !req.age_exclude.is_empty()
-        && let Some(lock) = upgrades.locks.iter_mut().find(|l| l.provider == "cargo")
-    {
-        lock.age_exclude.extend(req.age_exclude.iter().cloned());
+    for lock in &mut upgrades.locks {
+        lock.limits = limits.clone();
+        if matches!(lock.provider, "cargo" | "npm") {
+            lock.age_exclude.extend(req.age_exclude.iter().cloned());
+        }
     }
     if let Some(custom) = upgrades.custom.first_mut() {
         if custom.refresh().is_some() {
@@ -595,6 +605,11 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
                     "the {provider} provider updates its files as a whole; a group takes it with [\"*\"]"
                 );
             }
+            if !limits.is_empty() {
+                bail!(
+                    "the {provider} provider updates its files as a whole, so it cannot leave packages out"
+                );
+            }
             return Ok(ProviderPlan {
                 packages: vec![whole(provider)],
                 upgrades,
@@ -606,6 +621,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             packages: only.unwrap_or_default(),
             json: false,
             breaking: req.breaking,
+            limits,
         };
         let (env, remove) = planning_env().await?;
         let planned = custom.planned(&env, &remove)?.unwrap_or_default();
@@ -640,6 +656,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         return plan_bump(provider, lock, only, &req.held).await;
     }
     let packages = match only {
+        None if !lock.leave_out_excluded()? => return Ok(ProviderPlan::default()),
         None => vec![whole(provider)],
         Some(names) => {
             if !matches!(provider, "cargo" | "bundler" | "go") {
@@ -704,7 +721,9 @@ async fn plan_bump(
     let mut upgrades = Upgrades::default();
     let cargo_held = provider == "cargo" && !held.is_empty();
     if whole_refresh && !cargo_held {
-        packages.push(whole(provider));
+        if refresh.leave_out_excluded()? {
+            packages.push(whole(provider));
+        }
     } else if provider == "cargo"
         && let Some(names) = only.as_ref()
     {
@@ -718,7 +737,7 @@ async fn plan_bump(
         let names = if whole_refresh {
             locked
                 .iter()
-                .filter(|name| !held.contains(*name))
+                .filter(|name| !held.contains(*name) && !refresh.limits.excludes(name))
                 .cloned()
                 .collect_vec()
         } else {

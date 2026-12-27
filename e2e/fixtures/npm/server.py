@@ -44,6 +44,14 @@ PACKAGES = {
         '2.88.0': ('2018-08-10T19:58:27.595Z', 'request has been deprecated, see https://github.com/request/request/issues/3142'),
         '2.88.2': ('2020-02-11T16:35:40.588Z', 'request has been deprecated, see https://github.com/request/request/issues/3142'),
     }),
+    # Its minor releases are breaking ones, so projects cap it within a major too.
+    'typescript': ('7.0.2', {
+        '5.0.4': ('2023-04-07T00:00:00.000Z', None),
+        '5.4.5': ('2024-04-10T00:00:00.000Z', None),
+        '5.9.3': ('2025-09-30T00:00:00.000Z', None),
+        '6.0.3': ('2026-04-01T00:00:00.000Z', None),
+        '7.0.2': ('2026-07-01T00:00:00.000Z', None),
+    }),
     'left-pad': ('1.3.0', {
         '1.2.0': ('2017-11-29T15:44:34.567Z', None),
         '1.3.0': ('2018-04-09T01:03:25.412Z', None),

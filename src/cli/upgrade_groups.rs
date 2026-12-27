@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
+use super::deps::upgrade::limits::Limits;
 use super::upgrade_pr::Outcome;
 use crate::args::ToolArg;
 use crate::config::config_file::config_root::spelled_project;
@@ -236,6 +237,9 @@ struct Claims {
     /// group upgrades them only when it changes their requirement.
     requirement_only: Vec<String>,
     providers: IndexMap<String, Selection>,
+    /// The packages earlier groups excluded, by provider: this group's update
+    /// must not move them either.
+    withheld: BTreeMap<String, Vec<String>>,
     /// Why the group cannot run, such as a glob that does not parse. It still
     /// takes what it matched, so that does not move to a later group.
     error: Option<String>,
@@ -352,6 +356,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     let mut taken_tools: [BTreeSet<&String>; 2] = Default::default();
     let mut taken: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut taken_whole = BTreeSet::new();
+    let mut withheld: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     // The selectors of earlier, broken groups whose packages could not be
     // listed: a later group takes none of the names one matches, and none of
     // the provider at all after one that is itself broken (None).
@@ -360,16 +365,28 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     for (name, group) in groups {
         let mut claims = Claims::default();
         let mut errors = vec![];
-        if !group.exclude_packages.is_empty()
-            && !group
-                .providers
-                .keys()
-                .any(|provider| matches!(provider.as_str(), "github-actions" | "docker"))
-        {
-            errors.push(format!(
-                "[upgrade_prs.groups.{name}] exclude_packages applies only to github-actions and docker, and this group takes neither"
-            ));
+        for (key, unused) in [
+            ("exclude_packages", group.exclude_packages.is_empty()),
+            ("allowed_versions", group.allowed_versions.is_empty()),
+        ] {
+            if !unused && group.providers.is_empty() {
+                errors.push(format!(
+                    "[upgrade_prs.groups.{name}] {key} applies to packages, and this group takes none"
+                ));
+            }
         }
+        for provider in group.providers.keys() {
+            // These two match excluded names themselves.
+            let excluded: &[String] = match provider.as_str() {
+                "github-actions" | "docker" => &[],
+                _ => &group.exclude_packages,
+            };
+            if let Err(err) = Limits::new(provider, excluded, &group.allowed_versions) {
+                errors.push(format!("[upgrade_prs.groups.{name}] {err:#}"));
+            }
+        }
+        // A mistake in it is an error above.
+        let excluded = globs(name, "exclude_packages", &group.exclude_packages).ok();
         // Packages must also come from one of these repositories.
         let mut sources = None;
         if !group.source_urls.is_empty() {
@@ -482,7 +499,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                                     .all(|url| !url.is_empty() && sources.is_match(url))
                             }),
                     };
-                    let matched = names
+                    let mut matched = names
                         .iter()
                         .filter(|name| {
                             set.is_match(name.as_str())
@@ -493,16 +510,24 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         .cloned()
                         .collect_vec();
                     earlier.extend(matched.iter().cloned());
+                    let whole = untouched && matched.len() == names.len();
+                    if !matches!(provider.as_str(), "github-actions" | "docker")
+                        && let Some(excluded) = &excluded
+                    {
+                        let own = withheld.entry(provider.as_str()).or_default();
+                        if !own.is_empty() {
+                            claims.withheld.insert(provider.clone(), own.clone());
+                        }
+                        // A later group does not get them either.
+                        own.extend(matched.extract_if(.., |name| excluded.is_match(name.as_str())));
+                    }
                     if matched.is_empty() {
                         continue;
                     }
                     // A group that picks packages by repository names them:
                     // updating the provider whole would also move crates the
                     // listing leaves out, such as git dependencies.
-                    let selection = if untouched
-                        && matched.len() == names.len()
-                        && group.source_urls.is_empty()
-                    {
+                    let selection = if whole && group.source_urls.is_empty() {
                         Selection::All
                     } else {
                         Selection::Only(matched)
@@ -1386,8 +1411,16 @@ async fn plan_group(
         exclude_packages: if provider == "github-actions" {
             ctx.excluded_actions.clone()
         } else {
-            group.exclude_packages.clone()
+            let earlier = claims.withheld.get(provider).into_iter().flatten();
+            let earlier = earlier.map(|name| globset::escape(name));
+            group
+                .exclude_packages
+                .iter()
+                .cloned()
+                .chain(earlier)
+                .collect()
         },
+        allowed_versions: group.allowed_versions.clone(),
         keep_tags: ctx.built_in,
         dry_run: ctx.args.dry_run,
         breaking: separate.then_some(breaking),
@@ -2063,6 +2096,91 @@ mod tests {
                 .contains("cargo metadata failed")
         );
         assert!(claims[1].providers.is_empty());
+    }
+
+    #[test]
+    fn excluded_packages_go_to_no_group() {
+        let first = group(
+            r#"
+            cargo = ["aube*"]
+            exclude_packages = ["aube-*", "serde"]
+            "#,
+        );
+        let rest = group(
+            r#"
+            cargo = ["*"]
+            exclude_packages = ["tokio"]
+            "#,
+        );
+        let claims = claim(&[("aube", &first), ("rest", &rest)], &universe());
+        assert_eq!(claims[0].providers["cargo"], only(&["aube"]));
+        assert!(claims[0].withheld.is_empty());
+        // aube-lock was the first group's to leave out; serde never was.
+        assert_eq!(claims[1].providers["cargo"], only(&["serde"]));
+        assert_eq!(claims[1].withheld["cargo"], ["aube-lock"]);
+        // A group that takes the provider whole still does, but for them.
+        let claims = claim(&[("rest", &rest)], &universe());
+        assert_eq!(claims[0].providers["cargo"], Selection::All);
+        // One that leaves out all it matches takes nothing.
+        let none = group(
+            r#"
+            cargo = ["serde"]
+            exclude_packages = ["*"]
+            "#,
+        );
+        let claims = claim(&[("none", &none)], &universe());
+        assert!(claims[0].providers.is_empty() && claims[0].error.is_none());
+    }
+
+    #[test]
+    fn a_limit_a_provider_cannot_keep_fails_the_group() {
+        for (toml, why) in [
+            (
+                r#"
+                uv = ["*"]
+                exclude_packages = ["requests"]
+                "#,
+                "cannot leave packages out",
+            ),
+            (
+                r#"
+                npm = ["*"]
+                docker = ["*"]
+                allowed_versions = { node = "<25" }
+                "#,
+                "not docker",
+            ),
+            (
+                r#"
+                cargo = ["*"]
+                allowed_versions = { serde = "<2 || 3" }
+                "#,
+                "is not a cargo range",
+            ),
+            (
+                r#"
+                tools = ["*"]
+                allowed_versions = { node = "<25" }
+                "#,
+                "this group takes none",
+            ),
+        ] {
+            let claims = claim(&[("limited", &group(toml))], &universe());
+            let err = claims[0].error.as_deref().unwrap_or_default();
+            assert!(err.contains(why), "{err}");
+        }
+        // Names of actions and images are not globs.
+        let docker = group(
+            r#"
+            docker = ["*"]
+            exclude_packages = ["postgres:16"]
+            "#,
+        );
+        assert!(
+            claim(&[("docker", &docker)], &universe())[0]
+                .error
+                .is_none()
+        );
     }
 
     #[test]

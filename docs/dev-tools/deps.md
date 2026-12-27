@@ -524,16 +524,34 @@ compatible series, such as `2` or `0.5`. Exact npm pins stay exact. Simple
 path and workspace references stay untouched. mise skips packages with multiple
 Cargo aliases in one manifest. npm workspace-wide bumps need a shared lockfile.
 npm also checks simple overrides
-and resolutions. Use `--age-exclude NAME` for individual crates.io exceptions.
+and resolutions.
 Without `--bump`, `mise deps upgrade cargo --package serde` limits the lockfile
 refresh to that crate and required transitive changes.
 A plain `mise upgrade --deps --bump` still bumps only tool requirements.
+
+### Hold packages back
+
+`--exclude-package` leaves packages as they are, and `--allowed-version` keeps
+one within a range. Both work with and without `--bump`, and can be repeated:
+
+```sh
+mise deps upgrade cargo --exclude-package 'aws-*'
+mise deps upgrade npm --bump --allowed-version 'typescript=<7'
+```
+
+`--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler` and custom
+`plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
+providers. If another package's update needs an excluded package to move, or a
+version that is not allowed, mise reports it and keeps the previous lockfile.
+With Cargo, both need version 1.97 or newer. The same limits for scheduled pull
+requests are [group keys](/dev-tools/update-groups.html#hold-packages-back).
 
 ### Limit release age
 
 To give new releases a week to settle, run `mise deps upgrade --minimum-release-age 7d`.
 The same flag works with `mise upgrade --deps`, including in PR mode. Without
-the flag, each package manager keeps its own defaults.
+the flag, each package manager keeps its own defaults. For Cargo and npm,
+`--age-exclude NAME` exempts a package.
 
 A release that fixes a known vulnerability in a locked version does not wait,
 for Cargo and npm: mise looks up the locked packages from public registries on
