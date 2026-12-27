@@ -23,7 +23,8 @@ use super::global_config::{
 use super::tasks::include_glob::glob_reaches_network_share;
 use super::tasks::include_glob::is_glob_pattern;
 use super::windows_share::{
-    avoids_network_shares, leads_to_network_share, skip_config_on_share, skip_on_share,
+    avoids_network_shares, leads_to_network_share, note_off_share, skip_config_on_share,
+    skip_on_share,
 };
 use super::{config_file, settings};
 
@@ -213,7 +214,13 @@ pub(crate) fn watch_glob_off_shares(root: &Path, pattern: &str) -> Vec<PathBuf> 
     }
     let mut paths =
         crate::watch_files::glob_following_links(root, &[pattern.to_string()]).unwrap_or_default();
-    paths.retain(|path| !leads_to_network_share(path));
+    paths.retain(|path| {
+        if leads_to_network_share(path) {
+            return false;
+        }
+        note_off_share(path);
+        true
+    });
     paths
 }
 
@@ -278,8 +285,11 @@ fn glob_off_shares_noting(
         // The folders above are off the share, so this looks at no server, and only a link can
         // lead to one.
         current.retain(|path| {
-            path.symlink_metadata()
-                .is_ok_and(|_| !is_link(path) || !skip(path))
+            if path.symlink_metadata().is_err() || (is_link(path) && skip(path)) {
+                return false;
+            }
+            note_off_share(path);
+            true
         });
     }
     if pattern.ends_with(std::path::is_separator) {

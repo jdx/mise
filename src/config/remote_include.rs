@@ -23,7 +23,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::tasks::trust::record_safe_mode_skip;
-use crate::config::windows_share::leads_to_network_share;
+use crate::config::windows_share::{leads_to_network_share, note_off_share};
 use crate::config::{ConfigMap, Settings, SettingsExt, is_global_config, resolve_in_safe_mode};
 use crate::file;
 use crate::http::BodyTooLarge;
@@ -206,6 +206,7 @@ impl SafeInclude {
         if leads_to_network_share(&path) {
             return None;
         }
+        note_off_share(&path);
         // No other config is loaded yet, so a monorepo counts only through its git checkout.
         let resolved = resolve_in_safe_mode(&path, parent, &ConfigMap::default())?;
         Some(Self::Local { path, resolved })
