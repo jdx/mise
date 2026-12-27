@@ -736,10 +736,7 @@ fn project_tools(
     root: PathBuf,
     config_files: &ConfigMap,
 ) -> Result<Arc<ProjectTools>> {
-    let aliases = load_aliases(config_files)?
-        .into_iter()
-        .filter_map(|(name, alias)| Some((name, alias.backend?)))
-        .collect();
+    let aliases = load_aliases(config_files)?.into_iter().collect();
     let plugins = load_plugins(config_files)?;
     let config = config.with_config_files(config_files.clone());
     Ok(Arc::new(ProjectTools::new(

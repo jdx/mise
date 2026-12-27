@@ -2,7 +2,7 @@ use crate::args::ProjectTools;
 use crate::backend::backend_type::BackendType;
 use crate::backend::options::VersionOrder;
 use crate::backend::{ABackend, unalias_backend};
-use crate::config::{Config, Settings, SettingsExt};
+use crate::config::{AliasMetadata, Config, Settings, SettingsExt};
 use crate::plugins::PluginType;
 use crate::registry::REGISTRY;
 use crate::toolset::install_state::InstallStateTool;
@@ -867,10 +867,7 @@ impl BackendArg {
     pub fn registry_deprecation(&self) -> Option<(&'static str, &'static str)> {
         let tool = self.registry_tool()?;
         let reason = tool.deprecated?;
-        let full = self.full_without_opts();
-        tool.backends
-            .iter()
-            .any(|rb| split_bracketed_opts(rb.full).map_or(rb.full, |(name, _)| name) == full)
+        self.resolves_to_registry_backend(tool)
             .then_some((tool.short, reason))
     }
 
@@ -1328,6 +1325,43 @@ impl BackendArg {
         Config::get_().aliased_backend(&short).map(str::to_string)
     }
 
+    /// What a `[tool_alias]` says about this tool, besides its backend and versions. Empty when
+    /// `MISE_BACKENDS_<TOOL>` picks the backend, which the alias then says nothing about.
+    pub fn alias_metadata(&self) -> AliasMetadata {
+        let short = unalias_backend(&self.short);
+        let metadata = if let Some(project) = self.effective_project() {
+            project.alias_metadata(&short).cloned()
+        } else if config::is_loaded() {
+            Config::get_().alias_metadata(&short).cloned()
+        } else {
+            None
+        };
+        metadata
+            .filter(|metadata| !metadata.is_empty() && !self.has_env_backend_override())
+            .unwrap_or_default()
+    }
+
+    /// The project page of this tool: what its `[tool_alias]` says, else its registry entry,
+    /// unless the alias points the name at a backend that entry does not have.
+    pub fn url(&self) -> Option<String> {
+        if let Some(url) = self.alias_metadata().url {
+            return Some(url);
+        }
+        let tool = self.registry_tool()?;
+        if self.tool_alias().is_some() && !self.resolves_to_registry_backend(tool) {
+            return None;
+        }
+        tool.url.map(str::to_string)
+    }
+
+    /// Whether the backend this tool resolves to is one that `tool`, a registry entry, lists.
+    fn resolves_to_registry_backend(&self, tool: &crate::registry::RegistryTool) -> bool {
+        let full = self.full_without_opts();
+        tool.backends
+            .iter()
+            .any(|rb| split_bracketed_opts(rb.full).map_or(rb.full, |(name, _)| name) == full)
+    }
+
     /// The type of the plugin `name`: what this tool's project declares, before what is
     /// installed or what the config of the directory mise runs in declares.
     fn plugin_type(&self, name: &str) -> Option<PluginType> {
@@ -1372,6 +1406,7 @@ impl BackendArg {
         if here.full() == there.full()
             && here.backend_type() == there.backend_type()
             && here.backend_alias_opts() == there.backend_alias_opts()
+            && here.alias_metadata().os == there.alias_metadata().os
         {
             here
         } else {
@@ -1474,20 +1509,39 @@ impl BackendArg {
         all
     }
 
-    pub(crate) fn is_os_supported(&self) -> bool {
-        self.is_os_supported_on(std::env::consts::OS)
+    pub fn is_os_supported(&self) -> bool {
+        self.is_os_supported_on(std::env::consts::OS, &crate::platform::ARCH)
     }
 
-    /// Whether the registry entry's `os` list allows `os`, which need not be
-    /// the current platform's.
-    pub(crate) fn is_os_supported_on(&self, os: &str) -> bool {
+    /// Whether this tool is available on `os` and `arch`, which need not be the current
+    /// platform's: what the `os` of its `[tool_alias]` says, else that of its registry entry.
+    pub(crate) fn is_os_supported_on(&self, os: &str, arch: &str) -> bool {
+        if let Some(selectors) = self.alias_metadata().os {
+            return selectors
+                .iter()
+                .any(|entry| crate::platform::os_selector_matches_target(entry, os, arch));
+        }
         if self.uses_plugin() {
             return true;
         }
-        if let Some(rt) = REGISTRY.get(self.registry_short().as_str()) {
-            return rt.is_supported_os_on(os);
-        }
-        true
+        self.registry_os_entry()
+            .is_none_or(|rt| rt.is_supported_os_on(os))
+            // Checked last: most tools have no limit, and this reads the environment.
+            || self.has_env_backend_override()
+    }
+
+    /// The registry entry whose `os` list limits this tool. It says where the entry's own
+    /// backends work, so it does not limit a name that a `[tool_alias]` points at a backend.
+    /// An alias for another registry tool has the limit of that tool.
+    fn registry_os_entry(&self) -> Option<&'static crate::registry::RegistryTool> {
+        let short = match &self.tracked_registry_short {
+            // The name itself stands for an alias to a backend: see `set_tracked_alias`.
+            Some(short) if *short == self.short => return None,
+            Some(short) => short.clone(),
+            None if self.tool_alias().is_some() => self.aliased_registry_short()?,
+            None => self.short.clone(),
+        };
+        REGISTRY.get(short.as_str())
     }
 
     /// Whether an installed plugin of this name provides the tool. Its backend is then

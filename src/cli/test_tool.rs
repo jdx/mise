@@ -93,7 +93,7 @@ impl TestTool {
         let target_tools = self.get_target_tools(&config).await?;
         let mut targets = vec![];
         for (i, (tool, rt)) in target_tools.into_iter().enumerate() {
-            let configured = configured_platform_support(&config, &tool, rt);
+            let configured = configured_platform_support(&config, &tool);
             if !should_test_registry_tool(rt, configured) {
                 continue;
             }
@@ -557,17 +557,17 @@ fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result
 }
 
 /// Whether the backend that config or the environment gives `tool` serves
-/// this OS and platform, or `None` when `tool` stays on `rt`'s registry
-/// backends. An alias to another registry tool goes by that tool's support; a
-/// backend override or plugin URL replaces `rt`'s backends, so only `rt`'s OS
-/// limit still applies.
-fn configured_platform_support(config: &Config, tool: &ToolArg, rt: &RegistryTool) -> Option<bool> {
+/// this OS and platform, or `None` when `tool` stays on its registry
+/// entry's backends. An alias to another registry tool goes by that tool's
+/// platforms; a backend override or plugin URL replaces the entry's backends, so
+/// only the OS limit that an install applies counts.
+fn configured_platform_support(config: &Config, tool: &ToolArg) -> Option<bool> {
     if let Some(target) = tool
         .ba
         .aliased_registry_short()
         .and_then(|name| REGISTRY.get(name.as_str()))
     {
-        return Some(target.is_supported_os() && target.is_supported_platform());
+        return Some(tool.ba.is_os_supported() && target.is_supported_platform());
     }
     let configured = |short: &str| {
         config
@@ -582,7 +582,7 @@ fn configured_platform_support(config: &Config, tool: &ToolArg, rt: &RegistryToo
     (tool.ba.has_env_backend_override()
         || configured(&tool.short)
         || crate::args::plugin_overrides_registry(&tool.short))
-    .then(|| rt.is_supported_os())
+    .then(|| tool.ba.is_os_supported())
 }
 
 /// `configured` is what [`configured_platform_support`] found; without it the

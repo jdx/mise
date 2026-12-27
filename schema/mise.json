@@ -5318,7 +5318,7 @@
       ]
     },
     "tool_alias_entry": {
-      "description": "the backend this tool name points to, or a table with its backend and version aliases",
+      "description": "the backend this tool name points to, or a table with its backend, version aliases, description, url and os",
       "oneOf": [
         {
           "description": "where the alias goes",
@@ -5334,6 +5334,18 @@
             },
             "versions": {
               "$ref": "#/$defs/tool_alias_versions"
+            },
+            "description": {
+              "description": "what the tool is, shown by `mise tool` and `mise search`",
+              "type": "string"
+            },
+            "url": {
+              "description": "the tool's homepage or repository, shown by `mise tool` and `mise search`",
+              "type": "string"
+            },
+            "os": {
+              "description": "operating systems the tool is available on, in place of the registry's list; mise skips it on others",
+              "$ref": "#/$defs/os_filter"
             }
           },
           "additionalProperties": {

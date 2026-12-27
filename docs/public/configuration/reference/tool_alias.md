@@ -7,10 +7,13 @@ Type: `table`
 
 Tool version aliases.
 
-- `tool_alias.<tool>` (`string | table`): the backend this tool name points to, or a table with its backend and version aliases.
+- `tool_alias.<tool>` (`string | table`): the backend this tool name points to, or a table with its backend, version aliases, description, url and os.
 - `tool_alias.<tool>.backend` (`string`): where the alias goes.
 - `tool_alias.<tool>.versions` (`table`): tool version aliases.
 - `tool_alias.<tool>.versions.<key>` (`string`): version alias points to.
+- `tool_alias.<tool>.description` (`string`): what the tool is, shown by `mise tool` and `mise search`.
+- `tool_alias.<tool>.url` (`string`): the tool's homepage or repository, shown by `mise tool` and `mise search`.
+- `tool_alias.<tool>.os` (`string | string[]`): operating systems the tool is available on, in place of the registry's list; mise skips it on others.
 - `tool_alias.<tool>.<key>` (`string`): version alias points to.
 
 ## Examples

@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+
+# A registry entry's `os` list says where the entry's own backends work. A
+# `[tool_alias]` that points the name at a backend is not limited by it.
+# See: https://github.com/jdx/mise/issues/17662
+
+# A registry tool that is not available on the OS this test runs on.
+if [[ "$(uname)" == Darwin ]]; then
+  other=windows
+  tool=systemctl-tui
+else
+  other=macos
+  tool=apollo-ios
+fi
+override="MISE_BACKENDS_$(tr 'a-z-' 'A-Z_' <<<"$tool")"
+assert_fail_contains "mise install --dry-run $tool" "$tool is not available on"
+
+cat >mise.toml <<EOF
+[tool_alias]
+$tool = "aqua:sharkdp/bat"
+
+[tools]
+$tool = "0.25.0"
+EOF
+assert_contains "mise install --dry-run $tool 2>&1" "$tool@0.25.0"
+assert_contains "mise install --dry-run 2>&1" "$tool@0.25.0"
+
+# A MISE_BACKENDS_<TOOL> override replaces the entry's backends too.
+rm mise.toml
+assert_contains "$override=aqua:sharkdp/bat mise install --dry-run $tool@0.25.0 2>&1" "$tool@0.25.0"
+
+# An alias for another registry tool has the limit of that tool.
+cat >mise.toml <<EOF
+[tool_alias]
+mytool = "$tool"
+EOF
+assert_fail_contains "mise install --dry-run mytool" "mytool is not available on"
+
+# `os` on the alias replaces the registry's list, with or without a backend.
+cat >mise.toml <<EOF
+[tool_alias.$tool]
+os = ["linux", "macos"]
+
+[tool_alias.bat]
+os = "$other"
+
+[tool_alias.mybat]
+backend = "aqua:sharkdp/bat"
+os = ["$other"]
+
+[tools]
+bat = "0.25.0"
+mybat = "0.25.0"
+EOF
+assert_fail_contains "mise install --dry-run bat" "[tool_alias] lists $other"
+assert_fail_contains "mise install --dry-run mybat" "[tool_alias] lists $other"
+assert_not_contains "mise install --dry-run 2>&1" "bat@0.25.0"
+assert_not_contains "mise install --dry-run $tool@1.0.0 2>&1 || true" "is not available on"
+
+# description and url show up where the registry's would.
+cat >mise.toml <<'EOF'
+[tool_alias.deploy]
+backend = "github:jdx/mise-test-fixtures"
+description = "Deploys the\nacme site"
+url = "https://acme.example/deploy"
+
+[tool_alias.jq]
+description = "Reads the fleet's JSON"
+
+[tool_alias]
+oc = "aqua:sharkdp/bat"
+EOF
+assert "mise tool --description deploy" "Deploys the acme site"
+assert "mise tool --url deploy" "https://acme.example/deploy"
+assert "mise search --match-type equal deploy" "deploy  Deploys the acme site. https://acme.example/deploy"
+assert "mise tool --description jq" "Reads the fleet's JSON"
+assert_contains "mise tool --backend jq" "jqlang/jq"
+assert "mise search --match-type equal jq" "jq  Reads the fleet's JSON. https://github.com/jqlang/jq"
+# What the registry says about its own oc is not about this one.
+assert "mise tool --url oc" "[none]"
+
+# They stay with the backend they describe: a closer config that points the name
+# elsewhere does not inherit them, one that names no backend does.
+mkdir -p elsewhere same
+cat >elsewhere/mise.toml <<'EOF'
+[tool_alias]
+deploy = "aqua:sharkdp/bat"
+EOF
+cat >same/mise.toml <<'EOF'
+[tool_alias.deploy]
+description = "Deploys the staging site"
+EOF
+assert "mise -C elsewhere tool --url deploy" "[none]"
+assert "mise -C elsewhere search --match-type equal deploy" "deploy  Alias for aqua:sharkdp/bat"
+assert "mise -C same search --match-type equal deploy" "deploy  Deploys the staging site. https://acme.example/deploy"
+
+# Changing the backend from the command line keeps the rest of the entry.
+rm mise.toml
+cat >"$MISE_CONFIG_DIR/config.toml" <<'EOF'
+[tool_alias.deploy]
+backend = "github:jdx/mise-test-fixtures"
+description = "Deploys"
+EOF
+assert_succeed "mise tool-alias set deploy aqua:sharkdp/bat"
+assert "cat $MISE_CONFIG_DIR/config.toml" '[tool_alias.deploy]
+backend = "aqua:sharkdp/bat"
+description = "Deploys"'

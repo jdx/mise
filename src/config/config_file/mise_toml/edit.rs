@@ -48,14 +48,23 @@ impl MiseToml {
     }
 
     pub fn set_backend_alias(&mut self, fa: &BackendArg, to: &str) -> eyre::Result<()> {
-        self.doc_mut()?
+        let mut doc = self.doc_mut()?;
+        let aliases = doc
             .get_mut()
             .unwrap()
             .entry("tool_alias")
             .or_insert_with(table)
             .as_table_like_mut()
-            .unwrap()
-            .insert(&fa.short, value(to));
+            .unwrap();
+        // Keep the other keys of an entry written as a table.
+        match aliases.get_mut(&fa.short) {
+            Some(alias) if alias.is_table_like() => {
+                insert_preserving_decor(alias, "backend", value(to));
+            }
+            _ => {
+                aliases.insert(&fa.short, value(to));
+            }
+        }
         Ok(())
     }
 
@@ -103,7 +112,10 @@ impl MiseToml {
         for alias_map in [&mut self.tool_alias, &mut self.alias] {
             if let Some(aliases) = alias_map.get_mut(&fa.short) {
                 aliases.versions.shift_remove(from);
-                if aliases.versions.is_empty() && aliases.backend.is_none() {
+                if aliases.versions.is_empty()
+                    && aliases.backend.is_none()
+                    && aliases.metadata.is_empty()
+                {
                     alias_map.shift_remove(&fa.short);
                 }
             }
