@@ -877,8 +877,9 @@ impl SidecarWrites {
             let target = dir.join(name);
             let contents = normalize_newlines(&contents).into_owned();
             // Compare normalized text so a CRLF working copy of an unchanged
-            // sidecar is left exactly as git checked it out.
-            let on_disk = (!on_share)
+            // sidecar is left exactly as git checked it out. A link to a share is replaced
+            // without a look at the file there.
+            let on_disk = (!on_share && !skip_config_on_share(&target))
                 .then(|| std::fs::read_to_string(&target).ok())
                 .flatten()
                 .map(|text| normalize_newlines(&text).into_owned());
@@ -917,7 +918,12 @@ impl SidecarWrites {
                 if dir.is_symlink() || self.is_taken(&dir) {
                     continue;
                 }
-                if dir.join("uv.lock").is_file() || dir.join("aube-lock.yaml").is_file() {
+                let graphs = ["uv.lock", "aube-lock.yaml"].map(|name| dir.join(name));
+                // What a link to a share holds is not known, so its folder stays.
+                if graphs.iter().any(|graph| skip_config_on_share(graph)) {
+                    continue;
+                }
+                if graphs.iter().any(|graph| graph.is_file()) {
                     self.claim(&dir);
                     self.remove.push(dir);
                 }
@@ -1026,6 +1032,42 @@ mod tests {
             }),
         ];
         assert_eq!(checked, [true; 3]);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_save_does_not_follow_a_graph_file_to_a_share() {
+        let temp = tempfile::tempdir().unwrap();
+        let _safe = crate::test::SafeMode::on();
+        let project = temp.path();
+        let root = project.join(".mise/locks");
+        let dir = root.join("pypi-fixture/1.0.0");
+        let share = r"\\mise-test.invalid\share\uv.lock";
+        std::fs::create_dir_all(&dir).unwrap();
+        if std::os::windows::fs::symlink_file(share, dir.join("uv.lock")).is_err() {
+            return; // this account may not create symlinks
+        }
+        // This one would make the folder a stale one.
+        std::fs::write(dir.join("aube-lock.yaml"), "").unwrap();
+        let sidecars = || SidecarWrites::with_root(&project.join("mise.lock"), root.clone());
+        let is_checked = || {
+            let skipped = crate::config::safe_mode_skipped_source().is_some();
+            crate::config::clear_safe_mode_skipped_source();
+            skipped
+        };
+
+        let mut cleanup = sidecars();
+        cleanup.collect_garbage();
+        assert!(is_checked());
+        assert!(cleanup.remove.is_empty());
+
+        let mut save = sidecars();
+        let graph = GraphRef::from(uv());
+        save.prepare(&graph, "pypi:fixture", "1.0.0", None, &BTreeMap::new())
+            .unwrap();
+        assert!(is_checked());
+        // The link is replaced, and not what it leads to.
+        save.publish_files().unwrap();
+        assert!(!dir.join("uv.lock").is_symlink());
     }
     #[test]
     fn missing_sidecar_is_preserved_without_writes() {
