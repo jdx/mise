@@ -875,14 +875,15 @@ impl Upgrade {
             all_named_configured = named.all_matched();
             self.tool = named.tools;
             if exclude_other_names {
-                // Only the name of an excluded tool counts, not a version.
-                for tool in &mut self.exclude {
-                    tool.version = None;
-                    tool.tvr = None;
-                }
+                // Only the name of an excluded tool counts, not a version or options.
+                let names = self
+                    .exclude
+                    .iter()
+                    .map(|tool| tool.ba.short.parse())
+                    .collect::<Result<Vec<ToolArg>>>()?;
                 // Kept under the name given too: a version named with options of its
                 // own is upgraded under that name.
-                let excluded = ConfiguredArgs::new(configured(), &self.exclude, self.inactive)?;
+                let excluded = ConfiguredArgs::new(configured(), &names, self.inactive)?;
                 self.exclude.extend(excluded.tools);
             }
         }

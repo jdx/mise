@@ -111,27 +111,39 @@ async fn active_install_dir(
 /// given, or else under the name the configuration has for the same tool.
 async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
     let trs = config.get_tool_request_set().await?;
-    let configured = sole_configured(trs.tools.keys().map(|ba| ba.as_ref()), &tool);
-    if !matches!(&configured, Ok(Some(configured)) if configured.ba == tool.ba)
-        && !matches!(configured, Ok(None))
-    {
-        if let Some(dir) = local_install_dir(config, &tool).await? {
-            miseprintln!("{}", dir.to_string_lossy());
-            return Ok(());
-        }
-        if let Some(configured) = configured?
-            && let Some(dir) = local_install_dir(config, &configured).await?
-        {
-            miseprintln!("{}", dir.to_string_lossy());
-            return Ok(());
-        }
-    }
-    let tv = resolve_named(config, &tool, &Default::default()).await?;
-    let Some(dir) = named_install_dir(config, &tv)? else {
-        return Err(not_installed(&tv));
+    let other = match sole_configured(trs.tools.keys().map(|ba| ba.as_ref()), &tool) {
+        Ok(Some(configured)) if configured.ba == tool.ba => Ok(None),
+        other => other,
     };
-    miseprintln!("{}", dir.to_string_lossy());
-    Ok(())
+    if !matches!(other, Ok(None))
+        && let Some(dir) = local_install_dir(config, &tool).await?
+    {
+        miseprintln!("{}", dir.to_string_lossy());
+        return Ok(());
+    }
+    let other = other?;
+    if let Some(other) = &other
+        && let Some(dir) = local_install_dir(config, other).await?
+    {
+        miseprintln!("{}", dir.to_string_lossy());
+        return Ok(());
+    }
+    // Some versions, such as `sub-1:latest`, only mean something next to the releases.
+    let named = resolve_named(config, &tool, &Default::default()).await;
+    if let Ok(tv) = &named
+        && let Some(dir) = named_install_dir(config, tv)?
+    {
+        miseprintln!("{}", dir.to_string_lossy());
+        return Ok(());
+    }
+    if let Some(other) = &other
+        && let Ok(tv) = resolve_named(config, other, &Default::default()).await
+        && let Some(dir) = named_install_dir(config, &tv)?
+    {
+        miseprintln!("{}", dir.to_string_lossy());
+        return Ok(());
+    }
+    Err(not_installed(&named?))
 }
 
 /// Where the version `tool` names is installed, going by what is on disk: with two
