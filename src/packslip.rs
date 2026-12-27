@@ -656,7 +656,9 @@ async fn fetch_files_inner(
                 // resource of its own can be a file in this directory.
                 let listed = signed_files.of(statement, resource);
                 if dest.join("SKILL.md").is_file() {
-                    if listed.is_none_or(|files| check_skill_files(&dest, files).is_ok()) {
+                    if listed.is_none()
+                        || check_signed_skills(&dest, rel, &listed_skills, false).is_ok()
+                    {
                         continue;
                     }
                     file::remove_all(&dest)?;
@@ -672,32 +674,20 @@ async fn fetch_files_inner(
                 // half-fetched skill never passes for a finished one.
                 let fetched = match staging_dir(&dest) {
                     Ok(staging) => {
-                        let check = |dir: &Path| match listed {
-                            Some(files) => check_skill_files(dir, files),
-                            None => Ok(()),
-                        };
                         let source = RepoCommit::github(&repo, commit);
                         // mise-versions may leave out a skill inside this
                         // one, which has to be there: its place is replaced.
-                        let check_mirrored = |dir: &Path| {
-                            check(dir)?;
-                            check_inner_skills(dir, rel, &listed_skills, true)
-                        };
+                        let check_mirrored =
+                            |dir: &Path| check_signed_skills(dir, rel, &listed_skills, true);
                         // Only a skill whose files are signed can be checked.
                         let checked: Option<SkillCheck> =
                             listed.is_some().then_some(&check_mirrored as SkillCheck);
-                        let built = match fetch_skill_dir(source, rel, &staging, pr, checked).await
-                        {
-                            // Not checked again: a skill inside this one can
-                            // leave out a file that this one lists, and it is
-                            // gone by now.
-                            Ok(SkillFiles::Checked) => Ok(()),
+                        let built = fetch_skill_dir(source, rel, &staging, pr, checked)
+                            .await
                             // This replaces the skills inside it too.
-                            Ok(SkillFiles::Unchecked) => check(&staging).and_then(|()| {
-                                check_inner_skills(&staging, rel, &listed_skills, false)
-                            }),
-                            Err(err) => Err(err),
-                        };
+                            .and_then(|()| {
+                                check_signed_skills(&staging, rel, &listed_skills, false)
+                            });
                         into_place(&staging, &dest, built)
                     }
                     Err(err) => Err(err),
@@ -1146,42 +1136,63 @@ struct WrongSkillFile {
     expected: String,
 }
 
-/// Hold a fetched skill directory to the files the packslip lists for it:
-/// each must be there with its digest, and anything else is removed.
-fn check_skill_files(dir: &Path, files: &[ResourceFile]) -> Result<()> {
-    let mut expected = std::collections::BTreeSet::new();
-    for listed in files {
-        let path = dir.join(&listed.path);
-        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-            bail!("the packslip lists {}, which was not found", listed.path);
-        }
-        check_skill_file(&path, listed)?;
-        expected.insert(path);
-    }
-    for entry in walkdir::WalkDir::new(dir) {
-        let entry = entry?;
-        if !entry.file_type().is_dir() && !expected.contains(entry.path()) {
-            debug!("{} is not in the packslip", entry.path().display());
-            file::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-/// Hold the skills of `skills` that are inside the skill `rel`, fetched into
-/// `dir`, to the files listed for each. With `required` they all have to be
-/// there; otherwise one whose directory is missing is passed over.
-fn check_inner_skills(
+/// Hold the skill `rel`, fetched into `dir`, and every skill of `skills` inside
+/// it to the files the packslip lists for each. The innermost skill a file is in
+/// decides about it: a file on that list must be there with its digest, and any
+/// other is removed. So are the directories this leaves empty, which not every
+/// source of the files shows: what is left depends on the lists alone.
+///
+/// With `required`, the skills inside all have to be there; otherwise one whose
+/// directory is missing is passed over.
+fn check_signed_skills(
     dir: &Path,
     rel: &str,
     skills: &[(&str, &[ResourceFile])],
     required: bool,
 ) -> Result<()> {
-    skills
+    let lists: Vec<(PathBuf, BTreeMap<PathBuf, &ResourceFile>)> = skills
         .iter()
-        .filter_map(|(skill, files)| Some((dir.join(within_dir(skill, rel)?), files)))
-        .filter(|(inner, _)| required || inner.is_dir())
-        .try_for_each(|(inner, files)| check_skill_files(&inner, files))
+        .filter_map(|(skill, files)| {
+            let root = match within_dir(skill, rel) {
+                Some(inner) => dir.join(inner),
+                None if *skill == rel => dir.to_path_buf(),
+                None => return None,
+            };
+            let files = files.iter().map(|f| (root.join(&f.path), f)).collect();
+            Some((root, files))
+        })
+        .filter(|(root, _)| required || root.is_dir())
+        .collect();
+    // Whether the innermost list that applies to a path has it, if one applies.
+    let listed = |path: &Path| {
+        lists
+            .iter()
+            .filter(|(root, _)| path.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+            .map(|(_, files)| files.contains_key(path))
+    };
+    for (path, file) in lists.iter().flat_map(|(_, files)| files) {
+        if listed(path) != Some(true) {
+            continue;
+        }
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            bail!("the packslip lists {}, which was not found", file.path);
+        }
+        check_skill_file(path, file)?;
+    }
+    for entry in walkdir::WalkDir::new(dir).min_depth(1).contents_first(true) {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type().is_dir() {
+            if listed(path).is_some() && std::fs::read_dir(path)?.next().is_none() {
+                std::fs::remove_dir(path)?;
+            }
+        } else if listed(path) == Some(false) {
+            debug!("{} is not in the packslip", path.display());
+            file::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_skill_file(path: &Path, listed: &ResourceFile) -> Result<()> {
@@ -1267,15 +1278,6 @@ impl NoSkillMd {
 /// from somewhere other than where the files came from.
 pub(crate) type SkillCheck<'a> = &'a (dyn Fn(&Path) -> Result<()> + Sync);
 
-/// What [`fetch_skill_dir`] did about the files it fetched.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SkillFiles {
-    /// They are from mise-versions, and the check accepted them.
-    Checked,
-    /// They are from GitHub, and are the caller's to check.
-    Unchecked,
-}
-
 /// Fetch the skill directory `rel` as [`fetch_repo_dir`] does, but with a
 /// `check` ask mise-versions for the whole skill first, which takes one request
 /// and none to raw.githubusercontent.com. Agents follow what a skill says, so
@@ -1288,12 +1290,12 @@ pub(crate) async fn fetch_skill_dir(
     dest: &Path,
     pr: &dyn SingleReport,
     check: Option<SkillCheck<'_>>,
-) -> Result<SkillFiles> {
+) -> Result<()> {
     if let Some(check) = check {
         pr.set_message(format!("fetch {}", shown_dir(source.repo, rel)));
         // Boxed: callers' futures are deep enough already.
         match Box::pin(fetch_mirrored_skill(source, rel, dest, check)).await {
-            Ok(true) => return Ok(SkillFiles::Checked),
+            Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(err) => {
                 debug!(
@@ -1308,8 +1310,7 @@ pub(crate) async fn fetch_skill_dir(
             }
         }
     }
-    fetch_repo_dir(source, rel, dest, pr).await?;
-    Ok(SkillFiles::Unchecked)
+    fetch_repo_dir(source, rel, dest, pr).await
 }
 
 /// Write the skill mise-versions has for `rel` into `dest` and `check` it.
@@ -3457,26 +3458,108 @@ mod tests {
 
     #[test]
     fn a_missing_inner_skill_fails_only_where_it_is_required() {
-        let files = [ResourceFile::new("SKILL.md", b"inner")];
+        let files = [ResourceFile::new("SKILL.md", b"skill")];
         let skills = [
             ("skills/s", &files[..]),
             ("skills/s/inner", &files[..]),
             ("skills/other", &files[..]),
         ];
         let dir = tempfile::tempdir().unwrap();
-        let check = |required| check_inner_skills(dir.path(), "skills/s", &skills, required);
+        let check = |required| check_signed_skills(dir.path(), "skills/s", &skills, required);
+        assert!(check(false).is_err());
+        file::write(dir.path().join("SKILL.md"), "skill").unwrap();
         check(false).unwrap();
         assert!(check(true).is_err());
 
         let skill_md = dir.path().join("inner/SKILL.md");
         file::create_dir_all(dir.path().join("inner")).unwrap();
         assert!(check(false).is_err());
-        file::write(&skill_md, "inner").unwrap();
+        file::write(&skill_md, "skill").unwrap();
         check(false).unwrap();
         check(true).unwrap();
         file::write(&skill_md, "changed").unwrap();
         assert!(check(false).unwrap_err().is::<WrongSkillFile>());
         assert!(check(true).is_err());
+    }
+
+    #[test]
+    fn the_innermost_list_decides_which_files_of_nested_skills_stay() {
+        let list = |paths: &[&str]| -> Vec<_> {
+            paths
+                .iter()
+                .map(|path| ResourceFile::new(*path, b"x"))
+                .collect()
+        };
+        let all = [
+            "SKILL.md",
+            "extra/a.md",
+            "inner/SKILL.md",
+            "inner/draft.md",
+            "inner/deep/SKILL.md",
+            "inner/deep/y.md",
+            "inner/deep/refs/z.md",
+        ];
+        let own = list(&["SKILL.md"]);
+        let deep = list(&["SKILL.md", "y.md"]);
+        // Whether or not a skill lists the files of the ones inside it.
+        for outer in [own.clone(), list(&[&all[..1], &all[2..]].concat())] {
+            let mut skills = [
+                ("s", &outer[..]),
+                ("s/inner", &own[..]),
+                ("s/inner/deep", &deep[..]),
+            ];
+            for _ in 0..skills.len() {
+                skills.rotate_left(1);
+                let dir = tempfile::tempdir().unwrap();
+                for path in all {
+                    let path = dir.path().join(path);
+                    file::create_dir_all(path.parent().unwrap()).unwrap();
+                    file::write(path, "x").unwrap();
+                }
+                // As GitHub's listing shows a directory of symlinks, and a
+                // bundle does not.
+                file::create_dir_all(dir.path().join("links/more")).unwrap();
+                // The second time, for an install that is there already.
+                for required in [true, false] {
+                    check_signed_skills(dir.path(), "s", &skills, required).unwrap();
+                    let left: Vec<_> = walkdir::WalkDir::new(dir.path())
+                        .min_depth(1)
+                        .sort_by_file_name()
+                        .into_iter()
+                        .map(|entry| {
+                            let entry = entry.unwrap();
+                            let path = entry.path().strip_prefix(dir.path()).unwrap();
+                            path.to_string_lossy().replace('\\', "/")
+                        })
+                        .collect();
+                    assert_eq!(
+                        left,
+                        [
+                            "SKILL.md",
+                            "inner",
+                            "inner/SKILL.md",
+                            "inner/deep",
+                            "inner/deep/SKILL.md",
+                            "inner/deep/y.md",
+                        ]
+                    );
+                }
+            }
+        }
+        // A skill that lists nothing keeps its files, but not those a skill
+        // inside it leaves out.
+        let dir = tempfile::tempdir().unwrap();
+        file::create_dir_all(dir.path().join("inner")).unwrap();
+        file::create_dir_all(dir.path().join("empty")).unwrap();
+        for path in ["a.md", "inner/SKILL.md", "inner/draft.md"] {
+            file::write(dir.path().join(path), "x").unwrap();
+        }
+        let skills = [("s/inner", &own[..])];
+        check_signed_skills(dir.path(), "s", &skills, false).unwrap();
+        assert!(dir.path().join("a.md").is_file());
+        assert!(dir.path().join("empty").is_dir());
+        assert!(dir.path().join("inner/SKILL.md").is_file());
+        assert!(!dir.path().join("inner/draft.md").exists());
     }
 
     #[tokio::test]
@@ -3847,7 +3930,7 @@ mod tests {
             let pr = crate::ui::progress_report::QuietReport::new();
             fetch_skill_dir(RepoCommit::github("o/r", COMMIT), dir, &dest, &pr, check).await
         };
-        let from_github = |fetched: Result<SkillFiles>| {
+        let from_github = |fetched: Result<()>| {
             let err = fetched.unwrap_err();
             assert!(err.is::<NoSkillMd>(), "{err:#}");
             // nothing mise-versions sent is left
@@ -3858,8 +3941,7 @@ mod tests {
             assert_eq!(file::read_to_string(dir.join("SKILL.md"))?, "skill");
             Ok(())
         };
-        let fetched = fetch("skills/s", Some(&wanted)).await.unwrap();
-        assert_eq!(fetched, SkillFiles::Checked);
+        fetch("skills/s", Some(&wanted)).await.unwrap();
         let notes = dest.join("refs/deep/notes.md");
         assert_eq!(file::read_to_string(notes).unwrap(), "notes");
         let written = walkdir::WalkDir::new(root.path())
@@ -3899,9 +3981,9 @@ mod tests {
     }
 
     /// A skill around another lists a file that the inner one's list leaves out,
-    /// so checking the outer one again after that file is gone would fail.
+    /// which is no reason to refuse the outer one once that file is gone.
     #[tokio::test]
-    async fn a_skill_from_mise_versions_is_checked_once() {
+    async fn a_skill_from_mise_versions_may_hold_another() {
         use crate::config::SettingsExt;
         use crate::config::settings::SettingsPartial;
         use base64::prelude::*;
