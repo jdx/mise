@@ -7,7 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 use super::includes::{TASK_DIR_ENTRY_LIMIT, is_task_path_excluded_as_written};
 use super::trust::{record_safe_mode_skip, skip_task_file_outside};
-use crate::config::discovery::{glob, glob_literal_parent};
+use crate::config::config_file::config_root::is_link;
+use crate::config::discovery::{glob, glob_literal_parent, matches_dot_dirs, needs_glob_crate};
+use crate::config::windows_share::{Visit, leads_to_network_share, walk_reaches_network_share};
 
 /// Check if a pattern contains glob metacharacters
 pub fn is_glob_pattern(pattern: &str) -> bool {
@@ -54,11 +56,9 @@ pub(crate) fn expand_bounded_task_include(
             };
             // A glob that climbs with `..` past its fixed folder can match outside the folder
             // it starts in, so an exclude covering that folder says nothing about its matches.
-            let climbs = Path::new(replaced.as_ref())
-                .components()
-                .skip(literal.components().count())
-                .any(|component| component == Component::ParentDir);
-            if parent.is_dir()
+            let climbs = task_glob_climbs(&replaced, &literal);
+            // Asked before anything looks at the folder.
+            if (leads_to_network_share(&parent) || parent.is_dir())
                 && ((!climbs && is_task_path_excluded_as_written(&parent, excludes))
                     || skip_task_file_outside(&parent, Some(bounds)))
             {
@@ -67,9 +67,85 @@ pub(crate) fn expand_bounded_task_include(
             if let Some(paths) = glob_task_include_within(dir, &replaced, excludes, bounds) {
                 return paths;
             }
+            // `glob` follows every link it comes to.
+            if task_glob_reaches_network_share(dir, &replaced) {
+                let include = format!("task include `{pattern}` in {}", display_path(dir));
+                record_safe_mode_skip(|| {
+                    format!("the {include}, which may lead to a network share")
+                });
+                warn_once!(
+                    "ignoring the {include}: it may lead to a network share and safe mode (MISE_SAFE=1) is on"
+                );
+                return vec![];
+            }
+        } else {
+            let path = literal_task_include(dir, &replaced);
+            // Not looked at here: the caller judges it like any other path outside the project.
+            if leads_to_network_share(&path) {
+                return vec![path];
+            }
         }
     }
     expand_task_include(dir, pattern)
+}
+
+/// Whether the glob `pattern` can match outside its fixed folder `literal`: with `..`, or with a
+/// wildcard such as `.*`, for which `glob` tries `..` too.
+fn task_glob_climbs(pattern: &str, literal: &Path) -> bool {
+    Path::new(pattern)
+        .components()
+        .skip(literal.components().count())
+        .any(|component| match component {
+            Component::ParentDir => true,
+            Component::Normal(name) => name.to_str().is_some_and(matches_dot_dirs),
+            _ => false,
+        })
+}
+
+/// Whether expanding the glob `pattern` in `dir` with `glob` could reach a network share: it
+/// starts on one, a link it goes through leads to one, or it climbs, so that what it goes
+/// through is not known.
+pub(crate) fn task_glob_reaches_network_share(dir: &Path, pattern: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let pattern = file::replace_path(pattern);
+    let pattern = pattern.to_string_lossy();
+    let literal = glob_literal_parent(&pattern);
+    if task_glob_climbs(&pattern, &literal) {
+        return true;
+    }
+    let segments = task_glob_segments(&pattern, &literal);
+    // Whether every entry that is listed or matches is followed to find out what it is, and not
+    // only a link to go on below.
+    let looks = needs_glob_crate(&pattern) || pattern.ends_with(std::path::is_separator);
+    // No limit on the entries: `glob` goes through as many.
+    let opens = |names: &[String]| {
+        let segments = segments.as_deref().unwrap_or_default();
+        let positions = task_glob_positions(names, segments);
+        std::iter::zip(segments, positions)
+            .enumerate()
+            .filter_map(|(n, (segment, at))| match segment {
+                TaskGlobSegment::Literal(name) if at && (looks || n + 1 < segments.len()) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    walk_reaches_network_share(&dir.join(literal), usize::MAX, opens, |names| {
+        let Some(segments) = &segments else {
+            return Visit::Enter(vec![]);
+        };
+        let positions = task_glob_positions(names, segments);
+        if positions[..segments.len()].contains(&true) {
+            Visit::Enter(positions)
+        } else if looks {
+            Visit::Look
+        } else {
+            Visit::Skip
+        }
+    })
 }
 
 /// One component of a task include glob below its fixed folder.
@@ -79,6 +155,30 @@ enum TaskGlobSegment {
     /// A name with no wildcard, looked up rather than listed.
     Literal(String),
     Name(glob::Pattern),
+}
+
+/// The components of the task include glob `pattern` below its fixed folder `literal`. `None`
+/// when it climbs with `..` or has a name that `glob` matches differently.
+fn task_glob_segments(pattern: &str, literal: &Path) -> Option<Vec<TaskGlobSegment>> {
+    Path::new(pattern)
+        .components()
+        .skip(literal.components().count())
+        .map(|component| match component {
+            Component::Normal(name) => {
+                let name = name.to_str()?;
+                if name == "**" {
+                    Some(TaskGlobSegment::AnyFolders)
+                } else if name.contains("**") || matches_dot_dirs(name) {
+                    None
+                } else if name.contains(['*', '?', '[']) {
+                    glob::Pattern::new(name).ok().map(TaskGlobSegment::Name)
+                } else {
+                    Some(TaskGlobSegment::Literal(name.to_string()))
+                }
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// What [`walk_task_include_glob`] found.
@@ -137,27 +237,9 @@ fn walk_task_include_glob(
     limit: usize,
 ) -> Option<TaskGlobWalk> {
     let literal = glob_literal_parent(pattern);
-    let segments = Path::new(pattern)
-        .components()
-        .skip(literal.components().count())
-        .map(|component| match component {
-            Component::Normal(name) => {
-                let name = name.to_str()?;
-                if name == "**" {
-                    Some(TaskGlobSegment::AnyFolders)
-                } else if name.contains("**") || (name.starts_with('.') && is_glob_pattern(name)) {
-                    None
-                } else if name.contains(['*', '?', '[', ']']) {
-                    glob::Pattern::new(name).ok().map(TaskGlobSegment::Name)
-                } else {
-                    Some(TaskGlobSegment::Literal(name.to_string()))
-                }
-            }
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?;
-    // Left to `glob`, which matches differently there: a wildcard that starts with a dot (which
-    // also matches `.` and `..`, above) and a `**` at the end (only folders, its own included).
+    let segments = task_glob_segments(pattern, &literal)?;
+    // Left to `glob`, which matches differently there: a wildcard that matches `.` and `..`
+    // (above) and a `**` at the end (only folders, its own included).
     if matches!(segments.last(), Some(TaskGlobSegment::AnyFolders) | None) {
         return None;
     }
@@ -213,7 +295,8 @@ fn walk_task_include_glob(
     }
     // A trailing separator matches folders only, as with `glob`.
     if pattern.ends_with(std::path::is_separator) {
-        current.retain(|path| path.is_dir());
+        // A link to a network share is left for the caller to judge.
+        current.retain(|path| leads_to_network_share(path) || path.is_dir());
     }
     // `glob` returns the matches in this order.
     current.sort();
@@ -342,24 +425,26 @@ impl<'a> TaskGlobWalker<'a> {
     /// may exclude it by where it resolves). Only a link leaves the folder it is in, and the
     /// walk is inside the bounds.
     fn enters(&mut self, path: &Path) -> bool {
-        if !path.is_dir() {
+        let is_link = is_link(path);
+        // Asked before anything follows the link.
+        let on_share = is_link && leads_to_network_share(path);
+        if !on_share && !path.is_dir() {
             return false;
         }
         if is_task_path_excluded_as_written(path, self.excludes) {
-            if let Ok(canonical) = std::fs::canonicalize(path) {
+            if !on_share && let Ok(canonical) = std::fs::canonicalize(path) {
                 self.excluded.push(canonical);
             }
             return false;
         }
-        if !path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
+        if !is_link {
             return true;
         }
-        let resolved = file::desymlink_path(path);
-        if self.bounds.iter().any(|bound| resolved.starts_with(bound)) {
-            return true;
+        if !on_share {
+            let resolved = file::desymlink_path(path);
+            if self.bounds.iter().any(|bound| resolved.starts_with(bound)) {
+                return true;
+            }
         }
         let names = self.names(path);
         if !task_glob_matches(&names, self.segments)
@@ -476,6 +561,12 @@ fn task_glob_positions_counted(
     (at, steps)
 }
 
+/// The path a task include with no wildcard names, with `~` already replaced.
+fn literal_task_include(dir: &Path, path: &str) -> PathBuf {
+    // `join` keeps an absolute path as it is
+    dir.join(path)
+}
+
 /// Expand a task include pattern (which may be a glob) to a list of paths
 pub(crate) fn expand_task_include(dir: &Path, pattern: &str) -> Vec<PathBuf> {
     let pattern = file::replace_path(pattern);
@@ -494,13 +585,7 @@ pub(crate) fn expand_task_include(dir: &Path, pattern: &str) -> Vec<PathBuf> {
             }
         }
     } else {
-        // Literal path
-        let path = PathBuf::from(&*pattern);
-        let resolved = if path.is_absolute() {
-            path
-        } else {
-            dir.join(path)
-        };
+        let resolved = literal_task_include(dir, &pattern);
         if resolved.exists() {
             vec![resolved]
         } else {

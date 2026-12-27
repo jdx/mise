@@ -15,7 +15,14 @@ use super::includes::{collect_task_files, default_task_includes, is_user_global_
 use crate::config::discovery::{all_dirs_from, config_files_in_dir};
 use crate::config::global_config::is_global_config;
 use crate::config::monorepo::find_monorepo_root;
+use crate::config::windows_share::leads_to_network_share;
 use crate::config::{Config, ConfigMap, config_file, remote_include};
+
+/// Whether the default task directory `path` exists. In safe mode one that leads to a network
+/// share does not count, and is not looked at (see [`leads_to_network_share`]).
+fn is_task_dir(path: &Path) -> bool {
+    !(Settings::safe_mode() && leads_to_network_share(path)) && path.is_dir()
+}
 
 /// Whether `dir` is a project by its default task directories (`mise-tasks`, `.mise/tasks`, ...):
 /// mise loads the tasks there with no config file, so a tree that holds only tasks is a project
@@ -28,7 +35,7 @@ pub(crate) fn holds_project_task_dir(dir: &Path) -> bool {
         .iter()
         .map(|include| dir.join(include))
         .any(|task_dir| {
-            task_dir.is_dir()
+            is_task_dir(&task_dir)
                 && !is_global_task_include_path(&task_dir)
                 && !is_user_global_task_dir(&task_dir)
                 && config_file::config_root::spelled_project(&task_dir.join("task")) == dir
@@ -44,7 +51,7 @@ pub(crate) fn default_task_dirs_trusted_from(start: &Path) -> bool {
         let task_dirs = default_task_includes()
             .iter()
             .map(|include| dir.join(include))
-            .filter(|path| path.is_dir() && !is_global_task_include_path(path))
+            .filter(|path| is_task_dir(path) && !is_global_task_include_path(path))
             .collect::<Vec<_>>();
         task_dirs.is_empty()
             || config_file::is_trusted(dir)
@@ -72,7 +79,9 @@ pub(crate) fn has_default_task_dir(dir: &Path) -> bool {
         .iter()
         .map(|include| dir.join(include))
         .any(|path| {
-            path.is_dir() && !is_global_task_include_path(&path) && !is_user_global_task_dir(&path)
+            is_task_dir(&path)
+                && !is_global_task_include_path(&path)
+                && !is_user_global_task_dir(&path)
         })
 }
 
@@ -350,7 +359,7 @@ pub(crate) fn safe_mode_task_include_bounds(
     }
     let dir = task_include_bound_dir(dir);
     let mut bounds = vec![dir.clone()];
-    if let Some(checkout) = dir.ancestors().find(|d| d.join(".git").exists())
+    if let Some(checkout) = dir.ancestors().find(|d| is_checkout(d))
         && holds_only_project_files(checkout)
     {
         bounds.push(checkout.to_path_buf());
@@ -386,10 +395,32 @@ pub(crate) fn resolve_in_safe_mode(
 ) -> Option<PathBuf> {
     let root = config_file::config_root::config_root(config);
     let bounds = safe_mode_task_include_bounds(&root, is_global_config(config), config_files);
+    resolve_within(path, bounds.as_deref())
+}
+
+/// `path` with its links resolved, or `None` when that is outside `bounds` (see
+/// [`safe_mode_task_include_bounds`]; with none, nothing is outside). A path that leads to a
+/// network share is outside, and is not resolved to find that out: Windows would contact the
+/// server and sign in to it.
+fn resolve_within(path: &Path, bounds: Option<&[PathBuf]>) -> Option<PathBuf> {
+    let Some(bounds) = bounds else {
+        return Some(file::desymlink_path(path));
+    };
+    if leads_to_network_share(path) {
+        return None;
+    }
     let resolved = file::desymlink_path(path);
     bounds
-        .is_none_or(|bounds| bounds.iter().any(|bound| resolved.starts_with(bound)))
+        .iter()
+        .any(|bound| resolved.starts_with(bound))
         .then_some(resolved)
+}
+
+/// Whether `dir` holds a `.git`. One that leads to a network share counts without being followed:
+/// looking further up for another could only widen the bounds.
+fn is_checkout(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    leads_to_network_share(&git) || git.exists()
 }
 
 /// The resolved directory that bounds the task includes of the config whose root is `dir`
@@ -421,18 +452,20 @@ fn holds_only_project_files(root: &Path) -> bool {
 /// `~/.cargo/credentials.toml`, an absolute path, `../..`, or a link the checkout ships.
 /// Such a file is the user's, not the project's, and reading it as a task file would put
 /// its text into a parse error or a task listing. The comparison is on resolved paths,
-/// since `..` and a link both keep the project as a lexical prefix.
+/// since `..` and a link both keep the project as a lexical prefix. A path that leads to a
+/// network share is skipped without opening it, so callers ask this before they look at `path`.
 pub fn skip_task_file_outside(path: &Path, bounds: Option<&[PathBuf]>) -> bool {
-    let Some(bounds) = bounds else {
-        return false;
-    };
-    // The global task directory is not exempt by how `path` is spelled: the global loader reads
-    // it with no bounds, and a project include naming a link in it is a project include.
-    let resolved = file::desymlink_path(path);
-    if bounds.iter().any(|bound| resolved.starts_with(bound)) {
+    if bounds.is_none() {
         return false;
     }
-    let what = if path.is_dir() {
+    // The global task directory is not exempt by how `path` is spelled: the global loader reads
+    // it with no bounds, and a project include naming a link in it is a project include.
+    if resolve_within(path, bounds).is_some() {
+        return false;
+    }
+    let what = if leads_to_network_share(path) {
+        "task include"
+    } else if path.is_dir() {
         "task directory"
     } else {
         "task file"
@@ -530,6 +563,9 @@ fn task_include_requires_trust(path: &Path) -> bool {
         || crate::task::file_has_decoded_template(path, &body)
         || crate::task::file_declares_secrets(path, &body)
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

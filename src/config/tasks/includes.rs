@@ -1,5 +1,6 @@
 use crate::config::config_file::ConfigFile;
-use crate::config::settings::Settings;
+use crate::config::config_file::config_root::is_link;
+use crate::config::settings::{Settings, SettingsExt};
 use crate::file::display_path;
 use crate::remote_source::RemoteSource;
 use crate::task::Task;
@@ -10,7 +11,7 @@ use crate::task::task_file_providers::{
 use crate::tera::{contains_template_syntax, render_str};
 use crate::{dirs, env, file};
 use dashmap::DashMap;
-use eyre::{Result, bail, eyre};
+use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use path_absolutize::Absolutize;
@@ -26,10 +27,14 @@ use super::definitions::{
     ResolvedTaskConfig, TaskConfigEntries, TaskDefinitions, cascade_through_root,
     cascaded_task_config_for_dir, resolve_task_template,
 };
-use super::include_glob::{expand_bounded_task_include, expand_task_include, is_glob_pattern};
+use super::include_glob::{
+    expand_bounded_task_include, expand_task_include, is_glob_pattern,
+    task_glob_reaches_network_share,
+};
 use super::trust::{
-    note_remote_include_skipped, path_is_spelled_in_dir, safe_mode_task_include_bounds,
-    skip_task_file_outside, task_include_needs_trust, trust_check_task_include,
+    note_remote_include_skipped, path_is_spelled_in_dir, record_safe_mode_skip,
+    safe_mode_task_include_bounds, skip_task_file_outside, task_include_needs_trust,
+    trust_check_task_include,
 };
 use super::{RenderedTaskCache, TaskFileLoad, load_task_file, rendered_task_cache_key};
 use crate::config::discovery::is_conf_d_folder_file;
@@ -38,6 +43,7 @@ use crate::config::global_config::{
     global_config_files, is_global_config, override_config_files, system_config_files,
 };
 use crate::config::trust::{skip_untrusted_path_because, untrusted_reason};
+use crate::config::windows_share::{contacts_no_other_share, leads_to_network_share};
 use crate::config::{Config, ConfigMap, configs_at_root};
 
 type RemoteTaskIncludeKey = (String, Option<String>);
@@ -131,13 +137,37 @@ pub(super) struct LoadTaskIncludesOptions<'a> {
 }
 
 /// Whether task discovery skips `path`: it is under `excludes` or the `task.disable_paths` setting.
-pub fn is_task_path_excluded(path: &Path, excludes: &[PathBuf]) -> bool {
+/// `bounds` are those of the include that reached it (see [`safe_mode_task_include_bounds`]).
+pub fn is_task_path_excluded(
+    path: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+) -> bool {
     Settings::get()
         .task
         .disable_paths
         .iter()
         .chain(excludes)
-        .any(|exclude| file::path_starts_with_resolved(path, exclude))
+        .any(|exclude| task_path_is_below(path, exclude, bounds))
+}
+
+/// Whether `path` is `exclude` or below it, as written or with links followed. In safe mode they
+/// are compared only as written where following one would contact a network share: `path` when
+/// a project's include reached it, and `exclude` unless it is on the share that `path` is on.
+fn task_path_is_below(path: &Path, exclude: &Path, bounds: Option<&[PathBuf]>) -> bool {
+    if file::path_stays_within(path, exclude) {
+        return true;
+    }
+    (!Settings::safe_mode() || may_follow_to_compare(path, exclude, bounds))
+        && file::path_starts_with_resolved(path, exclude)
+}
+
+pub(super) fn may_follow_to_compare(
+    path: &Path,
+    exclude: &Path,
+    bounds: Option<&[PathBuf]>,
+) -> bool {
+    !(bounds.is_some() && leads_to_network_share(path)) && contacts_no_other_share(exclude, path)
 }
 
 /// [`is_task_path_excluded`] by the paths as written, without following links, so that whatever
@@ -187,7 +217,7 @@ pub(crate) fn task_walk_skips_entry(
         .is_some_and(|name| name.to_string_lossy().starts_with('.'))
         || excludes
             .iter()
-            .any(|exclude| file::path_starts_with_resolved(path, exclude))
+            .any(|exclude| task_path_is_below(path, exclude, bounds))
         // Only a link leaves the directory it is in: below a directory that stays inside the
         // bounds, anything else does too.
         || (is_symlinked_dir && skip_task_file_outside(path, bounds))
@@ -199,6 +229,9 @@ fn collect_task_files_with_limit(
     bounds: Option<&[PathBuf]>,
     limit: usize,
 ) -> Result<Vec<PathBuf>> {
+    if bounds.is_some() {
+        return collect_bounded_task_files(root, excludes, bounds, limit);
+    }
     let walk = WalkDir::new(root)
         .follow_links(true)
         .into_iter()
@@ -240,6 +273,94 @@ fn collect_task_files_with_limit(
                 debug!("skipping task path that links back into itself: {err}");
             }
             Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(files)
+}
+
+/// [`collect_task_files_with_limit`] for safe mode. `WalkDir` looks at where a link leads before
+/// it asks whether to skip it, which for a link to a network share already contacts the server.
+/// This walks without following links, and follows each one itself once it knows it may.
+fn collect_bounded_task_files(
+    root: &Path,
+    excludes: &[PathBuf],
+    bounds: Option<&[PathBuf]>,
+    limit: usize,
+) -> Result<Vec<PathBuf>> {
+    let mut files = vec![];
+    let mut visited = 0;
+    // `root`, then every link to a directory
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let mut walk = WalkDir::new(&dir).into_iter().filter_entry(|entry| {
+            entry.depth() == 0 || !task_walk_skips_entry(entry.path(), false, excludes, bounds)
+        });
+        while let Some(entry) = walk.next() {
+            if visited >= limit {
+                bail!(
+                    "task directory {} has more than {limit} entries; check it for symlinks that reach the same directories many times",
+                    display_path(root)
+                );
+            }
+            visited += 1;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err)
+                    if err
+                        .io_error()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    debug!("skipping missing task entry: {err}");
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let path = entry.path();
+            if entry.depth() == 0 || !is_link(path) {
+                if entry.file_type().is_file() {
+                    files.push(path.to_path_buf());
+                }
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                // a junction that is taken for a plain folder
+                walk.skip_current_dir();
+            }
+            if leads_to_network_share(path) {
+                skip_task_file_outside(path, bounds);
+                continue;
+            }
+            let meta = match path.metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    debug!("skipping missing task entry {}: {err}", display_path(path));
+                    continue;
+                }
+                Err(err) => {
+                    return Err(err)
+                        .wrap_err_with(|| format!("failed to read {}", display_path(path)));
+                }
+            };
+            if meta.is_file() {
+                files.push(path.to_path_buf());
+            } else if meta.is_dir() && !skip_task_file_outside(path, bounds) {
+                // As in the walk above, a link back to a directory the path to it goes through
+                // hides nothing.
+                let resolved = path.canonicalize()?;
+                let loops = path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| dir.starts_with(root))
+                    .any(|dir| dir.canonicalize().is_ok_and(|dir| dir == resolved));
+                if loops {
+                    debug!(
+                        "skipping task path that links back into itself: {}",
+                        display_path(path)
+                    );
+                } else {
+                    dirs.push(path.to_path_buf());
+                }
+            }
         }
     }
     Ok(files)
@@ -334,11 +455,10 @@ pub(super) fn task_include_selects_script(
     excludes: &[PathBuf],
     bounds: Option<&[PathBuf]>,
 ) -> bool {
-    if is_task_path_excluded(root, excludes)
+    if is_task_path_excluded(root, excludes, bounds)
         || skip_task_file_outside(root, bounds)
         || !root.is_dir()
         || is_task_toml(path)
-        || !path.is_file()
     {
         return false;
     }
@@ -362,9 +482,7 @@ pub(super) fn task_include_selects_script(
         };
         entry.push(name);
         let is_dir = i + 1 < components.len();
-        let is_link = entry
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let is_link = is_link(&entry);
         if task_walk_skips_entry(&entry, is_link && is_dir, &excludes, bounds) {
             return false;
         }
@@ -379,7 +497,12 @@ pub(super) fn task_include_selects_script(
             dirs.push(dir);
         }
     }
-    !components.is_empty() && task_include_file_kept(root, &entry, bounds)
+    // Whether it is a file is asked last: in safe mode a link to a network share is not to be
+    // followed.
+    !components.is_empty()
+        && !skip_task_file_outside(&entry, bounds)
+        && entry.is_file()
+        && task_include_file_kept(root, &entry, bounds)
 }
 
 fn is_task_toml(path: &Path) -> bool {
@@ -419,7 +542,7 @@ fn list_task_include_files(
     limit: usize,
     wanted: impl Fn(&Path) -> bool,
 ) -> Result<Vec<PathBuf>> {
-    if is_task_path_excluded(root, excludes) || skip_task_file_outside(root, bounds) {
+    if is_task_path_excluded(root, excludes, bounds) || skip_task_file_outside(root, bounds) {
         return Ok(vec![]);
     }
     if root.is_file() && is_task_toml(root) {
@@ -581,12 +704,12 @@ fn local_task_packages_for_scoped_configs(
                 })
             })
             .unwrap_or_default();
-        let excludes = resolve_task_excludes(&excludes_root, &excludes);
+        let excludes = resolve_task_excludes(&excludes_root, &excludes, true);
         let expanded: Vec<PathBuf> = includes
             .into_iter()
             .filter(|p| !is_remote_task_include(p))
             .flat_map(|p| expand_bounded_task_include(&resolve_dir, &p, &excludes, None))
-            .filter(|p| !is_task_path_excluded(p, &excludes))
+            .filter(|p| !is_task_path_excluded(p, &excludes, None))
             .unique()
             .collect();
         if local_task_packages_in_roots(&expanded, &excludes, None)? {
@@ -847,11 +970,30 @@ pub(super) async fn resolve_git_url_to_path(git_url: &str) -> Result<TaskFileArt
     Ok(artifact)
 }
 
-pub(crate) fn resolve_task_excludes(dir: &Path, patterns: &[String]) -> Vec<PathBuf> {
+///
+/// In safe mode a glob that is not global config's (`is_global`) and would reach a network share is left out, as expanding it would
+/// contact the server. What it excludes is then unknown, which is recorded like a skipped file.
+pub(crate) fn resolve_task_excludes(
+    dir: &Path,
+    patterns: &[String],
+    is_global: bool,
+) -> Vec<PathBuf> {
     patterns
         .iter()
         .flat_map(|pattern| {
             if is_glob_pattern(pattern) {
+                if !is_global
+                    && Settings::safe_mode()
+                    && task_glob_reaches_network_share(dir, pattern)
+                {
+                    record_safe_mode_skip(|| {
+                        format!(
+                            "the task exclude `{pattern}` in {}, which may lead to a network share",
+                            display_path(dir)
+                        )
+                    });
+                    return vec![];
+                }
                 expand_task_include(dir, pattern)
             } else {
                 let path = file::replace_path(pattern);
@@ -956,7 +1098,8 @@ fn task_includes_bounds_and_defaults_for_dir(
             expand_bounded_task_include(&resolve_dir, &p, &excludes, bounds.as_deref())
         })
         .filter(|p| {
-            !is_task_path_excluded(p, &excludes) && !skip_task_file_outside(p, bounds.as_deref())
+            !is_task_path_excluded(p, &excludes, bounds.as_deref())
+                && !skip_task_file_outside(p, bounds.as_deref())
         })
         .unique()
         .collect::<Vec<_>>();
@@ -971,10 +1114,14 @@ pub fn task_excludes_for_dir(dir: &Path, config_files: &ConfigMap) -> Result<Vec
         } else {
             cascaded_task_config_for_dir(dir, config_files)?
         };
-    let (excludes, resolve_dir) = configs
+    let (excludes, resolve_dir, is_global) = configs
         .iter()
         .find_map(|cf| match cf.task_config_excludes() {
-            Ok(Some(excludes)) => Some(Ok((excludes, cf.config_root()))),
+            Ok(Some(excludes)) => Some(Ok((
+                excludes,
+                cf.config_root(),
+                is_global_config(cf.get_path()),
+            ))),
             Ok(None) => None,
             Err(err) => Some(Err(err)),
         })
@@ -983,11 +1130,11 @@ pub fn task_excludes_for_dir(dir: &Path, config_files: &ConfigMap) -> Result<Vec
             cascaded_task_config.and_then(|tc| {
                 tc.task_config
                     .excludes
-                    .map(|excludes| (excludes, tc.excludes_root))
+                    .map(|excludes| (excludes, tc.excludes_root, tc.excludes_global))
             })
         })
         .unwrap_or_default();
-    Ok(resolve_task_excludes(&resolve_dir, &excludes))
+    Ok(resolve_task_excludes(&resolve_dir, &excludes, is_global))
 }
 
 /// Returns the directory where a new file task should be created.

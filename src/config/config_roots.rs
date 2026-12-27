@@ -1,4 +1,4 @@
-use super::settings::Settings;
+use super::settings::{Settings, SettingsExt};
 use crate::file;
 use crate::file::display_path;
 use eyre::{Context, Result, bail, eyre};
@@ -10,12 +10,16 @@ use walkdir::WalkDir;
 use super::ConfigMap;
 use super::discovery::load_config_glob;
 use super::filenames::DEFAULT_CONFIG_FILENAMES;
+use super::global_config::is_global_config;
 use super::monorepo::find_monorepo_config;
-use super::tasks::include_glob::{expand_task_include, is_glob_pattern};
+use super::tasks::include_glob::{
+    expand_task_include, is_glob_pattern, task_glob_reaches_network_share,
+};
 use super::tasks::includes::{
     TASK_DIR_ENTRY_LIMIT, default_task_includes, is_remote_task_include,
     task_include_patterns_for_dir, task_walk_skips_entry,
 };
+use super::windows_share::tree_reaches_network_share;
 
 pub(super) fn monorepo_config_root_dirs_for(
     config_files: &ConfigMap,
@@ -246,17 +250,18 @@ pub(super) fn skipped_task_include(
         ..Default::default()
     };
     let loaded = projects.iter().filter_map(|project| {
-        let (includes, resolve_dir, ..) =
+        let (includes, resolve_dir, _, is_global) =
             task_include_patterns_for_dir(project, config_files).ok()?;
-        Some((includes, resolve_dir))
+        Some((includes, resolve_dir, is_global))
     });
     // A `conf.d` folder or a directory above a project can declare its own,
     // which a project's include list does not repeat.
-    let declared = config_files
-        .values()
-        .filter_map(|cf| Some((cf.task_config_includes().ok()??, cf.config_root())));
+    let declared = config_files.values().filter_map(|cf| {
+        let includes = cf.task_config_includes().ok()??;
+        Some((includes, cf.config_root(), is_global_config(cf.get_path())))
+    });
     let real_root = follow_links(monorepo_root);
-    for (includes, resolve_dir) in loaded.chain(declared) {
+    for (includes, resolve_dir, is_global) in loaded.chain(declared) {
         for include in includes.iter().filter(|i| !is_remote_task_include(i)) {
             let path = resolve_dir.join(file::replace_path(include));
             let Ok(path) = path.absolutize() else {
@@ -266,6 +271,14 @@ pub(super) fn skipped_task_include(
             // A glob loads from whatever it matches, and as a pattern also
             // matches what the checkout left out.
             let is_glob = is_glob_pattern(include);
+            // Not looked through in safe mode, as that would contact the server. Global config
+            // may name one, and its tasks load from there.
+            if !is_global
+                && Settings::safe_mode()
+                && task_include_reaches_network_share(&resolve_dir, include, &path)
+            {
+                return Some(spelled());
+            }
             let matches = if is_glob {
                 expand_task_include(&resolve_dir, include)
             } else {
@@ -303,6 +316,23 @@ pub(super) fn skipped_task_include(
         }
     }
     None
+}
+
+/// Whether finding the [`task_include_locations`] of `include`, which is `path` when joined to
+/// `dir`, would reach a network share: by expanding it, if it is a glob, or in a folder it names
+/// or matches.
+fn task_include_reaches_network_share(dir: &Path, include: &str, path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let reaches = |path: &Path| tree_reaches_network_share(path, TASK_DIR_ENTRY_LIMIT);
+    if !is_glob_pattern(include) {
+        return reaches(path);
+    }
+    task_glob_reaches_network_share(dir, include)
+        || expand_task_include(dir, include)
+            .iter()
+            .any(|found| reaches(found))
 }
 
 /// The places the task include at `path` reads from: `path` itself, where the
@@ -727,6 +757,35 @@ mod task_include_location_tests {
                 .unwrap()
                 .contains(&follow_links(&target))
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod task_include_share_tests {
+    use super::*;
+    use std::os::windows::fs::symlink_dir;
+
+    #[test]
+    fn a_link_to_a_share_in_a_folder_that_a_glob_matches_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for folder in ["custom/linked", "custom/local", "other/local"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("a.toml"), "").unwrap();
+        }
+        let share = r"\\mise-test.invalid\share";
+        if symlink_dir(share, dir.join("custom/linked/remote")).is_err() {
+            return; // this account may not create symlinks
+        }
+        let reaches =
+            |include: &str| task_include_reaches_network_share(dir, include, &dir.join(include));
+        // The glob itself does not open the link; the walk of what it matches would.
+        assert!(!task_glob_reaches_network_share(dir, "custom/*"));
+        assert!(reaches("custom/*"));
+        assert!(reaches("custom/linked"));
+        assert!(!reaches("custom/lo*"));
+        assert!(!reaches("other/*"));
+        assert!(!reaches("other"));
     }
 }
 

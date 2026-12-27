@@ -657,6 +657,8 @@ pub(super) struct CascadedTaskConfig {
     pub(super) includes_root: PathBuf,
     pub(super) includes_source: Option<PathBuf>,
     pub(super) excludes_root: PathBuf,
+    /// Whether global config declares the excludes.
+    pub(super) excludes_global: bool,
 }
 
 fn merge_cascaded_task_config(
@@ -702,6 +704,7 @@ fn merge_cascaded_task_config(
     if let Some((excludes, cf)) = first_task_config_list(configs, |cf| entries.excludes(cf))? {
         cascaded.task_config.excludes = Some(excludes);
         cascaded.excludes_root = cf.config_root();
+        cascaded.excludes_global = is_global_config(cf.get_path());
     }
     Ok(())
 }
@@ -830,6 +833,7 @@ pub(super) fn cascade_through_root(
                 includes_root: root.to_path_buf(),
                 includes_source: None,
                 excludes_root: root.to_path_buf(),
+                excludes_global: false,
             });
         }
         _ => {}

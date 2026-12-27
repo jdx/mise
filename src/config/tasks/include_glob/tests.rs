@@ -108,7 +108,7 @@ fn test_walk_task_include_glob_is_incomplete_when_a_loop_hides_an_excluded_folde
     let bounds = vec![root.clone()];
     let excludes = vec![root.join("tasks/a")];
     let longer = root.join("tasks/b/loop/a/t.toml");
-    assert!(!is_task_path_excluded(&longer, &excludes));
+    assert!(!is_task_path_excluded(&longer, &excludes, None));
     assert_eq!(glob(&root, "tasks/b/loop/a/*.toml")?, vec![longer]);
     let walk = |pattern: &str, excludes: &[PathBuf]| {
         walk_task_include_glob(&root, pattern, excludes, &bounds, 1_000).unwrap()
@@ -342,7 +342,7 @@ fn test_walk_task_include_glob_leaves_a_matching_link_out_to_the_caller() -> Res
     assert!(
         found
             .iter()
-            .all(|path| is_task_path_excluded(path, &excludes)),
+            .all(|path| is_task_path_excluded(path, &excludes, None)),
         "{found:?}"
     );
     Ok(())
@@ -448,14 +448,12 @@ fn test_bounded_task_include_climbing_out_of_an_excluded_folder() -> Result<()> 
         )
         .is_empty()
     );
-    let found = expand_bounded_task_include(
-        &project,
-        "vendor/*/../../allowed/*.toml",
-        &excludes,
-        Some(&bounds),
-    );
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(found[0].canonicalize()?, project.join("allowed/build.toml"));
+    // `.*` matches `..` as well.
+    for pattern in ["vendor/*/../../allowed/*.toml", "vendor/.*/allowed/*.toml"] {
+        let found = expand_bounded_task_include(&project, pattern, &excludes, Some(&bounds));
+        assert_eq!(found.len(), 1, "{pattern}: {found:?}");
+        assert_eq!(found[0].canonicalize()?, project.join("allowed/build.toml"));
+    }
     Ok(())
 }
 
