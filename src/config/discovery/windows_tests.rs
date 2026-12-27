@@ -9,7 +9,7 @@ use crate::config::miserc::find_miserc_files;
 use crate::config::safe_mode_skipped_source;
 use crate::config::settings::SettingsPartial;
 use crate::hook_env::HookEnvSession;
-use crate::lockfile::{Lockfile, lockfile_exists};
+use crate::lockfile::{GraphRef, Lockfile, UvLock, lockfile_exists};
 use crate::test::SettingsGuard;
 use confique::Layer;
 use std::fs;
@@ -228,4 +228,22 @@ fn a_loaded_file_that_became_a_link_to_a_share_counts_as_changed() {
     load_settings(None);
     assert!(!session.moved_to_share(&config));
     drop(safe);
+}
+
+#[test]
+fn a_graph_folder_linked_to_a_share_is_not_looked_at() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let graph = |base: &Path| GraphRef::<UvLock>::Sidecar {
+        dir: base.join("locks/a"),
+        base: base.to_path_buf(),
+        digest: String::new(),
+        cell: Default::default(),
+    };
+    let base = tmp.path();
+    symlink_dir(SHARE, base.join("locks")).unwrap();
+    assert!(graph(base).skip_on_share(&base.join("locks/a/uv.lock")));
+    fs::remove_dir(base.join("locks")).unwrap();
+    fs::create_dir(base.join("locks")).unwrap();
+    assert!(!graph(base).skip_on_share(&base.join("locks/a/uv.lock")));
 }

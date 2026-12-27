@@ -2,6 +2,7 @@
 use super::{AubeLock, UvLock, hash_canonical_toml};
 use crate::config::skip_config_on_share;
 use eyre::{Result, bail, eyre};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -110,7 +111,7 @@ impl<T: NativeGraph> GraphRef<T> {
     pub(crate) fn warn_if_missing(&self) {
         if let Some(dir) = self.dir() {
             let path = dir.join(T::GRAPH_FILE);
-            if !skip_config_on_share(&path)
+            if !self.skip_on_share(&path)
                 && let Err(error) = std::fs::metadata(&path)
                 && error.kind() == std::io::ErrorKind::NotFound
             {
@@ -119,6 +120,17 @@ impl<T: NativeGraph> GraphRef<T> {
                     path.display()
                 );
             }
+        }
+    }
+
+    /// Whether safe mode keeps mise from looking at `file` of this graph because it leads to a
+    /// network share. The lockfile was read from its folder, so only a link below that counts.
+    pub(crate) fn skip_on_share(&self, file: &Path) -> bool {
+        match self {
+            Self::Sidecar { base, .. } => {
+                symlink_below(base, file).is_some_and(skip_config_on_share)
+            }
+            Self::Inline { .. } => skip_config_on_share(file),
         }
     }
 
@@ -267,8 +279,12 @@ impl<'de, T: NativeGraph> Deserialize<'de> for GraphRef<T> {
 /// any. Everything below a lockfile's directory comes with the working tree,
 /// so a link there can lead anywhere on the machine.
 pub fn symlink_below<'a>(base: &Path, path: &'a Path) -> Option<&'a Path> {
+    // From the top, so that nothing is looked at through a link.
     path.ancestors()
         .take_while(|p| *p != base && p.starts_with(base))
+        .collect_vec()
+        .into_iter()
+        .rev()
         .find(|p| p.is_symlink())
 }
 
@@ -1166,6 +1182,24 @@ mod tests {
             recorded_sidecar_root(&lockfile, [recorded.as_path(), kept.as_path()]),
             dir.join("mise/locks")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_below_stops_at_the_topmost_link() {
+        // The lower link is only reached through the upper one, which can lead anywhere.
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink("x", outside.join("graph")).unwrap();
+        let base = tmp.path().join("project");
+        std::fs::create_dir_all(&base).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("locks")).unwrap();
+        assert_eq!(
+            symlink_below(&base, &base.join("locks/graph")),
+            Some(base.join("locks").as_path())
+        );
+        assert_eq!(symlink_below(&base, &base), None);
     }
 
     #[cfg(unix)]

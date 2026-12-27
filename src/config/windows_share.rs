@@ -187,10 +187,10 @@ pub(super) fn skip_on_share(path: &Path) -> bool {
     true
 }
 
-/// Whether `path` is global or system config by its spelling, or a folder on the way there. The
-/// user chose where those lead, and finding out by resolving `path` is what must not happen. A
-/// folder deeper in the global config folder can be a checkout, so only what discovery reads
-/// there counts.
+/// Whether `path` is global or system config or a lockfile of it, by its spelling, or a folder on
+/// the way there. The user chose where those lead, and finding out by resolving `path` is what
+/// must not happen. A folder deeper in the global config folder can be a checkout, so only what
+/// discovery reads there counts.
 fn is_spelled_as_global(path: &Path) -> bool {
     if [
         &*env::MISE_GLOBAL_CONFIG_FILE,
@@ -198,7 +198,7 @@ fn is_spelled_as_global(path: &Path) -> bool {
     ]
     .into_iter()
     .flatten()
-    .any(|file| file.starts_with(path))
+    .any(|file| file.starts_with(path) || is_lockfile_beside(path, file))
     {
         return true;
     }
@@ -210,6 +210,15 @@ fn is_spelled_as_global(path: &Path) -> bool {
                     .strip_prefix(global)
                     .is_ok_and(|rest| rest.components().count() == 1 || rest.starts_with("conf.d"))
         })
+}
+
+/// Whether `path` is named like a lockfile (`mise.lock`, `mise.staging.lock`) next to `config`.
+fn is_lockfile_beside(path: &Path, config: &Path) -> bool {
+    path.parent() == config.parent()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("mise.") && name.ends_with(".lock"))
 }
 
 /// What a walk does with an entry, see [`walk_reaches_network_share`].
@@ -297,6 +306,40 @@ mod tests {
         assert!(!names_network_share(Path::new(r"C:\shared\a.toml")));
         assert!(!names_network_share(Path::new(r"\\?\Volume{0-1}\a.toml")));
         assert!(!names_network_share(Path::new("shared/a.toml")));
+    }
+
+    #[test]
+    fn a_lockfile_beside_a_named_global_config_is_global() {
+        let config = Path::new(r"\\server\share\config.toml");
+        for name in ["mise.lock", "mise.local.lock", "mise.staging.lock"] {
+            assert!(is_lockfile_beside(&config.with_file_name(name), config));
+        }
+        for other in [
+            r"\\server\share\mise.toml",
+            r"\\server\share\sub\mise.lock",
+            r"C:\project\mise.lock",
+        ] {
+            assert!(!is_lockfile_beside(Path::new(other), config), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_link_target_with_parent_folders_is_followed_like_windows_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        if symlink_dir(r"\\mise-test.invalid\share", root.join("share")).is_err() {
+            return; // this account may not create symlinks
+        }
+        let spelled = root.to_string_lossy();
+        for (name, target) in [
+            ("absolute", format!(r"{spelled}\real\..\share\x")),
+            ("relative", r"real\..\share\x".to_string()),
+            ("verbatim", format!(r"\\?\{spelled}\real\..\share\x")),
+        ] {
+            symlink_file(target, root.join(name)).unwrap();
+            assert!(leads_to_network_share(&root.join(name)), "{name}");
+        }
     }
 
     #[test]

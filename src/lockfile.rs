@@ -1330,8 +1330,8 @@ impl Lockfile {
                 dir: dir.to_path_buf(),
                 digest: graph.identity(),
                 exists: {
-                    let graph = dir.join(T::GRAPH_FILE);
-                    !skip_config_on_share(&graph) && graph.is_file()
+                    let file = dir.join(T::GRAPH_FILE);
+                    !graph.skip_on_share(&file) && file.is_file()
                 },
             })
         }
