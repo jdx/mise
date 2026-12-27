@@ -61,18 +61,19 @@ Each `[doctor.checks.<name>]` table accepts:
 | Field         | Meaning                                                                                                                                                                                                                                                                                                            |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `run`         | Required. Shell command; exit status 0 passes.                                                                                                                                                                                                                                                                     |
+| `skip_if`     | Shell command that decides whether the check applies. Exit status 0 reports the check as `skipped` without running `run`. See [Skip a check that does not apply](#skip-a-check-that-does-not-apply).                                                                                                               |
 | `description` | The requirement in words. Text output shows the check name when it is missing.                                                                                                                                                                                                                                     |
 | `hint`        | What to do after a failure or error. mise prints it and never runs it.                                                                                                                                                                                                                                             |
-| `timeout`     | A duration such as `500ms` or `5s`. Defaults to `10s`.                                                                                                                                                                                                                                                             |
+| `timeout`     | A duration such as `500ms` or `5s`. Applies to `run` and `skip_if` separately. Defaults to `10s`.                                                                                                                                                                                                                  |
 | `dir`         | Working directory. Defaults to the [config root](/configuration.html#config-root) of the declaring file, and relative paths resolve from it; `~/` and absolute paths are used as given. In global or system config, the directory mise runs in takes the place of the config root.                                 |
 | `shell`       | Program and arguments, including the command flag, such as `"bash -c"` or `"pwsh -Command"`. Defaults to [`unix_default_inline_shell_args`](/configuration/settings.html#unix_default_inline_shell_args) or [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args). |
 | `os`          | An OS or OS/architecture selector, or a list of them, such as `"linux/arm64"` or `["linux", "macos"]`. Omit it to run everywhere.                                                                                                                                                                                  |
-| `depends`     | A check name, or a list of them, that must pass first. If one does not pass, this check is reported as `blocked` and its command does not run.                                                                                                                                                                     |
+| `depends`     | A check name, or a list of them, that must pass first. If one does not pass, this check does not run and is reported as `blocked`, or as `skipped` when the dependency was skipped. See [Depend on another check](#depend-on-another-check).                                                                       |
 
-`run`, `description` and `hint` are rendered as templates with the declaring
+`run`, `skip_if`, `description` and `hint` are rendered as templates with the declaring
 file's context, so <code v-pre>{{ vars.name }}</code>, <code v-pre>{{ env.NAME }}</code> and the other
 [template](/templates.html) values work; use the `quote` filter for paths in
-`run`. `os` accepts the same aliases as tool filters, such as `darwin`, `win`, and
+`run` and `skip_if`. `os` accepts the same aliases as tool filters, such as `darwin`, `win`, and
 `amd64`; an empty list is rejected. `dir` can point outside the project, such as
 a sibling checkout, and is not rendered as a template. A `shell` override follows
 task quoting rules and honors
@@ -106,10 +107,48 @@ hint = "examplectl config set project <name>"
 ```
 
 When `examplectl:auth` fails, `examplectl:project` is `blocked`: it does not
-run and its hint is not shown. A dependency that ends in `fail`, `error`,
-`skipped` (excluded by `os`) or `blocked` blocks its dependents. A `depends`
-entry that names an unknown check, or a cycle between checks, is an error and
-no check runs.
+run and its hint is not shown. A dependency that ends in `fail`, `error` or
+`blocked` blocks its dependents. When no dependency blocks a check but one was
+`skipped`, by `os` or [`skip_if`](#skip-a-check-that-does-not-apply), the check
+is `skipped` too. A `depends` entry that names an unknown check, or a cycle
+between checks, is an error and no check runs.
+
+## Skip a check that does not apply
+
+Use `skip_if` for a check on something optional. If the command exits with
+status 0, mise reports the check as `skipped` and does not run `run`. Here
+`personal_project` is an optional setting:
+
+```toml
+[doctor.checks."examplectl:project"]
+description = "The default project matches personal_project"
+skip_if = "jq -e '.personal_project == null' ~/.config/examplectl.json"
+run = 'test "$(examplectl config get project)" = "$(jq -r .personal_project ~/.config/examplectl.json)"'
+hint = "examplectl config set project <name>"
+
+[doctor.checks."examplectl:services"]
+description = "The API is enabled in personal_project"
+depends = ["examplectl:project"]
+run = "examplectl services list | grep -q example-api"
+hint = "examplectl services enable example-api"
+```
+
+Without `personal_project`, neither check runs and `mise doctor project` exits
+with status 0:
+
+```text
+SKIP examplectl:project: The default project matches personal_project
+  skip_if condition met
+SKIP examplectl:services: The API is enabled in personal_project
+  Skipped: dependency examplectl:project was skipped
+```
+
+`skip_if` runs after the check's `depends` pass, with the same shell, directory
+and environment as `run`. Any other exit status runs the check, including one
+from a command that is missing or could not read its input: in the example, a
+missing `examplectl.json` makes `jq` exit with status 2, so the check runs. A
+`skip_if` that times out, writes too much output, fails to start or is killed by
+a signal makes the check an `error`.
 
 ## What a check sees
 
@@ -127,13 +166,13 @@ key directly under `[doctor]` produces a warning.
 
 Each check ends with one of these statuses:
 
-| Status    | Meaning                                                                                                                                                                            |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pass`    | The command exited with status 0.                                                                                                                                                  |
-| `fail`    | The command exited with another status. A shell that reports a missing command this way also counts as `fail`.                                                                     |
-| `error`   | mise could not run or finish the check: a timeout, too much output, invalid options, a shell that failed to start, or an unavailable project environment.                          |
-| `blocked` | A check named in `depends` did not pass, so the command was not run. `blocked` does not fail the run by itself: a `fail` or `error` dependency does, but a `skipped` one does not. |
-| `skipped` | The check's `os` selection excludes this machine.                                                                                                                                  |
+| Status    | Meaning                                                                                                                                                                                   |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pass`    | The command exited with status 0.                                                                                                                                                         |
+| `fail`    | The command exited with another status. A shell that reports a missing command this way also counts as `fail`.                                                                            |
+| `error`   | mise could not run or finish the check: a timeout, too much output, invalid options, a shell that failed to start, or an unavailable project environment.                                 |
+| `blocked` | A check named in `depends` ended in `fail`, `error` or `blocked`, so the command was not run. `blocked` does not fail the run by itself; the `fail` or `error` dependency behind it does. |
+| `skipped` | The check does not apply: its `os` selection excludes this machine, its `skip_if` command exited with status 0, or a check named in `depends` was skipped.                                |
 
 `mise doctor project` exits with status 1 when any check fails or errors. With
 no checks, or only skipped ones, it exits with status 0.

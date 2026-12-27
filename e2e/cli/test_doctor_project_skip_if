@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+
+# skip_if skips a check that does not apply, and its dependents with it.
+cat >mise.toml <<'TOML'
+[vars]
+setting = "setting"
+
+[doctor.checks.a_setting]
+description = "The optional setting is right"
+skip_if = "test ! -e {{ vars.setting | quote }}"
+run = "touch setting-ran; grep -q right setting"
+hint = "fix the setting"
+
+[doctor.checks.b_dependent]
+depends = ["a_setting"]
+run = "touch dependent-ran"
+
+[doctor.checks.c_transitive]
+depends = "b_dependent"
+skip_if = "touch transitive-ran"
+run = "touch transitive-ran"
+TOML
+assert_succeed "mise doctor project --json > skip-if.json"
+assert "jq -c '[.checks[].status]' skip-if.json" '["skipped","skipped","skipped"]'
+assert "jq -r '.checks[0].message' skip-if.json" "skip_if condition met"
+assert "jq -r '.checks[1].message' skip-if.json" "Skipped: dependency a_setting was skipped"
+assert_fail "test -e setting-ran || test -e dependent-ran || test -e transitive-ran"
+assert_contains "mise doctor project" "SKIP a_setting: The optional setting is right"
+assert_contains "mise doctor project" "0 passed, 0 failed, 3 skipped"
+echo wrong >setting
+assert_fail "mise doctor project --json > skip-if.json"
+assert "jq -c '[.checks[].status]' skip-if.json" '["fail","blocked","blocked"]'
+echo right >setting
+assert_succeed "mise doctor project --json > skip-if.json"
+assert "jq -c '[.checks[].status]' skip-if.json" '["pass","pass","skipped"]'
+
+# A failed dependency outranks a skipped one, whichever is listed first. A check
+# skipped by os skips its dependents like skip_if does.
+cat >mise.toml <<'TOML'
+[doctor.checks.a_fail]
+run = "exit 1"
+
+[doctor.checks.b_os]
+os = "windows"
+run = "true"
+
+[doctor.checks.c_skip_first]
+depends = ["b_os", "a_fail"]
+run = "true"
+
+[doctor.checks.d_fail_first]
+depends = ["a_fail", "b_os"]
+run = "true"
+
+[doctor.checks.e_os_dependent]
+depends = "b_os"
+run = "true"
+TOML
+assert_fail "mise doctor project --json > skip-if.json"
+assert "jq -c '[.checks[].status]' skip-if.json" '["fail","skipped","blocked","blocked","skipped"]'
+
+# A skip_if that gives no answer is an error; any nonzero exit status runs the check.
+cat >mise.toml <<'TOML'
+[doctor.checks.a_empty]
+skip_if = " "
+run = "touch no-answer-ran"
+
+[doctor.checks.b_missing_command]
+skip_if = "mise-doctor-command-does-not-exist"
+run = "true"
+
+[doctor.checks.c_signal]
+skip_if = "kill -9 $$"
+run = "touch no-answer-ran"
+
+[doctor.checks.d_timeout]
+skip_if = "sleep 5"
+run = "touch no-answer-ran"
+timeout = "100ms"
+TOML
+assert_fail "mise doctor project --json > skip-if.json"
+assert "jq -c '[.checks[].status]' skip-if.json" '["error","pass","error","error"]'
+assert_contains "jq -r '.checks[3].message' skip-if.json" "skip_if failed"
+assert_fail "test -e no-answer-ran"

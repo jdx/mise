@@ -740,6 +740,11 @@ impl ConfigFile for MiseToml {
     ) -> eyre::Result<crate::config::doctor::DoctorCheck> {
         let mut check = check.clone();
         check.run = self.parse_template(&check.run)?;
+        check.skip_if = check
+            .skip_if
+            .as_deref()
+            .map(|s| self.parse_template(s))
+            .transpose()?;
         check.description = check
             .description
             .as_deref()

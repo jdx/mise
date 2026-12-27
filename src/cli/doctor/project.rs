@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use eyre::{Result, bail};
+use eyre::{Result, WrapErr, bail};
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use tokio::sync::watch;
@@ -37,7 +37,7 @@ pub(crate) struct Project {
     json: bool,
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     Pass,
@@ -215,13 +215,13 @@ impl Project {
         }
         .await;
         let order = dependency_order(&checks)?;
-        // Each check publishes whether it passed. Every check is admitted at once
+        // Each check publishes its status. Every check is admitted at once
         // and waits for its dependencies without holding anything; only running a
         // command takes one of the `jobs` permits, so a waiting check never keeps a
         // ready one from starting.
         let permits = tokio::sync::Semaphore::new(crate::jobs::normalize(Settings::get().jobs));
         let total = order.len();
-        let outcomes: BTreeMap<String, watch::Sender<Option<bool>>> = order
+        let outcomes: BTreeMap<String, watch::Sender<Option<Status>>> = order
             .iter()
             .map(|name| (name.clone(), watch::channel(None).0))
             .collect();
@@ -253,18 +253,32 @@ impl Project {
                     };
                     // A check excluded by `os` is skipped without waiting on anything.
                     let applies = crate::config::doctor::applies(&check);
+                    // A dependency that did not pass outranks a skipped one, wherever each
+                    // is listed, so keep looking after a skipped one.
                     let mut unmet = None;
                     for dep in check.depends.iter().filter(|_| applies) {
                         let mut rx = outcomes[dep].subscribe();
-                        let passed = rx.wait_for(|v| v.is_some()).await.ok().and_then(|v| *v);
-                        if passed != Some(true) {
-                            unmet = Some(dep.clone());
-                            break;
+                        let status = rx.wait_for(|v| v.is_some()).await.ok().and_then(|v| *v);
+                        match status {
+                            Some(Status::Pass) => {}
+                            Some(Status::Skipped) => {
+                                unmet.get_or_insert((
+                                    Status::Skipped,
+                                    format!("Skipped: dependency {dep} was skipped"),
+                                ));
+                            }
+                            _ => {
+                                unmet = Some((
+                                    Status::Blocked,
+                                    format!("Blocked: dependency {dep} did not pass"),
+                                ));
+                                break;
+                            }
                         }
                     }
-                    if let Some(dep) = unmet {
-                        result.status = Status::Blocked;
-                        result.message = Some(format!("Blocked: dependency {dep} did not pass"));
+                    if let Some((status, message)) = unmet {
+                        result.status = status;
+                        result.message = Some(message);
                     } else if let Some(err) = render_error {
                         result.status = Status::Error;
                         result.message = Some(err);
@@ -280,12 +294,9 @@ impl Project {
                             }
                             .await
                             {
-                                Ok(output) => {
-                                    if !output.status.success() {
-                                        result.status = Status::Fail;
-                                        result.message =
-                                            Some(format!("Command exited with {}", output.status));
-                                    }
+                                Ok((status, message)) => {
+                                    result.status = status;
+                                    result.message = message;
                                 }
                                 Err(err) => {
                                     result.status = Status::Error;
@@ -299,7 +310,7 @@ impl Project {
                             }
                         }
                     }
-                    outcomes[&result.name].send_replace(Some(result.status == Status::Pass));
+                    outcomes[&result.name].send_replace(Some(result.status));
                     result.message = result.message.map(|message| config.redact(&message));
                     result.hint = result.hint.map(|hint| config.redact(&hint));
                     result.description = result
@@ -357,14 +368,49 @@ fn dependency_order(checks: &BTreeMap<String, CheckEntry>) -> Result<Vec<String>
     Ok(order)
 }
 
+/// Run the check's `skip_if`, if it has one, then its `run` unless that says to skip.
 async fn run_check(
     check: &DoctorCheck,
     root: &Path,
     environment: &EnvMap,
-) -> Result<std::process::Output> {
+) -> Result<(Status, Option<String>)> {
     if check.run.trim().is_empty() {
         bail!("Check command must not be empty");
     }
+    if let Some(skip_if) = &check.skip_if {
+        if skip_if.trim().is_empty() {
+            bail!("Check skip_if must not be empty");
+        }
+        let status = run_command(check, skip_if, root, environment)
+            .await
+            .wrap_err("skip_if failed")?
+            .status;
+        if status.success() {
+            return Ok((Status::Skipped, Some("skip_if condition met".into())));
+        }
+        // Like a task's `skip_if`: any exit status is an answer, but a command ended by a
+        // signal gave none.
+        if status.code().is_none() {
+            bail!("skip_if failed: command ended with {status}");
+        }
+    }
+    let status = run_command(check, &check.run, root, environment)
+        .await?
+        .status;
+    if status.success() {
+        Ok((Status::Pass, None))
+    } else {
+        Ok((Status::Fail, Some(format!("Command exited with {status}"))))
+    }
+}
+
+/// Run one of the check's commands with its shell, directory and timeout.
+async fn run_command(
+    check: &DoctorCheck,
+    command: &str,
+    root: &Path,
+    environment: &EnvMap,
+) -> Result<std::process::Output> {
     let timeout = check
         .timeout
         .as_deref()
@@ -386,7 +432,7 @@ async fn run_check(
         bail!("Check shell must not be empty");
     };
     CmdLineRunner::new(program)
-        .cmd_body_args(args, &check.run)
+        .cmd_body_args(args, command)
         .current_dir(
             check
                 .dir
