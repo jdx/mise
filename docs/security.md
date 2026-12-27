@@ -672,7 +672,10 @@ These are skipped without an error, so resolution commands keep working:
   login `~/.netrc` has for the host are not used. Your GitHub token is, as for a
   `github:` tool and from [the same sources](/dev-tools/github-tokens.html), so a
   project can include a file from any repository the token can read. mise keeps
-  the file in its cache, also after you revoke the token.
+  the file in its cache, also after you revoke the token. The tools and versions
+  the file declares appear in mise's output and in `mise.lock`. If other people
+  can see those, such as in the logs of a CI job, use a token that reads no
+  private repositories they should not learn about.
   What these includes declare is restricted like the project's own config, and
   together they may hold 16 MiB.
 
