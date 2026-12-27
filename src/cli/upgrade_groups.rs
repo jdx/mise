@@ -752,8 +752,9 @@ struct Context<'a> {
     /// one this run updates.
     rebase: Option<&'a super::upgrade_pr::RebaseRequest>,
     /// With `--pr-conflicts`, the branches whose pull requests have merge
-    /// conflicts, which are the only ones this run updates.
-    conflicting: Option<BTreeSet<String>>,
+    /// conflicts, and those pull requests' numbers: the only ones this run
+    /// updates.
+    conflicting: Option<BTreeMap<String, u64>>,
     /// Set once the pull request to redo is published.
     rebased: std::rc::Rc<std::cell::Cell<bool>>,
     /// The actions any group here excludes, which no group here updates.
@@ -771,7 +772,7 @@ impl Context<'_> {
             && self
                 .conflicting
                 .as_ref()
-                .is_none_or(|branches| branches.contains(branch))
+                .is_none_or(|branches| branches.contains_key(branch))
     }
 }
 
@@ -871,7 +872,7 @@ async fn run_groups(
         let branches =
             super::upgrade_pr::conflicting(args.base.as_deref(), |b| owner(b).is_some()).await?;
         let owners = branches
-            .iter()
+            .keys()
             .filter_map(|b| owner(b))
             .collect::<BTreeSet<_>>();
         selected.retain(|name| owners.contains(name));
@@ -880,7 +881,7 @@ async fn run_groups(
         } else {
             info!(
                 "redoing the pull requests with merge conflicts: {}",
-                branches.iter().join(", ")
+                branches.keys().join(", ")
             );
         }
         conflicting = Some(branches);
@@ -1578,6 +1579,10 @@ async fn publish_job(
         .map(|rebase| rebase.number);
     // A breaking update split off on a branch of its own waits for review.
     let automerge = ctx.config.automerge(group) && job.branch == group_branch(ctx.config, name);
+    let only = ctx
+        .conflicting
+        .as_ref()
+        .and_then(|branches| branches.get(&job.branch).copied());
     let opts = super::upgrade_pr::PrOptions {
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
@@ -1598,6 +1603,7 @@ async fn publish_job(
         updates,
         group: Some(name.to_string()),
         rebase,
+        only,
         fixup_authors: ctx.config.fixup_authors.clone(),
         // Only the requested pull request answers the request.
         published: match rebase {

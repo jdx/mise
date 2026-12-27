@@ -243,7 +243,7 @@ jobs:
             inputs.push(("branch_prefix", quote(prefix)));
         }
         let ticked = format!("- [x] {REBASE_MARKER}");
-        let branch = default_branch();
+        let branch = quote(&escape_filter(&default_branch()));
         let cron = if self.daily_group.is_empty() {
             WEEKLY
         } else {
@@ -285,7 +285,7 @@ on:
   # Merging one upgrade pull request can leave others with conflicts, which a
   # push to the default branch redoes.
   push:
-    branches: ['{branch}']
+    branches: [{branch}]
   # Someone ticked the rebase box mise commented on an upgrade pull request.
   # A comment starts this even while the pull request has merge conflicts.
   issue_comment:
@@ -295,15 +295,16 @@ permissions: {{}}
 
 concurrency:
   # A comment edit that asks for no rebase gets a group of its own, so it
-  # cannot replace a rebase that is waiting. Nor can a push replace a schedule.
+  # cannot replace a rebase that is waiting. Schedules and pushes share one, so
+  # they never update the same branch at once, and each waits its turn.
   group: >-
-    ${{{{ github.workflow }}}}-${{{{ github.event_name == 'push' && 'push' ||
-    github.event_name != 'issue_comment' && 'schedule' ||
+    ${{{{ github.workflow }}}}-${{{{ github.event_name != 'issue_comment' && 'schedule' ||
     github.event.comment.user.id == github.event.issue.user.id &&
     contains(github.event.comment.body, '{ticked}') &&
     !contains(github.event.changes.body.from, '{ticked}') && github.event.issue.number ||
     github.run_id }}}}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   {name}:
@@ -345,8 +346,20 @@ fn default_branch() -> String {
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .and_then(|name| name.trim().strip_prefix("origin/").map(str::to_string))
-        .filter(|name| !name.is_empty() && !name.contains('\''))
+        .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "main".to_string())
+}
+
+/// `branch` as a workflow's branch filter that matches only it.
+fn escape_filter(branch: &str) -> String {
+    let mut filter = String::new();
+    for c in branch.chars() {
+        if matches!(c, '*' | '?' | '+' | '[' | ']' | '!') {
+            filter.push('\\');
+        }
+        filter.push(c);
+    }
+    filter
 }
 
 /// `text` as a YAML string in single quotes.

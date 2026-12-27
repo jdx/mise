@@ -146,15 +146,16 @@ permissions: {}
 
 concurrency:
   # A comment edit that asks for no rebase gets a group of its own, so it
-  # cannot replace a rebase that is waiting. Nor can a push replace a schedule.
+  # cannot replace a rebase that is waiting. Schedules and pushes share one, so
+  # they never update the same branch at once, and each waits its turn.
   group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'push' && 'push' ||
-    github.event_name != 'issue_comment' && 'schedule' ||
+    ${{ github.workflow }}-${{ github.event_name != 'issue_comment' && 'schedule' ||
     github.event.comment.user.id == github.event.issue.user.id &&
     contains(github.event.comment.body, '- [x] <!-- mise rebase -->') &&
     !contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->') && github.event.issue.number ||
     github.run_id }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   mise-upgrade:

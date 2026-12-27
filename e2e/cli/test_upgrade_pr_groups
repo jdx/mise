@@ -977,12 +977,13 @@ assert_contains "cat ../ahead.out" "left for review"
 rebar_pull=$(grep -o 'updating pull request #[0-9]*' ../ahead.out | grep -o '[0-9]*$')
 assert_contains "cat ../ahead.out" "turned off auto-merge for pull request #$rebar_pull"
 
+PULLS_URL="http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls"
 # Once one pull request merges, --pr-conflicts redoes the open ones it left
 # with merge conflicts, here in a group's dir, and leaves the others alone.
 cat >mise.toml <<'TOML'
 [deps.apart.upgrade]
 files = ["apart.lock"]
-run = 'echo "${APART:-2}" >apart.lock'
+run = 'sh -c "${DURING:-true}" && echo "${APART:-2}" >apart.lock'
 
 [upgrade_prs.groups.apart]
 apart = ["*"]
@@ -1031,3 +1032,16 @@ assert "git -C \"$REMOTE\" rev-parse mise/upgrade-one" "$one_tip"
 assert "grep -c '\"POST\"' \"$API_LOG\"" "$opened"
 assert_empty "git status --porcelain"
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts 2>&1" "no pull request of these upgrade groups has merge conflicts"
+# One that someone closes during the run gets no new commit and no pull request
+# in its place, though the update is newer than the one they closed.
+echo 5 >apart.lock
+git commit -qam "change what apart updates"
+git push -q "$REMOTE" HEAD:main
+apart_pull=$(curl -fsS "$PULLS_URL?state=open&base=main" | jq '.[] | select(.head.ref == "mise/upgrade-apart").number')
+opened=$(grep -c '"POST"' "$API_LOG")
+DURING="curl -fsS -o /dev/null -X PATCH -d '{\"state\": \"closed\"}' $PULLS_URL/$apart_pull" APART=6 \
+  MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts >../closed.out 2>&1
+assert_contains "cat ../closed.out" "pull request #$apart_pull was closed during the run"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-apart" "$apart_tip"
+assert "grep -c '\"POST\"' \"$API_LOG\"" "$opened"
+assert_empty "git status --porcelain"

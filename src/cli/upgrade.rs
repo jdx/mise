@@ -789,6 +789,7 @@ impl Upgrade {
             }
             self.pr_base = Some(request.base.clone());
         }
+        let mut only = None;
         if self.pr_conflicts {
             Settings::get().ensure_experimental("mise upgrade --pr")?;
             let branch = self
@@ -797,7 +798,8 @@ impl Upgrade {
                 .unwrap_or(super::upgrade_pr::DEFAULT_BRANCH);
             let conflicting =
                 super::upgrade_pr::conflicting(self.pr_base.as_deref(), |b| b == branch).await?;
-            if conflicting.is_empty() {
+            only = conflicting.get(branch).copied();
+            if only.is_none() {
                 info!("the pull request of {branch} has no merge conflicts to redo");
                 return Ok(());
             }
@@ -829,6 +831,7 @@ impl Upgrade {
                 unplanned: false,
                 group: None,
                 rebase: request.map(|request| request.number),
+                only,
                 fixup_authors: vec![],
                 published: published.clone(),
                 automerge: false,

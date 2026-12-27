@@ -194,6 +194,9 @@ pub(super) struct PrOptions {
     /// the run replaces commits mise did not make, as long as that pull
     /// request is still the branch's open one.
     pub rebase: Option<u64>,
+    /// With `--pr-conflicts`, the pull request to redo: the run opens no other
+    /// in its place.
+    pub only: Option<u64>,
     /// `[upgrade_prs] fixup_authors`: the author emails whose commits on top
     /// of mise's are fixups, which a run with a new update replaces.
     pub fixup_authors: Vec<String>,
@@ -830,11 +833,12 @@ impl RebaseRequest {
 }
 
 /// The branches that `wanted` accepts whose open pull requests to `base`, or
-/// without one to the current branch, mise opened and have merge conflicts.
+/// without one to the current branch, mise opened and have merge conflicts,
+/// with the pull requests' numbers.
 pub(super) async fn conflicting(
     base: Option<&str>,
     wanted: impl Fn(&str) -> bool,
-) -> Result<BTreeSet<String>> {
+) -> Result<BTreeMap<String, u64>> {
     let root = crate::git::Git::get_root()
         .wrap_err("`mise upgrade --pr-conflicts` runs in a git repository")?;
     let git = GitRepo::new(root, true)?;
@@ -852,10 +856,10 @@ pub(super) async fn conflicting(
             repo.host
         );
     }
-    let mut branches = BTreeSet::new();
+    let mut branches = BTreeMap::new();
     for (number, branch) in repo.open_mise_pulls(&base).await? {
         if wanted(&branch) && repo.has_conflicts(number).await? {
-            branches.insert(branch);
+            branches.insert(branch, number);
         }
     }
     Ok(branches)
@@ -1472,6 +1476,15 @@ where
     // Someone who closes a pull request does not want its updates, so they
     // wait for one that adds something. An open pull request is asked for.
     let open = repo.open_pull(&target.branch, &target.base).await?;
+    if let Some(number) = opts.only
+        && open.as_ref().map(|pull| pull.number) != Some(number)
+    {
+        info!(
+            "pull request #{number} was closed during the run, so nothing was pushed to {}",
+            target.branch
+        );
+        return Ok(None);
+    }
     if opts.rebase.is_none()
         && open.is_none()
         && let Some(pull) = updates
