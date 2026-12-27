@@ -101,6 +101,8 @@ When you resolve a `nix:` tool, mise checks two sources in order:
 
 Run `mise ls-remote nix:jq` to list the versions available on your platform.
 Requesting a version that is not available fails and names what is available.
+nixpkgs keeps older releases of some tools in packages of their own. The error names
+such a package if it has the version, for example `nix:nodejs_22` for `nix:nodejs@22`.
 Set `MISE_NIX_INDEX=nixpkgs` to bypass the hosted catalog and evaluate the
 embedded `nixpkgs` directly; in that mode mise cannot replay a lockfile entry
 recorded from the hosted catalog.
