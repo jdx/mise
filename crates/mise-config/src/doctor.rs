@@ -28,11 +28,14 @@ pub struct DoctorCheck {
     /// Diagnostic command. Exit zero to pass; other exit codes fail.
     #[schemars(length(min = 1))]
     pub run: String,
+    /// Shell command that decides whether the check applies: if it exits 0, the check is reported as skipped and run does not run; any other exit status runs it.
+    #[schemars(length(min = 1))]
+    pub skip_if: Option<String>,
     /// Human-readable requirement checked by the command.
     pub description: Option<String>,
     /// Remediation guidance displayed on failure; never executed.
     pub hint: Option<String>,
-    /// Positive command timeout, such as 5s. Defaults to 10s.
+    /// Positive timeout for run, and separately for skip_if, such as 5s. Defaults to 10s.
     pub timeout: Option<String>,
     /// Working directory. Relative paths resolve from the declaring config's root (the invocation directory for global and system config); a leading ~/ and absolute paths are used as given.
     pub dir: Option<PathBuf>,
@@ -43,7 +46,7 @@ pub struct DoctorCheck {
     #[serde(default, deserialize_with = "deserialize_os")]
     #[schemars(schema_with = "refs::os_filter")]
     pub os: Vec<String>,
-    /// Names of checks that must pass first. If one does not pass, this check is reported as blocked and its command does not run.
+    /// Names of checks that must pass first. If one fails, errors or is blocked, this check is reported as blocked; if one is skipped, this check is skipped too. Its commands do not run in either case.
     #[serde(default, deserialize_with = "crate::de::deserialize_arr")]
     #[schemars(schema_with = "depends_schema")]
     pub depends: Vec<String>,
