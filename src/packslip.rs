@@ -1319,6 +1319,11 @@ async fn fetch_mirrored_skill(
         .into_iter()
         .filter(|skill_file| skill_file.path.split('/').all(file::is_plain_file_name))
         .collect();
+    // On Windows, writing `a:b` adds a hidden stream to the file `a`, which
+    // `check` would not see.
+    if files.iter().any(|skill_file| skill_file.path.contains(':')) {
+        bail!("it names a file with a colon");
+    }
     let paths: Vec<&str> = files
         .iter()
         .map(|skill_file| skill_file.path.as_str())
@@ -3776,9 +3781,15 @@ mod tests {
             .map(|path| serde_json::json!({"path": path, "content": BASE64_STANDARD.encode("skill")}))
             .collect();
         let scattered = serde_json::json!({ "files": scattered }).to_string();
+        let streams: Vec<_> = ["SKILL.md", "SKILL.md:hidden"]
+            .iter()
+            .map(|path| serde_json::json!({"path": path, "content": BASE64_STANDARD.encode("skill")}))
+            .collect();
+        let streams = serde_json::json!({ "files": streams }).to_string();
         let mut asked = vec![];
         for (dir, status, body) in [
             ("skills/scattered", 200, scattered.as_str()),
+            ("skills/streams", 200, streams.as_str()),
             ("skills/s", 200, bundle.as_str()),
             ("skills/refused", 404, "No skill bundle: too-large"),
             ("skills/down", 503, ""),
@@ -3807,7 +3818,7 @@ mod tests {
                 mockito::Matcher::Regex("^/(api/github/)?repos/o/r/contents/".into()),
             )
             .with_body(r#"[{"name":"README.md","type":"file"}]"#)
-            .expect(9)
+            .expect(10)
             .create_async()
             .await;
         let root = tempfile::tempdir().unwrap();
@@ -3844,6 +3855,7 @@ mod tests {
             "skills/down",
             "skills/garbled",
             "skills/scattered",
+            "skills/streams",
         ] {
             from_github(fetch(dir, Some(&wanted)).await);
         }
