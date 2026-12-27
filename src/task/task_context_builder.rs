@@ -339,10 +339,9 @@ impl TaskContextBuilder {
             return Ok(None);
         };
         let dir = task.dir(config).await?;
-        let runs_here = dir == config.project_root
-            && dir
-                .as_deref()
-                .is_some_and(mise_util::git::in_linked_worktree);
+        let runs_here = dir.as_deref().is_some_and(|dir| {
+            Self::runs_here(config, dir) && mise_util::git::in_linked_worktree(dir)
+        });
         if runs_here {
             return Ok(None);
         }
@@ -481,19 +480,23 @@ impl TaskContextBuilder {
         Ok(Self::environment_dir(config, task))
     }
 
-    /// Whether a monorepo task runs in the current project's root, so that its env is the
-    /// current project's rather than its own config's.
+    /// The active config covers both the project root and the invocation directory,
+    /// which can be a subdirectory without its own config for `dir = "{{ cwd }}"`.
+    fn runs_here(config: &Config, dir: &Path) -> bool {
+        config.project_root.as_deref() == Some(dir) || crate::dirs::CWD.as_deref() == Some(dir)
+    }
+
     async fn takes_current_env(config: &Arc<Config>, task: &Task) -> Result<bool> {
-        let task_runs_in_cwd = task
+        let runs_here = task
             .dir(config)
             .await?
-            .and_then(|dir| config.project_root.as_ref().map(|pr| dir == *pr))
-            .unwrap_or(false);
+            .as_deref()
+            .is_some_and(|dir| Self::runs_here(config, dir));
         // In a linked worktree nested inside its main checkout, the current config leaves out
         // that checkout's daemons. A task that runs in the main checkout still uses them, and
         // one that runs elsewhere takes its daemons from there, so neither can take its env
         // from the current config.
-        Ok(task_runs_in_cwd && Self::main_checkout_root(config, task).await?.is_none())
+        Ok(runs_here && Self::main_checkout_root(config, task).await?.is_none())
     }
 
     async fn parse_hierarchy(task: &Task, dir: &Path) -> Result<crate::config::ConfigMap> {
