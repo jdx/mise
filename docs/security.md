@@ -665,12 +665,29 @@ These are skipped without an error, so resolution commands keep working:
   repository cannot exempt a release from the
   [`packslip.stampers`](/configuration/settings.html#packslip.stampers) you
   require. This applies to a tool named on the command line too.
-- `include` entries in project config, local and remote, so the tools and other
-  config they declare are missing. `mise lock` then prunes no tool or version
+- Project [`include`](/configuration.html#include) entries, except the two kinds
+  that are safe to read: a file that resolves inside the project or its git
+  checkout, and a `git::https://github.com/…` file pinned to a full commit SHA.
+  mise fetches the second over HTTPS and not with git, so your SSH agent and the
+  login `~/.netrc` has for the host are not used. Your GitHub token is, as for a
+  `github:` tool and from [the same sources](/dev-tools/github-tokens.html), so a
+  project can include a file from any repository the token can read. mise keeps
+  the file in its cache, also after you revoke the token. The tools and versions
+  the file declares appear in mise's output and in `mise.lock`. If other people
+  can see those, such as in the logs of a CI job, use a token that reads no
+  private repositories they should not learn about.
+  What these includes declare is restricted like the project's own config, and
+  together they may hold 16 MiB.
+
+  Branches, tags, other hosts, `ssh://`, `oci::`, `zip::`, templates, and paths
+  or links that leave the project are skipped. So is an allowed file that is
+  missing or cannot be read or fetched, with a warning. The tools and other config a
+  skipped include declares are missing. `mise lock` then prunes no tool or version
   from `mise.lock` as unused, and `mise prune` removes no tool, since the include
-  may still need them. `mise lock --bump` does not update tools that only an
-  include declares. A tool the project's own config requests still updates, which
-  can replace its old locked version.
+  may still need them. `mise lock --bump` does not update tools that only a
+  skipped include declares. A tool the project's own config requests still
+  updates, which can replace its old locked version.
+
 - Remote `task_config.includes` (`git::…`, `oci::…`, `zip::…`) in project config
   (not fetched; those tasks are not listed). Remote task files
   (`file = "https://…"`, `git::…`) in project config are listed from their TOML

@@ -373,13 +373,23 @@ pub(crate) fn safe_mode_outside_project(
     config: &Path,
     config_files: &ConfigMap,
 ) -> bool {
+    resolve_in_safe_mode(path, config, config_files).is_none()
+}
+
+/// `path` with its links resolved, or `None` when [`safe_mode_outside_project`]. A caller
+/// that reads the file reads the result, so a link that changes after the check cannot lead
+/// it elsewhere.
+pub(crate) fn resolve_in_safe_mode(
+    path: &Path,
+    config: &Path,
+    config_files: &ConfigMap,
+) -> Option<PathBuf> {
     let root = config_file::config_root::config_root(config);
-    let Some(bounds) = safe_mode_task_include_bounds(&root, is_global_config(config), config_files)
-    else {
-        return false;
-    };
+    let bounds = safe_mode_task_include_bounds(&root, is_global_config(config), config_files);
     let resolved = file::desymlink_path(path);
-    !bounds.iter().any(|bound| resolved.starts_with(bound))
+    bounds
+        .is_none_or(|bounds| bounds.iter().any(|bound| resolved.starts_with(bound)))
+        .then_some(resolved)
 }
 
 /// The resolved directory that bounds the task includes of the config whose root is `dir`
