@@ -50,7 +50,7 @@ pub(crate) mod provenance;
 mod rebuild;
 mod remote_include;
 pub use remote_include::apply as apply_includes;
-pub(crate) use remote_include::exists_now as include_exists_now;
+pub(crate) use remote_include::is_readable_now as include_is_readable_now;
 pub mod schema;
 pub mod settings;
 mod tasks;
@@ -822,11 +822,11 @@ impl Config {
             })
     }
 
-    /// The includes that safe mode skipped as missing.
-    pub(crate) fn missing_includes(&self) -> Vec<PathBuf> {
+    /// The includes that safe mode skipped because they are missing or cannot be read.
+    pub(crate) fn unreadable_includes(&self) -> Vec<PathBuf> {
         self.config_files
             .values()
-            .flat_map(|cf| remote_include::missing_in_safe_mode(cf.as_ref()))
+            .flat_map(|cf| remote_include::unreadable_in_safe_mode(cf.as_ref()))
             .collect()
     }
 

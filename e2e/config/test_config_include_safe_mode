@@ -247,11 +247,15 @@ assert_not_contains "MISE_SAFE=1 mise config 2>&1" "s3cr3t"
 assert_directory_exists "$installs/1.0.0"
 assert "jq -r '.entries | keys[]' $MISE_STATE_DIR/tool-purgatory.json" "kept"
 
-echo "=== hook-env notices a missing include that is created ==="
+echo "=== hook-env notices when a skipped include can be read ==="
 ln -s later.toml tools/link.toml
 ln -s link.toml tools/chain.toml
-# The include, how it appears and MISE_ENV_CACHE.
+echo "[tools]" >tools/locked.toml
+chmod 000 tools/locked.toml
+# The include, how it becomes readable and MISE_ENV_CACHE.
 while IFS='|' read -r name create cache; do
+  # root reads the file whatever its mode
+  [[ $name == locked && $(id -u) == 0 ]] && continue
   include "\"tools/$name.toml\""
   rm -f tools/later.toml
   ln -sfn later.toml tools/link.toml
@@ -273,6 +277,7 @@ link|echo "[tools]" >tools/later.toml|1
 chain|echo "[tools]" >tools/later.toml|0
 link|echo "[tools]" >tools/other.toml; ln -sfn other.toml tools/link.toml|0
 chain|echo "[tools]" >tools/other.toml; ln -sfn other.toml tools/link.toml|0
+locked|chmod 644 tools/locked.toml|0
 CASES
 
 echo "=== what an include declares is restricted like the project's own config ==="
