@@ -69,8 +69,13 @@ assert_contains "mise lock $platforms 2>&1" "nix:split@1.0 is not available for 
 assert "grep -c '^nix_record = ' mise.lock" "2"
 assert "grep -cE '^ +\"linux-arm64(-musl)?\",$' mise.lock" "2"
 request absent 3.0
-assert_contains "mise lock $platforms 2>&1" "nix:absent@3.0 is not available for linux-arm64: pinned nixpkgs does not provide it there"
-assert "grep -c '^nix_record = ' mise.lock" "2"
+if [[ $MISE_PLATFORM == linux-arm64* ]]; then
+  # The host itself must be able to resolve the tool.
+  assert_fail_contains "mise lock $platforms" "failed to resolve nix:absent@3.0"
+else
+  assert_contains "mise lock $platforms 2>&1" "nix:absent@3.0 is not available for linux-arm64: pinned nixpkgs does not provide it there"
+  assert "grep -c '^nix_record = ' mise.lock" "2"
+fi
 
 # A version that no platform has is still an error.
 request split 9.9
