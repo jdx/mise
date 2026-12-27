@@ -3,6 +3,7 @@ use crate::file;
 use crate::file::display_path;
 use eyre::{Context, Result, bail, eyre};
 use itertools::Itertools;
+use mise_util::git::{has_dot_git, may_be_sparse_checkout, repository_is_off_limits};
 use path_absolutize::Absolutize;
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
@@ -192,18 +193,26 @@ fn expand_config_roots_inner(
 }
 
 /// The files under `dir` that Git's sparse checkout left out, relative to it.
-/// Empty outside a sparse checkout. Also empty when safe mode keeps git from looking, as the
-/// repository leads to a network share; that is recorded (see
+/// Empty outside a sparse checkout. Also empty when safe mode keeps git from looking: on Windows
+/// it runs no git in a checkout, as the repository or its config can name a network share. In what
+/// may be a sparse checkout that is recorded (see
 /// [`super::safe_mode_skipped_source`]), since what was left out is then unknown.
 pub(crate) fn sparse_checkout_skipped_files(dir: &Path) -> Vec<PathBuf> {
-    if !dir.ancestors().any(mise_util::git::has_dot_git) {
+    if !dir.ancestors().any(has_dot_git) {
         return vec![];
     }
-    if mise_util::git::repository_is_off_limits(dir) {
-        let what = format!(
-            "the git repository of {}, which leads to a network share",
-            display_path(dir)
-        );
+    let not_run = if repository_is_off_limits(dir) {
+        Some("leads to a network share")
+    } else if avoids_network_shares() {
+        if !may_be_sparse_checkout(dir) {
+            return vec![];
+        }
+        Some("may be a sparse checkout")
+    } else {
+        None
+    };
+    if let Some(why) = not_run {
+        let what = format!("the git repository of {}, which {why}", display_path(dir));
         warn_once!("not running git: safe mode (MISE_SAFE=1) skipped {what}");
         record_safe_mode_skip(|| what);
         return vec![];
@@ -586,6 +595,47 @@ pub(super) fn has_config_file_with_filenames(dir: &Path, filenames: &[String]) -
     })
 }
 
+/// Which ignore files [`discover_monorepo_subdirs`] can respect: `.gitignore` and `.ignore`, and
+/// `.git/info/exclude`. In safe mode not a kind of which one file leads to a network share.
+/// `ignore` reads those of every folder it comes to, also of one it then leaves out, and of the
+/// folders above `root`, and cannot be told to leave one out.
+fn readable_ignore_files(root: &Path, max_depth: usize) -> (bool, bool) {
+    if !avoids_network_shares() {
+        return (true, true);
+    }
+    let is_hidden = |path: &Path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+    };
+    // Each folder the walk comes to: it does not go into links or below a hidden folder.
+    let folders = WalkDir::new(root)
+        .max_depth(max_depth)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.file_type().is_dir()
+                && (entry.depth() < 2 || !entry.path().parent().is_some_and(is_hidden))
+        })
+        .flatten()
+        .map(walkdir::DirEntry::into_path);
+    let (mut ignore, mut exclude) = (true, true);
+    for dir in root
+        .ancestors()
+        .skip(1)
+        .map(Path::to_path_buf)
+        .chain(folders)
+    {
+        ignore &= ![".gitignore", ".ignore"]
+            .iter()
+            .any(|name| skip_config_on_share(&dir.join(name)));
+        exclude &= !(skip_config_on_share(&dir.join(".git/info/exclude"))
+            || has_dot_git(&dir) && repository_is_off_limits(&dir));
+        if !ignore {
+            break;
+        }
+    }
+    (ignore, exclude)
+}
+
 pub(super) fn discover_monorepo_subdirs(
     root: &Path,
     config_roots: Option<&Vec<String>>,
@@ -631,15 +681,18 @@ pub(super) fn discover_monorepo_subdirs(
             .collect()
     };
 
-    if respect_gitignore {
+    let (read_ignore_files, read_git_exclude) = match respect_gitignore {
+        true => readable_ignore_files(root, max_depth),
+        false => (false, false),
+    };
+    if read_ignore_files {
         // Use the `ignore` crate which respects .gitignore files
         let walker = ignore::WalkBuilder::new(root)
             .max_depth(Some(max_depth))
             .hidden(true) // Skip hidden files/dirs
             .git_ignore(true) // Respect .gitignore
             .git_global(true) // Respect global .gitignore
-            // Respect .git/info/exclude, unless safe mode must not look there
-            .git_exclude(!mise_util::git::repository_is_off_limits(root))
+            .git_exclude(read_git_exclude) // Respect .git/info/exclude
             .require_git(false) // Don't require a git repo
             .build();
 

@@ -2,7 +2,7 @@
 
 use super::render::tera_template_has_usage_ref;
 use super::{Task, task_fetcher, task_source_checker, task_source_gitignore, workspace};
-use crate::config::Config;
+use crate::config::{Config, desymlink_project_root};
 use crate::file;
 use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
@@ -59,7 +59,7 @@ impl Task {
             upstream_project_roots(graph, &project_ids).map_err(|err| format!("{err:#}"))?;
         Ok(roots
             .iter()
-            .map(|root| file::desymlink_path(&workspace_root.join(root)))
+            .map(|root| desymlink_project_root(&workspace_root.join(root)))
             .collect())
     }
 

@@ -27,7 +27,7 @@ use super::monorepo::{
     dir_is_in_enclosing_monorepo, enclosing_monorepo_roots, expand_monorepo_path_alias,
     find_monorepo_config,
 };
-use super::{Config, ConfigMap, config_file, configs_at_root};
+use super::{Config, ConfigMap, config_file, configs_at_root, desymlink_project_root};
 use definitions::{
     CascadedTaskConfig, ResolvedTaskConfig, ResolvedTaskEnvironment, ResolvedTaskInputs,
     TaskConfigEntries, TaskDefinitions, apply_task_config_cache_default, apply_task_config_inputs,
@@ -480,7 +480,7 @@ impl Config {
                     let mut project_ids_by_root = BTreeMap::new();
                     for project in graph.projects() {
                         project_ids_by_root
-                            .entry(file::desymlink_path(&monorepo_root.join(&project.root)))
+                            .entry(desymlink_project_root(&monorepo_root.join(&project.root)))
                             .or_insert_with(BTreeSet::new)
                             .insert(project.id.clone());
                     }

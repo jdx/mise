@@ -1177,6 +1177,214 @@ fn is_there(path: &Path) -> bool {
     }
 }
 
+/// The git directory that `dotgit` is, or names. The caller has to check both before looking at
+/// them.
+fn gitdir_of(dotgit: PathBuf) -> Option<PathBuf> {
+    if dotgit.is_dir() {
+        Some(dotgit)
+    } else {
+        gitdir_pointer(&dotgit)
+    }
+}
+
+/// Whether the repository of `dir` may be a sparse checkout, from its own config files and
+/// without running git: they turn it on, include another file that could, or cannot be read. The
+/// user's own config can turn it on too, so without a setting there, this goes by whether the index
+/// says that a file was left out. Git looks at any path the
+/// repository's config names, so this answers for one nobody has reviewed. The caller has to rule
+/// out [`repository_is_off_limits`].
+pub fn may_be_sparse_checkout(dir: &Path) -> bool {
+    // `git -c` and its callers pass settings to git this way, which win over any config file.
+    let env_config = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+    may_be_sparse_checkout_with(dir, env_config)
+}
+
+/// [`may_be_sparse_checkout`], where `env_config` says that the environment has git config, so
+/// that the repository's cannot rule it out.
+fn may_be_sparse_checkout_with(dir: &Path, env_config: bool) -> bool {
+    let Some(root) = dir.ancestors().find(|dir| has_dot_git(dir)) else {
+        return false;
+    };
+    let Some(gitdir) = gitdir_of(root.join(".git")) else {
+        return false;
+    };
+    let common = read_pointer_file(&gitdir.join("commondir"))
+        .map_or_else(|| gitdir.clone(), |common| gitdir.join(common.trim()));
+    let shared = SparseSetting::read(&common.join("config"));
+    let own = SparseSetting::read(&gitdir.join("config.worktree"));
+    let settings = [
+        shared.sparse.filter(|sparse| *sparse || !env_config),
+        // Without the extension git does not read this file, so it turns nothing off.
+        own.sparse
+            .filter(|sparse| *sparse || shared.worktree_config && !env_config),
+    ];
+    if settings == [None, None] {
+        return index_may_leave_out_files(root, &gitdir, shared.object_hash);
+    }
+    settings.contains(&Some(true))
+}
+
+/// Whether the index in `gitdir` marks a file as left out of the checkout `root` that is not there,
+/// or cannot be read. `hash` is the one the repository names its objects by.
+fn index_may_leave_out_files(root: &Path, gitdir: &Path, hash: gix::hash::Kind) -> bool {
+    use gix::index::{File, entry::Flags};
+    use std::io::Read;
+    /// Longer than the index of a repository with millions of files.
+    const INDEX_LIMIT: u64 = 1024 * 1024 * 1024;
+    // The entries of a split index are in another file, which these name. A folder that cannot be
+    // listed may hold one, unless it is not there.
+    let is_not_split = |entry: std::io::Result<std::fs::DirEntry>| {
+        entry.is_ok_and(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sharedindex.")
+        })
+    };
+    match std::fs::read_dir(gitdir) {
+        Ok(mut entries) => {
+            if !entries.all(is_not_split) {
+                return true;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    let path = gitdir.join("index");
+    if off_limits(&path) {
+        return true;
+    }
+    if !is_there(&path) {
+        return false;
+    }
+    let Ok(mut file) = crate::file::open_regular_file(&path) else {
+        return true;
+    };
+    let mut header = [0; 8];
+    if file.read_exact(&mut header).is_err() {
+        return true;
+    }
+    // The usual version, which cannot mark a file as left out.
+    if &header == b"DIRC\0\0\0\x02" {
+        return false;
+    }
+    if file.metadata().is_ok_and(|meta| meta.len() > INDEX_LIMIT) {
+        return true;
+    }
+    let Ok(index) = File::at(path, hash, false, Default::default()) else {
+        return true;
+    };
+    index.entries().iter().any(|entry| {
+        // A sparse index has one entry for a folder of which every file is left out. The folder can
+        // be there all the same, with files that git does not track.
+        entry.flags.contains(Flags::SKIP_WORKTREE)
+            && (entry.mode.is_sparse()
+                // One marked by hand can still be there.
+                || gix::path::from_bstr(entry.path(&index)).map_or(true, |path| {
+                    let file = root.join(path);
+                    off_limits(&file) || !is_there(&file)
+                }))
+    })
+}
+
+/// What one config file of a repository says about [`may_be_sparse_checkout`].
+struct SparseSetting {
+    /// `None` when it says nothing about it.
+    sparse: Option<bool>,
+    /// Whether it makes git read `config.worktree` too.
+    worktree_config: bool,
+    /// What the repository names its objects by, and so how its index is written.
+    object_hash: gix::hash::Kind,
+}
+
+impl Default for SparseSetting {
+    fn default() -> Self {
+        Self {
+            sparse: None,
+            worktree_config: false,
+            object_hash: gix::hash::Kind::Sha1,
+        }
+    }
+}
+
+impl SparseSetting {
+    fn read(path: &Path) -> Self {
+        use std::io::Read;
+        /// Far longer than any repository's config.
+        const CONFIG_LIMIT: u64 = 1024 * 1024;
+        let unknown = Self {
+            sparse: Some(true),
+            ..Default::default()
+        };
+        if off_limits(path) {
+            return unknown;
+        }
+        if !is_there(path) {
+            return Self::default();
+        }
+        let mut contents = String::new();
+        let Ok(file) = crate::file::open_regular_file(path) else {
+            return unknown;
+        };
+        match file.take(CONFIG_LIMIT + 1).read_to_string(&mut contents) {
+            Ok(length) if length as u64 <= CONFIG_LIMIT => {}
+            _ => return unknown,
+        }
+        let Ok(config) = gix::config::File::try_from(contents.as_str()) else {
+            return unknown;
+        };
+        let mut setting = Self::default();
+        for section in config.sections() {
+            let name = section.header().name().to_string();
+            let is_on = |key: &str| {
+                section.contains_value_name(key).then(|| {
+                    section
+                        .value(key)
+                        .is_none_or(|value| !is_git_false(&value.to_string()))
+                })
+            };
+            if name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeIf") {
+                return unknown;
+            }
+            // `[core "x"]` is another setting.
+            if section.header().subsection_name().is_some() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("core")
+                && let Some(on) = is_on("sparseCheckout")
+            {
+                if on {
+                    return unknown;
+                }
+                setting.sparse = Some(false);
+            }
+            if name.eq_ignore_ascii_case("extensions") {
+                if let Some(on) = is_on("worktreeConfig") {
+                    setting.worktree_config = on;
+                }
+                if let Some(format) = section.value("objectFormat") {
+                    // Git does not work in a repository with a format it does not know.
+                    let Ok(hash) = format.to_string().parse() else {
+                        return unknown;
+                    };
+                    setting.object_hash = hash;
+                }
+            }
+        }
+        setting
+    }
+}
+
+/// Whether git reads the config value as false.
+fn is_git_false(value: &str) -> bool {
+    value.is_empty()
+        || ["false", "no", "off", "0"]
+            .iter()
+            .any(|no| value.eq_ignore_ascii_case(no))
+}
+
 /// If `path` is inside a linked git worktree, returns the equivalent path in
 /// the repository's main checkout, e.g. `/repo-wt/sub/mise.toml` →
 /// `/repo/sub/mise.toml`. Returns None for paths in a main checkout, outside
@@ -1220,7 +1428,7 @@ pub fn main_checkout_equivalent(path: &Path) -> Option<PathBuf> {
                 // as the global config or a project trusted earlier. A path
                 // that does not exist in the main checkout still maps; the
                 // caller refuses it on its own.
-                if equiv.canonicalize().is_ok_and(|real| real != equiv) {
+                if off_limits(&equiv) || equiv.canonicalize().is_ok_and(|real| real != equiv) {
                     return None;
                 }
                 return (equiv != path).then_some(equiv);
@@ -1393,7 +1601,14 @@ fn worktree_common_dir(gitdir: &Path) -> Option<PathBuf> {
     // `HEAD` marks a git common dir, present both in an ordinary `.git` and at
     // the top of a bare repository. Requiring it stops an arbitrary existing
     // directory from passing as the repository a worktree belongs to.
-    common.join("HEAD").is_file().then_some(common)
+    has_head(&common).then_some(common)
+}
+
+/// Whether `dir` holds a `HEAD` file, as a git dir does. Not when that must not be looked at (see
+/// [`set_off_limits`]).
+fn has_head(dir: &Path) -> bool {
+    let head = dir.join("HEAD");
+    !off_limits(&head) && head.is_file()
 }
 
 /// Whether a `.git` file names a submodule's git dir.
@@ -1418,7 +1633,7 @@ fn is_submodule_gitdir(dotgit_file: &Path) -> bool {
     // the container `.git/modules` and wrongly conclude this is not a submodule.
     let mut dir = gitdir.as_path();
     while let Some(parent) = dir.parent() {
-        if dir.file_name() == Some(OsStr::new("modules")) && parent.join("HEAD").is_file() {
+        if dir.file_name() == Some(OsStr::new("modules")) && has_head(parent) {
             return true;
         }
         dir = parent;
@@ -1621,7 +1836,7 @@ pub fn repository_path(path: &Path) -> Option<RepositoryPath> {
                 .entry(root.to_path_buf())
                 .or_insert_with(|| {
                     let common = dotgit.canonicalize().ok()?;
-                    common.join("HEAD").is_file().then_some(common)
+                    has_head(&common).then_some(common)
                 })
                 .clone()
         } else if meta.is_file() {

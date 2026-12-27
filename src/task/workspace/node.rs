@@ -7,6 +7,8 @@ use mise_util::yaml::{self, Value};
 use serde::Deserialize;
 
 use crate::config::config_file::diagnostic;
+use crate::config::{avoids_network_shares, skip_config_on_share, skip_workspace_glob_on_share};
+use crate::task::task_source_checker::expand_glob_braces;
 
 use super::{
     ProjectId, WorkspaceDiscoveryContext, WorkspaceProject, WorkspaceProjectGraph,
@@ -109,6 +111,9 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
                 workspace_root.display()
             )
         })?;
+        if members_lead_to_share(workspace_root, context) {
+            return Ok(Vec::new());
+        }
         let turbo = read_turbo_json(workspace_root, context)?;
         let mut roots = aube::embed::discover_workspace_packages(
             &canonical_root,
@@ -488,6 +493,9 @@ pub fn workspace_member_manifests(workspace_root: &Path) -> Vec<PathBuf> {
         .iter()
         .any(|name| context.is_file(&workspace_root.join(name)))
     {
+        return Vec::new();
+    }
+    if members_lead_to_share(workspace_root, &context) {
         return Vec::new();
     }
     let Ok(canonical_root) = context.canonicalize(workspace_root) else {
@@ -892,6 +900,74 @@ fn read_turbo_json(
             Ok(None)
         }
     }
+}
+
+/// Whether safe mode must keep aube from discovering the members, as one of the files it reads at
+/// the root or the way to a member leads to a network share. aube follows every link it comes to,
+/// so no member is known then. This warns about what leads there.
+fn members_lead_to_share(workspace_root: &Path, context: &WorkspaceDiscoveryContext) -> bool {
+    if !avoids_network_shares() {
+        return false;
+    }
+    let manifests = [AUBE_WORKSPACE, PNPM_WORKSPACE, PACKAGE_JSON]
+        .into_iter()
+        .chain(aube::embed::host().workspace_yaml)
+        .map(|name| workspace_root.join(name))
+        .collect::<BTreeSet<_>>();
+    // Each of them is asked, for its warning.
+    let linked = manifests
+        .iter()
+        .filter(|path| skip_config_on_share(path))
+        .count();
+    if linked > 0 {
+        return true;
+    }
+    // From every file, whichever one aube uses.
+    let mut patterns = Vec::new();
+    for path in manifests.iter().filter(|path| context.is_file(path)) {
+        let Ok(contents) = context.read_to_string(path) else {
+            continue;
+        };
+        if path.ends_with(PACKAGE_JSON) {
+            if let Ok(manifest) = PackageJson::parse(path, contents.to_string())
+                && let Some(workspaces) = &manifest.workspaces
+            {
+                patterns.extend_from_slice(workspaces.patterns());
+            }
+            continue;
+        }
+        if contents.trim().is_empty() {
+            continue;
+        }
+        match yaml::from_str::<Value>(&contents) {
+            Ok(workspace) => {
+                if let Some(packages) = workspace.get("packages").and_then(Value::as_sequence) {
+                    patterns.extend(packages.iter().filter_map(|p| p.as_str().map(String::from)));
+                }
+            }
+            // aube has a parser of its own, which may read it.
+            Err(_) => {
+                warn!(
+                    "ignoring the Node workspace: cannot read {}",
+                    path.display()
+                );
+                return true;
+            }
+        }
+    }
+    patterns
+        .iter()
+        .filter(|pattern| !pattern.starts_with('!'))
+        .any(|pattern| match expand_glob_braces(pattern) {
+            Ok(patterns) => patterns.iter().any(|pattern| {
+                skip_workspace_glob_on_share(workspace_root, &format!("{pattern}/{PACKAGE_JSON}"))
+            }),
+            // aube may still find a meaning, and a way to a share, in it.
+            Err(error) => {
+                warn!("ignoring the Node workspace: cannot check {pattern:?}: {error:#}");
+                true
+            }
+        })
 }
 
 /// The root file whose name must stand in for aube's discovery error, when that error may
