@@ -267,6 +267,31 @@ pub(super) async fn evaluate(
     from_tool(tool, platform, version, url)
 }
 
+/// The version that the pinned nixpkgs has on `platform`, if `error` is that it lacks
+/// `version` there while another platform has it.
+///
+/// One revision can give a package another version string per platform, such as openjdk
+/// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. If no platform has `version`, it is from
+/// another revision instead. While the hosted index can't be reached, it may have `version`.
+pub(in super::super) async fn other_version(
+    error: &eyre::Report,
+    name: &str,
+    platform: &str,
+    version: &str,
+) -> Option<String> {
+    if !error.is::<Refused>() || error.is::<hosted::Unavailable>() {
+        return None;
+    }
+    let (platform, _) = target(name, platform).ok()?;
+    let provided = evaluate(name, platform, None, None).await.ok()?;
+    for other in ["linux-x64", "macos-arm64"] {
+        if other != platform && evaluate(name, other, Some(version), None).await.is_ok() {
+            return Some(provided.version().to_owned());
+        }
+    }
+    None
+}
+
 fn from_tool(
     tool: Arc<Tool>,
     platform: &'static str,

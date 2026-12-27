@@ -213,10 +213,24 @@ impl Backend for NixBackend {
         tv: &ToolVersion,
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
-        Ok(self
-            .fetch(&target.to_key(), &tv.version, None)
-            .await?
-            .lock())
+        let platform = target.to_key();
+        let output = self.fetch(&platform, &tv.version, None).await;
+        #[cfg(nix_store)]
+        if let Err(error) = &output
+            && let Some(provided) =
+                catalog::other_version(error, &self.tool_name(), &platform, &tv.version).await
+        {
+            // Lock the platforms that have this version, instead of none.
+            let message = format!(
+                "nix:{name}@{} is not available for {platform}: pinned nixpkgs provides \
+                 nix:{name}@{provided} there",
+                tv.version,
+                name = self.tool_name(),
+            );
+            warn_once!("{message}");
+            return Err(crate::errors::Error::UnsupportedTarget(message).into());
+        }
+        Ok(output?.lock())
     }
 
     fn locked_entry_error(

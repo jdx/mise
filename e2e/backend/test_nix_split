@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# One nixpkgs revision can give a package another version string per platform, such as
+# openjdk 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. A lock entry covers the platforms with its version.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1 MISE_NIX_INDEX=nixpkgs
+# The default outside the e2e tests.
+export MISE_LOCKFILE_MODE=generate
+# The sandbox name is part of the path, which must be short on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+
+# A local nixpkgs whose package has version $1 on Linux and $2 on macOS.
+nixpkgs() {
+  MISE_NIXPKGS_NAR="$PWD/source-$1-$2.nar"
+  MISE_NIXPKGS_NAR_HASH="$(python3 - "$MISE_NIXPKGS_NAR" "$1" "$2" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+path, linux, macos = sys.argv[1:]
+module = f"""{{ system, ... }}: {{
+  sample = derivation {{
+    name = "sample"; inherit system;
+    builder = "/unused";
+    outputs = [ "out" "bin" ];
+  }} // {{
+    version = if system == "x86_64-linux" then "{linux}" else "{macos}";
+    meta.mainProgram = "sample";
+  }};
+}}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(path).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+  )"
+  export MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH
+}
+
+# The locked record of the platform $1.
+section() {
+  awk -v platform="platforms.$1\"" '/^\[/ { on = index($0, platform) } on && NF' "${2:-mise.lock}"
+}
+export -f section
+
+request() {
+  printf '[tools]\n"nix:sample" = "%s"\n' "$1" >mise.toml
+}
+
+nixpkgs 2.3.1+2 2.3.1
+if [[ $MISE_PLATFORM == linux-x64 ]]; then
+  own=2.3.1+2 other=2.3.1 other_platform=macos-arm64
+else
+  own=2.3.1 other=2.3.1+2 other_platform=linux-x64
+fi
+both="--platform linux-x64,macos-arm64"
+warning="nix:sample@$own is not available for $other_platform: pinned nixpkgs provides nix:sample@$other there"
+
+# The platforms with the entry's version are locked, and the warning names the version elsewhere.
+for query in prefix:2 "$own"; do
+  rm -f mise.lock
+  request "$query"
+  assert_contains "mise lock $both 2>&1" "$warning"
+  assert_contains "cat mise.lock" "version = \"$own\""
+  assert "grep -c '^nix_record = ' mise.lock" "1"
+  assert_contains "cat mise.lock" "platforms.$MISE_PLATFORM\"]"
+  assert_contains "cat mise.lock" "unsupported_platforms = [\"$other_platform\"]"
+  assert_succeed "mise lock --check"
+  assert_contains "mise install --locked --dry-run 2>&1" "nix:sample@$own"
+  cp mise.lock own.lock
+  assert_succeed "mise lock $both"
+  assert "cat mise.lock" "$(cat own.lock)"
+done
+
+# The same entry as the other platform makes it: its version, only its record, this platform
+# marked. Locking here refreshes the invented record, and then the file stays as it is.
+request latest
+rm mise.lock
+assert_succeed "mise lock $both"
+sed "s/$MISE_PLATFORM/THEIRS/; s/$other_platform/$MISE_PLATFORM/; s/THEIRS/$other_platform/
+  s/^version = .*/version = \"$other\"/; s/^\(nix_record = .*sha256:\).*/\1$(printf %064d 0)\"/" mise.lock >made.lock
+cp made.lock mise.lock
+assert_contains "mise lock $both 2>&1" "nix:sample@$other is not available for $MISE_PLATFORM: pinned nixpkgs provides nix:sample@$own there"
+assert_not_contains "cat mise.lock" "$(printf %064d 0)"
+assert "grep -v '^nix_record' mise.lock" "$(grep -v '^nix_record' made.lock)"
+cp mise.lock other.lock
+for args in "$both" ""; do
+  cp other.lock mise.lock
+  assert_succeed "mise lock $args"
+  assert "section $other_platform" "$(section "$other_platform" other.lock)"
+  assert "grep '^version = ' mise.lock" "version = \"$other\""
+done
+# It does not install here, and a new version does not replace it silently either.
+cp other.lock mise.lock
+assert_fail "mise install --locked --dry-run"
+assert_fail_contains "mise install --dry-run" "nix:sample@$other is not available"
+assert_fail_contains "mise lock --bump $both" "refusing to replace locked version(s) $other"
+assert "cat mise.lock" "$(cat other.lock)"
+
+# A record of an earlier nixpkgs that mise can no longer use, such as a changed local archive,
+# would not install. The default mode drops it with a warning. Merge mode keeps any old record.
+if [[ $MISE_PLATFORM == linux-x64 ]]; then changed="2.4 2.5"; else changed="2.5 2.4"; fi
+for MISE_LOCKFILE_MODE in merge generate; do
+  export MISE_LOCKFILE_MODE
+  nixpkgs 2.4 2.4
+  rm mise.lock
+  request latest
+  assert_succeed "mise lock $both"
+  assert "grep -c '^nix_record = ' mise.lock" "2"
+  cp mise.lock hosted.lock
+  # shellcheck disable=SC2086 # two versions
+  nixpkgs $changed
+  assert_contains "mise lock $both 2>&1" "nix:sample@2.4 is not available for $other_platform"
+  if [[ $MISE_LOCKFILE_MODE == merge ]]; then
+    assert "grep -c '^nix_record = ' mise.lock" "2"
+  else
+    assert "grep -c '^nix_record = ' mise.lock" "1"
+    assert_contains "cat mise.lock" "unsupported_platforms = [\"$other_platform\"]"
+    assert_succeed "mise lock --check"
+  fi
+done
+
+# While the hosted index can't be reached, its record stays: the index may have the version.
+sed "/$other_platform\"\]/,\$ s/^nix_record = .*/nix_record = \"v1-sha256:$(printf %064d 0)\"/" hosted.lock >mise.lock
+cp mise.lock start.lock
+assert_contains "section $other_platform" "v1-sha256:"
+unset MISE_NIX_INDEX
+assert_fail_contains "mise lock --platform $other_platform" "hosted Nix index unavailable"
+assert "cat mise.lock" "$(cat start.lock)"
+export MISE_NIX_INDEX=nixpkgs
+
+# An entry whose version this nixpkgs has nowhere is outdated, not a difference of platforms.
+cp other.lock mise.lock
+assert_fail_contains "mise lock $both" "nix:sample@$other is not available: pinned nixpkgs provides"
+assert "cat mise.lock" "$(cat other.lock)"

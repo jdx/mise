@@ -1492,6 +1492,7 @@ pub async fn generate(
             let _permit = semaphore.acquire().await?;
             let tool = ba.clone();
             let resolved = actual.is_none();
+            let platform_key = platform.to_key();
             let mut resolution = if let Some((info, conda)) = actual {
                 (
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
@@ -1506,6 +1507,20 @@ pub async fn generate(
             } else {
                 resolve(ba, tv.clone(), platform).await?
             };
+            // The pinned nixpkgs can have another version on that platform by now. The old
+            // record names its own nixpkgs, so it still installs the version of the entry if
+            // mise can still use that nixpkgs. One from the hosted catalog needs the version
+            // to be there.
+            if resolution.7 == LockResolutionStatus::Unsupported
+                && let Some(old) = &previous_info
+                && (old.nix_record.as_deref()).is_some_and(|r| r.starts_with("nixpkgs-v1-"))
+                && (tv.backend()?)
+                    .locked_entry_error(&tv, &platform_key, Some(old))
+                    .is_none()
+            {
+                resolution.4 = Ok(old.clone());
+                resolution.7 = LockResolutionStatus::Optional;
+            }
             if let Ok(info) = &mut resolution.4 {
                 // They all download the tool's artifacts, so they run in its
                 // safe mode scope, as its install does: a project tool's
