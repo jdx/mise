@@ -123,7 +123,9 @@ async fn merge_safe_includes(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFi
 }
 
 /// The local includes of `cf` that safe mode skips because there is no such file. Outside safe
-/// mode a missing one fails the command.
+/// mode a missing one fails the command. For a link without a target, it is the target. One
+/// that is again such a link is left out: `hook-env` would find the link at every prompt and
+/// take it for a file that is gone.
 pub(super) fn missing_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
     let parent = cf.get_path();
     if !Settings::safe_mode() || is_global_config(parent) {
@@ -132,7 +134,11 @@ pub(super) fn missing_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
     cf.unrendered_includes()
         .iter()
         .filter_map(|reference| match SafeInclude::of(parent, reference) {
-            Some(SafeInclude::Local { path, resolved }) if !resolved.is_file() => Some(path),
+            Some(SafeInclude::Local { resolved, .. })
+                if !resolved.is_file() && !resolved.is_symlink() =>
+            {
+                Some(dunce::simplified(&resolved).to_path_buf())
+            }
             _ => None,
         })
         .collect()

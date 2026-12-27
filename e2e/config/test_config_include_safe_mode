@@ -248,8 +248,11 @@ assert_directory_exists "$installs/1.0.0"
 assert "jq -r '.entries | keys[]' $MISE_STATE_DIR/tool-purgatory.json" "kept"
 
 echo "=== hook-env notices a missing include that is created ==="
-include '"tools/later.toml"'
-for cache in 0 1; do
+ln -s later.toml tools/link.toml
+ln -s link.toml tools/chain.toml
+for case in "later 0" "later 1" "link 0" "link 1"; do
+  read -r name cache <<<"$case"
+  include "\"tools/$name.toml\""
   rm -f tools/later.toml
   assert_succeed "bash -c '
     export MISE_SAFE=1 MISE_ENV_CACHE=$cache
@@ -259,6 +262,13 @@ for cache in 0 1; do
     echo \"[tools]\" >tools/later.toml
     [[ -n \$(mise hook-env -s bash 2>/dev/null) ]]'"
 done
+rm tools/later.toml
+include '"tools/chain.toml"'
+assert_succeed "bash -c '
+  export MISE_SAFE=1
+  eval \"\$(mise activate bash 2>/dev/null)\"
+  eval \"\$(mise hook-env -s bash 2>/dev/null)\"
+  [[ -z \$(mise hook-env -s bash 2>/dev/null) ]]'"
 
 echo "=== what an include declares is restricted like the project's own config ==="
 cat <<'EOF' >tools/shared.toml
