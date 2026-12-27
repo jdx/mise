@@ -621,9 +621,12 @@ impl ProjectLock {
     fn refresh_isolated(
         &self,
         mut cmd: DepsCommand,
-        execute: impl FnOnce(&DepsCommand) -> Result<()>,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
         for_pr: bool,
     ) -> Result<()> {
+        let tidy = self.provider == "go" && self.is_tidy(&cmd, env, remove)?;
         let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
         let mut files = BTreeMap::new();
@@ -647,6 +650,12 @@ impl ProjectLock {
                 .insert(1, format!("--lockfile={}", output.display()));
         }
         execute(&cmd)?;
+        if tidy {
+            // go get leaves checksums in go.sum that nothing uses any more.
+            cmd.args = vec!["mod".into(), "tidy".into(), cmd.args.swap_remove(1)];
+            cmd.description = "go mod tidy".into();
+            execute(&cmd)?;
+        }
         let mut edits = BTreeMap::new();
         for (path, (original, copy)) in files {
             if !copy.symlink_metadata()?.is_file() {
@@ -664,6 +673,42 @@ impl ProjectLock {
             edits.insert(path, (original, updated));
         }
         bump::commit(&edits)
+    }
+
+    /// Whether `go mod tidy` leaves the module as it is, asked on copies. One
+    /// that isn't kept tidy would get changes unrelated to the update.
+    fn is_tidy(
+        &self,
+        cmd: &DepsCommand,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> Result<bool> {
+        let temp = private_tempdir()?;
+        let dir = dunce::canonicalize(temp.path())?;
+        let mut files = vec![];
+        for path in self.outputs() {
+            let original = std::fs::read_to_string(path)?;
+            let copy = dir.join(path.file_name().unwrap());
+            std::fs::write(&copy, &original)?;
+            files.push((original, copy));
+        }
+        let modfile = format!("-modfile={}", dir.join("go.mod").display());
+        let root = self.manifest.parent().expect("absolute manifest path");
+        let output = probe(cmd, env, remove, root, &["mod", "tidy", &modfile])?;
+        if !output.status.success() {
+            debug!(
+                "go mod tidy failed before the update, so it is not run after it: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return Ok(false);
+        }
+        for (original, copy) in files {
+            if std::fs::read_to_string(copy)? != original {
+                debug!("the module is not tidy, so go mod tidy is not run after the update");
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // An earlier command (including a tool install) can replace either file
@@ -1243,7 +1288,7 @@ pub(in crate::cli) async fn run_updates(
             lock.check_files()
         };
         if matches!(lock.provider, "bundler" | "go") {
-            lock.refresh_isolated(cmd, execute, pr.is_some())?;
+            lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())?;
         } else if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
         {

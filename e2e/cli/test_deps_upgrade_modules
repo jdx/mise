@@ -33,6 +33,16 @@ cat >bin/go <<'SH'
 #!/bin/sh
 set -eu
 test "$GO111MODULE:$GOWORK:$GOFLAGS" = on:off:
+if [ "$1 $2" = "mod tidy" ]; then
+	mod=${3#-modfile=}
+	test "$mod" != "$PWD/go.mod"
+	test -z "${FAIL_TIDY:-}"
+	# The project is tidy until an update leaves something behind.
+	if [ -n "${UNTIDY:-}" ] || grep -q refreshed "${mod%.mod}.sum"; then
+		echo tidied >"${mod%.mod}.sum"
+	fi
+	exit
+fi
 test "$1" = get
 mod=${2#-modfile=}
 test "$mod" != "$PWD/go.mod"
@@ -58,6 +68,15 @@ assert "cat go.mod" "before"
 assert "cat go.sum" "original"
 GOWORK=/other/go.work GOFLAGS=-mod=vendor mise deps upgrade go --package example.org/one --package example.org/two --minimum-release-age 0s
 assert "cat go.mod" "example.org/one@upgrade example.org/two@upgrade"
-assert "cat go.sum" "refreshed"
+assert "cat go.sum" "tidied"
 mise deps upgrade
 assert "cat go.mod" "-u -t ./..."
+assert "cat go.sum" "tidied"
+
+# A module that go mod tidy would change already, or fails for, is not tidied.
+echo original >go.sum
+UNTIDY=1 mise deps upgrade go
+assert "cat go.sum" "refreshed"
+echo original >go.sum
+FAIL_TIDY=1 mise deps upgrade go
+assert "cat go.sum" "refreshed"
