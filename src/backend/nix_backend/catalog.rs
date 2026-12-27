@@ -41,6 +41,8 @@ impl Source {
 
 #[cfg(nix_store)]
 mod native;
+#[cfg(nix_store)]
+pub(super) use native::other_version;
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -65,9 +67,6 @@ pub(super) struct CatalogVersions {
     pub(super) versions: Vec<String>,
     pub(super) preferred: Option<String>,
 }
-
-#[cfg(nix_store)]
-const PLATFORMS: [&str; 2] = ["linux-x64", "macos-arm64"];
 
 fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
     match platform {
@@ -215,24 +214,6 @@ impl Output {
                 .map_err(native::fallback_error);
         }
         result
-    }
-
-    /// Like [`Self::fetch`] for an entry that is being locked. `accepts` tells whether the
-    /// request of the entry would also take a version that only this platform has.
-    pub(super) async fn fetch_to_lock(
-        name: &str,
-        platform: &str,
-        version: &str,
-        accepts: impl Fn(&str) -> bool,
-    ) -> Result<Self> {
-        let output = Self::fetch(name, platform, version, None).await;
-        #[cfg(nix_store)]
-        if let Err(error) = output {
-            return native::other_version(error, name, platform, accepts).await;
-        }
-        #[cfg(not(nix_store))]
-        let _ = accepts;
-        output
     }
 
     pub(super) async fn versions(name: &str, platform: &str) -> Result<CatalogVersions> {

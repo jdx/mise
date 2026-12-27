@@ -1,7 +1,7 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
 use super::super::{admission::admit, hosted, nixpkgs};
-use super::{CatalogVersions, Output, PLATFORMS, PlatformInfo, Record, Source, check_pin, target};
+use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::nixpkgs::{LargeSource, SelectError, Tool, select_tool};
@@ -32,23 +32,10 @@ pub(super) fn fallback<T>(lookup: &Result<T>) -> bool {
 #[error("{0}")]
 pub(super) struct Refused(String);
 
-/// The pinned nixpkgs has the tool in another version than the requested one.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "nix:{attr}@{version} is not available: pinned nixpkgs provides nix:{attr}@{provided} on \
-     {platform}. Request that version, or use another backend for {version}"
-)]
-pub(super) struct OtherVersion {
-    attr: String,
-    version: String,
-    provided: String,
-    platform: &'static str,
-}
-
 /// A lookup in the pinned nixpkgs that followed a miss in the hosted index
 /// failed. Name both steps, unless the answer is about the tool itself.
 pub(super) fn fallback_error(error: eyre::Report) -> eyre::Report {
-    if error.is::<Refused>() || error.is::<OtherVersion>() {
+    if error.is::<Refused>() {
         return error;
     }
     error.wrap_err("no hosted Nix index entry available and pinned nixpkgs selection failed")
@@ -258,7 +245,6 @@ pub(super) async fn evaluate(
     let (platform, system) = target(name, platform)?;
     let attr = name.to_owned();
     let source = locked.map(locked_source).transpose()?;
-    let record = locked.and_then(|info| info.nix_record.as_deref());
     let (tool, url) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
@@ -278,47 +264,38 @@ pub(super) async fn evaluate(
         }
     })
     .await??;
-    from_tool(tool, platform, version, record, url)
+    from_tool(tool, platform, version, url)
 }
 
-/// What to lock for `platform` in an entry for `version`, where the pinned nixpkgs has
-/// another version of the tool, as `error` says.
+/// The version that the pinned nixpkgs has on `platform`, if `error` is that it lacks
+/// `version` there while another platform has it.
 ///
 /// One revision can give a package another version string per platform, such as openjdk
-/// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. The entry has the version of the platform
-/// it was made on, and the platform's record binds the version that it gets. That needs
-/// another platform with the entry's version, or the entry is from another revision.
-pub(super) async fn other_version(
-    error: eyre::Report,
+/// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. If no platform has `version`, it is from
+/// another revision instead.
+pub(in super::super) async fn other_version(
+    error: &eyre::Report,
     name: &str,
     platform: &str,
-    accepts: impl Fn(&str) -> bool,
-) -> Result<Output> {
-    let Some(OtherVersion {
-        version, provided, ..
-    }) = error.downcast_ref()
-    else {
-        return Err(error);
-    };
-    let (own, _) = target(name, platform)?;
-    let mut elsewhere = false;
-    for other in PLATFORMS.into_iter().filter(|other| *other != own) {
-        elsewhere |= evaluate(name, other, Some(version), None).await.is_ok();
+    version: &str,
+) -> Option<String> {
+    if !error.is::<Refused>() {
+        return None;
     }
-    if !elsewhere {
-        return Err(error);
+    let (platform, _) = target(name, platform).ok()?;
+    let provided = evaluate(name, platform, None, None).await.ok()?;
+    for other in ["linux-x64", "macos-arm64"] {
+        if other != platform && evaluate(name, other, Some(version), None).await.is_ok() {
+            return Some(provided.version().to_owned());
+        }
     }
-    if !accepts(provided) {
-        return Err(crate::errors::Error::UnsupportedTarget(error.to_string()).into());
-    }
-    evaluate(name, platform, None, None).await
+    None
 }
 
 fn from_tool(
     tool: Arc<Tool>,
     platform: &'static str,
     version: Option<&str>,
-    locked_record: Option<&str>,
     url: Option<String>,
 ) -> Result<Output> {
     let record = tool.record();
@@ -328,23 +305,19 @@ fn from_tool(
         "expected a concrete Nix version for {}",
         selected.attr
     );
-    let hash = Sha256::digest(serde_json::to_vec(&(&url, &record))?);
-    let identity = format!("{PREFIX}{}", hex::encode(hash));
-    // The record covers the version, so it can stand for one that differs from the entry's.
-    if let Some(version) = version.filter(|v| *v != selected.version)
-        && locked_record != Some(identity.as_str())
-    {
-        return Err(OtherVersion {
-            attr: selected.attr.clone(),
-            version: version.to_owned(),
-            provided: selected.version.clone(),
-            platform,
-        }
+    if let Some(version) = version.filter(|v| *v != selected.version) {
+        return Err(Refused(format!(
+            "nix:{attr}@{version} is not available: pinned nixpkgs provides nix:{attr}@{} on \
+             {platform}. Request that version, or use another backend for {version}",
+            selected.version,
+            attr = selected.attr,
+        ))
         .into());
     }
+    let hash = Sha256::digest(serde_json::to_vec(&(&url, &record))?);
     Ok(Output {
         record: Record::Native(tool),
-        identity,
+        identity: format!("{PREFIX}{}", hex::encode(hash)),
         url,
         platform,
     })
@@ -567,7 +540,6 @@ mod tests {
                 tools.select(&source, "x86_64-linux", name)?,
                 "linux-x64",
                 version,
-                None,
                 url,
             )
         };
@@ -591,23 +563,8 @@ mod tests {
             "macos-arm64",
             None,
             None,
-            None,
         )?;
         assert!(other.check_lock(Some(&lock)).is_err());
-        // The record of the same selection can stand for an entry's other version.
-        let entry = |record: Option<&str>| {
-            from_tool(
-                tools.select(&source, "x86_64-linux", "d")?,
-                "linux-x64",
-                Some("rolling+1"),
-                record,
-                None,
-            )
-        };
-        entry(lock.nix_record.as_deref())?.check_lock(Some(&lock))?;
-        for record in [None, other.lock().nix_record.as_deref()] {
-            assert!(entry(record).err().unwrap().is::<OtherVersion>());
-        }
         lock.nix_record = Some(format!("{PREFIX}{}", "0".repeat(64)));
         assert!(output.check_lock(Some(&lock)).is_err());
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One nixpkgs revision can give a package another version string per platform, such as
-# openjdk 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. One lock entry covers both.
+# openjdk 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. A lock entry covers the platforms with its version.
 detect_platform
 if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
   exit 0
@@ -10,7 +10,8 @@ export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1 MISE_NIX_INDEX=nixpkgs
 # The sandbox name is part of the path, which must be short on macOS.
 MISE_NIX_ROOT=$(dirname "$HOME")/n
 export MISE_NIX_ROOT
-require_cmd python3
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
 
 # A local nixpkgs whose package has version $1 on Linux and $2 on macOS.
 nixpkgs() {
@@ -53,64 +54,61 @@ else
   own=2.3.1 other=2.3.1+2 other_platform=linux-x64
 fi
 both="--platform linux-x64,macos-arm64"
+warning="nix:sample@$own is not available for $other_platform: pinned nixpkgs provides nix:sample@$other there"
 
-for query in 2 2.3 prefix:2 latest; do
+# The platforms with the entry's version are locked, and the warning names the version elsewhere.
+for query in prefix:2 "$own"; do
   rm -f mise.lock
   request "$query"
-  assert_succeed "mise lock $both"
+  assert_contains "mise lock $both 2>&1" "$warning"
   assert_contains "cat mise.lock" "version = \"$own\""
-  assert "grep -c '^nix_record = ' mise.lock" "2"
-  assert "grep '^nix_record = ' mise.lock | sort -u | wc -l | tr -d ' '" "2"
-  assert_not_contains "cat mise.lock" "unsupported_platforms"
+  assert "grep -c '^nix_record = ' mise.lock" "1"
+  assert_contains "cat mise.lock" "platforms.$MISE_PLATFORM\"]"
+  assert_contains "cat mise.lock" "unsupported_platforms = [\"$other_platform\"]"
   assert_succeed "mise lock --check"
-  assert_succeed "mise install --locked --dry-run"
+  assert_contains "mise install --locked --dry-run 2>&1" "nix:sample@$own"
+  cp mise.lock own.lock
+  assert_succeed "mise lock $both"
+  assert "cat mise.lock" "$(cat own.lock)"
 done
 
-# The same entry as the other platform would have written it.
-sed "s/^version = .*/version = \"$other\"/" mise.lock >other.lock
-cp other.lock mise.lock
-assert_succeed "mise lock --check"
-assert_succeed "mise install --locked --dry-run"
-# Locking again keeps the entry.
+# The same entry as the other platform makes it: its version, only its record, this platform
+# marked. Locking here refreshes the invented record, and then the file stays as it is.
+request latest
+rm mise.lock
 assert_succeed "mise lock $both"
+sed "s/$MISE_PLATFORM/THEIRS/; s/$other_platform/$MISE_PLATFORM/; s/THEIRS/$other_platform/
+  s/^version = .*/version = \"$other\"/; s/^\(nix_record = .*sha256:\).*/\1$(printf %064d 0)\"/" mise.lock >made.lock
+cp made.lock mise.lock
+assert_contains "mise lock $both 2>&1" "nix:sample@$other is not available for $MISE_PLATFORM: pinned nixpkgs provides nix:sample@$own there"
+assert_not_contains "cat mise.lock" "$(printf %064d 0)"
+assert "grep -v '^nix_record' mise.lock" "$(grep -v '^nix_record' made.lock)"
+cp mise.lock other.lock
+for args in "$both" ""; do
+  cp other.lock mise.lock
+  assert_succeed "mise lock $args"
+  assert "grep -A5 'platforms.$other_platform' mise.lock" "$(grep -A5 "platforms.$other_platform" other.lock)"
+  assert "grep '^version = ' mise.lock" "version = \"$other\""
+done
+# It does not install here, and a new version does not replace it silently either.
+cp other.lock mise.lock
+assert_fail "mise install --locked --dry-run"
+assert_fail_contains "mise install --dry-run" "nix:sample@$other is not available"
+assert_fail_contains "mise lock --bump $both" "refusing to replace locked version(s) $other"
 assert "cat mise.lock" "$(cat other.lock)"
 
-# A record that is not this platform's selection does not install.
-awk -v platform="$other_platform" '
-  /^\[/ { theirs = index($0, platform) }
-  /^nix_record = / && theirs { print; next }
-  /^nix_record = / { sub(/sha256:[a-f0-9]+/, "sha256:" sprintf("%064d", 0)) }
-  { print }
-' other.lock >mise.lock
-assert_fail_contains "mise install --locked --dry-run" "nix:sample@$other is not available"
-
-# An exact version stays exact: a platform without it is left out of the lockfile.
-exact() { # <source of this platform's version> <of the other's>
-  if [[ $MISE_PLATFORM == linux-x64 ]]; then nixpkgs "$1" "$2"; else nixpkgs "$2" "$1"; fi
-}
+# A record that an earlier nixpkgs gave the other platform stays.
+nixpkgs 2.4 2.4
 rm mise.lock
-exact 2.3.1+2 2.3.1
-request 2.3.1+2
-assert_contains "mise lock $both 2>&1" "nix:sample@2.3.1+2 is not available for $other_platform; it will not install there"
-assert "grep -c '^nix_record = ' mise.lock" "1"
-assert_contains "cat mise.lock" "unsupported_platforms = [\"$other_platform\"]"
-assert_succeed "mise lock --check"
-assert_succeed "mise install --locked --dry-run"
-# It also does not get this platform's version from an entry made for a prefix.
-exact 2.3.1 2.3.1+2
-rm mise.lock
-request 2
 assert_succeed "mise lock $both"
-sed 's/^version = .*/version = "2.3.1+2"/' mise.lock >prefix.lock
-cp prefix.lock mise.lock
-assert_succeed "mise install --locked --dry-run"
-request 2.3.1+2
-sed 's/^specifiers = .*/specifiers = ["2", "2.3.1+2"]/' prefix.lock >mise.lock
-assert_fail_contains "mise install --locked --dry-run" "mise.lock has nix:sample@2.3.1 for it"
+assert "grep -c '^nix_record = ' mise.lock" "2"
+theirs=$(grep -A5 "platforms.$other_platform" mise.lock)
+if [[ $MISE_PLATFORM == linux-x64 ]]; then nixpkgs 2.4 2.5; else nixpkgs 2.5 2.4; fi
+assert_contains "mise lock $both 2>&1" "nix:sample@2.4 is not available for $other_platform: pinned nixpkgs provides nix:sample@2.5 there"
+assert "grep -A5 'platforms.$other_platform' mise.lock" "$theirs"
+assert_not_contains "cat mise.lock" "unsupported_platforms"
 
-# An entry whose version this nixpkgs has nowhere is outdated. It does not get another one.
-request latest
+# An entry whose version this nixpkgs has nowhere is outdated, not a difference of platforms.
 cp other.lock mise.lock
-nixpkgs 2.4+1 2.4
-assert_contains "mise lock $both 2>&1" "nix:sample@$other is not available: pinned nixpkgs provides"
+assert_not_contains "mise lock $both 2>&1" "is not available for"
 assert "cat mise.lock" "$(cat other.lock)"
