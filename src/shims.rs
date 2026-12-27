@@ -1246,7 +1246,7 @@ async fn tracked_command_wrappers(
     let tracked = config.get_tracked_config_files_quietly().await?;
     let mut unknown = tracked
         .unread
-        .into_iter()
+        .into_keys()
         .find(|path| !config.config_files.contains_key(path));
     let tracked = tracked.files;
     let mut out = IndexMap::new();

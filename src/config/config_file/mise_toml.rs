@@ -83,6 +83,8 @@ pub struct MiseToml {
     /// Hash of the text this config was parsed from, so a command can tell that the
     /// file changed after it was loaded.
     loaded_hash: String,
+    /// See [`ConfigFile::unknown_field`].
+    unknown_field: Option<String>,
     include: Vec<String>,
     /// The cache files of the remote `include` fragments merged into this
     /// config, so `hook-env` notices when one is refreshed.
@@ -346,6 +348,10 @@ impl ConfigFile for MiseToml {
 
     fn set_loaded_with_includes(&self, loaded: Arc<dyn ConfigFile>) {
         let _ = self.loaded_with_includes.set(loaded);
+    }
+
+    fn unknown_field(&self) -> Option<&str> {
+        self.unknown_field.as_deref()
     }
 
     fn loaded_hash(&self) -> Option<String> {
@@ -881,6 +887,7 @@ impl Clone for MiseToml {
             context: self.context.clone(),
             path: self.path.clone(),
             loaded_hash: self.loaded_hash.clone(),
+            unknown_field: self.unknown_field.clone(),
             include: self.include.clone(),
             included_paths: self.included_paths.clone(),
             env_file: self.env_file.clone(),
