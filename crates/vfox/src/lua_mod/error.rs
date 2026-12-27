@@ -2,6 +2,7 @@ use std::ffi::{CStr, c_int};
 
 use mlua::{Error, Lua, Result, Value, ffi};
 
+const DELIBERATE_ERROR: &str = "mise_deliberate_error";
 const DELIBERATE_ERROR_KEY: &CStr = c"mise_deliberate_error";
 const TRACEBACK: &str = "\nstack traceback:";
 
@@ -12,10 +13,34 @@ const TRACEBACK: &str = "\nstack traceback:";
 /// `error(message, 0)` from a failure inside a C function, which has no
 /// position either. It has to be a C function: a Lua wrapper would lose the
 /// position in `return error(message)`, whose tail call drops the caller's frame.
+///
+/// Also wraps every function that can catch an error, so that a caught one is
+/// forgotten and a later failure with the same text keeps its trace. Call this
+/// after [`super::pcall`], which replaces the global `pcall`.
 pub(crate) fn mod_error(lua: &Lua) -> Result<()> {
     // SAFETY: `raise` follows the calling convention of a Lua C function.
     let error = unsafe { lua.create_c_function(raise)? };
-    lua.globals().set("error", error)
+    lua.globals().set("error", error)?;
+    let forget = lua.create_function(|lua, ()| lua.unset_named_registry_value(DELIBERATE_ERROR))?;
+    lua.load(
+        r#"
+        local forget = ...
+        local function settle(ok, ...)
+            if not ok then forget() end
+            return ok, ...
+        end
+        local function forgetting(catch)
+            return function(...)
+                return settle(catch(...))
+            end
+        end
+        pcall = forgetting(pcall)
+        xpcall = forgetting(xpcall)
+        coroutine.resume = forgetting(coroutine.resume)
+        "#,
+    )
+    .set_name("=pcall")
+    .call(forget)
 }
 
 /// Lua 5.1's `luaB_error`, plus the note about level 0.
@@ -40,15 +65,15 @@ unsafe extern "C-unwind" fn raise(state: *mut ffi::lua_State) -> c_int {
 }
 
 /// The message of `err` without its stack trace, if a plugin raised it with
-/// `error(message, 0)`. `None` for every other error.
+/// `error(message, 0)`. `None` for every other error. Forgets the recorded value,
+/// so it cannot match an error of the plugin's next hook.
 pub(crate) fn deliberate_message(lua: &Lua, err: &Error) -> Option<String> {
-    let raised: Value = lua
-        .named_registry_value(DELIBERATE_ERROR_KEY.to_str().ok()?)
-        .ok()?;
+    let raised: Value = lua.named_registry_value(DELIBERATE_ERROR).ok()?;
+    lua.unset_named_registry_value(DELIBERATE_ERROR).ok()?;
     if raised.is_nil() {
         return None;
     }
-    // An error a plugin caught earlier may still be recorded, so it has to be this one.
+    // Rust code may have handled the recorded error, so it has to be this one.
     let raised = raised.to_string().ok()?;
     let is_raised = match err {
         Error::RuntimeError(text) => text
@@ -120,12 +145,31 @@ mod tests {
             ("error()", "nil"),
             ("error(nil, 0)", "nil"),
             ("pcall(error, 'caught', 0); fail()", "no device"),
+            ("pcall(error, 'same', 0); assert(false, 'same')", "same"),
+            (
+                "xpcall(function() error('same', 0) end, tostring); assert(false, 'same')",
+                "same",
+            ),
+            (
+                "coroutine.resume(coroutine.create(function() error('same', 0) end))\nassert(false, 'same')",
+                "same",
+            ),
         ] {
             let (msg, full) = message(code).await;
             assert_eq!(msg, None, "{code}");
             assert!(full.contains(text), "{code}: {full}");
             assert!(full.contains("stack traceback:"), "{code}: {full}");
         }
+    }
+
+    #[test]
+    fn a_reported_error_is_forgotten() {
+        let lua = Lua::new();
+        mod_error(&lua).unwrap();
+        let err = lua.load("error('same', 0)").exec().unwrap_err();
+        assert_eq!(deliberate_message(&lua, &err).as_deref(), Some("same"));
+        let err = lua.load("assert(false, 'same')").exec().unwrap_err();
+        assert_eq!(deliberate_message(&lua, &err), None);
     }
 
     #[test]
