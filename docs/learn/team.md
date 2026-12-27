@@ -33,7 +33,9 @@ mise run check
 mise run hello
 ```
 
-Expect the same passing test and `Hello, world!`.
+Expect the same passing test and `Hello, world!`. Compare this with
+`Hello, Ada!` in the original directory. [Trace both runs](/concepts/)
+if you're curious why the test passes either way.
 
 **Try it.** Return to the original with `cd ../hello` and run `mise run hello`.
 Explain why the names differ even though both directories have the same commit.

@@ -5,10 +5,14 @@ description: "Install Node.js with mise, read .nvmrc or package.json, and pin np
 # Node.js
 
 mise installs Node.js from the official nodejs.org builds and selects a version
-per project. It can also read `.nvmrc`, `.node-version` and `package.json`, so
-projects set up for other version managers keep working.
+per project. To read `.nvmrc`, `.node-version` or `package.json`,
+[enable Node version files](#nvmrc-node-version-and-package-json-support).
 
 ## Quick start
+
+Already have Node.js in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current node`. Save `mise use`
+for adding or changing the request.
 
 Select Node.js for the current project and check it without depending on shell
 activation:
@@ -40,14 +44,22 @@ run = "npm test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which node` from the project root.
 
 Run `mise exec -- node -p process.execPath` and compare the path with the debugger runtime. For a clean install from a committed package lock, run `mise exec -- npm ci` first.
 
 ## Choosing a version
 
-| Request            | Selects                                                           |
+Suppose the project requests `node = "24"`. You have 24.10.0 installed
+and 24.11.0 is available. Without a lockfile, `mise exec -- node --version`
+can still print `v24.10.0`. The installed version satisfies the request.
+
+Compare `mise ls --current node` with `mise latest node@24`. If the project
+locks Node, check `mise.lock` first. The table shows what a
+[fresh lookup](/dev-tools/versions.html#how-requests-resolve) would select.
+
+| Request            | Fresh lookup                                                      |
 | ------------------ | ----------------------------------------------------------------- |
 | `node@26`          | The newest 26.x release                                           |
 | `node@26.10.0`     | That release                                                      |
@@ -60,7 +72,7 @@ List the available versions with `mise ls-remote node`, or one release line with
 the full syntax.
 
 mise waits 24 hours after a release is published before `latest` or a prefix
-selects it; see [minimum release age](/security.html#minimum-release-age) for how
+selects it; see [minimum release age](/security/release-age.html#minimum-release-age) for how
 to change that and how mise dates Node.js releases.
 
 ## Version files {#nvmrc-node-version-and-package-json-support}

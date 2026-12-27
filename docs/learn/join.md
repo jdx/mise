@@ -4,6 +4,9 @@ description: "Go from a fresh checkout to the first successful task without rewr
 
 # Join a project that uses mise
 
+Use the versions the team chose. Save `mise use` for when you intend to
+[change those choices](/walkthrough.html).
+
 [Install mise](/installing-mise.html) and open the repository root.
 Before running project commands, check which configurations mise finds
 here and in parent directories.
@@ -35,9 +38,12 @@ mise ls --current
 ```
 
 If the project commits a lockfile and requires exact versions, use
-`mise install --locked` in place of the install step. Check the source column
+`mise install --locked` in place of the install step. If it fails, [check the locked
+platform and request](/dev-tools/lock-ci.html). If the tool comes from a global
+or system config, [check the lock scope](/dev-tools/lock-ci.html#locking-selected-scopes). Check the source column
 for the project's config. A parent or local file may also supply tools.
-`mise use` edits configuration, so save it for when you intend to change the project.
+If a tool is missing, check the source path and [diagnose the request](/diagnose.html)
+before installing a different version.
 
 ## Find the first command
 
@@ -52,6 +58,11 @@ A missing module often means you still need the project's package install step.
 
 No tasks? Put the command from the README after `mise exec --`, for example
 `mise exec -- npm test`. Both forms work without editing your shell startup files.
+
+If the runtime starts but a package is missing, [reproduce a failing test
+and fix the checkout](/learn/first-failure.html). For an existing project
+with [diagnostics](/configuration/project-diagnostics.html), run
+`mise doctor project` and follow any hints before retrying.
 
 ## Check the handoff
 

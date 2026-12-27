@@ -4,20 +4,26 @@ description: "Choose a path through mise, from joining a team to building a deve
 
 # Learn mise
 
-What brought you here?
+To learn how the pieces fit together, build Hello. The same command will
+greet you by name on your laptop and print `Hello, world!` in a clean clone.
+You'll see why the tests pass in both places.
 
-- **I cloned a repository with a `mise.toml`.** [Get the project's tools and run its tasks](/learn/join.html) without changing the team's configuration.
-- **I'm switching from another tool.** [Migrate one piece at a time](/learn/migrate.html), keeping your version files and scripts.
-- **I'm new to mise.** [Get setup steps for my OS, shell and languages](/learn/setup.html) and a ready-to-use `mise.toml`.
+If you have a project in front of you, start with the job at hand.
 
-Prefer to start with code? [Download a starter project](/learn/starters.html) or take the [quick tour](/getting-started.html).
+- [Run a checkout](/learn/join.html) that already has a `mise.toml`.
+- [Add mise to a team repository](/walkthrough.html) or [switch from another tool](/learn/migrate.html).
+- [Get a setup plan](/learn/setup.html) for your OS and languages.
+- [Try a single command](/getting-started.html) or [download a working project](/learn/starters.html).
 
 ## Build a project from scratch
 
-Build a small greeting program called Hello. You'll start with an empty folder
-and end with a repository that runs the same tests locally and in CI. You need
-[mise installed](/installing-mise.html), a terminal and a text editor. Shell
-activation is optional. The file commands use a POSIX shell. To pick up midway, unzip a chapter download and open its `hello/` directory. The archive preserves subdirectories and includes the sample local override. Generate the lockfile on your own machine in chapter 7.
+Start with [mise installed](/installing-mise.html), a terminal and a text editor.
+Shell activation is optional. File commands use a POSIX shell.
+
+To pick up midway, unzip a chapter download and open its `hello/` directory.
+The archive includes the personal override so you can reproduce the lesson.
+In chapter 5 you'll leave that file out of Git. Generate the lockfile for your
+platform in chapter 7.
 
 | Chapter                                         | What you'll be able to do                                |
 | ----------------------------------------------- | -------------------------------------------------------- |

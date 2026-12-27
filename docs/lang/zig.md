@@ -10,6 +10,10 @@ signing key.
 
 ## Quick start
 
+Already have Zig in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current zig`. Save `mise use`
+for adding or changing the request.
+
 Install Zig for the current project and check the selected compiler:
 
 ```sh
@@ -33,14 +37,17 @@ run = "zig build test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which zig` from the project root.
 
 If the test step is missing, inspect `mise exec -- zig build --help`. Check that your language server supports the project compiler.
 
 ## Choosing a version
 
-| Request           | Selects                                         |
+These examples show a fresh lookup. A project can keep a
+[locked or installed match](/dev-tools/versions.html#how-requests-resolve).
+
+| Request           | Fresh lookup                                    |
 | ----------------- | ----------------------------------------------- |
 | `zig@0.17`        | The newest release in the 0.17 series           |
 | `zig@latest`      | The newest stable release                       |
@@ -68,7 +75,8 @@ curl --fail --show-error --silent --location https://machengine.org/zig/index.js
 
 ## Version files
 
-mise can read `.zig-version`. Enable it for Zig:
+To read `.zig-version`,
+enable version files for Zig:
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools zig

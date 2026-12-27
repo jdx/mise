@@ -4,7 +4,7 @@ description: "Write version requests such as 24, latest or prefix:1.20, and choo
 
 # Version requests and version files
 
-A version request is the value you give a tool in `mise.toml`, such as `"24"`
+A [version request](/glossary.html#version-request) is the value you give a tool in `mise.toml`, such as `"24"`
 in `node = "24"`. mise resolves each request to a concrete version when it
 runs; record the resolved versions in a [lockfile](/dev-tools/mise-lock.html)
 when everyone must get the same build.
@@ -22,7 +22,7 @@ ripgrep = "latest"   # the release the backend calls latest
 | --------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | Exact version                     | `"24.11.1"`                        | That release.                                                                                             |
 | Prefix                            | `"24"`, `"3.14"`                   | A release that starts with the prefix. If a release is named exactly the prefix, that release is chosen.  |
-| `latest`                          | `"latest"`                         | The release the tool's backend considers newest.                                                          |
+| `latest`                          | `"latest"`                         | An installed match or the release the backend considers newest.                                           |
 | Alias                             | `"lts"`, `"project-lts"`           | The request an alias stands for, such as Node.js `lts` (`26`) or a [tool alias](/dev-tools/aliases.html). |
 | `prefix:`                         | `"prefix:1.20"`                    | A release that starts with the prefix, even when a release has exactly that name.                         |
 | `ref:`, `tag:`, `branch:`, `rev:` | `"ref:main"`                       | A build from a version-control reference, on backends that build from source.                             |
@@ -94,7 +94,13 @@ node = { path = "/opt/homebrew/opt/node@24" }
 
 ## How a request resolves {#how-requests-resolve}
 
-mise resolves a request in this order:
+Suppose `node = "24"` is the **request** in `mise.toml`. You have 24.10.0
+installed and 24.11.0 is available. Without a lockfile, `mise ls --current node`
+can show 24.10.0 as the **selected version**. `mise which node` shows the
+**executable** mise would run. Compare it with the one your
+[shell](/diagnose.html#activation) or [editor](/ide-integration.html#diagnose-an-editor-mismatch) starts.
+
+For a request in config, mise checks these sources in order.
 
 1. If a [lockfile](/dev-tools/mise-lock.html) has an entry for the request, mise
    uses the locked version.
@@ -109,14 +115,14 @@ Do not assume `latest` is the highest semantic version, or that a tool's
 versions follow semver at all: tools use dates, channels such as `nightly`, and
 names such as `lts-jod`.
 
-`mise install node@24` resolves its argument against available releases, so it
-installs the newest 24.x even when an older 24.x is installed. Other commands,
+Without a lockfile, `mise install node@24` checks available releases and
+installs the newest eligible 24.x even if you have an older 24.x. Other commands,
 such as `mise use node@24` and `mise exec node@24`, reuse an installed match. A
 `latest` request on the command line, such as
 `mise exec node@latest -- node --version`, always checks for the newest
 release.
 
-To see what a request resolves to:
+Compare the selected version with other matches without changing the project.
 
 ```sh
 mise ls --current node          # the version this directory uses

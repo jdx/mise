@@ -36,7 +36,7 @@ where the command needs to work.
 - **Interactive terminal.** Follow [shell setup](/shell-setup.html), open a
   new terminal, then repeat `mise doctor`. In PowerShell, use `Get-Command node`
   to see what wins. On POSIX shells, use `command -v node`.
-- **Editor.** [Configure shims or the SDK path](/ide-integration.html).
+- **Editor.** [Compare the debugger and terminal paths](/ide-integration.html#diagnose-an-editor-mismatch).
   Restart the editor so it inherits the new PATH.
 - **Script or CI.** Run `mise exec -- node --version` or
   [run a task directly](/continuous-integration.html). No prompt hook is required.
@@ -55,6 +55,10 @@ If only the last differs, [check PATH order](/troubleshooting.html#the-wrong-ver
 - **Task failed.** Inspect the definition with `mise tasks info test`
   (replace `test` with the task name), then look for the
   [first failing command](/errors.html#command-failed).
+
+Repeat the original command in the same directory and shell. If it now
+works in a terminal but still fails in CI or an editor, compare the working
+directories and executable paths in those two contexts.
 
 Still stuck? Look up the [exact message](/errors.html) or
 [collect diagnostics](/troubleshooting.html#mise-is-failing-or-not-working-right).

@@ -12,6 +12,10 @@ path-based name such as `//projects/frontend:build`, which you can run from
 anywhere in the repository with the tools and environment of the project that
 defines it.
 
+[Try a three-package workspace](/tasks/workspace-example.html) to compare
+commands at the root and in a package. If you already have two npm
+projects, [run both test scripts from one task](/mise-cookbook/team.html#monorepo).
+
 ## Set up a monorepo
 
 Declare the root and its projects in the repository's root `mise.toml`:

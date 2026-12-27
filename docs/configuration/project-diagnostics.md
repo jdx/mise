@@ -49,6 +49,11 @@ Checks never run on their own: not when you `cd` into the project and not
 before tasks. Plain [`mise doctor`](/cli/doctor.html) checks mise's own
 installation and does not run them.
 
+[Try a check that fails on purpose](/learn/first-failure.html#check-the-next-missing-piece)
+to see how a hint takes a teammate from a missing file to a working build.
+For a compiler check in a real project, use the
+[C++ and CMake recipe](/mise-cookbook/cpp.html).
+
 ## Check fields
 
 Each `[doctor.checks.<name>]` table accepts:

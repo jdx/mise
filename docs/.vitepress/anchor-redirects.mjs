@@ -241,7 +241,7 @@ export const anchorRedirects = {
   "/bootstrap/setup.html#resolve-a-conflict":
     "/dotfiles/sync.html#resolve-a-conflict",
   "/bootstrap/setup.html#use-a-template-optional":
-    "/dotfiles/managed.html#templates",
+    "/dotfiles/content.html#templates",
   "/bootstrap/shell.html#commands": "/bootstrap/shell.html#preview-and-apply",
   "/bootstrap/shell.html#semantics":
     "/bootstrap/shell.html#existing-startup-files",
@@ -837,7 +837,7 @@ export const anchorRedirects = {
   "/dev-tools/mise-lock.html#python-dependency-graphs":
     "/dev-tools/mise-lock.html#dependency-graphs",
   "/dev-tools/mise-lock.html#rebasing-upgrade-pull-requests":
-    "/dev-tools/upgrade-prs.html#rebase-a-pull-request",
+    "/dev-tools/update-automation.html#rebase-a-pull-request",
   "/dev-tools/mise-lock.html#ruby-precompiled-build-revision-releases":
     "/dev-tools/mise-lock-reference.html#ruby-precompiled-build-revision-releases",
   "/dev-tools/mise-lock.html#runtime-resolution":
@@ -950,7 +950,7 @@ export const anchorRedirects = {
     "/dev-tools/tool-stubs.html#generating-tool-stubs-http",
   "/dev-tools/tool-stubs.html#via-mise-command":
     "/dev-tools/tool-stubs.html#usage",
-  "/dotfiles.html#absent": "/dotfiles/managed.html#absent",
+  "/dotfiles.html#absent": "/dotfiles/lifecycle.html#absent",
   "/dotfiles.html#adding-files-to-a-group":
     "/dotfiles/groups.html#adding-files-to-a-group",
   "/dotfiles.html#capturing-changes":
@@ -959,32 +959,32 @@ export const anchorRedirects = {
   "/dotfiles.html#conflicts": "/dotfiles/managed.html#conflicts",
   "/dotfiles.html#deselecting-and-removing-groups":
     "/dotfiles/groups.html#deselecting-and-removing-groups",
-  "/dotfiles.html#dot-prefix": "/dotfiles/managed.html#dot-prefix",
+  "/dotfiles.html#dot-prefix": "/dotfiles/targets.html#dot-prefix",
   "/dotfiles.html#edit-entries": "/dotfiles/edits.html",
-  "/dotfiles.html#excluding-files": "/dotfiles/managed.html#excluding-files",
+  "/dotfiles.html#excluding-files": "/dotfiles/targets.html#excluding-files",
   "/dotfiles.html#files-directories-and-symlinks":
     "/dotfiles/history.html#explicit-tracking-and-exclusions",
   "/dotfiles.html#git-tracked-directories":
-    "/dotfiles/managed.html#git-tracked-directories",
+    "/dotfiles/targets.html#git-tracked-directories",
   "/dotfiles.html#group-entries": "/dotfiles/groups.html#group-entries",
   "/dotfiles.html#groups": "/dotfiles/groups.html",
-  "/dotfiles.html#inline-content": "/dotfiles/managed.html#inline-content",
+  "/dotfiles.html#inline-content": "/dotfiles/content.html#inline-content",
   "/dotfiles.html#json-output": "/dotfiles/reference.html#json-output",
   "/dotfiles.html#machine-variants": "/dotfiles/history.html#machine-variants",
   "/dotfiles.html#matching-multiple-source-files":
-    "/dotfiles/managed.html#matching-multiple-source-files",
+    "/dotfiles/targets.html#matching-multiple-source-files",
   "/dotfiles.html#merge": "/dotfiles/edits.html#merge",
   "/dotfiles.html#modes": "/dotfiles/managed.html#modes",
   "/dotfiles.html#ownership": "/dotfiles/history.html#ownership",
-  "/dotfiles.html#permissions": "/dotfiles/managed.html#permissions",
+  "/dotfiles.html#permissions": "/dotfiles/lifecycle.html#permissions",
   "/dotfiles.html#platform-specific-destinations":
-    "/dotfiles/managed.html#platform-specific-destinations",
+    "/dotfiles/targets.html#platform-specific-destinations",
   "/dotfiles.html#policies": "/dotfiles/history.html#save-on-request",
   "/dotfiles.html#preview-before-tracking":
     "/dotfiles/history.html#preview-before-tracking",
-  "/dotfiles.html#relative": "/dotfiles/managed.html#relative",
-  "/dotfiles.html#remove-empty": "/dotfiles/managed.html#remove-empty",
-  "/dotfiles.html#root-owned-files": "/dotfiles/managed.html#root-owned-files",
+  "/dotfiles.html#relative": "/dotfiles/targets.html#relative",
+  "/dotfiles.html#remove-empty": "/dotfiles/content.html#remove-empty",
+  "/dotfiles.html#root-owned-files": "/dotfiles/targets.html#root-owned-files",
   "/dotfiles.html#save-edits-automatically":
     "/dotfiles/history.html#automatic-saves",
   "/dotfiles.html#select-files-within-a-tracked-directory":
@@ -998,16 +998,16 @@ export const anchorRedirects = {
     "/dotfiles.html#deploy-from-a-repository",
   "/dotfiles.html#stop-tracking-a-file":
     "/dotfiles/history.html#stop-tracking-a-file",
-  "/dotfiles.html#templates": "/dotfiles/managed.html#templates",
+  "/dotfiles.html#templates": "/dotfiles/content.html#templates",
   "/dotfiles.html#tracking-options":
     "/dotfiles/history.html#explicit-tracking-and-exclusions",
   "/dotfiles.html#try-restoring-a-change":
     "/dotfiles/history.html#rolling-back",
-  "/dotfiles.html#unapplying": "/dotfiles/managed.html#unapplying",
+  "/dotfiles.html#unapplying": "/dotfiles/lifecycle.html#unapplying",
   "/dotfiles.html#variants": "/dotfiles/history.html#variants",
   "/dotfiles.html#whole-file-entries":
     "/dotfiles/managed.html#whole-file-entries",
-  "/dotfiles.html#windows": "/dotfiles/managed.html#windows",
+  "/dotfiles.html#windows": "/dotfiles/targets.html#windows",
   "/dotfiles/history.html#capture-warnings":
     "/dotfiles/reference.html#capture-warnings",
   "/dotfiles/history.html#configuration-reference":
@@ -1727,7 +1727,7 @@ export const anchorRedirects = {
     "/dev-tools/mise-lock.html",
   "/tips-and-tricks.html#machine-bootstrapping": "/bootstrap.html",
   "/tips-and-tricks.html#minimum-release-age":
-    "/security.html#minimum-release-age",
+    "/security/release-age.html#minimum-release-age",
   "/tips-and-tricks.html#mise-cache-clear": "/cache-behavior.html",
   "/tips-and-tricks.html#mise-lock": "/dev-tools/mise-lock.html",
   "/tips-and-tricks.html#mise-run-shorthand":
@@ -1741,7 +1741,7 @@ export const anchorRedirects = {
   "/tips-and-tricks.html#share-task-catalogs":
     "/tasks/task-discovery.html#include-task-files-and-directories",
   "/tips-and-tricks.html#software-verification":
-    "/security.html#download-verification",
+    "/security/verification.html#download-verification",
   "/tips-and-tricks.html#watch-tasks-while-editing":
     "/tasks/running-tasks.html#rerun-tasks-when-files-change",
   "/tool-plugin-development.html#_1-plugin-structure":
@@ -1903,4 +1903,99 @@ export const anchorRedirects = {
     "/dev-tools/verify-tools.html#verifying-installed-tools",
   "/dev-tools/mise-lock.html#verifying-node-and-go":
     "/dev-tools/verify-tools.html#verifying-node-and-go",
+  "/dotfiles/managed.html#templates": "/dotfiles/content.html#templates",
+  "/dotfiles/managed.html#template-includes":
+    "/dotfiles/content.html#template-includes",
+  "/dotfiles/managed.html#remove-empty": "/dotfiles/content.html#remove-empty",
+  "/dotfiles/managed.html#inline-content":
+    "/dotfiles/content.html#inline-content",
+  "/dotfiles/managed.html#fnox": "/dotfiles/content.html#fnox",
+  "/dotfiles/managed.html#directories": "/dotfiles/targets.html#directories",
+  "/dotfiles/managed.html#matching-multiple-source-files":
+    "/dotfiles/targets.html#matching-multiple-source-files",
+  "/dotfiles/managed.html#excluding-files":
+    "/dotfiles/targets.html#excluding-files",
+  "/dotfiles/managed.html#git-tracked-directories":
+    "/dotfiles/targets.html#git-tracked-directories",
+  "/dotfiles/managed.html#dot-prefix": "/dotfiles/targets.html#dot-prefix",
+  "/dotfiles/managed.html#platform-specific-destinations":
+    "/dotfiles/targets.html#platform-specific-destinations",
+  "/dotfiles/managed.html#only-for-a-profile":
+    "/dotfiles/targets.html#only-for-a-profile",
+  "/dotfiles/managed.html#relative": "/dotfiles/targets.html#relative",
+  "/dotfiles/managed.html#main-checkout":
+    "/dotfiles/targets.html#main-checkout",
+  "/dotfiles/managed.html#root-owned-files":
+    "/dotfiles/targets.html#root-owned-files",
+  "/dotfiles/managed.html#windows": "/dotfiles/targets.html#windows",
+  "/dotfiles/managed.html#depends": "/dotfiles/lifecycle.html#depends",
+  "/dotfiles/managed.html#requires-tools":
+    "/dotfiles/lifecycle.html#requires-tools",
+  "/dotfiles/managed.html#permissions": "/dotfiles/lifecycle.html#permissions",
+  "/dotfiles/managed.html#absent": "/dotfiles/lifecycle.html#absent",
+  "/dotfiles/managed.html#unapplying": "/dotfiles/lifecycle.html#unapplying",
+  "/security.html#download-verification":
+    "/security/verification.html#download-verification",
+  "/security.html#software-verification":
+    "/security/verification.html#software-verification",
+  "/security.html#platforms": "/security/inventory.html#platforms",
+  "/security.html#versions-that-do-not-resolve":
+    "/security/inventory.html#versions-that-do-not-resolve",
+  "/security.html#package-urls": "/security/inventory.html#package-urls",
+  "/security.html#limits": "/security/inventory.html#limits",
+  "/security.html#minimum-release-age":
+    "/security/release-age.html#minimum-release-age",
+  "/security.html#which-backends-have-a-default":
+    "/security/release-age.html#which-backends-have-a-default",
+  "/security.html#what-the-cutoff-applies-to":
+    "/security/release-age.html#what-the-cutoff-applies-to",
+  "/security.html#per-tool-cutoffs-and-exclusions":
+    "/security/release-age.html#per-tool-cutoffs-and-exclusions",
+  "/tasks/running-tasks.html#affected-tasks": "/tasks/ci.html#affected-tasks",
+  "/tasks/running-tasks.html#affected-symlinks-and-submodules":
+    "/tasks/ci.html#affected-symlinks-and-submodules",
+  "/tasks/running-tasks.html#sharding": "/tasks/ci.html#sharding",
+  "/tasks/running-tasks.html#run-tasks-at-another-revision":
+    "/tasks/revisions.html#run-tasks-at-another-revision",
+  "/dev-tools/upgrade-prs.html#top-level-upgrade-prs-keys":
+    "/dev-tools/update-groups.html#top-level-upgrade-prs-keys",
+  "/dev-tools/upgrade-prs.html#group-keys":
+    "/dev-tools/update-groups.html#group-keys",
+  "/dev-tools/upgrade-prs.html#how-groups-match-tools-and-packages":
+    "/dev-tools/update-groups.html#how-groups-match-tools-and-packages",
+  "/dev-tools/upgrade-prs.html#provider-matching":
+    "/dev-tools/update-groups.html#provider-matching",
+  "/dev-tools/upgrade-prs.html#matching-cargo-packages-by-repository":
+    "/dev-tools/update-groups.html#matching-cargo-packages-by-repository",
+  "/dev-tools/upgrade-prs.html#breaking-updates":
+    "/dev-tools/update-groups.html#breaking-updates",
+  "/dev-tools/upgrade-prs.html#release-age":
+    "/dev-tools/update-groups.html#release-age",
+  "/dev-tools/upgrade-prs.html#security-fixes":
+    "/dev-tools/update-groups.html#security-fixes",
+  "/dev-tools/upgrade-prs.html#auto-merge":
+    "/dev-tools/update-automation.html#auto-merge",
+  "/dev-tools/upgrade-prs.html#commit-messages":
+    "/dev-tools/update-automation.html#commit-messages",
+  "/dev-tools/upgrade-prs.html#let-a-ci-job-fix-a-pull-request":
+    "/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request",
+  "/dev-tools/upgrade-prs.html#rebase-a-pull-request":
+    "/dev-tools/update-automation.html#rebase-a-pull-request",
+  "/dev-tools/upgrade-prs.html#single-pull-request":
+    "/dev-tools/update-automation.html#single-pull-request",
+  "/dev-tools/upgrade-prs.html#coming-from-renovate":
+    "/dev-tools/update-migration.html#coming-from-renovate",
+  "/dev-tools/upgrade-prs.html#coming-from-dependabot":
+    "/dev-tools/update-migration.html#coming-from-dependabot",
+  "/agents.html#claude-code": "/agents/shells.html#claude-code",
+  "/agents.html#claude-code-plugin": "/agents/shells.html#claude-code-plugin",
+  "/agents.html#claude-code-cloud": "/agents/shells.html#claude-code-cloud",
+  "/agents.html#claude-code-hook": "/agents/shells.html#claude-code-hook",
+  "/agents.html#codex": "/agents/shells.html#codex",
+  "/agents.html#other-agents": "/agents/shells.html#other-agents",
+  "/agents.html#mise-skill-packslip": "/agents/skill.html#mise-skill-packslip",
+  "/agents.html#docs-as-markdown": "/agents/skill.html#docs-as-markdown",
+  "/agents.html#sandbox-provisioning":
+    "/agents/sandbox.html#sandbox-provisioning",
+  "/agents.html#worktrees": "/agents/sandbox.html#worktrees",
 };

@@ -5,9 +5,16 @@ socialDescription: "Configure tools, environment variables, and tasks in mise.to
 
 # mise.toml {#mise-toml-reference}
 
-A project's `mise.toml` declares the tools, environment variables, and tasks the
-project needs. mise combines it with your global config and with config files in
-parent directories.
+When a project's behavior surprises you, follow one value through these steps.
+
+1. **Which files load?** Run `mise config` in the directory where the command
+   runs. Check [the search order](#configuration-hierarchy) for parent and local files.
+2. **Which value wins?** Look up [how that section merges](#merge-behavior-by-section).
+   For a tool, `mise ls --current` shows the request and its source.
+3. **Where will my change go?** Preview `mise use --dry-run node@24` and
+   check [the write target](#target-file-for-write-operations) before editing.
+
+Here is a complete project file with one tool, variable and task.
 
 ```mise-toml [mise.toml]
 [tools]
@@ -394,6 +401,12 @@ mise set NODE_ENV=production    # writes mise.toml
 mise use --env local node@25    # writes mise.local.toml
 mise use --env staging node@24  # writes mise.staging.toml
 ```
+
+For example, suppose `mise.toml` requests Node 20 and `mise.local.toml`
+requests Node 22. After `mise use node@24`, the shared file requests 24.
+Your local file still requests 22, so `mise ls --current node` can still
+show 22. Compare the source column with `git diff -- mise.toml`. A teammate
+without your local override gets the shared request.
 
 When the directory has only `mise.local.toml`, writes go to `mise.local.toml`.
 From a subdirectory without config, writes go to the parent directory's file.

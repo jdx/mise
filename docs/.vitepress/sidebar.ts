@@ -17,6 +17,7 @@ export const sidebar: SidebarItem[] = [
       { text: "Set up your project", link: "/learn/setup" },
       { text: "Starter projects", link: "/learn/starters" },
       { text: "Join a project", link: "/learn/join" },
+      { text: "Fix a failing checkout", link: "/learn/first-failure" },
       { text: "Switch to mise", link: "/learn/migrate" },
     ],
   },
@@ -47,10 +48,39 @@ export const sidebar: SidebarItem[] = [
     text: "Guides",
     items: [
       { text: "Find a guide", link: "/guides/" },
+      {
+        text: "Automated update PRs (experimental)",
+        link: "/dev-tools/upgrade-prs",
+        collapsed: true,
+        items: [
+          {
+            text: "Update groups and release age",
+            link: "/dev-tools/update-groups",
+          },
+          {
+            text: "Automate review and fixes",
+            link: "/dev-tools/update-automation",
+          },
+          {
+            text: "Migrate from Renovate or Dependabot",
+            link: "/dev-tools/update-migration",
+          },
+        ],
+      },
+
       { text: "Editors and IDEs", link: "/ide-integration" },
       { text: "Continuous integration", link: "/continuous-integration" },
       { text: "Docker", link: "/mise-cookbook/docker" },
-      { text: "Coding agents", link: "/agents" },
+      {
+        text: "Coding agents",
+        link: "/agents",
+        collapsed: true,
+        items: [
+          { text: "Agent shell setup", link: "/agents/shells" },
+          { text: "The bundled mise skill", link: "/agents/skill" },
+          { text: "Sandbox setup and worktrees", link: "/agents/sandbox" },
+        ],
+      },
       { text: "AI assistants (MCP)", link: "/mcp" },
     ],
   },
@@ -119,6 +149,7 @@ export const sidebar: SidebarItem[] = [
         link: "/dev-tools/mise-lock",
         collapsed: true,
         items: [
+          { text: "Review an update", link: "/dev-tools/review-lock" },
           { text: "Use lockfiles in CI", link: "/dev-tools/lock-ci" },
           { text: "Verify installed tools", link: "/dev-tools/verify-tools" },
           {
@@ -126,10 +157,6 @@ export const sidebar: SidebarItem[] = [
             link: "/dev-tools/mise-lock-reference",
           },
         ],
-      },
-      {
-        text: "Update pull requests (experimental)",
-        link: "/dev-tools/upgrade-prs",
       },
       { text: "Git provider tokens", link: "/dev-tools/github-tokens" },
       { text: "System installs", link: "/dev-tools/system-installs" },
@@ -169,15 +196,24 @@ export const sidebar: SidebarItem[] = [
     collapsed: true,
     items: [
       { text: "Overview", link: "/tasks/" },
-      { text: "Order tasks", link: "/tasks/dependency-order" },
+      { text: "Task dependency fields", link: "/tasks/dependency-order" },
       { text: "Skip unchanged work", link: "/tasks/incremental-builds" },
       { text: "Limit concurrent tasks", link: "/tasks/resource-locks" },
       { text: "TOML tasks", link: "/tasks/toml-tasks" },
       { text: "File tasks", link: "/tasks/file-tasks" },
       { text: "Task arguments", link: "/tasks/task-arguments" },
-      { text: "Running tasks", link: "/tasks/running-tasks" },
+      {
+        text: "Running tasks",
+        link: "/tasks/running-tasks",
+        collapsed: true,
+        items: [
+          { text: "Select and split CI work", link: "/tasks/ci" },
+          { text: "Test another Git revision", link: "/tasks/revisions" },
+        ],
+      },
       { text: "Task discovery and precedence", link: "/tasks/task-discovery" },
       { text: "Dependencies and execution order", link: "/tasks/architecture" },
+      { text: "Web app and API", link: "/tasks/web-api" },
       { text: "Task templates", link: "/tasks/templates" },
       { text: "Built-in shell (experimental)", link: "/tasks/builtin-shell" },
       { text: "Matrix runs (experimental)", link: "/tasks/matrix" },
@@ -199,6 +235,10 @@ export const sidebar: SidebarItem[] = [
         link: "/tasks/monorepo",
         collapsed: true,
         items: [
+          {
+            text: "Which packages will run?",
+            link: "/tasks/workspace-example",
+          },
           {
             text: "Workspace project graph",
             link: "/tasks/workspace-graph",
@@ -337,7 +377,16 @@ export const sidebar: SidebarItem[] = [
     collapsed: true,
     items: [
       { text: "Overview", link: "/dotfiles" },
-      { text: "Managed files", link: "/dotfiles/managed" },
+      {
+        text: "Managed files",
+        link: "/dotfiles/managed",
+        collapsed: true,
+        items: [
+          { text: "Templates and file contents", link: "/dotfiles/content" },
+          { text: "Directories and target paths", link: "/dotfiles/targets" },
+          { text: "Permissions and removal", link: "/dotfiles/lifecycle" },
+        ],
+      },
       { text: "Groups", link: "/dotfiles/groups" },
       { text: "Edit part of a file", link: "/dotfiles/edits" },
       {
@@ -345,6 +394,10 @@ export const sidebar: SidebarItem[] = [
         link: "/dotfiles/history",
         collapsed: true,
         items: [
+          {
+            text: "Keep an edit on a second machine",
+            link: "/dotfiles/second-machine",
+          },
           { text: "Sync across machines", link: "/dotfiles/sync" },
           { text: "Encrypted files", link: "/dotfiles/encryption" },
         ],
@@ -382,6 +435,7 @@ export const sidebar: SidebarItem[] = [
     text: "Concepts",
     items: [
       { text: "How mise works", link: "/concepts/" },
+      { text: "Which value does my task see?", link: "/concepts/task-values" },
       { text: "Explore a project", link: "/concepts/explore" },
       { text: "mise.toml playground", link: "/configuration/playground" },
     ],
@@ -410,7 +464,16 @@ export const sidebar: SidebarItem[] = [
     text: "Security",
     collapsed: true,
     items: [
-      { text: "Security overview", link: "/security" },
+      {
+        text: "Security overview",
+        link: "/security",
+        collapsed: true,
+        items: [
+          { text: "Verify downloads", link: "/security/verification" },
+          { text: "Inventory project tools", link: "/security/inventory" },
+          { text: "Delay new releases", link: "/security/release-age" },
+        ],
+      },
       { text: "Paranoid mode", link: "/paranoid" },
       { text: "Sandboxing", link: "/sandboxing" },
     ],

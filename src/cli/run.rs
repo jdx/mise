@@ -42,10 +42,13 @@ use tokio::sync::Mutex;
 
 /// Run tasks and their dependencies
 ///
-/// Run one task with `mise run TASK [ARGS...]`, or several with `:::` between
-/// them. Put mise flags before the task name; everything after it goes to the
-/// task. With no task, mise runs the `default` task if there is one, or opens a
-/// task picker in an interactive terminal.
+/// Run `mise run test` to run the project's `test` task and its prerequisites.
+/// Use `mise tasks deps test` to see its declared dependencies first.
+/// To run several tasks, separate them with `:::` as in `mise run lint ::: test`.
+///
+/// Put mise flags before the task name. Everything after the name goes to the
+/// task. With no task, mise runs the `default` task if there is one, or opens
+/// a task picker in an interactive terminal.
 ///
 /// Tasks come from `[tasks]` in `mise.toml` and from task directories such as
 /// `mise-tasks/`. A task with `sources` and `outputs` is skipped while its

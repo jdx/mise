@@ -9,6 +9,10 @@ swift.org for macOS and Linux. Windows is not supported.
 
 ## Quick start
 
+Already have Swift in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current swift`. Save `mise use`
+for adding or changing the request.
+
 Install Swift for the current project and check the selected toolchain:
 
 ```sh
@@ -33,13 +37,15 @@ run = "swift test"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which swift` from the project root.
 
 Compare `mise exec -- swift --version` with the toolchain selected in [Xcode](/ide-integration.html#xcode).
 
 ## Choosing a version
 
+During normal project use, a [locked or installed match](/dev-tools/versions.html#how-requests-resolve)
+can satisfy the request. On a fresh lookup,
 `swift@6` selects the newest 6.x release, `swift@6.4.0` selects that release,
 and `swift@latest` selects the newest release. List the available versions with
 `mise ls-remote swift`. See [version requests](/dev-tools/versions.html) for
@@ -47,7 +53,8 @@ the full syntax.
 
 ## Version files
 
-mise can read `.swift-version`. Enable it for Swift:
+To read `.swift-version`,
+enable version files for Swift:
 
 ```sh
 mise settings add idiomatic_version_file_enable_tools swift

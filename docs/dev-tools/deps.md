@@ -15,6 +15,9 @@ package manager itself and `[deps]` to install the project's packages.
 `[settings]`, as in the examples below, or with `MISE_EXPERIMENTAL=1`.
 :::
 
+If you're unsure which install step failed, [follow a missing Node package](/learn/first-failure.html)
+from the first error to a passing test.
+
 ## Quick start
 
 For an npm project with `package.json` and `package-lock.json`, add:
@@ -571,7 +574,7 @@ same project.
 
 To update project tools and packages together, use `mise upgrade --deps`.
 Add `--bump` to also update tool requests in `mise.toml`. To put the changes
-in [one GitHub pull request](/dev-tools/upgrade-prs.html#single-pull-request)
+in [one GitHub pull request](/dev-tools/update-automation.html#single-pull-request)
 after the project's test task passes:
 
 ```sh

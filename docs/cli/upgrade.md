@@ -12,10 +12,13 @@ description: "Upgrade outdated tools"
 
 Upgrade outdated tools
 
-By default, keeps the range in mise.toml: with `node = "20"`, it installs the
-newest 20.x release. Use `--bump` to upgrade to the newest release overall
-and update the version in mise.toml. Also updates mise.lock when lockfiles
-are enabled; see <https://mise.jdx.dev/dev-tools/mise-lock.html>
+Run `mise upgrade --dry-run` to preview updates. With `node = "24"` in
+mise.toml, `mise upgrade node` installs the newest eligible 24.x release
+and keeps the request. Check the result with `mise ls --current node`.
+
+Use `--bump` to upgrade to the newest release overall and update the
+request in mise.toml. mise also updates mise.lock when lockfiles are
+enabled. See <https://mise.jdx.dev/dev-tools/mise-lock.html>
 
 A run that names no tools also moves the skills `[skills]` declares to what
 their `ref` or `version` names now, unless it is `--interactive` or

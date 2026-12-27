@@ -102,7 +102,7 @@ as `2026.9.1`. Prereleases are excluded unless you enable the
 applies, so a release published within that window is not offered yet. An exact
 version such as `hk@2.5.0`, or one recorded in `mise.lock`, installs during the
 wait; only requests such as `latest` or `2` are held back. See
-[Minimum release age](/security.html#minimum-release-age).
+[Minimum release age](/security/release-age.html#minimum-release-age).
 
 ### How `latest` is selected {#latest}
 

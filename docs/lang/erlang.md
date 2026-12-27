@@ -10,6 +10,10 @@ otherwise.
 
 ## Quick start
 
+Already have Erlang in `mise.toml`? [Review the checkout](/learn/join.html),
+run `mise install` and check `mise ls --current erlang`. Save `mise use`
+for adding or changing the request.
+
 Install Erlang for the project, then print the OTP release without starting an
 interactive shell:
 
@@ -38,13 +42,15 @@ run = "rebar3 eunit"
 
 Run `mise run test` and check that the expected suite runs. In
 [CI](/continuous-integration.html), install the same tools and project
-dependencies before running that task. To check your [editor setup](/ide-integration.html),
+dependencies before running that task. To check your [editor setup](/ide-integration.html#diagnose-an-editor-mismatch),
 run `mise which erl` from the project root.
 
 If an old build fails after an OTP change, compare the OTP release printed by `mise exec -- rebar3 --version` with the quick start above.
 
 ## Choosing a version
 
+During normal project use, a [locked or installed match](/dev-tools/versions.html#how-requests-resolve)
+can satisfy the request. On a fresh lookup,
 `erlang@29` selects the newest 29.x release, `erlang@29.1.1` selects that
 release, and `erlang@latest` selects the newest release. List the available
 versions with `mise ls-remote erlang`. See

@@ -383,7 +383,7 @@ for that OS, for example `mise dot track ~/.zshrc --os macos`. See
   version.
 - To create a file from variables, such as a `~/.gitconfig` with a different
   email on each machine, use a template; see
-  [Templates](/dotfiles/managed.html#templates).
+  [Templates](/dotfiles/content.html#templates).
 - To give each machine a different combination of setup, see
   [Machine modules](/bootstrap/modules.html).
 - For the watcher on other platforms and service management, see

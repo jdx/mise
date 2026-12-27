@@ -756,7 +756,7 @@ The [variant selectors](/dotfiles/reference.html#variant-selectors)
 reference has the scoring rules and what a skipped path means. Tracked
 variants do not accept `target`;
 to deploy a file to a different path on each machine, see
-[Different targets on different machines](/dotfiles/managed.html#platform-specific-destinations).
+[Different targets on different machines](/dotfiles/targets.html#platform-specific-destinations).
 
 ### One version per machine {#machine-variants}
 

@@ -11,10 +11,18 @@ description: "Create or refresh lockfile versions, checksums, and download URLs"
 
 Create or refresh lockfile versions, checksums, and download URLs
 
-Operates on the current config root, including tools declared by tasks.
-Existing matching locked versions are preserved unless `--bump` re-resolves
-their requests. This command does not install tools; `--dry-run` previews
-changes.
+Run `mise lock --dry-run` to preview changes, then `mise lock` to write
+the project lockfile. Review the diff in `mise.lock`. This records
+versions for the current config root, including task tools, without
+installing them. Use `--bump` to resolve matching locked versions again.
+
+Run `mise install --locked` to install from lockfiles. Add
+`--include-task-tools` to prepare task tools and `--include-lazy` for
+tools marked lazy. Locked installs also check inherited tools by default.
+If a parent project supplies a tool from a separate config root, run
+`mise lock` in that root too. Use `mise lock --global` only for global
+and system configs. To choose which scopes must be locked, see
+<https://mise.jdx.dev/dev-tools/lock-ci.html#locking-selected-scopes>
 
 `mise lock TOOL@VERSION` locks that exact version. When the version falls
 outside the configured request, such as `tiny@3.0.1` with `tiny = "2"`, mise

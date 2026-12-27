@@ -15,6 +15,10 @@ The graph is separate from config roots. Config roots tell mise where task
 configuration lives; the graph comes from ecosystem manifests, and a project
 does not need its own `mise.toml` to appear in it.
 
+[Change one package and predict the affected tests](/tasks/workspace-example.html)
+in a small Node workspace. You can follow the exercise without installing
+any npm dependencies.
+
 ## Set up the graph
 
 Mark the repository root as a monorepo root and set `[monorepo].config_roots`:
@@ -323,7 +327,7 @@ root below the monorepo root, when a file in it changes.
 
 Outside a monorepo root, `--affected` has no projects to select, so it selects
 tasks by their `sources` instead. See
-[Run the tasks a change affects](/tasks/running-tasks.html#affected-tasks).
+[Run the tasks a change affects](/tasks/ci.html#affected-tasks).
 
 `--affected-explain` prints each selected project with the reasons it was
 selected (`changed path`, `workspace-global path`, `lockfile change`,

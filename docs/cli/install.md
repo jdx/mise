@@ -12,13 +12,15 @@ description: "Install the tools in your config, or specific tool versions"
 
 Install the tools in your config, or specific tool versions
 
-With no arguments, installs every tool version your config requests that is not
-installed yet. With TOOL@VERSION arguments, installs those versions; a bare tool
-name installs the version your config requests for it.
+In a checkout you trust, run `mise install` to install missing tools from
+the loaded config. Check `mise ls --current` for the versions and their
+source files. Use `mise install --locked` when the project requires an
+exact match with its lockfile.
 
-Installing does not add a tool to your config, so a tool you have not configured
-is not on PATH. Use `mise use` to install a tool and add it to mise.toml, or
-`mise exec <TOOL>@<VERSION> -- <COMMAND>` to run it once.
+`mise install node` installs the configured Node version. An explicit
+request such as `mise install node@24` installs a matching release without
+adding it to your config. Use `mise use node@24` to select it for the
+project, or `mise exec node@24 -- node --version` to try it once.
 
 Versions install in parallel (see --jobs) under the mise data directory, by
 default `~/.local/share/mise/installs/<TOOL>/<VERSION>`.

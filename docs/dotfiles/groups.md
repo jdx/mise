@@ -42,11 +42,11 @@ group with the same name, its table replaces the whole group.
 | `target`         | `~`            | The directory the tree deploys into. A template; see [Target templates](#group-target-templates).                                                                                                                          |
 | `mode`           | `symlink-each` | `symlink-each` links each file, `copy` copies each file and [recreates symlinks](/dotfiles/managed.html#modes), and `symlink` links the whole tree. `dot_prefix`, `manifest`, and `entries` need `symlink-each` or `copy`. |
 | `exclude`        |                | Paths under the root to skip, using the [pattern syntax](/dotfiles/reference.html#patterns).                                                                                                                               |
-| `dot_prefix`     | `false`        | Deploy `dot-<name>` names as `.<name>`, as described in [Visible source names](/dotfiles/managed.html#dot-prefix).                                                                                                         |
-| `manifest`       |                | `"git"` deploys only files in Git's index, as described in [Deploy only files committed to Git](/dotfiles/managed.html#git-tracked-directories).                                                                           |
-| `relative`       |                | Link by relative paths, as described in [Relative symlinks](/dotfiles/managed.html#relative).                                                                                                                              |
-| `depends`        |                | Groups (by name) and whole-file entries (by target path) mise writes before this group and its entries, as described in [Wait for other entries](/dotfiles/managed.html#depends).                                          |
-| `requires_tools` | `false`        | `mise bootstrap` deploys this group and its entries after it installs `[tools]`, as described in [Wait for your tools in a bootstrap](/dotfiles/managed.html#requires-tools).                                              |
+| `dot_prefix`     | `false`        | Deploy `dot-<name>` names as `.<name>`, as described in [Visible source names](/dotfiles/targets.html#dot-prefix).                                                                                                         |
+| `manifest`       |                | `"git"` deploys only files in Git's index, as described in [Deploy only files committed to Git](/dotfiles/targets.html#git-tracked-directories).                                                                           |
+| `relative`       |                | Link by relative paths, as described in [Relative symlinks](/dotfiles/targets.html#relative).                                                                                                                              |
+| `depends`        |                | Groups (by name) and whole-file entries (by target path) mise writes before this group and its entries, as described in [Wait for other entries](/dotfiles/lifecycle.html#depends).                                        |
+| `requires_tools` | `false`        | `mise bootstrap` deploys this group and its entries after it installs `[tools]`, as described in [Wait for your tools in a bootstrap](/dotfiles/lifecycle.html#requires-tools).                                            |
 | `entries`        |                | Whole-file entries for parts of the tree; see [Group entries](#group-entries). Requires `symlink-each` or `copy`.                                                                                                          |
 
 A group with `mode = "symlink"` and an `entries` table is invalid: mise warns
@@ -56,7 +56,7 @@ and `manifest`.
 ### Target templates {#group-target-templates}
 
 A group's `target` is a template, rendered like a
-[variant's target](/dotfiles/managed.html#platform-specific-destinations),
+[variant's target](/dotfiles/targets.html#platform-specific-destinations),
 so the directory a group deploys into can come from the machine's
 environment:
 
@@ -111,7 +111,7 @@ dot_prefix = true
   a file as one link, or as one copy in a `copy` group. The exception is an
   entry that sets only `permissions`: it does not inherit the group's `mode`,
   deploys nothing, and only adjusts the permissions of an existing target (see
-  [Permissions](/dotfiles/managed.html#permissions)). To deploy a file and set
+  [Permissions](/dotfiles/lifecycle.html#permissions)). To deploy a file and set
   its permissions, set `mode` too, for example
   `{ mode = "copy", permissions = "0600" }`.
 - An entry that walks a directory inherits the group's `dot_prefix` and

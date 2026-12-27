@@ -4,13 +4,12 @@ description: "Install mise, then give a project its own Node.js version, environ
 
 # Getting started
 
-Install mise, then give a project its own Node.js version, an environment
-variable and a task. Steps 1 to 3 work without changing your shell
-configuration; step 4 adds optional shell activation.
+Try Node.js in an empty directory, then turn that one command into a project
+you can share. You can stop after step 3 without editing your shell profile.
 
-Joining a team? [Start from a checkout](/learn/join.html). To add mise to
-a repository, follow the [existing project guide](/walkthrough.html).
-For a hands-on course, [build Hello from scratch](/learn/).
+- Already have a `mise.toml`? [Run the project's own setup](/learn/join.html).
+- Adding mise to a repository? [Keep the versions your team uses](/walkthrough.html).
+- Want examples for your OS and languages? [Build a setup plan](/learn/setup.html).
 
 ## 1. Install mise {#installing-mise-cli}
 
@@ -32,9 +31,12 @@ Homebrew, apt, dnf and other package managers, see
 
 ## 2. Run a tool {#mise-exec-run}
 
-[`mise exec`](/cli/exec.html) runs a command with a specific tool version:
+Start in a directory you control outside any existing project. Create a
+scratch folder and run Node.js with [`mise exec`](/cli/exec.html).
 
 ```sh
+mkdir my-project
+cd my-project
 mise exec node@24 -- node --version
 # v24.x.x
 ```
@@ -44,12 +46,10 @@ mise downloads Node.js 24 if it is not installed, then runs the command after
 
 ## 3. Set up a project {#set-up-a-project}
 
-Create a directory and select Node.js 24 for it:
+From `my-project`, save that choice so you can leave off `node@24` next time.
 
 ```sh
-mkdir my-project
-cd my-project
-mise use node@24
+mise use --path mise.toml node@24
 ```
 
 [`mise use`](/cli/use.html) installs Node.js 24 if needed and records the
@@ -111,13 +111,18 @@ environment, then runs the task.
 
 ### Check what mise selected {#confirm-what-is-active}
 
-From the project directory:
+Run these from `my-project`. Look for your `mise.toml`, a Node 24 release and a task named `hello`.
 
 ```sh
 mise config ls     # config files in use
 mise ls --current  # selected tool versions
 mise tasks ls      # available tasks
 ```
+
+If the output differs, check the file listed next to Node and
+[trace the active config](/diagnose.html) before changing versions.
+To finish the trial, leave `my-project`. You can discard the folder if it
+only contains this example. The Node installation remains available to mise.
 
 ### Trust project configuration {#trust}
 

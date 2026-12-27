@@ -45,4 +45,7 @@ from the root.
 with the qualified name. Return to the root and run `mise run check`.
 See [monorepo tasks](/tasks/monorepo.html) to include the site in CI.
 
+**Go further.** In a separate project, [change a shared library](/tasks/workspace-example.html)
+and predict which packages CI will test.
+
 [Next · Preview machine setup](/learn/machine.html)
