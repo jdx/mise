@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The hosted catalog has no rows for Linux arm64, so its `nix:` tools come from the pinned nixpkgs.
 detect_platform
-if [[ $MISE_PLATFORM != linux-* && $MISE_PLATFORM != macos-arm64 ]]; then
+if [[ $MISE_PLATFORM != linux-x64* && $MISE_PLATFORM != linux-arm64* && $MISE_PLATFORM != macos-arm64 ]]; then
   exit 0
 fi
 
@@ -42,7 +42,8 @@ PY
 )"
 export MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH
 
-# Both the default source order and the explicit one list the versions of the pinned nixpkgs.
+# The pinned nixpkgs lists the versions, also while the hosted index can't be reached.
+# test_nix_hosted_slow covers an index that has no rows for this platform.
 arm="MISE_OS=linux MISE_ARCH=arm64"
 assert "$arm mise ls-remote nix:sample" "2.3"
 assert "$arm mise latest nix:split" "1.1"

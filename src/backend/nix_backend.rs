@@ -374,7 +374,13 @@ impl Backend for NixBackend {
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    ))]
     #[tokio::test]
     async fn one_process_looks_up_the_versions_of_a_tool_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
