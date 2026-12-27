@@ -1399,7 +1399,10 @@ pub(crate) async fn fetch_github_config(
 ) -> Result<String> {
     let source = RepoCommit::github(repo, commit);
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let listing = list_repo_dir(source.api_url, repo, commit, dir, &mut 0).await?;
+    // As text, so that a listing over its own limit does not pass for a file over `max_bytes`.
+    let listing = list_repo_dir(source.api_url, repo, commit, dir, &mut 0)
+        .await
+        .map_err(|err| eyre!("{err:#}"))?;
     let is_file = listing.entries.iter().any(|entry| {
         entry.name == name && repo_entry_action(name, &entry.kind) == RepoEntryAction::Download
     });
@@ -1412,6 +1415,8 @@ pub(crate) async fn fetch_github_config(
         .without_host_auth()
         .headers(&headers)
         .max_bytes(max_bytes as usize)
+        // The caller parses and counts whatever arrives, and HTML is no valid config.
+        .allow_html()
         .send()
         .await
 }

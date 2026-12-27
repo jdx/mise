@@ -23,6 +23,7 @@ FILES = {
     "link.toml": '[tools]\njq = "1.6"\n',
     "huge.toml": "#" * (16 * 1024 * 1024 + 1),
     "junk.toml": "x" * (1024 * 1024),
+    "page.toml": "<!DOCTYPE html>" + "x" * (1024 * 1024),
 }
 
 
@@ -190,11 +191,13 @@ rm tools/big.toml
 # what is fetched counts too, also when it is no valid include
 include "\"git::https://github.com/org/shared.git//huge.toml?ref=$sha\""
 assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
-junk="\"git::https://github.com/org/shared.git//junk.toml?ref=$sha\""
-include "$junk, $junk"
-assert_contains "MISE_SAFE=1 mise ls 2>&1" "not a valid config include"
-include "$(printf "%s, " "$junk"{,,,,,,,,,,,,,,,,})"
-assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
+for file in junk.toml page.toml; do
+  junk="\"git::https://github.com/org/shared.git//$file?ref=$sha\""
+  include "$junk, $junk"
+  assert_contains "MISE_SAFE=1 mise ls 2>&1" "not a valid config include"
+  include "$(printf "%s, " "$junk"{,,,,,,,,,,,,,,,,})"
+  assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
+done
 
 echo "=== the deferred cleanup removes no tool, and finishes a removal ==="
 include "\"git::https://github.com/org/shared.git//missing.toml?ref=$sha\""
