@@ -158,3 +158,83 @@ EOF2
 assert_fail "mise run unreached"
 assert_not_contains "mise run unreached 2>&1 || true" "/later"
 up ""
+
+# Two worktrees share a daemon. The second run needs it even while waiting
+# for the first run's task lock, and takes over cleanup when the first exits.
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+mkdir "$HOME/shared"
+cd "$HOME/shared"
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+
+[daemons.api]
+main_checkout = true
+run = "exec sleep 600"
+ready_delay = 0
+
+[daemons.broken]
+run = "exit 1"
+
+[tasks.failed-keep]
+daemons = ["api", "broken"]
+run = "echo unreachable"
+
+[tasks.hold]
+daemons = { name = "api", stop = "after" }
+lock = "integration"
+run = '''
+touch ready
+i=0
+while [ ! -f release ]; do
+  i=$((i + 1))
+  [ "$i" -lt 600 ] || exit 1
+  sleep 0.1
+done
+'''
+
+[tasks.keep]
+daemons = "api"
+run = "echo keep"
+TOML
+git init -q -b main
+git add mise.toml
+git commit -qm init
+git worktree add -qb feature "$HOME/linked"
+finish_holders() {
+  touch "$HOME/shared/release" "$HOME/linked/release"
+  wait || true
+  pitchfork supervisor stop >/dev/null 2>&1 || true
+}
+trap finish_holders EXIT
+mise run hold &
+first=$!
+wait_for_file ready first 30 "$first"
+(cd "$HOME/linked" && mise run hold) >second.log 2>&1 &
+second=$!
+for _ in $(seq 300); do
+  grep -q 'waiting for lock integration' second.log && break
+  sleep 0.1
+done
+assert_contains "cat second.log" "waiting for lock integration"
+touch release
+wait "$first"
+wait_for_file "$HOME/linked/ready" second 30 "$second"
+up "api"
+# A failed start must not cancel the remaining run's cleanup.
+assert_fail "mise run failed-keep"
+touch "$HOME/linked/release"
+wait "$second"
+up ""
+
+# A concurrent persistent requirement cancels cleanup even if it exits first.
+rm ready release
+mise run hold &
+first=$!
+wait_for_file ready first 30 "$first"
+mise run keep
+touch release
+wait "$first"
+up "api"
+mise daemons stop api

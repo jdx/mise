@@ -12,6 +12,7 @@ use crate::task::Task;
 use crate::ui::ctrlc;
 use eyre::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -132,16 +133,87 @@ async fn spare_dependencies(
     Ok(())
 }
 
-/// Daemons this run started for a `stop = "after"` requirement, to be stopped
-/// when it ends. The run holds this, so that it outlives a run cancelled by
-/// `--timeout`.
+/// One shared file lock per run, scoped to the owning project and pitchfork
+/// id. The project lock serializes joining and leaving, including the status
+/// check and the actual stop. Only the shared lock lives across task execution.
+/// No live lock means no ownership, even if a killed run left the file behind.
+struct Lease {
+    id: String,
+    file: File,
+}
+
+impl Lease {
+    fn path(dir: &Path, id: &str) -> PathBuf {
+        let key = mise_util::hash::hash_to_str(&id);
+        dir.join(format!("stop-after-{key}.lock"))
+    }
+
+    fn exclusive(file: &File) -> Result<bool> {
+        match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(err)) => Err(err.into()),
+        }
+    }
+
+    // Keep the cleanup marker separate: on Windows a shared lock can prevent
+    // another process from writing the locked file. The project lock guards
+    // the marker, and only a live lease gives it meaning.
+    fn managed(dir: &Path, id: &str) -> Result<bool> {
+        let path = Self::path(dir, id);
+        if !path.with_extension("after").try_exists()? {
+            return Ok(false);
+        }
+        let file = File::options().read(true).write(true).open(path)?;
+        Ok(!Self::exclusive(&file)?)
+    }
+
+    fn keep(dir: &Path, id: &str) -> Result<()> {
+        let marker = Self::path(dir, id).with_extension("after");
+        if marker.try_exists()? {
+            std::fs::remove_file(marker)?;
+        }
+        Ok(())
+    }
+
+    fn acquire(dir: &Path, id: String) -> Result<Self> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(Self::path(dir, &id))?;
+        if Self::exclusive(&file)? {
+            File::create(Self::path(dir, &id).with_extension("after"))?;
+            file.unlock()?;
+        }
+        file.lock_shared()?;
+        Ok(Self { id, file })
+    }
+
+    fn last(self, dir: &Path) -> Result<Option<String>> {
+        self.file.unlock()?;
+        if !Self::exclusive(&self.file)? {
+            return Ok(None);
+        }
+        let marker = Self::path(dir, &self.id).with_extension("after");
+        if !marker.try_exists()? {
+            return Ok(None);
+        }
+        std::fs::remove_file(marker)?;
+        Ok(Some(self.id))
+    }
+}
+
+/// The run holds these leases so they outlive cancellation by `--timeout`.
 #[derive(Default)]
 pub struct StopAfter(Mutex<Vec<Started>>);
 
 struct Started {
     rt: Arc<runtime::Runtime>,
     root: PathBuf,
-    ids: Vec<String>,
+    state_dir: PathBuf,
+    leases: Vec<Lease>,
     quiet: bool,
 }
 
@@ -157,10 +229,29 @@ impl StopAfter {
         for Started {
             rt,
             root,
-            ids,
+            state_dir,
+            leases,
             quiet,
         } in started.into_iter().rev()
         {
+            let _lock = match super::ProjectLock::acquire_for_state_dir(&state_dir) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    warn!("cannot lock {} for daemon cleanup: {err}", root.display());
+                    continue;
+                }
+            };
+            let mut ids = vec![];
+            for lease in leases {
+                match lease.last(&state_dir) {
+                    Ok(Some(id)) => ids.push(id),
+                    Ok(None) => {}
+                    Err(err) => warn!("cannot check daemon lease: {err}"),
+                }
+            }
+            if ids.is_empty() {
+                continue;
+            }
             match rt.stop(&root, &ids).await {
                 Ok(()) if !quiet => info!("stopped daemon {}", ids.join(", ")),
                 Ok(()) => {}
@@ -469,8 +560,7 @@ pub async fn start(
             })
             .cloned()
             .collect();
-        // Asked under the project lock, before anything is started: only a
-        // daemon that is down now is this run's to stop.
+        // A running daemon is ours only if another run still holds it.
         let mut ours = vec![];
         if let Some(names) = stopping.get(&root) {
             for id in &ids {
@@ -480,6 +570,9 @@ pub async fn start(
                 }
                 match rt.is_up(&root, id).await {
                     Some(false) => ours.push(id.clone()),
+                    Some(true) if Lease::managed(&super::state_dir(&root), id)? => {
+                        ours.push(id.clone())
+                    }
                     Some(true) => {}
                     None => warn!(
                         "cannot tell whether daemon {id} is already running, so it will not be stopped after the run"
@@ -546,7 +639,7 @@ pub async fn start(
         ctrlc::exit_on_ctrl_c(false);
     }
     let mut reach = reach.into_iter();
-    for (rt, root, ids, checked, ports, _, _project_lock) in pending {
+    for (rt, root, ids, checked, ports, ours, _project_lock) in pending {
         let reach = reach.next().unwrap_or_default();
         // Recorded just before the start that can bring them up, so that one
         // which fails or is interrupted still has its daemons stopped, and a
@@ -558,10 +651,18 @@ pub async fn start(
             });
             *ours = later;
             if !now.is_empty() {
+                // Remember both paths before tasks can move a worktree or
+                // retarget a symlink to a different project.
+                let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                let state_dir = super::state_dir(&root);
                 stop_after.0.lock().unwrap().push(Started {
                     rt: rt.clone(),
-                    root: root.clone(),
-                    ids: now,
+                    root,
+                    leases: now
+                        .into_iter()
+                        .map(|id| Lease::acquire(&state_dir, id))
+                        .collect::<Result<_>>()?,
+                    state_dir,
                     quiet: hush,
                 });
             }
@@ -572,6 +673,13 @@ pub async fn start(
         }
         rt.start(&root, [args, ids].concat(), &checked, &ports)
             .await?;
+        // Only a successful start can cancel another run's cleanup. The
+        // project lock still excludes that run's stop until this is done.
+        for id in checked {
+            if !ours.contains(&id) {
+                Lease::keep(&super::state_dir(&root), &id)?;
+            }
+        }
     }
     if !stop_after.is_empty() && ctrlc::is_cancelled() {
         return Err(crate::request_exit(130));
@@ -585,6 +693,26 @@ mod tests {
     use crate::daemons::Daemon;
     use crate::task::TaskDaemons;
     use mise_config::task::{TaskDaemon, TaskDaemonOptions, TaskDaemonStop};
+
+    #[test]
+    fn persistent_requirement_cancels_shared_cleanup() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let dir = project.path();
+        let acquire = || Lease::acquire(dir, "api".into());
+        let first = acquire()?;
+        let second = acquire()?;
+        assert!(Lease::managed(dir, "api")?);
+        Lease::keep(dir, "api")?;
+        assert!(!Lease::managed(dir, "api")?);
+        assert_eq!(first.last(dir)?, None);
+        assert_eq!(second.last(dir)?, None);
+
+        // An abandoned marker alone never claims a running daemon.
+        drop(acquire()?);
+        assert!(!Lease::managed(dir, "api")?);
+        assert_eq!(acquire()?.last(dir)?.as_deref(), Some("api"));
+        Ok(())
+    }
 
     fn task(name: &str, daemons: Option<TaskDaemons>) -> Task {
         Task {

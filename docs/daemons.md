@@ -303,19 +303,22 @@ run = "cargo test --test api"
 succeeds, fails, reaches `--timeout` or is interrupted with Ctrl-C. `postgres`
 keeps running.
 
-- Only a daemon this run started is stopped. If `api` was already running, the
-  run uses it as it is, without restarting it, and leaves it running.
+- If you started `api` yourself, mise reuses it and leaves it running.
+- When overlapping runs request `stop = "after"`, the last run to finish
+  stops the daemon. A run counts as soon as it acquires the daemon, even
+  while waiting for a task [lock](/tasks/resource-locks.html#lock).
+  This also applies across worktrees sharing a `main_checkout` daemon.
 - The daemon stops after the whole run, including `depends_post` tasks, not
   after the single task that asked for it.
-- It keeps running if any other task in the run requires it without
+- It keeps running if any task in the same or an overlapping run requires it without
   `stop = "after"`, or if a daemon that stays up depends on it.
 - Its `depends` daemons keep running. List one with `stop = "after"` to stop it
   as well.
-- A second `mise run` that starts while the first is running reuses the daemon,
-  and the first one still stops it when it ends.
-- Killing mise (`SIGTERM` or `SIGKILL`) leaves the daemon running.
+- Killing mise (`SIGTERM` or `SIGKILL`) releases its claim without stopping
+  the daemon. Another participating run can still stop it when it finishes.
 
-This needs mise 2026.12.16 or later. Older versions reject the table form.
+The table form requires mise 2026.12.16 or later. For shared cleanup,
+all overlapping runs need a version that supports it.
 
 Only the tasks resolved before the run starts, the tasks you name and their
 `depends`, start their daemons. A task called from `run = [{ task = "..." }]`
