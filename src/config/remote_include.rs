@@ -122,9 +122,10 @@ async fn merge_safe_includes(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFi
     merge(cf, fragments)
 }
 
-/// The local includes of `cf` that safe mode skips because there is no such file, for
-/// `hook-env` to look for at each prompt. Outside safe mode a missing one fails the command.
-pub(super) fn missing_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
+/// The local includes of `cf` that safe mode skips because there is no such file or this user
+/// may not read it, for `hook-env` to try at each prompt. Outside safe mode one fails the
+/// command.
+pub(super) fn unreadable_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
     let parent = cf.get_path();
     if !Settings::safe_mode() || is_global_config(parent) {
         return vec![];
@@ -132,16 +133,20 @@ pub(super) fn missing_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
     cf.unrendered_includes()
         .iter()
         .filter_map(|reference| match SafeInclude::of(parent, reference) {
-            Some(SafeInclude::Local { path, .. }) if !path.is_file() => Some(path),
+            Some(SafeInclude::Local { path, .. }) if !opens(&path) => Some(path),
             _ => None,
         })
         .collect()
 }
 
-/// Whether an include that was missing is a file now. Its links are followed only after they
+fn opens(path: &Path) -> bool {
+    path.is_file() && std::fs::File::open(path).is_ok()
+}
+
+/// Whether an include that could not be read can be now. Its links are followed only after they
 /// are known to lead to no network share, since one may have changed since the config loaded.
-pub(crate) fn exists_now(path: &Path) -> bool {
-    !leads_to_network_share(path) && path.is_file()
+pub(crate) fn is_readable_now(path: &Path) -> bool {
+    !leads_to_network_share(path) && opens(path)
 }
 
 /// Takes the size of `body` from the bytes that the includes of `parent` may still hold.
