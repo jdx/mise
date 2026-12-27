@@ -8,7 +8,7 @@ use super::*;
 use crate::config::miserc::find_miserc_files;
 use crate::config::safe_mode_skipped_source;
 use crate::file::display_path;
-use crate::hook_env::HookEnvSession;
+use crate::hook_env::{HookEnvSession, files_on_share};
 use crate::lockfile::{GraphRef, Lockfile, UvLock, lockfile_exists};
 use crate::test::{SafeMode, load_settings};
 use std::fs;
@@ -205,6 +205,28 @@ fn a_loaded_file_that_became_a_link_to_a_share_counts_as_changed() {
     load_settings(None);
     assert!(!session.moved_to_share(&config));
     drop(safe);
+}
+
+#[test]
+fn a_project_file_on_a_share_is_not_recorded_as_one_that_always_was() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    let project_file = root.join(".mise.toml");
+    let named_by_user = root.join("template");
+    for link in [&project_file, &named_by_user] {
+        symlink_file(format!(r"{SHARE}\x"), link).unwrap();
+    }
+    let files = [
+        project_file.clone(),
+        named_by_user.clone(),
+        root.join("mise.toml"),
+    ];
+    // The project's own file was a link to no share when it loaded, so it moved since.
+    assert_eq!(
+        files_on_share(files.iter(), &[project_file].into()),
+        [named_by_user]
+    );
 }
 
 #[test]
