@@ -31,3 +31,15 @@ assert "cmp mise.toml before.toml"
 mkdir empty
 assert_fail "mise use --path empty/mise.toml dummy@other-dummy"
 assert_fail "test -e empty/mise.toml"
+
+# If the file can't be saved, the error still names the tool that failed.
+if [ "$(id -u)" != 0 ]; then
+  mkdir readonly
+  echo '[tools]' >readonly/mise.toml
+  chmod 555 readonly
+  output=$(mise use --path readonly/mise.toml tiny@2.0.0 dummy@other-dummy 2>&1) && fail "mise use must fail"
+  chmod 755 readonly
+  assert_contains_text "$output" "Failed to install asdf:dummy@other-dummy"
+  assert_contains_text "$output" "denied"
+  assert "cat readonly/mise.toml" "[tools]"
+fi
