@@ -1,5 +1,6 @@
 //! Synthetic Linux builds and replay against a temporary, signed input store.
 use super::*;
+use crate::backend::nix_backend::flake::cache::Cache;
 use base64::prelude::*;
 use jdix_store::source::nar_from_files;
 use sha2::{Digest, Sha256};
@@ -129,7 +130,16 @@ impl Fixture {
         requested: Option<&str>,
         with_go: bool,
     ) -> Result<Self> {
-        let (project, flake, mut pkg) = snapshot(with_dependency, outputs, with_go)?;
+        let project = snapshot(with_dependency, outputs, with_go)?;
+        Self::of(project, with_dependency, requested, with_go)
+    }
+
+    fn of(
+        (project, flake, mut pkg): (TempDir, LocalFlake, ResolvedInstallable),
+        with_dependency: bool,
+        requested: Option<&str>,
+        with_go: bool,
+    ) -> Result<Self> {
         let module_keys = if with_go {
             module_inputs(&mut pkg)
         } else {
@@ -606,5 +616,80 @@ fn a_build_that_another_version_relocated_is_relocated_again_once() -> Result<()
     let again = case.offline(local)?;
     assert_eq!(fs::read_to_string(&again)?, case.expected);
     assert_eq!(case.offline(local)?, again);
+    Ok(())
+}
+
+/// A build that uses the whole tree of a locked input, which only `cache` has.
+fn with_input(cache: &Cache) -> Result<Fixture> {
+    use jdix_nix_build::SourceCache;
+    let project = tempfile::tempdir()?;
+    let flake = FLAKE
+        .replace(
+            "outputs = { self }:",
+            r#"inputs.data = { url = "github:example/data"; flake = false; };
+               outputs = { self, data }:"#,
+        )
+        .replace("src = self;", "src = data;")
+        .replace("PACKAGE_OUTPUTS", r#"[ "out" ]"#)
+        .replace("WITH_GO", "false")
+        .replace("WITH_DEPENDENCY", "false");
+    fs::write(project.path().join("flake.nix"), flake)?;
+    let nar = nar_from_files([("message", MESSAGE.as_bytes(), false)])?;
+    let hash = jdix_store::source::nar_hash(&nar);
+    cache.store(&hash, &nar)?;
+    let source = serde_json::json!({"type": "github", "owner": "example", "repo": "data"});
+    let mut locked = source.clone();
+    locked["rev"] = "a".repeat(40).into();
+    locked["lastModified"] = 1_000_000_000.into();
+    locked["narHash"] = hash.into();
+    let lock = serde_json::json!({
+        "version": 7,
+        "root": "root",
+        "nodes": {
+            "root": {"inputs": {"data": "data"}},
+            "data": {"original": source, "locked": locked, "flake": false},
+        },
+    });
+    fs::write(project.path().join("flake.lock"), lock.to_string())?;
+    let flake = LocalFlake::snapshot(&project.path().canonicalize()?, |_| true)?;
+    let inputs = crate::backend::nix_backend::flake::inputs::fetch(&flake, cache, true)?;
+    let pkg =
+        flake.resolve_installable(&inputs, "x86_64-linux", Installable::Package("default"))?;
+    Fixture::of((project, flake, pkg), false, None, false)
+}
+
+#[test]
+#[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
+fn relocating_again_without_a_needed_input_keeps_the_earlier_build() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = Cache::new(dir.path().join("inputs"))?;
+    let empty = Cache::new(dir.path().join("empty"))?;
+    let case = with_input(&cache)?;
+    let cached = Local {
+        cache: &cache,
+        ..case.local(None)
+    };
+    let gone = Local {
+        cache: &empty,
+        ..cached
+    };
+    let path = case.build(cached)?;
+    relocated_before(case.data.path(), &path, None)?;
+    assert_eq!(case.offline(gone)?, path);
+    // A cached one is used, online too.
+    let again = case.online(cached, miss)?;
+    assert_ne!(again, path);
+    assert_eq!(fs::read_to_string(&again)?, case.expected);
+    assert_eq!(case.offline(gone)?, again);
+    // Without the input too, a damaged original is an error.
+    relocated_before(case.data.path(), &again, None)?;
+    let shell = walkdir::WalkDir::new(case.root.path().join("runtime/local"))
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.path().ends_with("bin/sh"))
+        .unwrap();
+    fs::set_permissions(shell.path(), fs::Permissions::from_mode(0o600))?;
+    fs::write(shell.path(), "damaged")?;
+    assert!(case.offline(gone).is_err());
     Ok(())
 }

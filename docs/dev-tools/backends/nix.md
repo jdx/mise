@@ -464,7 +464,11 @@ Key behavior differences to keep in mind:
   after seven unused days (see [Remove tools and reclaim space](#cleanup)).
   After an update that changes how mise relocates packages, the next build
   prints a new path once: mise relocates the output again from the originals it
-  kept, without building or downloading. The earlier copy stays in place.
+  kept, without building again. It downloads only a flake input that a local
+  build needs and that is no longer cached. The earlier copy stays in place. If
+  a local build can't be relocated again, because an original is missing or
+  there is too little space, mise warns and prints the earlier path. A disk with
+  no room even for a new folder is still an error.
 - `mise nix run` runs the app on the host with your permissions in the current
   directory. On Linux, pass `--sandbox` to run it inside Bubblewrap with
   original `/nix/store` paths and no checkout, host environment, or network

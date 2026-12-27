@@ -20,21 +20,61 @@ pub(super) struct Prepared<'a> {
     vendor: Option<go::Vendor<'a>>,
 }
 
-/// The build that `entry` retained, if it is still there, where its output is,
-/// and whether this version of [jdix_relocate] made it. One that was modified
-/// is an error, whoever made it.
+/// A build that is still there from an earlier run.
+struct Earlier {
+    dir: output::Prefix,
+    /// Where its output is.
+    selected: PathBuf,
+    digest: [u8; 32],
+    /// Whether this version of [jdix_relocate] made it.
+    current: bool,
+}
+
+impl Earlier {
+    fn verify(&self) -> Result<()> {
+        ensure!(
+            super::super::generation::hash_prefix_tree(&self.dir.path.join("r"))? == self.digest,
+            "retained local Nix build prefix {} was modified",
+            self.dir.path.display()
+        );
+        Ok(())
+    }
+
+    /// Use this one if `err`, from making it again from the originals in
+    /// `store`, allows that.
+    fn instead(
+        self,
+        logical: &str,
+        store: &Path,
+        err: eyre::Report,
+    ) -> Result<(output::Prefix, PathBuf)> {
+        if !is_unavailable(&err, store) {
+            return Err(err);
+        }
+        // Again, as the attempt can take minutes.
+        self.verify()?;
+        warn!(
+            "could not relocate {logical} again. Using {}, which another version of mise relocated: {err:#}",
+            self.selected.display()
+        );
+        Ok((self.dir, self.selected))
+    }
+}
+
+/// The build that `entry` retained, if it is still there. One that was
+/// modified is an error, whoever made it.
 fn earlier_build(
     entry: &Entry,
     root: &Path,
     logical: &str,
     store_name: &str,
     lease: &std::sync::Arc<Lease>,
-) -> Result<Option<(output::Prefix, PathBuf, bool)>> {
+) -> Result<Option<Earlier>> {
     let Some(build) = entry.retained_build()? else {
         return Ok(None);
     };
-    let reused = match output::retained::candidate_with_lease(root, &build.id, logical, lease) {
-        Ok(reused) => reused,
+    let dir = match output::retained::candidate_with_lease(root, &build.id, logical, lease) {
+        Ok(dir) => dir,
         // Retained prefix was removed externally; relocate fresh.
         Err(err)
             if err
@@ -45,21 +85,21 @@ fn earlier_build(
         }
         Err(err) => return Err(err),
     };
-    let prefix = reused.path.join("r");
-    ensure!(
-        super::super::generation::hash_prefix_tree(&prefix)? == build.digest,
-        "retained local Nix build prefix {} was modified",
-        reused.path.display()
-    );
-    let selected = prefix.join(build.alias.as_deref().unwrap_or(store_name));
-    if selected.symlink_metadata().is_err() {
+    let name = build.alias.as_deref().unwrap_or(store_name);
+    let earlier = Earlier {
+        selected: dir.path.join("r").join(name),
+        dir,
+        digest: build.digest,
+        current: build.transform == Some(jdix_relocate::TRANSFORM_VERSION),
+    };
+    earlier.verify()?;
+    if earlier.selected.symlink_metadata().is_err() {
         // mise 2026.12.15 did not record a shortened name. Relocate fresh,
         // which records it.
         crate::remove_by!("2027.12.0", "nix-build-pin-without-alias");
         return Ok(None);
     }
-    let current = build.transform == Some(jdix_relocate::TRANSFORM_VERSION);
-    Ok(Some((reused, selected, current)))
+    Ok(Some(earlier))
 }
 
 impl Local<'_> {
@@ -177,14 +217,13 @@ impl Local<'_> {
         let entry = self.entry(root, (selection.resolved, selection.name), offline)?;
         let mut earlier = None;
         if let Some((_, store, _)) = entry.existing()?
-            && let Some((reused, selected, current)) =
-                earlier_build(&entry, root, logical, store_name, &dir.lease)?
+            && let Some(found) = earlier_build(&entry, root, logical, store_name, &dir.lease)?
         {
-            if current {
-                return Ok((reused, selected));
+            if found.current {
+                return Ok((found.dir, found.selected));
             }
             info!("relocating {logical} again, as another version of mise did it last");
-            earlier = Some((reused, selected, store));
+            earlier = Some((found, store));
         }
         let lease = std::sync::Arc::clone(&dir.lease);
         let prefix = dir.path.join("r");
@@ -228,15 +267,8 @@ impl Local<'_> {
         );
         match (made, earlier) {
             (Ok(selected), _) => Ok((dir, selected)),
-            // The earlier one is as it was made. Only a failed check stops.
-            (Err(err), Some((reused, selected, store))) if is_unavailable(&err, &store) => {
-                warn!(
-                    "could not relocate {logical} again. Using {}, which another version of mise relocated: {err:#}",
-                    selected.display()
-                );
-                Ok((reused, selected))
-            }
-            (Err(err), _) => Err(err),
+            (Err(err), Some((earlier, store))) => earlier.instead(logical, &store, err),
+            (Err(err), None) => Err(err),
         }
     }
 
@@ -281,21 +313,27 @@ impl Local<'_> {
             resolved,
             name,
             #[cfg(target_os = "linux")]
-            vendor,
+            mut vendor,
         } = selection;
         let closure = &resolved.closure;
 
-        let inputs = || inputs::for_plan(self.snapshot, self.cache, closure, offline);
+        let inputs = |offline| inputs::for_plan(self.snapshot, self.cache, closure, offline);
         if let Some((receipt, store, builds)) = entry.existing()? {
             // Noted here, as a missing input is the error if there is one.
             let mut refused = false;
-            let restored = inputs::restore(inputs(), |inputs| {
+            let restored = inputs::restore(offline, inputs, |inputs| {
+                // The attempt with inputs is the last one.
+                #[cfg(target_os = "linux")]
+                let with_inputs = inputs
+                    .and_then(|_| vendor.take())
+                    .map(|v| v.with_inputs(inputs));
+                #[cfg(target_os = "linux")]
+                let vendor = with_inputs.as_ref().or(vendor.as_ref());
                 let restore = || {
                     #[cfg(target_os = "linux")]
                     if let Some(v) = vendor {
                         let dirs = (store.as_path(), builds.as_path());
-                        let request = v.with_inputs(inputs).request;
-                        return request.restore_package(&receipt, client, dirs);
+                        return v.request.restore_package(&receipt, client, dirs);
                     }
                     receipt.restore_package(
                         self.snapshot,
@@ -308,7 +346,7 @@ impl Local<'_> {
                 };
                 restore().map_err(|err| {
                     let err = err.into();
-                    refused = !is_unavailable(&err, &store);
+                    refused |= !is_unavailable(&err, &store);
                     err
                 })
             });
@@ -323,7 +361,7 @@ impl Local<'_> {
             check_sandbox()? == SandboxCheck::Verified,
             "could not verify the build sandbox"
         );
-        let inputs = inputs()?;
+        let inputs = inputs(offline)?;
         #[cfg(target_os = "linux")]
         let mut vendor = vendor.map(|vendor| vendor.with_inputs(inputs.as_ref()));
 
@@ -494,9 +532,43 @@ mod tests {
         ] {
             assert!(!unavailable(err.into()));
         }
-        // A missing input does not hide what else was wrong.
+        // Nothing hides what else was wrong.
         let missing = eyre::Report::from(fetch(io::ErrorKind::Other));
         assert!(!unavailable(missing.wrap_err(Refused)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_build_that_changes_while_it_is_made_again_is_not_used() -> Result<()> {
+        use crate::backend::nix_backend::flake::{generation::hash_prefix_tree, runtime::Lease};
+        let store = tempfile::tempdir()?;
+        let lease = std::sync::Arc::new(Lease::acquire(store.path())?);
+        for changes in [false, true] {
+            let dir = output::Prefix::new(store.path(), &lease)?;
+            let prefix = dir.path.join("r");
+            std::fs::create_dir(&prefix)?;
+            let selected = prefix.join("output");
+            std::fs::write(&selected, "earlier")?;
+            let earlier = Earlier {
+                dir,
+                selected: selected.clone(),
+                digest: hash_prefix_tree(&prefix)?,
+                current: false,
+            };
+            earlier.verify()?;
+            // This is when the attempt fails.
+            if changes {
+                std::fs::write(&selected, "changed")?;
+            }
+            let full = io::Error::from(io::ErrorKind::StorageFull);
+            let used = earlier.instead("output", store.path(), full.into());
+            if changes {
+                let err = used.map(|_| ()).unwrap_err();
+                assert!(err.to_string().ends_with("was modified"));
+            } else {
+                assert_eq!(used?.1, selected);
+            }
+        }
         Ok(())
     }
 }

@@ -9629,9 +9629,10 @@ Offline, an earlier local build is verified and reused without building.
 
 After an update that changes how mise makes packages run outside
 /nix/store, the next build makes a new copy from the kept originals, once,
-without building or downloading. The earlier copy stays where it is. If
-that fails for a local build, because an original is missing or there is no
-space, mise warns and uses the earlier copy.
+without building again. It downloads only a flake input that a local build
+needs and that is no longer cached. The earlier copy stays where it is.
+If a local build can't be copied again, because an original is missing or
+there is too little space, mise warns and prints the earlier path.
 
 Prints the absolute path of a private copy that remains available after
 mise exits. On supported Linux filesystems and on macOS, repeated builds

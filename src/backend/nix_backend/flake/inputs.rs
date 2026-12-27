@@ -37,25 +37,30 @@ pub(super) fn for_plan(
         .wrap_err("verifying locked flake inputs for a local build")
 }
 
-/// Restore a recorded build with the inputs from [for_plan]. An earlier build
-/// may have taken an input's tree from the signed cache and kept it, and then
-/// restoring needs no inputs. So failing to load them matters only if restoring
-/// without them fails too. That never reads what failed to load, and checks the
-/// recorded build as always.
+/// Restore a recorded build with the inputs that `load` gets from [for_plan],
+/// which takes whether it must stay offline. An earlier build may have taken an
+/// input's tree from the signed cache and kept it, and then restoring needs no
+/// inputs. So those that are not cached are downloaded only if restoring
+/// without them fails, unless `offline`. That never reads what failed to load,
+/// and checks the recorded build as always.
 pub(super) fn restore<T>(
-    inputs: Result<Option<FetchedSources>>,
-    restore: impl FnOnce(Option<&FetchedSources>) -> Result<T>,
+    offline: bool,
+    load: impl Fn(bool) -> Result<Option<FetchedSources>>,
+    mut restore: impl FnMut(Option<&FetchedSources>) -> Result<T>,
 ) -> Result<T> {
-    match inputs {
-        Ok(inputs) => restore(inputs.as_ref()),
-        Err(failed) => {
-            debug!("restoring a local Nix build without its flake inputs: {failed:#}");
-            restore(None).map_err(|err| {
-                debug!("could not restore it without them: {err:#}");
-                failed
-            })
-        }
+    let failed = match load(true) {
+        Ok(inputs) => return restore(inputs.as_ref()),
+        Err(failed) => failed,
+    };
+    debug!("restoring a local Nix build without its flake inputs: {failed:#}");
+    match restore(None) {
+        Ok(restored) => return Ok(restored),
+        Err(err) => debug!("could not restore it without them: {err:#}"),
     }
+    if offline {
+        return Err(failed);
+    }
+    restore(load(false)?.as_ref())
 }
 
 /// Whether a source of `closure` is the tree of an input in `lock`. The path
@@ -302,17 +307,42 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_input_matters_only_if_restoring_without_it_fails() {
-        let missing = || Err(eyre::eyre!("missing input"));
-        let restored = restore(missing(), |inputs| {
-            assert!(inputs.is_none());
-            Ok(42)
+    fn an_input_is_downloaded_only_if_restoring_without_it_fails() {
+        use std::cell::Cell;
+        let downloads = Cell::new(0);
+        let missing = |offline: bool| {
+            downloads.update(|count| count + usize::from(!offline));
+            Err(eyre::eyre!("missing input, offline: {offline}"))
+        };
+        for offline in [true, false] {
+            let restored = restore(offline, missing, |inputs| {
+                assert!(inputs.is_none());
+                Ok(42)
+            });
+            assert_eq!(restored.unwrap(), 42);
+        }
+        assert_eq!(downloads.get(), 0);
+        let changed = |_: Option<&FetchedSources>| Err::<(), _>(eyre::eyre!("changed receipt"));
+        for (offline, count) in [(true, 0), (false, 1)] {
+            let failed = restore(offline, missing, changed).unwrap_err();
+            let expected = format!("missing input, offline: {offline}");
+            assert_eq!(failed.to_string(), expected);
+            assert_eq!(downloads.get(), count);
+        }
+        // Once it is there, the build is restored with it.
+        let tries = Cell::new(0);
+        let downloaded = |offline: bool| if offline { missing(offline) } else { Ok(None) };
+        let restored = restore(false, downloaded, |_| {
+            tries.update(|count| count + 1);
+            if tries.get() == 1 {
+                changed(None)
+            } else {
+                Ok(())
+            }
         });
-        assert_eq!(restored.unwrap(), 42);
-        let failed = restore::<()>(missing(), |_| Err(eyre::eyre!("changed receipt")));
-        assert_eq!(failed.unwrap_err().to_string(), "missing input");
-        let failed = restore::<()>(Ok(None), |_| Err(eyre::eyre!("changed receipt")));
-        assert_eq!(failed.unwrap_err().to_string(), "changed receipt");
+        restored.unwrap();
+        let failed = restore(false, |_| Ok(None), changed).unwrap_err();
+        assert_eq!(failed.to_string(), "changed receipt");
     }
 
     #[test]
