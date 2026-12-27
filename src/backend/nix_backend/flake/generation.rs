@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 const ID: usize = 16;
 /// The longest file name that supported filesystems allow.
 const NAME_MAX: usize = 255;
+/// The extension of the record of which version relocated a retained build.
+pub(super) const TRANSFORM: &str = "transform";
 pub(super) const OFFLINE_MISS: &str =
     "missing signed flake build receipt and no independent local build pin in offline mode";
 
@@ -91,6 +93,9 @@ pub(super) struct RetainedBuild {
     /// The output's name in the prefix, when relocation had to shorten it.
     /// Otherwise it has its store name.
     pub(super) alias: Option<String>,
+    /// The [jdix_relocate::TRANSFORM_VERSION] that made the prefix. `None` if
+    /// a mise that did not record it did.
+    pub(super) transform: Option<u32>,
 }
 
 fn is_alias(name: &str) -> bool {
@@ -219,6 +224,27 @@ impl Entry {
         self.pin.with_file_name(name)
     }
 
+    /// Beside the pin of the retained build, which older versions of mise read
+    /// and would refuse with anything more in it: the digest in that pin and
+    /// the version that made the tree. Without a match, an older mise has
+    /// replaced the pin since.
+    fn transform_path(&self) -> PathBuf {
+        self.build_pin_path().with_extension(TRANSFORM)
+    }
+
+    /// The version that made the tree with `digest`, if that is recorded.
+    fn transform(&self, digest: &[u8; 32]) -> Option<u32> {
+        let record = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(self.transform_path());
+        let mut bytes = Vec::new();
+        // One byte more than it has, to notice a longer one.
+        record.ok()?.take(32 + 4 + 1).read_to_end(&mut bytes).ok()?;
+        let version = bytes.strip_prefix(digest)?;
+        Some(u32::from_le_bytes(version.try_into().ok()?))
+    }
+
     /// Read the pinned retained build prefix for this local build, if one was
     /// published.
     pub(super) fn retained_build(&self) -> Result<Option<RetainedBuild>> {
@@ -259,6 +285,7 @@ impl Entry {
             id: String::from_utf8(id.to_vec())?,
             digest,
             alias: Some(alias).filter(|alias| !alias.is_empty()),
+            transform: self.transform(&digest),
         }))
     }
 
@@ -266,7 +293,12 @@ impl Entry {
     /// so repeated local builds/replays reuse it instead of exhausting prefixes.
     /// Without an alias the pin is one that older versions of mise can read.
     pub(super) fn publish_retained_build(&self, build: &RetainedBuild) -> Result<()> {
-        let RetainedBuild { id, digest, alias } = build;
+        let RetainedBuild {
+            id,
+            digest,
+            alias,
+            transform,
+        } = build;
         ensure!(
             id.len() == roots::ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric()),
             "invalid local Nix build prefix reservation"
@@ -276,6 +308,14 @@ impl Entry {
             "invalid local Nix build output name"
         );
         let parent = self.pin.parent().unwrap();
+        // First, as it says nothing until the pin has the same digest.
+        if let Some(version) = transform {
+            let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+            pending.write_all(digest)?;
+            pending.write_all(&version.to_le_bytes())?;
+            pending.as_file().sync_all()?;
+            pending.persist(self.transform_path())?;
+        }
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         fs::set_permissions(pending.path(), fs::Permissions::from_mode(0o600))?;
         pending.write_all(id.as_bytes())?;
@@ -411,6 +451,7 @@ mod tests {
             id: "a".repeat(roots::ID_LEN),
             digest: [7; 32],
             alias: alias.map(str::to_owned),
+            transform: Some(27),
         };
         for (alias, len) in [(None, 0), (Some("AAAAAAAAAAAAAAAAA"), 17)] {
             entry.publish_retained_build(&build(alias))?;
@@ -418,6 +459,17 @@ mod tests {
             let pin = fs::read(entry.build_pin_path())?;
             assert_eq!(pin.len(), roots::ID_LEN + 32 + len);
         }
+        // An older mise that builds again replaces only the pin.
+        let transform = fs::read(entry.transform_path())?;
+        fs::write(
+            entry.transform_path(),
+            [&[8; 32][..], &transform[32..]].concat(),
+        )?;
+        let unknown = RetainedBuild {
+            transform: None,
+            ..build(Some("AAAAAAAAAAAAAAAAA"))
+        };
+        assert_eq!(entry.retained_build()?, Some(unknown));
         let long = "a".repeat(NAME_MAX + 1);
         for alias in ["", ".", "..", "../other", &long] {
             assert!(entry.publish_retained_build(&build(Some(alias))).is_err());

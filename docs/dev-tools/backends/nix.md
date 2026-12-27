@@ -462,6 +462,9 @@ Key behavior differences to keep in mind:
   root and does not create `./result` unless you pass `-o` / `--out-link`.
   Outputs without a tracked `--out-link` are eligible for automatic cleanup
   after seven unused days (see [Remove tools and reclaim space](#cleanup)).
+  After an update that changes how mise relocates packages, the next build
+  prints a new path once: mise relocates the output again from the originals it
+  kept, without building or downloading. The earlier copy stays in place.
 - `mise nix run` runs the app on the host with your permissions in the current
   directory. On Linux, pass `--sandbox` to run it inside Bubblewrap with
   original `/nix/store` paths and no checkout, host environment, or network

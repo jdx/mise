@@ -479,3 +479,132 @@ const FLAKE: &str = r#"{
         };
       };
     }"#;
+
+/// Leave the retained build at `path` as a mise with another version of the
+/// relocation did: with other contents, and with `version` recorded, if any.
+fn relocated_before(data: &Path, path: &Path, version: Option<u32>) -> Result<()> {
+    use crate::backend::nix_backend::flake::generation::hash_prefix_tree;
+    let pins = data.join("nix-local-pins").read_dir()?;
+    let pins = pins
+        .map(|pin| Ok(pin?.path()))
+        .collect::<io::Result<Vec<_>>>()?;
+    let pin = |extension: &str| {
+        let mut pins = pins.iter();
+        pins.find(|pin| pin.extension().is_some_and(|e| e == extension))
+            .unwrap()
+    };
+    let mode = fs::metadata(path)?.permissions();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    fs::write(path, "as before\n")?;
+    fs::set_permissions(path, mode)?;
+    let digest = hash_prefix_tree(path.parent().unwrap())?;
+    let mut bytes = fs::read(pin("build"))?;
+    // Between the id and a name that relocation shortened.
+    let id = crate::backend::nix_backend::roots::ID_LEN;
+    bytes[id..id + 32].copy_from_slice(&digest);
+    fs::write(pin("build"), bytes)?;
+    match version {
+        Some(version) => fs::write(
+            pin("transform"),
+            [&digest[..], &version.to_le_bytes()].concat(),
+        )?,
+        None => fs::remove_file(pin("transform"))?,
+    }
+    Ok(())
+}
+
+/// Take `tree` away for as long as `run` takes.
+fn without<T>(tree: &Path, run: impl FnOnce() -> T) -> Result<T> {
+    let mode = fs::metadata(tree)?.permissions();
+    fs::set_permissions(tree, fs::Permissions::from_mode(0o700))?;
+    let away = tree.with_extension("away");
+    fs::rename(tree, &away)?;
+    let result = run();
+    fs::rename(away, tree)?;
+    fs::set_permissions(tree, mode)?;
+    Ok(result)
+}
+
+#[test]
+#[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
+fn a_build_that_another_version_relocated_is_relocated_again_once() -> Result<()> {
+    let case = Fixture::new(true, r#"[ "out" ]"#, None, false)?;
+    let local = case.local(None);
+    let mut path = case.build(local)?;
+    assert_eq!(case.offline(local)?, path);
+    for version in [Some(jdix_relocate::TRANSFORM_VERSION - 1), None] {
+        relocated_before(case.data.path(), &path, version)?;
+        let again = case.offline(local)?;
+        assert_ne!(again, path);
+        assert_eq!(fs::read_to_string(&again)?, case.expected);
+        // Links to the earlier one still work, and the next run takes the new.
+        assert_eq!(fs::read_to_string(&path)?, "as before\n");
+        assert_eq!(case.offline(local)?, again);
+        assert_eq!(case.online(local, miss)?, again);
+        path = again;
+    }
+
+    relocated_before(case.data.path(), &path, None)?;
+    let copies = || io::Result::Ok(case.root.path().read_dir()?.count());
+    let before = copies()?;
+    let kept = |result: Result<PathBuf>| -> Result<()> {
+        assert_eq!(result?, path);
+        assert_eq!(fs::read_to_string(&path)?, "as before\n");
+        assert_eq!(copies()?, before);
+        Ok(())
+    };
+    let work = walkdir::WalkDir::new(case.root.path().join("runtime/local"))
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.file_name() == "receipt")
+        .unwrap();
+    let work = work.path().parent().unwrap();
+    let child = |dir: &str, name: &str| -> Result<PathBuf> {
+        let entries = work.join(dir).read_dir()?;
+        let entries = entries.collect::<io::Result<Vec<_>>>()?;
+        let named = |entry: &&fs::DirEntry| entry.file_name().to_string_lossy().ends_with(name);
+        Ok(entries.iter().find(named).unwrap().path())
+    };
+    // An original is gone, from the signed cache or built here.
+    let shell = child("store", "-local-shell")?;
+    kept(without(&shell, || case.offline(local))?)?;
+    kept(without(&shell, || case.online(local, miss))?)?;
+    kept(without(&child("builds", "")?, || case.offline(local))?)?;
+    // A damaged one, or one that no trusted key signed, is an error.
+    let file = shell.join("bin/sh");
+    let (contents, mode) = (fs::read(&file)?, fs::metadata(&file)?.permissions());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    fs::write(&file, "damaged")?;
+    assert!(case.offline(local).is_err());
+    let replace = |contents: &[u8]| -> Result<()> {
+        fs::write(&file, contents)?;
+        fs::set_permissions(&file, mode.clone())?;
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        Ok(fs::File::open(&file)?.set_modified(modified)?)
+    };
+    replace(&contents)?;
+    let untrusted = realize(
+        &case.pkg,
+        &case.name,
+        case.root.path(),
+        &Client::default(),
+        true,
+        Some(local),
+        no_fetch,
+    );
+    assert!(untrusted.is_err());
+    // So is an earlier build that changed since.
+    let output = fs::metadata(&path)?.permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    fs::write(&path, "changed")?;
+    fs::set_permissions(&path, output.clone())?;
+    assert!(case.offline(local).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    fs::write(&path, "as before\n")?;
+    fs::set_permissions(&path, output)?;
+    // With everything back, it is made again.
+    let again = case.offline(local)?;
+    assert_eq!(fs::read_to_string(&again)?, case.expected);
+    assert_eq!(case.offline(local)?, again);
+    Ok(())
+}

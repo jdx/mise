@@ -6340,6 +6340,12 @@ its result is checked too. Use --no-build or nix.local_builds = false to only
 substitute.
 Offline, an earlier local build is verified and reused without building.
 
+After an update that changes how mise makes packages run outside
+/nix/store, the next build makes a new copy from the kept originals, once,
+without building or downloading. The earlier copy stays where it is. If
+that fails for a local build, because an original is missing or there is no
+space, mise warns and uses the earlier copy.
+
 Prints the absolute path of a private copy that remains available after
 mise exits. On supported Linux filesystems and on macOS, repeated builds
 of a cached output verify and reuse a signed copy. Changes to a retained

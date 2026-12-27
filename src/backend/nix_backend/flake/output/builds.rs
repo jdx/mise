@@ -2,6 +2,7 @@
 //!
 //! Only a prefix recorded here when it was created is ever a candidate, so
 //! outputs built before this record existed, whose links mise never saw, stay.
+use super::super::generation::TRANSFORM;
 use super::retained::MARKER;
 use crate::backend::nix_backend::{gc, roots};
 use eyre::{Result, ensure};
@@ -367,6 +368,8 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
         ensure!(meta.is_file(), "invalid local Nix build prefix pin");
         if fs::read(&path)?.starts_with(id.as_bytes()) {
             fs::remove_file(&path)?;
+            // Without the pin it says nothing.
+            let _ = fs::remove_file(path.with_extension(TRANSFORM));
             gc::sync_dir(&pins)?;
         }
     }
@@ -633,11 +636,13 @@ mod tests {
         fs::create_dir(&pins)?;
         fs::write(pins.join("key"), "kept")?;
         fs::write(pins.join("key.build"), format!("{id}digest"))?;
+        fs::write(pins.join("key.transform"), "digest")?;
         fs::write(pins.join("elsewhere.build"), format!("{id}digest"))?;
         fs::create_dir_all(fixture.root.join("runtime/local/key"))?;
         assert_eq!(fixture.collect_after(LATER)?, 1);
         assert_eq!(fs::read_to_string(&receipt)?, r#"{"other":1}"#);
         assert!(!pins.join("key.build").exists());
+        assert!(!pins.join("key.transform").exists());
         assert!(pins.join("key").exists());
         // Another root's build, whose prefix happens to have the same id.
         assert!(pins.join("elsewhere.build").exists());
