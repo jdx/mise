@@ -3,6 +3,8 @@
 use crate::github::GithubRelease;
 use crate::http;
 use crate::http::HTTP_FETCH;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use eyre::bail;
 use mise_settings::Settings;
 use mise_sigstore::Attestation;
@@ -491,6 +493,88 @@ fn github_contents_url(owner: &str, repo: &str, commit: &str, path: &str) -> Str
     )
 }
 
+/// One file of an agent skill from mise-versions.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GithubSkillFile {
+    /// Relative to the skill's directory, with `/` between its parts. The host
+    /// chose it, so it is not known to stay inside that directory.
+    pub path: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(serde::Deserialize)]
+struct SkillResponse {
+    files: Vec<EncodedSkillFile>,
+}
+
+#[derive(serde::Deserialize)]
+struct EncodedSkillFile {
+    path: String,
+    content: String,
+}
+
+/// Largest answer [`github_skill`] takes, since it is held in memory before its
+/// files can be checked. mise-versions serves skills of up to 2 MiB, which is
+/// under 3 MiB as base64.
+const MAX_SKILL_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Every file of the agent skill in the directory `path` (empty for the root)
+/// of a public repository at `commit`, a full SHA-1, in one request. `Ok(None)`
+/// is a 404: mise-versions serves only what is a skill, within limits on its
+/// size, so it says nothing about whether the directory exists. Errors as in
+/// [`github_release`].
+///
+/// Agents follow what a skill says, so the files are not to be used before they
+/// match a digest that did not come from this host.
+pub async fn github_skill(
+    repo: &str,
+    commit: &str,
+    path: &str,
+) -> eyre::Result<Option<Vec<GithubSkillFile>>> {
+    if !enabled_for_github_repo(repo) {
+        return Ok(None);
+    }
+    let Some((owner, repo_name)) = split_github_repo(repo) else {
+        return Ok(None);
+    };
+    let url = github_skill_url(owner, repo_name, commit, path);
+    let ctx = VersionsHostLogContext::github_repo("github_skill", repo);
+    let Some(response) =
+        fetch_json_within::<SkillResponse>(&url, ctx, MAX_SKILL_BODY_BYTES).await?
+    else {
+        return Ok(None);
+    };
+    let files = response
+        .files
+        .into_iter()
+        .map(|file| {
+            let content = BASE64_STANDARD
+                .decode(&file.content)
+                .map_err(|err| eyre::eyre!("invalid response from {url}: {err}"))?;
+            Ok(GithubSkillFile {
+                path: file.path,
+                content,
+            })
+        })
+        .collect::<eyre::Result<Vec<_>>>()?;
+    log_versions_host_trace(ctx, "success", &format!("files={}", files.len()));
+    Ok(Some(files))
+}
+
+fn github_skill_url(owner: &str, repo: &str, commit: &str, path: &str) -> String {
+    let mut url = format!(
+        "https://mise-versions.jdx.dev/api/github/repos/{}/{}/skill/{}",
+        encode_path_segment(owner),
+        encode_path_segment(repo),
+        encode_path_segment(&commit.to_ascii_lowercase()),
+    );
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        url.push('/');
+        url.push_str(&encode_path_segment(segment));
+    }
+    url
+}
+
 /// What mise-versions says about a packslip project's signed release list.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PackslipList {
@@ -631,6 +715,18 @@ async fn fetch_json_unless_not_found<T>(
 where
     T: serde::de::DeserializeOwned,
 {
+    fetch_json_within(url, ctx, http::MAX_BODY_BYTES).await
+}
+
+/// [`fetch_json_unless_not_found`] for an answer of at most `max_bytes`.
+async fn fetch_json_within<T>(
+    url: &str,
+    ctx: VersionsHostLogContext<'_>,
+    max_bytes: usize,
+) -> eyre::Result<Option<T>>
+where
+    T: serde::de::DeserializeOwned,
+{
     if crate::network::offline(&Settings::get()) {
         bail!("offline mode is enabled");
     }
@@ -689,7 +785,7 @@ where
     // only a body that arrived and doesn't parse, or is too large to hold,
     // is a bad answer. A body still arriving when the download budget runs out
     // is a slow host, not a bad answer.
-    let body = match http::buffer_body(resp).await {
+    let body = match http::buffer_body_with_limit(resp, max_bytes).await {
         Ok(resp) => resp.bytes().await?,
         Err(err)
             if err.downcast_ref::<reqwest::Error>().is_some()
@@ -1423,6 +1519,19 @@ mod tests {
         assert_eq!(
             github_contents_url("jdx", "fnox", "cc06c75", "skills/fnox tool/"),
             "https://mise-versions.jdx.dev/api/github/repos/jdx/fnox/contents/skills/fnox%20tool?ref=cc06c75"
+        );
+    }
+
+    #[test]
+    fn test_github_skill_url() {
+        let commit = "CC06C75";
+        assert_eq!(
+            github_skill_url("jdx", "fnox", commit, "skills/fnox tool/"),
+            "https://mise-versions.jdx.dev/api/github/repos/jdx/fnox/skill/cc06c75/skills/fnox%20tool"
+        );
+        assert_eq!(
+            github_skill_url("o", "r", commit, ""),
+            "https://mise-versions.jdx.dev/api/github/repos/o/r/skill/cc06c75"
         );
     }
 

@@ -858,9 +858,12 @@ of the release it selected.
 `mise install` also adds skills to a lockfile that exists, and creates one for a
 project that sets [`lockfile = true`](/dev-tools/mise-lock.html#enabling-lockfiles).
 With an entry, mise fetches that commit and fails the install if the files do
-not match the digest. An entry stands while the config's `source`, `path`, `ref`
-and `version` stay as they were; after a change the skill is locked afresh. With
-[`locked`](/dev-tools/lock-ci.html#strict-lockfile-mode), a declared skill
+not match the digest. For a public github.com repository, mise first asks
+[mise-versions](/configuration/settings.html#use_versions_host) for the locked
+skill in one request, and uses the answer only if it matches the digest.
+Otherwise it fetches the files from GitHub. An entry stands while the config's
+`source`, `path`, `ref` and `version` stay as they were; after a change the skill
+is locked afresh. With [`locked`](/dev-tools/lock-ci.html#strict-lockfile-mode), a declared skill
 with no entry is an error.
 [`locked_scopes`](/dev-tools/lock-ci.html#locking-selected-scopes) applies to
 skills by the config that declares them, and a directory that sets

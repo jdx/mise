@@ -251,6 +251,13 @@ pub fn confirm_destructive<S: Into<String>>(message: S, command: &str) -> eyre::
     }
 }
 
+/// Whether a command should ask before it changes something: neither its own `--yes` flag
+/// (`yes`) nor the global one (`mise --yes ...`, `MISE_YES`, the `yes` setting) has answered,
+/// and there is a terminal to draw the question on.
+pub fn should_ask(yes: bool) -> bool {
+    !yes && !mise_settings::Settings::get().yes && console::user_attended_stderr()
+}
+
 /// Like [`confirm`] for a caller that treats "no" as "skip this step": a question nobody
 /// could be asked (`prompt = false`) is an error that names `--yes`, not a silent skip.
 pub fn confirm_or_fail<S: Into<String>>(message: S, command: &str) -> eyre::Result<bool> {

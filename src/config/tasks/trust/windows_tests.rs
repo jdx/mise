@@ -129,6 +129,8 @@ fn an_include_that_leads_to_a_share_is_left_for_the_caller_to_skip() -> Result<(
     assert!(task_glob_reaches_network_share(&root, "tasks/sub/.*/x"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/sub/.foo*/x"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/sub/*"));
+    // `glob` refuses this one, so nothing is gone through for it.
+    assert!(!task_glob_reaches_network_share(&root, "tasks/**["));
     // A link counts only where `glob` follows it: these end at the link, or do not match it.
     assert!(!task_glob_reaches_network_share(&root, "tasks/*"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/s*/x"));

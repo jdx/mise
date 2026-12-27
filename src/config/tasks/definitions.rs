@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::config::config_roots::expand_config_root_dirs;
 use crate::config::global_config::is_global_config;
 use crate::config::monorepo::find_monorepo_config;
-use crate::config::{Config, ConfigMap, configs_at_root};
+use crate::config::{Config, ConfigMap, configs_at_root, desymlink_project_root};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TaskDefinitions {
@@ -124,13 +124,13 @@ pub(crate) fn workspace_task_defaults(
             .values()
             .filter(|project| !project.remove)
             .filter_map(|project| project.root.as_ref())
-            .map(|project_root| file::desymlink_path(&root.join(project_root))),
+            .map(|project_root| desymlink_project_root(&root.join(project_root))),
     );
     if let Some(graph) = workspace_graph {
         project_roots.extend(
             graph
                 .projects()
-                .map(|project| file::desymlink_path(&root.join(&project.root))),
+                .map(|project| desymlink_project_root(&root.join(&project.root))),
         );
     }
     (!tasks.is_empty()).then_some(WorkspaceTaskDefaults {

@@ -42,7 +42,7 @@ impl Source {
 #[cfg(nix_store)]
 mod native;
 #[cfg(nix_store)]
-pub(super) use native::other_version;
+pub(super) use native::left_out;
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -72,6 +72,9 @@ pub(super) struct CatalogVersions {
 fn target(name: &str, platform: &str) -> Result<(&'static str, &'static str)> {
     match platform {
         "linux-x64" | "linux-x64-musl" => Ok(("linux-x64", "x86_64-linux")),
+        // The hosted catalog has no rows for this system yet, so its tools come
+        // from the pinned nixpkgs.
+        "linux-arm64" | "linux-arm64-musl" => Ok(("linux-arm64", "aarch64-linux")),
         "macos-arm64" => Ok(("macos-arm64", "aarch64-darwin")),
         _ => Err(unsupported(name, platform)),
     }
@@ -187,16 +190,18 @@ fn check_pin(info: Option<&PlatformInfo>, record_prefix: &str) -> Result<()> {
 }
 
 impl Output {
+    /// With `_suggest`, an error about the version can name another package that has it.
     pub(super) async fn fetch(
         name: &str,
         platform: &str,
         version: &str,
         locked: Option<&PlatformInfo>,
+        _suggest: bool,
     ) -> Result<Self> {
         let source = Source::configured()?;
         #[cfg(nix_store)]
         if native::replay(source, locked)? {
-            return native::evaluate(name, platform, Some(version), locked).await;
+            return native::evaluate(name, platform, Some(version), locked, _suggest).await;
         }
         let automatic = source.allows_fallback(locked);
         let exact = version.to_owned();
@@ -210,7 +215,7 @@ impl Output {
         .await;
         #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
-            let output = native::evaluate(name, platform, Some(version), None)
+            let output = native::evaluate(name, platform, Some(version), None, _suggest)
                 .await
                 .map_err(native::fallback_error);
             // The index may have the version once it is reachable again.
@@ -327,7 +332,7 @@ impl Output {
         locked: Option<&PlatformInfo>,
     ) -> Result<Self> {
         let output = if native::replay(Source::configured()?, locked)? {
-            native::evaluate(name, platform, Some(version), locked).await?
+            native::evaluate(name, platform, Some(version), locked, false).await?
         } else {
             let (platform, system) = target(name, platform)?;
             super::hosted::with_cached(name, system, |shard| {
@@ -428,6 +433,8 @@ impl Output {
         ensure!(
             (self.platform == "linux-x64"
                 && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+                || (self.platform == "linux-arm64"
+                    && cfg!(all(target_os = "linux", target_arch = "aarch64")))
                 || (self.platform == "macos-arm64"
                     && cfg!(all(target_os = "macos", target_arch = "aarch64"))),
             "Nix installation for {} requires a matching native host",

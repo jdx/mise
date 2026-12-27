@@ -2,7 +2,7 @@
 # nixpkgs keeps older releases of some tools in packages of their own, such as nodejs_22
 # beside nodejs. A request that only such a package can fulfill names it.
 detect_platform
-if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != linux-arm64* && $MISE_PLATFORM != macos-arm64 ]]; then
   exit 0
 fi
 require_cmd python3
@@ -55,3 +55,9 @@ assert_fail_contains "mise install nix:odin@2" "Request that version, or use ano
 assert_not_contains "mise ls 2>&1" "nodejs_22"
 assert "mise latest nix:nodejs" "24.15.0"
 assert "mise latest nix:nodejs_22" "22.22.3"
+# Linux arm64 has all its tools from the pinned nixpkgs.
+assert_fail_contains "MISE_OS=linux MISE_ARCH=arm64 mise install nix:nodejs@22" "on linux-arm64. Request that version, use nix:nodejs_22, which provides 22.22.3,"
+
+# `mise lock` asks for every platform, so it doesn't look for another package.
+printf '[tools]\n"nix:nodejs" = "22"\n' >mise.toml
+assert_fail_contains "MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate mise lock 2>&1" "Request that version, or use another backend for 22"

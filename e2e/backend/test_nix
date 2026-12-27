@@ -14,6 +14,9 @@ assert_fail_contains "MISE_OFFLINE=1 mise install" "the nix backend is experimen
 
 export MISE_EXPERIMENTAL=1
 detect_platform
+if [[ $MISE_PLATFORM == linux-arm64* ]]; then
+  exit 0 # see test_nix_linux_arm64
+fi
 if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
   assert_fail_contains "MISE_OFFLINE=1 mise install" "no indexed Nix output"
   exit 0

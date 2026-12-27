@@ -42,6 +42,27 @@ assert_contains "$upgrade" "types: [edited]"
 assert_contains "$upgrade" "github.event.comment.user.id == github.event.issue.user.id"
 assert_contains "$upgrade" "contains(github.event.comment.body, '- [x] <!-- mise rebase -->')"
 
+# A push to the default branch redoes the pull requests it left with conflicts.
+# It waits for the others, as a rebase does, so no two change a branch at once.
+assert_contains "$upgrade" "&& 'upgrade' ||"
+assert_contains "$upgrade" "  queue: max"
+assert_contains "$upgrade" "  push:
+    branches: ['main']"
+assert_contains "$upgrade 2>&1 >/dev/null" "git remote set-head origin --auto"
+git update-ref refs/remotes/origin/trunk "$(git commit-tree -m x "$(git hash-object -t tree -w /dev/null)")"
+git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
+assert_contains "$upgrade" "    branches: ['trunk']"
+assert_not_contains "$upgrade 2>&1" "set-head"
+# A local branch of that name makes the short form of the ref ambiguous.
+git update-ref refs/heads/origin/trunk refs/remotes/origin/trunk
+assert_contains "$upgrade" "    branches: ['trunk']"
+git update-ref -d refs/heads/origin/trunk
+# A branch filter gives some characters a meaning, which a branch name's don't have.
+git update-ref "refs/remotes/origin/team's-main+" refs/remotes/origin/trunk
+git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/team's-main+"
+assert_contains "$upgrade" "    branches: ['team''s-main\\+']"
+git symbolic-ref --delete refs/remotes/origin/HEAD
+
 # --token-secret names the secret to publish with, and leaves the workflow's own
 # token, which the action gives the tools, read-only.
 assert "$(inputs "$upgrade --token-secret UPGRADE_TOKEN")" '        with:

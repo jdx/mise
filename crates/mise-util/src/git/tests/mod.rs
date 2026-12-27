@@ -575,3 +575,184 @@ fn clone_checks_out_the_ref_it_fetched_when_a_branch_and_tag_share_a_name() {
         );
     }
 }
+
+/// Writes an index with the file `left-out`, marked as left out of the checkout if `skipped`.
+fn write_index(gitdir: &Path, skipped: bool) {
+    use gix::index::entry::Mode;
+    write_index_entry(
+        gitdir,
+        gix::hash::Kind::Sha1,
+        "left-out",
+        Mode::FILE,
+        skipped,
+    );
+}
+
+fn write_index_entry(
+    gitdir: &Path,
+    hash: gix::hash::Kind,
+    path: &str,
+    mode: gix::index::entry::Mode,
+    skipped: bool,
+) {
+    use gix::index::{File, State, entry};
+    let mut state = State::new(hash);
+    let flags = match skipped {
+        true => entry::Flags::EXTENDED | entry::Flags::SKIP_WORKTREE,
+        false => entry::Flags::empty(),
+    };
+    state.dangerously_push_entry(
+        Default::default(),
+        hash.empty_blob(),
+        flags,
+        mode,
+        path.into(),
+    );
+    File::from_state(state, gitdir.join("index"))
+        .write(Default::default(), Default::default())
+        .unwrap();
+}
+
+#[test]
+fn a_folder_left_out_of_a_sparse_index_counts_when_it_is_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = root.join(".git");
+    std::fs::create_dir_all(&git).unwrap();
+    // The folder still holds a file that git does not track.
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/untracked"), "").unwrap();
+    let mode = gix::index::entry::Mode::DIR;
+    write_index_entry(&git, gix::hash::Kind::Sha1, "sub/", mode, true);
+    assert!(may_be_sparse_checkout_with(root, false));
+}
+
+/// Its index can be a split one, with the entries in a file whose name is not known.
+#[cfg(unix)]
+#[test]
+fn a_git_folder_that_cannot_be_listed_may_be_sparse() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    write_index(&git, false);
+    assert!(!may_be_sparse_checkout_with(root, false));
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // root can list any folder
+    let unreadable = std::fs::read_dir(&git).is_err();
+    let sparse = may_be_sparse_checkout_with(root, false);
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(sparse, unreadable);
+}
+
+#[test]
+fn the_index_of_a_sha256_repository_is_read() {
+    use gix::{hash::Kind, index::entry::Mode};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(
+        git.join("config"),
+        "[extensions]\n\tobjectFormat = sha256\n",
+    )
+    .unwrap();
+    write_index_entry(&git, Kind::Sha256, "left-out", Mode::FILE, true);
+    assert_eq!(std::fs::read(git.join("index")).unwrap()[7], 3);
+    assert!(may_be_sparse_checkout_with(root, false));
+    // This tells that it was read: one that cannot be counts as sparse.
+    std::fs::write(root.join("left-out"), "").unwrap();
+    assert!(!may_be_sparse_checkout_with(root, false));
+}
+
+#[test]
+fn a_sparse_checkout_is_told_from_the_config_files_and_the_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    assert!(!may_be_sparse_checkout(root));
+    let git = root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    assert!(!may_be_sparse_checkout(root));
+    for (config, sparse) in [
+        ("[core]\n\tbare = false\n", false),
+        ("[core]\n\tsparseCheckout = false\n", false),
+        ("[remote \"include\"]\n\turl = x\n", false),
+        ("[core]\n\tsparseCheckout = true\n", true),
+        ("[CORE]\n\tsparsecheckout\n", true),
+        (
+            "[core]\n\tsparseCheckout = false\n[core]\n\tsparseCheckout = 1\n",
+            true,
+        ),
+        ("[include]\n\tpath = other\n", true),
+        ("[includeIf \"gitdir:/x\"]\n\tpath = other\n", true),
+        ("not a config", true),
+    ] {
+        std::fs::write(git.join("config"), config).unwrap();
+        assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
+    }
+
+    // The user's config can turn it on, which matters once the index leaves out a file, unless the
+    // repository turns it off.
+    write_index(&git, true);
+    for (config, sparse) in [
+        ("[core]\n\tbare = false\n", true),
+        ("[core]\n\tsparseCheckout = false\n", false),
+        ("[core \"x\"]\n\tsparseCheckout = false\n", true),
+    ] {
+        std::fs::write(git.join("config"), config).unwrap();
+        assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
+    }
+    // It turns it off in `config.worktree`, which git reads only with this extension.
+    std::fs::write(
+        git.join("config.worktree"),
+        "[core]\n\tsparseCheckout = false\n",
+    )
+    .unwrap();
+    for (config, sparse) in [
+        ("[core]\n\tbare = false\n", true),
+        ("[extensions]\n\tworktreeConfig = false\n", true),
+        ("[extensions]\n\tworktreeConfig = true\n", false),
+    ] {
+        std::fs::write(git.join("config"), config).unwrap();
+        assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
+    }
+    // Config in the environment wins over both files.
+    assert!(may_be_sparse_checkout_with(root, true));
+    std::fs::remove_file(git.join("config.worktree")).unwrap();
+    std::fs::write(git.join("config"), "[core]\n\tsparseCheckout = false\n").unwrap();
+    assert!(!may_be_sparse_checkout_with(root, false));
+    assert!(may_be_sparse_checkout_with(root, true));
+    // One that is there, marked by hand, does not count.
+    std::fs::write(root.join("left-out"), "").unwrap();
+    assert!(!may_be_sparse_checkout_with(root, true));
+    std::fs::remove_file(root.join("left-out")).unwrap();
+    // Nor does a deleted file that is not marked.
+    write_index(&git, false);
+    assert!(!may_be_sparse_checkout_with(root, true));
+    std::fs::write(git.join("sharedindex.0123"), "").unwrap();
+    assert!(may_be_sparse_checkout_with(root, true));
+    std::fs::remove_file(git.join("sharedindex.0123")).unwrap();
+    std::fs::write(git.join("index"), "not an index").unwrap();
+    assert!(may_be_sparse_checkout_with(root, true));
+    std::fs::remove_file(git.join("index")).unwrap();
+    assert!(!may_be_sparse_checkout_with(root, true));
+
+    // `git sparse-checkout` writes the setting to a file of the worktree.
+    std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    let private = git.join("worktrees/wt");
+    let worktree = root.join("wt");
+    for dir in [&private, &worktree] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(worktree.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+    std::fs::write(private.join("commondir"), "../..\n").unwrap();
+    assert!(!may_be_sparse_checkout(&worktree));
+    std::fs::write(
+        private.join("config.worktree"),
+        "[core]\n\tsparseCheckout = true\n",
+    )
+    .unwrap();
+    assert!(may_be_sparse_checkout(&worktree));
+    assert!(!may_be_sparse_checkout(root));
+}

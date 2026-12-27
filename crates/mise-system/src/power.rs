@@ -237,8 +237,7 @@ pub fn apply(settings: &[PowerSetting], dry_run: bool, yes: bool) -> Result<usiz
         miseprintln!("{command}");
         return Ok(targets.len());
     }
-    if !yes
-        && console::user_attended_stderr()
+    if mise_ui::prompt::should_ask(yes)
         && !mise_ui::prompt::confirm(format!("power: run `{command}`?"))?.is_yes()
     {
         info!("power: skipped");

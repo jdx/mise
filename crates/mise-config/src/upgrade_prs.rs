@@ -36,6 +36,9 @@ pub struct UpgradePrsConfig {
     /// turn on GitHub auto-merge for the pull request of every group that does not set its own automerge
     #[serde(default)]
     pub automerge: bool,
+    /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
+    #[serde(default)]
+    pub automerge_breaking: bool,
     /// the groups, each opening its own pull request on the branch named after it
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": GROUP_NAME_PATTERN}))]
@@ -62,6 +65,12 @@ impl UpgradePrsConfig {
     /// Whether `group`'s pull request merges once its required checks pass.
     pub fn automerge(&self, group: &UpgradePrGroup) -> bool {
         group.automerge.unwrap_or(self.automerge)
+    }
+
+    /// Whether the pull requests of the breaking updates split off `group`
+    /// merge once their required checks pass.
+    pub fn automerge_breaking(&self, group: &UpgradePrGroup) -> bool {
+        self.automerge(group) && group.automerge_breaking.unwrap_or(self.automerge_breaking)
     }
 }
 
@@ -104,8 +113,10 @@ pub struct UpgradePrGroup {
     pub verify: Option<String>,
     /// the first line of this group's commit message and its pull request's title; overrides upgrade_prs.commit_message
     pub commit_message: Option<String>,
-    /// turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review; overrides upgrade_prs.automerge
+    /// turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = "separate" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge
     pub automerge: Option<bool>,
+    /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, when the group has automerge; overrides upgrade_prs.automerge_breaking
+    pub automerge_breaking: Option<bool>,
     /// globs of package names, keyed by dependency provider
     #[serde(flatten)]
     pub providers: IndexMap<String, Vec<String>>,
@@ -176,6 +187,47 @@ mod tests {
         assert_eq!(
             config(&format!("automerge = true\n{groups}")),
             [true, true, false]
+        );
+    }
+
+    #[test]
+    fn automerge_breaking_needs_automerge() {
+        let config = |toml: &str| -> Vec<bool> {
+            let config: UpgradePrsConfig = toml::from_str(toml).unwrap();
+            config
+                .groups
+                .values()
+                .map(|group| config.automerge_breaking(group))
+                .collect()
+        };
+        let groups = r#"
+            [groups.unset]
+            cargo = ["a"]
+            [groups.on]
+            cargo = ["b"]
+            automerge_breaking = true
+            [groups.off]
+            cargo = ["c"]
+            automerge_breaking = false
+            [groups.held]
+            cargo = ["d"]
+            automerge = false
+            automerge_breaking = true
+            "#;
+        assert_eq!(config(groups), [false; 4]);
+        assert_eq!(
+            config(&format!("automerge = true\n{groups}")),
+            [false, true, false, false]
+        );
+        assert_eq!(
+            config(&format!(
+                "automerge = true\nautomerge_breaking = true\n{groups}"
+            )),
+            [true, true, false, false]
+        );
+        assert_eq!(
+            config(&format!("automerge_breaking = true\n{groups}")),
+            [false; 4]
         );
     }
 

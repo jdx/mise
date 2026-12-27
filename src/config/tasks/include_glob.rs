@@ -106,7 +106,10 @@ fn task_glob_climbs(pattern: &str, literal: &Path) -> bool {
 /// starts on one, a link it goes through leads to one, or it climbs, so that what it goes
 /// through is not known.
 pub(crate) fn task_glob_reaches_network_share(dir: &Path, pattern: &str) -> bool {
-    glob_reaches_network_share(dir, &file::replace_path(pattern).to_string_lossy())
+    let pattern = file::replace_path(pattern);
+    let pattern = pattern.to_string_lossy();
+    // `glob` refuses a malformed pattern before it looks at anything.
+    glob::Pattern::new(&pattern).is_ok() && glob_reaches_network_share(dir, &pattern)
 }
 
 /// [`task_glob_reaches_network_share`] for a pattern in which `~` is a name like any other.

@@ -2,6 +2,7 @@
 //! attribute, system, derivation, output, version and predicted main program.
 use super::super::{admission::admit, hosted, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
+use crate::backend::version_match::fuzzy_match_versions;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::nixpkgs::{
@@ -126,7 +127,7 @@ pub(super) fn replay(source: Source, info: Option<&PlatformInfo>) -> Result<bool
 }
 
 pub(super) async fn versions(name: &str, platform: &str) -> Result<CatalogVersions> {
-    let version = evaluate(name, platform, None, None)
+    let version = evaluate(name, platform, None, None, false)
         .await?
         .version()
         .to_owned();
@@ -239,9 +240,8 @@ impl Tools {
 }
 
 /// The attributes that can have `version` where `attr` has another one, such as nodejs_22
-/// for nodejs@22 and python312 for python3@3.12, each with the leading part of `version`
-/// that it is named after. Exact ones first.
-fn versioned_names(attr: &str, version: &str) -> Vec<(String, String)> {
+/// for nodejs@22 and python312 for python3@3.12. Exact ones first.
+fn versioned_names(attr: &str, version: &str) -> Vec<String> {
     let base = attr.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
     let numbers: Vec<_> = version
         .split('.')
@@ -256,9 +256,8 @@ fn versioned_names(attr: &str, version: &str) -> Vec<(String, String)> {
                 format!("{base}_{}", numbers.join("_")),
                 format!("{base}{}", numbers.concat()),
             ]
-            .map(|name| (name, numbers.join(".")))
         })
-        .filter(|(name, _)| !base.is_empty() && name != attr)
+        .filter(|name| !base.is_empty() && name != attr)
         .collect()
 }
 
@@ -296,32 +295,24 @@ fn package_name(record: &NixpkgsRecord) -> Option<&str> {
 fn versioned_tool(
     tool: &Tool,
     version: &str,
-    select: impl Fn(&str) -> Result<Arc<Tool>>,
-) -> Option<Arc<Tool>> {
+    select: impl Fn(&str) -> Option<Tool>,
+) -> Option<Tool> {
     let selected = &tool.output().record().version;
     versioned_names(&tool.record().selection.attr, version)
         .into_iter()
-        .find_map(|(name, wanted)| {
-            let found = select(&name).ok()?;
+        .filter_map(|name| select(&name))
+        .find(|found| {
+            // nodejs_22 can lack 22.1, so match what was asked for, as a request does.
             let has = &found.output().record().version;
-            let matches = has
-                .strip_prefix(&wanted)
-                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
-            (matches && has != selected && same_program(tool, &found)).then_some(found)
+            has != selected
+                && !fuzzy_match_versions(vec![has.clone()], version, true).is_empty()
+                && same_program(tool, found)
         })
 }
 
+/// If the package has another version and `suggest` is set, the error names a package that
+/// has `version`. That evaluates more packages.
 pub(super) async fn evaluate(
-    name: &str,
-    platform: &str,
-    version: Option<&str>,
-    locked: Option<&PlatformInfo>,
-) -> Result<Output> {
-    evaluate_with(name, platform, version, locked, true).await
-}
-
-/// [evaluate], but an error only names another package with `version` if `suggest`.
-async fn evaluate_with(
     name: &str,
     platform: &str,
     version: Option<&str>,
@@ -335,12 +326,16 @@ async fn evaluate_with(
     let ((tool, instead), url) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
-            let select = |attr: &str| TOOLS.select(source, system, attr);
-            let tool = select(&attr)?;
+            let tool = TOOLS.select(source, system, &attr)?;
+            // Not kept in TOOLS, which has the tools that were asked for.
+            let candidate = |attr: &str| {
+                let _permit = admit();
+                select_tool(source, system, attr).ok()
+            };
             let instead = wanted
                 .as_deref()
                 .filter(|version| *version != tool.output().record().version)
-                .and_then(|version| versioned_tool(&tool, version, select));
+                .and_then(|version| versioned_tool(&tool, version, candidate));
             Ok((tool, instead))
         };
         if let Some(source) = source {
@@ -357,36 +352,57 @@ async fn evaluate_with(
         }
     })
     .await??;
-    from_tool(tool, platform, version, url, instead.as_deref())
+    from_tool(tool, platform, version, url, instead.as_ref())
 }
 
-/// The version that the pinned nixpkgs has on `platform`, if `error` is that it lacks
-/// `version` there while another platform has it.
+/// Why `mise lock` leaves out `platform`, if `error` is that it cannot provide `version` of
+/// the tool there while another platform can.
 ///
 /// One revision can give a package another version string per platform, such as openjdk
-/// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. If no platform has `version`, it is from
-/// another revision instead. While the hosted index can't be reached, it may have `version`.
-pub(in super::super) async fn other_version(
+/// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. The hosted index can also have a version for
+/// some platforms that the pinned nixpkgs does not have. If no platform has `version`, it is
+/// from another revision instead. While the hosted index can't be reached, it may have
+/// `version`.
+pub(in super::super) async fn left_out(
     error: &eyre::Report,
     name: &str,
     platform: &str,
     version: &str,
 ) -> Option<String> {
-    if !error.is::<Refused>() || error.is::<hosted::Unavailable>() {
+    // Without evaluation, safe mode has only the hosted index to lock from.
+    let not_evaluated = error.is::<nixpkgs::SafeMode>();
+    let about_tool = error.is::<Refused>() || error.is::<SelectError>();
+    if !(about_tool || not_evaluated) || error.is::<hosted::Unavailable>() {
         return None;
     }
     let (platform, _) = target(name, platform).ok()?;
-    let provided = evaluate(name, platform, None, None).await.ok()?;
-    for other in ["linux-x64", "macos-arm64"] {
+    let mut elsewhere = false;
+    for other in ["linux-x64", "linux-arm64", "macos-arm64"] {
         if other != platform
-            && evaluate_with(name, other, Some(version), None, false)
+            && Output::fetch(name, other, version, None, false)
                 .await
                 .is_ok()
         {
-            return Some(provided.version().to_owned());
+            elsewhere = true;
+            break;
         }
     }
-    None
+    if !elsewhere {
+        return None;
+    }
+    let reason = if not_evaluated {
+        "the hosted Nix index does not have it, and safe mode does not evaluate nixpkgs".into()
+    } else if let Ok(provided) = evaluate(name, platform, None, None, false).await {
+        format!(
+            "pinned nixpkgs provides nix:{name}@{} there",
+            provided.version()
+        )
+    } else {
+        "pinned nixpkgs does not provide it there".into()
+    };
+    Some(format!(
+        "nix:{name}@{version} is not available for {platform}: {reason}"
+    ))
 }
 
 fn from_tool(
@@ -705,11 +721,12 @@ mod tests {
         let select = |attr: &str| tools.select(&source, "x86_64-linux", attr);
         for (attr, version, instead) in [
             ("node", "22", Some("nix:node_22, which provides 22.22.3")),
-            (
-                "node",
-                "22.1.0",
-                Some("nix:node_22, which provides 22.22.3"),
-            ),
+            ("node", "22.22", Some("nix:node_22, which provides 22.22.3")),
+            // The name fits, but not the version.
+            ("node", "22.1", None),
+            ("node", "22.1.0", None),
+            ("node", "22.2", None),
+            ("python312", "3.11", None),
             ("node_24", "22", Some("nix:node_22, which provides 22.22.3")),
             (
                 "python3",
@@ -728,8 +745,10 @@ mod tests {
             ("bolt", "19", None),
         ] {
             let tool = select(attr)?;
-            let found = versioned_tool(&tool, version, select);
-            let error = from_tool(tool, "linux-x64", Some(version), None, found.as_deref())
+            let found = versioned_tool(&tool, version, |attr| {
+                select_tool(&source, "x86_64-linux", attr).ok()
+            });
+            let error = from_tool(tool, "linux-x64", Some(version), None, found.as_ref())
                 .map(|_| ())
                 .unwrap_err();
             assert!(error.is::<Refused>());
