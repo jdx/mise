@@ -85,9 +85,14 @@ async fn hub(
     if bump && let Some((prefix, _)) = series(tag) {
         for page in 1.. {
             // Follow pagination on the same host. Do not fetch a URL supplied by a tag listing.
-            let response: Page = HTTP
+            let response = HTTP
                 .json(format!("{base}?page_size=100&page={page}&name={prefix}"))
-                .await?;
+                .await;
+            let response: Page = match response {
+                // Without a login, Docker Hub shows the 1000 tags pushed last.
+                Err(err) if page > 1 && unavailable(&err) => break,
+                response => response?,
+            };
             for candidate in response.results {
                 let previous = best.as_ref().map_or(tag, |t| t.name.as_str());
                 if eligible(&candidate, deadline) && newer(&repo, previous, &candidate.name) {
@@ -254,31 +259,29 @@ fn image(raw: &str, start: usize) -> Option<Image<'_>> {
     })
 }
 
+/// The image a YAML scalar names, with where it is in `text`.
 // Read only the image scalar's original bytes. Parsing the YAML gives flow
 // mappings and block mappings the same treatment without reformatting either.
+fn scalar_image<'a>(text: &'a str, node: &yaml_edit::YamlNode) -> Option<Image<'a>> {
+    if !node.is_scalar() {
+        return None;
+    }
+    let pos = node.byte_range();
+    let start = pos.start as usize;
+    let raw = text.get(start..pos.end as usize)?;
+    match raw.as_bytes() {
+        [b'\'', .., b'\''] | [b'"', .., b'"'] => image(&raw[1..raw.len() - 1], start + 1),
+        _ => image(raw, start),
+    }
+}
+
 fn workflow_images(text: &str) -> Result<Vec<Image<'_>>> {
     let doc = text.parse::<yaml_edit::Document>()?;
     let Some(jobs) = doc.get("jobs").and_then(|j| j.as_mapping().cloned()) else {
         return Ok(Vec::new());
     };
     let mut results = Vec::new();
-    let mut visit = |node: yaml_edit::YamlNode| {
-        if !node.is_scalar() {
-            return;
-        }
-        let pos = node.byte_range();
-        let start = pos.start as usize;
-        let Some(raw) = text.get(start..pos.end as usize) else {
-            return;
-        };
-        let (value, offset) = match raw.as_bytes() {
-            [b'\'', .., b'\''] | [b'"', .., b'"'] => (&raw[1..raw.len() - 1], 1),
-            _ => (raw, 0),
-        };
-        if let Some(found) = image(value, start + offset) {
-            results.push(found);
-        }
-    };
+    let mut visit = |node: yaml_edit::YamlNode| results.extend(scalar_image(text, &node));
     for job in jobs.values() {
         if let Some(container) = job.get("container") {
             visit(container.get("image").unwrap_or(container));
@@ -291,6 +294,40 @@ fn workflow_images(text: &str) -> Result<Vec<Image<'_>>> {
             }
         }
     }
+    results.sort_by_key(|i| i.span.start);
+    Ok(results)
+}
+
+/// The images a Compose file's services pull. One a service builds is the
+/// project's own, also where another service runs it by name.
+fn compose_images(text: &str) -> Result<Vec<Image<'_>>> {
+    let mut results = Vec::new();
+    let mut built = BTreeSet::new();
+    let file = yaml_edit::YamlFile::parse(text).to_result()?;
+    for doc in file.documents() {
+        let Some(services) = doc.get("services").and_then(|s| s.as_mapping().cloned()) else {
+            continue;
+        };
+        for service in services.values() {
+            let Some(node) = service.get("image") else {
+                continue;
+            };
+            let local = service.get("build").is_some()
+                || service
+                    .get("pull_policy")
+                    .and_then(|policy| Some(policy.as_scalar()?.as_string()))
+                    .is_some_and(|policy| matches!(policy.as_str(), "build" | "never"));
+            let Some(found) = scalar_image(text, &node) else {
+                continue;
+            };
+            if local {
+                built.insert(found.text);
+            } else {
+                results.push(found);
+            }
+        }
+    }
+    results.retain(|image| !built.contains(image.text));
     results.sort_by_key(|i| i.span.start);
     Ok(results)
 }
@@ -395,8 +432,49 @@ fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
     results
 }
 
-/// The workflows and Dockerfiles the update reads, and whether each is a workflow.
-fn image_files(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<(PathBuf, bool)>> {
+/// A kind of file that names images.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Compose,
+    Dockerfile,
+    Workflow,
+}
+
+impl Kind {
+    fn of(path: &Path) -> Option<Self> {
+        if workflow(path) {
+            return Some(Self::Workflow);
+        }
+        let name = path.file_name()?.to_str()?;
+        if name == "Dockerfile" || name.starts_with("Dockerfile.") || name.ends_with(".Dockerfile")
+        {
+            return Some(Self::Dockerfile);
+        }
+        let stem = name
+            .strip_suffix(".yaml")
+            .or_else(|| name.strip_suffix(".yml"))?;
+        (stem == "compose" || stem.starts_with("compose.") || stem.starts_with("docker-compose"))
+            .then_some(Self::Compose)
+    }
+
+    /// The images `text`, the file at `path`, names.
+    fn images<'a>(self, path: &Path, text: &'a str) -> Result<Vec<Image<'a>>> {
+        match self {
+            Self::Dockerfile => Ok(dockerfile_images(text)),
+            Self::Workflow => {
+                workflow_images(text).wrap_err_with(|| format!("reading {}", path.display()))
+            }
+            // A project template can have a Compose file that is not YAML yet.
+            Self::Compose => Ok(compose_images(text).unwrap_or_else(|err| {
+                warn_once!("not updating images in {}: {err:#}", path.display());
+                vec![]
+            })),
+        }
+    }
+}
+
+/// The files the update reads, and what kind each is.
+fn image_files(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<(PathBuf, Kind)>> {
     let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
     paths.sort();
     Ok(paths
@@ -406,32 +484,17 @@ fn image_files(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<(PathBuf, bo
                 .iter()
                 .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
         })
-        .filter_map(|path| {
-            let yaml = workflow(&path);
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            (yaml
-                || name == "Dockerfile"
-                || name.starts_with("Dockerfile.")
-                || name.ends_with(".Dockerfile"))
-            .then_some((path, yaml))
-        })
+        .filter_map(|path| Kind::of(&path).map(|kind| (path, kind)))
         .collect())
 }
 
 /// Whether a file at `root` references an image an update can move while it
 /// keeps its tag: one with a digest, or a numeric tag on Docker Hub.
 pub(super) fn used(root: &Path) -> Result<bool> {
-    for (path, yaml) in image_files(root, &[])? {
+    for (path, kind) in image_files(root, &[])? {
         let text = std::fs::read_to_string(root.join(&path))?;
-        let references = if yaml {
-            workflow_images(&text).wrap_err_with(|| format!("reading {}", path.display()))?
-        } else {
-            dockerfile_images(&text)
-        };
-        if references.iter().any(|image| image.reference.moves()) {
+        let mut references = kind.images(&path, &text)?.into_iter();
+        if references.any(|image| image.reference.moves()) {
             return Ok(true);
         }
     }
@@ -441,31 +504,30 @@ pub(super) fn used(root: &Path) -> Result<bool> {
 /// The names of the images the files reference, read without resolving any.
 pub(super) fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    for (path, yaml) in image_files(root, &opts.exclude_path)? {
+    for (path, kind) in image_files(root, &opts.exclude_path)? {
         let text = std::fs::read_to_string(root.join(&path))?;
-        let references = if yaml {
-            workflow_images(&text).wrap_err_with(|| format!("reading {}", path.display()))?
-        } else {
-            dockerfile_images(&text)
-        };
+        let references = kind.images(&path, &text)?;
         names.extend(references.into_iter().map(|image| image.reference.name));
     }
     Ok(names)
+}
+
+/// Whether the registry answered that there is no such image, or none it
+/// shows without a login, such as one that is only built on this machine.
+fn unavailable(err: &eyre::Report) -> bool {
+    err.chain()
+        .filter_map(|err| err.downcast_ref::<reqwest::Error>()?.status())
+        .any(|status| matches!(status.as_u16(), 401 | 403 | 404))
 }
 
 pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
     let cutoff = cutoff(opts)?;
-    for (path, yaml) in image_files(root, &opts.exclude_path)? {
+    for (path, kind) in image_files(root, &opts.exclude_path)? {
         let text = std::fs::read_to_string(root.join(&path))?;
         let mut next = text.clone();
-        let references = if yaml {
-            workflow_images(&text).wrap_err_with(|| format!("reading {}", path.display()))?
-        } else {
-            dockerfile_images(&text)
-        };
-        for image in references.into_iter().rev() {
+        for image in kind.images(&path, &text)?.into_iter().rev() {
             let r = image.reference;
             if (!opts.package.is_empty() && !r.matches(&opts.package))
                 || r.matches(&opts.exclude_package)
@@ -476,11 +538,19 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             let deadline = cutoff.filter(|_| !r.matches(&opts.age_exclude));
             let resolution = match cache.entry(r.clone()) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(e) => e.insert(
-                    r.resolve(opts.bump, deadline)
-                        .await
-                        .wrap_err_with(|| format!("resolving {}", image.text))?,
-                ),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let resolution = match r.resolve(opts.bump, deadline).await {
+                        // One image nobody can pull must not hold up the others.
+                        Err(err) if unavailable(&err) => {
+                            warn!("keeping {}: {err:#}", image.text);
+                            None
+                        }
+                        resolution => {
+                            resolution.wrap_err_with(|| format!("resolving {}", image.text))?
+                        }
+                    };
+                    e.insert(resolution)
+                }
             };
             let (to, breaking, deferred) = if let Some((tag, digest)) = resolution {
                 if !digest
@@ -580,6 +650,42 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["alpine:edge", "postgres:16", "ghcr.io/org/app:latest"]
         );
+    }
+
+    #[test]
+    fn compose_services_that_pull_an_image() {
+        let input = "x-base: &base\n  image: ignored:1\nservices:\n  app:\n    build: .\n    image: app:1\n  worker: # runs what app builds\n    image: app:1\n  local:\n    image: tool:1\n    pull_policy: never\n  db:\n    image: 'postgres:16' # keep\n    environment:\n      image: ignored\n  cache: {image: \"redis:7\"}\n  anchored:\n    image: &img ghcr.io/org/app:v1\n  alias:\n    image: *img\n  variable:\n    image: ${REPO}/app:1\n  default:\n    image: \"postgres:${TAG:-16}\"\n  merged:\n    <<: *base\n  override: !reset null\nvolumes:\n  image: ignored\n";
+        assert_eq!(
+            compose_images(input)
+                .unwrap()
+                .iter()
+                .map(|i| &input[i.span.clone()])
+                .collect::<Vec<_>>(),
+            ["postgres:16", "redis:7", "ghcr.io/org/app:v1"]
+        );
+        assert!(compose_images("volumes: {}\n").unwrap().is_empty());
+        assert!(compose_images("").unwrap().is_empty());
+        assert!(compose_images("services:\n  a: {{ image }\n  - b\n").is_err());
+    }
+
+    #[test]
+    fn files_that_name_images() {
+        for (path, kind) in [
+            ("Dockerfile", Some(Kind::Dockerfile)),
+            ("app/Dockerfile.dev", Some(Kind::Dockerfile)),
+            ("dev.Dockerfile", Some(Kind::Dockerfile)),
+            (".github/workflows/ci.yml", Some(Kind::Workflow)),
+            ("compose.yaml", Some(Kind::Compose)),
+            ("compose.override.yml", Some(Kind::Compose)),
+            ("deploy/docker-compose.yml", Some(Kind::Compose)),
+            ("docker-compose-dev.yaml", Some(Kind::Compose)),
+            ("composer.yaml", None),
+            ("compose.json", None),
+            ("docker-compose.yml.j2", None),
+            ("values.yaml", None),
+        ] {
+            assert_eq!(Kind::of(Path::new(path)), kind, "{path}");
+        }
     }
 
     #[test]

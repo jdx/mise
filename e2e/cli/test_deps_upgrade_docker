@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+
+# `mise deps upgrade docker` against a stand-in for Docker Hub and GitHub
+# Container Registry. Each image is one the stand-in knows; anything else gets
+# the answer a registry gives for an image it does not have.
+export MISE_EXPERIMENTAL=1
+unset GITHUB_TOKEN MISE_GITHUB_TOKEN GITHUB_API_TOKEN
+
+start_http_server --handler - <<'PY'
+import hashlib
+import http.server
+import json
+import urllib.parse
+
+OLD, NEW = "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
+HUB = {
+    "library/postgres": {"16": OLD, "17": OLD, "18": NEW, "17-alpine": OLD},
+    "library/redis": {"7.2": OLD, "7.4": OLD, "8.0": OLD},
+}
+
+
+def digest(name):
+    return "sha256:" + hashlib.sha256(name.encode()).hexdigest()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body, **headers):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for name, value in headers.items():
+            self.send_header(name.replace("_", "-"), value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def hub(self, path):
+        repo, _, tag = path.partition("/tags/")
+        tags = HUB.get(repo)
+        entry = lambda name: {
+            "name": name,
+            "digest": digest(f"{repo}:{name}"),
+            "tag_last_pushed": tags[name],
+        }
+        if tags is None or (tag and tag not in tags):
+            return self.send(404, {"message": "not found"})
+        if tag:
+            return self.send(200, entry(tag))
+        # Without a login, Docker Hub refuses the pages after the tenth.
+        if "page=2" in self.path:
+            return self.send(403, {"message": "forbidden"})
+        more = "page 2" if repo == "library/postgres" else None
+        self.send(200, {"results": [entry(name) for name in tags], "next": more})
+
+    def ghcr(self, path):
+        if path == "token":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if "org/private" in query["scope"][0]:
+                return self.send(403, {"errors": [{"code": "DENIED"}]})
+            return self.send(200, {"token": "anonymous"})
+        if path == "v2/org/app/manifests/v1":
+            return self.send(200, {}, Docker_Content_Digest=digest("org/app:v1"))
+        self.send(404, {})
+
+    def do_GET(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/hub/"):
+            return self.hub(path.removeprefix("/hub/"))
+        if path.startswith("/ghcr/"):
+            return self.ghcr(path.removeprefix("/ghcr/"))
+        self.send(500, {"message": f"unexpected request {self.path}"})
+
+    do_HEAD = do_GET
+PY
+export MISE_URL_REPLACEMENTS="{\"https://hub.docker.com/v2/repositories/\":\"http://127.0.0.1:$HTTP_PORT/hub/\",\"https://ghcr.io/\":\"http://127.0.0.1:$HTTP_PORT/ghcr/\"}"
+digest() { printf %s "$1" | sha256sum | cut -c1-64; }
+pg16="sha256:$(digest library/postgres:16)"
+pg17="sha256:$(digest library/postgres:17)"
+app="sha256:$(digest org/app:v1)"
+
+# Compose files: the images services pull, and nothing else. One the project
+# builds, one with a variable and the values that only look like images stay.
+mkdir -p deploy vendor
+cat >compose.yaml <<'YAML'
+x-image: postgres:16
+services:
+  web:
+    build: .
+    image: web:1.0
+  worker:
+    image: web:1.0 # what web builds
+  db:
+    # keep this comment
+    image: "postgres:16"   # and this one
+    environment:
+      image: postgres:16
+  cache: {image: 'redis:7.2', restart: always}
+  chosen:
+    image: ${REGISTRY}/app:1.0
+  app:
+    image: ghcr.io/org/app:v1
+YAML
+cp compose.yaml compose.orig
+echo 'services: {db: {image: postgres:16}}' >deploy/docker-compose.prod.yml
+cp deploy/docker-compose.prod.yml vendor/compose.yml
+echo 'services: {db: {image: postgres:16}}' >values.yaml
+
+upgrade="mise deps upgrade docker"
+assert "$upgrade --dry-run --json | jq -r '.[] | .path + \" \" + .from'" "compose.yaml ghcr.io/org/app:v1
+compose.yaml redis:7.2
+compose.yaml postgres:16
+deploy/docker-compose.prod.yml postgres:16"
+assert "$upgrade --dry-run --json --package redis | jq -r '.[].name'" "redis"
+assert "$upgrade --dry-run --json --exclude-path deploy --exclude-package redis --exclude-package ghcr.io/org/app | jq -r '.[].name'" "postgres"
+assert "$upgrade --dry-run --json --bump --package redis | jq -c '.[] | [.breaking, .deferred]'" "[true,false]"
+assert "cat compose.yaml" "$(cat compose.orig)"
+
+# The newest tag is too young, so --bump takes the one before it.
+$upgrade --bump --minimum-release-age 7d --package postgres
+sed "s|\"postgres:16\"|\"postgres:17@$pg17\"|" compose.orig >expected
+assert "cat compose.yaml" "$(cat expected)"
+assert "cat deploy/docker-compose.prod.yml" "services: {db: {image: postgres:17@$pg17}}"
+assert "cat vendor/compose.yml" "services: {db: {image: postgres:16}}"
+assert "cat values.yaml" "services: {db: {image: postgres:16}}"
+
+# An image the registry does not have, or does not show, holds up no other.
+cp compose.orig compose.yaml
+rm -r deploy
+cat >>compose.yaml <<'YAML'
+  only-here:
+    image: built-by-hand:1.0
+  secret:
+    image: ghcr.io/org/private:v1
+YAML
+assert_contains "$upgrade 2>&1" "keeping built-by-hand:1.0"
+assert_contains "cat compose.yaml" "image: \"postgres:16@$pg16\"   # and this one"
+assert_contains "cat compose.yaml" "image: ghcr.io/org/app:v1@$app"
+assert_contains "cat compose.yaml" "image: built-by-hand:1.0"
+assert "$upgrade --dry-run --json | jq -r '.[] | select(.deferred) | .from'" "ghcr.io/org/private:v1
+built-by-hand:1.0"
+
+# mise's own group moves a tag to a tag, and splits off a new major version.
+git init -q
+cp compose.orig compose.yaml
+plan="mise upgrade --pr --dry-run --json --group docker | jq -r '.[] | .branch + \" \" + (.packages | map(.name + \" \" + .to) | join(\", \"))'"
+assert "$plan" "mise/upgrade-docker--docker/redis redis redis:8.0
+mise/upgrade-docker--docker/postgres postgres postgres:17"
+
+# A template that is not YAML yet is left alone, with a warning.
+printf 'services:\n  db: {{ image }\n  - {image: postgres:16}\n' >compose.dev.yaml
+assert_contains "$upgrade --dry-run 2>&1" "not updating images in compose.dev.yaml"
