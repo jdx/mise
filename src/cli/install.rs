@@ -1213,7 +1213,7 @@ fn configured_versions(installed: &[ToolVersion], ts: &Toolset) -> Vec<ToolVersi
 /// that follows it. The rebuild refuses to write lockfiles after any failed
 /// install, so without this its generic "previous lockfiles were preserved"
 /// error would replace the reason the tool failed to install.
-fn combine_install_and_rebuild(install: Result<()>, rebuild: Result<()>) -> Result<()> {
+pub(super) fn combine_install_and_rebuild(install: Result<()>, rebuild: Result<()>) -> Result<()> {
     match (install, rebuild) {
         (Err(install), Err(rebuild)) => Err(eyre!("{install:#}\n{rebuild:#}")),
         (Err(install), Ok(())) => Err(install),

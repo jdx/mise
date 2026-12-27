@@ -13,9 +13,10 @@
 //! that moves is no different. Paranoid mode binds trust to content, so there
 //! an include must be pinned: the including file's hash then covers it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eyre::{Result, WrapErr, bail, eyre};
@@ -123,26 +124,37 @@ async fn merge_safe_includes(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFi
     merge(cf, fragments)
 }
 
-/// The local includes of `cf` that safe mode skips because there is no such file, for
-/// `hook-env` to look for at each prompt. Outside safe mode a missing one fails the command.
-pub(super) fn missing_in_safe_mode(cf: &dyn ConfigFile) -> Vec<PathBuf> {
-    let parent = cf.get_path();
-    if !Settings::safe_mode() || is_global_config(parent) {
-        return vec![];
-    }
-    cf.unrendered_includes()
+/// The local includes that safe mode skipped, whose files may still appear.
+static SKIPPED_FILES: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Records an include for [`skipped_files`] when it is skipped. Looking for these later would
+/// miss one whose file appeared after the config loaded.
+fn record_skipped_file(path: PathBuf) {
+    SKIPPED_FILES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(path);
+}
+
+/// The local includes that safe mode skipped in this process because they are missing, cannot
+/// be read or lead to a network share, for `hook-env` to try at each prompt.
+pub(crate) fn skipped_files() -> Vec<PathBuf> {
+    SKIPPED_FILES
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
         .iter()
-        .filter_map(|reference| match SafeInclude::of(parent, reference) {
-            Some(SafeInclude::Local { path, .. }) if !path.is_file() => Some(path),
-            _ => None,
-        })
+        .cloned()
         .collect()
 }
 
-/// Whether an include that was missing is a file now. Its links are followed only after they
+fn opens(path: &Path) -> bool {
+    path.is_file() && file::open_regular_file(path).is_ok()
+}
+
+/// Whether an include of [`skipped_files`] can be read now. Its links are followed only after they
 /// are known to lead to no network share, since one may have changed since the config loaded.
-pub(crate) fn exists_now(path: &Path) -> bool {
-    !leads_to_network_share(path) && path.is_file()
+pub(crate) fn is_readable_now(path: &Path) -> bool {
+    !leads_to_network_share(path) && opens(path)
 }
 
 /// Takes the size of `body` from the bytes that the includes of `parent` may still hold.
@@ -204,6 +216,7 @@ impl SafeInclude {
         let path = file::replace_path(reference);
         let path = resolve_local(parent, path).ok()?;
         if leads_to_network_share(&path) {
+            record_skipped_file(path);
             return None;
         }
         // No other config is loaded yet, so a monorepo counts only through its git checkout.
@@ -229,6 +242,7 @@ impl SafeInclude {
                         file::display_path(parent),
                         file::display_path(&path)
                     );
+                    record_skipped_file(path);
                     return Ok(None);
                 }
                 // The path that was checked is the one read.
@@ -245,6 +259,7 @@ impl SafeInclude {
                             "skipping the config include {reference} of {}: {err:#}",
                             file::display_path(parent)
                         );
+                        record_skipped_file(path);
                         return Ok(None);
                     }
                     Err(err) => return Err(err),
@@ -645,6 +660,13 @@ mod tests {
                 "{path}"
             );
         }
+        // `hook-env` tries a skipped one again, and reads it once it is a file of the project
+        let link = root.join("file.toml");
+        assert!(skipped_files().contains(&link));
+        assert!(!is_readable_now(&link));
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "").unwrap();
+        assert!(is_readable_now(&link));
     }
 
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

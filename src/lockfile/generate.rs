@@ -32,6 +32,11 @@ struct InstallSnapshot {
     content: Option<Vec<u8>>,
 }
 
+/// A config file or lockfile that something else edited while the tools installed.
+#[derive(Debug, thiserror::Error)]
+#[error("{} changed during installation; retry to regenerate the lockfile", .0.display())]
+pub struct ChangedDuringInstall(PathBuf);
+
 fn snapshot(path: &Path) -> Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(content) => Ok(Some(content)),
@@ -103,10 +108,7 @@ impl PreparationBatch {
                     previous.request,
                     match result {
                         Err(error) => error,
-                        _ => eyre!(
-                            "{} changed during installation; retry to regenerate the lockfile",
-                            path.display()
-                        ),
+                        _ => ChangedDuringInstall(path).into(),
                     },
                 )),
             }
