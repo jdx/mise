@@ -496,6 +496,24 @@ assert "tail -n +$((logged + 1)) \"$API_LOG\" | grep -c '\"PATCH\"'" "1"
 assert_contains "tail -n +$((logged + 1)) \"$API_LOG\" | grep '\"PATCH\"'" '/pulls/6'
 assert_empty "git status --porcelain"
 
+# With automerge, plug's pull request still waits for review, and
+# automerge_breaking merges it too.
+cp mise.toml ../mise.toml.bak
+echo 'automerge = true' >>mise.toml
+git commit -qam "automerge mix"
+git push -q "$REMOTE" HEAD:main
+mise upgrade --pr --group mix >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "1"
+echo 'automerge_breaking = true' >>mise.toml
+git commit -qam "automerge breaking updates"
+git push -q "$REMOTE" HEAD:main
+mise upgrade --pr --group mix >/dev/null
+assert "grep -c enablePullRequestAutoMerge \"$API_LOG\"" "2"
+assert_contains "grep enablePullRequestAutoMerge \"$API_LOG\" | tail -1" '"PR_6"'
+cp ../mise.toml.bak mise.toml
+git commit -qam "leave mix for review"
+git push -q "$REMOTE" HEAD:main
+
 # While plug's breaking update is held back, a minor one goes to the group's
 # pull request, and plug's own stays open: nothing carries its update yet.
 assert_not_contains "PLUG_TO=1.5 PLUG_BREAKING=false mise upgrade --pr --group mix 2>&1" "closing pull request #6"
@@ -821,11 +839,12 @@ TOML
 git add -A
 git commit -qm automerge
 git push -q -f "$REMOTE" HEAD:main
+graphql=$(grep -c '/api/graphql' "$API_LOG")
 AUTOMERGE_RUN=1 mise upgrade --pr --group hex >/dev/null
-assert "grep -c '/api/graphql' \"$API_LOG\"" "2"
+assert "grep -c '/api/graphql' \"$API_LOG\"" "$((graphql + 2))"
 assert_contains "grep enablePullRequestAutoMerge \"$API_LOG\"" '"method": "MERGE"'
 AUTOMERGE_RUN=2 mise upgrade --pr --group hex >/dev/null
-assert "grep -c '/api/graphql' \"$API_LOG\"" "2"
+assert "grep -c '/api/graphql' \"$API_LOG\"" "$((graphql + 2))"
 # A fixup is a commit besides mise's: a run that keeps it turns auto-merge off
 # and leaves the pull request for review.
 git -C ../fixer fetch -q origin mise/upgrade-hex
