@@ -190,6 +190,64 @@ Also replace its `concurrency` block with the one in the
 [generated workflow](/dev-tools/upgrade-prs.html#generated-workflow), so that pushes, schedules and
 rebases wait for each other instead of updating the same branch at once.
 
+## Dependency dashboard {#dependency-dashboard}
+
+mise can keep one issue in the repository that shows where every group stands:
+
+```toml
+[upgrade_prs]
+dashboard = true
+```
+
+The next `mise upgrade --pr` opens an issue titled "Dependency dashboard", and
+later runs edit it. It has a section for each group, whether you wrote the
+groups or use the built-in ones:
+
+```md
+### tools
+
+- Open: #12
+- Waiting for the minimum release age: `node` `26.1.0`
+
+### cargo
+
+- Closed, so not opened again until a newer version: #9. Reopen one to take its updates.
+
+### npm
+
+- The last run failed. [Its log](https://github.com/acme/app/actions/runs/1) says why.
+```
+
+- **Open** lists the group's open pull requests, read from GitHub on each run.
+- **Waiting** lists newer releases that are too young for the group's
+  `minimum_release_age`. A provider that refreshes its lockfile as a whole does
+  not say which releases it held back, so only tools, actions, images, `bump`
+  updates and custom providers with a `plan` command are listed.
+- **Closed** lists [pull requests someone closed](/dev-tools/upgrade-prs.html#closed-pull-requests)
+  whose updates are still the newest ones.
+- **Failed** links to the workflow run. The error itself stays in the log, since
+  it can hold details that do not belong in an issue.
+
+A run of some groups, such as one with `--group`, updates those groups and keeps
+what the issue says about the others. `--pr-conflicts` and `--pr-rebase` runs
+only update which pull requests are open. Dry runs and
+[single pull request runs](#single-pull-request) leave the issue alone.
+
+The publishing token needs `issues: write`. Run
+[`mise generate github-action --upgrade-pr`](/cli/generate/github-action.html)
+again after turning the dashboard on, with the flags you used before: it adds
+that permission when the workflow publishes with its own token. A
+[fine-grained token](/dev-tools/upgrade-prs.html#fine-grained-personal-access-token)
+needs read and write access to Issues too. The token that
+`jdx/mise-action/upgrade` creates for a GitHub App has no access to issues yet,
+so the dashboard does not work with one. A run that cannot write the issue warns
+and still publishes its pull requests.
+
+mise finds the issue by a hidden marker, and only trusts one opened by a bot, or
+by an owner, member or collaborator of the repository. You can rename it, but
+runs overwrite its text. If you close it, the next run opens another: remove
+`dashboard = true` first.
+
 ## Single pull request and single-provider runs {#single-pull-request}
 
 When you pass flags that say what to upgrade (such as `--bump`, `--deps`,
