@@ -94,6 +94,7 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 | `commit_message`      | string   | <code v-pre>"chore(deps): {{ summary }}"</code> | [Tera](/templates.html) template for each group's commit subject and PR title                                                           |
 | `fixup_authors`       | string[] | `[]`                                            | Commit author emails treated as [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request), matched case-insensitively |
 | `automerge`           | bool     | `false`                                         | Turn on [GitHub auto-merge](/dev-tools/update-automation.html#auto-merge) for every group that does not set its own `automerge`         |
+| `automerge_breaking`  | bool     | `false`                                         | With `automerge`, also turn it on for breaking updates split off by `breaking = "separate"`, in every group that does not set its own   |
 | `groups`              | table    | `{}`                                            | Named groups under `[upgrade_prs.groups.<name>]`, matched in the order written                                                          |
 
 ### Group keys
@@ -117,7 +118,8 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                              |
 | `verify`              | Task to run after upgrading (as `--pr-verify`, without GitHub token variables); the group opens no pull request if it fails                                                                                   |
 | `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                         |
-| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates still wait for review                                                                                                            |
+| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                               |
+| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                               |
 
 ### How groups match tools and packages
 
