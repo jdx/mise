@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use duct::Expression;
 use eyre::{Result, WrapErr, eyre};
@@ -1097,6 +1097,86 @@ fn looks_like_abbreviated_sha(s: &str) -> bool {
     (7..40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+static OFF_LIMITS: OnceLock<OffLimits> = OnceLock::new();
+
+struct OffLimits {
+    /// Whether any path is off limits at all.
+    active: fn() -> bool,
+    includes: fn(&Path) -> bool,
+}
+
+/// Register which paths must not be looked at. A `.git`, and the files in it that name other
+/// directories, can lead anywhere, and on Windows only asking whether a path on a network share
+/// exists signs in to the server, which mise's safe mode rules out. `active` tells whether that
+/// holds at all, and `includes` whether it does for a path.
+pub fn set_off_limits(active: fn() -> bool, includes: fn(&Path) -> bool) {
+    let _ = OFF_LIMITS.set(OffLimits { active, includes });
+}
+
+fn off_limits(path: &Path) -> bool {
+    OFF_LIMITS.get().is_some_and(|off| (off.includes)(path))
+}
+
+/// Whether `dotgit` is a directory. One that must not be looked at counts as one: the checkout
+/// is then a repository of its own, which borrows nothing from another.
+fn is_git_dir(dotgit: &Path) -> bool {
+    off_limits(dotgit) || dotgit.is_dir()
+}
+
+/// Whether `dir` holds a `.git`, also one that must not be looked at (see [`set_off_limits`]).
+pub fn has_dot_git(dir: &Path) -> bool {
+    let dotgit = dir.join(".git");
+    off_limits(&dotgit) || dotgit.exists()
+}
+
+/// Whether git would look at a path that must not be looked at (see [`set_off_limits`]) when
+/// run in `dir`: a `.git` there or above, the git directory a `.git` file names, or the one that
+/// `commondir` names there. Also `true` when one of those files is there and mise cannot tell
+/// what it names, since git may still follow it: it reads files that [`read_pointer_file`] finds
+/// too long.
+pub fn repository_is_off_limits(dir: &Path) -> bool {
+    if !OFF_LIMITS.get().is_some_and(|off| (off.active)()) {
+        return false;
+    }
+    // Git goes on to the folders above a `.git` that is no repository.
+    dir.ancestors().any(|dir| {
+        let dotgit = dir.join(".git");
+        if off_limits(&dotgit) {
+            return true;
+        }
+        if dotgit.is_dir() {
+            return common_dir_is_off_limits(&dotgit);
+        }
+        if !is_there(&dotgit) {
+            return false;
+        }
+        gitdir_pointer(&dotgit)
+            .is_none_or(|gitdir| off_limits(&gitdir) || common_dir_is_off_limits(&gitdir))
+    })
+}
+
+/// [`repository_is_off_limits`] for the directory that `commondir` names in `gitdir`, which may
+/// be looked at.
+fn common_dir_is_off_limits(gitdir: &Path) -> bool {
+    let commondir = gitdir.join("commondir");
+    if off_limits(&commondir) {
+        return true;
+    }
+    match read_pointer_file(&commondir) {
+        Some(common) => off_limits(&gitdir.join(common.trim())),
+        None => is_there(&commondir),
+    }
+}
+
+/// Whether something is at `path`, also a link that leads nowhere or what cannot be looked at.
+fn is_there(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(err) => !matches!(err.kind(), NotFound | NotADirectory),
+    }
+}
+
 /// If `path` is inside a linked git worktree, returns the equivalent path in
 /// the repository's main checkout, e.g. `/repo-wt/sub/mise.toml` →
 /// `/repo/sub/mise.toml`. Returns None for paths in a main checkout, outside
@@ -1111,7 +1191,7 @@ pub fn main_checkout_equivalent(path: &Path) -> Option<PathBuf> {
         LazyLock::new(Default::default);
     for wt_root in path.ancestors() {
         let dotgit = wt_root.join(".git");
-        if dotgit.is_dir() {
+        if is_git_dir(&dotgit) {
             // A `.git` directory is either the main checkout or a nested
             // independent repository. Either way stop: a nested repo's
             // contents are not derived from the outer repo's history, so its
@@ -1176,7 +1256,7 @@ pub struct Checkout {
 pub fn checkout_of(path: &Path) -> Checkout {
     for dir in path.ancestors() {
         let dotgit = dir.join(".git");
-        if dotgit.is_dir() {
+        if is_git_dir(&dotgit) {
             // The main checkout, or a nested independent repository; either way
             // the search stops rather than consulting an outer repository.
             return Checkout {
@@ -1249,7 +1329,7 @@ pub fn hashed_worktree_slot(root: &Path) -> u16 {
 pub fn in_linked_worktree(path: &Path) -> bool {
     for wt_root in path.ancestors() {
         let dotgit = wt_root.join(".git");
-        if dotgit.is_dir() {
+        if is_git_dir(&dotgit) {
             // Main checkout or a nested independent repository; either way the
             // search stops rather than consulting an outer repository.
             return false;
@@ -1300,6 +1380,9 @@ fn worktree_common_dir(gitdir: &Path) -> Option<PathBuf> {
     } else {
         common
     };
+    if off_limits(&common) {
+        return None;
+    }
     let common = common.canonicalize().ok()?;
     // git puts a worktree's private dir at `<common>/worktrees/<name>`, so the
     // pointer must lead back to the directory it sits under. Without this a
@@ -1349,9 +1432,13 @@ const POINTER_FILE_LIMIT: u64 = 16 * 1024;
 /// The contents of one of git's pointer files (`.git`, `gitdir`, `commondir`),
 /// each holding a single path. They are followed out of directories mise does
 /// not control, where the name may be a pipe or a link to a device, so anything
-/// other than a regular file of pointer size is skipped instead of read whole.
+/// other than a regular file of pointer size is skipped instead of read whole. So is one that
+/// must not be looked at (see [`set_off_limits`]).
 fn read_pointer_file(path: &Path) -> Option<String> {
     use std::io::Read;
+    if off_limits(path) {
+        return None;
+    }
     let mut contents = String::new();
     crate::file::open_regular_file(path)
         .ok()?
@@ -1362,8 +1449,14 @@ fn read_pointer_file(path: &Path) -> Option<String> {
 }
 
 /// The git dir a `.git` *file* names, resolved against that file's own
-/// directory when the recorded path is relative.
+/// directory when the recorded path is relative. None when it must not be looked at (see
+/// [`set_off_limits`]).
 fn read_gitdir(dotgit_file: &Path) -> Option<PathBuf> {
+    gitdir_pointer(dotgit_file).filter(|gitdir| !off_limits(gitdir))
+}
+
+/// The git dir a `.git` file names, which the caller has to check before looking at it.
+fn gitdir_pointer(dotgit_file: &Path) -> Option<PathBuf> {
     let contents = read_pointer_file(dotgit_file)?;
     let gitdir = PathBuf::from(contents.strip_prefix("gitdir:")?.trim());
     Some(if gitdir.is_relative() {
@@ -1406,11 +1499,9 @@ pub fn has_sibling_worktrees(worktree_root: &Path) -> bool {
             // entry holding it, as `commondir` and a worktree's own `.git` are
             // written. Resolving it against the process directory instead
             // would make every live worktree of such a repository look pruned.
-            let pointer = Path::new(pointer.trim());
-            match pointer.is_relative() {
-                true => entry.path().join(pointer).exists(),
-                false => pointer.exists(),
-            }
+            // Joining leaves an absolute one as it is.
+            let pointer = entry.path().join(pointer.trim());
+            !off_limits(&pointer) && pointer.exists()
         })
         .nth(1)
         .is_some()
@@ -1420,7 +1511,11 @@ pub fn has_sibling_worktrees(worktree_root: &Path) -> bool {
 /// checkout belongs, without running git, sorted. Listed whether or not anything
 /// is there now.
 pub fn registered_worktree_dot_gits(repository: &Path) -> Vec<PathBuf> {
-    let mut dot_gits: Vec<PathBuf> = std::fs::read_dir(repository.join(".git").join("worktrees"))
+    let registry = repository.join(".git").join("worktrees");
+    if off_limits(&registry) {
+        return vec![];
+    }
+    let mut dot_gits: Vec<PathBuf> = std::fs::read_dir(registry)
         .into_iter()
         .flatten()
         .flatten()
@@ -1430,6 +1525,7 @@ pub fn registered_worktree_dot_gits(repository: &Path) -> Vec<PathBuf> {
             let dot_git = entry.path().join(pointer.trim());
             dot_git.absolutize().ok().map(|path| path.into_owned())
         })
+        .filter(|dot_git| !off_limits(dot_git))
         .collect();
     dot_gits.sort();
     dot_gits
@@ -1576,6 +1672,7 @@ fn registered_worktree_gitdir(dotgit_file: &Path) -> Option<PathBuf> {
     // The directories are compared rather than the files, so that a `.git`
     // symlinked to a real worktree's `.git` file does not pass for it.
     if pointer.file_name() != Some(OsStr::new(".git"))
+        || off_limits(&pointer)
         || pointer.parent()?.canonicalize().ok()? != dotgit_file.parent()?.canonicalize().ok()?
     {
         return None;

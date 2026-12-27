@@ -106,19 +106,22 @@ fn task_glob_climbs(pattern: &str, literal: &Path) -> bool {
 /// starts on one, a link it goes through leads to one, or it climbs, so that what it goes
 /// through is not known.
 pub(crate) fn task_glob_reaches_network_share(dir: &Path, pattern: &str) -> bool {
+    glob_reaches_network_share(dir, &file::replace_path(pattern).to_string_lossy())
+}
+
+/// [`task_glob_reaches_network_share`] for a pattern in which `~` is a name like any other.
+pub(crate) fn glob_reaches_network_share(dir: &Path, pattern: &str) -> bool {
     if !cfg!(windows) {
         return false;
     }
-    let pattern = file::replace_path(pattern);
-    let pattern = pattern.to_string_lossy();
-    let literal = glob_literal_parent(&pattern);
-    if task_glob_climbs(&pattern, &literal) {
+    let literal = glob_literal_parent(pattern);
+    if task_glob_climbs(pattern, &literal) {
         return true;
     }
-    let segments = task_glob_segments(&pattern, &literal);
+    let segments = task_glob_segments(pattern, &literal);
     // Whether every entry that is listed or matches is followed to find out what it is, and not
     // only a link to go on below.
-    let looks = needs_glob_crate(&pattern) || pattern.ends_with(std::path::is_separator);
+    let looks = needs_glob_crate(pattern) || pattern.ends_with(std::path::is_separator);
     // No limit on the entries: `glob` goes through as many.
     let opens = |names: &[String]| {
         let segments = segments.as_deref().unwrap_or_default();

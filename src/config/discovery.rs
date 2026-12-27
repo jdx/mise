@@ -20,9 +20,11 @@ use super::global_config::{
     config_set_contains, global_config_files, global_config_files_for_task, is_global_config,
     is_project_link_to_global_config, override_config_files, system_config_files,
 };
+use super::tasks::include_glob::glob_reaches_network_share;
 use super::tasks::include_glob::is_glob_pattern;
 use super::windows_share::{
-    avoids_network_shares, note_off_share, skip_config_on_share, skip_on_share,
+    avoids_network_shares, leads_to_network_share, note_off_share, skip_config_on_share,
+    skip_on_share,
 };
 use super::{config_file, settings};
 
@@ -71,7 +73,12 @@ fn cached_glob(dir: &Path, pattern: &str, avoid_shares: bool) -> Result<Vec<Path
     let mut results = GLOB_RESULTS.lock().unwrap();
     let key = (dir.to_path_buf(), pattern.to_string(), avoid_shares);
     if let Some(glob) = results.get(&key) {
-        return Ok(glob.clone());
+        let mut paths = glob.clone();
+        if avoid_shares {
+            // One may have become a link to a share since it was found.
+            paths.retain(|path| !skip_on_share(path));
+        }
+        return Ok(paths);
     }
     // `dir` is a literal directory, so escape any glob metacharacters in it:
     // only `pattern` is meant to match.
@@ -81,7 +88,7 @@ fn cached_glob(dir: &Path, pattern: &str, avoid_shares: bool) -> Result<Vec<Path
     // it, also when its directory is missing.
     glob::Pattern::new(full_pattern.as_ref())?;
     let paths = if avoid_shares {
-        glob_off_shares(dir, pattern)?
+        glob_off_shares(dir, pattern, skip_on_share)?
     } else if glob_parent_exists(dir, pattern) {
         glob_in_dir(dir, pattern)?
     } else {
@@ -157,18 +164,87 @@ fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
 /// [`glob_in_dir`] for config files in `dir`, as [`project_glob`] but not cached.
 pub(crate) fn project_glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     if avoids_network_shares() {
-        glob_off_shares(dir, pattern)
+        glob_off_shares(dir, pattern, skip_on_share)
     } else {
         glob_in_dir(dir, pattern)
     }
 }
 
-/// [`glob_in_dir`] that leaves out each path [`skip_on_share`] does, and looks at none
+/// The paths below `dir` that match `pattern`, without those that lead to a network share, which
+/// are warned about. A folder that could not be listed is an error among them.
+pub(super) fn glob_off_shares_with_errors(
+    dir: &Path,
+    pattern: &str,
+) -> Result<Vec<Result<PathBuf, UnlistedDir>>> {
+    let mut unlisted = vec![];
+    let paths = glob_off_shares_noting(dir, pattern, skip_on_share, |dir, err| {
+        unlisted.push(Err(UnlistedDir { dir, err }));
+    })?;
+    unlisted.extend(paths.into_iter().map(Ok));
+    Ok(unlisted)
+}
+
+/// A folder that a glob could not list.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot list `{}`: {err}", dir.display())]
+pub(super) struct UnlistedDir {
+    pub(super) dir: PathBuf,
+    err: std::io::Error,
+}
+
+impl From<glob::GlobError> for UnlistedDir {
+    fn from(err: glob::GlobError) -> Self {
+        let dir = err.path().to_path_buf();
+        Self {
+            dir,
+            err: err.into(),
+        }
+    }
+}
+
+/// The files below `root` that the `[[watch_files]]` pattern `pattern` matches, without those
+/// that lead to a network share. Nothing says that one was left out: this runs at every prompt,
+/// and safe mode runs none of the hooks the files are watched for.
+pub(crate) fn watch_glob_off_shares(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    if !pattern.contains("**") {
+        return glob_off_shares(root, pattern, leads_to_network_share).unwrap_or_default();
+    }
+    // `**` is left to `glob::glob_with`, which goes through every link it comes to.
+    if glob_reaches_network_share(root, pattern) {
+        debug!(
+            "not watching `{pattern}` in {}: it may lead to a network share and safe mode (MISE_SAFE=1) is on",
+            display_path(root)
+        );
+        return vec![];
+    }
+    let mut paths =
+        crate::watch_files::glob_following_links(root, &[pattern.to_string()]).unwrap_or_default();
+    paths.retain(|path| {
+        if leads_to_network_share(path) {
+            return false;
+        }
+        note_off_share(path);
+        true
+    });
+    paths
+}
+
+/// [`glob_in_dir`] that leaves out each path `skip` holds for, and looks at none
 /// before asking. Nothing is left to `glob::glob`, which follows every link it comes to: a
 /// config filename has no `**`, and `.` and `..`, which only `glob::glob` matches for a wildcard
 /// that starts with a dot, are not config.
-fn glob_off_shares(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
-    if skip_on_share(dir) {
+fn glob_off_shares(dir: &Path, pattern: &str, skip: fn(&Path) -> bool) -> Result<Vec<PathBuf>> {
+    glob_off_shares_noting(dir, pattern, skip, |_, _| {})
+}
+
+/// [`glob_off_shares`] that calls `unlisted` with each folder that is there and cannot be listed.
+fn glob_off_shares_noting(
+    dir: &Path,
+    pattern: &str,
+    skip: fn(&Path) -> bool,
+    mut unlisted: impl FnMut(PathBuf, std::io::Error),
+) -> Result<Vec<PathBuf>> {
+    if skip(dir) {
         return Ok(vec![]);
     }
     let mut current = vec![dir.to_path_buf()];
@@ -179,14 +255,23 @@ fn glob_off_shares(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
             for base in &mut current {
                 base.push(component);
             }
-            current.retain(|path| !skip_on_share(path));
+            current.retain(|path| !skip(path));
             continue;
         }
         if name.contains(['*', '?', '[']) {
             let matcher = glob::Pattern::new(&name)?;
             current = current
                 .iter()
-                .filter_map(|base| Some((base, std::fs::read_dir(base).ok()?)))
+                .filter_map(|base| match std::fs::read_dir(base) {
+                    Ok(entries) => Some((base, entries)),
+                    Err(err) => {
+                        // `glob::glob` lists only folders too.
+                        if base.is_dir() {
+                            unlisted(base.clone(), err);
+                        }
+                        None
+                    }
+                })
                 .flat_map(|(base, entries)| {
                     entries
                         .flatten()
@@ -205,11 +290,8 @@ fn glob_off_shares(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         // The folders above are off the share, so this looks at no server, and only a link can
         // lead to one.
         current.retain(|path| {
-            if path.symlink_metadata().is_err() {
+            if path.symlink_metadata().is_err() || (is_link(path) && skip(path)) {
                 return false;
-            }
-            if is_link(path) {
-                return !skip_on_share(path);
             }
             note_off_share(path);
             true

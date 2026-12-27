@@ -368,10 +368,23 @@ fn has_matching_files<'a>(
         .collect())
 }
 
+/// The files below `root` that `patterns` match. In safe mode, without those that lead to a
+/// network share, which are not looked at either.
 pub(crate) fn glob(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
     if patterns.is_empty() {
         return Ok(vec![]);
     }
+    if crate::config::avoids_network_shares() {
+        return Ok(patterns
+            .iter()
+            .flat_map(|pattern| crate::config::watch_glob_off_shares(root, pattern))
+            .collect());
+    }
+    glob_following_links(root, patterns)
+}
+
+/// [`glob`] with no regard to where a link leads.
+pub(crate) fn glob_following_links(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
     let opts = glob::MatchOptions {
         require_literal_separator: true,
         ..Default::default()

@@ -168,7 +168,7 @@ fn share_led_to(path: &Path) -> Option<Share> {
 }
 
 /// Whether config discovery has to ask [`skip_config_on_share`] about the paths it looks for.
-pub(super) fn avoids_network_shares() -> bool {
+pub(crate) fn avoids_network_shares() -> bool {
     cfg!(windows) && Settings::safe_mode()
 }
 
@@ -213,7 +213,8 @@ pub(super) fn skip_on_share(path: &Path) -> bool {
     true
 }
 
-/// The paths of config this process found to lead to no share before it looked at them.
+/// The paths of config and watched files this process found to lead to no share before it looked at
+/// them.
 static FOUND_OFF_SHARE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
 
 /// Keeps for [`moved_to_share`] that `path` leads to no share. Does nothing on other systems.
@@ -224,7 +225,7 @@ pub(super) fn note_off_share(path: &Path) {
 }
 
 /// Whether safe mode must not look at `path` because it became a link to a network share since
-/// this process looked for config there, say through a checkout. A file that was on a share
+/// this process looked there for config or a watched file, say through a checkout. A file that was on a share
 /// already has not moved: one the user put there, or config loaded before the global `safe`
 /// setting was read.
 pub fn moved_to_share(path: &Path) -> bool {
@@ -234,7 +235,7 @@ pub fn moved_to_share(path: &Path) -> bool {
 /// Whether `path` is global or system config or a lockfile of it, by its spelling, or a folder on
 /// the way there. The user chose where those lead, and finding out by resolving `path` is what
 /// must not happen. A folder deeper in the global config folder can be a checkout, so only what
-/// discovery reads there counts.
+/// discovery reads there counts, and nothing that a `..` can take out of there again.
 fn is_spelled_as_global(path: &Path) -> bool {
     if [
         &*env::MISE_GLOBAL_CONFIG_FILE,
@@ -250,9 +251,11 @@ fn is_spelled_as_global(path: &Path) -> bool {
         .into_iter()
         .any(|global| {
             global.starts_with(path)
-                || path
-                    .strip_prefix(global)
-                    .is_ok_and(|rest| rest.components().count() == 1 || rest.starts_with("conf.d"))
+                || path.strip_prefix(global).is_ok_and(|rest| {
+                    rest.components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+                        && (rest.components().count() == 1 || rest.starts_with("conf.d"))
+                })
         })
 }
 

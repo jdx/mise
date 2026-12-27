@@ -160,6 +160,22 @@ impl EnvResults {
         let has_glob = patterns
             .iter()
             .any(|pattern| crate::config::is_glob_pattern(&pattern.path.to_string_lossy()));
+        // A global entry that names its file outright is the operator's own choice. One that
+        // searches upward, a glob, or a template or `$VAR` such as `{{cwd}}/.env`, can find files
+        // in repositories, so those need approval like project config.
+        let operator_owned = !find_up
+            && !has_glob
+            && !inputs.iter().any(|input| super::is_templated(input))
+            && crate::config::is_global_config(ctx.source);
+        // Safe mode refuses each file such an entry finds (see `env_file_trust_check_from`). A
+        // repository can link one to a network share, so it is not even looked for.
+        if !operator_owned && crate::config::avoids_network_shares() {
+            debug!(
+                "safe mode: not looking for the env files of {}",
+                display_path(ctx.source)
+            );
+            return Ok(out);
+        }
         let expand = expand && crate::config::Settings::get().env_shell_expand;
         // Accumulate loaded vars so opted-in expansion can reference values from
         // an earlier file in the same directive or an earlier env block.
@@ -228,13 +244,6 @@ impl EnvResults {
                 .flat_map(|pattern| ctx.expand_path(pattern))
                 .collect()
         };
-        // A global entry that names its file outright is the operator's own choice. One that
-        // searches upward, a glob, or a template or `$VAR` such as `{{cwd}}/.env`, can find files
-        // in repositories, so those need approval like project config.
-        let operator_owned = !find_up
-            && !has_glob
-            && !inputs.iter().any(|input| super::is_templated(input))
-            && crate::config::is_global_config(ctx.source);
         for p in paths {
             if !operator_owned
                 && !crate::config::config_file::env_file_trust_check_from(&p, Some(ctx.source))?

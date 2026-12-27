@@ -1705,7 +1705,18 @@ impl SettingsExt for Settings {
             // occurrence. Reversed below, the loader would otherwise see it at the farthest
             // directory and let a nearer `.env` override a file the user listed after it.
             let mut seen = HashSet::new();
-            for p in FindUp::new(dir, &names) {
+            // Safe mode loads a file found by a relative name from no directory (see
+            // `env_file_trust_check`). One a checkout links to a network share must not even be
+            // looked at. An absolute name is the user's own choice, wherever it leads.
+            let named: Vec<PathBuf> = env_file
+                .iter()
+                .filter(|p| p.is_absolute())
+                .cloned()
+                .collect();
+            let skip = move |path: &Path| {
+                !named.iter().any(|name| name == path) && super::config_is_on_share(path)
+            };
+            for p in FindUp::new(dir, &names).skipping(skip) {
                 if seen.insert(p.clone()) {
                     files.push(p);
                 }

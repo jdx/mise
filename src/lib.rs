@@ -174,6 +174,7 @@ pub fn register_util_hooks() {
             .max()
             .unwrap_or_default()
     });
+    mise_util::git::set_off_limits(config::avoids_network_shares, config::config_is_on_share);
     mise_util::env::set_mise_env(|| env::MISE_ENV.as_slice());
     mise_util::shells::set_implicit_inline_shell(|| {
         config::Settings::get().implicit_inline_shell()
