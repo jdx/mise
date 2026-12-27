@@ -127,8 +127,8 @@ pub use tasks::load_tasks_in_dir;
 pub(crate) use tasks::trust::{
     default_task_dirs_trusted_from, ensure_remote_task_source_pinned,
     global_task_include_dir_spellings, has_default_task_dir, holds_project_task_dir,
-    is_global_task_include_path, path_is_spelled_among, runs_only_trusted_tasks,
-    safe_mode_outside_project, trust_check_remote_task_file,
+    is_global_task_include_path, path_is_spelled_among, resolve_in_safe_mode,
+    runs_only_trusted_tasks, safe_mode_outside_project, trust_check_remote_task_file,
 };
 pub use tasks::trust::{
     run_only_trusted_tasks, safe_mode_skipped_source, skip_task_file_outside, task_is_trusted,

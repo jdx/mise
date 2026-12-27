@@ -668,10 +668,13 @@ These are skipped without an error, so resolution commands keep working:
 - Project [`include`](/configuration.html#include) entries, except the two kinds
   that are safe to read: a file that resolves inside the project or its git
   checkout, and a `git::https://github.com/…` file pinned to a full commit SHA.
-  mise fetches the second over HTTPS and not with git, so your SSH agent, git
-  config and `~/.netrc` are not used. Your GitHub token is, as for a `github:`
-  tool, so a project can include a file from any repository the token can read.
-  What these includes declare is restricted like the project's own config.
+  mise fetches the second over HTTPS and not with git, so your SSH agent and the
+  login `~/.netrc` has for the host are not used. Your GitHub token is, as for a
+  `github:` tool and from [the same sources](/dev-tools/github-tokens.html), so a
+  project can include a file from any repository the token can read. mise keeps
+  the file in its cache, also after you revoke the token.
+  What these includes declare is restricted like the project's own config, and
+  together they may hold 16 MiB.
 
   Branches, tags, other hosts, `ssh://`, `oci::`, `zip::`, templates, and paths
   or links that leave the project are skipped. So is an allowed file that is

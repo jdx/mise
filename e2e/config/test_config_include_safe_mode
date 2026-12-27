@@ -162,6 +162,44 @@ include '"tools/absent.toml"'
 assert_contains "MISE_SAFE=1 mise lock --platform linux-x64 2>&1" "is not a file"
 assert_succeed "diff expected.lock mise.lock"
 
+echo "=== a copy that git fetched is not used: the operator's credentials may have read it ==="
+git init -q ../private
+printf '[tools]\njq = "1.6"\n' >../private/mise.toml
+git -C ../private add mise.toml
+git -C ../private -c user.name=t -c user.email=t@example.com commit -qm init
+private="$(git -C ../private rev-parse HEAD)"
+git config --global "url.file://$(cd ../private && pwd).insteadOf" "https://github.com/org/private.git"
+include "\"git::https://github.com/org/private.git//mise.toml?ref=$private\""
+assert "mise ls --json | jq -r '.jq[0].requested_version'" "1.6" # control
+assert_not_contains "MISE_SAFE=1 mise ls 2>&1" "1.6"
+assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
+assert_succeed "diff expected.lock mise.lock"
+
+echo "=== the includes of a config have a size limit together ==="
+{
+  head -c 1048576 /dev/zero | tr '\0' '#'
+  printf '\n[tools]\njq = "1.7.1"\n'
+} >tools/big.toml
+include '"tools/big.toml", "tools/big.toml"'
+declares 1.7.1
+include "$(printf '"tools/big.toml", %.0s' {1..40})"
+assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
+rm tools/big.toml
+
+echo "=== the deferred cleanup removes no tool, and finishes a removal ==="
+include "\"git::https://github.com/org/shared.git//missing.toml?ref=$sha\""
+installs="$MISE_DATA_DIR/installs/dummy"
+mkdir -p "$installs/1.0.0"
+cat >"$MISE_STATE_DIR/tool-purgatory.json" <<EOF
+{"schema_version":1,"entries":{
+  "kept":{"install_path":"$installs/1.0.0","display":"dummy@1.0.0","remove_after":0},
+  "gone":{"install_path":"$installs/2.0.0","display":"dummy@2.0.0","remove_after":0}
+}}
+EOF
+assert_succeed "MISE_SAFE=1 mise config"
+assert_directory_exists "$installs/1.0.0"
+assert "jq -r '.entries | keys[]' $MISE_STATE_DIR/tool-purgatory.json" "kept"
+
 echo "=== what an include declares is restricted like the project's own config ==="
 cat <<'EOF' >tools/shared.toml
 [env]

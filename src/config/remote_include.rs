@@ -22,9 +22,7 @@ use eyre::{Result, WrapErr, bail, eyre};
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::tasks::trust::record_safe_mode_skip;
-use crate::config::{
-    ConfigMap, Settings, SettingsExt, is_global_config, safe_mode_outside_project,
-};
+use crate::config::{ConfigMap, Settings, SettingsExt, is_global_config, resolve_in_safe_mode};
 use crate::file;
 use crate::remote_source::RemoteSource;
 use crate::task::task_file_providers::{
@@ -35,6 +33,9 @@ use crate::{dirs, hash};
 
 const FRAGMENT_FILE: &str = "mise.toml";
 const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
+/// The most text the includes of one project config may hold together in safe mode, where
+/// nobody has reviewed how many there are. It is what one config file may hold.
+const SAFE_MODE_TOTAL_LIMIT: u64 = file::CONFIG_FILE_LIMIT;
 
 /// `cf` with everything it includes merged in, or `cf` itself when it includes
 /// nothing. A fragment never becomes a config file of its own: it is part of
@@ -78,6 +79,7 @@ fn merge(
 async fn apply_in_safe_mode(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFile>> {
     let parent = cf.get_path();
     let mut fragments = vec![];
+    let mut total = 0;
     for reference in cf.unrendered_includes() {
         let loaded = match SafeInclude::of(parent, reference) {
             Some(include) => include.load(parent, reference).await?,
@@ -87,7 +89,18 @@ async fn apply_in_safe_mode(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFil
             }
         };
         match loaded {
-            Some(fragment) => fragments.push(fragment),
+            Some(fragment) => {
+                total += fragment.1.len() as u64;
+                if total > SAFE_MODE_TOTAL_LIMIT {
+                    bail!(
+                        "the config includes of {} are larger than {} MiB together, the most \
+                         mise reads in safe mode",
+                        file::display_path(parent),
+                        SAFE_MODE_TOTAL_LIMIT / 1024 / 1024
+                    );
+                }
+                fragments.push(fragment);
+            }
             None => record_safe_mode_skip(|| {
                 format!(
                     "the config include `{reference}` of {}",
@@ -133,15 +146,12 @@ impl SafeInclude {
             return GitHubFile::parse(reference).map(Self::GitHub);
         }
         let path = file::replace_path(reference);
-        if names_network_share(&path) {
-            return None;
-        }
         let path = resolve_local(parent, path).ok()?;
-        // No other config is loaded yet, so a monorepo counts only through its git checkout.
-        if safe_mode_outside_project(&path, parent, &ConfigMap::default()) {
+        if leads_to_network_share(&path) {
             return None;
         }
-        let resolved = file::desymlink_path(&path);
+        // No other config is loaded yet, so a monorepo counts only through its git checkout.
+        let resolved = resolve_in_safe_mode(&path, parent, &ConfigMap::default())?;
         Some(Self::Local { path, resolved })
     }
 
@@ -166,8 +176,12 @@ impl SafeInclude {
             }
             Self::GitHub(source) => match load(parent, reference, Some(&source)).await {
                 Ok(fragment) => Ok(Some(fragment)),
-                // The deferred cleanup may not fetch, and takes the error for "unknown".
-                Err(err) if mise_util::network::is_suspended() => Err(err),
+                // The deferred cleanup may not fetch. The include is recorded as skipped, so
+                // the cleanup removes no tool, and finishes what needs no answer from it.
+                Err(err) if mise_util::network::is_suspended() => {
+                    debug!("safe mode skips the config include {reference}: {err:#}");
+                    Ok(None)
+                }
                 Err(err) => {
                     warn_once!(
                         "skipping the config include {reference} of {}: {err:#}",
@@ -221,11 +235,57 @@ impl GitHubFile {
 /// it names, and signs in to it with the user's account.
 fn names_network_share(path: &Path) -> bool {
     use std::path::{Component, Prefix};
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-    )
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    match prefix.kind() {
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+        // a drive mounted in a folder has no letter
+        Prefix::Verbatim(name) => !name.to_string_lossy().starts_with("Volume{"),
+        _ => true,
+    }
+}
+
+/// Whether opening `path` on Windows would reach a network share, by its own spelling or
+/// through a link on the way. The links are read one at a time, as Windows follows them, and
+/// none is followed before its target is known to be on a drive. A link that cannot be read
+/// counts as leading to a share. Always `false` elsewhere, where a path names no server.
+fn leads_to_network_share(path: &Path) -> bool {
+    use std::path::{Component, absolute};
+    if !cfg!(windows) {
+        return false;
+    }
+    let mut path = path.to_path_buf();
+    // as many links as Windows follows in one path
+    for _ in 0..=63 {
+        // Windows takes out `..` before it looks at any link. This does the same, and reads
+        // no file.
+        let Ok(spelled) = absolute(&path) else {
+            return true;
+        };
+        if names_network_share(&spelled) {
+            return true;
+        }
+        let mut walked = PathBuf::new();
+        let mut components = spelled.components();
+        let mut followed = None;
+        while let Some(component) = components.next() {
+            walked.push(component);
+            if !matches!(component, Component::Normal(_)) || !walked.is_symlink() {
+                continue;
+            }
+            let (Ok(target), Some(dir)) = (std::fs::read_link(&walked), walked.parent()) else {
+                return true;
+            };
+            followed = Some(dir.join(target).join(components.as_path()));
+            break;
+        }
+        match followed {
+            Some(next) => path = next,
+            None => return false,
+        }
+    }
+    true
 }
 
 fn check_fragment(body: &str, parent: &Path, reference: &str) -> Result<()> {
@@ -261,8 +321,11 @@ async fn load(
              commit sha or an OCI digest: {reference}"
         );
     }
-    // per including file, so each one has a file of its own to be keyed by
-    let key = hash::hash_sha256_to_str(&format!("{}\n{reference}", parent.display()));
+    // Per including file, so each one has a file of its own to be keyed by. Safe mode has
+    // copies of its own: one that git fetched may come from a repository that only the
+    // operator's git credentials can read.
+    let fetched_by = if github.is_some() { "\nsafe mode" } else { "" };
+    let key = hash::hash_sha256_to_str(&format!("{}\n{reference}{fetched_by}", parent.display()));
     let cache = dirs::CACHE
         .join("config-includes")
         .join(format!("{key}.toml"));
@@ -517,7 +580,52 @@ mod tests {
             r"\\?\UNC\server\share\a.toml"
         )));
         assert!(!names_network_share(Path::new(r"C:\shared\a.toml")));
+        assert!(!names_network_share(Path::new(r"\\?\Volume{0-1}\a.toml")));
         assert!(!names_network_share(Path::new("shared/a.toml")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_a_network_share_is_found_without_following_it() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/a.toml"), "").unwrap();
+        // no such server: following one of these links would fail, and take seconds
+        let share = r"\\mise-test.invalid\share";
+        if symlink_file(format!(r"{share}\a.toml"), root.join("file.toml")).is_err() {
+            return; // this account may not create symlinks
+        }
+        symlink_dir(share, root.join("dir")).unwrap();
+        symlink_file("file.toml", root.join("chain.toml")).unwrap();
+        symlink_dir("real", root.join("inside")).unwrap();
+        symlink_file(r"inside\..\file.toml", root.join("dots.toml")).unwrap();
+        symlink_file("loop.toml", root.join("loop.toml")).unwrap();
+        for path in [
+            "file.toml",
+            "dir/a.toml",
+            "chain.toml",
+            "real/../file.toml",
+            "inside/../dir/a.toml",
+            "dots.toml",
+            "loop.toml",
+        ] {
+            assert!(leads_to_network_share(&root.join(path)), "{path}");
+            assert_eq!(
+                SafeInclude::of(&root.join("mise.toml"), path),
+                None,
+                "{path}"
+            );
+        }
+        for path in [
+            "real/a.toml",
+            "inside/a.toml",
+            "absent/a.toml",
+            "dir/../real/a.toml",
+        ] {
+            assert!(!leads_to_network_share(&root.join(path)), "{path}");
+        }
     }
 
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

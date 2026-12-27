@@ -1388,7 +1388,8 @@ fn repo_file_url(source: RepoCommit<'_>, path: &str, private: bool) -> String {
 
 /// The text of the config file `path` of a github.com repository at `commit`, fetched as
 /// [`fetch_repo_dir`] fetches a skill's files, with no git. What the listing of its directory
-/// does not call a plain file is refused.
+/// does not call a file is refused. GitHub's own listing calls a symlink one too, and then
+/// this is a file of the same repository and commit, or no valid config.
 pub(crate) async fn fetch_github_config(repo: &str, commit: &str, path: &str) -> Result<String> {
     let source = RepoCommit::github(repo, commit);
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
