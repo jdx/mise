@@ -1389,8 +1389,14 @@ fn repo_file_url(source: RepoCommit<'_>, path: &str, private: bool) -> String {
 /// The text of the config file `path` of a github.com repository at `commit`, fetched as
 /// [`fetch_repo_dir`] fetches a skill's files, with no git. What the listing of its directory
 /// does not call a file is refused. GitHub's own listing calls a symlink one too, and then
-/// this is a file of the same repository and commit, or no valid config.
-pub(crate) async fn fetch_github_config(repo: &str, commit: &str, path: &str) -> Result<String> {
+/// this is a file of the same repository and commit, or no valid config. One larger than
+/// `max_bytes` fails with [`crate::http::BodyTooLarge`] without being read to its end.
+pub(crate) async fn fetch_github_config(
+    repo: &str,
+    commit: &str,
+    path: &str,
+    max_bytes: u64,
+) -> Result<String> {
     let source = RepoCommit::github(repo, commit);
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let listing = list_repo_dir(source.api_url, repo, commit, dir, &mut 0).await?;
@@ -1401,12 +1407,13 @@ pub(crate) async fn fetch_github_config(repo: &str, commit: &str, path: &str) ->
         bail!("{path} is not a file of {repo} at {commit}");
     }
     let file_url = repo_file_url(source, path, listing.private);
-    let staging = tempfile::tempdir()?;
-    let file = staging.path().join("config.toml");
     let headers = github::get_headers(&file_url, source.api_url)?;
-    HTTP.download_file_with_headers(&file_url, &file, &headers, None)
-        .await?;
-    file::read_config_to_string(&file)
+    HTTP.get_text_request(&file_url)
+        .without_host_auth()
+        .headers(&headers)
+        .max_bytes(max_bytes as usize)
+        .send()
+        .await
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -21,6 +21,8 @@ FILES = {
     "mise.toml": '[tools]\njq = "1.7.1"\n',
     "broken.toml": "token = s3cr3t\n",
     "link.toml": '[tools]\njq = "1.6"\n',
+    "huge.toml": "#" * (16 * 1024 * 1024 + 1),
+    "junk.toml": "x" * (1024 * 1024),
 }
 
 
@@ -185,18 +187,31 @@ declares 1.7.1
 include "$(printf '"tools/big.toml", %.0s' {1..40})"
 assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
 rm tools/big.toml
+# what is fetched counts too, also when it is no valid include
+include "\"git::https://github.com/org/shared.git//huge.toml?ref=$sha\""
+assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
+junk="\"git::https://github.com/org/shared.git//junk.toml?ref=$sha\""
+include "$junk, $junk"
+assert_contains "MISE_SAFE=1 mise ls 2>&1" "not a valid config include"
+include "$(printf "%s, " "$junk"{,,,,,,,,,,,,,,,,})"
+assert_fail "MISE_SAFE=1 mise ls" "larger than 16 MiB together"
 
 echo "=== the deferred cleanup removes no tool, and finishes a removal ==="
 include "\"git::https://github.com/org/shared.git//missing.toml?ref=$sha\""
 installs="$MISE_DATA_DIR/installs/dummy"
-mkdir -p "$installs/1.0.0"
+mkdir -p "$installs/1.0.0" ../other
+# another project that mise knows of, whose include breaks later
+echo 'include = ["shared.toml"]' >../other/mise.toml
+echo '[tools]' >../other/shared.toml
+assert_succeed "MISE_SAFE=1 mise -C ../other ls"
+echo 'token = s3cr3t' >../other/shared.toml
 cat >"$MISE_STATE_DIR/tool-purgatory.json" <<EOF
 {"schema_version":1,"entries":{
   "kept":{"install_path":"$installs/1.0.0","display":"dummy@1.0.0","remove_after":0},
   "gone":{"install_path":"$installs/2.0.0","display":"dummy@2.0.0","remove_after":0}
 }}
 EOF
-assert_succeed "MISE_SAFE=1 mise config"
+assert_not_contains "MISE_SAFE=1 mise config 2>&1" "s3cr3t"
 assert_directory_exists "$installs/1.0.0"
 assert "jq -r '.entries | keys[]' $MISE_STATE_DIR/tool-purgatory.json" "kept"
 
