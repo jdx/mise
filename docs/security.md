@@ -678,7 +678,7 @@ These are skipped without an error, so resolution commands keep working:
 
   Branches, tags, other hosts, `ssh://`, `oci::`, `zip::`, templates, and paths
   or links that leave the project are skipped. So is an allowed file that is
-  missing or cannot be fetched, with a warning. The tools and other config a
+  missing or cannot be read or fetched, with a warning. The tools and other config a
   skipped include declares are missing. `mise lock` then prunes no tool or version
   from `mise.lock` as unused, and `mise prune` removes no tool, since the include
   may still need them. `mise lock --bump` does not update tools that only a
