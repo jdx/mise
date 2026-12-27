@@ -1,0 +1,1079 @@
+//! Moves git submodules to newer commits. A submodule is a gitlink in the
+//! repository's tree, not a file, so a plan holds the commits to record
+//! rather than edits. The remote is only asked for its refs and, for a release
+//! age, for commits without their files: nothing a submodule contains is
+//! read, and no hook of one runs.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use async_trait::async_trait;
+use eyre::{ContextCompat, Result, WrapErr, bail, eyre};
+use itertools::Itertools;
+use jiff::Timestamp;
+
+use super::DepsUpgrade;
+use super::planner::{Change, Plan, Planner, Takes, cutoff};
+use crate::cli::upgrade_pr::links;
+
+const MODULES: &str = ".gitmodules";
+/// The transports a submodule may use, unless `GIT_ALLOW_PROTOCOL` says
+/// otherwise. A repository chooses its submodules' addresses, so ones that
+/// read local files, run a command or skip authentication are left out.
+const PROTOCOLS: &str = "https:ssh";
+/// How many commits of a branch to fetch at first when looking for one that is
+/// old enough.
+const DEPTH: usize = 100;
+/// How many tags to fetch at once when looking for one that is old enough.
+const TAGS: usize = 20;
+
+/// The commits submodules move from and to, by path from the repository's root.
+pub(in crate::cli) type Gitlinks = BTreeMap<PathBuf, (String, String)>;
+
+/// The repository's git submodules.
+pub(super) struct Submodules;
+
+#[async_trait(?Send)]
+impl Planner for Submodules {
+    fn name(&self) -> &'static str {
+        "git-submodule"
+    }
+
+    fn title(&self) -> &'static str {
+        "Update git submodules"
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            bump: true,
+            release_age: true,
+            exclude_path: false,
+        }
+    }
+
+    fn used(&self, root: &Path) -> Result<bool> {
+        Ok(root.join(MODULES).is_file()
+            && is_repository_root(root)?
+            && !Module::read_all(root)?.is_empty())
+    }
+
+    async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+        let (root, opts) = (root.to_owned(), Options::new(opts)?);
+        tokio::task::spawn_blocking(move || plan(&root, &opts)).await?
+    }
+
+    async fn names(&self, root: &Path, _opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+        let modules = Module::read_all(root)?;
+        Ok(modules.into_iter().map(|module| module.name).collect())
+    }
+}
+
+/// What the plan needs of the command line.
+struct Options {
+    bump: bool,
+    package: Vec<String>,
+    exclude_package: Vec<String>,
+    age_exclude: Vec<String>,
+    cutoff: Option<Timestamp>,
+}
+
+impl Options {
+    fn new(opts: &DepsUpgrade) -> Result<Self> {
+        Ok(Self {
+            bump: opts.bump,
+            package: opts.package.clone(),
+            exclude_package: opts.exclude_package.clone(),
+            age_exclude: opts.age_exclude.clone(),
+            cutoff: cutoff(opts)?,
+        })
+    }
+}
+
+fn plan(root: &Path, opts: &Options) -> Result<Plan> {
+    let mut plan = Plan::default();
+    if !root.join(MODULES).exists() {
+        bail!("git-submodule needs {}", root.join(MODULES).display());
+    }
+    if !is_repository_root(root)? {
+        bail!("git-submodule updates the submodules at the root of a repository; run it there");
+    }
+    let modules = Module::read_all(root)?;
+    for name in &opts.package {
+        if !modules.iter().any(|module| &module.name == name) {
+            bail!("no submodule is named {name} in {MODULES}");
+        }
+    }
+    // The plan is for these addresses and branches.
+    let text = std::fs::read_to_string(root.join(MODULES))?;
+    plan.edit(root, Path::new(MODULES), text.clone(), text);
+    let origin = Origin::read(root)?;
+    for module in modules {
+        if (!opts.package.is_empty() && !opts.package.contains(&module.name))
+            || opts.exclude_package.contains(&module.name)
+        {
+            continue;
+        }
+        let cutoff = opts.cutoff.filter(|_| {
+            let exempt = opts.age_exclude.contains(&module.name);
+            !exempt
+        });
+        let url = origin.resolve(&module.url)?;
+        let found = module
+            .update(root, &url, opts.bump, cutoff)
+            .wrap_err_with(|| format!("looking for updates of the submodule {}", module.name))?;
+        let (to, deferred) = match found {
+            Found::Current => continue,
+            Found::Wait => (Target::default(), true),
+            Found::Move(target) => (target, false),
+        };
+        let from = module.commit.clone();
+        let to_commit = if deferred { from.clone() } else { to.commit };
+        if !deferred {
+            let link = (from.clone(), to_commit.clone());
+            plan.gitlinks.insert(module.path.clone(), link);
+        }
+        let release = match (&to.tag, github_name(&url)) {
+            (Some((_, tag)), Some(repo)) => links::page(links::Source::GitHub, &repo, tag),
+            (None, Some(repo)) if !deferred => Some(format!(
+                "https://github.com/{repo}/compare/{from}...{to_commit}"
+            )),
+            _ => None,
+        };
+        let shown = match to.tag {
+            Some((from, to)) => (from, to),
+            None => (short(&from).to_owned(), short(&to_commit).to_owned()),
+        };
+        plan.changes.push(Change {
+            path: module.path,
+            name: module.name,
+            from,
+            to: to_commit,
+            breaking: to.breaking,
+            deferred,
+            shown: Some(shown),
+            release,
+        });
+    }
+    Ok(plan)
+}
+
+/// What a look at the remote says about a submodule.
+enum Found {
+    /// It has the newest commit there is for it.
+    Current,
+    /// There is a newer one, but none that is old enough.
+    Wait,
+    Move(Target),
+}
+
+#[derive(Default)]
+struct Target {
+    commit: String,
+    /// The tags it moves from and to, for one that follows tags.
+    tag: Option<(String, String)>,
+    breaking: bool,
+}
+
+/// A submodule as `.gitmodules` and the index have it.
+#[derive(Debug, PartialEq, Eq)]
+struct Module {
+    name: String,
+    path: PathBuf,
+    url: String,
+    branch: Option<String>,
+    commit: String,
+}
+
+impl Module {
+    /// The submodules at `root` that have a gitlink. One with `update = none`
+    /// is not for git to update, so it is not for mise either.
+    fn read_all(root: &Path) -> Result<Vec<Self>> {
+        let file = root.join(MODULES);
+        let Ok(meta) = file.symlink_metadata() else {
+            return Ok(vec![]);
+        };
+        if !meta.is_file() {
+            bail!("expected a regular file: {}", file.display());
+        }
+        let mut cmd = git(root);
+        cmd.args(["config", "--no-includes", "-z", "--file", MODULES])
+            .args(["--get-regexp", r"^submodule\."]);
+        // It exits with 1 when nothing matches.
+        let output = output(&mut cmd)?;
+        if output.status.code() == Some(1) {
+            return Ok(vec![]);
+        }
+        let config = text(&mut cmd, output)?;
+        let index = read(git(root).args(["ls-files", "--stage", "-z"]))?;
+        Ok(modules(&config, &gitlinks(&index)))
+    }
+
+    /// What `.gitmodules` and the remote at `url` have for this submodule.
+    fn update(
+        &self,
+        root: &Path,
+        url: &str,
+        bump: bool,
+        cutoff: Option<Timestamp>,
+    ) -> Result<Found> {
+        let refs = Refs::list(root, url, self.branch.as_deref())?;
+        let branch = match self.branch.as_deref() {
+            None => {
+                if let Some(tag) = refs.tag_at(&self.commit) {
+                    let newer = refs.newer_tags(tag, bump);
+                    return newest_tag(root, url, &self.commit, tag, newer, cutoff);
+                }
+                "HEAD".to_owned()
+            }
+            // The branch the repository itself has checked out.
+            Some(".") => {
+                let current = read(git(root).args(["branch", "--show-current"]))?;
+                if current.is_empty() {
+                    bail!("it follows the repository's branch, and HEAD is not on one");
+                }
+                format!("refs/heads/{current}")
+            }
+            Some(name) => format!("refs/heads/{name}"),
+        };
+        let Some(tip) = refs.commits.get(&branch) else {
+            let name = branch.trim_start_matches("refs/heads/");
+            if refs.commits.contains_key(&format!("refs/tags/{name}")) {
+                warn!(
+                    "{}: {MODULES} gives the tag {name} as its branch, so it stays there; without `branch`, mise moves a submodule on a version tag to the next one",
+                    self.name
+                );
+                return Ok(Found::Current);
+            }
+            bail!("the remote has no {name}");
+        };
+        if tip == &self.commit {
+            return Ok(Found::Current);
+        }
+        let commit = match cutoff {
+            None => tip.clone(),
+            Some(cutoff) => match older_commit(root, url, &branch, &self.commit, cutoff)? {
+                Some(commit) if commit != self.commit => commit,
+                _ => return Ok(Found::Wait),
+            },
+        };
+        self.check(&commit)?;
+        Ok(Found::Move(Target {
+            commit,
+            ..Default::default()
+        }))
+    }
+
+    /// Refuses anything but a commit ID of the repository's own format, which
+    /// a remote with another one, or a broken one, could send.
+    fn check(&self, commit: &str) -> Result<()> {
+        if commit.len() != self.commit.len() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("the remote sent {commit:?}, which is not a commit ID this repository can hold");
+        }
+        Ok(())
+    }
+}
+
+/// The gitlinks in the output of `git ls-files --stage -z`, by path.
+fn gitlinks(index: &str) -> HashMap<&str, &str> {
+    index
+        .split_terminator('\0')
+        .filter_map(|entry| {
+            let (entry, path) = entry.split_once('\t')?;
+            let (mode, commit, _stage) = entry.split(' ').collect_tuple()?;
+            (mode == "160000").then_some((path, commit))
+        })
+        .collect()
+}
+
+/// The submodules `config`, the output of `git config -z --get-regexp`, names
+/// that `links` has a commit for.
+fn modules(config: &str, links: &HashMap<&str, &str>) -> Vec<Module> {
+    let mut settings: BTreeMap<&str, HashMap<&str, &str>> = BTreeMap::new();
+    for entry in config.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        let Some(key) = key.strip_prefix("submodule.") else {
+            continue;
+        };
+        // A name can have dots of its own; the setting has none.
+        if let Some((name, setting)) = key.rsplit_once('.') {
+            settings.entry(name).or_default().insert(setting, value);
+        }
+    }
+    settings
+        .into_iter()
+        .filter_map(|(name, settings)| {
+            let path = settings.get("path")?.trim_end_matches('/');
+            if settings.get("update") == Some(&"none") {
+                return None;
+            }
+            Some(Module {
+                name: name.to_owned(),
+                path: PathBuf::from(path),
+                url: settings.get("url")?.to_string(),
+                branch: settings.get("branch").map(|branch| branch.to_string()),
+                commit: links.get(path)?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The refs of a remote that decide an update.
+struct Refs {
+    /// Commits by ref. A tag of its own object has the commit it leads to.
+    commits: BTreeMap<String, String>,
+}
+
+impl Refs {
+    fn list(root: &Path, url: &str, branch: Option<&str>) -> Result<Self> {
+        let mut cmd = remote_git(root);
+        cmd.args(["ls-remote", "--quiet", "--", url, "HEAD", "refs/tags/*"]);
+        cmd.arg(match branch {
+            Some(branch) if branch != "." => format!("refs/heads/{branch}"),
+            Some(_) => "refs/heads/*".into(),
+            None => "HEAD".into(),
+        });
+        Ok(Self::parse(&read(&mut cmd)?))
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut commits = BTreeMap::new();
+        let mut peeled = vec![];
+        for (commit, name) in text.lines().filter_map(|line| line.split_once('\t')) {
+            match name.strip_suffix("^{}") {
+                Some(name) => peeled.push((name.to_owned(), commit.to_owned())),
+                None => {
+                    commits.insert(name.to_owned(), commit.to_owned());
+                }
+            }
+        }
+        commits.extend(peeled);
+        Self { commits }
+    }
+
+    fn tags(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.commits
+            .iter()
+            .filter_map(|(name, commit)| Some((name.strip_prefix("refs/tags/")?, commit.as_str())))
+    }
+
+    /// The version tag at `commit`; of several, the one with the most parts,
+    /// since a `v1` next to `v1.2.3` moves by itself.
+    fn tag_at(&self, commit: &str) -> Option<&str> {
+        self.tags()
+            .filter(|(_, at)| *at == commit)
+            .filter_map(|(tag, _)| Some((series(tag)?.1.len(), tag)))
+            .max()
+            .map(|(_, tag)| tag)
+    }
+
+    /// The tags after `current` written the way it is, newest first; without
+    /// `bump`, only those with the same leading number.
+    fn newer_tags(&self, current: &str, bump: bool) -> Vec<(String, String)> {
+        let Some((prefix, from)) = series(current) else {
+            return vec![];
+        };
+        self.tags()
+            .filter_map(|(tag, commit)| Some((tag, commit, series(tag)?)))
+            .filter(|(_, _, (other, to))| *other == prefix && to.len() == from.len() && *to > from)
+            .filter(|(_, _, (_, to))| bump || !is_breaking(&from, to))
+            .sorted_by(|a, b| b.2.1.cmp(&a.2.1))
+            .map(|(tag, commit, _)| (tag.to_owned(), commit.to_owned()))
+            .collect()
+    }
+}
+
+/// `tag` as text before a dotted number, and the parts of that number. Tags
+/// follow no scheme git knows of, so only ones that are plainly the same series
+/// are compared: `v1.2.0` and `v1.10.0`, but no `v1.10.0-rc1` or `nightly`.
+fn series(tag: &str) -> Option<(&str, Vec<u64>)> {
+    let start = tag.find(|c: char| c.is_ascii_digit())?;
+    let (prefix, number) = tag.split_at(start);
+    let parts = number.split('.').map(|part| {
+        let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| part.parse().ok()).flatten()
+    });
+    Some((prefix, parts.collect::<Option<_>>()?))
+}
+
+/// Whether the leading number changes, or below 1.0 the one after it.
+fn is_breaking(from: &[u64], to: &[u64]) -> bool {
+    let leading = 1 + usize::from(from.first() == Some(&0));
+    from.iter().take(leading).ne(to.iter().take(leading))
+}
+
+/// The newest of `tags` that is old enough, for a submodule at `current`.
+fn newest_tag(
+    root: &Path,
+    url: &str,
+    commit: &str,
+    current: &str,
+    tags: Vec<(String, String)>,
+    cutoff: Option<Timestamp>,
+) -> Result<Found> {
+    if tags.is_empty() {
+        return Ok(Found::Current);
+    }
+    let found = match cutoff {
+        None => tags.first(),
+        Some(cutoff) => {
+            let mut found = None;
+            for tags in tags.chunks(TAGS) {
+                let scratch = Scratch::new(root, commit)?;
+                let refs = tags.iter().map(|(tag, _)| {
+                    let name = format!("refs/tags/{tag}");
+                    format!("+{name}:{name}")
+                });
+                scratch.fetch(url, &["--depth=1"], refs)?;
+                let format = "--format=%(creatordate:unix) %(refname:strip=2)";
+                let dates = scratch.read(&["for-each-ref", format, "refs/tags"])?;
+                let old = dates
+                    .lines()
+                    .filter_map(|line| line.split_once(' '))
+                    .filter(|(date, _)| is_before(date, cutoff))
+                    .map(|(_, tag)| tag)
+                    .collect::<BTreeSet<_>>();
+                found = tags.iter().find(|(tag, _)| old.contains(tag.as_str()));
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        }
+    };
+    let Some((tag, to)) = found else {
+        return Ok(Found::Wait);
+    };
+    let (Some((_, from)), Some((_, number))) = (series(current), series(tag)) else {
+        bail!("{tag} is not a version tag");
+    };
+    if to.len() != commit.len() || !to.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("the remote sent {to:?}, which is not a commit ID this repository can hold");
+    }
+    Ok(Found::Move(Target {
+        commit: to.clone(),
+        breaking: is_breaking(&from, &number),
+        tag: Some((current.to_owned(), tag.clone())),
+    }))
+}
+
+/// Whether `date`, in seconds since 1970, is not after `cutoff`.
+fn is_before(date: &str, cutoff: Timestamp) -> bool {
+    date.parse::<i64>()
+        .is_ok_and(|date| date <= cutoff.as_second())
+}
+
+/// The newest commit `branch` was at by `cutoff`: only first parents, since a
+/// merged commit is older than its merge. None when that is `current` or
+/// older, so a submodule never goes back.
+fn older_commit(
+    root: &Path,
+    url: &str,
+    branch: &str,
+    current: &str,
+    cutoff: Timestamp,
+) -> Result<Option<String>> {
+    let scratch = Scratch::new(root, current)?;
+    let mut depth = DEPTH;
+    let commits = loop {
+        let refs = [format!("+{branch}:refs/heads/tip")];
+        scratch.fetch(url, &[&format!("--depth={depth}")], refs)?;
+        let log = ["log", "--first-parent", "--format=%ct %H", "refs/heads/tip"];
+        let log = scratch.read(&log)?;
+        let commits = log
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(date, commit)| (is_before(date, cutoff), commit.to_owned()))
+            .collect_vec();
+        let complete = scratch.read(&["rev-parse", "--is-shallow-repository"])? == "false";
+        // `current` can be further down: go on until it, or a commit that is
+        // old enough, shows which way the update goes.
+        if complete
+            || commits
+                .iter()
+                .any(|(old, commit)| *old || commit == current)
+        {
+            break commits;
+        }
+        depth *= 10;
+    };
+    for (old, commit) in &commits {
+        if commit == current {
+            return Ok(None);
+        }
+        if *old {
+            // Without `current` above it, that is older or on another branch.
+            return match scratch.is_newer(url, current, commit)? {
+                true => Ok(None),
+                false => Ok(Some(commit.clone())),
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// A repository of its own for commits that are only looked at. Files are left
+/// out where the server can do that, and never checked out.
+struct Scratch {
+    dir: tempfile::TempDir,
+    /// How the project's repository reaches its remotes.
+    config: Vec<(String, String)>,
+}
+
+impl Scratch {
+    /// One for commits with IDs like `commit`.
+    fn new(root: &Path, commit: &str) -> Result<Self> {
+        let dir = super::private_tempdir()?;
+        let format = if commit.len() == 64 { "sha256" } else { "sha1" };
+        read(
+            git(dir.path())
+                .args(["init", "--quiet", "--bare", "--template="])
+                .args([format!("--object-format={format}").as_str(), "."]),
+        )?;
+        // A checkout in CI keeps its credentials, for its own host, here.
+        let mut cmd = git(root);
+        cmd.args(["config", "--local", "--includes", "-z", "--get-regexp"])
+            .arg("^(http|url|credential|core\\.sshcommand)(\\.|$)");
+        let output = output(&mut cmd)?;
+        let config = match output.status.code() {
+            Some(1) => String::new(),
+            _ => text(&mut cmd, output)?,
+        };
+        let config = config
+            .split_terminator('\0')
+            .filter_map(|entry| entry.split_once('\n'))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect();
+        Ok(Self { dir, config })
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = remote_git(self.dir.path());
+        // Not on the command line, where other users could read a credential.
+        cmd.env("GIT_CONFIG_COUNT", self.config.len().to_string());
+        for (i, (key, value)) in self.config.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+        }
+        // A missing file is one that was left out on purpose.
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+        cmd
+    }
+
+    fn read(&self, args: &[&str]) -> Result<String> {
+        read(self.cmd().args(args))
+    }
+
+    fn fetch(
+        &self,
+        url: &str,
+        args: &[&str],
+        refs: impl IntoIterator<Item = String>,
+    ) -> Result<()> {
+        let mut cmd = self.cmd();
+        cmd.args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
+            .args(["--no-recurse-submodules", "--filter=tree:0"])
+            .args(args)
+            .args(["--", url])
+            .args(refs);
+        read(&mut cmd).map(drop)
+    }
+
+    /// Whether `commit` is newer than `other`, which is here already.
+    fn is_newer(&self, url: &str, commit: &str, other: &str) -> Result<bool> {
+        let fetched = self.fetch(
+            url,
+            &["--depth=1"],
+            [format!("+{commit}:refs/heads/current")],
+        );
+        if let Err(err) = fetched {
+            debug!("fetching {commit}: {err:#}");
+            bail!(
+                "the remote does not have the commit it is at, {}, so mise cannot tell whether {} is newer; use --minimum-release-age 0s to move it anyway",
+                short(commit),
+                short(other)
+            );
+        }
+        let date = |commit: &str| -> Result<i64> {
+            let args = ["show", "--no-patch", "--format=%ct", commit];
+            Ok(self.read(&args)?.trim().parse()?)
+        };
+        Ok(date(commit)? >= date(other)?)
+    }
+}
+
+/// The address relative submodule URLs start from.
+struct Origin(Option<String>);
+
+impl Origin {
+    fn read(root: &Path) -> Result<Self> {
+        let mut cmd = git(root);
+        cmd.args(["config", "--get", "remote.origin.url"]);
+        let output = output(&mut cmd)?;
+        Ok(Self(match output.status.code() {
+            Some(1) => None,
+            _ => Some(text(&mut cmd, output)?),
+        }))
+    }
+
+    /// `url` as git resolves it: `./` and `../` start from the remote.
+    fn resolve(&self, url: &str) -> Result<String> {
+        if !url.starts_with("./") && !url.starts_with("../") {
+            return Ok(url.to_owned());
+        }
+        let origin = self.0.as_deref();
+        let origin = origin.wrap_err_with(|| {
+            format!("{url} is relative to the origin remote, and there is none")
+        })?;
+        let (mut base, mut rest) = (origin.trim_end_matches('/'), url);
+        let mut separator = '/';
+        loop {
+            if let Some(next) = rest.strip_prefix("./") {
+                rest = next;
+            } else if let Some(next) = rest.strip_prefix("../") {
+                rest = next;
+                let at = base.rfind(['/', ':']);
+                let at = at.wrap_err_with(|| format!("{url} leads out of the origin remote"))?;
+                separator = if base[at..].starts_with(':') {
+                    ':'
+                } else {
+                    '/'
+                };
+                base = &base[..at];
+            } else {
+                break;
+            }
+        }
+        // `https:` or a host is all that is left of an address that went too far.
+        if base.is_empty() || base.ends_with(['/', ':']) {
+            bail!("{url} leads out of the origin remote");
+        }
+        Ok(format!("{base}{separator}{}", rest.trim_end_matches('/')))
+    }
+}
+
+/// `owner/repo` for an address on github.com.
+fn github_name(url: &str) -> Option<String> {
+    let rest = [
+        "https://github.com/",
+        "ssh://git@github.com/",
+        "git@github.com:",
+    ]
+    .iter()
+    .find_map(|prefix| url.strip_prefix(prefix))?;
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let (owner, repo) = rest.split_once('/')?;
+    (plain(owner) && plain(repo)).then(|| format!("{owner}/{repo}"))
+}
+
+/// The start of a commit ID.
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+
+fn is_repository_root(root: &Path) -> Result<bool> {
+    let mut cmd = git(root);
+    cmd.args(["rev-parse", "--show-toplevel"]);
+    let output = output(&mut cmd)?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let top = text(&mut cmd, output)?;
+    Ok(dunce::canonicalize(top)? == dunce::canonicalize(root)?)
+}
+
+/// A git command in `dir` that runs no hooks.
+fn git(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    crate::git::sanitize_git_command(&mut cmd);
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(["-c", "core.fsmonitor=false"]);
+    cmd
+}
+
+/// A git command that may reach a submodule's remote.
+fn remote_git(dir: &Path) -> Command {
+    let mut cmd = git(dir);
+    cmd.arg("-c")
+        .arg(crate::git::github_credential_config("github.com"))
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if std::env::var_os("GIT_ALLOW_PROTOCOL").is_none() {
+        cmd.env("GIT_ALLOW_PROTOCOL", PROTOCOLS);
+    }
+    cmd
+}
+
+fn output(cmd: &mut Command) -> Result<std::process::Output> {
+    cmd.stdin(Stdio::null())
+        .output()
+        .wrap_err("running git, which the git-submodule provider needs")
+}
+
+/// The output of a command that has to succeed, without its last line break.
+fn text(cmd: &mut Command, output: std::process::Output) -> Result<String> {
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        // The arguments can hold a URL with a password in it.
+        let args = cmd.get_args().map(|arg| arg.to_string_lossy());
+        let name = args.skip_while(|arg| arg.starts_with('-') || arg.contains(['/', '=']));
+        let name = name.take(1).join("");
+        bail!(
+            "git {name} failed: {}",
+            mise_util::redactions::redact_url_userinfo(error.trim())
+        );
+    }
+    let text = String::from_utf8(output.stdout).wrap_err("git printed text that is not UTF-8")?;
+    Ok(text.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+fn read(cmd: &mut Command) -> Result<String> {
+    let output = output(cmd)?;
+    text(cmd, output)
+}
+
+/// Records the new commits in the index at `root`, after checking that it
+/// still has the ones the plan started from.
+pub(super) fn stage(root: &Path, links: &Gitlinks) -> Result<()> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let index = read(git(root).args(["ls-files", "--stage", "-z"]))?;
+    let current = gitlinks(&index);
+    for (path, (from, _)) in links {
+        let path = path_text(path)?;
+        if current.get(path) != Some(&from.as_str()) {
+            bail!("the submodule {path} changed while upgrading dependencies");
+        }
+    }
+    let new = links.iter().map(|(path, (_, to))| (path, to));
+    set_index(&mut git(root), new)
+}
+
+/// Adds gitlinks to `cmd`'s index, whatever its working tree has.
+pub(in crate::cli) fn set_index<'a>(
+    cmd: &mut Command,
+    links: impl Iterator<Item = (&'a PathBuf, &'a String)>,
+) -> Result<()> {
+    cmd.args(["update-index", "--add"]);
+    for (path, commit) in links {
+        let path = path_text(path)?;
+        cmd.args(["--cacheinfo", &format!("160000,{commit},{path}")]);
+    }
+    read(cmd).map(drop)
+}
+
+fn path_text(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))
+}
+
+/// Applies `links` to the checkout at `root` for a person to commit.
+pub(super) fn apply(root: &Path, links: &Gitlinks) -> Result<()> {
+    let checkouts = Checkouts::read(root, links)?;
+    checkouts.check_unmoved()?;
+    stage(root, links)?;
+    if let Err(err) = checkouts.update() {
+        // The index goes back with the checkouts, so a second run starts over.
+        let old = links.iter().map(|(path, (from, _))| (path, from));
+        set_index(&mut git(root), old)?;
+        return Err(err);
+    }
+    let absent = checkouts.absent();
+    if !absent.is_empty() {
+        info!("not checked out here, which `git submodule update --init` does: {absent}");
+    }
+    Ok(())
+}
+
+/// The working trees of the submodules an update moves, as they were.
+pub(in crate::cli) struct Checkouts {
+    root: PathBuf,
+    modules: Vec<Checkout>,
+}
+
+struct Checkout {
+    path: String,
+    /// The commit the plan started from.
+    from: String,
+    /// The commit and branch it has checked out, if it is checked out.
+    head: Option<(String, Option<String>)>,
+}
+
+impl Checkouts {
+    pub(in crate::cli) fn read(root: &Path, links: &Gitlinks) -> Result<Self> {
+        let modules = links.iter().map(|(path, (from, _))| {
+            let dir = root.join(path);
+            let head = match is_checked_out(&dir) {
+                true => {
+                    let commit = read(git(&dir).args(["rev-parse", "--verify", "HEAD"]))?;
+                    let branch = read(git(&dir).args(["branch", "--show-current"]))?;
+                    Some((commit, Some(branch).filter(|branch| !branch.is_empty())))
+                }
+                false => None,
+            };
+            Ok(Checkout {
+                path: path_text(path)?.to_owned(),
+                from: from.clone(),
+                head,
+            })
+        });
+        Ok(Self {
+            root: root.to_owned(),
+            modules: modules.collect::<Result<_>>()?,
+        })
+    }
+
+    /// Refuses to move a submodule that has another commit checked out than
+    /// the repository records, which is someone's work in progress.
+    fn check_unmoved(&self) -> Result<()> {
+        for module in &self.modules {
+            if let Some((commit, _)) = &module.head
+                && commit != &module.from
+            {
+                bail!(
+                    "the submodule {} has {} checked out, not {} as the repository records; commit that or run `git submodule update` first",
+                    module.path,
+                    short(commit),
+                    short(&module.from)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The submodules that are not checked out, as a message lists them.
+    fn absent(&self) -> String {
+        let absent = self.modules.iter().filter(|module| module.head.is_none());
+        absent.map(|module| &module.path).join(", ")
+    }
+
+    /// Checks out the new commits for a task that verifies the update. Only
+    /// in submodules that are checked out already: checking one out for the
+    /// first time changes the repository's git config, which a pull request
+    /// run does not allow.
+    pub(in crate::cli) fn update_to_verify(&self) -> Result<()> {
+        let absent = self.absent();
+        if !absent.is_empty() {
+            warn!(
+                "the update is verified without these submodules, which are not checked out: {absent}. Run `git submodule update --init` first, or set `submodules: true` for actions/checkout"
+            );
+        }
+        self.update()
+    }
+
+    /// Checks out what the index records in the submodules that are checked
+    /// out. The others stay as they are.
+    fn update(&self) -> Result<()> {
+        self.submodule_update(&[], |module| module.head.is_some())
+    }
+
+    fn submodule_update(&self, args: &[&str], which: impl Fn(&Checkout) -> bool) -> Result<()> {
+        let paths = self.modules.iter().filter(|module| which(module));
+        let paths = paths.map(|module| module.path.as_str()).collect_vec();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut cmd = remote_git(&self.root);
+        // --checkout rather than a command the user's config can name.
+        cmd.args([
+            "submodule",
+            "--quiet",
+            "update",
+            "--checkout",
+            "--recursive",
+        ])
+        .args(args)
+        .arg("--")
+        .args(paths);
+        read(&mut cmd)
+            .map(drop)
+            .wrap_err("checking out the updated submodules")
+    }
+
+    /// Puts the submodules back as they were, once the index is: the ones that
+    /// were checked out at their commit and branch, and without what the run
+    /// left in them, and the ones it checked out removed again.
+    pub(in crate::cli) fn restore(&self) -> Result<()> {
+        let mut failures = vec![];
+        for module in &self.modules {
+            if let Err(err) = self.restore_one(module) {
+                failures.push(format!("{}: {err:#}", module.path));
+            }
+        }
+        if !failures.is_empty() {
+            bail!("{}", failures.join("; "));
+        }
+        Ok(())
+    }
+
+    fn restore_one(&self, module: &Checkout) -> Result<()> {
+        let dir = self.root.join(&module.path);
+        let Some((commit, branch)) = &module.head else {
+            if is_checked_out(&dir) {
+                let args = ["submodule", "--quiet", "deinit", "--force", "--"];
+                read(git(&self.root).args(args).arg(&module.path))?;
+            }
+            return Ok(());
+        };
+        if !is_checked_out(&dir) {
+            bail!("it is not checked out anymore");
+        }
+        let now = read(git(&dir).args(["rev-parse", "--verify", "HEAD"]))?;
+        let clean = |dir: &Path| -> Result<bool> {
+            let args = ["status", "--porcelain=v1", "--ignore-submodules=none"];
+            Ok(read(git(dir).args(args))?.is_empty())
+        };
+        if &now == commit && clean(&dir)? {
+            return Ok(());
+        }
+        self.submodule_update(&["--force", "--no-fetch"], |other| {
+            other.path == module.path
+        })?;
+        // It was clean before, so whatever is left came from the run.
+        read(git(&dir).args(["clean", "--quiet", "--force", "-d"]))?;
+        if let Some(branch) = branch {
+            let name = format!("refs/heads/{branch}");
+            if read(git(&dir).args(["rev-parse", "--verify", &name]))? != *commit {
+                bail!("its branch {branch} moved during the run");
+            }
+            read(git(&dir).args(["checkout", "--quiet", branch, "--"]))?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether the submodule in `dir` is checked out. Without a `.git` of its own,
+/// git would take the repository around it.
+fn is_checked_out(dir: &Path) -> bool {
+    dir.join(".git").exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "1111111111111111111111111111111111111111";
+    const B: &str = "2222222222222222222222222222222222222222";
+    const C: &str = "3333333333333333333333333333333333333333";
+
+    #[test]
+    fn modules_are_the_ones_with_a_gitlink() {
+        let index = format!(
+            "100644 {B} 0\t.gitmodules\0160000 {A} 0\ttest/bats\0160000 {A} 0\tother\0160000 {A} 0\tleft\0"
+        );
+        let config = "submodule.test/bats.path\ntest/bats\0\
+            submodule.test/bats.url\nhttps://github.com/bats-core/bats-core.git\0\
+            submodule.v1.2.path\nother\0submodule.v1.2.url\n../o.git\0submodule.v1.2.branch\nmain\0\
+            submodule.gone.path\ngone\0submodule.gone.url\n../g.git\0\
+            submodule.left.path\nleft\0submodule.left.url\n../l.git\0submodule.left.update\nnone\0";
+        let found = modules(config, &gitlinks(&index));
+        assert_eq!(
+            found,
+            [
+                Module {
+                    name: "test/bats".into(),
+                    path: "test/bats".into(),
+                    url: "https://github.com/bats-core/bats-core.git".into(),
+                    branch: None,
+                    commit: A.into(),
+                },
+                Module {
+                    name: "v1.2".into(),
+                    path: "other".into(),
+                    url: "../o.git".into(),
+                    branch: Some("main".into()),
+                    commit: A.into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_commit_on_a_version_tag_stays_on_tags() {
+        let refs = Refs::parse(&format!(
+            "{C}\tHEAD\n{B}\trefs/tags/v1.9.0\n{A}\trefs/tags/v1.9.0^{{}}\n{A}\trefs/tags/v1\n\
+             {A}\trefs/tags/stable\n{B}\trefs/tags/v1.10.0\n{C}\trefs/tags/v1.11.0-rc1\n\
+             {C}\trefs/tags/v2.0.0\n{C}\trefs/tags/release-3.0.0\n{C}\trefs/tags/v1.12\n"
+        ));
+        // The tag's commit counts, not the object an annotated one has.
+        assert_eq!(refs.tag_at(A), Some("v1.9.0"));
+        assert_eq!(refs.tag_at(&"4".repeat(40)), None);
+        let names = |bump| {
+            let tags = refs.newer_tags("v1.9.0", bump);
+            tags.into_iter().map(|(tag, _)| tag).collect_vec()
+        };
+        assert_eq!(names(false), ["v1.10.0"]);
+        assert_eq!(names(true), ["v2.0.0", "v1.10.0"]);
+    }
+
+    #[test]
+    fn a_new_leading_number_is_breaking() {
+        for (from, to, breaking) in [
+            ("v1.2.3", "v1.3.0", false),
+            ("v1.2.3", "v2.0.0", true),
+            ("v0.3.0", "v0.3.1", false),
+            ("v0.3.0", "v0.4.0", true),
+            ("7", "8", true),
+        ] {
+            let parts = |tag| series(tag).unwrap().1;
+            assert_eq!(
+                is_breaking(&parts(from), &parts(to)),
+                breaking,
+                "{from} {to}"
+            );
+        }
+        for tag in ["nightly", "v1.0-rc1", "v1..2", "v1.", ""] {
+            assert_eq!(series(tag), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn relative_urls_start_from_the_origin() {
+        let resolve = |origin: &str, url: &str| Origin(Some(origin.into())).resolve(url).ok();
+        for (origin, url, expected) in [
+            ("https://h/a/b.git", "../c.git", "https://h/a/c.git"),
+            ("https://h/a/b.git/", "../../d/c.git", "https://h/d/c.git"),
+            ("https://h/a/b.git", "./c.git", "https://h/a/b.git/c.git"),
+            ("git@h:a/b.git", "../c.git", "git@h:a/c.git"),
+            ("git@h:b.git", "../c.git", "git@h:c.git"),
+            ("https://h/a/b.git", "https://x/c.git", "https://x/c.git"),
+        ] {
+            assert_eq!(
+                resolve(origin, url).as_deref(),
+                Some(expected),
+                "{origin} {url}"
+            );
+        }
+        assert_eq!(resolve("https://h/a.git", "../../../../c.git"), None);
+        assert!(Origin(None).resolve("../c.git").is_err());
+    }
+
+    #[test]
+    fn only_plain_github_addresses_get_links() {
+        for url in [
+            "https://github.com/o/r.git",
+            "https://github.com/o/r/",
+            "git@github.com:o/r.git",
+        ] {
+            assert_eq!(github_name(url).as_deref(), Some("o/r"));
+        }
+        for url in [
+            "https://example.com/o/r",
+            "https://github.com/o/r/s",
+            "https://github.com/o/r)](x",
+            "https://user:pw@github.com/o/r",
+            "https://github.com/../r",
+        ] {
+            assert_eq!(github_name(url), None, "{url}");
+        }
+    }
+}

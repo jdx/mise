@@ -504,3 +504,59 @@ assert_empty "$asked"
 rm gomod/bin/fails
 assert_contains "mise --cd gomod deps upgrade go --minimum-release-age 0s --pr 2>&1" "https://github.example/acme/app/pull/"
 assert "$asked" "example.com/open@1.0.0"
+
+# A submodule's new commit goes into the pull request as a gitlink, whether or
+# not the submodule is checked out. A verification task sees the new commit in
+# one that is, and the checkout is left as it was.
+cd "$HOME" || exit 1
+git init -q -b main dep
+git -C dep config user.email test@example.com
+git -C dep config user.name Test
+git -C dep commit -q --allow-empty -m one
+old=$(git -C dep rev-parse HEAD)
+git clone -q "$REMOTE" submodules
+cd submodules || exit 1
+git config user.email test@example.com
+git config user.name Test
+git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+git config "url.file://$HOME/dep.insteadOf" https://git.example/dep
+export GIT_ALLOW_PROTOCOL=file:http
+for name in here absent; do
+  git config --file .gitmodules submodule.$name.path $name
+  git config --file .gitmodules submodule.$name.url https://git.example/dep
+  git update-index --add --cacheinfo "160000,$old,$name"
+  mkdir $name
+done
+cat >>mise.toml <<'TOML'
+
+[tasks.same-commit]
+run = """
+test "$(git -C here rev-parse HEAD)" = "$(git ls-files --stage here | cut -d' ' -f2)"
+test "$(git -C here log -1 --format=%s)" = two
+echo leftover >here/leftover
+"""
+TOML
+git add mise.toml .gitmodules
+git commit -qm "add submodules"
+git push -q "$REMOTE" HEAD:main
+git submodule --quiet update --init here
+git -C here switch -q main
+git -C "$HOME/dep" commit -q --allow-empty -m two
+new=$(git -C "$HOME/dep" rev-parse HEAD)
+mise trust -q
+assert_contains "mise deps upgrade git-submodule --pr --pr-verify same-commit 2>&1" "without these submodules, which are not checked out: absent"
+assert "git -C $REMOTE diff --raw --no-abbrev --no-renames main mise/deps-git-submodule | cut -d' ' -f1-5" ":160000 160000 $old $new M	absent
+:160000 160000 $old $new M	here"
+assert "git -C $REMOTE log -1 --format=%s mise/deps-git-submodule" "Update git submodules"
+assert_contains "grep '\"POST\"' $API_LOG | tail -1" "| absent | ${old:0:7} | ${new:0:7} |"
+assert_empty "git status --porcelain --ignore-submodules=none"
+assert "git -C here rev-parse HEAD" "$old"
+assert "git -C here branch --show-current" "main"
+assert_fail "test -e absent/.git"
+
+# Once the base has the commits, the pull request closes.
+for name in here absent; do git update-index --cacheinfo "160000,$new,$name"; done
+git commit -qm "updated"
+git push -q "$REMOTE" HEAD:main
+git submodule --quiet update here
+assert_contains "mise deps upgrade git-submodule --pr 2>&1" "closing pull request"
