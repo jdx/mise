@@ -40,6 +40,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
+/// Select terraform explicitly to update providers and modules in *.tf files
+/// and .terraform.lock.hcl. Neither Terraform nor OpenTofu is run.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -70,22 +72,22 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
-    /// Raise requirements, advance Docker tags or allow major GitHub Actions updates
+    /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions updates
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
     /// already accept the new release. Skips path, git and complex ranges.
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with docker (repeatable)
+    /// Skip this project-relative file or directory with docker or terraform (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Skip a named GitHub Action or Docker image (repeatable)
+    /// Skip a named GitHub Action, Docker image, or Terraform provider or module (repeatable)
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
@@ -94,7 +96,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
+    /// Exempt a crate, GitHub Actions repository, Docker image, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -112,8 +114,8 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, or the workflows and Dockerfiles docker and github-actions
-    /// edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a
+    /// --bump edits, the workflows and Dockerfiles docker and github-actions
+    /// edit, or the files terraform edits) to the `mise/deps-<provider>` branch, or `mise/deps` without a
     /// provider (`--pr-branch`), pushes it to the `origin` remote, and opens or
     /// updates a pull request against the current branch (`--pr-base`). A
     /// change to any other tracked file stops the pull request, and new files

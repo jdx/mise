@@ -584,7 +584,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-`docker` and `github-actions` providers and `--bump`, which
+`docker`, `github-actions` and `terraform` providers and `--bump`, which
 `mise upgrade --deps` does not run. Each provider gets its own branch,
 `mise/deps-<provider>`, so separate updates can land separately:
 
@@ -596,8 +596,8 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 ```
 
 The commit holds only the files that update owns: the lockfile, the files a
-custom provider declares, the manifests `--bump` raises, or the workflows,
-Dockerfiles and `actions.lock` the CI providers edit. A change to any other
+custom provider declares, the manifests `--bump` raises, the workflows,
+Dockerfiles and `actions.lock` the CI providers edit, or the Terraform files. A change to any other
 tracked file stops the pull request, and a new file the update does not own is
 left out. Because `git status` cannot show changes to a file the index marks
 `assume-unchanged` or `skip-worktree`, the command refuses to run while any
@@ -605,7 +605,7 @@ file carries those flags. The tools mise runs for the update do not see GitHub
 token variables, so the token that publishes the pull request stays with mise,
 and a branch that already has an open pull request against another base is
 left alone.
-For `--bump` and the `docker` and `github-actions` providers, the description
+For `--bump` and the `docker`, `github-actions` and `terraform` providers, the description
 lists each package or reference that moved; a plain lockfile refresh lists the
 files.
 
@@ -682,6 +682,59 @@ arbitre is the new name of jactionlint. When only `jactionlint` is
 installed, mise still runs it and prints a deprecation warning; run
 `mise use arbitre` to switch.
 :::
+
+### Terraform and OpenTofu {#terraform}
+
+Use `mise deps upgrade terraform` to update the providers and modules that
+`*.tf` and `*.tofu` files take from a registry, and the versions in
+`.terraform.lock.hcl`. It looks in every directory of the project.
+
+```sh
+mise deps upgrade terraform --dry-run
+mise deps upgrade terraform --package hashicorp/aws
+mise deps upgrade terraform --bump --minimum-release-age 7d --pr
+```
+
+Without `--bump`, each provider in a lock file moves to the newest version that
+its constraints allow, and `*.tf` files stay as they are. With it, mise also
+raises the constraints that are in the way, and keeps how they are written:
+
+| Before          | Newest version | After           |
+| --------------- | -------------- | --------------- |
+| `~> 5.0`        | `6.2.3`        | `~> 6.2`        |
+| `>= 5.0, < 6.0` | `6.2.3`        | `>= 5.0, < 7.0` |
+| `5.1.0`         | `6.2.3`        | `6.2.3`         |
+| `>= 4.0`        | `6.2.3`        | `>= 4.0`        |
+
+A provider gets the same version in the whole project. Terraform has no lock for
+modules, so a module changes only with `--bump`. Comments and formatting stay,
+and so does `required_version`. Prereleases are left out.
+
+mise edits the files itself. You need neither Terraform nor OpenTofu, and it
+never runs `init`, `plan` or `apply` or reads your backend, state or credentials.
+
+The new hashes in the lock file are for the platforms it already covers. The
+OpenTofu registry has those hashes. For the Terraform registry, mise checks the
+release's signature and downloads the provider for each of those platforms, which
+can take a while for a large provider locked for many. If a hash in the lock is
+of no package in the registry, mise stops and leaves the lock file alone.
+
+`--package`, `--exclude-package` and `--age-exclude` take the address without the
+registry's host: `hashicorp/aws` for a provider, or
+`terraform-aws-modules/vpc/aws` for a module. For a registry other than
+`registry.terraform.io` and `registry.opentofu.org`, put its host in front.
+`--exclude-path` skips a directory or file.
+
+Not updated:
+
+- modules from Git or another address that is not a registry
+- a version that is not a plain string, or is in a `*.tf.json` file
+- packages in a registry that needs a login: mise asks without credentials. Leave
+  those out with `--exclude-package`.
+
+The new version of a module can need other providers, which mise does not look up.
+Run `terraform init` in a [`verify`](/dev-tools/update-groups.html) task, or in the
+checks of the pull request, to find out.
 
 ### Upgrade another ecosystem
 
