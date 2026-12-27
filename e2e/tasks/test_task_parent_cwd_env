@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# A parent task running in {{ cwd }} inherits the active project's env even
+# when the invocation directory has no config of its own (#17619).
+cat >mise.toml <<'TOML'
+[env]
+WHO = "parent"
+
+[tasks.show]
+dir = "{{ cwd }}"
+run = 'echo "${PWD##*/} $WHO"'
+
+[tasks.at-parent]
+run = 'echo "$WHO"'
+TOML
+
+mkdir -p child/sub
+cat >child/mise.toml <<'TOML'
+[env]
+WHO = "child"
+TOML
+
+cd child
+assert "mise run -q show" "child child"
+cd sub
+assert "mise run -q show" "sub child"
+assert "mise run -q at-parent" "parent"
