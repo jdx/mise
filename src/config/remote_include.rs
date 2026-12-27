@@ -17,17 +17,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use eyre::{Result, WrapErr, bail};
+use eyre::{Result, WrapErr, bail, eyre};
 
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::tasks::trust::record_safe_mode_skip;
-use crate::config::{Settings, SettingsExt, is_global_config};
+use crate::config::{
+    ConfigMap, Settings, SettingsExt, is_global_config, safe_mode_outside_project,
+};
 use crate::file;
 use crate::remote_source::RemoteSource;
 use crate::task::task_file_providers::{
     OCI_INCLUDE_PREFIX, TaskFileProvidersBuilder, ZIP_INCLUDE_PREFIX,
 };
+use crate::tera::contains_template_syntax;
 use crate::{dirs, hash};
 
 const FRAGMENT_FILE: &str = "mise.toml";
@@ -38,22 +41,10 @@ const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
 /// the file that includes it, so trust, paths and the lockfile are that file's.
 /// `cwd` is the directory whose config `cf` is loaded for, `None` for the current one.
 pub async fn apply(cf: Arc<dyn ConfigFile>, cwd: Option<&Path>) -> Result<Arc<dyn ConfigFile>> {
-    // Safe mode loads untrusted project config without a trust prompt, and
-    // fetching a URL is not something such a config gets to do. Checked before
-    // the references are rendered, since a template is code an untrusted
-    // config must not get to run either.
+    // Checked before the references are rendered, since safe mode loads project
+    // config without trust and a template is code.
     if Settings::safe_mode() && !is_global_config(cf.get_path()) {
-        // What the fragment declares is unknown, so `mise lock` and `mise prune` must not
-        // remove a tool for being undeclared.
-        if let Some(include) = cf.unrendered_includes().first() {
-            record_safe_mode_skip(|| {
-                format!(
-                    "the config include `{include}` of {}",
-                    file::display_path(cf.get_path())
-                )
-            });
-        }
-        return Ok(cf);
+        return Box::pin(apply_in_safe_mode(cf)).await;
     }
     let references = cf.remote_includes(cwd)?;
     if references.is_empty() {
@@ -61,18 +52,195 @@ pub async fn apply(cf: Arc<dyn ConfigFile>, cwd: Option<&Path>) -> Result<Arc<dy
     }
     let mut fragments = Vec::with_capacity(references.len());
     for reference in references {
-        let fragment = load(cf.get_path(), &reference)
+        let fragment = load(cf.get_path(), &reference, None)
             .await
             .wrap_err_with(|| format!("failed to load config include {reference}"))?;
         fragments.push(fragment);
     }
+    merge(cf, fragments)
+}
+
+fn merge(
+    cf: Arc<dyn ConfigFile>,
+    fragments: Vec<(PathBuf, String)>,
+) -> Result<Arc<dyn ConfigFile>> {
     cf.with_remote_fragments(fragments)
         .wrap_err("invalid config include")
         .map(|merged| merged.unwrap_or(cf))
 }
 
-/// The cached copy of a fragment, refreshed first when it is due.
-async fn load(parent: &Path, reference: &str) -> Result<(PathBuf, String)> {
+/// [`apply`] for project config in safe mode, which nobody has trusted. It reads the
+/// includes [`SafeInclude`] names and skips the others. A fragment is merged into the
+/// project's file, so the restrictions safe mode puts on that file hold for it too.
+///
+/// What a skipped fragment declares is unknown, so each one is recorded: `mise lock` and
+/// `mise prune` must not remove a tool for being undeclared.
+async fn apply_in_safe_mode(cf: Arc<dyn ConfigFile>) -> Result<Arc<dyn ConfigFile>> {
+    let parent = cf.get_path();
+    let mut fragments = vec![];
+    for reference in cf.unrendered_includes() {
+        let loaded = match SafeInclude::of(parent, reference) {
+            Some(include) => include.load(parent, reference).await?,
+            None => {
+                debug!("safe mode skips the config include {reference}");
+                None
+            }
+        };
+        match loaded {
+            Some(fragment) => fragments.push(fragment),
+            None => record_safe_mode_skip(|| {
+                format!(
+                    "the config include `{reference}` of {}",
+                    file::display_path(parent)
+                )
+            }),
+        }
+    }
+    if fragments.is_empty() {
+        return Ok(cf);
+    }
+    merge(cf, fragments)
+}
+
+/// An include that safe mode reads for project config. Reading it runs no code, takes no
+/// file from outside the project, and sends no credential but the GitHub token a `github:`
+/// tool of the project gets.
+#[derive(Debug, PartialEq, Eq)]
+enum SafeInclude {
+    /// A path that resolves inside the project.
+    Local { path: PathBuf, resolved: PathBuf },
+    /// A `.toml` file of a github.com repository at a full commit sha.
+    GitHub(GitHubFile),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GitHubFile {
+    /// `owner/repo`.
+    repo: String,
+    commit: String,
+    path: String,
+}
+
+impl SafeInclude {
+    /// `None` for an include that safe mode skips. That covers every template, also one that
+    /// would render: `env` is empty in safe mode, so it could name another file than it
+    /// otherwise does, and the tools of the real one would pass for undeclared.
+    fn of(parent: &Path, reference: &str) -> Option<Self> {
+        if contains_template_syntax(reference) {
+            return None;
+        }
+        if !is_local(reference) {
+            return GitHubFile::parse(reference).map(Self::GitHub);
+        }
+        let path = file::replace_path(reference);
+        if names_network_share(&path) {
+            return None;
+        }
+        let path = resolve_local(parent, path).ok()?;
+        // No other config is loaded yet, so a monorepo counts only through its git checkout.
+        if safe_mode_outside_project(&path, parent, &ConfigMap::default()) {
+            return None;
+        }
+        let resolved = file::desymlink_path(&path);
+        Some(Self::Local { path, resolved })
+    }
+
+    /// The fragment, or `None` when it cannot be had here, such as a private repository
+    /// without a token or a file the checkout lacks. Safe mode goes on without it then, as
+    /// without one it does not read.
+    async fn load(self, parent: &Path, reference: &str) -> Result<Option<(PathBuf, String)>> {
+        match self {
+            Self::Local { path, resolved } => {
+                if !resolved.is_file() {
+                    warn_once!(
+                        "skipping the config include {reference} of {}: {} is not a file",
+                        file::display_path(parent),
+                        file::display_path(&path)
+                    );
+                    return Ok(None);
+                }
+                // The path that was checked is the one read.
+                let body = file::read_config_to_string(&resolved)?;
+                check_fragment(&body, parent, reference)?;
+                Ok(Some((path, body)))
+            }
+            Self::GitHub(source) => match load(parent, reference, Some(&source)).await {
+                Ok(fragment) => Ok(Some(fragment)),
+                // The deferred cleanup may not fetch, and takes the error for "unknown".
+                Err(err) if mise_util::network::is_suspended() => Err(err),
+                Err(err) => {
+                    warn_once!(
+                        "skipping the config include {reference} of {}: {err:#}",
+                        file::display_path(parent)
+                    );
+                    Ok(None)
+                }
+            },
+        }
+    }
+}
+
+impl GitHubFile {
+    fn parse(reference: &str) -> Option<Self> {
+        if classify(reference).ok()? != Pin::Immutable {
+            return None;
+        }
+        let git = RemoteSource::parse_git_https(reference)?;
+        let commit = git.git_ref.filter(|commit| commit.len() == 40)?;
+        let repo = git
+            .url
+            .strip_prefix("https://github.com/")?
+            .strip_suffix(".git")?;
+        let (owner, name) = repo.split_once('/')?;
+        let is_name = |s: &str| {
+            !matches!(s, "" | "." | "..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        (is_name(owner) && is_name(name)).then(|| Self {
+            repo: repo.to_string(),
+            commit,
+            path: git.path,
+        })
+    }
+
+    /// Fetched over HTTPS and not with git, which would use the operator's SSH agent,
+    /// credential helpers and git config. A project chose the URL, so no netrc login goes
+    /// with it, as for a project's `github:` tool.
+    ///
+    /// Boxed, as every config load holds the future of [`load`], which would otherwise be
+    /// too large for the stack.
+    fn fetch(&self) -> std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send + '_>> {
+        Box::pin(mise_util::untrusted_hosts::with_untrusted_url_scope(
+            crate::packslip::fetch_github_config(&self.repo, &self.commit, &self.path),
+        ))
+    }
+}
+
+/// Whether `path` is on a Windows network share. Resolving one already contacts the server
+/// it names, and signs in to it with the user's account.
+fn names_network_share(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    )
+}
+
+fn check_fragment(body: &str, parent: &Path, reference: &str) -> Result<()> {
+    MiseToml::parse_remote_fragment(body, parent, None)
+        .map(|_| ())
+        .wrap_err_with(|| format!("invalid config include {reference}"))
+}
+
+/// The cached copy of a fragment, refreshed first when it is due. With `github`, the file
+/// `reference` names, safe mode is on and it is fetched from there.
+async fn load(
+    parent: &Path,
+    reference: &str,
+    github: Option<&GitHubFile>,
+) -> Result<(PathBuf, String)> {
     if is_local(reference) {
         return load_local(parent, reference);
     }
@@ -115,11 +283,18 @@ async fn load(parent: &Path, reference: &str) -> Result<(PathBuf, String)> {
     file::create_dir_all(cache.parent().unwrap())?;
     // A body is only cached once it is known to load, so a bad edit upstream
     // can never replace a copy that works.
-    let fetched = match fetch(reference).await {
-        Ok(body) => MiseToml::parse_remote_fragment(&body, parent, None)
-            .map(|_| body)
-            .wrap_err_with(|| format!("invalid config include {reference}")),
-        Err(err) => Err(err),
+    let fetched = match github {
+        Some(source) => match source.fetch().await {
+            // Not the parser's message: it quotes the file, which only the operator's
+            // token may be able to read, and the project's author may see this output.
+            Ok(body) if check_fragment(&body, parent, reference).is_err() => Err(eyre!(
+                "it is not a valid config include; run mise without safe mode to see why"
+            )),
+            other => other,
+        },
+        None => fetch(reference)
+            .await
+            .and_then(|body| check_fragment(&body, parent, reference).map(|()| body)),
     };
     let body = match fetched {
         Ok(body) => {
@@ -157,8 +332,7 @@ fn load_local(parent: &Path, reference: &str) -> Result<(PathBuf, String)> {
         bail!("a config include must be a file: {}", path.display());
     }
     let body = file::read_to_string(&path)?;
-    MiseToml::parse_remote_fragment(&body, parent, None)
-        .wrap_err_with(|| format!("invalid config include {reference}"))?;
+    check_fragment(&body, parent, reference)?;
     Ok((path, body))
 }
 
@@ -284,6 +458,68 @@ mod tests {
     use super::*;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn safe_mode_fetches_a_pinned_github_file_only() {
+        let parse = |url: &str| GitHubFile::parse(url);
+        assert_eq!(
+            parse(&format!(
+                "git::https://github.com/org/repo.git//base/mise.toml?ref={SHA}"
+            )),
+            Some(GitHubFile {
+                repo: "org/repo".into(),
+                commit: SHA.into(),
+                path: "base/mise.toml".into(),
+            })
+        );
+        for reference in [
+            "git::https://github.com/org/repo.git//mise.toml".to_string(),
+            "git::https://github.com/org/repo.git//mise.toml?ref=main".to_string(),
+            "git::https://github.com/org/repo.git//mise.toml?ref=0123abc".to_string(),
+            // no git object on github.com has a sha256 name
+            format!("git::https://github.com/org/repo.git//mise.toml?ref={DIGEST}"),
+            format!("git::https://github.com/org/repo.git//tasks?ref={SHA}"),
+            format!("git::ssh://git@github.com/org/repo.git//mise.toml?ref={SHA}"),
+            format!("git::http://github.com/org/repo.git//mise.toml?ref={SHA}"),
+            format!("git::https://user:pw@github.com/org/repo.git//mise.toml?ref={SHA}"),
+            format!("git::https://github.com:8443/org/repo.git//mise.toml?ref={SHA}"),
+            format!("git::https://github.com.example.com/org/repo.git//mise.toml?ref={SHA}"),
+            format!("git::https://gitlab.com/org/repo.git//mise.toml?ref={SHA}"),
+            format!("git::https://github.com/org/sub/repo.git//mise.toml?ref={SHA}"),
+            format!("git::https://github.com/org/...git//mise.toml?ref={SHA}"),
+            format!("git::https://github.com/org/a%2fb.git//mise.toml?ref={SHA}"),
+            format!("oci::ghcr.io/org/base@sha256:{DIGEST}"),
+            "zip::https://github.com/org/repo/base.zip".to_string(),
+        ] {
+            assert_eq!(parse(&reference), None, "{reference}");
+        }
+    }
+
+    #[test]
+    fn safe_mode_never_reads_a_templated_include() {
+        let parent = std::env::temp_dir().join("mise.toml");
+        for reference in [
+            "{{ config_root }}/shared.toml",
+            "{{ env.SHARED | default(value='shared.toml') }}",
+            "shared{% if true %}.toml{% endif %}",
+            "shared.toml{# comment #}",
+        ] {
+            assert_eq!(SafeInclude::of(&parent, reference), None, "{reference}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_network_share_is_told_from_a_drive() {
+        assert!(names_network_share(Path::new(r"\\server\share\a.toml")));
+        assert!(names_network_share(Path::new("//server/share/a.toml")));
+        assert!(names_network_share(Path::new(
+            r"\\?\UNC\server\share\a.toml"
+        )));
+        assert!(!names_network_share(Path::new(r"C:\shared\a.toml")));
+        assert!(!names_network_share(Path::new("shared/a.toml")));
+    }
+
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]

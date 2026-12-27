@@ -798,8 +798,14 @@ error: `include` (includes do not nest), `[settings]` and the monorepo keys
 as `[dotfiles]` and `[daemons]`.
 
 An include uses the including file's trust. An untrusted project cannot make
-mise fetch a URL when you `cd` into it, and
-[safe mode](/security.html#safe-mode) never reads includes for project config.
+mise fetch a URL when you `cd` into it. In
+[safe mode](/security.html#safe-mode), which asks for no trust, mise reads only
+these includes of a project, and skips the rest:
+
+- a file inside the project or its git checkout
+- a file on github.com pinned to a full commit SHA:
+  `git::https://github.com/org/repo.git//mise.toml?ref=<sha>`
+
 Once you trust the file, the included content runs with that trust, as a
 `mise.toml` that changes on `git pull` does. In
 [paranoid mode](/paranoid.html#remote-includes), an include must be pinned to a

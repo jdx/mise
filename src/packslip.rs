@@ -1340,11 +1340,6 @@ async fn fetch_repo_dir_entries(
     pr: &dyn SingleReport,
     dirs: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
-    let RepoCommit {
-        api_url,
-        repo,
-        commit,
-    } = source;
     file::create_dir_all(dest)?;
     for entry in listing.entries {
         let name = entry.name;
@@ -1357,28 +1352,12 @@ async fn fetch_repo_dir_entries(
         match repo_entry_action(&name, &entry.kind) {
             RepoEntryAction::Recurse => dirs.push((path, dest.join(&name))),
             RepoEntryAction::Download => {
-                let contents_url = format!(
-                    "{api_url}/repos/{repo}/contents/{}?ref={commit}",
-                    url_path(&path)
-                );
-                // The contents API for a private repository, or for a file a
-                // `url_replacements` rule reroutes; the client sets the raw
-                // media type on contents URLs.
-                let file_url = if listing.private
-                    || crate::versions_host::github_api_url_is_replaced(&contents_url)
-                {
-                    contents_url
-                } else {
-                    format!(
-                        "https://raw.githubusercontent.com/{repo}/{commit}/{}",
-                        url_path(&path)
-                    )
-                };
+                let file_url = repo_file_url(source, &path, listing.private);
                 pr.set_message(format!("fetch {path}"));
                 HTTP.download_file_with_headers(
                     &file_url,
                     &dest.join(&name),
-                    &github::get_headers(&file_url, api_url)?,
+                    &github::get_headers(&file_url, source.api_url)?,
                     Some(pr),
                 )
                 .await?;
@@ -1387,6 +1366,46 @@ async fn fetch_repo_dir_entries(
         }
     }
     Ok(())
+}
+
+/// Where the file `path` of `source` is downloaded from: the contents API for a private
+/// repository, or for a file a `url_replacements` rule reroutes (the client sets the raw media
+/// type on contents URLs), and raw.githubusercontent.com otherwise.
+fn repo_file_url(source: RepoCommit<'_>, path: &str, private: bool) -> String {
+    let RepoCommit {
+        api_url,
+        repo,
+        commit,
+    } = source;
+    let path = url_path(path);
+    let contents_url = format!("{api_url}/repos/{repo}/contents/{path}?ref={commit}");
+    if private || crate::versions_host::github_api_url_is_replaced(&contents_url) {
+        contents_url
+    } else {
+        format!("https://raw.githubusercontent.com/{repo}/{commit}/{path}")
+    }
+}
+
+/// The text of the config file `path` of a github.com repository at `commit`, fetched as
+/// [`fetch_repo_dir`] fetches a skill's files, with no git. What the listing of its directory
+/// does not call a plain file is refused.
+pub(crate) async fn fetch_github_config(repo: &str, commit: &str, path: &str) -> Result<String> {
+    let source = RepoCommit::github(repo, commit);
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let listing = list_repo_dir(source.api_url, repo, commit, dir, &mut 0).await?;
+    let is_file = listing.entries.iter().any(|entry| {
+        entry.name == name && repo_entry_action(name, &entry.kind) == RepoEntryAction::Download
+    });
+    if !is_file {
+        bail!("{path} is not a file of {repo} at {commit}");
+    }
+    let file_url = repo_file_url(source, path, listing.private);
+    let staging = tempfile::tempdir()?;
+    let file = staging.path().join("config.toml");
+    let headers = github::get_headers(&file_url, source.api_url)?;
+    HTTP.download_file_with_headers(&file_url, &file, &headers, None)
+        .await?;
+    file::read_config_to_string(&file)
 }
 
 #[derive(Debug, PartialEq, Eq)]
