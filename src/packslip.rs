@@ -672,24 +672,28 @@ async fn fetch_files_inner(
                 // half-fetched skill never passes for a finished one.
                 let fetched = match staging_dir(&dest) {
                     Ok(staging) => {
-                        let built =
-                            fetch_repo_dir(RepoCommit::github(&repo, commit), rel, &staging, pr)
-                                .await
-                                .and_then(|()| match listed {
-                                    Some(files) => check_skill_files(&staging, files),
-                                    None => Ok(()),
-                                })
-                                // This replaces the skills inside it too.
-                                .and_then(|()| {
-                                    listed_skills.iter().try_for_each(|(dir, files)| {
-                                        match within_dir(dir, rel) {
-                                            Some(inner) if staging.join(inner).is_dir() => {
-                                                check_skill_files(&staging.join(inner), files)
-                                            }
-                                            _ => Ok(()),
+                        let check = |dir: &Path| match listed {
+                            Some(files) => check_skill_files(dir, files),
+                            None => Ok(()),
+                        };
+                        let source = RepoCommit::github(&repo, commit);
+                        // Only a skill whose files are signed can be checked.
+                        let checked: Option<SkillCheck> =
+                            listed.is_some().then_some(&check as SkillCheck);
+                        let built = fetch_skill_dir(source, rel, &staging, pr, checked)
+                            .await
+                            .and_then(|()| check(&staging))
+                            // This replaces the skills inside it too.
+                            .and_then(|()| {
+                                listed_skills.iter().try_for_each(|(dir, files)| {
+                                    match within_dir(dir, rel) {
+                                        Some(inner) if staging.join(inner).is_dir() => {
+                                            check_skill_files(&staging.join(inner), files)
                                         }
-                                    })
-                                });
+                                        _ => Ok(()),
+                                    }
+                                })
+                            });
                         into_place(&staging, &dest, built)
                     }
                     Err(err) => Err(err),
@@ -1237,6 +1241,78 @@ impl NoSkillMd {
             commit: commit.to_string(),
         }
     }
+}
+
+/// Whether the files of a skill in a directory are the ones wanted, by digests
+/// from somewhere other than where the files came from.
+pub(crate) type SkillCheck<'a> = &'a (dyn Fn(&Path) -> Result<()> + Sync);
+
+/// Fetch the skill directory `rel` as [`fetch_repo_dir`] does, but with a
+/// `check` ask mise-versions for the whole skill first, which takes one request
+/// and none to raw.githubusercontent.com. Agents follow what a skill says, so
+/// mise-versions is not taken at its word: what it sends is used only once
+/// `check` accepts it, and anything else is fetched from GitHub. What GitHub
+/// sends is not checked here.
+pub(crate) async fn fetch_skill_dir(
+    source: RepoCommit<'_>,
+    rel: &str,
+    dest: &Path,
+    pr: &dyn SingleReport,
+    check: Option<SkillCheck<'_>>,
+) -> Result<()> {
+    if let Some(check) = check {
+        pr.set_message(format!("fetch {}", shown_dir(source.repo, rel)));
+        // Boxed: callers' futures are deep enough already.
+        match Box::pin(fetch_mirrored_skill(source, rel, dest, check)).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => {
+                debug!(
+                    "not using {} from mise-versions, asking GitHub: {err:#}",
+                    shown_dir(source.repo, rel)
+                );
+                // Nothing of it may mix with what GitHub sends.
+                if dest.exists() {
+                    file::remove_all(dest)?;
+                }
+                file::create_dir_all(dest)?;
+            }
+        }
+    }
+    fetch_repo_dir(source, rel, dest, pr).await
+}
+
+/// Write the skill mise-versions has for `rel` into `dest` and `check` it.
+/// `false` when it has none.
+async fn fetch_mirrored_skill(
+    source: RepoCommit<'_>,
+    rel: &str,
+    dest: &Path,
+    check: SkillCheck<'_>,
+) -> Result<bool> {
+    let RepoCommit {
+        api_url,
+        repo,
+        commit,
+    } = source;
+    let Some(files) = github::mirrored_skill(api_url, repo, commit, rel).await? else {
+        return Ok(false);
+    };
+    if files.len() > MAX_REPO_DIR_ENTRIES {
+        bail!("it has more than {MAX_REPO_DIR_ENTRIES} files");
+    }
+    for skill_file in files {
+        // The names a listing's walk leaves out, so that both ways of fetching
+        // a skill come to the same files.
+        if !skill_file.path.split('/').all(file::is_plain_file_name) {
+            continue;
+        }
+        let path = dest.join(&skill_file.path);
+        file::create_dir_all(path.parent().unwrap_or(dest))?;
+        file::write(&path, &skill_file.content)?;
+    }
+    check(dest)?;
+    Ok(true)
 }
 
 /// Fetch the skill directory `rel` of the source repository at `commit` into
@@ -3567,6 +3643,121 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "the root of o/r at c holds no SKILL.md");
         rest.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn a_skill_from_mise_versions_is_used_only_once_checked() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use base64::prelude::*;
+        use confique::Layer;
+        const COMMIT: &str = "0fcd81954543cce79e4777fda01ad3d32872efcf";
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let host = server.url();
+        let replace = |more: &[&str]| {
+            let mut settings = SettingsPartial::empty();
+            settings.http_retries = Some(0);
+            settings.use_versions_host = Some(true);
+            settings.url_replacements = Some(
+                ["https://mise-versions.jdx.dev"]
+                    .iter()
+                    .chain(more)
+                    .map(|replaced| (replaced.to_string(), host.clone()))
+                    .collect(),
+            );
+            Settings::reset(Some(settings));
+        };
+        replace(&[]);
+        let files: Vec<_> = [
+            ("SKILL.md", "skill"),
+            ("refs/deep/notes.md", "notes"),
+            ("../outside.md", "x"),
+            ("refs/../../outside.md", "x"),
+            ("refs\\outside.md", "x"),
+            ("", "x"),
+        ]
+        .iter()
+        .map(|(path, text)| {
+            serde_json::json!({"path": path, "content": BASE64_STANDARD.encode(text)})
+        })
+        .collect();
+        let bundle = serde_json::json!({ "files": files }).to_string();
+        let mut asked = vec![];
+        for (dir, status, body) in [
+            ("skills/s", 200, bundle.as_str()),
+            ("skills/refused", 404, "No skill bundle: too-large"),
+            ("skills/down", 503, ""),
+            (
+                "skills/garbled",
+                200,
+                r#"{"files":[{"path":"SKILL.md","content":"!"}]}"#,
+            ),
+        ] {
+            let route = format!("/api/github/repos/o/r/skill/{COMMIT}/{dir}");
+            asked.push(
+                server
+                    .mock("GET", route.as_str())
+                    .with_status(status)
+                    .with_body(body)
+                    .expect(if dir == "skills/s" { 2 } else { 1 })
+                    .create_async()
+                    .await,
+            );
+        }
+        // Reading the skill from GitHub starts with this listing, which has
+        // nothing to fetch.
+        let listing = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex("^/(api/github/)?repos/o/r/contents/".into()),
+            )
+            .with_body(r#"[{"name":"README.md","type":"file"}]"#)
+            .expect(6)
+            .create_async()
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("skill");
+        let fetch = async |dir: &str, check: Option<SkillCheck<'_>>| {
+            let _ = file::remove_all(&dest);
+            file::create_dir_all(&dest).unwrap();
+            let pr = crate::ui::progress_report::QuietReport::new();
+            fetch_skill_dir(RepoCommit::github("o/r", COMMIT), dir, &dest, &pr, check).await
+        };
+        let from_github = |fetched: Result<()>| {
+            let err = fetched.unwrap_err();
+            assert!(err.is::<NoSkillMd>(), "{err:#}");
+            // nothing mise-versions sent is left
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        };
+
+        let wanted = |dir: &Path| {
+            assert_eq!(file::read_to_string(dir.join("SKILL.md"))?, "skill");
+            Ok(())
+        };
+        fetch("skills/s", Some(&wanted)).await.unwrap();
+        let notes = dest.join("refs/deep/notes.md");
+        assert_eq!(file::read_to_string(notes).unwrap(), "notes");
+        let written = walkdir::WalkDir::new(root.path())
+            .into_iter()
+            .filter(|entry| entry.as_ref().unwrap().file_type().is_file())
+            .count();
+        assert_eq!(written, 2);
+
+        from_github(fetch("skills/s", Some(&|_: &Path| bail!("not the files"))).await);
+        for dir in ["skills/refused", "skills/down", "skills/garbled"] {
+            from_github(fetch(dir, Some(&wanted)).await);
+        }
+        // With nothing to check the files against, mise-versions is not asked.
+        from_github(fetch("skills/s", None).await);
+        // Nor when the user sends requests for GitHub's files elsewhere.
+        replace(&["https://raw.githubusercontent.com"]);
+        from_github(fetch("skills/s", Some(&wanted)).await);
+        listing.assert_async().await;
+        for mock in asked {
+            mock.assert_async().await;
+        }
     }
 
     #[tokio::test]

@@ -3535,7 +3535,20 @@ async fn fetch_upstream(
                                 repo,
                                 commit: &commit,
                             };
-                            packslip::fetch_repo_dir(source, dir, &staging, pr).await?;
+                            // A checksum the lockfile already had is what
+                            // files that are not from GitHub are held to.
+                            let locked = |dir: &Path| {
+                                let found = tree_digest(dir)?;
+                                ensure!(
+                                    expected == Some(found.as_str()),
+                                    "its files are {found}, not the ones locked"
+                                );
+                                Ok(())
+                            };
+                            let check: Option<packslip::SkillCheck> = expected
+                                .is_some()
+                                .then_some(&locked as packslip::SkillCheck);
+                            packslip::fetch_skill_dir(source, dir, &staging, pr, check).await?;
                         }
                         Origin::Git(git) => git.fetch_dir(&commit, dir, &staging, pr).await?,
                     }
