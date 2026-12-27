@@ -3786,8 +3786,11 @@ mod tests {
             .map(|path| serde_json::json!({"path": path, "content": BASE64_STANDARD.encode("skill")}))
             .collect();
         let streams = serde_json::json!({ "files": streams }).to_string();
+        // The right files, in more than mise-versions sends for any skill.
+        let huge = format!("{bundle}{}", " ".repeat(8 * 1024 * 1024));
         let mut asked = vec![];
         for (dir, status, body) in [
+            ("skills/huge", 200, huge.as_str()),
             ("skills/scattered", 200, scattered.as_str()),
             ("skills/streams", 200, streams.as_str()),
             ("skills/s", 200, bundle.as_str()),
@@ -3818,7 +3821,7 @@ mod tests {
                 mockito::Matcher::Regex("^/(api/github/)?repos/o/r/contents/".into()),
             )
             .with_body(r#"[{"name":"README.md","type":"file"}]"#)
-            .expect(10)
+            .expect(11)
             .create_async()
             .await;
         let root = tempfile::tempdir().unwrap();
@@ -3856,6 +3859,7 @@ mod tests {
             "skills/garbled",
             "skills/scattered",
             "skills/streams",
+            "skills/huge",
         ] {
             from_github(fetch(dir, Some(&wanted)).await);
         }

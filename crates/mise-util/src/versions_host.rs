@@ -513,6 +513,11 @@ struct EncodedSkillFile {
     content: String,
 }
 
+/// Largest answer [`github_skill`] takes, since it is held in memory before its
+/// files can be checked. mise-versions serves skills of up to 2 MiB, which is
+/// under 3 MiB as base64.
+const MAX_SKILL_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// Every file of the agent skill in the directory `path` (empty for the root)
 /// of a public repository at `commit`, a full SHA-1, in one request. `Ok(None)`
 /// is a 404: mise-versions serves only what is a skill, within limits on its
@@ -534,7 +539,9 @@ pub async fn github_skill(
     };
     let url = github_skill_url(owner, repo_name, commit, path);
     let ctx = VersionsHostLogContext::github_repo("github_skill", repo);
-    let Some(response) = fetch_json_unless_not_found::<SkillResponse>(&url, ctx).await? else {
+    let Some(response) =
+        fetch_json_within::<SkillResponse>(&url, ctx, MAX_SKILL_BODY_BYTES).await?
+    else {
         return Ok(None);
     };
     let files = response
@@ -708,6 +715,18 @@ async fn fetch_json_unless_not_found<T>(
 where
     T: serde::de::DeserializeOwned,
 {
+    fetch_json_within(url, ctx, http::MAX_BODY_BYTES).await
+}
+
+/// [`fetch_json_unless_not_found`] for an answer of at most `max_bytes`.
+async fn fetch_json_within<T>(
+    url: &str,
+    ctx: VersionsHostLogContext<'_>,
+    max_bytes: usize,
+) -> eyre::Result<Option<T>>
+where
+    T: serde::de::DeserializeOwned,
+{
     if crate::network::offline(&Settings::get()) {
         bail!("offline mode is enabled");
     }
@@ -766,7 +785,7 @@ where
     // only a body that arrived and doesn't parse, or is too large to hold,
     // is a bad answer. A body still arriving when the download budget runs out
     // is a slow host, not a bad answer.
-    let body = match http::buffer_body(resp).await {
+    let body = match http::buffer_body_with_limit(resp, max_bytes).await {
         Ok(resp) => resp.bytes().await?,
         Err(err)
             if err.downcast_ref::<reqwest::Error>().is_some()
