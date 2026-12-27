@@ -4139,6 +4139,10 @@ impl Lockfile {
         let checkout = checkout_root(lockfile_path);
         self.tool_stubs.retain(|reference| {
             let stub = tool_stub_path(lockfile_path, reference);
+            // Not looked at, so it may still be there.
+            if skip_config_on_share(&stub) {
+                return true;
+            }
             stub.is_file()
                 && checkout.as_ref().is_none_or(|root| {
                     dunce::canonicalize(&stub).is_ok_and(|stub| stub.starts_with(root))
@@ -5114,7 +5118,7 @@ pub fn tool_stub_not_checked_out(lockfile_path: &Path) -> Option<PathBuf> {
         .tool_stubs()
         .iter()
         .map(|reference| tool_stub_path(&lockfile_path, reference))
-        .filter(|stub| !stub.is_file())
+        .filter(|stub| !skip_config_on_share(stub) && !stub.is_file())
         .collect_vec();
     if missing.is_empty() {
         return None;
@@ -5804,7 +5808,7 @@ fn live_tool_stub_paths(lockfile: &Lockfile, lockfile_path: &Path) -> Vec<PathBu
         .tool_stubs()
         .iter()
         .map(|reference| tool_stub_path(lockfile_path, reference))
-        .filter(|stub| stub.is_file())
+        .filter(|stub| !skip_config_on_share(stub) && stub.is_file())
         .collect()
 }
 

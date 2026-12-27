@@ -122,7 +122,12 @@ impl Config {
             {
                 bail!("[monorepo.path_aliases]: {target:?} must be a relative config root");
             }
-            let target_dir = config.root.join(target_path).canonicalize().map_err(|_| {
+            let target_dir = config.root.join(target_path);
+            // It names no project then: safe mode leaves such a config root out too.
+            if skip_config_on_share(&target_dir) {
+                continue;
+            }
+            let target_dir = target_dir.canonicalize().map_err(|_| {
                 eyre!("[monorepo.path_aliases]: {alias:?} points to missing config root {target:?}")
             })?;
             if !target_dir.starts_with(&canonical_root) {

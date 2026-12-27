@@ -128,7 +128,8 @@ fn stub_requests(lockfile_path: &Path, lockfile: &Lockfile) -> Vec<ToolRequest> 
         .filter_map(|reference| {
             let path = tool_stub_path(lockfile_path, reference);
             // A stub that moved to another lockfile selects nothing here.
-            if !path.is_file()
+            if crate::config::skip_config_on_share(&path)
+                || !path.is_file()
                 || !lockfile_path_for_tool_stub(&path)
                     .is_some_and(|(stub_lockfile, _)| same_file_path(&stub_lockfile, lockfile_path))
             {

@@ -455,16 +455,13 @@ fn discover_members(
     strict: bool,
 ) -> Result<BTreeSet<PathBuf>> {
     let options = match_options();
-    // Avoid canonical Windows roots here because their verbatim `\\?\` prefix
-    // contains a character that glob interprets as a wildcard.
-    let escaped_root = Pattern::escape(&pattern_root.to_string_lossy());
     let mut roots = BTreeSet::new();
     for member in members {
         if Path::new(member).is_absolute() {
             bail!("uv workspace member pattern {member:?} must be relative");
         }
-        let pattern = format!("{escaped_root}/{member}");
-        for candidate in glob::glob_with(&pattern, options)
+        for candidate in context
+            .glob(pattern_root, member, options)
             .wrap_err_with(|| format!("invalid uv workspace member pattern {member:?}"))?
         {
             let candidate = candidate.wrap_err_with(|| {

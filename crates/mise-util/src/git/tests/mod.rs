@@ -575,3 +575,48 @@ fn clone_checks_out_the_ref_it_fetched_when_a_branch_and_tag_share_a_name() {
         );
     }
 }
+
+#[test]
+fn a_sparse_checkout_is_told_from_the_config_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    assert!(!may_be_sparse_checkout(root));
+    let git = root.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    assert!(!may_be_sparse_checkout(root));
+    for (config, sparse) in [
+        ("[core]\n\tbare = false\n", false),
+        ("[core]\n\tsparseCheckout = false\n", false),
+        ("[remote \"include\"]\n\turl = x\n", false),
+        ("[core]\n\tsparseCheckout = true\n", true),
+        ("[CORE]\n\tsparsecheckout\n", true),
+        (
+            "[core]\n\tsparseCheckout = false\n[core]\n\tsparseCheckout = 1\n",
+            true,
+        ),
+        ("[include]\n\tpath = other\n", true),
+        ("[includeIf \"gitdir:/x\"]\n\tpath = other\n", true),
+        ("not a config", true),
+    ] {
+        std::fs::write(git.join("config"), config).unwrap();
+        assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
+    }
+
+    // `git sparse-checkout` writes the setting to a file of the worktree.
+    std::fs::write(git.join("config"), "[core]\n\tbare = false\n").unwrap();
+    let private = git.join("worktrees/wt");
+    let worktree = root.join("wt");
+    for dir in [&private, &worktree] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(worktree.join(".git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
+    std::fs::write(private.join("commondir"), "../..\n").unwrap();
+    assert!(!may_be_sparse_checkout(&worktree));
+    std::fs::write(
+        private.join("config.worktree"),
+        "[core]\n\tsparseCheckout = true\n",
+    )
+    .unwrap();
+    assert!(may_be_sparse_checkout(&worktree));
+    assert!(!may_be_sparse_checkout(root));
+}

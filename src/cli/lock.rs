@@ -400,8 +400,9 @@ fn live_tool_stubs(
     lockfile
         .tool_stubs()
         .iter()
-        .map(|reference| {
-            let path = lockfile::tool_stub_path(lockfile_path, reference);
+        .map(|reference| lockfile::tool_stub_path(lockfile_path, reference))
+        .filter(|path| !skip_config_on_share(path))
+        .map(|path| {
             if Settings::get().paranoid.config() {
                 trust_check(&path)?;
             }

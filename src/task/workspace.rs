@@ -330,7 +330,7 @@ impl WorkspaceDiscoveryContext {
                 self.physical_accesses
                     .canonicalize
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                CachedIo::from_result(fs::canonicalize(key))
+                CachedIo::from_result(off_share(&key).and_then(|()| fs::canonicalize(key)))
             })
             .to_result()
     }
@@ -362,7 +362,11 @@ impl WorkspaceDiscoveryContext {
                 self.physical_accesses
                     .read
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                CachedIo::from_result(fs::read_to_string(key).map(Arc::<str>::from))
+                CachedIo::from_result(
+                    off_share(&key)
+                        .and_then(|()| fs::read_to_string(key))
+                        .map(Arc::<str>::from),
+                )
             })
             .to_result()
     }
@@ -375,6 +379,7 @@ impl WorkspaceDiscoveryContext {
             self.physical_accesses
                 .metadata
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            off_share(&key).ok()?;
             fs::metadata(key).ok().map(|metadata| {
                 if metadata.is_file() {
                     CachedFileKind::File
@@ -387,9 +392,40 @@ impl WorkspaceDiscoveryContext {
         })
     }
 
+    /// The paths below `root` that the workspace member glob `pattern` matches. In safe mode, all
+    /// of `pattern` is left out when it would reach a network share.
+    pub(crate) fn glob(
+        &self,
+        root: &Path,
+        pattern: &str,
+        options: glob::MatchOptions,
+    ) -> Result<Vec<glob::GlobResult>> {
+        // What `pattern` stands for behind `root/`, where a separator at its start means nothing.
+        let below = pattern.trim_start_matches(std::path::is_separator);
+        if crate::config::skip_workspace_glob_on_share(root, below) {
+            return Ok(vec![]);
+        }
+        // A canonical Windows root would not do here: its verbatim `\\?\` prefix contains a
+        // character that glob interprets as a wildcard.
+        let root = glob::Pattern::escape(&root.to_string_lossy());
+        Ok(glob::glob_with(&format!("{root}/{pattern}"), options)?.collect())
+    }
+
     fn cache_key(&self, path: &Path) -> PathBuf {
         normalize_filesystem_path(path)
     }
+}
+
+/// Fails when safe mode must not look at `path` because it leads to a network share, before
+/// anything contacts the server.
+fn off_share(path: &Path) -> io::Result<()> {
+    if crate::config::skip_config_on_share(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "it leads to a network share and safe mode (MISE_SAFE=1) is on",
+        ));
+    }
+    Ok(())
 }
 
 impl<T: Clone> CachedIo<T> {

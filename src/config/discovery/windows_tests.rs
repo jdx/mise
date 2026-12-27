@@ -394,3 +394,246 @@ fn an_env_file_linked_to_a_share_is_looked_up_only_by_its_full_path() {
     assert_eq!(files(true, &[&env]), vec![root.join(".env")]);
     load_settings(None);
 }
+
+/// The projects that automatic discovery finds in `root`.
+fn discovered(root: &Path) -> Vec<String> {
+    crate::config::config_roots::discover_monorepo_subdirs(root, None, None)
+        .unwrap()
+        .iter()
+        .map(|dir| dir.strip_prefix(root).unwrap().display().to_string())
+        .sorted()
+        .collect()
+}
+
+#[test]
+fn automatic_discovery_reads_no_ignore_file_on_a_share() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    for dir in ["a", "ignored", "b/.git/info", "excluded"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for project in ["a", "b", "ignored", "excluded"] {
+        fs::create_dir(root.join(project).join("mise-tasks")).unwrap();
+    }
+    fs::write(root.join(".gitignore"), "/ignored\n").unwrap();
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    fs::write(root.join(".git/info/exclude"), "/excluded\n").unwrap();
+    assert_eq!(discovered(root), ["a", "b"]);
+
+    // The files of one kind are left out, as `ignore` would read this one too.
+    let link = root.join("b/.git/info/exclude");
+    symlink_file(format!(r"{SHARE}\x"), &link).unwrap();
+    assert_eq!(discovered(root), ["a", "b", "excluded"]);
+    assert!(safe_mode_skipped_source().is_some());
+    fs::remove_file(link).unwrap();
+
+    for link in ["a/.gitignore", "ignored/.ignore"] {
+        symlink_file(format!(r"{SHARE}\x"), root.join(link)).unwrap();
+        assert_eq!(
+            discovered(root),
+            ["a", "b", "excluded", "ignored"],
+            "{link}"
+        );
+        fs::remove_file(root.join(link)).unwrap();
+    }
+    assert_eq!(discovered(root), ["a", "b"]);
+}
+
+#[test]
+fn automatic_discovery_skips_config_and_tasks_on_a_share() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    for dir in ["a", "b", "c/mise-tasks"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    // Unit tests run with other default names.
+    let config = DEFAULT_CONFIG_FILENAMES
+        .iter()
+        .find(|name| !name.contains(['*', '/']))
+        .unwrap();
+    symlink_file(format!(r"{SHARE}\x"), root.join("a").join(config)).unwrap();
+    symlink_dir(SHARE, root.join("b/mise-tasks")).unwrap();
+    assert_eq!(discovered(root), ["c"]);
+    assert!(safe_mode_skipped_source().is_some());
+}
+
+/// The names of the workspace projects `root` holds, and whether a provider failed.
+fn workspace_projects(root: &Path) -> (Vec<String>, bool) {
+    use crate::task::workspace::{
+        WorkspaceProjectGraph, WorkspaceProvider, cargo, go, gradle, node, uv,
+    };
+    let node = node::NodeWorkspaceProvider::default();
+    let providers: [&dyn WorkspaceProvider; 5] = [
+        &cargo::CargoWorkspaceProvider,
+        &go::GoWorkspaceProvider,
+        &gradle::GradleWorkspaceProvider,
+        &node,
+        &uv::UvWorkspaceProvider,
+    ];
+    let graph = WorkspaceProjectGraph::discover_all_with_overrides_lenient(
+        &providers,
+        root,
+        &Default::default(),
+    )
+    .unwrap();
+    (
+        graph.projects().map(|p| p.id.to_string()).collect(),
+        graph.provider_discovery_error().is_some(),
+    )
+}
+
+#[test]
+fn a_workspace_file_linked_to_a_share_is_not_read() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    for (name, text) in [
+        ("Cargo.toml", "[workspace]\nmembers = ['crates/*']"),
+        ("crates/a/Cargo.toml", "[package]\nname = 'a'"),
+        ("go.work", "use ./m"),
+        ("m/go.mod", "module example.com/m"),
+        ("settings.gradle", "include(':g')"),
+        ("g/build.gradle", ""),
+        ("package.json", r#"{"workspaces": ["packages/*"]}"#),
+        ("packages/n/package.json", r#"{"name": "n"}"#),
+        ("pyproject.toml", "[tool.uv.workspace]\nmembers = ['py/*']"),
+        ("py/u/pyproject.toml", "[project]\nname = 'u'"),
+    ] {
+        fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+        fs::write(root.join(name), text).unwrap();
+    }
+    let all = ["cargo:a", "go:example.com/m", "gradle::g", "node:n", "uv:u"];
+    let without = |gone: &str| {
+        let kept = all.iter().filter(|id| !id.starts_with(gone));
+        kept.map(|id| id.to_string()).collect_vec()
+    };
+    assert_eq!(workspace_projects(root), (without("none"), false));
+
+    for (file, provider) in [
+        ("Cargo.toml", "cargo:"),
+        ("go.work", "go:"),
+        ("settings.gradle", "gradle:"),
+        ("package.json", "node:"),
+        ("pyproject.toml", "uv:"),
+    ] {
+        let (path, kept) = (root.join(file), root.join("kept"));
+        fs::rename(&path, &kept).unwrap();
+        symlink_file(format!(r"{SHARE}\x"), &path).unwrap();
+        assert_eq!(
+            workspace_projects(root),
+            (without(provider), false),
+            "{file}"
+        );
+        fs::remove_file(&path).unwrap();
+        fs::rename(&kept, &path).unwrap();
+    }
+    assert!(safe_mode_skipped_source().is_some());
+
+    // A member, or its manifest, on a share.
+    for (link, provider) in [
+        ("crates/linked", "cargo:"),
+        ("packages/linked", "node:"),
+        ("py/linked", "uv:"),
+    ] {
+        symlink_dir(SHARE, root.join(link)).unwrap();
+        assert_eq!(
+            workspace_projects(root),
+            (without(provider), false),
+            "{link}"
+        );
+        fs::remove_dir(root.join(link)).unwrap();
+    }
+    fs::create_dir(root.join("packages/x")).unwrap();
+    symlink_file(format!(r"{SHARE}\x"), root.join("packages/x/package.json")).unwrap();
+    assert_eq!(workspace_projects(root), (without("node:"), false));
+    fs::remove_dir_all(root.join("packages/x")).unwrap();
+    assert_eq!(workspace_projects(root), (without("none"), false));
+
+    load_settings(None);
+    symlink_dir(SHARE, root.join("packages/linked")).unwrap();
+    // Outside safe mode the link is followed, and leads nowhere here.
+    assert_eq!(workspace_projects(root), (without("none"), false));
+}
+
+#[test]
+fn a_node_workspace_with_a_way_to_a_share_is_left_out() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("packages/n")).unwrap();
+    fs::write(root.join("packages/n/package.json"), r#"{"name": "n"}"#).unwrap();
+    fs::create_dir(root.join("other")).unwrap();
+    symlink_dir(SHARE, root.join("other/linked")).unwrap();
+    let found = |packages: &str| {
+        // aube remembers the file of each folder it reads
+        fs::write(
+            root.join("package.json"),
+            format!(r#"{{"workspaces": {packages}}}"#),
+        )
+        .unwrap();
+        workspace_projects(root).0
+    };
+    assert_eq!(found(r#"["packages/*"]"#), ["node:n"]);
+    assert_eq!(found(r#"["packages/n", "!other/*"]"#), ["node:n"]);
+    for packages in [
+        r#"["packages/*", "other/*"]"#,
+        r#"["{packages,other}/*"]"#,
+        r#"["other/linked"]"#,
+        r#"["packages/n", "**"]"#,
+    ] {
+        assert!(found(packages).is_empty(), "{packages}");
+    }
+}
+
+#[test]
+fn a_project_root_on_a_share_is_kept_as_written() {
+    use crate::config::desymlink_project_root;
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir(root.join("real")).unwrap();
+    symlink_dir("real", root.join("near")).unwrap();
+    symlink_dir(SHARE, root.join("far")).unwrap();
+    assert_eq!(
+        desymlink_project_root(&root.join("near")),
+        crate::file::desymlink_path(&root.join("real"))
+    );
+    assert_eq!(desymlink_project_root(&root.join("far")), root.join("far"));
+    // It was not looked at.
+    assert!(safe_mode_skipped_source().is_some());
+}
+
+#[test]
+fn a_tool_stub_on_a_share_is_kept_and_not_looked_at() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    symlink_dir(SHARE, root.join("far")).unwrap();
+    let path = root.join("mise.lock");
+    fs::write(&path, "tool-stubs = ['bin/gone', 'far/x']\n").unwrap();
+    let mut lockfile = Lockfile::read(&path).unwrap();
+    assert!(lockfile.retain_live_tool_stubs(&path));
+    assert_eq!(lockfile.tool_stubs().iter().collect_vec(), ["far/x"]);
+    assert!(safe_mode_skipped_source().is_some());
+}
+
+#[test]
+fn git_is_not_run_for_a_checkout_that_may_be_sparse() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let may_be_sparse = |config: &str| {
+        fs::write(root.join(".git/config"), config).unwrap();
+        assert!(crate::config::sparse_checkout_skipped_files(root).is_empty());
+        mise_util::git::may_be_sparse_checkout(root)
+    };
+    assert!(!may_be_sparse("[core]\n\tbare = false\n"));
+    assert!(may_be_sparse(
+        "[include]\n\tpath = //mise-test.invalid/share/config\n"
+    ));
+    // What it leaves out is unknown.
+    assert!(safe_mode_skipped_source().is_some());
+}

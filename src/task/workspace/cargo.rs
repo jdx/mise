@@ -280,16 +280,13 @@ fn discover_members(
         require_literal_separator: true,
         require_literal_leading_dot: true,
     };
-    // Use the caller's non-canonical path for globbing. Windows canonical paths
-    // use a verbatim `\\?\` prefix whose `?` is interpreted as a glob token.
-    let escaped_root = Pattern::escape(&pattern_root.to_string_lossy());
     let mut roots = BTreeSet::new();
     for member in members {
         if Path::new(member).is_absolute() {
             bail!("Cargo workspace member pattern {member:?} must be relative");
         }
-        let pattern = format!("{escaped_root}/{member}");
-        for candidate in glob::glob_with(&pattern, options)
+        for candidate in context
+            .glob(pattern_root, member, options)
             .wrap_err_with(|| format!("invalid Cargo workspace member pattern {member:?}"))?
         {
             let candidate = candidate.wrap_err_with(|| {

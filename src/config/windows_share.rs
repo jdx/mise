@@ -187,6 +187,15 @@ pub fn config_is_on_share(path: &Path) -> bool {
     avoids_network_shares() && !is_spelled_as_global(path) && leads_to_network_share(path)
 }
 
+/// [`crate::file::desymlink_path`] for the folder of a project that config declares. In safe mode
+/// one that leads to a network share is returned as it is.
+pub(crate) fn desymlink_project_root(path: &Path) -> PathBuf {
+    if skip_config_on_share(path) {
+        return path.to_path_buf();
+    }
+    crate::file::desymlink_path(path)
+}
+
 /// [`skip_config_on_share`] for a caller that knows [`avoids_network_shares`]. This asks for no
 /// settings, so it can run under a lock that loading them takes.
 pub(super) fn skip_on_share(path: &Path) -> bool {

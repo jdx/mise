@@ -707,13 +707,26 @@ These are skipped without an error, so resolution commands keep working:
   needs `MISE_SAFE=1`: with only `safe = true` in global config, mise looks for
   project config before it has read that setting.
 - On Windows, a `.git` that is a link to a network share, or a `.git` file that
-  names a directory on one. mise takes the checkout for a repository of its own,
-  does not run Git there to ask what a sparse checkout left out, and removes
-  nothing from `mise.lock` as unused where that matters. Other settings inside a
-  `.git` directory still apply when mise runs Git, so do not run mise in an
-  unpacked archive that brings its own `.git`.
+  names a directory on one. mise takes the checkout for a repository of its own.
+- On Windows, what Git knows about a sparse checkout. mise runs no Git in the
+  checkout to ask, since the repository's own config can name a network share. It
+  reads that config itself, and when it turns on a sparse checkout or includes
+  another file, `mise lock` removes nothing from `mise.lock` as unused where that
+  matters. On other systems mise runs Git there for monorepo lockfiles and tool
+  stubs, and settings inside a `.git` directory apply. `git clone` never copies
+  those settings, but an unpacked archive can bring its own `.git`, so do not run
+  mise in one.
 - On Windows, a `[monorepo] config_roots` folder that is a link to a network
   share, or is reached through one. mise warns about each link.
+- On Windows, other project files that monorepo commands read, when they lead to a
+  network share: workspace manifests such as `package.json`, `Cargo.toml` and
+  `go.work`, the folders of workspace members, and tool stubs that `mise.lock`
+  lists. mise warns about each link. When a pattern for members, such as
+  `packages/*`, matches one, none of its members are known; for a Node.js
+  workspace, no member of the whole workspace is. mise also does not look for
+  tasks in a `[monorepo.projects]` root or a `[monorepo.path_aliases]` target on a
+  share. If automatic discovery finds a `.gitignore` or `.ignore` file that leads
+  to one, it respects no ignore files.
 - On Windows, files that a project's `[[watch_files]]` pattern matches on a
   network share or through a link to one. A pattern with `**` is not watched at
   all when a link below its first folder leads to a share.

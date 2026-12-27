@@ -1133,19 +1133,84 @@ pub fn repository_is_off_limits(dir: &Path) -> bool {
     if off_limits(&dotgit) {
         return true;
     }
-    let gitdir = if dotgit.is_dir() {
-        dotgit
-    } else {
-        match gitdir_pointer(&dotgit) {
-            Some(gitdir) => gitdir,
-            None => return false,
-        }
+    let Some(gitdir) = gitdir_of(dotgit) else {
+        return false;
     };
     let commondir = gitdir.join("commondir");
     off_limits(&gitdir)
         || off_limits(&commondir)
         || read_pointer_file(&commondir)
             .is_some_and(|common| off_limits(&gitdir.join(common.trim())))
+}
+
+/// The git directory that `dotgit` is, or names. The caller has to check both before looking at
+/// them.
+fn gitdir_of(dotgit: PathBuf) -> Option<PathBuf> {
+    if dotgit.is_dir() {
+        Some(dotgit)
+    } else {
+        gitdir_pointer(&dotgit)
+    }
+}
+
+/// Whether the repository of `dir` may be a sparse checkout, from its own config files and
+/// without running git: they turn it on, include another file that could, or cannot be read. Git
+/// looks at any path these files name, so this answers for a repository nobody has reviewed. The
+/// caller has to rule out [`repository_is_off_limits`].
+pub fn may_be_sparse_checkout(dir: &Path) -> bool {
+    let Some(root) = dir.ancestors().find(|dir| has_dot_git(dir)) else {
+        return false;
+    };
+    let Some(gitdir) = gitdir_of(root.join(".git")) else {
+        return false;
+    };
+    let common = read_pointer_file(&gitdir.join("commondir"))
+        .map_or_else(|| gitdir.clone(), |common| gitdir.join(common.trim()));
+    [common.join("config"), gitdir.join("config.worktree")]
+        .iter()
+        .any(|config| config_may_be_sparse(config))
+}
+
+/// [`may_be_sparse_checkout`] for one config file. One that is not there turns nothing on.
+fn config_may_be_sparse(path: &Path) -> bool {
+    use std::io::Read;
+    /// Far longer than any repository's config.
+    const CONFIG_LIMIT: u64 = 1024 * 1024;
+    if off_limits(path) {
+        return true;
+    }
+    if !path.exists() {
+        return false;
+    }
+    let mut contents = String::new();
+    let Ok(file) = crate::file::open_regular_file(path) else {
+        return true;
+    };
+    match file.take(CONFIG_LIMIT + 1).read_to_string(&mut contents) {
+        Ok(length) if length as u64 <= CONFIG_LIMIT => {}
+        _ => return true,
+    }
+    let Ok(config) = gix::config::File::try_from(contents.as_str()) else {
+        return true;
+    };
+    config.sections().any(|section| {
+        let name = section.header().name().to_string();
+        name.eq_ignore_ascii_case("include")
+            || name.eq_ignore_ascii_case("includeIf")
+            || name.eq_ignore_ascii_case("core")
+                && section.contains_value_name("sparseCheckout")
+                && section
+                    .value("sparseCheckout")
+                    .is_none_or(|value| !is_git_false(&value.to_string()))
+    })
+}
+
+/// Whether git reads the config value as false.
+fn is_git_false(value: &str) -> bool {
+    value.is_empty()
+        || ["false", "no", "off", "0"]
+            .iter()
+            .any(|no| value.eq_ignore_ascii_case(no))
 }
 
 /// If `path` is inside a linked git worktree, returns the equivalent path in

@@ -22,6 +22,7 @@ use super::global_config::{
 };
 use super::tasks::include_glob::glob_reaches_network_share;
 use super::tasks::include_glob::is_glob_pattern;
+use super::tasks::trust::record_safe_mode_skip;
 use super::windows_share::{
     avoids_network_shares, leads_to_network_share, skip_config_on_share, skip_on_share,
 };
@@ -183,6 +184,22 @@ pub(crate) fn watch_glob_off_shares(root: &Path, pattern: &str) -> Vec<PathBuf> 
         crate::watch_files::glob_following_links(root, &[pattern.to_string()]).unwrap_or_default();
     paths.retain(|path| !leads_to_network_share(path));
     paths
+}
+
+/// Whether safe mode leaves out all of the workspace member glob `pattern` in `root`, such as
+/// `packages/*`, because finding out what it matches would reach a network share. This warns
+/// about it. What only the matches hold is not looked for.
+pub(crate) fn skip_workspace_glob_on_share(root: &Path, pattern: &str) -> bool {
+    // With a separator at the end each match counts as looked at, as a member has to be a folder.
+    if !avoids_network_shares() || !glob_reaches_network_share(root, &format!("{pattern}/")) {
+        return false;
+    }
+    let members = format!("workspace members `{pattern}` in {}", display_path(root));
+    warn_once!(
+        "ignoring the {members}: they may lead to a network share and safe mode (MISE_SAFE=1) is on"
+    );
+    record_safe_mode_skip(|| format!("the {members}, which may lead to a network share"));
+    true
 }
 
 /// [`glob_in_dir`] that leaves out each path `skip` holds for, and looks at none
