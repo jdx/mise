@@ -66,9 +66,7 @@ impl Where {
         let latest = self.tool.clone().with_version("latest");
         let configured = sole_configured(ts.versions.keys().map(|ba| ba.as_ref()), &self.tool);
         if !matches!(configured, Ok(None)) {
-            if !is_relative(&config, &latest).await
-                && let Some(dir) = local_install_dir(&config, &latest).await?
-            {
+            if let Some(dir) = probe_install_dir(&config, &latest).await? {
                 miseprintln!("{}", dir.to_string_lossy());
                 return Ok(());
             }
@@ -118,9 +116,9 @@ async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
         Ok(Some(configured)) if configured.ba == tool.ba => Ok(None),
         other => other,
     };
-    if !matches!(other, Ok(None)) && !is_relative(config, &tool).await {
+    if !matches!(other, Ok(None)) {
         for tool in std::iter::once(&tool).chain(other.iter().flatten()) {
-            if let Some(dir) = local_install_dir(config, tool).await? {
+            if let Some(dir) = probe_install_dir(config, tool).await? {
                 miseprintln!("{}", dir.to_string_lossy());
                 return Ok(());
             }
@@ -163,15 +161,15 @@ async fn is_relative(config: &Arc<Config>, tool: &ToolArg) -> bool {
         .is_ok_and(|version| version.starts_with("sub-") && version.contains(':'))
 }
 
-/// Where the version `tool` names is installed, going by what is on disk: with two
-/// names to try, the first having no installation is no reason to ask the network for
-/// its releases.
-async fn local_install_dir(config: &Arc<Config>, tool: &ToolArg) -> Result<Option<PathBuf>> {
-    let offline = ResolveOptions {
-        offline: true,
+/// Where the version `tool` names is installed, going by what is on disk unless only
+/// the releases can say: with two names to try, the first having no installation is no
+/// reason to ask the network for its releases.
+async fn probe_install_dir(config: &Arc<Config>, tool: &ToolArg) -> Result<Option<PathBuf>> {
+    let opts = ResolveOptions {
+        offline: !is_relative(config, tool).await,
         ..Default::default()
     };
-    match resolve_named(config, tool, &offline).await {
+    match resolve_named(config, tool, &opts).await {
         Ok(tv) => named_install_dir(config, &tv),
         Err(err) => {
             debug!("no installed version of {} found: {err:#}", tool.ba);

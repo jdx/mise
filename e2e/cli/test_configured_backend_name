@@ -108,6 +108,30 @@ done
 assert_contains "mise where $full@sub-1:latest" "/vfox-jdx-vfox-tiny/2."
 assert_contains "mise where $full@previous" "/vfox-jdx-vfox-tiny/2."
 
+# The same goes for a version alias that only the configured name has.
+mise uninstall "$full" --all
+rm -f "$MISE_DATA_DIR/installs/vfox-jdx-vfox-tiny/"{sub-1-latest,previous}
+cat >mise.toml <<'TOML'
+[tool_alias.older]
+backend = "vfox:jdx/vfox-tiny"
+versions = { previous = "sub-1:latest" }
+
+[tools]
+older = "1"
+TOML
+mise install older@1.0.0 older@sub-1:latest
+ln -sfn ./1.0.0 "$MISE_DATA_DIR/installs/older/previous"
+assert_contains "mise where $full@previous" "/older/2."
+
+# The name given still comes first when its `latest` is an alias of such a version.
+cat >>mise.toml <<'TOML'
+
+[tool_alias."vfox:jdx/vfox-tiny".versions]
+latest = "sub-1:3.1.0"
+TOML
+mise install "$full@2.1.0"
+assert_contains "mise where $full" "/vfox-jdx-vfox-tiny/2.1.0"
+
 # A tool that nothing configures is not reported as up to date.
 for cmd in outdated upgrade; do
   assert_contains "mise $cmd dummy 2>&1" "dummy is not configured here"
