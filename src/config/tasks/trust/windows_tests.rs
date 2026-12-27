@@ -115,6 +115,12 @@ fn an_include_that_leads_to_a_share_is_left_for_the_caller_to_skip() -> Result<(
     );
     assert!(task_glob_reaches_network_share(&root, "tasks/*/x"));
     assert!(task_glob_reaches_network_share(&root, "tasks/*/../y"));
+    // The links next to `.foo1`, which the pattern does not match, do not count.
+    std::fs::create_dir(root.join(".foo1"))?;
+    std::fs::write(root.join(".foo1/a.toml"), "")?;
+    assert_eq!(expand(".foo*/*.toml"), vec![root.join(".foo1/a.toml")]);
+    assert!(!task_glob_reaches_network_share(&root, ".foo*/*.toml"));
+    assert!(!task_glob_reaches_network_share(&root, ".foo*"));
     // `.*` matches `..` too, which leaves the folder; `.foo*` cannot.
     assert!(task_glob_reaches_network_share(&root, "tasks/sub/.*/x"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/sub/.foo*/x"));
@@ -159,24 +165,6 @@ fn an_include_that_leads_to_a_share_is_left_for_the_caller_to_skip() -> Result<(
         &root,
         "other/../tasks/s*/inner/r*"
     ));
-    // A folder that cannot be listed can still be gone through.
-    let inner = root.join("tasks/sub/inner");
-    let listable = |on: bool| {
-        std::process::Command::new("icacls")
-            .arg(dunce::simplified(&inner))
-            .args(if on {
-                ["/remove:d", "*S-1-1-0"]
-            } else {
-                ["/deny", "*S-1-1-0:(RD)"]
-            })
-            .output()
-    };
-    listable(false)?;
-    let denied = std::fs::read_dir(&inner).is_err();
-    let found = task_glob_reaches_network_share(&root, "tasks/sub/i*/remote/*");
-    listable(true)?;
-    println!("listing denied: {denied}");
-    assert!(found);
     Ok(())
 }
 

@@ -1470,6 +1470,8 @@ mod tests {
             ".config/nothing/*",
             ".*/mise/conf.d/c.toml",
             ".config/mise/conf.d/.*",
+            ".conf*/mise/conf.d/c.toml",
+            ".c*",
         ] {
             let escaped = glob::Pattern::escape(&dir.to_string_lossy());
             let mut expected: Vec<_> = glob::glob(

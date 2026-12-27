@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use super::includes::{TASK_DIR_ENTRY_LIMIT, is_task_path_excluded_as_written};
 use super::trust::{record_safe_mode_skip, skip_task_file_outside};
 use crate::config::config_file::config_root::is_link;
-use crate::config::discovery::{glob, glob_literal_parent, needs_glob_crate};
+use crate::config::discovery::{glob, glob_literal_parent, matches_dot_dirs, needs_glob_crate};
 use crate::config::windows_share::{Visit, leads_to_network_share, walk_reaches_network_share};
 
 /// Check if a pattern contains glob metacharacters
@@ -97,10 +97,7 @@ fn task_glob_climbs(pattern: &str, literal: &Path) -> bool {
         .skip(literal.components().count())
         .any(|component| match component {
             Component::ParentDir => true,
-            Component::Normal(name) => name.to_str().is_some_and(|name| {
-                name.starts_with('.')
-                    && glob::Pattern::new(name).is_ok_and(|pattern| pattern.matches(".."))
-            }),
+            Component::Normal(name) => name.to_str().is_some_and(matches_dot_dirs),
             _ => false,
         })
 }
@@ -171,7 +168,7 @@ fn task_glob_segments(pattern: &str, literal: &Path) -> Option<Vec<TaskGlobSegme
                 let name = name.to_str()?;
                 if name == "**" {
                     Some(TaskGlobSegment::AnyFolders)
-                } else if name.contains("**") || (name.starts_with('.') && is_glob_pattern(name)) {
+                } else if name.contains("**") || matches_dot_dirs(name) {
                     None
                 } else if name.contains(['*', '?', '[']) {
                     glob::Pattern::new(name).ok().map(TaskGlobSegment::Name)
@@ -241,8 +238,8 @@ fn walk_task_include_glob(
 ) -> Option<TaskGlobWalk> {
     let literal = glob_literal_parent(pattern);
     let segments = task_glob_segments(pattern, &literal)?;
-    // Left to `glob`, which matches differently there: a wildcard that starts with a dot (which
-    // also matches `.` and `..`, above) and a `**` at the end (only folders, its own included).
+    // Left to `glob`, which matches differently there: a wildcard that matches `.` and `..`
+    // (above) and a `**` at the end (only folders, its own included).
     if matches!(segments.last(), Some(TaskGlobSegment::AnyFolders) | None) {
         return None;
     }
