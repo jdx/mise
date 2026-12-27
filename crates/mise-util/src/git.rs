@@ -1202,8 +1202,14 @@ pub fn may_be_sparse_checkout(dir: &Path) -> bool {
     };
     let common = read_pointer_file(&gitdir.join("commondir"))
         .map_or_else(|| gitdir.clone(), |common| gitdir.join(common.trim()));
-    let settings = [common.join("config"), gitdir.join("config.worktree")]
-        .map(|config| config_may_be_sparse(&config));
+    let shared = SparseSetting::read(&common.join("config"));
+    let own = SparseSetting::read(&gitdir.join("config.worktree"));
+    let settings = [
+        shared.sparse,
+        // Without the extension git does not read this file, so it turns nothing off.
+        own.sparse
+            .filter(|sparse| *sparse || shared.worktree_config),
+    ];
     if settings == [None, None] {
         let list = gitdir.join("info/sparse-checkout");
         return off_limits(&list) || is_there(&list);
@@ -1211,45 +1217,74 @@ pub fn may_be_sparse_checkout(dir: &Path) -> bool {
     settings.contains(&Some(true))
 }
 
-/// [`may_be_sparse_checkout`] for one config file. `None` when it says nothing about it.
-fn config_may_be_sparse(path: &Path) -> Option<bool> {
-    use std::io::Read;
-    /// Far longer than any repository's config.
-    const CONFIG_LIMIT: u64 = 1024 * 1024;
-    if off_limits(path) {
-        return Some(true);
-    }
-    if !is_there(path) {
-        return None;
-    }
-    let mut contents = String::new();
-    let Ok(file) = crate::file::open_regular_file(path) else {
-        return Some(true);
-    };
-    match file.take(CONFIG_LIMIT + 1).read_to_string(&mut contents) {
-        Ok(length) if length as u64 <= CONFIG_LIMIT => {}
-        _ => return Some(true),
-    }
-    let Ok(config) = gix::config::File::try_from(contents.as_str()) else {
-        return Some(true);
-    };
-    let mut setting = None;
-    for section in config.sections() {
-        let name = section.header().name().to_string();
-        if name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeIf") {
-            return Some(true);
+/// What one config file of a repository says about [`may_be_sparse_checkout`].
+#[derive(Default)]
+struct SparseSetting {
+    /// `None` when it says nothing about it.
+    sparse: Option<bool>,
+    /// Whether it makes git read `config.worktree` too.
+    worktree_config: bool,
+}
+
+impl SparseSetting {
+    fn read(path: &Path) -> Self {
+        use std::io::Read;
+        /// Far longer than any repository's config.
+        const CONFIG_LIMIT: u64 = 1024 * 1024;
+        let unknown = Self {
+            sparse: Some(true),
+            worktree_config: false,
+        };
+        if off_limits(path) {
+            return unknown;
         }
-        if name.eq_ignore_ascii_case("core") && section.contains_value_name("sparseCheckout") {
-            let on = section
-                .value("sparseCheckout")
-                .is_none_or(|value| !is_git_false(&value.to_string()));
-            if on {
-                return Some(true);
+        if !is_there(path) {
+            return Self::default();
+        }
+        let mut contents = String::new();
+        let Ok(file) = crate::file::open_regular_file(path) else {
+            return unknown;
+        };
+        match file.take(CONFIG_LIMIT + 1).read_to_string(&mut contents) {
+            Ok(length) if length as u64 <= CONFIG_LIMIT => {}
+            _ => return unknown,
+        }
+        let Ok(config) = gix::config::File::try_from(contents.as_str()) else {
+            return unknown;
+        };
+        let mut setting = Self::default();
+        for section in config.sections() {
+            let name = section.header().name().to_string();
+            let is_on = |key: &str| {
+                section.contains_value_name(key).then(|| {
+                    section
+                        .value(key)
+                        .is_none_or(|value| !is_git_false(&value.to_string()))
+                })
+            };
+            if name.eq_ignore_ascii_case("include") || name.eq_ignore_ascii_case("includeIf") {
+                return unknown;
             }
-            setting = Some(false);
+            // `[core "x"]` is another setting.
+            if section.header().subsection_name().is_some() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("core")
+                && let Some(on) = is_on("sparseCheckout")
+            {
+                if on {
+                    return unknown;
+                }
+                setting.sparse = Some(false);
+            }
+            if name.eq_ignore_ascii_case("extensions")
+                && let Some(on) = is_on("worktreeConfig")
+            {
+                setting.worktree_config = on;
+            }
         }
+        setting
     }
-    setting
 }
 
 /// Whether git reads the config value as false.

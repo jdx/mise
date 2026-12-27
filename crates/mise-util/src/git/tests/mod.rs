@@ -609,10 +609,26 @@ fn a_sparse_checkout_is_told_from_the_config_files() {
     for (config, sparse) in [
         ("[core]\n\tbare = false\n", true),
         ("[core]\n\tsparseCheckout = false\n", false),
+        ("[core \"x\"]\n\tsparseCheckout = false\n", true),
     ] {
         std::fs::write(git.join("config"), config).unwrap();
         assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
     }
+    // It turns it off in `config.worktree`, which git reads only with this extension.
+    std::fs::write(
+        git.join("config.worktree"),
+        "[core]\n\tsparseCheckout = false\n",
+    )
+    .unwrap();
+    for (config, sparse) in [
+        ("[core]\n\tbare = false\n", true),
+        ("[extensions]\n\tworktreeConfig = false\n", true),
+        ("[extensions]\n\tworktreeConfig = true\n", false),
+    ] {
+        std::fs::write(git.join("config"), config).unwrap();
+        assert_eq!(may_be_sparse_checkout(root), sparse, "{config}");
+    }
+    std::fs::remove_file(git.join("config.worktree")).unwrap();
     std::fs::remove_file(git.join("info/sparse-checkout")).unwrap();
 
     // `git sparse-checkout` writes the setting to a file of the worktree.
