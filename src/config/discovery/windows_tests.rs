@@ -8,6 +8,7 @@ use super::*;
 use crate::config::miserc::find_miserc_files;
 use crate::config::safe_mode_skipped_source;
 use crate::config::settings::SettingsPartial;
+use crate::hook_env::HookEnvSession;
 use crate::lockfile::{Lockfile, lockfile_exists};
 use crate::test::SettingsGuard;
 use confique::Layer;
@@ -204,5 +205,27 @@ fn global_config_and_other_modes_are_left_alone() {
 
     load_settings(None);
     assert!(!skip_config_on_share(&linked));
+    drop(safe);
+}
+
+#[test]
+fn a_loaded_file_that_became_a_link_to_a_share_counts_as_changed() {
+    let Some(tmp) = project() else { return };
+    let safe = SafeMode::on();
+    let config = tmp.path().join("mise.toml");
+    let mut session = HookEnvSession::default();
+    session.loaded_configs.insert(config.clone());
+    assert!(!session.moved_to_share(&config));
+
+    fs::remove_file(&config).unwrap();
+    symlink_file(format!(r"{SHARE}\x"), &config).unwrap();
+    assert!(session.moved_to_share(&config));
+    // One that was on a share when the session was written has not moved.
+    session.on_share.push(config.clone());
+    assert!(!session.moved_to_share(&config));
+
+    session.on_share.clear();
+    load_settings(None);
+    assert!(!session.moved_to_share(&config));
     drop(safe);
 }

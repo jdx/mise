@@ -159,6 +159,12 @@ pub fn skip_config_on_share(path: &Path) -> bool {
     avoids_network_shares() && skip_on_share(path)
 }
 
+/// The answer of [`skip_config_on_share`] without a warning or a record of the skip, for a path
+/// that was found earlier and is only checked for changes.
+pub fn config_is_on_share(path: &Path) -> bool {
+    avoids_network_shares() && !is_spelled_as_global(path) && leads_to_network_share(path)
+}
+
 /// [`skip_config_on_share`] for a caller that knows [`avoids_network_shares`]. This asks for no
 /// settings, so it can run under a lock that loading them takes.
 pub(super) fn skip_on_share(path: &Path) -> bool {

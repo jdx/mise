@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 
 use crate::config::{
-    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, skip_config_on_share,
+    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, config_is_on_share,
+    skip_config_on_share,
 };
 use crate::env::PATH_KEY;
 use crate::env_diff::{
@@ -343,12 +344,7 @@ pub fn session_files() -> impl Iterator<Item = &'static PathBuf> {
 fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
     // A stale file must not skip the new-match check below, or a file moved in
     // at the same time would never be recorded for its hook.
-    let stale = session_files().any(|path| match path.metadata() {
-        Ok(metadata) => metadata
-            .modified()
-            .is_ok_and(|modified| mtime_to_millis(modified) > PREV_SESSION.latest_update),
-        Err(_) => !path.exists(),
-    });
+    let stale = session_files().any(|path| PREV_SESSION.file_changed(path));
     if !PREV_SESSION.watch_patterns.is_empty() {
         let known: HashSet<&PathBuf> = PREV_SESSION.watch_files.iter().collect();
         let new_matches: Vec<PathBuf> = PREV_SESSION
@@ -476,7 +472,11 @@ pub(crate) fn dir_change() -> Option<(Option<PathBuf>, PathBuf)> {
 }
 
 fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
-    if let Some(p) = PREV_SESSION.loaded_configs.iter().find(|p| !p.exists()) {
+    if let Some(p) = PREV_SESSION
+        .loaded_configs
+        .iter()
+        .find(|p| PREV_SESSION.moved_to_share(p) || !p.exists())
+    {
         trace!("config deleted: {}", p.display());
         return true;
     }
@@ -587,6 +587,10 @@ pub struct HookEnvSession {
     /// Stored so the fast-path can detect changes without loading config.
     #[serde(default, with = "session_paths")]
     pub watch_files: Vec<PathBuf>,
+    /// Which of the files above led to a network share when the session was written, in safe
+    /// mode on Windows. See [`HookEnvSession::moved_to_share`].
+    #[serde(default, with = "session_paths", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) on_share: Vec<PathBuf>,
     /// The [[watch_files]] patterns behind `watch_files`. The fast path matches
     /// them again, so a file created later is noticed wherever it appears,
     /// without comparing directory mtimes that unrelated files would also change.
@@ -616,6 +620,27 @@ pub struct HookEnvSession {
     hook_env_shortcuts_unset: bool,
 }
 
+impl HookEnvSession {
+    /// Whether `path`, one of the files the session was built from, was edited or removed since.
+    fn file_changed(&self, path: &Path) -> bool {
+        self.moved_to_share(path)
+            || match path.metadata() {
+                Ok(metadata) => metadata
+                    .modified()
+                    .is_ok_and(|modified| mtime_to_millis(modified) > self.latest_update),
+                Err(_) => !path.exists(),
+            }
+    }
+
+    /// Whether safe mode must not look at `path` because it became a link to a network share
+    /// since the session was written, say by a checkout. That is a change like any other: the
+    /// full run it leads to skips the file. A file that was on a share already is one the
+    /// user's own config names, and counting it would make every prompt run in full.
+    pub(crate) fn moved_to_share(&self, path: &Path) -> bool {
+        config_is_on_share(path) && !self.on_share.iter().any(|known| known == path)
+    }
+}
+
 /// Deps sources as configured, which stay few however many files they cover,
 /// and a fingerprint of the files they covered when the session was written.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -643,7 +668,8 @@ impl WatchPattern {
                 .unwrap_or_default(),
             None => {
                 let path = PathBuf::from(&self.pattern);
-                if path.exists() && !known.contains(&path) {
+                // A known path is not looked at: it can lead to a network share by now.
+                if !known.contains(&path) && path.exists() {
                     vec![path]
                 } else {
                     Vec::new()
@@ -906,8 +932,17 @@ pub async fn build_session(
         write_last_full_check(now);
     }
 
+    let on_share = loaded_configs
+        .iter()
+        .chain(&config.tera_files)
+        .chain(&resolved_watch_files)
+        .filter(|path| config_is_on_share(path))
+        .cloned()
+        .collect();
+
     Ok(HookEnvSession {
         v: ENV_STATE_VERSION,
+        on_share,
         dir: dirs::CWD.clone(),
         env_var_hash: get_mise_env_vars_hashed(),
         env: env
