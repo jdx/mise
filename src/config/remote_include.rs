@@ -132,13 +132,20 @@ fn charge(allowance: &AtomicU64, body: &str, parent: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Fails the command, where another problem with a fetch only skips the include.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the config includes of {parent} are larger than {} MiB together, the most mise reads in safe \
+     mode",
+    SAFE_MODE_TOTAL_LIMIT / 1024 / 1024
+)]
+struct IncludesTooLarge {
+    parent: String,
+}
+
 fn includes_too_large(parent: &Path) -> eyre::Report {
-    eyre!(
-        "the config includes of {} are larger than {} MiB together, the most mise reads in safe \
-         mode",
-        file::display_path(parent),
-        SAFE_MODE_TOTAL_LIMIT / 1024 / 1024
-    )
+    let parent = file::display_path(parent);
+    IncludesTooLarge { parent }.into()
 }
 
 /// An include that safe mode reads for project config. Reading it runs no code, takes no
@@ -233,7 +240,7 @@ impl SafeInclude {
                         }
                         Ok(Some(fragment))
                     }
-                    Err(err) if BodyTooLarge::is_cause_of(&err) => Err(includes_too_large(parent)),
+                    Err(err) if err.is::<IncludesTooLarge>() => Err(err),
                     // The deferred cleanup may not fetch, which is nothing to warn about.
                     Err(err) if mise_util::network::is_suspended() => {
                         debug!("safe mode skips the config include {reference}: {err:#}");
@@ -283,18 +290,26 @@ impl GitHubFile {
     /// Boxed, as every config load holds the future of [`load`], which would otherwise be
     /// too large for the stack.
     ///
-    /// Fails once the file is larger than `allowance`, which goes down by its size otherwise.
+    /// Fails with [`IncludesTooLarge`] once the file is larger than `allowance`, which goes
+    /// down by its size otherwise.
     fn fetch<'a>(
         &'a self,
         allowance: &'a AtomicU64,
+        parent: &'a Path,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send + 'a>> {
         Box::pin(async move {
             let limit = allowance.load(Ordering::Relaxed);
             let body = mise_util::untrusted_hosts::with_untrusted_url_scope(
                 crate::packslip::fetch_github_config(&self.repo, &self.commit, &self.path, limit),
             )
-            .await?;
-            allowance.store(limit.saturating_sub(body.len() as u64), Ordering::Relaxed);
+            .await
+            .map_err(|err| match BodyTooLarge::is_cause_of(&err) {
+                true => includes_too_large(parent),
+                false => err,
+            })?;
+            // The download was limited before it was decoded, which makes bytes that are not
+            // UTF-8 longer.
+            charge(allowance, &body, parent)?;
             Ok(body)
         })
     }
@@ -417,7 +432,7 @@ async fn load(
     // A body is only cached once it is known to load, so a bad edit upstream
     // can never replace a copy that works.
     let fetched = match github {
-        Some((source, allowance)) => match source.fetch(allowance).await {
+        Some((source, allowance)) => match source.fetch(allowance, parent).await {
             // Not the parser's message: it quotes the file, which only the operator's
             // token may be able to read, and the project's author may see this output.
             Ok(body) if check_fragment(&body, parent, reference).is_err() => Err(eyre!(
