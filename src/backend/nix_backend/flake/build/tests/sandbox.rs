@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 
-const MESSAGE: &str = "only the snapshot\n";
+pub(super) const MESSAGE: &str = "only the snapshot\n";
 
 pub(super) fn exercise_build(
     with_dependency: bool,
@@ -580,6 +580,17 @@ fn a_build_that_another_version_relocated_is_relocated_again_once() -> Result<()
     kept(without(&shell, || case.offline(local))?)?;
     kept(without(&shell, || case.online(local, miss))?)?;
     kept(without(&child("builds", "")?, || case.offline(local))?)?;
+    // Without a record, the new copy would only take up space.
+    let pins = case.data.path().join("nix-local-pins");
+    let pin = pins.read_dir()?.flatten().map(|entry| entry.path());
+    let pin = pin.filter(|path| path.extension().is_none());
+    let pin = pin.collect::<Vec<_>>().pop().unwrap();
+    let blocked = pin.with_extension("transform");
+    fs::create_dir_all(blocked.join("entry"))?;
+    let err = format!("{:#}", case.offline(local).unwrap_err());
+    assert!(err.contains(&format!("delete {}", pin.display())), "{err}");
+    assert_eq!(copies()?, before);
+    fs::remove_dir_all(blocked)?;
     // A damaged one, or one that no trusted key signed, is an error.
     let file = shell.join("bin/sh");
     let (contents, mode) = (fs::read(&file)?, fs::metadata(&file)?.permissions());
@@ -619,21 +630,9 @@ fn a_build_that_another_version_relocated_is_relocated_again_once() -> Result<()
     Ok(())
 }
 
-/// A build that uses the whole tree of a locked input, which only `cache` has.
-fn with_input(cache: &Cache) -> Result<Fixture> {
+/// Lock the input `data`, which has [MESSAGE] and is only in `cache`.
+pub(super) fn lock_input(project: &Path, cache: &Cache) -> Result<()> {
     use jdix_nix_build::SourceCache;
-    let project = tempfile::tempdir()?;
-    let flake = FLAKE
-        .replace(
-            "outputs = { self }:",
-            r#"inputs.data = { url = "github:example/data"; flake = false; };
-               outputs = { self, data }:"#,
-        )
-        .replace("src = self;", "src = data;")
-        .replace("PACKAGE_OUTPUTS", r#"[ "out" ]"#)
-        .replace("WITH_GO", "false")
-        .replace("WITH_DEPENDENCY", "false");
-    fs::write(project.path().join("flake.nix"), flake)?;
     let nar = nar_from_files([("message", MESSAGE.as_bytes(), false)])?;
     let hash = jdix_store::source::nar_hash(&nar);
     cache.store(&hash, &nar)?;
@@ -650,7 +649,25 @@ fn with_input(cache: &Cache) -> Result<Fixture> {
             "data": {"original": source, "locked": locked, "flake": false},
         },
     });
-    fs::write(project.path().join("flake.lock"), lock.to_string())?;
+    fs::write(project.join("flake.lock"), lock.to_string())?;
+    Ok(())
+}
+
+/// A build that uses the whole tree of a locked input, which only `cache` has.
+fn with_input(cache: &Cache) -> Result<Fixture> {
+    let project = tempfile::tempdir()?;
+    let flake = FLAKE
+        .replace(
+            "outputs = { self }:",
+            r#"inputs.data = { url = "github:example/data"; flake = false; };
+               outputs = { self, data }:"#,
+        )
+        .replace("src = self;", "src = data;")
+        .replace("PACKAGE_OUTPUTS", r#"[ "out" ]"#)
+        .replace("WITH_GO", "false")
+        .replace("WITH_DEPENDENCY", "false");
+    fs::write(project.path().join("flake.nix"), flake)?;
+    lock_input(project.path(), cache)?;
     let flake = LocalFlake::snapshot(&project.path().canonicalize()?, |_| true)?;
     let inputs = crate::backend::nix_backend::flake::inputs::fetch(&flake, cache, true)?;
     let pkg =
@@ -692,4 +709,94 @@ fn relocating_again_without_a_needed_input_keeps_the_earlier_build() -> Result<(
     fs::write(shell.path(), "damaged")?;
     assert!(case.offline(gone).is_err());
     Ok(())
+}
+
+/// jdix doesn't use an object of the cache that has another hash than its
+/// derivation pins, and goes on to build it instead.
+#[test]
+#[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
+fn an_original_with_another_hash_than_pinned_is_an_error() -> Result<()> {
+    for recipe in [
+        // Nothing can run this.
+        r#"builder = "/unused";"#,
+        // This one needs what the finished build never looked up.
+        r#"inherit stdenv;
+           builder = shell;
+           args = [ "-c" "exit 1" ];
+           other = derivation { inherit system; name = "other"; builder = "/unused"; };"#,
+    ] {
+        exercise_wrong_pin(recipe)?;
+    }
+    Ok(())
+}
+
+fn exercise_wrong_pin(recipe: &str) -> Result<()> {
+    let nar = nar_from_files([("message", MESSAGE.as_bytes(), false)])?;
+    let cached = jdix_store::source::nar_hash(&nar);
+    let pin = jdix_store::source::nar_hash(b"other");
+    let source = format!(
+        r#"src = derivation {{
+             inherit system;
+             name = "pinned";
+             {recipe}
+             outputHashMode = "recursive";
+             outputHash = "{pin}";
+           }};"#
+    );
+    let flake = FLAKE
+        .replace("src = self;", &source)
+        .replace("PACKAGE_OUTPUTS", r#"[ "out" ]"#)
+        .replace("WITH_GO", "false")
+        .replace("WITH_DEPENDENCY", "false");
+    let project = tempfile::tempdir()?;
+    fs::write(project.path().join("flake.nix"), flake)?;
+    let flake = LocalFlake::snapshot(&project.path().canonicalize()?, |_| true)?;
+    let pkg = flake.resolve_installable(
+        &flake.fetch(no_fetch)?,
+        "x86_64-linux",
+        Installable::Package("default"),
+    )?;
+    let mut case = Fixture::of((project, flake, pkg), false, None, false)?;
+    let mut drvs = case.pkg.closure.derivations.iter();
+    let (pinned, drv) = drvs.find(|(_, drv)| drv.json["name"] == "pinned").unwrap();
+    let pinned = pinned.clone();
+    let (_, files) = super::super::super::builder_fixture::inputs_with(
+        &case.pkg.closure,
+        Some((&drv.outputs["out"], nar, "")),
+    )?;
+    case.files = files;
+    // An older jdix did not compare the two, so it is as if they were the same.
+    let pin_as = |case: &mut Fixture, hash: &str| {
+        let drv = case.pkg.closure.derivations.get_mut(&pinned).unwrap();
+        drv.json["env"]["outputHash"] = hash.into();
+        drv.json["outputs"]["out"]["hash"] = hash.into();
+    };
+    pin_as(&mut case, &cached);
+    let path = case.build(case.local(None))?;
+    relocated_before(case.data.path(), &path, None)?;
+    pin_as(&mut case, &pin);
+    let work = walkdir::WalkDir::new(case.root.path().join("runtime/local"));
+    let shell = work
+        .into_iter()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("-local-shell")
+        })
+        .unwrap();
+    let refused = || -> Result<()> {
+        for result in [
+            case.offline(case.local(None)),
+            case.online(case.local(None), miss),
+        ] {
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("hash mismatch"), "{err}");
+        }
+        Ok(())
+    };
+    refused()?;
+    // A missing file doesn't hide it.
+    without(shell.path(), refused)?
 }

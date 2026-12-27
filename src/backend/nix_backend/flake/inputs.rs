@@ -1,7 +1,7 @@
 use super::super::install;
 use super::cache::Cache;
 use eyre::{Result, WrapErr};
-use jdix_nix_build::{FetchedSources, FlakeClosure, LocalFlake, Request};
+use jdix_nix_build::{BuildError, FetchedSources, FlakeClosure, LocalFlake, Request};
 use jdix_store::{derivation::FixedHash, identity};
 use std::io::{self, Read};
 
@@ -94,15 +94,34 @@ fn uses_input(lock: &str, closure: &FlakeClosure) -> Result<bool> {
         }))
 }
 
+/// An input that is not cached, in offline mode.
+#[derive(Debug, thiserror::Error)]
+#[error("missing locked flake input in offline mode")]
+struct Missing;
+
+/// Whether `err`, from [for_plan], says that an input could not be had: it isn't
+/// cached, and mise is offline or got no answer. Nothing was received that could
+/// be wrong.
+pub(super) fn is_missing(err: &eyre::Report) -> bool {
+    err.chain()
+        .any(|cause| match cause.downcast_ref::<BuildError>() {
+            Some(BuildError::Fetch { source, .. }) => {
+                source
+                    .get_ref()
+                    .is_some_and(|source| source.is::<Missing>())
+                    || super::super::hosted::is_outage(source)
+            }
+            _ => false,
+        })
+}
+
 fn transport(offline: bool) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
     // A warm cache needs no client. Keep Git independent of ambient proxies.
     let mut archives = None;
     let mut git = None;
     move |request| {
         if offline {
-            return Err(io::Error::other(
-                "missing locked flake input in offline mode",
-            ));
+            return Err(io::Error::other(Missing));
         }
         if request.headers.is_empty() && request.body.is_none() {
             let (origin, key) = archive_location(request.url)?;
@@ -304,6 +323,27 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_an_input_that_nobody_sent_is_missing() {
+        use super::super::super::install::HttpStatus;
+        let status = |code: u16| {
+            let code = reqwest::StatusCode::from_u16(code).unwrap();
+            io::Error::other(HttpStatus(code))
+        };
+        for (source, missing) in [
+            (io::Error::other(Missing), true),
+            (status(503), true),
+            (status(302), false),
+            (io::Error::other("certificate"), false),
+            (io::ErrorKind::InvalidData.into(), false),
+        ] {
+            let url = "https://github.com/example/data".into();
+            let err = BuildError::Fetch { url, source };
+            assert_eq!(is_missing(&eyre::Report::from(err)), missing);
+        }
+        assert!(!is_missing(&eyre::eyre!("missing")));
     }
 
     #[test]

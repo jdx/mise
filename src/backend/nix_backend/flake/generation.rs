@@ -224,6 +224,20 @@ impl Entry {
         self.pin.with_file_name(name)
     }
 
+    /// What refers to the finished build. Without it, the next one starts anew.
+    pub(super) fn pin(&self) -> &Path {
+        &self.pin
+    }
+
+    /// Whether the pin of the retained build may name the prefix `id`, also
+    /// after publishing it failed.
+    pub(super) fn may_retain(&self, id: &str) -> bool {
+        match self.retained_build() {
+            Ok(build) => build.is_some_and(|build| build.id == id),
+            Err(_) => true,
+        }
+    }
+
     /// Beside the pin of the retained build, which older versions of mise read
     /// and would refuse with anything more in it: the digest in that pin and
     /// the version that made the tree. Without a match, an older mise has
@@ -470,6 +484,9 @@ mod tests {
             ..build(Some("AAAAAAAAAAAAAAAAA"))
         };
         assert_eq!(entry.retained_build()?, Some(unknown));
+        // One that failed to be published may be in use nevertheless.
+        assert!(entry.may_retain(&"a".repeat(roots::ID_LEN)));
+        assert!(!entry.may_retain(&"b".repeat(roots::ID_LEN)));
         let long = "a".repeat(NAME_MAX + 1);
         for alias in ["", ".", "..", "../other", &long] {
             assert!(entry.publish_retained_build(&build(Some(alias))).is_err());
