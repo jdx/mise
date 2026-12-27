@@ -1508,9 +1508,10 @@ pub async fn generate(
             };
             // The pinned nixpkgs can have another version on that platform by now. The old
             // record names its own nixpkgs, so it still installs the version of the entry.
+            // One from the hosted catalog does not, and needs the version to be there.
             if resolution.7 == LockResolutionStatus::Unsupported
                 && let Some(old) = &previous_info
-                && tv.backend()?.get_type() == BackendType::Nix
+                && (old.nix_record.as_deref()).is_some_and(|r| r.starts_with("nixpkgs-v1-"))
             {
                 resolution.4 = Ok(old.clone());
                 resolution.7 = LockResolutionStatus::Optional;
