@@ -681,6 +681,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                               |
 | Unfree, broken, or uncached `nix:` package    | Use another [backend](/dev-tools/backends/), or allow an [unfree package](#unfree-packages) in a flake. `nix:` tools are cache-only.            |
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                           |
+| Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.   |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 2 GiB of memory).                                            |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.          |
 | Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online. |

@@ -317,6 +317,11 @@ impl Backend for NixBackend {
             self.is_install_path_healthy(&tv.install_path()),
             "the Nix installation for {tv} disappeared before completion"
         );
+        // This also runs when a tool named by the user is already installed.
+        // The programs work without the links, except those that need them.
+        if let Err(err) = install::complete_slot(&tv.install_path()) {
+            debug!("cannot complete the Nix installation for {tv}: {err:#}");
+        }
         Ok(())
     }
 
