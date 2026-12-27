@@ -19,6 +19,11 @@
 //! sees that directory's config, tools and lockfiles as a run there would. The
 //! child gets the `[upgrade_prs]` table the parent read, not a closer one.
 //!
+//! With `extends`, the table is a shared file's with the project's on top, which
+//! the parent works out once. A shared group stands for what the repositories
+//! that share it have in common, so one that names a directory or a package
+//! manager this project lacks is left out instead of failing.
+//!
 //! Without groups, mise makes its own: one for the tools and one for each
 //! provider the project has files for. They wait [`RELEASE_AGE`], give each
 //! breaking package update its own pull request, and pin nothing.
@@ -39,6 +44,7 @@ use super::deps::upgrade::group::{Package, Request, Selection};
 use super::upgrade_pr::Outcome;
 use crate::args::ToolArg;
 use crate::config::config_file::config_root::spelled_project;
+use crate::config::shared_upgrade_prs::{self, SharedSource};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::toolset::{ConfigScope, ToolsetBuilder};
@@ -59,6 +65,12 @@ pub(super) struct Declared {
     /// for.
     #[serde(default)]
     default_age: bool,
+    /// Whether groups were declared, also when none of them is left here.
+    #[serde(default)]
+    declares_groups: bool,
+    /// The file `extends` named, whose groups are in `config` too.
+    #[serde(default)]
+    shared: Option<SharedSource>,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
@@ -78,12 +90,118 @@ impl Declared {
             config: Default::default(),
             built_in: false,
             default_age: false,
+            declares_groups: false,
+            shared: None,
             inherited: false,
         })
     }
 
     pub(super) fn has_groups(&self) -> bool {
-        !self.config.groups.is_empty()
+        self.declares_groups || !self.config.groups.is_empty()
+    }
+
+    /// Puts the table on top of the shared one `extends` names, if it names one.
+    async fn extend(&mut self) -> Result<()> {
+        let Some(extends) = &self.config.extends else {
+            return Ok(());
+        };
+        Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
+        let (source, shared) = shared_upgrade_prs::fetch(extends).await?;
+        info!(
+            "[upgrade_prs] extends {} at {}",
+            source.extends, source.commit
+        );
+        let own = std::mem::take(&mut self.config);
+        self.config = own.extending(&shared)?;
+        for (name, group) in &own.groups {
+            if shared.has_group(name) || !group.tools.is_empty() || !group.providers.is_empty() {
+                continue;
+            }
+            // It changes a shared group that is gone or was never there.
+            if group.enabled == Some(false) {
+                warn!(
+                    "[upgrade_prs.groups.{name}] turns off a group that {} does not have",
+                    source.extends
+                );
+                continue;
+            }
+            bail!(
+                "[upgrade_prs.groups.{name}] takes no tools or packages, and {} has no group of that name to change",
+                source.extends
+            );
+        }
+        self.shared = Some(source);
+        // Asked before any group is left out: a file whose groups are all left
+        // out here is not one without groups, which means mise's own.
+        self.declares_groups = !self.config.groups.is_empty();
+        let mut found: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        let root = canonical(&self.root);
+        let mut absent = vec![];
+        for (name, group) in &mut self.config.groups {
+            if !shared.has_group(name) || group.enabled == Some(false) {
+                continue;
+            }
+            let dir = canonical(&root.join(group.dir.as_deref().unwrap_or(".")));
+            if !dir.is_dir() {
+                // A directory the project names itself is a mistake its group
+                // reports.
+                if own.writes(name, "dir") {
+                    continue;
+                }
+                info!(
+                    "leaving out the shared group {name}: there is no {} directory here",
+                    group.dir.as_deref().unwrap_or_default()
+                );
+                absent.push(name.clone());
+                continue;
+            }
+            let mut lacks = vec![];
+            for provider in group.providers.keys() {
+                // Only a run there reads the providers another directory declares.
+                let known = dir == root || deps_upgrade::group::is_built_in(provider);
+                if own.writes(name, provider) || !known {
+                    continue;
+                }
+                if !found.contains_key(&dir) {
+                    let here = deps_upgrade::group::found(&dir).await?;
+                    let here = here.into_iter().map(|found| found.provider).collect();
+                    found.insert(dir.clone(), here);
+                }
+                if !found[&dir].contains(provider) {
+                    lacks.push(provider.clone());
+                }
+            }
+            if lacks.is_empty() {
+                continue;
+            }
+            debug!(
+                "the shared group {name} has nothing here for {}",
+                lacks.join(", ")
+            );
+            for provider in &lacks {
+                group.providers.shift_remove(provider);
+            }
+            if group.tools.is_empty() && group.providers.is_empty() {
+                info!(
+                    "leaving out the shared group {name}: this project has no files for {}",
+                    lacks.join(", ")
+                );
+                absent.push(name.clone());
+                continue;
+            }
+            // These name packages of a provider the group no longer takes, which
+            // is a mistake only in a group the project wrote.
+            let takes =
+                |names: &[&str]| names.iter().any(|name| group.providers.contains_key(*name));
+            if !takes(&["github-actions", "docker"]) && !own.writes(name, "exclude_packages") {
+                group.exclude_packages.clear();
+            }
+            if !group.providers.contains_key("cargo") && !own.writes(name, "source_urls") {
+                group.source_urls.clear();
+            }
+        }
+        self.config.groups.retain(|name, _| !absent.contains(name));
+        Ok(())
     }
 
     /// Without groups in the table, or without the table, gives the project
@@ -176,10 +294,11 @@ impl Declared {
     }
 }
 
-/// The closest project config's `[upgrade_prs]`, if any has one. Groups are
-/// a repository's pull requests, so global config has none.
-pub(super) fn declared(config: &Config) -> Option<Declared> {
-    config.config_files.values().find_map(|cf| {
+/// The closest project config's `[upgrade_prs]`, if any has one, on top of the
+/// shared one it extends. Groups are a repository's pull requests, so global
+/// config has none.
+pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
+    let closest = config.config_files.values().find_map(|cf| {
         let path = cf.get_path();
         let table = cf.upgrade_prs_config()?;
         if crate::config::is_global_config(path) {
@@ -193,10 +312,19 @@ pub(super) fn declared(config: &Config) -> Option<Declared> {
             root: spelled_project(path),
             built_in: false,
             default_age: false,
+            declares_groups: !table.groups.is_empty(),
+            shared: None,
             config: table,
             inherited: false,
         })
-    })
+    });
+    let Some(mut declared) = closest else {
+        return Ok(None);
+    };
+    Box::pin(declared.extend()).await?;
+    let groups = &mut declared.config.groups;
+    groups.retain(|_, group| group.enabled != Some(false));
+    Ok(Some(declared))
 }
 
 /// The `[upgrade_prs]` a parent run handed to this one with `--upgrade-prs-json`.
@@ -733,6 +861,24 @@ struct Report {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills: bool,
     packages: Vec<Package>,
+    /// The group's settings, with the ones `[upgrade_prs]` sets for every group.
+    settings: UpgradePrGroup,
+    /// The shared file that `extends` names, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<SharedSource>,
+}
+
+/// `group` as it applies: each setting it leaves to the top of the table is
+/// filled in from there.
+fn effective(config: &UpgradePrsConfig, group: &UpgradePrGroup) -> UpgradePrGroup {
+    let age = group.minimum_release_age.clone();
+    UpgradePrGroup {
+        minimum_release_age: age.or_else(|| config.minimum_release_age.clone()),
+        commit_message: Some(config.commit_message(group).to_string()),
+        automerge: Some(config.automerge(group)),
+        automerge_breaking: Some(config.automerge_breaking(group)),
+        ..group.clone()
+    }
 }
 
 /// What every group at this directory shares.
@@ -762,6 +908,7 @@ struct Context<'a> {
     /// Whether the groups are mise's own, which leave actions and images that
     /// name a tag on a tag: pinning them is for the project to choose.
     built_in: bool,
+    shared: Option<&'a SharedSource>,
 }
 
 impl Context<'_> {
@@ -839,6 +986,8 @@ async fn run_groups(
         mut config,
         built_in,
         default_age,
+        declares_groups,
+        shared,
         inherited,
     } = declared
         // A rebase goes by the branch, so it can be for any group.
@@ -857,6 +1006,9 @@ async fn run_groups(
                 "[upgrade_prs.groups.{name}]: {branch:?} is not a branch name git takes; rename the group or change upgrade_prs.branch_prefix"
             );
         }
+    }
+    if config.groups.is_empty() {
+        info!("no [upgrade_prs] group has anything to update in this project");
     }
     let mut selected = match request {
         Some(request) => vec![owning_group(&config, &request.branch)?],
@@ -955,6 +1107,7 @@ async fn run_groups(
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
         built_in,
+        shared: shared.as_ref(),
     };
     let claims = if here
         .iter()
@@ -1028,8 +1181,15 @@ async fn run_groups(
         } else {
             run_child(
                 &args,
-                &root,
-                (&config, built_in, default_age),
+                Declared {
+                    root: root.clone(),
+                    config: config.clone(),
+                    built_in,
+                    default_age,
+                    declares_groups,
+                    shared: shared.clone(),
+                    inherited: true,
+                },
                 name,
                 &dir,
                 delegated,
@@ -1288,6 +1448,8 @@ async fn run_group(
                 tools: job.tools,
                 skills: job.skills,
                 packages: job.packages,
+                settings: effective(ctx.config, group),
+                shared: ctx.shared.cloned(),
             })
             .collect());
     }
@@ -1690,8 +1852,7 @@ impl Drop for GroupReleaseAge {
 /// directory's config as a run there would, but keeps this run's groups.
 fn run_child(
     args: &Args,
-    root: &Path,
-    (config, built_in, default_age): (&UpgradePrsConfig, bool, bool),
+    declared: Declared,
     name: &str,
     dir: &Path,
     delegated: &std::cell::Cell<bool>,
@@ -1726,13 +1887,7 @@ fn run_child(
             ours.display()
         );
     }
-    let table = serde_json::to_string(&Declared {
-        root: root.to_path_buf(),
-        config: config.clone(),
-        built_in,
-        default_age,
-        inherited: true,
-    })?;
+    let table = serde_json::to_string(&declared)?;
     let mut cmd = Command::new(&*crate::env::MISE_BIN);
     cmd.arg("--cd")
         .arg(dir)

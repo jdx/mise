@@ -128,6 +128,12 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
     Ok(found)
 }
 
+/// Whether `provider` is one of mise's own, which [`found`] knows in any
+/// directory, and not one that the config of a directory declares.
+pub(in crate::cli) fn is_built_in(provider: &str) -> bool {
+    custom::is_built_in(provider)
+}
+
 /// What the project's Cargo calls its version, when it is one that cannot
 /// resolve with a release age. None also when it does not run, which the
 /// update itself reports.

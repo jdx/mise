@@ -217,7 +217,8 @@ you supply in your own repository.
 
 If you want to review updates on different schedules or isolate a provider, [define groups and release
 age rules](/dev-tools/update-groups.html). Custom groups replace the built-in
-groups. Preview the plan again after changing them.
+groups. Preview the plan again after changing them. If many repositories use the
+same groups, [share them in one file](/dev-tools/update-groups.html#extends).
 
 Once you've reviewed an update, [configure automation](/dev-tools/update-automation.html)
 to set commit messages, handle follow-up fixes or merge eligible updates.

@@ -55,6 +55,7 @@ pub(crate) use remote_include::{
 };
 pub mod schema;
 pub mod settings;
+pub mod shared_upgrade_prs;
 mod tasks;
 mod tracked_configs;
 pub mod tracked_needs;

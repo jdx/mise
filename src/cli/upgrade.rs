@@ -710,7 +710,7 @@ impl Upgrade {
         if self.pr {
             let declared = match self.upgrade_prs_json.take() {
                 Some(json) => Some(super::upgrade_groups::inherited(&json)?),
-                None => super::upgrade_groups::declared(&*Config::get().await?),
+                None => super::upgrade_groups::declared(&*Config::get().await?).await?,
             };
             // Without groups, a run that says what to upgrade opens one pull
             // request with that. A bare one gets mise's own groups.

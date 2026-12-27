@@ -108,7 +108,7 @@ impl GithubAction {
     pub(super) async fn run(self) -> eyre::Result<()> {
         let output = if self.upgrade_pr {
             let config = Config::get().await?;
-            let declared = upgrade_groups::declared(&config);
+            let declared = upgrade_groups::declared(&config).await?;
             let prefix = declared.as_ref().map(|d| d.branch_prefix());
             let has_groups = declared.as_ref().is_some_and(|d| d.has_groups());
             self.generate_upgrade_pr(prefix, has_groups)?

@@ -85,10 +85,127 @@ version, regenerate and commit it:
 mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 ```
 
+### Share groups across repositories {#extends}
+
+To keep one set of rules for many repositories, put them in a file of their own
+and name it with `extends`:
+
+```toml [upgrade-prs.toml in myorg/shared]
+[upgrade_prs]
+minimum_release_age = "7d"
+automerge = true
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.docs]
+dir = "docs"
+npm = ["*"]
+bump = true
+breaking = "separate"
+```
+
+```toml [mise.toml of each repository]
+[settings]
+experimental = true
+
+[upgrade_prs]
+extends = "git::https://github.com/myorg/shared.git//upgrade-prs.toml"
+
+# Changes one key of the shared group and keeps the rest.
+[upgrade_prs.groups.tools]
+exclude_tools = ["terraform"]
+
+# A group of this repository, matched before the shared ones.
+[upgrade_prs.groups.terraform]
+tools = ["terraform"]
+automerge = false
+
+# Leaves out a shared group.
+[upgrade_prs.groups.docs]
+enabled = false
+```
+
+Check the result with `mise upgrade --pr --dry-run --json`. Each pull request
+has the group's `settings` after everything is merged, and `shared` has the file
+and the commit it was read at.
+
+#### How the two files merge
+
+- A top-level key in the repository replaces the shared one.
+- Groups that only the repository has come first, in the order written. The
+  shared groups follow in their own order. Matching goes by that order, so a
+  repository's group takes its packages before a shared catch-all does.
+- A group both files have stays in its shared place. Each key the repository
+  sets replaces the shared one, and lists are replaced, not added to.
+- A key in a group beats a top-level key, in whichever file each is. The
+  exception is a top-level `automerge = false` or `automerge_breaking = false`
+  in the repository: it also applies to the shared groups, unless the repository
+  sets the key in the group again.
+- `enabled = false` leaves a group out. What it would take goes to a later group.
+- A shared group can name things that only some repositories have. mise leaves
+  out a shared group whose `dir` does not exist, and a provider the project has
+  no files for (a manifest and a lockfile for a package manager). `cargo = ["*"]`
+  in the shared file is then no error in a repository without Rust. A `dir` or
+  provider that the repository's own file sets still has to exist.
+- A repository's group that takes nothing and has no shared group to change is an
+  error, so a renamed shared group does not go unnoticed.
+- A shared file without groups sets its keys for mise's built-in groups.
+
+#### What a shared file can do
+
+The file holds one `[upgrade_prs]` table. Any other key, such as `[tools]`,
+`[env]`, `[hooks]` or `[tasks]`, is an error, and so is an `extends` of its own.
+`verify` can only name a task, which the repository has to define itself. The
+`commit_message` template cannot run commands or read the environment.
+
+It does decide what merges without review and how long releases wait. Whoever can
+change the file can change that in every repository that extends it, so protect
+its branch as you protect theirs.
+
+#### Follow a branch or pin a commit
+
+| `extends` ends in  | mise reads                                                       |
+| ------------------ | ---------------------------------------------------------------- |
+| `.toml`            | The newest commit of the default branch, on each run             |
+| `.toml?ref=<name>` | The newest commit of that branch, or the tag, on each run        |
+| `.toml?ref=<sha>`  | That commit. mise does not open pull requests to move it for you |
+
+Follow a branch when the same people maintain both repositories: one change
+then reaches all of them. Pin a full commit SHA when someone else maintains the
+file. [Paranoid mode](/paranoid.html#remote-includes) (the `config` category)
+accepts only a commit SHA. [Safe mode](/security.html#safe-mode) accepts only a
+`git::https://github.com/…` URL with one.
+
+mise reads the file only for `mise upgrade --pr` and
+`mise generate github-action --upgrade-pr`, and only in a
+[trusted](/cli/trust.html) project. It keeps no copy. If the file cannot be read
+or is not valid, or mise is offline, the command fails before it updates
+anything. It does not fall back to an earlier version or to the built-in groups.
+
+#### Private repositories
+
+- A `git::https://github.com/…` file is read over GitHub's API with
+  [the GitHub token mise uses](/dev-tools/github-tokens.html). In the generated
+  workflow that is the token that opens the pull requests. For a private shared
+  repository, give that token read access to its contents too. The workflow's
+  own `GITHUB_TOKEN` reads only its own repository and public ones. Without a
+  token that can read the file, the run fails and names the token it tried.
+- mise clones any other `git::https://…` or `git::ssh://…` URL with git, which
+  uses the credentials you have set up for that host. mise sends no token to it.
+- `http://` URLs and URLs with a login in them are errors.
+
 ### Top-level `[upgrade_prs]` keys
 
 | Key                   | Type     | Default                                         | What it does                                                                                                                            |
 | --------------------- | -------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `extends`             | string   |                                                 | A [shared file](#extends) to take groups and settings from: a `git::` URL of a `.toml` file, with an optional `?ref=`                   |
 | `minimum_release_age` | string   |                                                 | Minimum release age (such as `"7d"`) or cutoff date for every group that does not set its own                                           |
 | `branch_prefix`       | string   | `"mise/upgrade-"`                               | Prefix for every group's branch name; the group name follows it                                                                         |
 | `commit_message`      | string   | <code v-pre>"chore(deps): {{ summary }}"</code> | [Tera](/templates.html) template for each group's commit subject and PR title                                                           |
@@ -104,6 +221,7 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 
 | Key                   | What it does                                                                                                                                                                                                  |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`             | `false` leaves the group out, such as one from a [shared file](#extends); what it would take goes to a later group                                                                                            |
 | `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                      |
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                             |
 | `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, or a custom `[deps.<name>.upgrade]` provider                               |
@@ -144,7 +262,8 @@ Groups are matched in the order they appear in `mise.toml`:
   directories, each skill moves in one pull request only.
 - The closest project config file with an `[upgrade_prs]` table is used,
   including for a group's `dir`, even when that subdirectory has a table of its
-  own. Global config cannot declare groups.
+  own. Global config cannot declare groups. With [`extends`](#extends), the
+  shared groups match after the ones that file adds.
 - If a group fails, mise reports the error, runs the remaining groups, and
   exits non-zero at the end.
 

@@ -7,6 +7,7 @@ Type: `table`, experimental
 
 groups that split `mise upgrade --pr` into one pull request each.
 
+- `upgrade_prs.extends` (`string`): a shared file to take `[upgrade_prs]` from, which this table adds to and overrides: a `git::` URL of a TOML file that holds only `[upgrade_prs]`, such as "git::https://github.com/org/shared.git//upgrade-prs.toml", with `?ref=` for a branch, a tag or a commit other than the default branch. A group here comes before the shared ones, or changes the keys it sets in the shared group of its name.
 - `upgrade_prs.minimum_release_age` (`string`): only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own.
 - `upgrade_prs.branch_prefix` (`string`): what each group's branch name starts with; the group's name follows it. Default: `"mise/upgrade-"`.
 - `upgrade_prs.commit_message` (`string`): the first line of each group's commit message, which is also its pull request's title: a Tera template with `summary` (what mise changed, starting in lowercase, such as "update node to 26.15.0"), `group` (the group's name) and `breaking` (true in a breaking update's own pull request). Default: `"chore(deps): {{ summary }}"`.
@@ -15,6 +16,7 @@ groups that split `mise upgrade --pr` into one pull request each.
 - `upgrade_prs.automerge_breaking` (`boolean`): also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review. Default: `false`.
 - `upgrade_prs.groups` (`table`): the groups, each opening its own pull request on the branch named after it.
 - `upgrade_prs.groups.<key>` (`table`): one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a `[deps.<name>.upgrade]` provider) and lists globs of the package names it takes.
+- `upgrade_prs.groups.<key>.enabled` (`boolean`): false leaves the group out, such as one a shared file declares; what it would take goes to a later group.
 - `upgrade_prs.groups.<key>.tools` (`string[]`): globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement.
 - `upgrade_prs.groups.<key>.exclude_tools` (`string[]`): globs of tools this group leaves to a later group.
 - `upgrade_prs.groups.<key>.bump` (`boolean`): upgrade past the configured ranges and write the new versions, as `mise upgrade --bump` and `mise deps upgrade --bump` do. Default: `false`.
