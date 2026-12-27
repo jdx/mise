@@ -109,7 +109,7 @@ Use the table to translate individual rules. mise reads the policy from
 | `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                                                     |
 | `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as <code v-pre>"chore(deps): {{ summary }}"</code> (the default)                                                       |
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                                  |
-| `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; a split-off breaking update is never merged automatically        |
+| `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; `automerge_breaking = true` includes split-off breaking updates  |
 | The rebase checkbox                      | The [rebase box](/dev-tools/update-automation.html#rebase-a-pull-request) mise comments on each pull request                                  |
 | `rebaseWhen: "conflicted"`               | The generated workflow [redoes pull requests with merge conflicts](/dev-tools/update-automation.html#merge-conflicts) after each push         |
 | Closing a pull request to ignore it      | Closing it: [no run opens another](/dev-tools/upgrade-prs.html#closed-pull-requests) until something in it has a newer version                |

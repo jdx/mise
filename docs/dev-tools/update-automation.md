@@ -23,8 +23,9 @@ Prerequisites and safeguards:
   mergeable, so mise merges that pull request directly. If branch protection
   requires no status checks, that happens immediately; make your CI checks
   required so pull requests wait for them.
-- A breaking update split off by `breaking = "separate"` never has auto-merge
-  enabled.
+- A breaking update split off by `breaking = "separate"` waits for review. Set
+  `automerge_breaking = true` next to `automerge = true`, under `[upgrade_prs]`
+  or on a group, to merge those once their required checks pass too.
 - [Fixup commits](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request) count as commits besides
   mise's, so a run that keeps them turns auto-merge off until a new update
   replaces them.
