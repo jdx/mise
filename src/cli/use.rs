@@ -5,7 +5,7 @@ use std::{
 
 use console::{Term, style};
 use eyre::{Report, Result, WrapErr, bail, eyre};
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use jiff::Timestamp;
 
@@ -19,6 +19,7 @@ use crate::config::{
 use crate::errors::{Error, split_install_result};
 use crate::file::display_path;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
+use crate::lockfile::generate::ChangedDuringInstall;
 use crate::toolset::{
     ConfigScope, InstallOptions, ResolveOptions, ToolRequest, ToolRequestSet, ToolSource,
     ToolVersion, ToolVersionOptions, ToolsetBuilder, apply_config_options_to_runtime_arg,
@@ -505,7 +506,12 @@ impl Use {
                 .map(|tvr| &tvr.ba().short)
                 .collect();
 
-            for (ba, tvl) in &versions.iter().chunk_by(|tv| tv.ba()) {
+            // `mise use a@1 b@1 a@2` saves both versions of `a`.
+            let mut by_tool: IndexMap<_, Vec<_>> = IndexMap::new();
+            for tv in &versions {
+                by_tool.entry(tv.ba()).or_default().push(tv);
+            }
+            for (ba, tvl) in by_tool {
                 let versions: Vec<_> = tvl
                     .into_iter()
                     .map(|tv| {
@@ -597,10 +603,11 @@ impl Use {
 
     /// Of the `installed` versions, those of tools that installed completely. The config keeps
     /// the entry it has for a tool with a version that failed, and nothing is saved after an
-    /// interrupt.
+    /// interrupt, or when something else edited the config meanwhile.
     fn versions_to_save(&self, installed: Vec<ToolVersion>, err: &Report) -> Vec<ToolVersion> {
         let Some(Error::InstallFailed {
             failed_installations,
+            failed_tools,
             ..
         }) = err.downcast_ref::<Error>()
         else {
@@ -608,17 +615,13 @@ impl Use {
         };
         if failed_installations
             .iter()
-            .any(|(_, err)| Error::is_sigint(err))
+            .any(|(_, err)| Error::is_sigint(err) || err.is::<ChangedDuringInstall>())
         {
             return vec![];
         }
         installed
             .into_iter()
-            .filter(|tv| {
-                !failed_installations
-                    .iter()
-                    .any(|(request, _)| request.ba().short == tv.ba().short)
-            })
+            .filter(|tv| !failed_tools.contains(&tv.ba().short))
             .collect()
     }
 

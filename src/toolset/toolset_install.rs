@@ -712,8 +712,14 @@ impl Toolset {
             Ok(requested_installations())
         } else {
             crate::lockfile::generate::record_install_failure();
+            let failed_tools = all_failed
+                .iter()
+                .filter(|(tr, _)| !private_dependency_keys.contains(&graph_key(tr)))
+                .map(|(tr, _)| tr.ba().short.clone())
+                .collect();
             Err(Error::InstallFailed {
                 successful_installations: requested_installations(),
+                failed_tools,
                 failed_installations: all_failed,
             }
             .into())
