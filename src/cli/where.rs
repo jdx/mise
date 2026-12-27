@@ -66,7 +66,9 @@ impl Where {
         let latest = self.tool.clone().with_version("latest");
         let configured = sole_configured(ts.versions.keys().map(|ba| ba.as_ref()), &self.tool);
         if !matches!(configured, Ok(None)) {
-            if let Some(dir) = local_install_dir(&config, &latest).await? {
+            if !is_relative(&config, &latest).await
+                && let Some(dir) = local_install_dir(&config, &latest).await?
+            {
                 miseprintln!("{}", dir.to_string_lossy());
                 return Ok(());
             }
@@ -116,10 +118,7 @@ async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
         Ok(Some(configured)) if configured.ba == tool.ba => Ok(None),
         other => other,
     };
-    // A version relative to the releases, such as `sub-1:latest`, means nothing by what
-    // is installed: a link an earlier install left for it may name an old release.
-    let relative = matches!(tool.tvr, Some(ToolRequest::Sub { .. }));
-    if !relative && !matches!(other, Ok(None)) {
+    if !matches!(other, Ok(None)) && !is_relative(config, &tool).await {
         for tool in std::iter::once(&tool).chain(other.iter().flatten()) {
             if let Some(dir) = local_install_dir(config, tool).await? {
                 miseprintln!("{}", dir.to_string_lossy());
@@ -143,6 +142,25 @@ async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
         return Ok(());
     }
     Err(not_installed(&named?))
+}
+
+/// Whether `tool` names a version relative to the releases, such as `sub-1:latest` or a
+/// version alias of it. What is installed cannot answer that: a link an earlier install
+/// left for it may name an old release.
+async fn is_relative(config: &Arc<Config>, tool: &ToolArg) -> bool {
+    let Some(request) = &tool.tvr else {
+        return false;
+    };
+    if matches!(request, ToolRequest::Sub { .. }) {
+        return true;
+    }
+    let Ok(backend) = request.backend() else {
+        return false;
+    };
+    config
+        .resolve_alias(&backend, &request.version())
+        .await
+        .is_ok_and(|version| version.starts_with("sub-") && version.contains(':'))
 }
 
 /// Where the version `tool` names is installed, going by what is on disk: with two

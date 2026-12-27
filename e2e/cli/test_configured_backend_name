@@ -94,6 +94,20 @@ assert_fail_contains "mise where $full@1.0.0" "matches several configured tools:
 mise install "$full@sub-1:latest"
 assert_contains "mise where $full@sub-1:latest" "/vfox-jdx-vfox-tiny/2."
 
+# A link left from when `sub-1:latest`, or an alias of it, meant an older release is
+# not followed.
+cat >>mise.toml <<'TOML'
+
+[tool_alias."vfox:jdx/vfox-tiny".versions]
+previous = "sub-1:latest"
+TOML
+mise install "$full@1.0.0"
+for link in sub-1-latest previous; do
+  ln -sfn ./1.0.0 "$MISE_DATA_DIR/installs/vfox-jdx-vfox-tiny/$link"
+done
+assert_contains "mise where $full@sub-1:latest" "/vfox-jdx-vfox-tiny/2."
+assert_contains "mise where $full@previous" "/vfox-jdx-vfox-tiny/2."
+
 # A tool that nothing configures is not reported as up to date.
 for cmd in outdated upgrade; do
   assert_contains "mise $cmd dummy 2>&1" "dummy is not configured here"
