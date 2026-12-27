@@ -1763,6 +1763,41 @@ pub struct RepoDir {
     pub private: bool,
 }
 
+/// The files of the skill in the directory `path` (empty for the root) of
+/// `repo` at `commit`, from mise-versions. `None` where it is not the source for
+/// this repository's files or serves no such skill, which is then read with
+/// [`list_repo_dir`]. The files are not to be used unchecked: see
+/// [`crate::versions_host::github_skill`].
+pub async fn mirrored_skill(
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    path: &str,
+) -> Result<Option<Vec<crate::versions_host::GithubSkillFile>>> {
+    // mise-versions takes SHA-1 commits only
+    if commit.len() != 40 || !is_full_commit_sha(commit) || !mirrors_github_metadata(api_url, repo)
+    {
+        return Ok(None);
+    }
+    // A `url_replacements` rule for the listing or the files makes that the
+    // source.
+    let dir = url_path(path);
+    let skill_md = match path {
+        "" => "SKILL.md".to_string(),
+        _ => format!("{dir}/SKILL.md"),
+    };
+    if [
+        format!("{api_url}/repos/{repo}/contents/{dir}?ref={commit}"),
+        format!("https://raw.githubusercontent.com/{repo}/{commit}/{skill_md}"),
+    ]
+    .iter()
+    .any(|url| crate::versions_host::github_api_url_is_replaced(url))
+    {
+        return Ok(None);
+    }
+    crate::versions_host::github_skill(repo, commit, path).await
+}
+
 /// List `path` in `repo` at `commit`, a full commit SHA; an empty `path` is
 /// the repository's root. From mise-versions
 /// whenever it applies; the files themselves are on raw.githubusercontent.com.
