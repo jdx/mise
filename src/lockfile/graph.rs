@@ -443,7 +443,8 @@ fn kept_by_another(lockfile: &Path, candidate: &Path) -> bool {
         .filter(|layout| layout_root(lockfile, layout) == candidate)
         .filter_map(|layout| dir.join(layout).parent().map(|other| other.join(name)))
         .any(|other| {
-            super::lockfile_exists(&other) && other.is_file() && sidecar_root(&other) == candidate
+            // One that safe mode does not look at may keep them there.
+            skip_config_on_share(&other) || other.is_file() && sidecar_root(&other) == candidate
         })
 }
 
@@ -690,6 +691,9 @@ pub(super) struct SidecarWrites {
     /// A graph recorded through a symlink, such as a linked `.mise/locks`
     /// leading into `locks/`, can be the same directory as one in the root.
     physical: std::collections::BTreeSet<PathBuf>,
+    /// Whether safe mode kept mise from reading a lockfile that may keep graphs in this root, so
+    /// that any graph there can be one of its.
+    unread_neighbour: bool,
 }
 
 /// The sidecar directories each lockfile prepared in this process uses. A
@@ -721,6 +725,7 @@ impl SidecarWrites {
     /// prepared in this run uses it.
     fn is_taken(&self, dir: &Path) -> bool {
         self.referenced.contains(dir)
+            || self.unread_neighbour && dir.is_dir()
             || dunce::canonicalize(dir).is_ok_and(|dir| self.physical.contains(&dir))
             || CLAIMED
                 .lock()
@@ -766,9 +771,16 @@ impl SidecarWrites {
             .flat_map(|dir| [Some(dir), dir.parent()])
             .flatten()
             .map(|dir| dir.join(name))
-            .filter(|other| *other != this && super::lockfile_exists(other) && other.is_file())
+            .filter(|other| *other != this)
             .collect::<Vec<_>>();
         for other in neighbours {
+            if skip_config_on_share(&other) {
+                self.unread_neighbour = true;
+                continue;
+            }
+            if !other.is_file() {
+                continue;
+            }
             let Ok(other) = super::Lockfile::read(&other) else {
                 continue;
             };
@@ -1193,6 +1205,33 @@ mod tests {
             recorded_sidecar_root(&lockfile, [recorded.as_path(), kept.as_path()]),
             dir.join("mise/locks")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn graphs_a_skipped_neighbour_may_use_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mise.lock");
+        let neighbour = tmp.path().join(".mise/mise.lock");
+        let theirs = tmp.path().join(".mise/locks/pypi-other/1.0.0");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("uv.lock"), "version = 1\n").unwrap();
+        let share = r"\\mise-test.invalid\share\mise.lock";
+        if std::os::windows::fs::symlink_file(share, &neighbour).is_err() {
+            return; // this account may not create symlinks
+        }
+        let _safe = crate::test::SafeMode::on();
+        let mut lock = Lockfile::default();
+        let mut tool = entry("pypi:fixture");
+        tool.uv = Some(uv().into());
+        lock.tools.insert("pypi:fixture".into(), vec![tool]);
+        lock.save(&path).unwrap();
+        assert!(theirs.is_dir());
+
+        // Without the neighbour nobody uses them.
+        std::fs::remove_file(&neighbour).unwrap();
+        lock.save(&path).unwrap();
+        assert!(!theirs.exists());
     }
 
     #[cfg(unix)]

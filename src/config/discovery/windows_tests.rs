@@ -7,44 +7,14 @@
 use super::*;
 use crate::config::miserc::find_miserc_files;
 use crate::config::safe_mode_skipped_source;
-use crate::config::settings::SettingsPartial;
 use crate::hook_env::HookEnvSession;
 use crate::lockfile::{GraphRef, Lockfile, UvLock, lockfile_exists};
-use crate::test::SettingsGuard;
-use confique::Layer;
+use crate::test::{SafeMode, load_settings};
 use std::fs;
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use tempfile::TempDir;
 
 const SHARE: &str = r"\\mise-test.invalid\share";
-
-/// Safe mode until this is dropped.
-struct SafeMode {
-    _settings: SettingsGuard,
-}
-
-impl SafeMode {
-    fn on() -> Self {
-        let guard = SettingsGuard::lock();
-        let mut partial = SettingsPartial::empty();
-        partial.safe = Some(true);
-        load_settings(Some(partial));
-        assert!(Settings::safe_mode());
-        Self { _settings: guard }
-    }
-}
-
-impl Drop for SafeMode {
-    fn drop(&mut self) {
-        load_settings(None);
-    }
-}
-
-/// Until settings are loaded, `Settings::safe_mode` goes by the last ones that were.
-fn load_settings(cli: Option<SettingsPartial>) {
-    Settings::reset(cli);
-    Settings::get();
-}
 
 /// A project with a `mise.toml` and `.mise/conf.d/real.toml`, or `None` when this account may
 /// not create symlinks.

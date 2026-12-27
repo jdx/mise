@@ -7,15 +7,16 @@
 //! systems, where a path names no server.
 
 use super::config_file::config_root::is_link;
+use super::miserc::startup_dir;
 use super::settings::{Settings, SettingsExt, warn_while_loading_settings};
 use super::tasks::trust::record_safe_mode_skip;
 use crate::file::display_path;
 use crate::{dirs, env};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf, Prefix, absolute};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 /// What a path on a network share starts with.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,7 +32,7 @@ enum Share {
 /// The network share `path` is on, unless this process is already working on it.
 fn other_share(path: &Path) -> Option<Share> {
     share_of(path, is_remote_drive)
-        .filter(|share| *share == Share::Device || !current_shares().contains(share))
+        .filter(|share| *share == Share::Device || !is_current_share(share))
 }
 
 /// The share `path` is on, if any. `is_remote` tells a mapped drive from a local one.
@@ -75,21 +76,37 @@ fn is_remote_drive(_letter: u8) -> bool {
     false
 }
 
-/// The share the current directory is on, as written and behind a mapped drive. A project can be
-/// on a share itself, such as `\\wsl.localhost\Ubuntu`; the user then uses that one already, and
-/// a path that stays on it contacts nobody new.
-fn current_shares() -> &'static [Share] {
-    static SHARES: LazyLock<Vec<Share>> = LazyLock::new(|| {
-        let Some(cwd) = dirs::CWD.as_ref() else {
-            return vec![];
-        };
-        let resolved = cwd.canonicalize().ok();
-        std::iter::once(cwd)
-            .chain(&resolved)
-            .filter_map(|dir| share_of(dir, is_remote_drive))
-            .collect()
-    });
-    &SHARES
+/// Whether `share` is one the current directory is on, as written or behind a mapped drive. A
+/// project can be on a share itself, such as `\\wsl.localhost\Ubuntu`; the user then uses that one
+/// already, and a path that stays on it contacts nobody new. `.miserc.toml` is looked for in the
+/// directory `--cd` or `MISE_CD` names before mise changes to it, so that one counts too. This
+/// must not read `dirs::CWD`, which would stay at the directory before the change.
+fn is_current_share(share: &Share) -> bool {
+    let dirs = [
+        startup_dir().map(Path::to_path_buf),
+        std::env::current_dir().ok(),
+    ];
+    is_share_of_any(share, dirs.iter().flatten())
+}
+
+fn is_share_of_any<'a>(share: &Share, dirs: impl Iterator<Item = &'a PathBuf> + Clone) -> bool {
+    static RESOLVED: LazyLock<Mutex<HashMap<PathBuf, Option<Share>>>> =
+        LazyLock::new(Default::default);
+    let share_of = |dir: &Path| share_of(dir, is_remote_drive);
+    if dirs
+        .clone()
+        .any(|dir| share_of(dir).as_ref() == Some(share))
+    {
+        return true;
+    }
+    let mut resolved = RESOLVED.lock().unwrap();
+    dirs.into_iter().any(|dir| {
+        resolved
+            .entry(dir.clone())
+            .or_insert_with(|| dir.canonicalize().ok().and_then(|dir| share_of(&dir)))
+            .as_ref()
+            == Some(share)
+    })
 }
 
 /// Whether opening `path` on Windows would reach a network share, by its own spelling or
@@ -339,6 +356,15 @@ mod tests {
         assert!(!names_network_share(Path::new(r"C:\shared\a.toml")));
         assert!(!names_network_share(Path::new(r"\\?\Volume{0-1}\a.toml")));
         assert!(!names_network_share(Path::new("shared/a.toml")));
+    }
+
+    #[test]
+    fn the_share_of_any_directory_in_use_is_allowed() {
+        let of = |path: &str| share_of(Path::new(path), |_| false).unwrap();
+        // the directory mise was started in, and the one `--cd` names
+        let dirs = [std::env::temp_dir(), r"\\server\share\project".into()];
+        assert!(is_share_of_any(&of(r"\\Server\share\other"), dirs.iter()));
+        assert!(!is_share_of_any(&of(r"\\server\private"), dirs[..1].iter()));
     }
 
     #[test]

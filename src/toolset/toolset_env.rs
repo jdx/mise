@@ -746,6 +746,9 @@ impl Toolset {
             .keys()
             .filter_map(|p| {
                 let lockfile = p.parent()?.join("mise.lock");
+                if !crate::lockfile::lockfile_exists(&lockfile) {
+                    return None;
+                }
                 let mtime = get_file_mtime(&lockfile)?;
                 Some((lockfile, mtime))
             })

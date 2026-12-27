@@ -99,7 +99,7 @@ pub(crate) fn invocation_cwd() -> Option<&'static Path> {
 
 /// The directory this run counts as started in: the one `--cd` or `MISE_CD`
 /// names, or else the one mise was invoked from.
-fn startup_dir() -> Option<&'static Path> {
+pub(super) fn startup_dir() -> Option<&'static Path> {
     STARTUP_DIR
         .get()
         .map(PathBuf::as_path)
