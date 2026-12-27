@@ -18,11 +18,7 @@ use serde::Serialize;
 use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes};
 
 /// Every planner, in the order mise's own groups run them.
-const PLANNERS: &[&dyn Planner] = &[
-    &ci::actions::Actions,
-    &ci::docker::Docker,
-    &flakes::Flake,
-];
+const PLANNERS: &[&dyn Planner] = &[&ci::actions::Actions, &ci::docker::Docker, &flakes::Flake];
 
 /// A provider that works out its edits ahead.
 #[async_trait(?Send)]

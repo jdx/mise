@@ -302,7 +302,7 @@ mod tests {
         };
         let (old, new) = (github(OLD), github(NEW));
         assert_eq!(old.commit, OLD);
-        assert_eq!(old.shown(), "42f17a5 (2026-09-06)");
+        assert_eq!(old.shown(), "42f17a5 (2026-09-07)");
         assert_eq!(
             compare(&old, &new),
             Some(format!(

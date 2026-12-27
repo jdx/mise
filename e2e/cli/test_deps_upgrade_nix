@@ -12,7 +12,7 @@ done
 release() {
   echo "{ outputs = { self }: { name = \"$2\"; }; }" >"$sources/$1/flake.nix"
   git -C "$sources/$1" add flake.nix
-  git -C "$sources/$1" commit -qm "$2"
+  git -C "$sources/$1" commit -qm "$1 $2"
   git -C "$sources/$1" rev-parse HEAD
 }
 sources=$(pwd -P)
@@ -52,6 +52,7 @@ assert_fail_contains "mise deps upgrade nix --package same" "flake.lock has no i
 locked() {
   jq -r ".nodes.$1.locked.rev" flake.lock
 }
+export -f locked
 assert "locked dep" "$dep"
 assert "mise deps upgrade nix --dry-run --json" "[]"
 new_dep=$(release dep two)
