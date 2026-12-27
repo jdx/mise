@@ -194,10 +194,12 @@ impl EnvDiff {
             "--noprofile",
             "--norc",
             "-c",
+            // Quoted into the command rather than passed as `$1`: a script sourced
+            // without arguments sees the caller's, so it would find its own path there.
             indoc::formatdoc! {"
-                . \"{script}\"
+                . {script}
                 export -p
-            ", script = script.display()}
+            ", script = shell_escape::unix::escape(script.to_string_lossy())}
         )
         .dir(dir)
         .full_env(&env)
@@ -653,6 +655,26 @@ mod tests {
         assert_eq!(parsed.get("GOOD").map(String::as_str), Some("\"value\""));
         assert_eq!(parsed.get("AFTER").map(String::as_str), Some("\"after\""));
         assert!(!parsed.keys().any(|k| k.starts_with("BASH_FUNC_")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_from_bash_script_does_not_expand_the_script_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp
+            .path()
+            .join("a $HOME `touch tick` $(touch sub) \"q\" 'q' \\ !");
+        std::fs::create_dir(&dir).unwrap();
+        let script = dir.join("env.sh");
+        // The last command fails, which does not make sourcing fail.
+        std::fs::write(&script, "export SOURCED=yes ARGS=$#\nfalse\n").unwrap();
+        let env = [("PATH", std::env::var("PATH").unwrap())];
+        let diff =
+            EnvDiff::from_bash_script(&script, tmp.path(), env, &Default::default()).unwrap();
+        assert_eq!(diff.new.get("SOURCED").map(String::as_str), Some("yes"));
+        assert_eq!(diff.new.get("ARGS").map(String::as_str), Some("0"));
+        assert!(!tmp.path().join("tick").exists());
+        assert!(!tmp.path().join("sub").exists());
     }
 
     #[test]
