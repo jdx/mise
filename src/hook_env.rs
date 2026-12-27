@@ -998,14 +998,24 @@ pub async fn build_session(
     })
 }
 
-/// The config files of projects, and what they include.
+/// The config files of projects, with what they include and the lockfiles beside them.
 fn project_config_files(config: &Config) -> HashSet<PathBuf> {
     config
         .config_files
         .iter()
         .filter(|(path, _)| !is_global_config(path))
-        .flat_map(|(path, cf)| std::iter::once(path.clone()).chain(cf.included_paths()))
+        .flat_map(|(path, cf)| files_with_config(path, cf.included_paths()))
         .collect()
+}
+
+/// `config`, the files it includes, and the lockfile [`Config::watch_files`] looks for beside it.
+pub(crate) fn files_with_config(
+    config: &Path,
+    included: Vec<PathBuf>,
+) -> impl Iterator<Item = PathBuf> + use<> {
+    [config.to_path_buf(), config.with_file_name("mise.lock")]
+        .into_iter()
+        .chain(included)
 }
 
 /// Which of `files` a session records as being on a share. Safe mode loads none of
