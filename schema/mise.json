@@ -766,6 +766,11 @@
                 "description": "Diagnostic command. Exit zero to pass; other exit codes fail.",
                 "minLength": 1
               },
+              "skip_if": {
+                "type": "string",
+                "description": "Shell command that decides whether the check applies: if it exits 0, the check is reported as skipped and run does not run; any other exit status runs it.",
+                "minLength": 1
+              },
               "description": {
                 "type": "string",
                 "description": "Human-readable requirement checked by the command."
@@ -776,7 +781,7 @@
               },
               "timeout": {
                 "type": "string",
-                "description": "Positive command timeout, such as 5s. Defaults to 10s."
+                "description": "Positive timeout for run, and separately for skip_if, such as 5s. Defaults to 10s."
               },
               "dir": {
                 "type": "string",
@@ -792,7 +797,7 @@
                 "$ref": "#/$defs/os_filter"
               },
               "depends": {
-                "description": "Names of checks that must pass first. If one does not pass, this check is reported as blocked and its command does not run.",
+                "description": "Names of checks that must pass first. If one fails, errors or is blocked, this check is reported as blocked; if one is skipped, this check is skipped too. Its commands do not run in either case.",
                 "oneOf": [
                   {
                     "type": "string"

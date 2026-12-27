@@ -53,6 +53,7 @@ mod bootstrap;
 mod cache;
 mod completion;
 mod config;
+mod configured_args;
 mod current;
 mod daemons;
 mod deactivate;

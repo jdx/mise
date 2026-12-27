@@ -38,6 +38,7 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
 
+use super::configured_args::ConfiguredArgs;
 use super::deps::upgrade as deps_upgrade;
 
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
@@ -860,19 +861,47 @@ impl Upgrade {
             Config::get().await?
         };
         let mut explicit_config_bumps = Vec::new();
-        if self.bump && !self.tool.is_empty() {
-            let effective = self.toolset_builder().build_unresolved(&config)?;
+        let mut all_named_configured = true;
+        // A group leaves tools out by their configured names, and another name of
+        // the same backend is a tool it may still take.
+        let exclude_other_names = !self.exclude.is_empty() && !self.fail_unchecked;
+        let effective = (!self.tool.is_empty() || exclude_other_names)
+            .then(|| self.toolset_builder().build_unresolved(&config))
+            .transpose()?;
+        if let Some(effective) = &effective {
+            let configured = || effective.versions.keys().map(|ba| ba.as_ref());
+            let named = ConfiguredArgs::new(configured(), &self.tool, self.inactive)?;
+            named.warn_unmatched(configured());
+            all_named_configured = named.all_matched();
+            self.tool = named.tools;
+            if exclude_other_names {
+                // Only the name of an excluded tool counts, not a version or options.
+                let names = self
+                    .exclude
+                    .iter()
+                    .map(|tool| tool.ba.short.parse())
+                    .collect::<Result<Vec<ToolArg>>>()?;
+                // Kept under the name given too: a version named with options of its
+                // own is upgraded under that name.
+                let excluded = ConfiguredArgs::new(configured(), &names, self.inactive)?;
+                self.exclude.extend(excluded.tools);
+            }
+        }
+        if self.bump
+            && !self.tool.is_empty()
+            && let Some(effective) = &effective
+        {
             for tool in &self.tool {
                 let Some(request) = tool.tvr.as_ref() else {
                     continue;
                 };
                 let Some((configured_ba, configured_request)) =
-                    effective_persistable_request(&effective, &tool.ba)
+                    effective_persistable_request(effective, &tool.ba)
                 else {
                     if let Some((_, versions)) = effective
                         .versions
                         .iter()
-                        .find(|(ba, _)| backend_args_match(ba, &tool.ba))
+                        .find(|(ba, _)| same_tool(ba, &tool.ba))
                         && versions
                             .requests
                             .iter()
@@ -885,7 +914,7 @@ impl Upgrade {
                     let source = effective
                         .versions
                         .iter()
-                        .find(|(ba, _)| backend_args_match(ba, &tool.ba))
+                        .find(|(ba, _)| same_tool(ba, &tool.ba))
                         .and_then(|(_, versions)| {
                             versions
                                 .requests
@@ -933,7 +962,7 @@ impl Upgrade {
                 !self
                     .exclude
                     .iter()
-                    .any(|tool| backend_args_match(tool.ba.as_ref(), bump.request.ba()))
+                    .any(|tool| same_tool(tool.ba.as_ref(), bump.request.ba()))
             });
         }
         if !self.is_dry_run() && !self.for_auto_update && !Settings::get().generate_lockfiles() {
@@ -1117,12 +1146,12 @@ impl Upgrade {
                     if self
                         .exclude
                         .iter()
-                        .any(|tool| backend_args_match(tool.ba.as_ref(), tv.ba()))
+                        .any(|tool| same_tool(tool.ba.as_ref(), tv.ba()))
                         || !(self.tool.is_empty()
                             || self
                                 .tool
                                 .iter()
-                                .any(|tool| backend_args_match(tool.ba.as_ref(), tv.ba())))
+                                .any(|tool| same_tool(tool.ba.as_ref(), tv.ba())))
                     {
                         continue;
                     }
@@ -1131,7 +1160,7 @@ impl Upgrade {
                     if ts
                         .versions
                         .iter()
-                        .any(|(ba, tvl)| backend_args_match(ba, tv.ba()) && tvl.requests.len() > 1)
+                        .any(|(ba, tvl)| same_tool(ba, tv.ba()) && tvl.requests.len() > 1)
                     {
                         continue;
                     }
@@ -1153,13 +1182,13 @@ impl Upgrade {
                 let resolved = outdated
                     .iter()
                     .find(|o| {
-                        backend_args_match(o.tool_version.ba(), bump.request.ba())
+                        same_tool(o.tool_version.ba(), bump.request.ba())
                             && o.tool_version.request.version() == bump.request.version()
                     })
                     .map(|o| o.latest.clone())
                     .or_else(|| {
                         ts.list_current_versions().into_iter().find_map(|(_, tv)| {
-                            (backend_args_match(tv.ba(), bump.request.ba())
+                            (same_tool(tv.ba(), bump.request.ba())
                                 && tv.request.version() == bump.request.version())
                             .then_some(tv.version)
                         })
@@ -1178,7 +1207,7 @@ impl Upgrade {
             // bump must not also be applied or previewed.
             for o in &mut outdated {
                 if explicit_config_bumps.iter().any(|bump| {
-                    backend_args_match(o.tool_version.ba(), bump.request.ba())
+                    same_tool(o.tool_version.ba(), bump.request.ba())
                         && o.tool_version.request.version() == bump.request.version()
                 }) {
                     o.bump = None;
@@ -1238,7 +1267,7 @@ impl Upgrade {
                     let requested = self
                         .tool
                         .iter()
-                        .any(|tool| backend_args_match(tool.ba.as_ref(), tv.ba()));
+                        .any(|tool| same_tool(tool.ba.as_ref(), tv.ba()));
                     if requested && crate::tool_update::enabled(&tv.request) {
                         self.latest_for_upgrade(&config, &tv, &opts)
                             .await
@@ -1269,12 +1298,10 @@ impl Upgrade {
                 // A tool that was not selected is not upgraded, so its config
                 // must not move to a version that is not installed.
                 explicit_config_bumps.retain(|bump| {
-                    let deselected = offered
-                        .iter()
-                        .any(|ba| backend_args_match(ba, bump.request.ba()))
+                    let deselected = offered.iter().any(|ba| same_tool(ba, bump.request.ba()))
                         && !outdated
                             .iter()
-                            .any(|o| backend_args_match(o.tool_version.ba(), bump.request.ba()));
+                            .any(|o| same_tool(o.tool_version.ba(), bump.request.ba()));
                     !deselected
                 });
             }
@@ -1358,7 +1385,7 @@ impl Upgrade {
                             ToolVersion::new(o.tool_version.request.clone(), o.latest.clone());
                         let latest_path = latest.install_path();
                         !current.iter().any(|(_, tv)| {
-                            backend_args_match(tv.ba(), o.tool_version.ba())
+                            same_tool(tv.ba(), o.tool_version.ba())
                                 && tv.version == o.latest
                                 && tv.install_path() == latest_path
                         })
@@ -1367,7 +1394,7 @@ impl Upgrade {
             };
             if bump_outdated.is_empty() && !has_explicit_config_bumps {
                 // A tool whose check failed may still be out of date.
-                if checked.unchecked.is_empty() {
+                if checked.unchecked.is_empty() && all_named_configured {
                     info!("All tools are up to date");
                 }
             } else if !bump_outdated.is_empty() {
@@ -1438,15 +1465,11 @@ impl Upgrade {
         pending_prune: &[OutdatedInfo],
     ) -> Result<()> {
         let selected = |ba: &BackendArg| {
-            (self.tool.is_empty()
-                || self
-                    .tool
-                    .iter()
-                    .any(|tool| backend_args_match(tool.ba.as_ref(), ba)))
+            (self.tool.is_empty() || self.tool.iter().any(|tool| same_tool(tool.ba.as_ref(), ba)))
                 && !self
                     .exclude
                     .iter()
-                    .any(|tool| backend_args_match(tool.ba.as_ref(), ba))
+                    .any(|tool| same_tool(tool.ba.as_ref(), ba))
         };
         // `--inactive` also upgrades installed versions the config doesn't use.
         let versions = if self.inactive {
@@ -1465,7 +1488,7 @@ impl Upgrade {
         // The pending install of a bump's target, which replaces nothing
         // installed.
         let installs_bump = |o: &OutdatedInfo, bump: &ExplicitConfigBump| {
-            backend_args_match(o.tool_version.ba(), bump.request.ba())
+            same_tool(o.tool_version.ba(), bump.request.ba())
                 && o.tool_version.request.version() == bump.request.version()
         };
         // A version named on the command line replaces the configured request,
@@ -1505,9 +1528,10 @@ impl Upgrade {
             });
             if o.current.is_none()
                 && let Some(configured) = &configured
-                && self.tool.iter().any(|t| {
-                    t.tvr.is_some() && backend_args_match(t.ba.as_ref(), o.tool_version.ba())
-                })
+                && self
+                    .tool
+                    .iter()
+                    .any(|t| t.tvr.is_some() && same_tool(t.ba.as_ref(), o.tool_version.ba()))
                 && !bumps.iter().any(|bump| installs_bump(o, bump))
             {
                 current =
@@ -1543,7 +1567,7 @@ impl Upgrade {
                     .iter()
                     .zip(&outdated_items)
                     .find(|(o, _)| {
-                        backend_args_match(o.tool_version.ba(), bump.configured.ba())
+                        same_tool(o.tool_version.ba(), bump.configured.ba())
                             && o.tool_version.request.version() == bump.configured.version()
                     })
                     .map_or((None, None), |(o, item)| (o.current.clone(), *item)),
@@ -1592,7 +1616,7 @@ impl Upgrade {
             self.bump
                 && self.tool.is_empty()
                 && ts.versions.iter().any(|(b, tvl)| {
-                    backend_args_match(b, ba)
+                    same_tool(b, ba)
                         && tvl
                             .versions
                             .iter()
@@ -1607,15 +1631,15 @@ impl Upgrade {
             .filter(|f| {
                 !pending_prune.iter().any(|o| {
                     o.current.as_deref() == Some(f.version.as_str())
-                        && backend_args_match(o.tool_version.ba(), &f.ba)
+                        && same_tool(o.tool_version.ba(), &f.ba)
                 })
             })
             .filter(|f| {
                 !outdated.iter().zip(&replaced).any(|(o, version)| {
                     version.as_deref() == Some(f.version.as_str())
-                        && backend_args_match(o.tool_version.ba(), &f.ba)
+                        && same_tool(o.tool_version.ba(), &f.ba)
                 }) && !bumped.iter().any(|(bump, version)| {
-                    backend_args_match(bump.configured.ba(), &f.ba)
+                    same_tool(bump.configured.ba(), &f.ba)
                         && version.as_deref() == Some(f.version.as_str())
                 })
             })
@@ -2661,10 +2685,11 @@ fn writable_source(source: &ToolSource) -> bool {
     )
 }
 
-fn backend_args_match(left: &BackendArg, right: &BackendArg) -> bool {
-    let left = left.all_fulls();
-    let right = right.all_fulls();
-    left.iter().any(|identity| right.contains(identity))
+/// Whether two names are the same configured tool. Named tools are already under
+/// their configured names here, and aliases of one backend each have a requirement
+/// and an installation of their own, so sharing a backend is not enough.
+fn same_tool(left: &BackendArg, right: &BackendArg) -> bool {
+    left == right
 }
 
 fn explicit_bump_is_installed(
@@ -2676,7 +2701,7 @@ fn explicit_bump_is_installed(
         .list_current_versions()
         .into_iter()
         .any(|(backend, version)| {
-            backend_args_match(version.ba(), bump.request.ba())
+            same_tool(version.ba(), bump.request.ba())
                 && version.request.version() == bump.request.version()
                 && backend.is_version_installed(config, &version, true)
         })
@@ -2687,7 +2712,7 @@ fn find_explicit_bump_outdated<'a>(
     bump: &ExplicitConfigBump,
 ) -> Option<&'a OutdatedInfo> {
     outdated.iter().find(|outdated| {
-        backend_args_match(outdated.tool_version.ba(), bump.request.ba())
+        same_tool(outdated.tool_version.ba(), bump.request.ba())
             && outdated.tool_version.request.version() == bump.request.version()
     })
 }
@@ -2711,7 +2736,7 @@ fn explicit_bump_matches_successful(
     successful_versions: &[ToolVersion],
 ) -> bool {
     successful_versions.iter().any(|version| {
-        backend_args_match(version.ba(), outdated.tool_request.ba())
+        same_tool(version.ba(), outdated.tool_request.ba())
             && version.request.version() == outdated.tool_request.version()
     })
 }
@@ -2723,7 +2748,7 @@ fn effective_persistable_request<'a>(
     let (ba, versions) = toolset
         .versions
         .iter()
-        .find(|(ba, _)| backend_args_match(ba, requested))?;
+        .find(|(ba, _)| same_tool(ba, requested))?;
     let mut supported = versions
         .requests
         .iter()
@@ -2850,7 +2875,7 @@ async fn configured_installed_version(
     let request = configured
         .versions
         .iter()
-        .find(|(configured_ba, _)| backend_args_match(configured_ba, ba))?
+        .find(|(configured_ba, _)| same_tool(configured_ba, ba))?
         .1
         .requests
         .iter()
@@ -2866,7 +2891,7 @@ async fn configured_installed_version(
 #[cfg(test)]
 mod tests {
     use super::{
-        ExplicitConfigBump, backend_args_match, current_version_satisfies_hidden_release,
+        ExplicitConfigBump, current_version_satisfies_hidden_release,
         explicit_bump_matches_successful, explicit_config_bump_line,
     };
     use crate::args::BackendArg;
@@ -2880,14 +2905,6 @@ mod tests {
         assert!(current_version_satisfies_hidden_release("1.1.0", "1.1.0"));
         assert!(current_version_satisfies_hidden_release("1.2.0", "1.1.0"));
     }
-    #[test]
-    fn test_backend_args_match_registry_shorthand_and_explicit_backend() {
-        let shorthand = BackendArg::from("tflint");
-        let explicit = BackendArg::from("aqua:terraform-linters/tflint");
-
-        assert!(backend_args_match(&shorthand, &explicit));
-    }
-
     #[test]
     fn test_explicit_bump_matches_its_successful_selector() {
         let backend = Arc::new(BackendArg::from("dummy"));
