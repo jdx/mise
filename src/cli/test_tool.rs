@@ -93,7 +93,7 @@ impl TestTool {
         let target_tools = self.get_target_tools(&config).await?;
         let mut targets = vec![];
         for (i, (tool, rt)) in target_tools.into_iter().enumerate() {
-            let configured = configured_platform_support(&config, &tool);
+            let configured = configured_platform_support(&config, &tool, rt);
             if !should_test_registry_tool(rt, configured) {
                 continue;
             }
@@ -557,11 +557,13 @@ fn require_resolved_version<T>(version: Option<T>, tool: impl Display) -> Result
 }
 
 /// Whether the backend that config or the environment gives `tool` serves
-/// this OS and platform, or `None` when `tool` stays on its registry
-/// entry's backends. An alias to another registry tool goes by that tool's
+/// this OS and platform, or `None` when `tool` stays on the backends and OS limit of
+/// `rt`, its registry entry. An alias to another registry tool goes by that tool's
 /// platforms; a backend override or plugin URL replaces the entry's backends, so
-/// only the OS limit that an install applies counts.
-fn configured_platform_support(config: &Config, tool: &ToolArg) -> Option<bool> {
+/// only the OS limit that an install applies counts. An alias that sets only `os`
+/// replaces that limit and keeps `rt`'s backends, which still have to serve this
+/// platform.
+fn configured_platform_support(config: &Config, tool: &ToolArg, rt: &RegistryTool) -> Option<bool> {
     if let Some(target) = tool
         .ba
         .aliased_registry_short()
@@ -579,10 +581,14 @@ fn configured_platform_support(config: &Config, tool: &ToolArg) -> Option<bool> 
     // `tool.short` is already normalized the way backend resolution reads it
     // (`nodejs` is `node`), and an installed plugin takes precedence over the
     // registry's backends just as it does at install time.
-    (tool.ba.has_env_backend_override()
+    if tool.ba.has_env_backend_override()
         || configured(&tool.short)
-        || crate::args::plugin_overrides_registry(&tool.short))
-    .then(|| tool.ba.is_os_supported())
+        || crate::args::plugin_overrides_registry(&tool.short)
+    {
+        return Some(tool.ba.is_os_supported());
+    }
+    (tool.ba.alias_metadata().os.is_some())
+        .then(|| tool.ba.is_os_supported() && rt.is_supported_platform())
 }
 
 /// `configured` is what [`configured_platform_support`] found; without it the
