@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 use super::ConfigMap;
 use super::discovery::{load_config_glob, project_glob_in_dir};
 use super::filenames::DEFAULT_CONFIG_FILENAMES;
+use super::global_config::is_global_config;
 use super::monorepo::find_monorepo_config;
 use super::tasks::include_glob::{
     expand_task_include, is_glob_pattern, task_glob_reaches_network_share,
@@ -290,17 +291,18 @@ pub(super) fn skipped_task_include(
         ..Default::default()
     };
     let loaded = projects.iter().filter_map(|project| {
-        let (includes, resolve_dir, ..) =
+        let (includes, resolve_dir, _, is_global) =
             task_include_patterns_for_dir(project, config_files).ok()?;
-        Some((includes, resolve_dir))
+        Some((includes, resolve_dir, is_global))
     });
     // A `conf.d` folder or a directory above a project can declare its own,
     // which a project's include list does not repeat.
-    let declared = config_files
-        .values()
-        .filter_map(|cf| Some((cf.task_config_includes().ok()??, cf.config_root())));
+    let declared = config_files.values().filter_map(|cf| {
+        let includes = cf.task_config_includes().ok()??;
+        Some((includes, cf.config_root(), is_global_config(cf.get_path())))
+    });
     let real_root = follow_links(monorepo_root);
-    for (includes, resolve_dir) in loaded.chain(declared) {
+    for (includes, resolve_dir, is_global) in loaded.chain(declared) {
         for include in includes.iter().filter(|i| !is_remote_task_include(i)) {
             let path = resolve_dir.join(file::replace_path(include));
             let Ok(path) = path.absolutize() else {
@@ -310,8 +312,10 @@ pub(super) fn skipped_task_include(
             // A glob loads from whatever it matches, and as a pattern also
             // matches what the checkout left out.
             let is_glob = is_glob_pattern(include);
-            // Not looked through in safe mode, as that would contact the server.
-            if Settings::safe_mode()
+            // Not looked through in safe mode, as that would contact the server. Global config
+            // may name one, and its tasks load from there.
+            if !is_global
+                && Settings::safe_mode()
                 && match is_glob {
                     true => task_glob_reaches_network_share(&resolve_dir, include),
                     false => tree_reaches_network_share(&path, TASK_DIR_ENTRY_LIMIT),

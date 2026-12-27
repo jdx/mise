@@ -54,7 +54,7 @@ impl Drop for SettingsGuard {
 }
 
 #[cfg(windows)]
-/// Safe mode until this is dropped.
+/// Safe mode until this is dropped, with no skipped source recorded yet.
 pub(crate) struct SafeMode {
     _settings: SettingsGuard,
 }
@@ -63,6 +63,7 @@ pub(crate) struct SafeMode {
 impl SafeMode {
     pub(crate) fn on() -> Self {
         let guard = SettingsGuard::lock();
+        crate::config::clear_safe_mode_skipped_source();
         let mut partial = <crate::config::settings::SettingsPartial as confique::Layer>::empty();
         partial.safe = Some(true);
         load_settings(Some(partial));
