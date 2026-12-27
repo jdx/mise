@@ -235,7 +235,14 @@ fn identity(path: &Path) -> Result<String> {
     #[cfg(windows)]
     let id = {
         use std::os::windows::fs::MetadataExt;
-        format!("{}:{}", meta.creation_time(), meta.last_write_time())
+        // The times alone can match: on ReFS, two links made right after each
+        // other often have the same ones.
+        let (volume, index) = file::windows_file_id(path, false).unwrap_or_default();
+        format!(
+            "{volume}:{index}:{}:{}",
+            meta.creation_time(),
+            meta.last_write_time()
+        )
     };
     Ok(format!("# link {id}"))
 }
