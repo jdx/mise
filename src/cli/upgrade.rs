@@ -38,7 +38,7 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use jiff::Timestamp;
 
-use super::configured_args::{ConfiguredArgs, backend_args_match};
+use super::configured_args::ConfiguredArgs;
 use super::deps::upgrade as deps_upgrade;
 
 const MAX_OUT_OF_RANGE_UPDATES: usize = 5;
@@ -880,8 +880,10 @@ impl Upgrade {
                     tool.version = None;
                     tool.tvr = None;
                 }
-                self.exclude =
-                    ConfiguredArgs::new(configured(), &self.exclude, self.inactive)?.tools;
+                // Kept under the name given too: a version named with options of its
+                // own is upgraded under that name.
+                let excluded = ConfiguredArgs::new(configured(), &self.exclude, self.inactive)?;
+                self.exclude.extend(excluded.tools);
             }
         }
         if self.bump
@@ -1613,7 +1615,7 @@ impl Upgrade {
             self.bump
                 && self.tool.is_empty()
                 && ts.versions.iter().any(|(b, tvl)| {
-                    backend_args_match(b, ba)
+                    same_tool(b, ba)
                         && tvl
                             .versions
                             .iter()
@@ -1628,15 +1630,15 @@ impl Upgrade {
             .filter(|f| {
                 !pending_prune.iter().any(|o| {
                     o.current.as_deref() == Some(f.version.as_str())
-                        && backend_args_match(o.tool_version.ba(), &f.ba)
+                        && same_tool(o.tool_version.ba(), &f.ba)
                 })
             })
             .filter(|f| {
                 !outdated.iter().zip(&replaced).any(|(o, version)| {
                     version.as_deref() == Some(f.version.as_str())
-                        && backend_args_match(o.tool_version.ba(), &f.ba)
+                        && same_tool(o.tool_version.ba(), &f.ba)
                 }) && !bumped.iter().any(|(bump, version)| {
-                    backend_args_match(bump.configured.ba(), &f.ba)
+                    same_tool(bump.configured.ba(), &f.ba)
                         && version.as_deref() == Some(f.version.as_str())
                 })
             })

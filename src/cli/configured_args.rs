@@ -12,14 +12,6 @@ use itertools::Itertools;
 use crate::args::{BackendArg, ToolArg, strip_opts};
 use crate::toolset::install_state;
 
-/// Whether two names can mean the same tool: one backend, or two backends of one
-/// registry entry.
-pub(super) fn backend_args_match(left: &BackendArg, right: &BackendArg) -> bool {
-    let left = left.all_fulls();
-    let right = right.all_fulls();
-    left.iter().any(|identity| right.contains(identity))
-}
-
 /// Whether `named` means the backend `configured` installs from.
 ///
 /// Options written into a backend, such as an alias of
@@ -29,11 +21,11 @@ pub(super) fn backend_args_match(left: &BackendArg, right: &BackendArg) -> bool 
 /// ties `vfox:tiny` to the registry entry it came from.
 fn names_backend_of(named: &BackendArg, configured: &BackendArg) -> bool {
     let identities = |ba: &BackendArg| -> HashSet<String> {
-        let full = ba.full();
-        BackendArg::new(full.clone(), Some(full))
-            .all_fulls()
-            .iter()
-            .map(|full| strip_opts(full))
+        // The registry lists a few backends with options, so look up both spellings.
+        [ba.full(), ba.full_without_opts()]
+            .into_iter()
+            .flat_map(|full| BackendArg::new(full.clone(), Some(full)).all_fulls())
+            .map(|full| strip_opts(&full))
             .chain(ba.is_provided_by_plugin().then(|| ba.short.clone()))
             .collect()
     };
@@ -238,6 +230,15 @@ mod tests {
     }
 
     #[test]
+    fn two_backends_of_one_tool_match_when_both_have_options() {
+        let alias = |name: &str, full: &str| BackendArg::new(name.into(), Some(full.into()));
+        assert!(names_backend_of(
+            &alias("dust", "cargo:du-dust[locked=false]"),
+            &alias("aqua_dust", "aqua:bootandy/dust[rename_exe=aqua-dust]"),
+        ));
+    }
+
+    #[test]
     fn an_alias_named_like_another_tool_is_not_that_tool() {
         let configured = BackendArg::new("fzf".into(), Some("aqua:jqlang/jq".into()));
         let resolve =
@@ -250,7 +251,7 @@ mod tests {
     fn registry_name_and_backend_match() {
         let short = BackendArg::from("tflint");
         let full = BackendArg::from("aqua:terraform-linters/tflint");
-        assert!(backend_args_match(&short, &full));
+        assert!(names_backend_of(&short, &full));
         assert!(names_backend_of(&full, &short));
     }
 

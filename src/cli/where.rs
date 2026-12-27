@@ -8,7 +8,7 @@ use crate::args::{BackendArg, ToolArg};
 use crate::config::Config;
 use crate::errors::Error;
 use crate::toolset::{
-    ToolRequestSet, ToolVersion, Toolset, ToolsetBuilder, apply_config_options_to_runtime_arg,
+    ResolveOptions, ToolVersion, Toolset, ToolsetBuilder, apply_config_options_to_runtime_arg,
 };
 
 /// Show the install directory of a tool version
@@ -62,22 +62,27 @@ impl Where {
         }
         // No config has the tool under the name given. An installation under that name
         // still wins, so this finds what `mise install <name>` just installed.
-        let latest = self.tool.clone().with_version("latest").tvr.unwrap();
-        let latest = latest.resolve(&config, &Default::default()).await;
-        if let Ok(tv) = &latest
-            && tv.backend()?.is_version_installed(&config, tv, true)
-        {
-            miseprintln!("{}", tv.install_path().to_string_lossy());
-            return Ok(());
+        let latest = self.tool.clone().with_version("latest");
+        let configured = sole_configured(ts.versions.keys().map(|ba| ba.as_ref()), &self.tool);
+        if !matches!(configured, Ok(None)) {
+            if let Some(dir) = local_install_dir(&config, &latest).await? {
+                miseprintln!("{}", dir.to_string_lossy());
+                return Ok(());
+            }
+            if let Some(tool) = configured?
+                && let Some(dir) = active_install_dir(&config, &ts, &tool.ba).await?
+            {
+                miseprintln!("{}", dir.to_string_lossy());
+                return Ok(());
+            }
         }
-        let configured = ts.versions.keys().map(|ba| ba.as_ref());
-        if let Some(tool) = sole_configured(configured, &self.tool)?
-            && let Some(dir) = active_install_dir(&config, &ts, &tool.ba).await?
-        {
-            miseprintln!("{}", dir.to_string_lossy());
-            return Ok(());
+        let request = latest.tvr.expect("latest was named");
+        let tv = request.resolve(&config, &Default::default()).await?;
+        if !tv.backend()?.is_version_installed(&config, &tv, true) {
+            return Err(not_installed(&tv));
         }
-        Err(not_installed(&latest?))
+        miseprintln!("{}", tv.install_path().to_string_lossy());
+        Ok(())
     }
 }
 
@@ -106,24 +111,44 @@ async fn active_install_dir(
 /// given, or else under the name the configuration has for the same tool.
 async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
     let trs = config.get_tool_request_set().await?;
-    // The name given may not resolve where the configured one does, such as `@latest`
-    // offline with nothing installed under that name.
-    let named = resolve_named(config, trs, &tool).await;
-    if let Ok(tv) = &named
-        && let Some(dir) = named_install_dir(config, tv)?
+    let configured = sole_configured(trs.tools.keys().map(|ba| ba.as_ref()), &tool);
+    if !matches!(&configured, Ok(Some(configured)) if configured.ba == tool.ba)
+        && !matches!(configured, Ok(None))
     {
-        miseprintln!("{}", dir.to_string_lossy());
-        return Ok(());
+        if let Some(dir) = local_install_dir(config, &tool).await? {
+            miseprintln!("{}", dir.to_string_lossy());
+            return Ok(());
+        }
+        if let Some(configured) = configured?
+            && let Some(dir) = local_install_dir(config, &configured).await?
+        {
+            miseprintln!("{}", dir.to_string_lossy());
+            return Ok(());
+        }
     }
-    if let Some(configured) = sole_configured(trs.tools.keys().map(|ba| ba.as_ref()), &tool)?
-        && configured.ba != tool.ba
-        && let Ok(tv) = resolve_named(config, trs, &configured).await
-        && let Some(dir) = named_install_dir(config, &tv)?
-    {
-        miseprintln!("{}", dir.to_string_lossy());
-        return Ok(());
+    let tv = resolve_named(config, &tool, &Default::default()).await?;
+    let Some(dir) = named_install_dir(config, &tv)? else {
+        return Err(not_installed(&tv));
+    };
+    miseprintln!("{}", dir.to_string_lossy());
+    Ok(())
+}
+
+/// Where the version `tool` names is installed, going by what is on disk: with two
+/// names to try, the first having no installation is no reason to ask the network for
+/// its releases.
+async fn local_install_dir(config: &Arc<Config>, tool: &ToolArg) -> Result<Option<PathBuf>> {
+    let offline = ResolveOptions {
+        offline: true,
+        ..Default::default()
+    };
+    match resolve_named(config, tool, &offline).await {
+        Ok(tv) => named_install_dir(config, &tv),
+        Err(err) => {
+            debug!("no installed version of {} found: {err:#}", tool.ba);
+            Ok(None)
+        }
     }
-    Err(not_installed(&named?))
 }
 
 /// The options a configuration sets for the tool apply to a version named on the
@@ -131,12 +156,13 @@ async fn where_version(config: &Arc<Config>, tool: ToolArg) -> Result<()> {
 /// `mise x tool@version`.
 async fn resolve_named(
     config: &Arc<Config>,
-    trs: &ToolRequestSet,
     tool: &ToolArg,
+    opts: &ResolveOptions,
 ) -> Result<ToolVersion> {
+    let trs = config.get_tool_request_set().await?;
     let tvr = tool.tvr.clone().expect("a version was named");
     apply_config_options_to_runtime_arg(trs, tvr)
-        .resolve(config, &Default::default())
+        .resolve(config, opts)
         .await
 }
 

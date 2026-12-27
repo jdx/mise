@@ -17,6 +17,7 @@ assert "MISE_OFFLINE=1 mise where tiny@latest" "$dir"
 assert_contains "mise outdated tiny" "$full"
 assert_contains "mise upgrade tiny -n" "Would install $full@1.1.0"
 assert_not_contains "mise upgrade -x tiny -n 2>&1" "Would install"
+assert_not_contains "mise upgrade 'tiny[note=x]@1.1.0' -x tiny -n 2>&1" "Would install"
 
 # the config's own entry moves, and no second one is added
 mise upgrade tiny --bump
@@ -44,6 +45,11 @@ kz = "latest"
 TOML
 mise install kz@1.0.0
 assert "mise where github:jdx/tiny@1.0.0" "$(mise where kz@1.0.0)"
+# the installed one answers without asking for the releases under the other name
+for spec in github:jdx/tiny github:jdx/tiny@latest github:jdx/tiny@1; do
+  assert_contains "MISE_DEBUG=1 mise where $spec 2>&1" "$(mise where kz)"
+  assert_not_contains "MISE_DEBUG=1 mise where $spec 2>&1" "GET http"
+done
 assert_contains "mise outdated github:jdx/tiny" "kz"
 assert_contains "mise upgrade github:jdx/tiny -n" "Would install kz@"
 assert_not_contains "mise upgrade -x github:jdx/tiny -n 2>&1" "Would install"
