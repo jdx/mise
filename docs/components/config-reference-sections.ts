@@ -380,6 +380,10 @@ const keyGuides: Record<string, Guide> = {
     text: "Auto-merge",
     link: "/dev-tools/update-automation.html#auto-merge",
   },
+  "upgrade_prs.release_notes": {
+    text: "Release notes",
+    link: "/dev-tools/upgrade-prs.html#release-notes",
+  },
   "upgrade_prs.groups.<key>.minimum_release_age": {
     text: "Release age",
     link: "/dev-tools/update-groups.html#release-age",

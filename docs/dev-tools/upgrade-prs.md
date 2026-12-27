@@ -325,6 +325,44 @@ them, the old and new versions:
   where the backend knows them. Packages from other registries or Git sources
   have no link.
 
+### Release notes {#release-notes}
+
+mise copies the release notes of the new versions into a comment on the pull
+request, one folded section for each tool or package. When one version replaces
+another, the section has every release published between the two. Later runs edit
+the same comment.
+
+```md
+### Release notes
+
+▸ node 24.10.0 → 24.11.0 (nodejs/node)
+▸ serde, serde_derive 1.0.219 → 1.0.228 (serde-rs/serde)
+```
+
+The notes come from GitHub releases in public repositories:
+
+- Tools and actions whose release page is on GitHub, and packages in a lockfile
+  whose registry (crates.io, npm, PyPI, RubyGems) names a GitHub repository. For
+  Go, modules under `github.com`.
+- Images, changelog files, and releases on GitLab or other servers are not read.
+- mise looks up at most 50 updates for each pull request, the ones your project
+  names first. Notes that do not fit in the comment are shortened and link to
+  the rest.
+
+The notes are in a comment because GitHub can use a pull request's description
+as the message of a squash or merge commit, and never uses comments. Other
+projects write them, so mise disables `@` mentions, issue references and images,
+and sends links to GitHub through `redirect.github.com`, which adds no reference
+to the issues they point to.
+
+If mise cannot read some notes, for example because of a rate limit, the pull
+request opens without them. To turn release notes off:
+
+```toml [mise.toml]
+[upgrade_prs]
+release_notes = false
+```
+
 ### Updating and closing stale pull requests
 
 - A later run that finds an open pull request from the same branch to the same

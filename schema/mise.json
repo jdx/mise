@@ -13707,6 +13707,11 @@
           "description": "also turn on auto-merge for the pull request of each breaking update that breaking = \"separate\" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review",
           "default": false
         },
+        "release_notes": {
+          "type": "boolean",
+          "description": "comment the release notes of the new versions on each pull request, copied from the GitHub releases of the tools and packages it updates; set to false to leave them out",
+          "default": true
+        },
         "groups": {
           "type": "object",
           "description": "the groups, each opening its own pull request on the branch named after it",

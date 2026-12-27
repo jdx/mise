@@ -36,6 +36,7 @@ use super::deps::upgrade as deps_upgrade;
 mod closed;
 pub(super) mod links;
 pub(super) mod lock_changes;
+mod notes;
 
 impl PrOptions {
     /// Use the same repository-relative paths as git status, even when
@@ -205,6 +206,9 @@ pub(super) struct PrOptions {
     pub published: std::rc::Rc<std::cell::Cell<bool>>,
     /// Turn on GitHub auto-merge for the pull request once it is published.
     pub automerge: bool,
+    /// Whether to comment the release notes on the pull request. None goes by
+    /// the project's `[upgrade_prs]`.
+    pub release_notes: Option<bool>,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -1422,6 +1426,9 @@ where
         );
         return Ok(None);
     }
+    let release_notes = opts
+        .release_notes
+        .unwrap_or_else(|| super::upgrade_groups::release_notes(&config));
     let mut tools = tool_changes(before, &after);
     for change in &mut tools {
         change.release_urls = release_urls(&config, &after, change).await;
@@ -1795,6 +1802,18 @@ where
     }
     if opts.automerge {
         auto_merge(repo, &pull, &commit).await;
+    }
+    if release_notes && pull.is_mise() {
+        let direct = opts
+            .upgrades
+            .locks
+            .iter()
+            .chain(opts.upgrades.planned.iter().filter_map(|p| p.lock()))
+            .filter_map(|lock| lock.dependency_names().ok())
+            .flatten()
+            .collect();
+        let items = notes::items(repo, &tools, &changes, &lock_changes, &direct);
+        Box::pin(notes::publish(repo, &pull, items)).await;
     }
     Ok(Some(pull))
 }
@@ -2647,10 +2666,12 @@ impl Comment {
     }
 }
 
+/// The comments on a pull request that hold something mise writes, such as a
+/// rebase box.
 #[derive(Default)]
-struct RebaseComments {
-    /// The boxes the pull request's author commented. Runs that overlapped
-    /// may each have commented one.
+struct MiseComments {
+    /// The ones by the pull request's author. Runs that overlapped may each
+    /// have commented one.
     own: Vec<Comment>,
     /// Whether someone else the repository let in commented one.
     other: bool,
@@ -3388,8 +3409,19 @@ impl GithubRepo {
     /// The comments of pull request `number` that hold a rebase box. Only one
     /// by `author`, who opened the pull request, counts: anyone can comment,
     /// and only they and those with write access can tick theirs.
-    async fn rebase_comment(&self, number: u64, author: Option<&User>) -> Result<RebaseComments> {
-        let mut found = RebaseComments::default();
+    async fn rebase_comment(&self, number: u64, author: Option<&User>) -> Result<MiseComments> {
+        self.comments_with(number, author, has_rebase_box).await
+    }
+
+    /// The comments of pull request `number` whose text `wanted` accepts,
+    /// told apart by whether `author` wrote them.
+    async fn comments_with(
+        &self,
+        number: u64,
+        author: Option<&User>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<MiseComments> {
+        let mut found = MiseComments::default();
         for page in 1.. {
             let mut url = self.url(&format!("issues/{number}/comments"))?;
             url.query_pairs_mut()
@@ -3398,7 +3430,7 @@ impl GithubRepo {
             let comments: Vec<Comment> = self.request(Method::GET, url, None).await?;
             let last = comments.len() < 100;
             for comment in comments {
-                if !comment.body.as_deref().is_some_and(has_rebase_box) {
+                if !comment.body.as_deref().is_some_and(&wanted) {
                     continue;
                 }
                 if author.is_some() && comment.user.as_ref() == author {
@@ -3466,6 +3498,75 @@ impl GithubRepo {
                 pull.number
             );
         }
+    }
+
+    /// Writes `body` over the comment on `pull` that holds the release notes,
+    /// or comments it. Without notes (`empty`) only a comment that is there
+    /// already changes.
+    async fn put_notes(&self, pull: &PullRequest, body: &str, empty: bool) -> Result<()> {
+        let found = self
+            .comments_with(pull.number, pull.user.as_ref(), |body| {
+                body.starts_with(notes::MARKER)
+            })
+            .await?;
+        if let Some(comment) = found.own.first() {
+            // GitHub can send a comment back without its last line break.
+            let same = comment
+                .body
+                .as_deref()
+                .is_some_and(|now| now.replace("\r\n", "\n").trim_end() == body.trim_end());
+            return match same {
+                true => Ok(()),
+                false => self.edit_comment(comment.id, body).await,
+            };
+        }
+        // As with the rebase box, a token that is not the author's would add
+        // another comment on each run.
+        if empty || (found.other && !self.comments_as(pull.user.as_ref()).await?) {
+            return Ok(());
+        }
+        self.comment(pull.number, body).await
+    }
+
+    /// The published releases of this repository, the latest 100 and those of
+    /// `tags`. None are given for a repository that is not public: whoever can
+    /// read the pull request may not be allowed to read them.
+    ///
+    /// One GraphQL request asks for all of it. That has a rate limit apart
+    /// from REST's, which updating needs.
+    async fn releases(&self, tags: &[String]) -> Result<Vec<notes::Release>> {
+        let mut variables = json!({ "owner": self.owner, "name": self.name });
+        let mut parameters = String::new();
+        let mut by_tag = String::new();
+        for (i, tag) in tags.iter().enumerate() {
+            variables[format!("t{i}")] = tag.as_str().into();
+            let _ = write!(parameters, ", $t{i}: String!");
+            let _ = write!(by_tag, "t{i}: release(tagName: $t{i}) {{ ...notes }} ");
+        }
+        let query = format!(
+            "query($owner: String!, $name: String!{parameters}) {{ repository(owner: $owner, name: $name) {{ visibility {by_tag}releases(first: 100, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ ...notes }} }} }} }} fragment notes on Release {{ tagName isDraft isPrerelease publishedAt url description }}"
+        );
+        let mut data = self.graphql(&query, variables).await?;
+        let repository = &mut data["repository"];
+        if repository["visibility"] != "PUBLIC" {
+            debug!(
+                "{}/{} is not public, so its release notes are left out",
+                self.owner, self.name
+            );
+            return Ok(vec![]);
+        }
+        let listed = match repository["releases"]["nodes"].take() {
+            serde_json::Value::Array(nodes) => nodes,
+            _ => vec![],
+        };
+        let by_tag = (0..tags.len()).map(|i| repository[format!("t{i}")].take());
+        Ok(listed
+            .into_iter()
+            .chain(by_tag)
+            .filter_map(|release| serde_json::from_value::<notes::Release>(release).ok())
+            .filter(|release| !release.is_draft && release.published_at.is_some())
+            .unique_by(|release| release.tag_name.clone())
+            .collect())
     }
 
     /// Whether this run's token comments as `user`. A token of GitHub Actions

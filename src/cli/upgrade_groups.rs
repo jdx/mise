@@ -199,6 +199,18 @@ pub(super) fn declared(config: &Config) -> Option<Declared> {
     })
 }
 
+/// Whether the closest project config wants release notes on its pull
+/// requests, for a run that has no group.
+pub(super) fn release_notes(config: &Config) -> bool {
+    config
+        .config_files
+        .values()
+        .filter(|cf| !crate::config::is_global_config(cf.get_path()))
+        .find_map(|cf| cf.upgrade_prs_config())
+        .unwrap_or_default()
+        .release_notes()
+}
+
 /// The `[upgrade_prs]` a parent run handed to this one with `--upgrade-prs-json`.
 pub(super) fn inherited(json: &str) -> Result<Declared> {
     let declared: Declared = serde_json::from_str(json)
@@ -1615,6 +1627,7 @@ async fn publish_job(
             None => Default::default(),
         },
         automerge,
+        release_notes: Some(ctx.config.release_notes()),
     };
     if !tools {
         return super::upgrade_pr::run(opts, async { Ok(()) }).await;
