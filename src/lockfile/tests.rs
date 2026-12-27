@@ -8343,16 +8343,7 @@ fn a_tool_stub_on_a_share_keeps_its_reference_and_bindings() {
         return; // this account may not create symlinks
     }
     let _safe = crate::test::SafeMode::on();
-    // Nor does it take over a lockfile on a share, which would keep the shared one from being
-    // written.
-    let own = project.join("mise.local.lock");
-    let linked = project.join("mise.lock");
-    std::os::windows::fs::symlink_file(format!(r"{share}\x"), &linked).unwrap();
-    let mut sources = IndexSet::from([own.clone(), linked.clone(), project.join("far/mise.lock")]);
-    retain_sources_inside_monorepo(&mut sources, root);
-    assert_eq!(sources, IndexSet::from([own]));
-    fs::remove_file(&linked).unwrap();
-    // Nor does it look for a lockfile in a folder on a share.
+    // It does not look for a lockfile in a folder on a share.
     let far = read_parsed_lockfile(&project.join("far/mise.lock")).unwrap();
     assert!(far.tool_stubs().is_empty());
     let legacy_path = project.join("mise.lock");

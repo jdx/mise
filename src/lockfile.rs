@@ -5759,11 +5759,14 @@ fn discover_monorepo_legacy_lockfile_paths(config: &Config) -> IndexSet<PathBuf>
 /// resolve inside the monorepo, the same test `config_roots` pass. The roots
 /// themselves are contained, but a directory below one, such as `mise` or
 /// `.config/mise`, or the lockfile itself can be a symlink that leads out of
-/// the checkout.
-fn retain_sources_inside_monorepo(sources: &mut IndexSet<PathBuf>, monorepo_root: &Path) {
+/// the checkout. Resolving one that leads to a network share would contact it,
+/// so safe mode drops those first.
+pub(crate) fn retain_sources_inside_monorepo(
+    sources: &mut IndexSet<PathBuf>,
+    monorepo_root: &Path,
+) {
     let canonical_root = monorepo_root.canonicalize().ok();
     sources.retain(|source| {
-        // Left alone and not resolved, as that would contact the server.
         if skip_config_on_share(source) {
             return false;
         }

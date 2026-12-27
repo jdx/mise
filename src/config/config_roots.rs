@@ -317,10 +317,7 @@ pub(super) fn skipped_task_include(
             // may name one, and its tasks load from there.
             if !is_global
                 && Settings::safe_mode()
-                && match is_glob {
-                    true => task_glob_reaches_network_share(&resolve_dir, include),
-                    false => tree_reaches_network_share(&path, TASK_DIR_ENTRY_LIMIT),
-                }
+                && task_include_reaches_network_share(&resolve_dir, include, &path)
             {
                 return Some(spelled());
             }
@@ -361,6 +358,23 @@ pub(super) fn skipped_task_include(
         }
     }
     None
+}
+
+/// Whether finding the [`task_include_locations`] of `include`, which is `path` when joined to
+/// `dir`, would reach a network share: by expanding it, if it is a glob, or in a folder it names
+/// or matches.
+fn task_include_reaches_network_share(dir: &Path, include: &str, path: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let reaches = |path: &Path| tree_reaches_network_share(path, TASK_DIR_ENTRY_LIMIT);
+    if !is_glob_pattern(include) {
+        return reaches(path);
+    }
+    task_glob_reaches_network_share(dir, include)
+        || expand_task_include(dir, include)
+            .iter()
+            .any(|found| reaches(found))
 }
 
 /// The places the task include at `path` reads from: `path` itself, where the
@@ -840,6 +854,35 @@ mod task_include_location_tests {
                 .unwrap()
                 .contains(&follow_links(&target))
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod task_include_share_tests {
+    use super::*;
+    use std::os::windows::fs::symlink_dir;
+
+    #[test]
+    fn a_link_to_a_share_in_a_folder_that_a_glob_matches_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for folder in ["custom/linked", "custom/local", "other/local"] {
+            std::fs::create_dir_all(dir.join(folder)).unwrap();
+            std::fs::write(dir.join(folder).join("a.toml"), "").unwrap();
+        }
+        let share = r"\\mise-test.invalid\share";
+        if symlink_dir(share, dir.join("custom/linked/remote")).is_err() {
+            return; // this account may not create symlinks
+        }
+        let reaches =
+            |include: &str| task_include_reaches_network_share(dir, include, &dir.join(include));
+        // The glob itself does not open the link; the walk of what it matches would.
+        assert!(!task_glob_reaches_network_share(dir, "custom/*"));
+        assert!(reaches("custom/*"));
+        assert!(reaches("custom/linked"));
+        assert!(!reaches("custom/lo*"));
+        assert!(!reaches("other/*"));
+        assert!(!reaches("other"));
     }
 }
 

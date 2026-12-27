@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 
 use crate::config::{
-    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, config_is_on_share, is_global_config,
+    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, config_is_on_share, moved_to_share,
     skip_config_on_share,
 };
 use crate::env::PATH_KEY;
@@ -897,9 +897,7 @@ pub async fn build_session(
         })
         .collect();
     let resolved_watch_files = get_watch_files(watch_files)?;
-    let project_files = project_config_files(config);
-    // A checkout can turn one of these into a link while mise runs.
-    let moved_to_share = |path: &PathBuf| project_files.contains(path) && config_is_on_share(path);
+    // A checkout can turn a file mise loaded into a link while mise runs, see `moved_to_share`.
     for cf in resolved_watch_files
         .iter()
         .filter(|path| !moved_to_share(path))
@@ -967,7 +965,6 @@ pub async fn build_session(
             .iter()
             .chain(&config.tera_files)
             .chain(&resolved_watch_files),
-        &project_files,
     );
 
     Ok(HookEnvSession {
@@ -1002,25 +999,11 @@ pub async fn build_session(
     })
 }
 
-/// The config files of projects, and what they include.
-fn project_config_files(config: &Config) -> HashSet<PathBuf> {
-    config
-        .config_files
-        .iter()
-        .filter(|(path, _)| !is_global_config(path))
-        .flat_map(|(path, cf)| std::iter::once(path.clone()).chain(cf.included_paths()))
-        .collect()
-}
-
-/// Which of `files` a session records as being on a share. Safe mode loads none of
-/// `project_files` from one, so such a file moved there after it was loaded. Left out here, it
-/// counts as changed at the next prompt instead of being looked at.
-pub(crate) fn files_on_share<'a>(
-    files: impl Iterator<Item = &'a PathBuf>,
-    project_files: &HashSet<PathBuf>,
-) -> Vec<PathBuf> {
+/// Which of `files` a session records as being on a share. One that moved there after it was
+/// loaded is left out, so that it counts as changed at the next prompt instead of being looked at.
+pub(crate) fn files_on_share<'a>(files: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
     files
-        .filter(|path| !project_files.contains(*path) && config_is_on_share(path))
+        .filter(|path| config_is_on_share(path) && !moved_to_share(path))
         .cloned()
         .collect()
 }
