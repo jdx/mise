@@ -1,7 +1,7 @@
 use super::super::install;
 use super::cache::Cache;
 use eyre::{Result, WrapErr};
-use jdix_nix_build::{FetchedSources, FlakeClosure, LocalFlake, Request};
+use jdix_nix_build::{BuildError, FetchedSources, FlakeClosure, LocalFlake, Request};
 use jdix_store::{derivation::FixedHash, identity};
 use std::io::{self, Read};
 
@@ -37,25 +37,30 @@ pub(super) fn for_plan(
         .wrap_err("verifying locked flake inputs for a local build")
 }
 
-/// Restore a recorded build with the inputs from [for_plan]. An earlier build
-/// may have taken an input's tree from the signed cache and kept it, and then
-/// restoring needs no inputs. So failing to load them matters only if restoring
-/// without them fails too. That never reads what failed to load, and checks the
-/// recorded build as always.
+/// Restore a recorded build with the inputs that `load` gets from [for_plan],
+/// which takes whether it must stay offline. An earlier build may have taken an
+/// input's tree from the signed cache and kept it, and then restoring needs no
+/// inputs. So those that are not cached are downloaded only if restoring
+/// without them fails, unless `offline`. That never reads what failed to load,
+/// and checks the recorded build as always.
 pub(super) fn restore<T>(
-    inputs: Result<Option<FetchedSources>>,
-    restore: impl FnOnce(Option<&FetchedSources>) -> Result<T>,
+    offline: bool,
+    load: impl Fn(bool) -> Result<Option<FetchedSources>>,
+    mut restore: impl FnMut(Option<&FetchedSources>) -> Result<T>,
 ) -> Result<T> {
-    match inputs {
-        Ok(inputs) => restore(inputs.as_ref()),
-        Err(failed) => {
-            debug!("restoring a local Nix build without its flake inputs: {failed:#}");
-            restore(None).map_err(|err| {
-                debug!("could not restore it without them: {err:#}");
-                failed
-            })
-        }
+    let failed = match load(true) {
+        Ok(inputs) => return restore(inputs.as_ref()),
+        Err(failed) => failed,
+    };
+    debug!("restoring a local Nix build without its flake inputs: {failed:#}");
+    match restore(None) {
+        Ok(restored) => return Ok(restored),
+        Err(err) => debug!("could not restore it without them: {err:#}"),
     }
+    if offline {
+        return Err(failed);
+    }
+    restore(load(false)?.as_ref())
 }
 
 /// Whether a source of `closure` is the tree of an input in `lock`. The path
@@ -89,15 +94,34 @@ fn uses_input(lock: &str, closure: &FlakeClosure) -> Result<bool> {
         }))
 }
 
+/// An input that is not cached, in offline mode.
+#[derive(Debug, thiserror::Error)]
+#[error("missing locked flake input in offline mode")]
+struct Missing;
+
+/// Whether `err`, from [for_plan], says that an input could not be had: it isn't
+/// cached, and mise is offline or got no answer. Nothing was received that could
+/// be wrong.
+pub(super) fn is_missing(err: &eyre::Report) -> bool {
+    err.chain()
+        .any(|cause| match cause.downcast_ref::<BuildError>() {
+            Some(BuildError::Fetch { source, .. }) => {
+                source
+                    .get_ref()
+                    .is_some_and(|source| source.is::<Missing>())
+                    || super::super::hosted::is_outage(source)
+            }
+            _ => false,
+        })
+}
+
 fn transport(offline: bool) -> impl FnMut(&Request<'_>) -> io::Result<Box<dyn Read>> {
     // A warm cache needs no client. Keep Git independent of ambient proxies.
     let mut archives = None;
     let mut git = None;
     move |request| {
         if offline {
-            return Err(io::Error::other(
-                "missing locked flake input in offline mode",
-            ));
+            return Err(io::Error::other(Missing));
         }
         if request.headers.is_empty() && request.body.is_none() {
             let (origin, key) = archive_location(request.url)?;
@@ -302,17 +326,63 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_input_matters_only_if_restoring_without_it_fails() {
-        let missing = || Err(eyre::eyre!("missing input"));
-        let restored = restore(missing(), |inputs| {
-            assert!(inputs.is_none());
-            Ok(42)
+    fn only_an_input_that_nobody_sent_is_missing() {
+        use super::super::super::install::HttpStatus;
+        let status = |code: u16| {
+            let code = reqwest::StatusCode::from_u16(code).unwrap();
+            io::Error::other(HttpStatus(code))
+        };
+        for (source, missing) in [
+            (io::Error::other(Missing), true),
+            (status(503), true),
+            (status(302), false),
+            (io::Error::other("certificate"), false),
+            (io::ErrorKind::InvalidData.into(), false),
+        ] {
+            let url = "https://github.com/example/data".into();
+            let err = BuildError::Fetch { url, source };
+            assert_eq!(is_missing(&eyre::Report::from(err)), missing);
+        }
+        assert!(!is_missing(&eyre::eyre!("missing")));
+    }
+
+    #[test]
+    fn an_input_is_downloaded_only_if_restoring_without_it_fails() {
+        use std::cell::Cell;
+        let downloads = Cell::new(0);
+        let missing = |offline: bool| {
+            downloads.update(|count| count + usize::from(!offline));
+            Err(eyre::eyre!("missing input, offline: {offline}"))
+        };
+        for offline in [true, false] {
+            let restored = restore(offline, missing, |inputs| {
+                assert!(inputs.is_none());
+                Ok(42)
+            });
+            assert_eq!(restored.unwrap(), 42);
+        }
+        assert_eq!(downloads.get(), 0);
+        let changed = |_: Option<&FetchedSources>| Err::<(), _>(eyre::eyre!("changed receipt"));
+        for (offline, count) in [(true, 0), (false, 1)] {
+            let failed = restore(offline, missing, changed).unwrap_err();
+            let expected = format!("missing input, offline: {offline}");
+            assert_eq!(failed.to_string(), expected);
+            assert_eq!(downloads.get(), count);
+        }
+        // Once it is there, the build is restored with it.
+        let tries = Cell::new(0);
+        let downloaded = |offline: bool| if offline { missing(offline) } else { Ok(None) };
+        let restored = restore(false, downloaded, |_| {
+            tries.update(|count| count + 1);
+            if tries.get() == 1 {
+                changed(None)
+            } else {
+                Ok(())
+            }
         });
-        assert_eq!(restored.unwrap(), 42);
-        let failed = restore::<()>(missing(), |_| Err(eyre::eyre!("changed receipt")));
-        assert_eq!(failed.unwrap_err().to_string(), "missing input");
-        let failed = restore::<()>(Ok(None), |_| Err(eyre::eyre!("changed receipt")));
-        assert_eq!(failed.unwrap_err().to_string(), "changed receipt");
+        restored.unwrap();
+        let failed = restore(false, |_| Ok(None), changed).unwrap_err();
+        assert_eq!(failed.to_string(), "changed receipt");
     }
 
     #[test]

@@ -462,6 +462,14 @@ Key behavior differences to keep in mind:
   root and does not create `./result` unless you pass `-o` / `--out-link`.
   Outputs without a tracked `--out-link` are eligible for automatic cleanup
   after seven unused days (see [Remove tools and reclaim space](#cleanup)).
+  After an update that changes how mise relocates packages, the next build
+  prints a new path once: mise relocates the output again from the originals it
+  kept, without building again. It downloads only a flake input that a local
+  build needs and that is no longer cached. The earlier copy stays in place. If
+  a local build can't be relocated again, because an original is missing or
+  there is too little space, mise warns and prints the earlier path, after
+  checking that this copy hasn't changed. If mise finds that an original is
+  damaged, or the disk has no room even for a new folder, it stops with an error.
 - `mise nix run` runs the app on the host with your permissions in the current
   directory. On Linux, pass `--sandbox` to run it inside Bubblewrap with
   original `/nix/store` paths and no checkout, host environment, or network
@@ -681,6 +689,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Linux dev shell or local build fails to start | Install [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) via your distribution's package manager.                               |
 | Unfree, broken, or uncached `nix:` package    | Use another [backend](/dev-tools/backends/), or allow an [unfree package](#unfree-packages) in a flake. `nix:` tools are cache-only.            |
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                           |
+| Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.   |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 2 GiB of memory).                                            |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.          |
 | Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online. |

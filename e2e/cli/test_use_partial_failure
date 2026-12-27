@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+
+# When one of several tools fails to install, `mise use` saves the others and
+# still fails.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+TOML
+output=$(mise use tiny@2.0.0 dummy@other-dummy 2>&1) && fail "mise use must fail"
+assert_contains_text "$output" "Failed to install asdf:dummy@other-dummy"
+assert_contains_text "$output" "was not changed for dummy"
+assert "mise config get tools.tiny" "2.0.0"
+assert "mise config get tools.dummy" "1.0.0"
+assert_contains "mise ls --current tiny" "2.0.0"
+
+# A tool with several versions is saved only if all of them installed.
+assert_fail "mise use dummy@2.0.0 dummy@other-dummy tiny@3.1.0"
+assert "mise config get tools.dummy" "1.0.0"
+assert "mise config get tools.tiny" "3.1.0"
+
+# Its versions are saved together, even with another tool named in between.
+assert_fail "mise use dummy@1.0.0 tiny@3.1.0 dummy@2.0.0 jq@999.999.999"
+assert "mise config get tools.dummy" '["1.0.0", "2.0.0"]'
+assert_succeed "mise use dummy@1.0.0 tiny@3.1.0 dummy@1.1.0"
+assert "mise config get tools.dummy" '["1.0.0", "1.1.0"]'
+
+# --remove waits until everything installed.
+output=$(mise use --remove tiny dummy@2.0.0 jq@999.999.999 2>&1) && fail "mise use must fail"
+assert_contains_text "$output" "was not changed for jq, tiny"
+assert "mise config get tools.tiny" "3.1.0"
+assert "mise config get tools.dummy" "2.0.0"
+
+# If nothing installed, or in a dry run, the file is not touched or created.
+cp mise.toml before.toml
+assert_fail "mise use dummy@other-dummy"
+assert "cmp mise.toml before.toml"
+mkdir empty
+assert_fail "mise use --path empty/mise.toml dummy@other-dummy"
+assert_fail "test -e empty/mise.toml"
+
+# A new config file gets the tools that installed.
+mkdir new
+assert_fail "mise use --path new/mise.toml tiny@1.1.0 dummy@other-dummy"
+assert "cat new/mise.toml" '[tools]
+tiny = "1.1.0"'
+
+# If the file can't be saved, the error still names the tool that failed.
+if [ "$(id -u)" != 0 ]; then
+  mkdir readonly
+  echo '[tools]' >readonly/mise.toml
+  chmod 555 readonly
+  output=$(mise use --path readonly/mise.toml tiny@2.0.0 dummy@other-dummy 2>&1) && fail "mise use must fail"
+  chmod 755 readonly
+  assert_contains_text "$output" "Failed to install asdf:dummy@other-dummy"
+  assert_contains_text "$output" "denied"
+  assert "cat readonly/mise.toml" "[tools]"
+fi
+
+# An edit that a hook or another process made while the tools installed is kept.
+mkdir edited
+echo 'tools.tiny = "1.0.0"' >edited/mise.toml
+echo "echo 'tools.tiny = \"3.0.0\"' >'$PWD/edited/mise.toml'" >edit.sh
+output=$(mise use --path edited/mise.toml "tiny[postinstall=bash $PWD/edit.sh]@2.1.0" dummy@other-dummy 2>&1) && fail "mise use must fail"
+assert_contains_text "$output" "Failed to install asdf:dummy@other-dummy"
+assert_contains_text "$output" "edited/mise.toml changed during installation"
+assert "cat edited/mise.toml" 'tools.tiny = "3.0.0"'
