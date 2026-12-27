@@ -8,8 +8,10 @@ use super::*;
 use crate::config::miserc::find_miserc_files;
 use crate::config::safe_mode_skipped_source;
 use crate::file::display_path;
-use crate::hook_env::{HookEnvSession, files_on_share};
-use crate::lockfile::{GraphRef, Lockfile, UvLock, lockfile_exists};
+use crate::hook_env::{HookEnvSession, files_on_share, files_with_config};
+use crate::lockfile::{
+    GraphRef, Lockfile, UvLock, lockfile_exists, retain_sources_inside_monorepo,
+};
 use crate::test::{SafeMode, load_settings};
 use std::fs;
 use std::os::windows::fs::{symlink_dir, symlink_file};
@@ -150,6 +152,23 @@ fn a_lockfile_linked_to_a_share_is_neither_read_nor_written() {
 }
 
 #[test]
+fn a_legacy_monorepo_lockfile_on_a_share_is_not_resolved() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    let local = root.join("mise.lock");
+    fs::write(&local, "").unwrap();
+    let linked = root.join("app/mise.lock");
+    fs::create_dir(root.join("app")).unwrap();
+    symlink_file(format!(r"{SHARE}\x"), &linked).unwrap();
+    let mut sources = [local.clone(), linked].into_iter().collect();
+    retain_sources_inside_monorepo(&mut sources, root);
+    assert_eq!(sources.into_iter().collect::<Vec<_>>(), [local]);
+    // Resolving it would have dropped it too, but without this record.
+    assert_skip_recorded_in(root);
+}
+
+#[test]
 fn a_link_inside_the_project_still_loads() {
     let Some(tmp) = project() else { return };
     let _safe = SafeMode::on();
@@ -213,18 +232,22 @@ fn a_project_file_on_a_share_is_not_recorded_as_one_that_always_was() {
     let _safe = SafeMode::on();
     let root = tmp.path();
     let project_file = root.join(".mise.toml");
+    let include = root.join("include.toml");
     let named_by_user = root.join("template");
-    for link in [&project_file, &named_by_user] {
+    let mut files = vec![
+        project_file.clone(),
+        include.clone(),
+        root.join("mise.lock"),
+        named_by_user.clone(),
+    ];
+    for link in &files {
         symlink_file(format!(r"{SHARE}\x"), link).unwrap();
     }
-    let files = [
-        project_file.clone(),
-        named_by_user.clone(),
-        root.join("mise.toml"),
-    ];
-    // The project's own file was a link to no share when it loaded, so it moved since.
+    files.push(root.join("mise.toml"));
+    // The project's own files were links to no share when they loaded, so they moved since.
+    let project_files = files_with_config(&project_file, vec![include]).collect();
     assert_eq!(
-        files_on_share(files.iter(), &[project_file].into()),
+        files_on_share(files.iter(), &project_files),
         [named_by_user]
     );
 }
