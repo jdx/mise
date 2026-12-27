@@ -4,17 +4,19 @@ use std::{
 };
 
 use console::{Term, style};
-use eyre::{Result, WrapErr, bail, eyre};
+use eyre::{Report, Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
 use jiff::Timestamp;
 
 use crate::args::{BackendArg, ToolArg};
+use crate::cli::install::combine_install_and_rebuild;
 use crate::config::config_file::ConfigFile;
 use crate::config::{
     Config, ConfigPathOptions, GlobalWriteSection, Settings, config_file,
     resolve_target_config_path,
 };
+use crate::errors::{Error, split_install_result};
 use crate::file::display_path;
 use crate::install_before::{resolve_cli_minimum_release_age, set_cli_minimum_release_age_cutoff};
 use crate::toolset::{
@@ -42,6 +44,9 @@ use crate::{config, env, exit, file};
 /// defaults, or `--env` to write `mise.ENV.toml` in the current directory (an
 /// existing `.mise.ENV.toml` is used instead). If you pass more than one, the
 /// last one wins.
+///
+/// If one of several tools fails to install, mise saves the others and exits with an
+/// error. `--remove` then removes nothing.
 ///
 /// See https://mise.jdx.dev/configuration.html#target-file-for-write-operations
 /// for filename overrides and config precedence. The change takes effect in an
@@ -441,7 +446,7 @@ impl Use {
                 }
             })
             .collect::<Result<_>>()?;
-        let mut versions = ts
+        let installed = ts
             .install_all_versions(
                 &mut config,
                 versions.clone(),
@@ -456,7 +461,19 @@ impl Use {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await;
+        // A tool that failed does not keep the others out of the config. The command still
+        // fails, after saving them.
+        let (mut versions, failure) = split_install_result(installed);
+        let mut removals: Vec<String> = vec![];
+        if let Err(err) = &failure {
+            versions = self.versions_to_save(versions, err);
+            if versions.is_empty() || self.is_dry_run() {
+                return failure;
+            }
+            // `mise use new --remove old` must not leave the project with neither.
+            removals = self.remove.drain(..).map(|ba| ba.short).collect();
+        }
 
         // Installation can take long enough for another `mise use` process to update this file.
         // Serialize only the read-modify-write phase, then re-read under the lock so we apply our
@@ -527,6 +544,7 @@ impl Use {
             cf.remove_tool(tool_name)?;
         }
 
+        let mut rebuilt = Ok(());
         if !self.is_dry_run() {
             cf.save()?;
             drop(config_lock.take());
@@ -537,13 +555,18 @@ impl Use {
 
             let config = Config::reset().await?;
             let ts = config.get_toolset().await?;
-            config::rebuild_shims_and_runtime_symlinks(
+            rebuilt = config::rebuild_shims_and_runtime_symlinks(
                 &config,
                 ts,
                 &versions,
                 crate::lockfile::LockfileUpdateMode::Normal,
             )
-            .await?;
+            .await;
+            // With a failed tool, say first what was saved.
+            if failure.is_ok() {
+                rebuilt?;
+                rebuilt = Ok(());
+            }
             if self.global {
                 crate::skills::auto_sync_global_skills(&config).await;
             } else {
@@ -552,7 +575,46 @@ impl Use {
         }
 
         self.render_success_message(cf.as_ref(), &versions, &self.remove)?;
-        Ok(())
+        if failure.is_err() {
+            let saved = versions.iter().map(|tv| tv.short()).collect_vec();
+            let added = self.added_tools();
+            let left_out = added
+                .iter()
+                .filter(|short| !saved.contains(&short.as_str()));
+            warn!(
+                "{} was not changed for {}, as not everything installed",
+                display_path(cf.get_path()),
+                left_out.chain(&removals).unique().join(", ")
+            );
+        }
+        combine_install_and_rebuild(failure, rebuilt)
+    }
+
+    /// Of the `installed` versions, those of tools that installed completely. The config keeps
+    /// the entry it has for a tool with a version that failed, and nothing is saved after an
+    /// interrupt.
+    fn versions_to_save(&self, installed: Vec<ToolVersion>, err: &Report) -> Vec<ToolVersion> {
+        let Some(Error::InstallFailed {
+            failed_installations,
+            ..
+        }) = err.downcast_ref::<Error>()
+        else {
+            return vec![];
+        };
+        if failed_installations
+            .iter()
+            .any(|(_, err)| Error::is_sigint(err))
+        {
+            return vec![];
+        }
+        installed
+            .into_iter()
+            .filter(|tv| {
+                !failed_installations
+                    .iter()
+                    .any(|(request, _)| request.ba().short == tv.ba().short)
+            })
+            .collect()
     }
 
     async fn get_config_file(&self, config: &Config) -> Result<Arc<dyn ConfigFile>> {

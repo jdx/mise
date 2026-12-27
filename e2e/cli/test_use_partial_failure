@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+# When one of several tools fails to install, `mise use` saves the others and
+# still fails.
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+TOML
+output=$(mise use tiny@2.0.0 dummy@other-dummy 2>&1) && fail "mise use must fail"
+assert_contains_text "$output" "Failed to install asdf:dummy@other-dummy"
+assert_contains_text "$output" "was not changed for dummy"
+assert "mise config get tools.tiny" "2.0.0"
+assert "mise config get tools.dummy" "1.0.0"
+assert_contains "mise ls --current tiny" "2.0.0"
+
+# A tool with several versions is saved only if all of them installed.
+assert_fail "mise use dummy@2.0.0 dummy@other-dummy tiny@3.1.0"
+assert "mise config get tools.dummy" "1.0.0"
+assert "mise config get tools.tiny" "3.1.0"
+
+# --remove waits until everything installed.
+output=$(mise use --remove tiny dummy@2.0.0 jq@999.999.999 2>&1) && fail "mise use must fail"
+assert_contains_text "$output" "was not changed for jq, tiny"
+assert "mise config get tools.tiny" "3.1.0"
+assert "mise config get tools.dummy" "2.0.0"
+
+# If nothing installed, or in a dry run, the file is not touched or created.
+cp mise.toml before.toml
+assert_fail "mise use dummy@other-dummy"
+assert "cmp mise.toml before.toml"
+mkdir empty
+assert_fail "mise use --path empty/mise.toml dummy@other-dummy"
+assert_fail "test -e empty/mise.toml"

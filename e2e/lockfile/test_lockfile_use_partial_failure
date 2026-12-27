@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+# `mise use` saves the tools that installed although another one failed. The
+# refusal to generate the lockfile then must not replace the reason.
+export MISE_LOCKFILE_MODE=generate
+unset MISE_LOCKFILE
+cat >mise.toml <<'TOML'
+[settings]
+lockfile = true
+
+[tools]
+tiny = "2.0.0"
+TOML
+mise install
+cp mise.lock before.lock
+output=$(mise use tiny@2.1.0 dummy@other-dummy 2>&1) && fail "mise use must fail"
+assert_contains_text "$output" "Failed to install asdf:dummy@other-dummy"
+assert_contains_text "$output" "previous lockfiles were preserved"
+assert "mise config get tools.tiny" "2.1.0"
+assert "cmp mise.lock before.lock"
+
+# Once everything installs, the lockfile has the tool that was saved before.
+assert_succeed "mise use dummy@1.0.0"
+assert_contains "cat mise.lock" 'version = "2.1.0"'
