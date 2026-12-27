@@ -1,6 +1,7 @@
 //! A finished local build is as good as ever while the signed cache can't be asked whether
 //! it has the package by now. That needs an attempt in which only the network failed.
 use super::super::hosted::got_no_answer;
+use super::output::is_miss;
 use eyre::Result;
 use jdix_nix_build::BuildError;
 use std::io::{self, Read};
@@ -41,8 +42,10 @@ impl Asked {
     }
 
     fn note(&self, key: &str, err: &io::Error) {
-        // The cache has a package whose archive it was asked for.
-        if !(key.ends_with(".narinfo") && got_no_answer(err)) {
+        // The cache has a package whose archive it was asked for. That it doesn't have one
+        // is no refusal, as jdix tells which of the errors comes first.
+        let harmless = key.ends_with(".narinfo") && (got_no_answer(err) || is_miss(key, err));
+        if !harmless {
             self.refused.store(true, Ordering::Relaxed);
         }
     }
@@ -78,7 +81,10 @@ fn is_unanswered(err: &eyre::Report) -> bool {
     err.chain()
         .any(|cause| match cause.downcast_ref::<BuildError>() {
             Some(BuildError::Cache(jdix_store::Error::Fetch { key, source })) => {
-                key.ends_with(".narinfo") && got_no_answer(source)
+                // If reading the answer failed, jdix keeps only that nothing more came.
+                // Any other failure to read it is in [Asked::refused].
+                key.ends_with(".narinfo")
+                    && (got_no_answer(source) || jdix_core::unavailable::is_unavailable(source))
             }
             _ => false,
         })
@@ -145,6 +151,10 @@ mod tests {
         for last in [false, true] {
             assert!(unanswered(&[("a.narinfo", 503)], last));
             assert!(unanswered(&[("a.narinfo", 503), ("b.narinfo", 429)], last));
+            // The first in order decides about a miss, whenever the other one came.
+            let miss = ("b.narinfo", 404);
+            assert_eq!(unanswered(&[("a.narinfo", 503), miss], last), !last);
+            assert_eq!(unanswered(&[miss, ("a.narinfo", 503)], last), last);
             for wrong in [("b.narinfo", 401), ("b.narinfo", 403), ("nar/b.nar", 503)] {
                 assert!(!unanswered(&[wrong], last), "{wrong:?}");
                 assert!(!unanswered(&[("a.narinfo", 503), wrong], last), "{wrong:?}");
@@ -166,32 +176,5 @@ mod tests {
         assert!(!unanswered(&|| eyre::eyre!("damaged")));
         assert!(!unanswered(&|| status(503).into()));
         assert!(!Asked::default().run(|| Ok(())).1);
-    }
-
-    #[test]
-    fn an_answer_that_ends_early_is_wrong() -> Result<()> {
-        struct Fails(Option<io::Error>);
-        impl Read for Fails {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(self.0.take().unwrap())
-            }
-        }
-        for (error, expected) in [
-            (io::ErrorKind::UnexpectedEof.into(), false),
-            (io::Error::other("cut"), false),
-            // As a stand-in for a body that stalls.
-            (status(503), true),
-        ] {
-            let asked = Asked::default();
-            let (_, unanswered) = asked.run(|| {
-                let body = asked.fetch("a.narinfo", |_| Ok(Fails(Some(error))));
-                let error = io::read_to_string(body?).unwrap_err();
-                // As jdix does.
-                jdix_core::checks::judge("a.narinfo", &error);
-                Err::<(), _>(failed("a.narinfo", error))
-            });
-            assert_eq!(unanswered, expected);
-        }
-        Ok(())
     }
 }

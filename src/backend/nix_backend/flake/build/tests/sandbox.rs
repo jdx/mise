@@ -865,3 +865,105 @@ fn a_finished_build_is_used_while_the_cache_gives_no_answer() -> Result<()> {
     }
     Ok(())
 }
+
+/// Asks a server on this machine, so that the errors are those of a real connection.
+#[test]
+#[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
+fn an_answer_that_stalls_is_none_and_one_that_ends_early_is_wrong() -> Result<()> {
+    use std::io::Write;
+    let case = Fixture::new(false, r#"[ "out" ]"#, None, false)?;
+    let local = case.local(None);
+    let path = case.build(local)?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let _entered = runtime.enter();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(1))
+        .build()?;
+    const HEAD: &str = "HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n";
+    for (answer, stalls) in [
+        (HEAD.to_owned(), true),
+        (format!("{HEAD}StorePath: /nix"), true),
+        (HEAD.to_owned(), false),
+        (format!("{HEAD}StorePath: /nix"), false),
+        // All of it, but no narinfo.
+        (format!("{HEAD}{}", "x".repeat(90)), true),
+    ] {
+        let complete = answer.ends_with('x') && !answer.ends_with("nix");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/a.narinfo", listener.local_addr()?);
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            stream.write_all(answer.as_bytes()).unwrap();
+            if stalls {
+                let _ = wait.recv();
+            }
+        });
+        let used = case.online(local, |_| {
+            super::super::super::super::install::send(client.get(&url))
+        });
+        drop(done);
+        server.join().unwrap();
+        if stalls && !complete {
+            assert_eq!(used?, path);
+        } else {
+            let error = format!("{:#}", used.unwrap_err());
+            assert!(!error.contains("finished build"), "{error}");
+        }
+    }
+    Ok(())
+}
+
+/// The finished build needs an input that is gone. It is not downloaded, as with --offline.
+#[test]
+#[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
+fn without_an_answer_no_input_is_downloaded() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cache = Cache::new(dir.path().join("inputs"))?;
+    let empty = Cache::new(dir.path().join("empty"))?;
+    let mut case = with_input(&cache)?;
+    let out = case.pkg.closure.outputs()["out"].clone();
+    case.pkg.program = Some(format!("{out}/bin/app"));
+    let cached = Local {
+        cache: &cache,
+        ..case.local(None)
+    };
+    let gone = Local {
+        cache: &empty,
+        ..cached
+    };
+    case.build(cached)?;
+    forget_retained_build(case.data.path())?;
+    let outage = |_: &str| {
+        let status = super::super::super::super::install::HttpStatus(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        );
+        Err::<io::Empty, _>(io::Error::other(status))
+    };
+    let build = case.online(gone, outage).map(|_| ());
+    let sandbox = sandbox_program(
+        &case.pkg,
+        case.root.path(),
+        &case.client,
+        false,
+        Some(gone),
+        outage,
+    )
+    .map(|_| ());
+    for result in [build, sandbox] {
+        let error = format!("{:#}", result.unwrap_err());
+        for part in [
+            "can't be used instead",
+            "missing locked flake input in offline mode",
+        ] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+    Ok(())
+}
