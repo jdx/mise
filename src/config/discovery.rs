@@ -138,19 +138,27 @@ pub(crate) fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
 
 /// Whether [`glob_in_dir`] leaves `pattern` to `glob::glob`, which follows every link it lists to
 /// find out what it is: one that is not a plain path below the folder, has `**`, or has a
-/// wildcard that starts with a dot. `glob::glob` also matches `.` and `..` for the last, which a
-/// directory listing never returns.
+/// wildcard that [`matches_dot_dirs`].
 pub(super) fn needs_glob_crate(pattern: &str) -> bool {
     Path::new(pattern)
         .components()
         .any(|component| match component {
             Component::Normal(name) => {
                 let name = name.to_string_lossy();
-                name.contains("**") || (name.starts_with('.') && name.contains(['*', '?', '[']))
+                name.contains("**") || matches_dot_dirs(&name)
             }
             Component::CurDir => false,
             _ => true,
         })
+}
+
+/// Whether the wildcard `name` matches `.` or `..`, as `.*` does and `.foo*` does not.
+/// `glob::glob` tries both for one that starts with a dot; a directory listing never returns them.
+pub(super) fn matches_dot_dirs(name: &str) -> bool {
+    name.starts_with('.')
+        && name.contains(['*', '?', '['])
+        && glob::Pattern::new(name)
+            .is_ok_and(|pattern| pattern.matches(".") || pattern.matches(".."))
 }
 
 /// Whether the directory spelled out by `pattern` before its first wildcard

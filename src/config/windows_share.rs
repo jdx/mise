@@ -362,6 +362,36 @@ mod tests {
     }
 
     #[test]
+    fn a_link_opened_by_name_is_found_without_the_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("inner")).unwrap();
+        let share = r"\\mise-test.invalid\share";
+        if symlink_dir(share, root.join("inner").join("remote")).is_err() {
+            return; // this account may not create symlinks
+        }
+        // Nothing that is listed counts, as in folders that cannot be listed.
+        let reaches = |opened: [&str; 2]| {
+            walk_reaches_network_share(
+                root,
+                100,
+                |names| {
+                    let next = opened.get(names.len());
+                    next.map(|name| name.to_string()).into_iter().collect()
+                },
+                |names| match names.iter().zip(opened).all(|(name, open)| name == open) {
+                    true => Visit::Enter(()),
+                    false => Visit::Skip,
+                },
+            )
+        };
+        // Windows lists neither of these spellings.
+        assert!(reaches(["INNER", "REMOTE"]));
+        assert!(!reaches(["INNER", "other"]));
+        assert!(!reaches(["other", "REMOTE"]));
+    }
+
+    #[test]
     fn a_link_to_a_network_share_is_found_below_a_folder() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
