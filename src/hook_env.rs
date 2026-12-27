@@ -359,7 +359,7 @@ fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
             return true;
         }
     }
-    if stale || have_trust_state_dirs_been_modified() {
+    if stale || missing_include_created() || have_trust_state_dirs_been_modified() {
         return true;
     }
     // Check if data dir has been modified (new tools installed, etc.)
@@ -432,7 +432,8 @@ pub fn should_exit_early(
     if have_mise_env_vars_been_modified() {
         return false;
     }
-    if deps_sources_changed() || flake_changed() || deps_reminder_due() {
+    if missing_include_created() || deps_sources_changed() || flake_changed() || deps_reminder_due()
+    {
         return false;
     }
     // The fast path already decided this run is necessary. Check it only after
@@ -497,6 +498,15 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
         trace!("watch files unmodified");
     }
     modified
+}
+
+/// Whether an include that safe mode skipped as missing can be read now, also through a link
+/// that was changed.
+fn missing_include_created() -> bool {
+    PREV_SESSION
+        .missing_includes
+        .iter()
+        .any(|path| crate::config::include_exists_now(path))
 }
 
 /// Whether the files behind the deps sources the session recorded changed:
@@ -590,6 +600,9 @@ pub struct HookEnvSession {
     /// without comparing directory mtimes that unrelated files would also change.
     #[serde(default)]
     pub watch_patterns: Vec<WatchPattern>,
+    /// The includes that safe mode skipped because there was no such file.
+    #[serde(default, with = "session_paths")]
+    missing_includes: Vec<PathBuf>,
     /// The sources of the `auto = true` deps providers that the staleness
     /// warning checked, so a change to one warns at the next prompt.
     #[serde(default)]
@@ -907,6 +920,7 @@ pub async fn build_session(
         tera_files: config.tera_files.clone(),
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
+        missing_includes: config.missing_includes(),
         deps_reminder_at: deps_sources
             .remind_after
             .map(|after| mtime_to_millis(SystemTime::now()).saturating_add(after.as_millis())),

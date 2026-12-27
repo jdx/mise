@@ -106,3 +106,68 @@ finally:
     except ProcessLookupError:
         pass
 PY
+
+# A command started by a template's exec() does not outlive mise when only mise is signalled,
+# and waiting for it does not keep the other checks running.
+cat >mise.toml <<'TOML'
+[doctor.checks.a_sibling]
+run = "echo $$ > a.pid; sleep 120"
+timeout = "60s"
+[doctor.checks.m_template]
+run = "{{ exec(command='touch exec-started; until test -e release; do sleep 0.1; done; touch exec-finished; echo touch run-started') }}"
+[doctor.checks.z_sibling]
+run = "echo $$ > z.pid; sleep 120"
+timeout = "60s"
+TOML
+MISE_JOBS=3 python3 - <<'PY'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+
+def alive(pid):
+    result = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return result.returncode == 0 and result.stdout.strip() and not result.stdout.strip().startswith("Z")
+
+
+for sig, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+    for file in ("exec-started", "exec-finished", "release", "a.pid", "z.pid"):
+        Path(file).unlink(missing_ok=True)
+    child = subprocess.Popen(
+        ["mise", "doctor", "project"], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    pids = []
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                pids = [int(Path(file).read_text()) for file in ("a.pid", "z.pid")]
+                if os.path.exists("exec-started"):
+                    break
+            except (FileNotFoundError, ValueError):
+                pass
+            assert child.poll() is None, child.returncode
+            assert time.monotonic() < deadline, "checks failed to start"
+            time.sleep(.05)
+        child.send_signal(sig)
+        # The template's command runs until it is released, so nothing below races with it.
+        deadline = time.monotonic() + 15
+        while any(alive(pid) for pid in pids):
+            assert time.monotonic() < deadline, "checks kept running while the template's command did"
+            time.sleep(.05)
+        # Longer than the second main gives blocking tasks before it exits without them.
+        time.sleep(1.5)
+        assert child.poll() is None, "mise exited before the template's command"
+        Path("release").touch()
+        assert child.wait(timeout=15) == code, child.returncode
+        assert os.path.exists("exec-finished"), "the template's command did not finish"
+        assert not os.path.exists("run-started"), "the check ran after the signal"
+    finally:
+        for pid in [child.pid, *pids]:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+PY

@@ -50,6 +50,7 @@ pub(crate) mod provenance;
 mod rebuild;
 mod remote_include;
 pub use remote_include::apply as apply_includes;
+pub(crate) use remote_include::exists_now as include_exists_now;
 pub mod schema;
 pub mod settings;
 mod tasks;
@@ -820,6 +821,14 @@ impl Config {
                 root: Some(dir),
                 patterns: vec![name.to_string()],
             })
+    }
+
+    /// The includes that safe mode skipped as missing.
+    pub(crate) fn missing_includes(&self) -> Vec<PathBuf> {
+        self.config_files
+            .values()
+            .flat_map(|cf| remote_include::missing_in_safe_mode(cf.as_ref()))
+            .collect()
     }
 
     fn daemon_label_inputs(&self) -> Vec<(PathBuf, &'static str)> {

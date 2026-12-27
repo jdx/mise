@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use super::configured_args::ConfiguredArgs;
 use crate::args::ToolArg;
 use crate::config::Config;
 use crate::skills::{OutdatedSkill, SkillsScope};
@@ -150,13 +151,25 @@ impl Outdated {
         } else {
             ConfigScope::All
         };
-        let mut builder = ToolsetBuilder::new()
-            .with_args(&self.tool)
-            .with_scope(scope);
-        if self.global {
-            builder = builder.without_runtime_env();
+        let global = self.global;
+        let builder = || {
+            let builder = ToolsetBuilder::new().with_scope(scope);
+            if global {
+                builder.without_runtime_env()
+            } else {
+                builder
+            }
+        };
+        let mut all_named_configured = true;
+        if !self.tool.is_empty() {
+            let effective = builder().build_unresolved(&config)?;
+            let configured = || effective.versions.keys().map(|ba| ba.as_ref());
+            let named = ConfiguredArgs::new(configured(), &self.tool, self.inactive)?;
+            named.warn_unmatched(configured());
+            all_named_configured = named.all_matched();
+            self.tool = named.tools;
         }
-        let mut ts = builder.build(&config).await?;
+        let mut ts = builder().with_args(&self.tool).build(&config).await?;
         let tool_set = self
             .tool
             .iter()
@@ -246,7 +259,8 @@ impl Outdated {
         } else {
             Default::default()
         };
-        let all_checked = checked.unchecked.is_empty()
+        let all_checked = all_named_configured
+            && checked.unchecked.is_empty()
             && skills.unchecked.is_empty()
             && plugins.unchecked.is_empty();
         // Plugins are listed with the skills: neither is a tool.

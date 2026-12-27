@@ -1400,13 +1400,16 @@ pub(crate) async fn fetch_github_config(
     let source = RepoCommit::github(repo, commit);
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     // As text, so that a listing over its own limit does not pass for a file over `max_bytes`.
-    let listing = list_repo_dir(source.api_url, repo, commit, dir, &mut 0)
+    let listing = github::list_repo_dir(source.api_url, repo, commit, dir)
         .await
         .map_err(|err| eyre!("{err:#}"))?;
     let is_file = listing.entries.iter().any(|entry| {
         entry.name == name && repo_entry_action(name, &entry.kind) == RepoEntryAction::Download
     });
     if !is_file {
+        if listing.entries.len() >= CONTENTS_API_LIMIT {
+            bail!("{path} is not among the files that GitHub lists of {repo} at {commit}");
+        }
         bail!("{path} is not a file of {repo} at {commit}");
     }
     let file_url = repo_file_url(source, path, listing.private);

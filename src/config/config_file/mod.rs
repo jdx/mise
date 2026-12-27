@@ -520,12 +520,19 @@ pub trait ConfigFile: Debug + Send + Sync {
         Default::default()
     }
 
-    /// Render a check's `run`, `description` and `hint` with this file's template context.
+    /// Render the text of a check that every report shows: its `description` and `hint`.
+    /// Its commands are left for [`Self::render_doctor_command`].
     fn render_doctor_check(
         &self,
         check: &crate::config::doctor::DoctorCheck,
     ) -> Result<crate::config::doctor::DoctorCheck> {
         Ok(check.clone())
+    }
+
+    /// Render a check's `run` or `skip_if` with this file's template context. A template can
+    /// run commands, so call this only once the check is due to run that command.
+    fn render_doctor_command(&self, command: &str) -> Result<String> {
+        Ok(command.to_string())
     }
 
     fn bootstrap_config(&self) -> Option<mise_config::bootstrap::BootstrapTomlConfig> {
