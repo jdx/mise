@@ -277,7 +277,9 @@ pub fn shim_farm_dirs() -> Vec<PathBuf> {
 /// write, and the function returns before locating the mise binary, so that steady
 /// state costs only the option checks.
 pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
-    // Each tool's bins with the names its own `exclude_bins` lists.
+    // Each tool's bins with the names its own `exclude_bins` lists. The other configs that
+    // list the tool have a say too (see [`ExcludedToolBins`]), but reading them all is too
+    // slow here. This only adds shims, so a name they keep is left for the next reshim.
     let mut bins_by_dir = BTreeMap::<PathBuf, Vec<(Vec<String>, BTreeSet<String>)>>::new();
     let mut lazy_bins_error = None;
     for tv in missing {
@@ -2478,14 +2480,11 @@ async fn get_desired_shims(
             continue;
         }
         match request.lazy_bins() {
-            Ok(Some(bins)) => {
-                let excluded = request.options().exclude_bins();
-                shims.extend(
-                    bins.into_iter()
-                        .flat_map(|bin| platform_shim_names(_mise_bin, &bin))
-                        .filter(|name| !shim_name_excluded(&excluded, name)),
-                )
-            }
+            Ok(Some(bins)) => shims.extend(
+                bins.into_iter()
+                    .flat_map(|bin| platform_shim_names(_mise_bin, &bin))
+                    .filter(|name| !configured.excluded.contains(request.ba(), name)),
+            ),
             Ok(None) => {}
             Err(err) if strict_lazy_bins => return Err(err),
             Err(err) => warn!("Skipping invalid lazy shim declaration: {err:#}"),
