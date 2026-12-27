@@ -1064,3 +1064,14 @@ assert_contains "cat ../closed.out" "pull request #$apart_pull was closed during
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-apart" "$apart_tip"
 assert "grep -c '\"POST\"' \"$API_LOG\"" "$opened"
 assert_empty "git status --porcelain"
+# Nor does the run change one that someone opens from the same branch instead.
+curl -fsS -o /dev/null -X PATCH -d '{"state": "open"}' "$PULLS_URL/$apart_pull"
+cat >../swap.sh <<SH
+curl -fsS -o /dev/null -X PATCH -d '{"state": "closed"}' "$PULLS_URL/$apart_pull"
+curl -fsS -o /dev/null -d '{"head": "mise/upgrade-apart", "base": "main", "title": "successor", "body": "<!-- mise upgrade --pr -->"}' "$PULLS_URL"
+SH
+DURING="sh $PWD/../swap.sh" APART=6 MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts >../swapped.out 2>&1
+assert_contains "cat ../swapped.out" "pull request #$apart_pull was closed during the run"
+assert "git -C \"$REMOTE\" rev-parse mise/upgrade-apart" "$apart_tip"
+assert "curl -fsS '$PULLS_URL?state=open&base=main' | jq -r '.[] | select(.head.ref == \"mise/upgrade-apart\").title'" "successor"
+assert_empty "git status --porcelain"

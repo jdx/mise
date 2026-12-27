@@ -43,12 +43,18 @@ assert_contains "$upgrade" "github.event.comment.user.id == github.event.issue.u
 assert_contains "$upgrade" "contains(github.event.comment.body, '- [x] <!-- mise rebase -->')"
 
 # A push to the default branch redoes the pull requests it left with conflicts.
+# It waits for the others, as a rebase does, so no two change a branch at once.
+assert_contains "$upgrade" "&& 'upgrade' ||"
 assert_contains "$upgrade" "  queue: max"
 assert_contains "$upgrade" "  push:
     branches: ['main']"
 git update-ref refs/remotes/origin/trunk "$(git commit-tree -m x "$(git hash-object -t tree -w /dev/null)")"
 git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/trunk
 assert_contains "$upgrade" "    branches: ['trunk']"
+# A local branch of that name makes the short form of the ref ambiguous.
+git update-ref refs/heads/origin/trunk refs/remotes/origin/trunk
+assert_contains "$upgrade" "    branches: ['trunk']"
+git update-ref -d refs/heads/origin/trunk
 # A branch filter gives some characters a meaning, which a branch name's don't have.
 git update-ref "refs/remotes/origin/team's-main+" refs/remotes/origin/trunk
 git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/team's-main+"

@@ -294,14 +294,13 @@ on:
 permissions: {{}}
 
 concurrency:
-  # A comment edit that asks for no rebase gets a group of its own, so it
-  # cannot replace a rebase that is waiting. Schedules and pushes share one, so
-  # they never update the same branch at once, and each waits its turn.
+  # Runs that update pull requests wait their turn, so no two change the same
+  # branch at once. A comment edit that asks for no rebase doesn't join them.
   group: >-
-    ${{{{ github.workflow }}}}-${{{{ github.event_name != 'issue_comment' && 'schedule' ||
+    ${{{{ github.workflow }}}}-${{{{ (github.event_name != 'issue_comment' ||
     github.event.comment.user.id == github.event.issue.user.id &&
     contains(github.event.comment.body, '{ticked}') &&
-    !contains(github.event.changes.body.from, '{ticked}') && github.event.issue.number ||
+    !contains(github.event.changes.body.from, '{ticked}')) && 'upgrade' ||
     github.run_id }}}}
   cancel-in-progress: false
   queue: max
@@ -335,17 +334,16 @@ jobs:
 /// The remote's default branch as the clone recorded it, or else `main`.
 fn default_branch() -> String {
     Command::new("git")
-        .args([
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ])
+        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
         .output()
         .ok()
         .filter(|out| out.status.success())
         .and_then(|out| String::from_utf8(out.stdout).ok())
-        .and_then(|name| name.trim().strip_prefix("origin/").map(str::to_string))
+        .and_then(|name| {
+            name.trim()
+                .strip_prefix("refs/remotes/origin/")
+                .map(str::to_string)
+        })
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "main".to_string())
 }

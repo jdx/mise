@@ -1050,7 +1050,7 @@ where
     // is open: a closed one's branch stays, and need not be fetched again.
     if opts.unplanned
         && repo
-            .open_pull(&target.branch, &target.base)
+            .open_target_pull(target, opts.only)
             .await?
             .filter(PullRequest::is_mise)
             .is_none()
@@ -1101,7 +1101,7 @@ where
             target.branch
         );
         if opts.rebasable() {
-            match repo.open_pull(&target.branch, &target.base).await {
+            match repo.open_target_pull(target, opts.only).await {
                 Ok(Some(pull)) => repo.offer_rebase(&pull, &target.base, &[]).await,
                 Ok(None) => {}
                 Err(err) => warn!(
@@ -1318,7 +1318,7 @@ where
             }
             let open = match close || fixups > 0 {
                 true => repo
-                    .open_pull(&target.branch, &target.base)
+                    .open_target_pull(target, opts.only)
                     .await?
                     .filter(PullRequest::is_mise),
                 false => None,
@@ -1475,9 +1475,9 @@ where
     );
     // Someone who closes a pull request does not want its updates, so they
     // wait for one that adds something. An open pull request is asked for.
-    let open = repo.open_pull(&target.branch, &target.base).await?;
+    let open = repo.open_target_pull(target, opts.only).await?;
     if let Some(number) = opts.only
-        && open.as_ref().map(|pull| pull.number) != Some(number)
+        && open.is_none()
     {
         info!(
             "pull request #{number} was closed during the run, so nothing was pushed to {}",
@@ -1673,7 +1673,7 @@ where
         && files.iter().map(PathBuf::as_path).collect::<BTreeSet<_>>()
             == own_files.iter().map(Path::new).collect::<BTreeSet<_>>()
         && git.same_files(&own_files, &commit, &own.commit)?
-        && let Some(pull) = repo.open_pull(&target.branch, &target.base).await?
+        && let Some(pull) = repo.open_target_pull(target, opts.only).await?
         && git.remote_tip(repo, &target.branch)? == tip
         && remote_base_unchanged()?
     {
@@ -1723,7 +1723,7 @@ where
     if opts.rebase.is_none()
         && let Some(open) = &open
         && repo
-            .open_pull(&target.branch, &target.base)
+            .open_target_pull(target, opts.only)
             .await?
             .is_none_or(|now| now.number != open.number)
     {
@@ -1737,7 +1737,7 @@ where
         // The box was checked on this pull request: redo it only while it is
         // still the branch's open one, rather than open another, and replace
         // the commits on its branch only then.
-        let open = repo.open_pull(&target.branch, &target.base).await?;
+        let open = repo.open_target_pull(target, opts.only).await?;
         if open.as_ref().map(|pr| pr.number) != Some(number) {
             bail!(
                 "pull request #{number} is no longer the open pull request of {}, so it was not rebased",
@@ -1759,7 +1759,7 @@ where
     // clone's history may not reach it; a base or commit it can't compare
     // counts as one the checkout is ahead of.
     if let Some(open) = repo
-        .open_pull(&target.branch, &target.base)
+        .open_target_pull(target, opts.only)
         .await?
         .filter(|pull| pull.is_mise() && pull.merges_automatically())
     {
@@ -3211,6 +3211,17 @@ impl GithubRepo {
             .append_pair("base", base);
         let open: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
         Ok(open.into_iter().next())
+    }
+
+    /// The target's open pull request. With `only`, another one than that
+    /// counts as none, so that a run for one leaves its successor alone.
+    async fn open_target_pull(
+        &self,
+        target: &Target,
+        only: Option<u64>,
+    ) -> Result<Option<PullRequest>> {
+        let open = self.open_pull(&target.branch, &target.base).await?;
+        Ok(open.filter(|pull| only.is_none_or(|number| pull.number == number)))
     }
 
     /// The number and branch of each open pull request to `base` that mise
