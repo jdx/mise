@@ -4,7 +4,9 @@ use super::super::{admission::admit, hosted, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, ensure, eyre};
-use jdix_lib::nix::nixpkgs::{LargeSource, SelectError, Tool, select_tool};
+use jdix_lib::nix::nixpkgs::{
+    LargeSource, Record as NixpkgsRecord, SelectError, Tool, select_tool,
+};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -260,6 +262,35 @@ fn versioned_names(attr: &str, version: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether two packages have the same program in different versions. A name with a number
+/// says nothing: odin is a compiler and odin2 a synthesizer.
+fn same_program(a: &Tool, b: &Tool) -> bool {
+    let (one, two) = (a.record(), b.record());
+    if one.main_program == two.main_program {
+        return true;
+    }
+    // python3.14 and python3.12 are both of python3. boltctl of one bolt and bolt of another
+    // are of unrelated packages.
+    let stem = |program: &str| {
+        program
+            .replace(|c: char| c.is_ascii_digit() || "._-".contains(c), "")
+            .to_lowercase()
+    };
+    stem(&one.main_program) == stem(&two.main_program)
+        && package_name(&one.selection)
+            .is_some_and(|name| package_name(&two.selection).is_some_and(|other| name == other))
+}
+
+/// The name of a package without its version, if its store path has both.
+fn package_name(record: &NixpkgsRecord) -> Option<&str> {
+    let (_, name) = record
+        .store_path
+        .strip_prefix("/nix/store/")?
+        .split_once('-')?;
+    let (name, _) = name.split_once(&format!("-{}", record.version))?;
+    (!name.is_empty() && !record.version.is_empty()).then_some(name)
+}
+
 /// What to use instead of `tool` for `version`, which it doesn't have. Only for an error:
 /// this evaluates other packages.
 fn versioned_tool(
@@ -276,7 +307,7 @@ fn versioned_tool(
             let matches = has
                 .strip_prefix(&wanted)
                 .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
-            (matches && has != selected).then_some(found)
+            (matches && has != selected && same_program(tool, &found)).then_some(found)
         })
 }
 
@@ -651,14 +682,21 @@ mod tests {
     #[test]
     fn another_version_names_the_package_that_has_it() -> Result<()> {
         let module = r#"{ system, ... }:
-        let mk = name: version: derivation {
-          inherit system; name = "sample"; builder = "/unused";
-        } // { inherit version; meta.mainProgram = "sample"; };
+        let
+          package = name: version: program: derivation {
+            inherit system; name = "${name}-${version}"; builder = "/unused";
+          } // { inherit version; meta.mainProgram = program; };
+          mk = name: version: package name version name;
         in {
           node = mk "node" "24.15.0"; node_24 = mk "node" "24.15.0"; node_22 = mk "node" "22.22.3";
           node_21 = throw "end of life"; node_2 = mk "node" "22.22.3";
-          python3 = mk "python" "3.13.1"; python312 = mk "python" "3.12.9";
-          jdk = mk "jdk" "25.0.1+9"; jdk21 = mk "jdk" "21.0.13+2";
+          python3 = package "python3" "3.13.1" "python3.13";
+          python312 = package "python3" "3.12.9" "python3.12";
+          jdk = package "zulu" "25.0.1+9" "java"; jdk21 = package "openjdk" "21.0.13+2" "java";
+          # Other programs whose names only look like versions.
+          odin = mk "odin" "2026-12"; odin2 = package "odin2" "2.4.1" "Odin2";
+          f3 = mk "f3" "10.0"; f2 = mk "f2" "2.2.2";
+          bolt = package "bolt" "0.9.10" "boltctl"; bolt_19 = mk "bolt" "19.1.7";
         }"#;
         let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])?;
         let hash = jdix_store::source::nar_hash(&nar);
@@ -685,6 +723,9 @@ mod tests {
             ("node", "24.1", None),
             ("node", "20", None),
             ("node", "lts", None),
+            ("odin", "2", None),
+            ("f3", "2", None),
+            ("bolt", "19", None),
         ] {
             let tool = select(attr)?;
             let found = versioned_tool(&tool, version, select);

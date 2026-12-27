@@ -23,6 +23,8 @@ in {
   nodejs = mk "node" "24.15.0";
   nodejs_22 = mk "node" "22.22.3";
   nodejs_20 = throw "nodejs_20 is end of life";
+  odin = mk "odin" "2026-12";
+  odin2 = mk "odin2" "2.4.1";
   python3 = mk "python3" "3.13.1";
   python312 = mk "python3" "3.12.9";
 }"""
@@ -47,6 +49,8 @@ assert_fail_contains "mise install nix:python3@3.12" "use nix:python312, which p
 for version in 20 18; do
   assert_fail_contains "mise install nix:nodejs@$version" "Request that version, or use another backend for $version"
 done
+# Nor another program that only looks like a version of it.
+assert_fail_contains "mise install nix:odin@2" "Request that version, or use another backend for 2"
 # It is only named. What was asked for stays as it is.
 assert_not_contains "mise ls 2>&1" "nodejs_22"
 assert "mise latest nix:nodejs" "24.15.0"
