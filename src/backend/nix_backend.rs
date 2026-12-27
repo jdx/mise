@@ -320,7 +320,7 @@ impl Backend for NixBackend {
         // This also runs when a tool named by the user is already installed.
         // The programs work without the links, except those that need them.
         if let Err(err) = install::complete_slot(&tv.install_path()) {
-            debug!("cannot complete the Nix installation for {tv}: {err:#}");
+            warn!("cannot complete the Nix installation for {tv}: {err:#}");
         }
         Ok(())
     }
