@@ -4,14 +4,51 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use async_trait::async_trait;
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use jiff::Timestamp;
 use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 
-use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
+use super::super::DepsUpgrade;
+use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
+use super::{files, workflow};
 use crate::http::HTTP;
+
+/// The Docker Hub and GHCR images in Dockerfiles and workflows.
+pub(in super::super) struct Docker;
+
+#[async_trait(?Send)]
+impl Planner for Docker {
+    fn name(&self) -> &'static str {
+        "docker"
+    }
+
+    fn title(&self) -> &'static str {
+        "Update Docker images"
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            bump: true,
+            release_age: true,
+            exclude_path: true,
+        }
+    }
+
+    fn used(&self, root: &Path) -> Result<bool> {
+        used(root)
+    }
+
+    async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+        plan(root, opts).await
+    }
+
+    async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+        names(root, opts)
+    }
+}
 
 #[derive(Deserialize)]
 struct Tag {
@@ -423,7 +460,7 @@ fn image_files(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<(PathBuf, bo
 
 /// Whether a file at `root` references an image an update can move while it
 /// keeps its tag: one with a digest, or a numeric tag on Docker Hub.
-pub(super) fn used(root: &Path) -> Result<bool> {
+fn used(root: &Path) -> Result<bool> {
     for (path, yaml) in image_files(root, &[])? {
         let text = std::fs::read_to_string(root.join(&path))?;
         let references = if yaml {
@@ -439,7 +476,7 @@ pub(super) fn used(root: &Path) -> Result<bool> {
 }
 
 /// The names of the images the files reference, read without resolving any.
-pub(super) fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for (path, yaml) in image_files(root, &opts.exclude_path)? {
         let text = std::fs::read_to_string(root.join(&path))?;
@@ -453,7 +490,7 @@ pub(super) fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>>
     Ok(names)
 }
 
-pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
     let cutoff = cutoff(opts)?;

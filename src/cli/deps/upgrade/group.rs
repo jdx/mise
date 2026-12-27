@@ -9,12 +9,22 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, ci, custom, discover,
-    github_token_vars,
+    DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, custom, discover,
+    github_token_vars, planner,
 };
 use crate::config::Config;
 use crate::deps::DepsCommand;
 use crate::toolset::ToolsetBuilder;
+
+/// Whether `provider` leaves out the packages `exclude_packages` names.
+pub(in crate::cli) fn excludes_packages(provider: &str) -> bool {
+    planner::find(provider).is_some()
+}
+
+/// The providers `exclude_packages` applies to, as a message lists them.
+pub(in crate::cli) fn excluding_packages() -> String {
+    planner::all(", ")
+}
 
 /// Which of a provider's packages a group takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +99,7 @@ pub(in crate::cli) struct Found {
 
 /// The providers with files in the project at `root`, in the order their
 /// groups run: package managers with a manifest and a lockfile, the project's
-/// own `[deps.<name>.upgrade]` providers, GitHub Actions and Docker images.
+/// own `[deps.<name>.upgrade]` providers, and the ones that plan ahead.
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
     let config = Config::get().await?;
     let custom = custom::found(&config, root).await?;
@@ -120,11 +130,15 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         bump: plans,
         release_age: plans,
     }));
-    found.extend(ci::found(root)?.into_iter().map(|provider| Found {
-        provider: provider.to_string(),
-        bump: true,
-        release_age: true,
-    }));
+    found.extend(
+        planner::found(root)?
+            .into_iter()
+            .map(|(name, takes)| Found {
+                provider: name.to_string(),
+                bump: takes.bump,
+                release_age: takes.release_age,
+            }),
+    );
     Ok(found)
 }
 
@@ -175,8 +189,10 @@ pub(in crate::cli) async fn package_names(
         breaking: None,
         held: vec![],
     };
-    if matches!(provider, "github-actions" | "docker") {
-        return Ok(Some(ci::names(&options(&everything)).await?));
+    if let Some(planner) = planner::find(provider) {
+        let mut opts = options(&everything);
+        opts.bump = planner.takes().bump;
+        return Ok(Some(planner::names(planner, &opts).await?));
     }
     let mut upgrades = discover(Some(provider), None).await?;
     if let Some(custom) = upgrades.custom.first_mut() {
@@ -290,7 +306,7 @@ pub(in crate::cli) fn normalize_source_url(url: &str) -> String {
 /// bump. A cargo or npm group with `bump` takes every package, since it also
 /// refreshes the ones whose requirement need not change.
 pub(in crate::cli) async fn bumpable_names(provider: &str) -> Result<Option<BTreeSet<String>>> {
-    if matches!(provider, "github-actions" | "docker") {
+    if planner::find(provider).is_some() {
         return Ok(None);
     }
     let mut upgrades = discover(Some(provider), None).await?;
@@ -564,8 +580,8 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             })
             .collect::<Vec<_>>()
     };
-    if matches!(provider, "github-actions" | "docker") {
-        let (changes, edits) = ci::plan_group(&options(req)).await?;
+    if let Some(planner) = planner::find(provider) {
+        let (changes, edits) = planner::plan_group(planner, &options(req)).await?;
         let packages = planned(changes);
         let upgrades = if packages.is_empty() {
             Upgrades::default()

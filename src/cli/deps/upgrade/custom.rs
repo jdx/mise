@@ -76,10 +76,7 @@ fn definitions(
 
 /// Names of mise's own providers, which a project cannot override.
 fn is_built_in(name: &str) -> bool {
-    matches!(
-        name,
-        "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
-    )
+    mise_config::deps::UPGRADE_PROVIDERS.contains(&name)
 }
 
 /// Each of the project's providers by name, with its files and whether it plans

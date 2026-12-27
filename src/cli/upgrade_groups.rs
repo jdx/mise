@@ -364,10 +364,11 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
             && !group
                 .providers
                 .keys()
-                .any(|provider| matches!(provider.as_str(), "github-actions" | "docker"))
+                .any(|provider| deps_upgrade::group::excludes_packages(provider))
         {
             errors.push(format!(
-                "[upgrade_prs.groups.{name}] exclude_packages applies only to github-actions and docker, and this group takes neither"
+                "[upgrade_prs.groups.{name}] exclude_packages applies only to {}, and this group takes none of them",
+                deps_upgrade::group::excluding_packages()
             ));
         }
         // Packages must also come from one of these repositories.
