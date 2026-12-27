@@ -4769,6 +4769,7 @@ Values are quoted and escaped where needed so mise reads them back unchanged. To
     flag --redacted help="Only include variables marked for redaction; their values are printed unmasked"
     flag --values help="Only show values of environment variables"
     flag --paths help="Print the PATH entries mise manages, in PATH order, one per line"
+    flag --require-trust help="Require prior trust for agent environment lookups, even in CI" hide=#true
     flag --flake help="[experimental] Add a local flake's development shell to the environment" require_equals=#true value_optional=#true default_missing=. {
         long_help #"""
 [experimental] Add a local flake's development shell to the environment

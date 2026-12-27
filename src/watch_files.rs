@@ -317,7 +317,7 @@ async fn execute_task(
     // Nobody typed this `mise run`, so it must not trust the config it loads.
     env.insert(
         crate::config::config_file::REQUIRE_EXPLICIT_TRUST_ENV.to_string(),
-        "1".to_string(),
+        crate::config::config_file::child_trust_marker().to_string(),
     );
     if let Some(cwd) = &*dirs::CWD {
         env.insert(

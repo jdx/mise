@@ -80,12 +80,22 @@ pub(crate) struct Env {
     #[usage(long)]
     paths: bool,
 
+    /// Require prior trust for agent environment lookups, even in CI
+    #[usage(long, hide = true)]
+    require_trust: bool,
+
     #[usage(flatten)]
     flake: crate::cli::flake_args::FlakeArgs,
 }
 
 impl Env {
     pub(crate) async fn run(self) -> Result<()> {
+        if self.require_trust {
+            eyre::ensure!(
+                crate::config::config_file::requires_agent_trust(),
+                "failed to enable explicit trust"
+            );
+        }
         self.flake.check_next_word()?;
         let mut config = Config::get().await?;
         let mut ts = ToolsetBuilder::new()

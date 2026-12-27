@@ -1,0 +1,11 @@
+{
+  "name": "mise",
+  "owner": { "name": "jdx" },
+  "plugins": [
+    {
+      "name": "mise",
+      "source": "./packaging/agents/mise",
+      "description": "Use project tools, environment variables and tasks with mise."
+    }
+  ]
+}

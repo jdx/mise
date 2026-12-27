@@ -5,6 +5,9 @@ socialDescription: "Give coding agents a project's mise tools without wrapping e
 
 # Coding agents
 
+[Install the mise plugin for your agent](/agents/shells.html) to find project
+tasks and use the documentation that matches your version of mise.
+
 If a project command works in your terminal but fails in a coding agent,
 check the working directory and executable in both places. For a trusted
 Node project, run these commands from the project root in each session.

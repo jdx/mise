@@ -1060,6 +1060,46 @@ fn preprocess_args_for_naked_run(cmd: &usage_rs::Command<'_>, args: &[String]) -
     result
 }
 
+/// Before settings can cache a CI trust decision, and while the process is
+/// single threaded, pass the agent's trust policy on to nested mise commands.
+pub(crate) fn init_agent_trust(args: &[String]) {
+    if !args
+        .iter()
+        .skip(1)
+        .any(|arg| matches!(arg.as_str(), "mcp" | "--require-trust"))
+    {
+        return;
+    }
+    *crate::env::ARGS.write().unwrap() = args.to_vec();
+    if !crate::env::is_mise_binary(*crate::env::MISE_BIN_NAME) || *crate::env::MISE_TOOL_STUB {
+        return;
+    }
+    let argv = args
+        .iter()
+        .skip(1)
+        .map(std::ffi::OsStr::new)
+        .collect::<Vec<_>>();
+    let mut parser = usage_rs::Parser::new(Cli::command(), &argv);
+    let mut env_command = false;
+    while let Some(Ok(event)) = parser.next_event() {
+        match event {
+            usage_rs::Event::Command(command) => match command.name {
+                "mcp" => {}
+                "env" => {
+                    env_command = true;
+                    continue;
+                }
+                _ => return,
+            },
+            usage_rs::Event::Flag { flag, .. }
+                if env_command && flag.longs.contains(&"require-trust") => {}
+            _ => continue,
+        }
+        crate::env::set_var(config_file::REQUIRE_EXPLICIT_TRUST_ENV, "agent");
+        return;
+    }
+}
+
 /// Load `.miserc.toml` for the directory this run works in.
 fn init_miserc(args: &[String]) -> Result<()> {
     // A shim's or a tool stub's arguments are the tool's, not mise's.

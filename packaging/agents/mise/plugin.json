@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "mise",
+  "version": "1.0.0",
+  "description": "Use project tools, environment variables and tasks with the instructions and docs built into the installed mise.",
+  "author": { "name": "jdx", "url": "https://github.com/jdx" },
+  "homepage": "https://mise.jdx.dev/agents/shells.html",
+  "repository": "https://github.com/jdx/mise",
+  "license": "MIT"
+}

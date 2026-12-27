@@ -115,7 +115,10 @@ pub(crate) async fn run(
         }
     }
     let mut child = tokio::process::Command::new(&*env::MISE_BIN);
-    child.args(&child_args).env(REQUIRE_EXPLICIT_TRUST_ENV, "1");
+    child.args(&child_args).env(
+        REQUIRE_EXPLICIT_TRUST_ENV,
+        config_file::child_trust_marker(),
+    );
     if let Some(writer) = report_writer {
         // The staging directory belongs to the report writer, not the worktree:
         // a second Ctrl-C drops this future and removes the worktree before the

@@ -4,13 +4,38 @@ description: "Set up a shell hook for Claude Code, Codex or another agent that s
 
 # Agent shell setup
 
-Set up a shell hook for Claude Code, Codex or another agent that starts a fresh process for each command.
+Install the plugin for your agent after [installing mise](/installing-mise.html).
+Start a new session with your trusted `mise` installation first on the agent's
+`PATH`. Keep the current directory and checkout-controlled directories out of
+the search path ahead of mise. Shell hooks run that executable before it can
+check whether you trust the project.
+Try asking **Which tools and tasks does this project define?**
 
-An interactive shell normally updates PATH at the prompt. A fresh
-non-interactive shell may never run that hook. For a single command, try
-`mise exec -- node --version`. For a longer session, evaluate the
-output of the shell hook in the process that launches the commands. A [shim](/dev-tools/shims.html) needs a version selected in that
-command's working directory.
+| Agent                                                                  | How project commands get tools and `[env]`                 |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------- |
+| [Claude Code](#claude-code-plugin)                                     | Automatically before each Bash command                     |
+| [OpenCode](#opencode)                                                  | Automatically when a shell starts                          |
+| [Pi](#pi)                                                              | Automatically for the Bash tool                            |
+| [Codex](#codex), [GitHub Copilot CLI](#copilot-cli), [Cursor](#cursor) | The skill tells the agent to use `mise exec` or `mise run` |
+
+Each plugin points the agent to [the skill and docs in your installed mise](/agents/skill.html#mise-skill).
+Review each project before trusting it. If you declare a lazy tool, running
+it for the first time can install it through a shim or `mise exec`, even with
+`MISE_AUTO_INSTALL=0`.
+Like your own shell, an agent running a project command can access secrets in
+`[env]`. Trusted configs can run scripts.
+
+OpenCode and Pi use `mise env --json --require-trust` to load trusted config,
+even in CI. The result adds or overrides variables but cannot unset inherited
+ones. If the lookup fails, the command keeps its original environment.
+With older versions that lack this flag, the plugins for OpenCode, Pi, Codex, Copilot CLI and Cursor can still point to
+the bundled docs. Upgrade mise before asking the agent to run project commands.
+
+An agent's shell may skip the interactive startup files where you put
+`mise activate`. Automatic activation uses the directory where the command
+starts. To switch projects, start a new command in the other directory so the
+hook checks that project's config. A `cd` inside a command keeps the original
+environment until the command ends.
 
 ## Claude Code {#claude-code}
 
@@ -61,9 +86,8 @@ marketplace in the repository's `.claude/settings.json`:
    npm install -g mise
    ```
 
-3. Start a new session, and ask Claude to run `mise trust` if the project's
-   config [needs trust](/security.html#configuration-trust). Until then,
-   commands such as `node` can fail with a trust error.
+3. Start a new session. If the project's config [needs trust](/security.html#configuration-trust),
+   review it yourself before running `mise trust` in the cloud environment.
 
 ### Set up the hook by hand {#claude-code-hook}
 
@@ -125,16 +149,77 @@ so. A config that mise does not [trust](/cli/trust.html) is not loaded.
 
 ## Codex {#codex}
 
-Codex runs commands through your login shell by default, so the tools in your
-login profile apply. Add [shims to your login profile](/dev-tools/shims.html#how-to-add-mise-shims-to-path)
-and run `mise install` in the project. Shims are weaker than the Claude Code
-setup: they put a project's `[env]` variables only on the tool they launch and
-its children, so `echo "$FOO"` in the shell still sees nothing, and a tool the
-current directory's config does not select fails with `No version is set for
-shim`. Check
-Codex's own documentation for how it selects the shell, because mise cannot
-change that. This setup has not been tested here the way the Claude Code hook
-has.
+```sh
+codex plugin marketplace add jdx/mise --sparse .agents/plugins --sparse packaging/agents/mise
+codex plugin add mise@mise
+```
+
+The skill guides Codex to run project commands through mise. For bare commands,
+you can also [add shims to your login profile](/dev-tools/shims.html#how-to-add-mise-shims-to-path).
+A shim gives `[env]` to the tool and its children. For shell expansion in a
+project you've reviewed and trusted, have Codex run the shell through mise
+with the same safeguards the skill uses.
+
+```sh
+__MISE_REQUIRE_EXPLICIT_TRUST=agent MISE_AUTO_INSTALL=0 mise exec -- sh -c 'echo "$NODE_ENV"'
+```
+
+## GitHub Copilot CLI {#copilot-cli}
+
+```sh
+copilot plugin marketplace add jdx/mise
+copilot plugin install mise@mise
+```
+
+## Cursor {#cursor}
+
+Import [jdx/mise](https://github.com/jdx/mise) as a team marketplace and
+install **mise**. For a local install, [get the plugin files](#plugin-files)
+and copy the `mise` directory to `~/.cursor/plugins/local/mise`, then reload
+Cursor. Your organization may restrict local plugins.
+
+## Get the plugin files {#plugin-files}
+
+For OpenCode, Pi or a local Cursor install, keep a small checkout of the plugin:
+
+```sh
+git clone --depth 1 --filter=blob:none --sparse https://github.com/jdx/mise.git ~/.local/share/mise-plugins
+git -C ~/.local/share/mise-plugins sparse-checkout set packaging/agents/mise
+```
+
+Update with `git -C ~/.local/share/mise-plugins pull --ff-only`. Refresh any
+copies you made and restart the agent.
+
+## OpenCode {#opencode}
+
+[Get the plugin files](#plugin-files). In OpenCode 2, add the absolute path
+to the plugin directory to `plugins` in `~/.config/opencode/opencode.json`.
+Replace `/home/me` with your home directory.
+
+```json
+{
+  "plugins": ["file:///home/me/.local/share/mise-plugins/packaging/agents/mise"]
+}
+```
+
+For OpenCode 1 use `plugin` and the adapter file instead:
+
+```json
+{
+  "plugin": ["file:///home/me/.local/share/mise-plugins/packaging/agents/mise/opencode-v1.js"]
+}
+```
+
+## Pi {#pi}
+
+[Get the plugin files](#plugin-files), then install the local package:
+
+```sh
+pi install ~/.local/share/mise-plugins/packaging/agents/mise
+```
+
+This extension replaces Pi's Bash tool. Avoid combining it with another
+extension that replaces the same tool.
 
 ## Other agents
 

@@ -1165,10 +1165,25 @@ pub fn untrusted_env_files() -> Vec<(PathBuf, Option<PathBuf>)> {
 /// a `yes` setting. Untrusted config fails with [`UntrustedConfig`] instead,
 /// and so do the task files a typed `mise run` would be the consent to run.
 /// The variable is inherited, so a `mise` a task starts follows it too.
+/// The value `agent` also disables automatic CI trust. Preserve it when
+/// setting the marker on a child that always needs explicit trust.
 pub const REQUIRE_EXPLICIT_TRUST_ENV: &str = "__MISE_REQUIRE_EXPLICIT_TRUST";
 
 static REQUIRE_EXPLICIT_TRUST: Lazy<bool> =
     Lazy::new(|| std::env::var_os(REQUIRE_EXPLICIT_TRUST_ENV).is_some_and(|v| !v.is_empty()));
+
+/// Agent lookups and the MCP server require prior trust even on a CI runner.
+/// Other callers such as `run --at` keep their existing CI trust policy.
+pub fn requires_agent_trust() -> bool {
+    static AGENT: Lazy<bool> =
+        Lazy::new(|| std::env::var_os(REQUIRE_EXPLICIT_TRUST_ENV).is_some_and(|v| v == "agent"));
+    *AGENT
+}
+
+/// A child must keep the stricter policy when its caller acts for an agent.
+pub fn child_trust_marker() -> &'static str {
+    if requires_agent_trust() { "agent" } else { "1" }
+}
 
 /// Whether this process trusts nothing on its own. See [`REQUIRE_EXPLICIT_TRUST_ENV`].
 pub fn requires_explicit_trust() -> bool {
@@ -1752,8 +1767,8 @@ fn is_trusted_without_config_paths(
         if !trusted {
             return false;
         }
-    } else if mise_util::testing::in_tests() || *mise_util::env::IS_CI {
-        // in tests/CI we trust everything
+    } else if mise_util::testing::in_tests() || (*mise_util::env::IS_CI && !requires_agent_trust())
+    {
         return true;
     } else if !record.owned {
         // No direct trust record. A config inside a linked git worktree

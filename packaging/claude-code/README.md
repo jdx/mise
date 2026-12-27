@@ -4,7 +4,7 @@
 `docs/public/claude-code/marketplace.json`, which the docs site serves at
 <https://mise.jdx.dev/claude-code/marketplace.json>. Claude Code then fetches
 only the `mise` directory next to this file, from the `main` branch. For users,
-see <https://mise.jdx.dev/agents.html#claude-code-plugin>.
+see <https://mise.jdx.dev/agents/shells.html#claude-code-plugin>.
 
 `.claude-plugin/marketplace.json` at the root of the repository is a copy of
 that file. Claude Code and claude.ai read it when someone adds `jdx/mise` as a

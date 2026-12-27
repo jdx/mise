@@ -29,6 +29,11 @@ On Windows, run `irm https://mise.run/powershell | iex` in PowerShell. For
 Homebrew, apt, dnf and other package managers, see
 [Installing mise](/installing-mise.html).
 
+**Using a coding agent?** [Install the mise plugin for your agent](/agents/shells.html)
+before you start a session. It helps Claude Code, Codex, OpenCode, Pi, GitHub
+Copilot CLI and Cursor find the project's tools and tasks and use the docs
+for your installed mise version.
+
 ## 2. Run a tool {#mise-exec-run}
 
 Start in a directory you control outside any existing project. Create a
