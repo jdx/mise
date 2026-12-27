@@ -1538,7 +1538,7 @@ fn resolve_task_include_plan(
                     tc.task_config
                         .excludes
                         .clone()
-                        .map(|excludes| (excludes, tc.excludes_root.clone(), false))
+                        .map(|excludes| (excludes, tc.excludes_root.clone(), tc.excludes_global))
                 })
             })
             .unwrap_or_default();

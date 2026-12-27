@@ -54,15 +54,20 @@ fn share_of(path: &Path, is_remote: impl Fn(u8) -> bool) -> Option<Share> {
     }
 }
 
-/// Whether the drive `letter` is mapped to a share, from what Windows knows of its drives.
+/// Whether the drive `letter` is mapped to a share, from what Windows knows of its drives. One
+/// that Windows cannot tell the kind of, or that has no root, may be a mapping that is not
+/// connected, so it counts too.
 #[cfg(windows)]
 fn is_remote_drive(letter: u8) -> bool {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-    // `DRIVE_REMOTE`, which windows-sys keeps behind another feature
+    // These are in windows-sys behind another feature.
+    const DRIVE_UNKNOWN: u32 = 0;
+    const DRIVE_NO_ROOT_DIR: u32 = 1;
     const DRIVE_REMOTE: u32 = 4;
     let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
     // SAFETY: `root` is a wide string that ends in a zero and outlives the call.
-    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+    matches!(kind, DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR | DRIVE_REMOTE)
 }
 
 #[cfg(not(windows))]
@@ -232,12 +237,15 @@ pub(super) enum Visit<S> {
 }
 
 /// Whether a walk of the folder `path`, links to other folders included, would reach a network
-/// share. `visit` says what the walk does with an entry, given by its names below `path`. A
-/// folder that cannot be listed leads nowhere. Also `true` when there are more than `limit`
-/// entries to look at.
+/// share. `visit` says what the walk does with an entry, given by its names below `path`, and
+/// `opens` gives the names it opens in a folder without listing it: Windows finds a folder by
+/// more names than the one it lists, as in another case or shortened to 8 characters. In
+/// a folder that cannot be listed, only those names count. Also `true` when a folder cannot be
+/// resolved, or there are more than `limit` entries to look at.
 pub(super) fn walk_reaches_network_share<S: Eq + Hash>(
     path: &Path,
     limit: usize,
+    opens: impl Fn(&[String]) -> Vec<String>,
     visit: impl Fn(&[String]) -> Visit<S>,
 ) -> bool {
     if !cfg!(windows) {
@@ -252,11 +260,27 @@ pub(super) fn walk_reaches_network_share<S: Eq + Hash>(
     let mut seen = HashSet::new();
     let mut folders = vec![(path.to_path_buf(), vec![], None)];
     while let Some((folder, names, state)) = folders.pop() {
-        let Ok(resolved) = folder.canonicalize() else {
-            continue;
+        let resolved = match folder.canonicalize() {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            // what is in it can still be opened by name
+            Err(_) => return true,
         };
         if !seen.insert((resolved, state)) {
             continue;
+        }
+        for name in opens(&names) {
+            let path = folder.join(&name);
+            if leads_to_network_share(&path) {
+                return true;
+            }
+            let mut names = names.clone();
+            names.push(name);
+            if let Visit::Enter(state) = visit(&names)
+                && path.is_dir()
+            {
+                folders.push((path, names, Some(state)));
+            }
         }
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
@@ -285,9 +309,18 @@ pub(super) fn walk_reaches_network_share<S: Eq + Hash>(
     false
 }
 
-/// [`walk_reaches_network_share`] for a walk through everything below `path`.
+/// [`walk_reaches_network_share`] for a walk through everything below `path` that follows links
+/// and does not go into hidden folders.
 pub(super) fn tree_reaches_network_share(path: &Path, limit: usize) -> bool {
-    walk_reaches_network_share(path, limit, |_| Visit::Enter(()))
+    walk_reaches_network_share(
+        path,
+        limit,
+        |_| vec![],
+        |names| match names.last().is_some_and(|name| name.starts_with('.')) {
+            true => Visit::Look,
+            false => Visit::Enter(()),
+        },
+    )
 }
 
 #[cfg(all(test, windows))]
@@ -353,6 +386,17 @@ mod tests {
         assert_eq!(of(r"z:\a"), Some(Share::Drive(b'Z')));
         assert_eq!(of(r"\\?\Z:\a"), Some(Share::Drive(b'Z')));
         assert_eq!(of(r"\\?\GLOBALROOT\Device\Mup\server"), Some(Share::Device));
+    }
+
+    #[test]
+    fn a_drive_letter_not_in_use_may_be_a_mapping() {
+        let missing = |letter: &u8| !Path::new(&format!("{}:/", char::from(*letter))).exists();
+        let Some(letter) = (b'D'..=b'Z').rev().find(missing) else {
+            return;
+        };
+        let path = format!("{}:/a.toml", char::from(letter));
+        assert!(leads_to_network_share(Path::new(&path)));
+        assert!(!leads_to_network_share(&std::env::temp_dir()));
     }
 
     #[test]
@@ -447,7 +491,16 @@ mod tests {
         assert!(!tree_reaches_network_share(&root.join("absent"), 100));
         assert!(tree_reaches_network_share(&root.join("tasks"), 1));
 
-        symlink_dir(r"\\mise-test.invalid\share", root.join("other/share")).unwrap();
+        // A hidden folder is not gone into, but a hidden link is followed.
+        std::fs::create_dir(root.join("plain/.cache")).unwrap();
+        let share = r"\\mise-test.invalid\share";
+        symlink_dir(share, root.join("plain/.cache/share")).unwrap();
+        assert!(!tree_reaches_network_share(&root.join("plain"), 100));
+        std::fs::create_dir(root.join("hidden")).unwrap();
+        symlink_dir(share, root.join("hidden/.share")).unwrap();
+        assert!(tree_reaches_network_share(&root.join("hidden"), 100));
+
+        symlink_dir(share, root.join("other/share")).unwrap();
         assert!(tree_reaches_network_share(&root.join("tasks"), 100));
         assert!(!tree_reaches_network_share(&root.join("plain"), 100));
     }

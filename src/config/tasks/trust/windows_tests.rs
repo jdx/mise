@@ -113,6 +113,9 @@ fn an_include_that_leads_to_a_share_is_left_for_the_caller_to_skip() -> Result<(
     );
     assert!(task_glob_reaches_network_share(&root, "tasks/*/x"));
     assert!(task_glob_reaches_network_share(&root, "tasks/*/../y"));
+    // `.*` matches `..` too, which leaves the folder; `.foo*` cannot.
+    assert!(task_glob_reaches_network_share(&root, "tasks/sub/.*/x"));
+    assert!(!task_glob_reaches_network_share(&root, "tasks/sub/.foo*/x"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/sub/*"));
     // A link counts only where `glob` follows it: these end at the link, or do not match it.
     assert!(!task_glob_reaches_network_share(&root, "tasks/*"));
@@ -120,6 +123,58 @@ fn an_include_that_leads_to_a_share_is_left_for_the_caller_to_skip() -> Result<(
     assert!(task_glob_reaches_network_share(&root, "tasks/*/"));
     assert!(task_glob_reaches_network_share(&root, "tasks/**/x"));
     assert!(!task_glob_reaches_network_share(&root, "tasks/sub/**/x"));
+    // `glob` opens a name without a wildcard, and Windows does not mind its case.
+    std::fs::create_dir_all(root.join("tasks/sub/inner"))?;
+    symlink_dir(SHARE, root.join("tasks/sub/inner/remote"))?;
+    assert!(task_glob_reaches_network_share(
+        &root,
+        "tasks/sub/*/REMOTE/*"
+    ));
+    assert!(task_glob_reaches_network_share(
+        &root,
+        "tasks/s*/INNER/r*/*"
+    ));
+    assert!(!task_glob_reaches_network_share(
+        &root,
+        "tasks/sub/*/OTHER/*"
+    ));
+    // The `glob` crate follows a link that is itself a match, which is not done otherwise.
+    assert!(!task_glob_reaches_network_share(&root, "tasks/s*/inner/r*"));
+    assert!(!task_glob_reaches_network_share(
+        &root,
+        "tasks/s*/inner/remote"
+    ));
+    for start in [plain.join("tasks"), plain.join("other/../tasks")] {
+        for end in ["s*/inner/r*", "s*/inner/remote"] {
+            let pattern = start.join(end);
+            assert!(
+                task_glob_reaches_network_share(&root, &pattern.to_string_lossy()),
+                "{pattern:?}"
+            );
+        }
+    }
+    assert!(task_glob_reaches_network_share(
+        &root,
+        "other/../tasks/s*/inner/r*"
+    ));
+    // A folder that cannot be listed can still be gone through.
+    let inner = root.join("tasks/sub/inner");
+    let listable = |on: bool| {
+        std::process::Command::new("icacls")
+            .arg(dunce::simplified(&inner))
+            .args(if on {
+                ["/remove:d", "*S-1-1-0"]
+            } else {
+                ["/deny", "*S-1-1-0:(RD)"]
+            })
+            .output()
+    };
+    listable(false)?;
+    let denied = std::fs::read_dir(&inner).is_err();
+    let found = task_glob_reaches_network_share(&root, "tasks/sub/i*/remote/*");
+    listable(true)?;
+    println!("listing denied: {denied}");
+    assert!(found);
     Ok(())
 }
 

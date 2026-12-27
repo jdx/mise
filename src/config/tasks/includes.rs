@@ -1130,7 +1130,7 @@ pub fn task_excludes_for_dir(dir: &Path, config_files: &ConfigMap) -> Result<Vec
             cascaded_task_config.and_then(|tc| {
                 tc.task_config
                     .excludes
-                    .map(|excludes| (excludes, tc.excludes_root, false))
+                    .map(|excludes| (excludes, tc.excludes_root, tc.excludes_global))
             })
         })
         .unwrap_or_default();
