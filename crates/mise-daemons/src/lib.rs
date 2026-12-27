@@ -262,11 +262,15 @@ pub struct ProjectLock {
 
 impl ProjectLock {
     /// Waits for both locks. Used by `prepare()`, which must not give up.
-    pub fn acquire(root: &Path) -> Result<Self> {
-        let dir = state_dir(root);
+    pub(crate) fn acquire(root: &Path) -> Result<Self> {
+        Self::acquire_for_state_dir(&state_dir(root))
+    }
+
+    /// Lock the same daemon state at cleanup even if the project path changed.
+    pub fn acquire_for_state_dir(dir: &Path) -> Result<Self> {
         Ok(Self {
-            _sibling: mise_util::lock_file::LockFile::at(&lock_file_for_state_dir(&dir)).lock()?,
-            _legacy: mise_util::lock_file::LockFile::at(&legacy_lock_file_for_state_dir(&dir))
+            _sibling: mise_util::lock_file::LockFile::at(&lock_file_for_state_dir(dir)).lock()?,
+            _legacy: mise_util::lock_file::LockFile::at(&legacy_lock_file_for_state_dir(dir))
                 .lock()?,
         })
     }

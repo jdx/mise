@@ -143,9 +143,9 @@ struct Lease {
 }
 
 impl Lease {
-    fn path(root: &Path, id: &str) -> PathBuf {
+    fn path(dir: &Path, id: &str) -> PathBuf {
         let key = mise_util::hash::hash_to_str(&id);
-        super::state_dir(root).join(format!("stop-after-{key}.lock"))
+        dir.join(format!("stop-after-{key}.lock"))
     }
 
     fn exclusive(file: &File) -> Result<bool> {
@@ -159,8 +159,8 @@ impl Lease {
     // Keep the cleanup marker separate: on Windows a shared lock can prevent
     // another process from writing the locked file. The project lock guards
     // the marker, and only a live lease gives it meaning.
-    fn managed(root: &Path, id: &str) -> Result<bool> {
-        let path = Self::path(root, id);
+    fn managed(dir: &Path, id: &str) -> Result<bool> {
+        let path = Self::path(dir, id);
         if !path.with_extension("after").try_exists()? {
             return Ok(false);
         }
@@ -168,35 +168,35 @@ impl Lease {
         Ok(!Self::exclusive(&file)?)
     }
 
-    fn keep(root: &Path, id: &str) -> Result<()> {
-        let marker = Self::path(root, id).with_extension("after");
+    fn keep(dir: &Path, id: &str) -> Result<()> {
+        let marker = Self::path(dir, id).with_extension("after");
         if marker.try_exists()? {
             std::fs::remove_file(marker)?;
         }
         Ok(())
     }
 
-    fn acquire(root: &Path, id: String) -> Result<Self> {
+    fn acquire(dir: &Path, id: String) -> Result<Self> {
         let file = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(Self::path(root, &id))?;
+            .open(Self::path(dir, &id))?;
         if Self::exclusive(&file)? {
-            File::create(Self::path(root, &id).with_extension("after"))?;
+            File::create(Self::path(dir, &id).with_extension("after"))?;
             file.unlock()?;
         }
         file.lock_shared()?;
         Ok(Self { id, file })
     }
 
-    fn last(self, root: &Path) -> Result<Option<String>> {
+    fn last(self, dir: &Path) -> Result<Option<String>> {
         self.file.unlock()?;
         if !Self::exclusive(&self.file)? {
             return Ok(None);
         }
-        let marker = Self::path(root, &self.id).with_extension("after");
+        let marker = Self::path(dir, &self.id).with_extension("after");
         if !marker.try_exists()? {
             return Ok(None);
         }
@@ -212,6 +212,7 @@ pub struct StopAfter(Mutex<Vec<Started>>);
 struct Started {
     rt: Arc<runtime::Runtime>,
     root: PathBuf,
+    state_dir: PathBuf,
     leases: Vec<Lease>,
     quiet: bool,
 }
@@ -228,11 +229,12 @@ impl StopAfter {
         for Started {
             rt,
             root,
+            state_dir,
             leases,
             quiet,
         } in started.into_iter().rev()
         {
-            let _lock = match super::ProjectLock::acquire(&root) {
+            let _lock = match super::ProjectLock::acquire_for_state_dir(&state_dir) {
                 Ok(lock) => lock,
                 Err(err) => {
                     warn!("cannot lock {} for daemon cleanup: {err}", root.display());
@@ -241,7 +243,7 @@ impl StopAfter {
             };
             let mut ids = vec![];
             for lease in leases {
-                match lease.last(&root) {
+                match lease.last(&state_dir) {
                     Ok(Some(id)) => ids.push(id),
                     Ok(None) => {}
                     Err(err) => warn!("cannot check daemon lease: {err}"),
@@ -568,7 +570,9 @@ pub async fn start(
                 }
                 match rt.is_up(&root, id).await {
                     Some(false) => ours.push(id.clone()),
-                    Some(true) if Lease::managed(&root, id)? => ours.push(id.clone()),
+                    Some(true) if Lease::managed(&super::state_dir(&root), id)? => {
+                        ours.push(id.clone())
+                    }
                     Some(true) => {}
                     None => warn!(
                         "cannot tell whether daemon {id} is already running, so it will not be stopped after the run"
@@ -597,16 +601,11 @@ pub async fn start(
         })
         .collect();
     spare_dependencies(config, &wanted, &mut stopping).await?;
-    for (_, root, _, checked, _, ours, _) in &mut pending {
+    for (_, root, .., ours, _) in &mut pending {
         ours.retain(|id| {
             let name = id.rsplit('/').next().unwrap_or(id);
             stopping.get(root).is_some_and(|names| names.contains(name))
         });
-        for id in checked {
-            if !ours.contains(id) {
-                Lease::keep(root, id)?;
-            }
-        }
     }
     // `--quiet` and `--silent` hide mise's own messages; the supervisor's
     // startup log lines belong with them.
@@ -640,7 +639,7 @@ pub async fn start(
         ctrlc::exit_on_ctrl_c(false);
     }
     let mut reach = reach.into_iter();
-    for (rt, root, ids, checked, ports, _, _project_lock) in pending {
+    for (rt, root, ids, checked, ports, ours, _project_lock) in pending {
         let reach = reach.next().unwrap_or_default();
         // Recorded just before the start that can bring them up, so that one
         // which fails or is interrupted still has its daemons stopped, and a
@@ -652,13 +651,18 @@ pub async fn start(
             });
             *ours = later;
             if !now.is_empty() {
+                // Remember both paths before tasks can move a worktree or
+                // retarget a symlink to a different project.
+                let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+                let state_dir = super::state_dir(&root);
                 stop_after.0.lock().unwrap().push(Started {
                     rt: rt.clone(),
-                    root: root.clone(),
+                    root,
                     leases: now
                         .into_iter()
-                        .map(|id| Lease::acquire(root, id))
+                        .map(|id| Lease::acquire(&state_dir, id))
                         .collect::<Result<_>>()?,
+                    state_dir,
                     quiet: hush,
                 });
             }
@@ -669,6 +673,13 @@ pub async fn start(
         }
         rt.start(&root, [args, ids].concat(), &checked, &ports)
             .await?;
+        // Only a successful start can cancel another run's cleanup. The
+        // project lock still excludes that run's stop until this is done.
+        for id in checked {
+            if !ours.contains(&id) {
+                Lease::keep(&super::state_dir(&root), &id)?;
+            }
+        }
     }
     if !stop_after.is_empty() && ctrlc::is_cancelled() {
         return Err(crate::request_exit(130));
@@ -686,21 +697,20 @@ mod tests {
     #[test]
     fn persistent_requirement_cancels_shared_cleanup() -> Result<()> {
         let project = tempfile::tempdir()?;
-        let root = project.path();
-        let _lock = super::super::ProjectLock::acquire(root)?;
-        let acquire = || Lease::acquire(root, "api".into());
+        let dir = project.path();
+        let acquire = || Lease::acquire(dir, "api".into());
         let first = acquire()?;
         let second = acquire()?;
-        assert!(Lease::managed(root, "api")?);
-        Lease::keep(root, "api")?;
-        assert!(!Lease::managed(root, "api")?);
-        assert_eq!(first.last(root)?, None);
-        assert_eq!(second.last(root)?, None);
+        assert!(Lease::managed(dir, "api")?);
+        Lease::keep(dir, "api")?;
+        assert!(!Lease::managed(dir, "api")?);
+        assert_eq!(first.last(dir)?, None);
+        assert_eq!(second.last(dir)?, None);
 
         // An abandoned marker alone never claims a running daemon.
         drop(acquire()?);
-        assert!(!Lease::managed(root, "api")?);
-        assert_eq!(acquire()?.last(root)?.as_deref(), Some("api"));
+        assert!(!Lease::managed(dir, "api")?);
+        assert_eq!(acquire()?.last(dir)?.as_deref(), Some("api"));
         Ok(())
     }
 
