@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use eyre::{Result, WrapErr, bail};
@@ -231,6 +231,8 @@ impl Project {
         // command takes one of the `jobs` permits, so a waiting check never keeps a
         // ready one from starting.
         let permits = tokio::sync::Semaphore::new(crate::jobs::normalize(Settings::get().jobs));
+        // Declared before the stream of checks, so it is dropped after them.
+        let renderer = Renderer::new();
         let total = order.len();
         let outcomes: BTreeMap<String, watch::Sender<Option<Status>>> = order
             .iter()
@@ -249,6 +251,7 @@ impl Project {
                 let config = &config;
                 let outcomes = &outcomes;
                 let permits = &permits;
+                let renderer = &renderer;
                 async move {
                     let CheckEntry {
                         source,
@@ -308,7 +311,7 @@ impl Project {
                         match environment {
                             Ok(environment) => match async {
                                 let _permit = permits.acquire().await?;
-                                run_check(&check, &config_file, &root, environment).await
+                                run_check(&check, &config_file, renderer, &root, environment).await
                             }
                             .await
                             {
@@ -401,11 +404,12 @@ fn dependency_order(checks: &BTreeMap<String, CheckEntry>) -> Result<Vec<String>
 async fn run_check(
     check: &DoctorCheck,
     config_file: &Arc<dyn ConfigFile>,
+    renderer: &Renderer,
     root: &Path,
     environment: &EnvMap,
 ) -> Result<(Status, Option<String>)> {
     if let Some(skip_if) = &check.skip_if {
-        let skip_if = render_command(config_file, skip_if).await?;
+        let skip_if = renderer.render(config_file, skip_if).await?;
         if skip_if.trim().is_empty() {
             bail!("Check skip_if must not be empty");
         }
@@ -422,7 +426,7 @@ async fn run_check(
             bail!("skip_if failed: command ended with {status}");
         }
     }
-    let run = render_command(config_file, &check.run).await?;
+    let run = renderer.render(config_file, &check.run).await?;
     if run.trim().is_empty() {
         bail!("Check command must not be empty");
     }
@@ -434,29 +438,46 @@ async fn run_check(
     }
 }
 
-/// Render a command off the async thread, since a template's `exec` blocks and would hold up
-/// the checks running alongside this one.
+/// Renders checks' commands off the async thread, since a template's `exec` blocks and would
+/// hold up the checks running alongside.
 ///
-/// Dropping the future, as a shutdown signal does, waits for the render: nothing else would
-/// stop the command `exec` started, and it must not outlive mise.
-async fn render_command(config_file: &Arc<dyn ConfigFile>, command: &str) -> Result<String> {
-    let config_file = config_file.clone();
-    let command = command.to_string();
-    let (rendering, finished) = std::sync::mpsc::channel::<()>();
-    let _wait = WaitOnDrop(finished);
-    tokio::task::spawn_blocking(move || {
-        let _rendering = rendering;
-        config_file.render_doctor_command(&command)
-    })
-    .await?
+/// Dropping it waits for the renders still going: nothing else would stop the command `exec`
+/// started, and it must not outlive mise. One value serves the whole run and outlives the
+/// checks, so a shutdown signal stops all of them before anything waits.
+struct Renderer {
+    /// Cloned into each render. `None` only while dropping.
+    rendering: Option<mpsc::Sender<()>>,
+    /// Disconnects once every clone of `rendering` is gone.
+    finished: Mutex<mpsc::Receiver<()>>,
 }
 
-/// Blocks when dropped until the sending half is gone.
-struct WaitOnDrop(std::sync::mpsc::Receiver<()>);
+impl Renderer {
+    fn new() -> Self {
+        let (rendering, finished) = mpsc::channel();
+        Self {
+            rendering: Some(rendering),
+            finished: Mutex::new(finished),
+        }
+    }
 
-impl Drop for WaitOnDrop {
+    async fn render(&self, config_file: &Arc<dyn ConfigFile>, command: &str) -> Result<String> {
+        let rendering = self.rendering.clone();
+        let config_file = config_file.clone();
+        let command = command.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _rendering = rendering;
+            config_file.render_doctor_command(&command)
+        })
+        .await?
+    }
+}
+
+impl Drop for Renderer {
     fn drop(&mut self) {
-        let _ = self.0.recv();
+        self.rendering = None;
+        if let Ok(finished) = self.finished.get_mut() {
+            let _ = finished.recv();
+        }
     }
 }
 
