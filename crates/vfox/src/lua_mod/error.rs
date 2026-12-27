@@ -75,17 +75,24 @@ pub(crate) fn deliberate_message(lua: &Lua, err: &Error) -> Option<String> {
     }
     // Rust code may have handled the recorded error, so it has to be this one.
     let raised = raised.to_string().ok()?;
-    let is_raised = match err {
+    // An error passing through a Rust callback, such as the loader of an embedded
+    // library, is wrapped in a `CallbackError`.
+    let mut causes = std::iter::successors(Some(err), |err| err.parent());
+    let is_raised = causes.any(|err| match err {
         Error::RuntimeError(text) => text
             .strip_prefix(&raised)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(TRACEBACK)),
         err => err.to_string() == raised,
-    };
+    });
     if !is_raised {
         return None;
     }
     // A caught error of a module function, such as `cmd.exec`, brings its own trace.
-    let message = raised.split(TRACEBACK).next().unwrap_or_default();
+    // Its header is alone on its line and a frame follows, unlike a message with the same words.
+    let message = raised
+        .split(&format!("{TRACEBACK}\n\t"))
+        .next()
+        .unwrap_or_default();
     Some(message.trim_end().to_string())
 }
 
@@ -118,6 +125,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_may_mention_a_traceback() {
+        let (msg, _) = message("error('bad reply\\nstack traceback: missing', 0)").await;
+        assert_eq!(msg.as_deref(), Some("bad reply\nstack traceback: missing"));
+    }
+
+    #[test]
+    fn level_zero_inside_a_rust_callback_is_only_the_message() {
+        let lua = Lua::new();
+        mod_error(&lua).unwrap();
+        let loader = lua
+            .create_function(|lua, ()| lua.load("error('log in first', 0)").exec())
+            .unwrap();
+        let err = lua
+            .load("local loader = ...; loader()")
+            .call::<()>(loader)
+            .unwrap_err();
+        assert!(matches!(err, Error::CallbackError { .. }), "{err:?}");
+        assert_eq!(
+            deliberate_message(&lua, &err).as_deref(),
+            Some("log in first")
+        );
+    }
+
+    #[tokio::test]
     async fn rethrown_errors_are_only_the_message() {
         for code in [
             "local _, err = pcall(fail); error(err, 0)",
@@ -145,6 +176,10 @@ mod tests {
             ("error()", "nil"),
             ("error(nil, 0)", "nil"),
             ("pcall(error, 'caught', 0); fail()", "no device"),
+            (
+                "local function f() error('boom') end\nlocal _, err = pcall(f); pcall(error, err, 0); f()",
+                "hook:1: boom",
+            ),
             ("pcall(error, 'same', 0); assert(false, 'same')", "same"),
             (
                 "xpcall(function() error('same', 0) end, tostring); assert(false, 'same')",
