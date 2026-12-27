@@ -34,6 +34,7 @@ use super::tasks::definitions::{
     ResolvedTaskInputs, SourcedTaskTemplate, apply_task_config_inputs,
 };
 use super::tasks::includes::default_task_includes;
+use super::windows_share::skip_config_on_share;
 use super::{
     _CONFIG, Config, ConfigMap, config_file, configs_at_root, load_aliases,
     load_config_files_from_paths, load_plugins, overlay_plugins,
@@ -341,7 +342,11 @@ impl Config {
             .collect_vec();
         // Only a listed directory is known to be missing without asking Git.
         if let Some(missing) = patterns.iter().find(|pattern| {
-            !pattern.to_string_lossy().contains('*') && !monorepo.root.join(pattern).is_dir()
+            let path = monorepo.root.join(pattern);
+            // One that leads to a network share was skipped, which is recorded.
+            !pattern.to_string_lossy().contains('*')
+                && !skip_config_on_share(&path)
+                && !path.is_dir()
         }) {
             return Some(format!("the monorepo config root {}", missing.display()));
         }

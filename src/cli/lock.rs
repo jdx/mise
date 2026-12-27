@@ -944,8 +944,12 @@ impl LockSetup<'_> {
     /// Why `lockfile_path` may hold entries for requests this run cannot see,
     /// phrased for a message. Such a lockfile keeps every entry it has.
     fn unseen_requests(&self, lockfile_path: &Path) -> Option<String> {
-        if let Some(skipped) = crate::config::safe_mode_skipped_source() {
-            return Some(format!("safe mode skipped {skipped}"));
+        let skipped = || {
+            crate::config::safe_mode_skipped_source()
+                .map(|skipped| format!("safe mode skipped {skipped}"))
+        };
+        if let Some(skipped) = skipped() {
+            return Some(skipped);
         }
         if let Some(missing) = &self.not_checked_out
             && let Some(monorepo_root) = self.config.monorepo_lockfile_root()
@@ -954,11 +958,14 @@ impl LockSetup<'_> {
         {
             return Some(format!("{missing} is not checked out"));
         }
-        let stub = lockfile::tool_stub_not_checked_out(lockfile_path)?;
-        Some(format!(
-            "the tool stub {} is not checked out",
-            stub.display()
-        ))
+        match lockfile::tool_stub_not_checked_out(lockfile_path) {
+            Some(stub) => Some(format!(
+                "the tool stub {} is not checked out",
+                stub.display()
+            )),
+            // Looking for one may have been what safe mode skipped.
+            None => skipped(),
+        }
     }
 }
 

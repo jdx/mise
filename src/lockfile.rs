@@ -5096,7 +5096,7 @@ fn resolve_tool_stub_path(stub: &Path) -> Option<PathBuf> {
 fn checkout_root(lockfile_path: &Path) -> Option<PathBuf> {
     let dir = dunce::canonicalize(lockfile_path.parent()?).ok()?;
     dir.ancestors()
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| crate::git::has_dot_git(dir))
         .map(Path::to_path_buf)
 }
 

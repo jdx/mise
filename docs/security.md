@@ -637,6 +637,9 @@ These are skipped without an error, so resolution commands keep working:
   An absolute `env_file` entry or a global `_.file` entry naming one file still
   loads; with paranoid mode's `env_files` category on, only the absolute
   `env_file` entry needs approval.
+  On Windows, mise does not look at such a match when it leads to a network
+  share. An entry naming one file is followed wherever it leads, also when a
+  checkout holds the file.
 - Project `[shell_alias]`, `[wrappers]`, and the `rust` tool's `mr_boxington`
   option.
 - Commands in a project task's usage spec that shell completion would run, and
@@ -703,6 +706,17 @@ These are skipped without an error, so resolution commands keep working:
   then remove nothing as unused, and writing such a lockfile is an error. This
   needs `MISE_SAFE=1`: with only `safe = true` in global config, mise looks for
   project config before it has read that setting.
+- On Windows, a `.git` that is a link to a network share, or a `.git` file that
+  names a directory on one. mise takes the checkout for a repository of its own,
+  does not run Git there to ask what a sparse checkout left out, and removes
+  nothing from `mise.lock` as unused where that matters. Other settings inside a
+  `.git` directory still apply when mise runs Git, so do not run mise in an
+  unpacked archive that brings its own `.git`.
+- On Windows, a `[monorepo] config_roots` folder that is a link to a network
+  share, or is reached through one. mise warns about each link.
+- On Windows, files that a project's `[[watch_files]]` pattern matches on a
+  network share or through a link to one. A pattern with `**` is not watched at
+  all when a link below its first folder leads to a share.
 - Project `[deps]` (global and system providers still run), project `[oci]`
   (`mise oci` names skipped files; `--from`, `--copy`, and global `[oci]` with
   `--include-global` still apply), and project daemon declarations (daemons also

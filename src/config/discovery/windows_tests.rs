@@ -7,9 +7,12 @@
 use super::*;
 use crate::config::miserc::find_miserc_files;
 use crate::config::safe_mode_skipped_source;
+use crate::config::settings::SettingsPartial;
 use crate::hook_env::HookEnvSession;
+use crate::hook_env::{WatchFilePattern, get_watch_files};
 use crate::lockfile::{GraphRef, Lockfile, UvLock, lockfile_exists};
-use crate::test::{SafeMode, load_settings};
+use crate::test::{SafeMode, SettingsGuard, load_settings};
+use confique::Layer;
 use std::fs;
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use tempfile::TempDir;
@@ -220,4 +223,174 @@ fn a_graph_folder_linked_to_a_share_is_not_looked_at() {
     assert!(!graph(base).skip_on_share(&base.join("locks/a/uv.lock")));
     symlink_dir(SHARE, base.join("real/a")).unwrap();
     assert!(graph(base).skip_on_share(&base.join("locks/a/uv.lock")));
+}
+
+#[test]
+fn a_git_link_to_a_share_is_a_repository_of_its_own() {
+    use mise_util::git::{
+        checkout_of, has_dot_git, in_linked_worktree, linked_worktrees, main_checkout_equivalent,
+        repository_is_off_limits,
+    };
+    let Some(tmp) = project() else { return };
+    let safe = SafeMode::on();
+    let root = tmp.path();
+    let sub = root.join("sub");
+    fs::create_dir(&sub).unwrap();
+    assert!(!has_dot_git(root));
+    assert!(!repository_is_off_limits(&sub));
+    symlink_dir(SHARE, root.join(".git")).unwrap();
+    // The share does not exist, so a link that was followed would not count.
+    assert!(has_dot_git(root));
+    assert_eq!(checkout_of(&sub).repository.as_deref(), Some(root));
+    assert!(!in_linked_worktree(&sub));
+    assert_eq!(main_checkout_equivalent(&sub), None);
+    assert!(linked_worktrees(root).is_empty());
+    assert!(repository_is_off_limits(&sub));
+
+    // Git is not run, and what it would have said was left out is unknown.
+    assert!(crate::config::sparse_checkout_skipped_files(root).is_empty());
+    assert!(safe_mode_skipped_source().is_some());
+
+    load_settings(None);
+    assert!(!has_dot_git(root));
+    assert!(!repository_is_off_limits(&sub));
+    drop(safe);
+}
+
+#[test]
+fn a_git_file_that_names_a_share_is_not_followed() {
+    use mise_util::git::{checkout_of, in_linked_worktree, repository_is_off_limits};
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    let git = root.join(".git");
+    for gitdir in [
+        r"\\mise-test.invalid\share\worktrees\wt",
+        "linked/worktrees/wt",
+    ] {
+        let _ = symlink_dir(SHARE, root.join("linked"));
+        fs::write(&git, format!("gitdir: {gitdir}\n")).unwrap();
+        assert!(repository_is_off_limits(root), "{gitdir}");
+        assert!(!in_linked_worktree(root));
+        assert_eq!(checkout_of(root).repository.as_deref(), Some(root));
+    }
+
+    // a git directory in the project whose `commondir` names a share
+    let private = root.join("worktrees/wt");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(&git, "gitdir: worktrees/wt\n").unwrap();
+    assert!(!repository_is_off_limits(root));
+    fs::write(private.join("commondir"), SHARE).unwrap();
+    assert!(repository_is_off_limits(root));
+    assert!(!in_linked_worktree(root));
+}
+
+#[test]
+fn watched_files_on_a_share_are_left_out() {
+    let Some(tmp) = project() else { return };
+    let safe = SafeMode::on();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/deep")).unwrap();
+    for file in ["src/a.rs", "src/b.txt", "src/deep/c.rs"] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    let watched = |pattern: &str| {
+        let watch = WatchFilePattern {
+            root: Some(root.to_path_buf()),
+            patterns: vec![pattern.to_string()],
+        };
+        get_watch_files([watch])
+            .unwrap()
+            .iter()
+            .filter_map(|path| path.strip_prefix(root).ok())
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .collect_vec()
+    };
+    let local = |pattern: &str| match pattern {
+        "src/*.rs" => vec!["src/a.rs"],
+        "src/a.rs" => vec!["src/a.rs"],
+        "src/**/*.rs" => vec!["src/a.rs", "src/deep/c.rs"],
+        _ => vec![],
+    };
+    for pattern in ["src/*.rs", "src/a.rs", "src/**/*.rs", "src/none"] {
+        assert_eq!(watched(pattern), local(pattern), "{pattern}");
+    }
+
+    symlink_file(format!(r"{SHARE}\x"), root.join("src/linked.rs")).unwrap();
+    symlink_dir(SHARE, root.join("dir")).unwrap();
+    for pattern in ["src/*.rs", "src/a.rs"] {
+        assert_eq!(watched(pattern), local(pattern), "{pattern}");
+    }
+    for pattern in [
+        "src/linked.rs",
+        "dir",
+        "dir/*",
+        "dir/x.rs",
+        "*/x.rs",
+        // `**` would look at the links on its way, so the whole pattern is left out
+        "**/*.rs",
+        r"\\mise-test.invalid\share\*.rs",
+        r"\\mise-test.invalid\share\**\*.rs",
+        "//mise-test.invalid/share/a.rs",
+    ] {
+        assert!(watched(pattern).is_empty(), "{pattern}");
+    }
+
+    load_settings(None);
+    // Outside safe mode a link is watched like any other file.
+    assert!(watched("src/linked.rs") == ["src/linked.rs"]);
+    drop(safe);
+}
+
+#[test]
+fn a_config_root_on_a_share_is_skipped() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("apps/web")).unwrap();
+    for link in [".git", "linked", "apps/linked"] {
+        symlink_dir(SHARE, root.join(link)).unwrap();
+    }
+    let roots = |pattern: &str| {
+        let patterns = [pattern.to_string()];
+        crate::config::config_roots::expand_config_root_dirs(root, &patterns, None).unwrap()
+    };
+    assert_eq!(roots("apps/*"), [root.join("apps/web")]);
+    assert!(safe_mode_skipped_source().is_some());
+    assert_eq!(roots("*"), [root.join(".mise"), root.join("apps")]);
+    assert_eq!(roots("*/web"), [root.join("apps/web")]);
+    assert!(roots("linked").is_empty());
+}
+
+#[test]
+fn an_env_file_linked_to_a_share_is_looked_up_only_by_its_full_path() {
+    let Some(tmp) = project() else { return };
+    let _guard = SettingsGuard::lock();
+    let root = tmp.path();
+    fs::create_dir(root.join("real")).unwrap();
+    fs::write(root.join("real/env"), "A=1").unwrap();
+    // Links whose targets are there, as one to a missing server is dropped either way. The
+    // administrative share of the drive is on this machine.
+    let share = |path: &Path| {
+        let path = path.to_string_lossy().replacen(':', "$", 1);
+        PathBuf::from(format!(r"\\localhost\{path}"))
+    };
+    if !share(&root.join("real/env")).is_file() {
+        return; // no administrative shares, or this account may not use them
+    }
+    let env = root.join(".env");
+    symlink_file(share(&root.join("real/env")), &env).unwrap();
+    fs::write(root.join(".env.local"), "B=1").unwrap();
+    let files = |safe: bool, names: &[&Path]| {
+        let mut partial = SettingsPartial::empty();
+        partial.safe = Some(safe);
+        partial.env_file = Some(names.iter().map(|name| name.to_path_buf()).collect());
+        load_settings(Some(partial));
+        Settings::get().env_files_from(root)
+    };
+    let names = [Path::new(".env"), Path::new(".env.local")];
+    assert_eq!(files(true, &names), [root.join(".env.local")]);
+    assert!(files(false, &names).contains(&env));
+    assert_eq!(files(true, &[&env]), vec![root.join(".env")]);
+    load_settings(None);
 }

@@ -273,7 +273,7 @@ fn glob_off_shares_matches_like_glob_in_dir() -> Result<()> {
         "mise.toml",
     ] {
         assert_eq!(
-            glob_off_shares(&dir, pattern)?,
+            glob_off_shares(&dir, pattern, skip_on_share)?,
             glob_in_dir(&dir, pattern)?,
             "{pattern}"
         );

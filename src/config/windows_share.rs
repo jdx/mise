@@ -168,7 +168,7 @@ fn share_led_to(path: &Path) -> Option<Share> {
 }
 
 /// Whether config discovery has to ask [`skip_config_on_share`] about the paths it looks for.
-pub(super) fn avoids_network_shares() -> bool {
+pub(crate) fn avoids_network_shares() -> bool {
     cfg!(windows) && Settings::safe_mode()
 }
 

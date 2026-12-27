@@ -20,8 +20,11 @@ use super::global_config::{
     config_set_contains, global_config_files, global_config_files_for_task, is_global_config,
     is_project_link_to_global_config, override_config_files, system_config_files,
 };
+use super::tasks::include_glob::glob_reaches_network_share;
 use super::tasks::include_glob::is_glob_pattern;
-use super::windows_share::{avoids_network_shares, skip_config_on_share, skip_on_share};
+use super::windows_share::{
+    avoids_network_shares, leads_to_network_share, skip_config_on_share, skip_on_share,
+};
 use super::{config_file, settings};
 
 // pub static LOCAL_CONFIG_FILES: Lazy<Vec<PathBuf>> = Lazy::new(|| {
@@ -79,7 +82,7 @@ fn cached_glob(dir: &Path, pattern: &str, avoid_shares: bool) -> Result<Vec<Path
     // it, also when its directory is missing.
     glob::Pattern::new(full_pattern.as_ref())?;
     let paths = if avoid_shares {
-        glob_off_shares(dir, pattern)?
+        glob_off_shares(dir, pattern, skip_on_share)?
     } else if glob_parent_exists(dir, pattern) {
         glob_in_dir(dir, pattern)?
     } else {
@@ -155,18 +158,39 @@ fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
 /// [`glob_in_dir`] for config files in `dir`, as [`project_glob`] but not cached.
 pub(crate) fn project_glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
     if avoids_network_shares() {
-        glob_off_shares(dir, pattern)
+        glob_off_shares(dir, pattern, skip_on_share)
     } else {
         glob_in_dir(dir, pattern)
     }
 }
 
-/// [`glob_in_dir`] that leaves out each path [`skip_on_share`] does, and looks at none
+/// The files below `root` that the `[[watch_files]]` pattern `pattern` matches, without those
+/// that lead to a network share. Nothing says that one was left out: this runs at every prompt,
+/// and safe mode runs none of the hooks the files are watched for.
+pub(crate) fn watch_glob_off_shares(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    if !pattern.contains("**") {
+        return glob_off_shares(root, pattern, leads_to_network_share).unwrap_or_default();
+    }
+    // `**` is left to `glob::glob_with`, which goes through every link it comes to.
+    if glob_reaches_network_share(root, pattern) {
+        debug!(
+            "not watching `{pattern}` in {}: it may lead to a network share and safe mode (MISE_SAFE=1) is on",
+            display_path(root)
+        );
+        return vec![];
+    }
+    let mut paths =
+        crate::watch_files::glob_following_links(root, &[pattern.to_string()]).unwrap_or_default();
+    paths.retain(|path| !leads_to_network_share(path));
+    paths
+}
+
+/// [`glob_in_dir`] that leaves out each path `skip` holds for, and looks at none
 /// before asking. Nothing is left to `glob::glob`, which follows every link it comes to: a
 /// config filename has no `**`, and `.` and `..`, which only `glob::glob` matches for a wildcard
 /// that starts with a dot, are not config.
-fn glob_off_shares(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
-    if skip_on_share(dir) {
+fn glob_off_shares(dir: &Path, pattern: &str, skip: fn(&Path) -> bool) -> Result<Vec<PathBuf>> {
+    if skip(dir) {
         return Ok(vec![]);
     }
     let mut current = vec![dir.to_path_buf()];
@@ -177,7 +201,7 @@ fn glob_off_shares(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
             for base in &mut current {
                 base.push(component);
             }
-            current.retain(|path| !skip_on_share(path));
+            current.retain(|path| !skip(path));
             continue;
         }
         if name.contains(['*', '?', '[']) {
@@ -204,7 +228,7 @@ fn glob_off_shares(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         // lead to one.
         current.retain(|path| {
             path.symlink_metadata()
-                .is_ok_and(|_| !is_link(path) || !skip_on_share(path))
+                .is_ok_and(|_| !is_link(path) || !skip(path))
         });
     }
     if pattern.ends_with(std::path::is_separator) {

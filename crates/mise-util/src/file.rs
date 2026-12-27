@@ -2698,10 +2698,13 @@ fn is_empty_dir_ignore(path: &Path, ignore_files: Vec<&str>) -> Result<bool> {
         .wrap_err_with(|| format!("failed to read_dir: {}", display_path(path)))
 }
 
+type PathFilter = Box<dyn Fn(&Path) -> bool>;
+
 pub struct FindUp {
     current_dir: PathBuf,
     current_dir_filenames: Vec<String>,
     filenames: Vec<String>,
+    skip: Option<PathFilter>,
 }
 
 impl FindUp {
@@ -2711,7 +2714,14 @@ impl FindUp {
             current_dir: from.to_path_buf(),
             filenames: filenames.clone(),
             current_dir_filenames: filenames,
+            skip: None,
         }
+    }
+
+    /// Leaves out the paths `skip` holds for, without looking at them.
+    pub fn skipping(mut self, skip: impl Fn(&Path) -> bool + 'static) -> Self {
+        self.skip = Some(Box::new(skip));
+        self
     }
 }
 
@@ -2721,7 +2731,7 @@ impl Iterator for FindUp {
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(filename) = self.current_dir_filenames.pop() {
             let path = self.current_dir.join(filename);
-            if path.is_file() {
+            if !self.skip.as_ref().is_some_and(|skip| skip(&path)) && path.is_file() {
                 return Some(path);
             }
         }

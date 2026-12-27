@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
 use super::ConfigMap;
-use super::discovery::load_config_glob;
+use super::discovery::{load_config_glob, project_glob_in_dir};
 use super::filenames::DEFAULT_CONFIG_FILENAMES;
 use super::monorepo::find_monorepo_config;
 use super::tasks::include_glob::{
@@ -18,7 +18,10 @@ use super::tasks::includes::{
     TASK_DIR_ENTRY_LIMIT, default_task_includes, is_remote_task_include,
     task_include_patterns_for_dir, task_walk_skips_entry,
 };
-use super::windows_share::tree_reaches_network_share;
+use super::tasks::trust::record_safe_mode_skip;
+use super::windows_share::{
+    avoids_network_shares, config_is_on_share, skip_config_on_share, tree_reaches_network_share,
+};
 
 pub(super) fn monorepo_config_root_dirs_for(
     config_files: &ConfigMap,
@@ -55,6 +58,9 @@ pub(super) fn check_config_root_readable(root: &Path, pattern: &str) -> Result<(
     }
     let canonical_root = root.canonicalize()?;
     let readable = |dir: &Path| {
+        if config_is_on_share(dir) {
+            return Ok(());
+        }
         let outside = match dir.canonicalize() {
             Ok(dir) => !dir.starts_with(&canonical_root),
             Err(_) => !follow_links(dir).starts_with(follow_links(root)),
@@ -82,7 +88,7 @@ pub(super) fn check_config_root_readable(root: &Path, pattern: &str) -> Result<(
         .collect();
     readable(&root.join(literal))?;
     if pattern.contains('*')
-        && let Ok(entries) = glob::glob(&root.join(pattern).to_string_lossy())
+        && let Ok(entries) = glob_config_roots(root, pattern, avoids_network_shares())
     {
         for entry in entries {
             match entry {
@@ -92,6 +98,21 @@ pub(super) fn check_config_root_readable(root: &Path, pattern: &str) -> Result<(
         }
     }
     Ok(())
+}
+
+/// What the `config_roots` glob `pattern` matches in `root`. With `avoid_shares`, as for project
+/// config in safe mode, without what leads to a network share, such as a linked `.git`, which is
+/// not looked at.
+fn glob_config_roots(
+    root: &Path,
+    pattern: &str,
+    avoid_shares: bool,
+) -> Result<Vec<glob::GlobResult>> {
+    if avoid_shares {
+        let paths = project_glob_in_dir(root, pattern)?;
+        return Ok(paths.into_iter().map(Ok).collect());
+    }
+    Ok(glob::glob(&root.join(pattern).to_string_lossy())?.collect())
 }
 
 /// Where `path` leads, following each link in turn for as long as they can be
@@ -169,9 +190,20 @@ fn expand_config_roots_inner(
 }
 
 /// The files under `dir` that Git's sparse checkout left out, relative to it.
-/// Empty outside a sparse checkout.
+/// Empty outside a sparse checkout. Also empty when safe mode keeps git from looking, as the
+/// repository leads to a network share; that is recorded (see
+/// [`super::safe_mode_skipped_source`]), since what was left out is then unknown.
 pub(crate) fn sparse_checkout_skipped_files(dir: &Path) -> Vec<PathBuf> {
-    if !dir.ancestors().any(|dir| dir.join(".git").exists()) {
+    if !dir.ancestors().any(mise_util::git::has_dot_git) {
+        return vec![];
+    }
+    if mise_util::git::repository_is_off_limits(dir) {
+        let what = format!(
+            "the git repository of {}, which leads to a network share",
+            display_path(dir)
+        );
+        warn_once!("not running git: safe mode (MISE_SAFE=1) skipped {what}");
+        record_safe_mode_skip(|| what);
         return vec![];
     }
     let git = |args: &[&str]| {
@@ -380,6 +412,8 @@ fn expand_config_roots_inner_for(
     canonicalize_results: bool,
 ) -> Result<Vec<PathBuf>> {
     let mut subdirs = Vec::new();
+    // Safe mode reads `[bootstrap]` from global config only.
+    let avoid_shares = section == "monorepo" && avoids_network_shares();
     let canonical_root = match root.canonicalize() {
         Ok(root) => root,
         Err(err) => {
@@ -412,8 +446,7 @@ fn expand_config_roots_inner_for(
 
         if pattern.contains('*') {
             // Single-level glob expansion
-            let full_pattern = root.join(pattern);
-            match glob::glob(&full_pattern.to_string_lossy()) {
+            match glob_config_roots(root, pattern, avoid_shares) {
                 Ok(entries) => {
                     for entry in entries {
                         match entry {
@@ -460,6 +493,9 @@ fn expand_config_roots_inner_for(
         } else {
             // Explicit path
             let path = root.join(pattern);
+            if avoid_shares && skip_config_on_share(&path) {
+                continue;
+            }
             let canonical = match path.canonicalize() {
                 Ok(path) => path,
                 Err(_) => {
@@ -577,7 +613,8 @@ pub(super) fn discover_monorepo_subdirs(
             .hidden(true) // Skip hidden files/dirs
             .git_ignore(true) // Respect .gitignore
             .git_global(true) // Respect global .gitignore
-            .git_exclude(true) // Respect .git/info/exclude
+            // Respect .git/info/exclude, unless safe mode must not look there
+            .git_exclude(!mise_util::git::repository_is_off_limits(root))
             .require_git(false) // Don't require a git repo
             .build();
 
