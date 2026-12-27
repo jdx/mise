@@ -127,7 +127,7 @@ fn a_cached_match_that_became_a_link_to_a_share_is_skipped() {
     let root = tmp.path();
     let fragments = || config_glob(root, ".mise/conf.d/*.toml");
     let real = root.join(".mise/conf.d/real.toml");
-    assert_eq!(fragments(), [real.clone()]);
+    assert_eq!(fragments(), std::slice::from_ref(&real));
     fs::remove_file(&real).unwrap();
     symlink_file(format!(r"{SHARE}\x"), &real).unwrap();
     assert!(fragments().is_empty());
