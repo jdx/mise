@@ -26,6 +26,14 @@ exit 7
         "@echo off`r`necho BOTH:cmd" | Out-File -FilePath (Join-Path $script:ToolRoot 'bothshim.cmd') -Encoding ascii
         '"BOTH:ps1"' | Out-File -FilePath (Join-Path $script:ToolRoot 'bothshim.ps1') -Encoding ascii
 
+        # A program of the same name that the user has elsewhere on PATH.
+        $script:OtherDir = Join-Path $script:TestRoot 'other'
+        New-Item -ItemType Directory -Path $script:OtherDir -Force | Out-Null
+        '"LATER:tool"' | Out-File -FilePath (Join-Path $script:ToolRoot 'latershim.ps1') -Encoding ascii
+        "@echo off`r`necho LATER:other" | Out-File -FilePath (Join-Path $script:OtherDir 'latershim.cmd') -Encoding ascii
+
+        '"DOTTED:$args"' | Out-File -FilePath (Join-Path $script:ToolRoot 'dotted.ps1shim.ps1') -Encoding ascii
+
         # Core node's Windows bin path is the install root. Nothing is downloaded.
         mise link --force node@e2e-shimps1 $script:ToolRoot | Out-Null
         "[tools]`nnode = `"e2e-shimps1`"" | Out-File -FilePath (Join-Path $script:TestRoot 'mise.toml') -Encoding ascii
@@ -80,6 +88,17 @@ exit 7
             $LASTEXITCODE | Should -Be 0
             $out | Should -Be 'BOTH:cmd'
         }
+
+        It 'runs the tool script ahead of a program elsewhere on PATH' {
+            $env:PATH = "$($script:OtherDir);$($script:OriginalPath)"
+            try {
+                $out = & (Join-Path $script:ShimDir "latershim.$Ext") 2>&1 | ForEach-Object { "$_" }
+            } finally {
+                $env:PATH = $script:OriginalPath
+            }
+            $LASTEXITCODE | Should -Be 0
+            $out | Should -Be 'LATER:tool'
+        }
     }
 
     It 'runs a script by its bare name or file name through mise x' {
@@ -88,6 +107,23 @@ exit 7
             $LASTEXITCODE | Should -Be 7
             $out | Should -Contain 'ARG:one'
         }
+        mise x -- dotted.ps1shim one | Should -Be 'DOTTED:one'
+    }
+
+    It 'says which interpreter is missing' {
+        $mise = (Get-Command mise).Source
+        # cscript stays reachable to Windows itself in System32, and mise must not start it from
+        # there when PATH does not have it.
+        $env:PATH = $script:OtherDir
+        try {
+            $ps1 = & $mise x -- invoke-ps1shim 2>&1 | Out-String
+            $vbs = & $mise x -- vbsshim hello 2>&1 | Out-String
+        } finally {
+            $env:PATH = $script:OriginalPath
+        }
+        $ps1 | Should -Match 'pwsh or powershell not found on PATH'
+        $vbs | Should -Match 'cscript not found on PATH'
+        $vbs | Should -Not -Match 'VBS:hello'
     }
 
     It 'uses Windows PowerShell when pwsh is not on PATH' {
@@ -95,6 +131,7 @@ exit 7
         $system = [Environment]::SystemDirectory
         $env:PATH = "$system;$system\WindowsPowerShell\v1.0"
         # Its default policy refuses every script, and the policy is not what is tested here.
+        $originalPolicy = $env:PSExecutionPolicyPreference
         $env:PSExecutionPolicyPreference = 'Bypass'
         try {
             $out = & $mise x -- invoke-ps1shim one 2>&1 | ForEach-Object { "$_" }
@@ -103,7 +140,11 @@ exit 7
             $out | Should -Contain 'ARG:one'
         } finally {
             $env:PATH = $script:OriginalPath
-            Remove-Item Env:\PSExecutionPolicyPreference -ErrorAction SilentlyContinue
+            if ($null -ne $originalPolicy) {
+                $env:PSExecutionPolicyPreference = $originalPolicy
+            } else {
+                Remove-Item Env:\PSExecutionPolicyPreference -ErrorAction SilentlyContinue
+            }
         }
     }
 

@@ -78,27 +78,25 @@ pub fn shell_from_extension(path: &Path) -> Option<Vec<String>> {
     }
 }
 
-/// The script `name` runs when no `PATH` lookup finds a program for it: the first `name.ps1` or
-/// `name.vbs` in `paths`.
+/// The script the command `name` runs when `dir` has no program for it: `name.ps1` or `name.vbs`.
 ///
 /// Windows' default `PATHEXT` leaves out `.PS1`, so a lookup of `foo` passes `foo.ps1` over. mise
 /// counts that file as a command its tool provides and makes a `foo` shim for it.
 #[cfg(windows)]
-pub fn find_script(name: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+pub fn find_script(name: &Path, dir: &Path) -> Option<PathBuf> {
     // A path names its file directly, so there is nothing to look up.
     if name.components().count() != 1 {
         return None;
     }
-    let names: Vec<String> = crate::file::executable_names(name.to_str()?)
-        .into_iter()
-        .filter(|name| shell_from_extension(Path::new(name)).is_some())
-        .collect();
-    paths.into_iter().find_map(|dir| {
-        names
-            .iter()
-            .map(|name| dir.join(name))
-            .find(|path| path.is_file())
-    })
+    let name = name.to_str()?;
+    // The extension is always added, as the name may hold a dot of its own: `foo.bar` asks for
+    // `foo.bar.ps1`.
+    Settings::get()
+        .windows_executable_extensions
+        .iter()
+        .map(|ext| dir.join(format!("{name}.{ext}")))
+        .filter(|path| shell_from_extension(path).is_some())
+        .find(|path| path.is_file())
 }
 
 /// Inject `-NoProfile` into a PowerShell shell command when
@@ -142,16 +140,12 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn find_script_finds_a_script_by_its_bare_name() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let script = second.path().join("Invoke-Thing.ps1");
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("Invoke-Thing.ps1");
         std::fs::write(&script, "").unwrap();
-        std::fs::write(first.path().join("program.cmd"), "").unwrap();
-        std::fs::write(first.path().join("plain"), "").unwrap();
-        let find = |name: &str| {
-            let paths = [first.path().to_path_buf(), second.path().to_path_buf()];
-            find_script(Path::new(name), paths)
-        };
+        std::fs::write(dir.path().join("program.cmd"), "").unwrap();
+        std::fs::write(dir.path().join("plain"), "").unwrap();
+        let find = |name: &str| find_script(Path::new(name), dir.path());
 
         // The shim's name is lowercase, and so is the name it asks for.
         let found = find("invoke-thing").unwrap();
@@ -159,6 +153,9 @@ mod tests {
             &found.canonicalize().unwrap(),
             &script.canonicalize().unwrap()
         ));
+        let dotted = dir.path().join("dotted.name.ps1");
+        std::fs::write(&dotted, "").unwrap();
+        assert_eq!(find("dotted.name"), Some(dotted));
         // A program is the ordinary lookup's to find, and a file with no extension is no script.
         assert_eq!(find("program"), None);
         assert_eq!(find("plain"), None);
