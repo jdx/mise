@@ -96,15 +96,15 @@ Use the table to translate individual rules. mise reads the policy from
 | `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                                                          |
 | `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                                              |
 | `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                                                   |
-| `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, a custom provider, or `tools`                            |
+| `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `nix`, a custom provider, or `tools`                     |
 | `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions, and images                                         |
 | `vulnerabilityAlerts`                    | On by default for Cargo and npm: [a fix skips the release age](/dev-tools/update-groups.html#security-fixes), on the workflow's schedule      |
 | `rangeStrategy: "bump"`                  | `bump = true`                                                                                                                                 |
 | `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                                                          |
 | Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                                            |
-| `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions and images                                                                          |
+| `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions, images, and flake inputs                                                           |
 | `ignorePaths`                            | `exclude_paths` (Docker)                                                                                                                      |
-| `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                                                   |
+| `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]` or `nix = ["*"]`                                                  |
 | `branchPrefix`                           | `branch_prefix` under `[upgrade_prs]` (default `"mise/upgrade-"`)                                                                             |
 | `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                                                     |
 | `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as <code v-pre>"chore(deps): {{ summary }}"</code> (the default)                                                       |

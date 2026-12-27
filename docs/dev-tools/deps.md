@@ -584,7 +584,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-`docker` and `github-actions` providers and `--bump`, which
+`docker`, `github-actions` and `nix` providers and `--bump`, which
 `mise upgrade --deps` does not run. Each provider gets its own branch,
 `mise/deps-<provider>`, so separate updates can land separately:
 
@@ -596,8 +596,8 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 ```
 
 The commit holds only the files that update owns: the lockfile, the files a
-custom provider declares, the manifests `--bump` raises, or the workflows,
-Dockerfiles and `actions.lock` the CI providers edit. A change to any other
+custom provider declares, the manifests `--bump` raises, the workflows,
+Dockerfiles and `actions.lock` the CI providers edit, or `flake.lock`. A change to any other
 tracked file stops the pull request, and a new file the update does not own is
 left out. Because `git status` cannot show changes to a file the index marks
 `assume-unchanged` or `skip-worktree`, the command refuses to run while any
@@ -605,7 +605,7 @@ file carries those flags. The tools mise runs for the update do not see GitHub
 token variables, so the token that publishes the pull request stays with mise,
 and a branch that already has an open pull request against another base is
 left alone.
-For `--bump` and the `docker` and `github-actions` providers, the description
+For `--bump` and the `docker`, `github-actions` and `nix` providers, the description
 lists each package or reference that moved; a plain lockfile refresh lists the
 files.
 
@@ -682,6 +682,39 @@ arbitre is the new name of jactionlint. When only `jactionlint` is
 installed, mise still runs it and prints a deprecation warning; run
 `mise use arbitre` to switch.
 :::
+
+### Nix flakes {#nix-flakes}
+
+Use `mise deps upgrade nix` to move the inputs in `flake.lock` to the newest
+revision of what `flake.nix` declares, as `nix flake update` does. Run it in the
+directory with `flake.nix` and `flake.lock`.
+
+```sh
+mise deps upgrade nix --dry-run
+mise deps upgrade nix --package nixpkgs
+mise deps upgrade nix --pr
+```
+
+You don't need Nix installed: mise resolves the inputs itself, like
+[`mise nix update`](/cli/nix/update.html). It evaluates no outputs of the flake
+and builds nothing. This works on Linux and macOS, in a project you trust. On
+Windows, and in a mise built without the `nix` feature, the provider fails and
+says so, and [`mise upgrade --pr`](/dev-tools/upgrade-prs.html) has no group for
+it.
+
+`--package` and `--exclude-package` take the names of the inputs in `flake.nix`.
+An input's own inputs, such as `flake-utils/systems`, move with it.
+
+Two options are refused:
+
+- `--bump`: an input stays on the branch or tag `flake.nix` names. To change
+  that, edit `flake.nix` and run `mise nix lock`.
+- `--minimum-release-age`, other than `0s`: a lock has the date a commit was made,
+  not when it reached the branch, and a branch does not say what it pointed to a
+  week ago. For `nixpkgs`, use a channel branch, such as `nixos-26.05` or
+  `nixpkgs-unstable`, which moves only after the channel's tests pass.
+
+If the `minimum_release_age` setting is set, pass `--minimum-release-age 0s`.
 
 ### Upgrade another ecosystem
 

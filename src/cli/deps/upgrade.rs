@@ -4,6 +4,7 @@ mod bump;
 mod cargo_lock;
 mod ci;
 mod custom;
+mod flakes;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod inputs;
@@ -39,6 +40,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
+/// Select nix explicitly to update the inputs in flake.lock, without Nix.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -76,7 +78,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, Nix inputs, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -84,7 +86,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Skip a named GitHub Action or Docker image (repeatable)
+    /// Skip a named GitHub Action, Docker image or Nix flake input (repeatable)
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
@@ -111,8 +113,8 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, or the workflows and Dockerfiles docker and github-actions
-    /// edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a
+    /// --bump edits, the workflows and Dockerfiles docker and github-actions
+    /// edit, or flake.lock) to the `mise/deps-<provider>` branch, or `mise/deps` without a
     /// provider (`--pr-branch`), pushes it to the `origin` remote, and opens or
     /// updates a pull request against the current branch (`--pr-base`). A
     /// change to any other tracked file stops the pull request, and new files

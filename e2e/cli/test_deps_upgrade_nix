@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# `mise deps upgrade nix` updates the inputs in flake.lock, without Nix.
+export MISE_EXPERIMENTAL=1 MISE_CACHE_DIR="$PWD/cache"
+require_cmd git
+require_cmd jq
+# Repositories the flake's inputs come from.
+for name in dep other; do
+  git init -q -b main $name
+  git -C $name config user.email test@example.com
+  git -C $name config user.name Test
+done
+release() {
+  echo "{ outputs = { self }: { name = \"$2\"; }; }" >"$sources/$1/flake.nix"
+  git -C "$sources/$1" add flake.nix
+  git -C "$sources/$1" commit -qm "$2"
+  git -C "$sources/$1" rev-parse HEAD
+}
+sources=$(pwd -P)
+dep=$(release dep one)
+other=$(release other one)
+mkdir project
+cd project || exit
+git init -q
+
+# The refusals are the same on every platform.
+assert_fail_contains "mise deps upgrade nix" "nix needs $(pwd -P)/flake.nix"
+cat >flake.nix <<NIX
+{
+  inputs.dep.url = "git+file://$sources/dep";
+  inputs.other.url = "git+file://$sources/other";
+  inputs.same.follows = "dep";
+  outputs = { self, dep, other, same }: { };
+}
+NIX
+git add .
+assert_fail_contains "mise deps upgrade nix" 'create it with `mise nix lock`'
+assert_fail_contains "mise deps upgrade nix --bump" "nix has nothing to bump"
+assert_fail_contains "mise deps upgrade nix --minimum-release-age 7d" "nix cannot enforce a minimum release age"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise deps upgrade nix" "experimental"
+assert_fail_contains "MISE_SAFE=1 mise deps upgrade nix" "safe mode"
+case "$(uname -s)" in
+  Linux | Darwin) ;;
+  *) exit 0 ;;
+esac
+mise nix lock
+git add .
+assert_fail_contains "mise deps upgrade nix --package typo" "flake.lock has no input named typo to update"
+# One that follows another has nothing of its own.
+assert_fail_contains "mise deps upgrade nix --package same" "flake.lock has no input named same to update"
+
+# A new commit of an input is an update of it. A preview writes nothing.
+locked() {
+  jq -r ".nodes.$1.locked.rev" flake.lock
+}
+assert "locked dep" "$dep"
+assert "mise deps upgrade nix --dry-run --json" "[]"
+new_dep=$(release dep two)
+new_other=$(release other two)
+cp flake.lock ../saved.lock
+assert "mise deps upgrade nix --dry-run --json | jq -c 'map([.path, .name, .breaking])'" '[["flake.lock","dep",false],["flake.lock","other",false]]'
+assert "mise deps upgrade nix --dry-run --json | jq -r '.[0] | .from, .to'" "$dep
+$new_dep"
+assert_contains "mise deps upgrade nix --dry-run" "flake.lock: dep $dep -> $new_dep"
+assert_succeed "cmp ../saved.lock flake.lock"
+
+# One input at a time, or all but one.
+assert_contains "mise deps upgrade nix --package dep" "flake.lock: dep $dep -> $new_dep"
+assert "locked dep" "$new_dep"
+assert "locked other" "$other"
+assert_succeed "jq -S . flake.lock | cmp - flake.lock"
+assert_contains "mise nix lock --check 2>&1" "flake.lock is up to date"
+assert "mise deps upgrade nix --exclude-package other" ""
+assert_contains "mise deps upgrade nix" "flake.lock: other $other -> $new_other"
+assert "mise deps upgrade nix" ""
+
+# mise's own groups have one for it, which does not wait for a release age.
+cp ../saved.lock flake.lock
+git add .
+plan="mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'"
+assert "$plan" "mise/upgrade-nix dep,other"
+assert "MISE_MINIMUM_RELEASE_AGE=3d $plan" "mise/upgrade-nix dep,other"
+
+# A group of the project's own takes inputs by name.
+cat >mise.toml <<'TOML'
+[upgrade_prs.groups.inputs]
+nix = ["*"]
+exclude_packages = ["other"]
+minimum_release_age = "0s"
+TOML
+git add .
+assert "$plan" "mise/upgrade-inputs dep"
+sed -i.bak '/^exclude/d; s/"\*"/"oth*"/' mise.toml
+assert "$plan" "mise/upgrade-inputs other"
+sed -i.bak 's/"0s"/"7d"/' mise.toml
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "nix cannot enforce a minimum release age"
