@@ -1506,6 +1506,15 @@ pub async fn generate(
             } else {
                 resolve(ba, tv.clone(), platform).await?
             };
+            // The pinned nixpkgs can have another version on that platform by now. The old
+            // record names its own nixpkgs, so it still installs the version of the entry.
+            if resolution.7 == LockResolutionStatus::Unsupported
+                && let Some(old) = &previous_info
+                && tv.backend()?.get_type() == BackendType::Nix
+            {
+                resolution.4 = Ok(old.clone());
+                resolution.7 = LockResolutionStatus::Optional;
+            }
             if let Ok(info) = &mut resolution.4 {
                 // They all download the tool's artifacts, so they run in its
                 // safe mode scope, as its install does: a project tool's

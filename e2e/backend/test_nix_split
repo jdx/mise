@@ -7,6 +7,8 @@ if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != macos-arm64 ]]; then
 fi
 
 export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_OFFLINE=1 MISE_NIX_INDEX=nixpkgs
+# The default outside the e2e tests.
+export MISE_LOCKFILE_MODE=generate
 # The sandbox name is part of the path, which must be short on macOS.
 MISE_NIX_ROOT=$(dirname "$HOME")/n
 export MISE_NIX_ROOT
@@ -42,6 +44,12 @@ PY
   )"
   export MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH
 }
+
+# The locked record of the platform $1.
+section() {
+  awk -v platform="platforms.$1\"" '/^\[/ { on = index($0, platform) } on && NF' "${2:-mise.lock}"
+}
+export -f section
 
 request() {
   printf '[tools]\n"nix:sample" = "%s"\n' "$1" >mise.toml
@@ -87,7 +95,7 @@ cp mise.lock other.lock
 for args in "$both" ""; do
   cp other.lock mise.lock
   assert_succeed "mise lock $args"
-  assert "grep -A5 'platforms.$other_platform' mise.lock" "$(grep -A5 "platforms.$other_platform" other.lock)"
+  assert "section $other_platform" "$(section "$other_platform" other.lock)"
   assert "grep '^version = ' mise.lock" "version = \"$other\""
 done
 # It does not install here, and a new version does not replace it silently either.
@@ -98,17 +106,24 @@ assert_fail_contains "mise lock --bump $both" "refusing to replace locked versio
 assert "cat mise.lock" "$(cat other.lock)"
 
 # A record that an earlier nixpkgs gave the other platform stays.
-nixpkgs 2.4 2.4
-rm mise.lock
-assert_succeed "mise lock $both"
-assert "grep -c '^nix_record = ' mise.lock" "2"
-theirs=$(grep -A5 "platforms.$other_platform" mise.lock)
-if [[ $MISE_PLATFORM == linux-x64 ]]; then nixpkgs 2.4 2.5; else nixpkgs 2.5 2.4; fi
-assert_contains "mise lock $both 2>&1" "nix:sample@2.4 is not available for $other_platform: pinned nixpkgs provides nix:sample@2.5 there"
-assert "grep -A5 'platforms.$other_platform' mise.lock" "$theirs"
-assert_not_contains "cat mise.lock" "unsupported_platforms"
+if [[ $MISE_PLATFORM == linux-x64 ]]; then changed="2.4 2.5"; else changed="2.5 2.4"; fi
+for MISE_LOCKFILE_MODE in merge generate; do
+  export MISE_LOCKFILE_MODE
+  nixpkgs 2.4 2.4
+  rm mise.lock
+  request latest
+  assert_succeed "mise lock $both"
+  assert "grep -c '^nix_record = ' mise.lock" "2"
+  theirs=$(section "$other_platform")
+  # shellcheck disable=SC2086 # two versions
+  nixpkgs $changed
+  for command in "lock $both" lock; do
+    assert_succeed "mise $command"
+    assert "section $other_platform" "$theirs"
+  done
+done
 
 # An entry whose version this nixpkgs has nowhere is outdated, not a difference of platforms.
 cp other.lock mise.lock
-assert_not_contains "mise lock $both 2>&1" "is not available for"
+assert_fail_contains "mise lock $both" "nix:sample@$other is not available: pinned nixpkgs provides"
 assert "cat mise.lock" "$(cat other.lock)"
