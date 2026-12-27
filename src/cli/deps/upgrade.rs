@@ -626,7 +626,6 @@ impl ProjectLock {
         execute: impl Fn(&DepsCommand) -> Result<()>,
         for_pr: bool,
     ) -> Result<()> {
-        let tidy = self.provider == "go" && self.is_tidy(&cmd, env, remove)?;
         let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
         let mut files = BTreeMap::new();
@@ -636,6 +635,9 @@ impl ProjectLock {
             std::fs::write(&copy, &original)?;
             files.insert(dunce::canonicalize(path)?, (original, copy));
         }
+        // The same contents the update starts from: `commit` refuses to write
+        // over an edit made since.
+        let tidy = self.provider == "go" && self.is_tidy(&cmd, env, remove, &files)?;
         if self.provider == "go" {
             // Keep the module's original working directory for ./... and replace paths.
             cmd.args
@@ -675,22 +677,23 @@ impl ProjectLock {
         bump::commit(&edits)
     }
 
-    /// Whether `go mod tidy` leaves the module as it is, asked on copies. One
-    /// that isn't kept tidy would get changes unrelated to the update.
+    /// Whether `go mod tidy` leaves the module in `files` as it is, asked on
+    /// copies. One that isn't kept tidy would get changes unrelated to the
+    /// update.
     fn is_tidy(
         &self,
         cmd: &DepsCommand,
         env: &BTreeMap<String, String>,
         remove: &BTreeSet<String>,
+        files: &BTreeMap<PathBuf, (String, PathBuf)>,
     ) -> Result<bool> {
         let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
-        let mut files = vec![];
-        for path in self.outputs() {
-            let original = std::fs::read_to_string(path)?;
+        let mut copies = vec![];
+        for (path, (original, _)) in files {
             let copy = dir.join(path.file_name().unwrap());
-            std::fs::write(&copy, &original)?;
-            files.push((original, copy));
+            std::fs::write(&copy, original)?;
+            copies.push((original, copy));
         }
         let modfile = format!("-modfile={}", dir.join("go.mod").display());
         let root = self.manifest.parent().expect("absolute manifest path");
@@ -702,8 +705,8 @@ impl ProjectLock {
             );
             return Ok(false);
         }
-        for (original, copy) in files {
-            if std::fs::read_to_string(copy)? != original {
+        for (original, copy) in copies {
+            if std::fs::read_to_string(copy)? != *original {
                 debug!("the module is not tidy, so go mod tidy is not run after the update");
                 return Ok(false);
             }

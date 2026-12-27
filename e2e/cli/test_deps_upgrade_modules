@@ -37,9 +37,11 @@ if [ "$1 $2" = "mod tidy" ]; then
 	mod=${3#-modfile=}
 	test "$mod" != "$PWD/go.mod"
 	test -z "${FAIL_TIDY:-}"
+	[ -z "${EDIT:-}" ] || echo edited >go.mod
 	# The project is tidy until an update leaves something behind.
 	if [ -n "${UNTIDY:-}" ] || grep -q refreshed "${mod%.mod}.sum"; then
 		echo tidied >"${mod%.mod}.sum"
+		test -z "${FAIL_TIDY_AFTER:-}"
 	fi
 	exit
 fi
@@ -47,7 +49,7 @@ test "$1" = get
 mod=${2#-modfile=}
 test "$mod" != "$PWD/go.mod"
 sum=${mod%.mod}.sum
-cmp go.mod "$mod"
+[ -n "${EDIT:-}" ] || cmp go.mod "$mod"
 cmp go.sum "$sum"
 shift 2
 echo "$*" >"$mod"
@@ -80,3 +82,15 @@ assert "cat go.sum" "refreshed"
 echo original >go.sum
 FAIL_TIDY=1 mise deps upgrade go
 assert "cat go.sum" "refreshed"
+
+# One that fails after the update leaves both files as they were.
+echo before >go.mod
+echo original >go.sum
+assert_fail_contains "FAIL_TIDY_AFTER=1 mise deps upgrade go" "go mod tidy"
+assert "cat go.mod" "before"
+assert "cat go.sum" "original"
+
+# An edit made while mise checks the module is kept, and stops the update.
+assert_fail_contains "EDIT=1 mise deps upgrade go" "changed while"
+assert "cat go.mod" "edited"
+assert "cat go.sum" "original"
