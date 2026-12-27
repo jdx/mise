@@ -247,6 +247,19 @@ assert_not_contains "MISE_SAFE=1 mise config 2>&1" "s3cr3t"
 assert_directory_exists "$installs/1.0.0"
 assert "jq -r '.entries | keys[]' $MISE_STATE_DIR/tool-purgatory.json" "kept"
 
+echo "=== hook-env notices a missing include that is created ==="
+include '"tools/later.toml"'
+for cache in 0 1; do
+  rm -f tools/later.toml
+  assert_succeed "bash -c '
+    export MISE_SAFE=1 MISE_ENV_CACHE=$cache
+    eval \"\$(mise activate bash 2>/dev/null)\"
+    eval \"\$(mise hook-env -s bash 2>/dev/null)\"
+    [[ -z \$(mise hook-env -s bash 2>/dev/null) ]] || exit 1 # settled
+    echo \"[tools]\" >tools/later.toml
+    [[ -n \$(mise hook-env -s bash 2>/dev/null) ]]'"
+done
+
 echo "=== what an include declares is restricted like the project's own config ==="
 cat <<'EOF' >tools/shared.toml
 [env]
