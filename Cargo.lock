@@ -7327,6 +7327,7 @@ dependencies = [
  "jdix-index",
  "jdix-lib",
  "jdix-nix-build",
+ "jdix-relocate",
  "jdix-store",
  "jdx-tar",
  "jiff 0.2.46",

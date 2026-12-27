@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::nix_backend::flake::cache::Cache;
 use base64::prelude::*;
 use jdix_store::source::{nar_from_files, nar_hash};
 use sha2::{Digest, Sha256};
@@ -90,7 +91,11 @@ fn reviewed_sum_is_exclusive_and_bounded() -> Result<()> {
     Ok(())
 }
 
-fn fixture(project: &Path) -> Result<(LocalFlake, ResolvedInstallable, String, String)> {
+/// `input` has the locked input that the package uses then, too.
+fn fixture(
+    project: &Path,
+    input: Option<&Cache>,
+) -> Result<(LocalFlake, ResolvedInstallable, String, String)> {
     let output = nar_from_files([("modules.txt", MODULE, false)])?;
     let source = r#"{
         outputs = { self }: let
@@ -128,6 +133,22 @@ fn fixture(project: &Path) -> Result<(LocalFlake, ResolvedInstallable, String, S
         };
     }"#
     .replace("HASH", &nar_hash(&output));
+    let source = match input {
+        None => source,
+        Some(cache) => {
+            super::sandbox::lock_input(project, cache)?;
+            source
+                .replace(
+                    "outputs = { self }:",
+                    r#"inputs.data = { url = "github:example/data"; flake = false; };
+                       outputs = { self, data }:"#,
+                )
+                .replace(
+                    r#"echo "$text" >"#,
+                    r#"test -f "${data}/message"; echo "$text" >"#,
+                )
+        }
+    };
     fs::write(project.join("flake.nix"), source)?;
     let hash = |path: &str| {
         let digest = hex::encode(Sha256::digest(MODULE));
@@ -142,11 +163,12 @@ fn fixture(project: &Path) -> Result<(LocalFlake, ResolvedInstallable, String, S
         ),
     )?;
     let flake = LocalFlake::snapshot(project, |_| true)?;
-    let pkg = flake.resolve_installable(
-        &flake.fetch(no_fetch)?,
-        "x86_64-linux",
-        Installable::Package("default"),
-    )?;
+    let inputs = match input {
+        None => flake.fetch(no_fetch)?,
+        Some(cache) => crate::backend::nix_backend::flake::inputs::fetch(&flake, cache, true)?,
+    };
+    let pkg =
+        flake.resolve_installable(&inputs, "x86_64-linux", Installable::Package("default"))?;
     let drvs = &pkg.closure.derivations;
     let vendor = drvs
         .keys()
@@ -165,7 +187,7 @@ fn fixture(project: &Path) -> Result<(LocalFlake, ResolvedInstallable, String, S
 #[test]
 fn reject_mismatched_vendor_tool_or_modules_before_cache_access() -> Result<()> {
     let project = tempfile::tempdir()?;
-    let (flake, pkg, drv, tool) = fixture(project.path())?;
+    let (flake, pkg, drv, tool) = fixture(project.path(), None)?;
     for (vendor, go, module) in [
         (&pkg.closure.drv_path, &tool, VERSION),
         (&drv, &pkg.closure.outputs()["out"], VERSION),
@@ -200,11 +222,12 @@ fn reject_mismatched_vendor_tool_or_modules_before_cache_access() -> Result<()> 
 #[test]
 #[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
 fn vendor_after_404_then_replay_offline() -> Result<()> {
-    exercise_vendor(false)?;
-    exercise_vendor(true)
+    exercise_vendor(false, false)?;
+    exercise_vendor(true, false)?;
+    exercise_vendor(false, true)
 }
 
-fn exercise_vendor(by_sum: bool) -> Result<()> {
+fn exercise_vendor(by_sum: bool, with_input: bool) -> Result<()> {
     let private = || {
         tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -214,7 +237,9 @@ fn exercise_vendor(by_sum: bool) -> Result<()> {
     let data = private()?;
     let root = short_store_root()?;
     let root = root.path();
-    let (flake, pkg, drv, tool) = fixture(project.path())?;
+    let inputs = tempfile::tempdir()?;
+    let cache = Cache::new(inputs.path().join("inputs"))?;
+    let (flake, pkg, drv, tool) = fixture(project.path(), with_input.then_some(&cache))?;
     let closure = &pkg.closure;
     let shell = closure.derivations[&closure.drv_path].json["env"]["builder"]
         .as_str()
@@ -266,7 +291,7 @@ echo 'module example.org/demo' > "$4/modules.txt"
         data: data.path(),
         go: Some(&approvals),
         fetched: crate::backend::nix_backend::flake::fetches::none(),
-        cache: crate::backend::nix_backend::flake::cache::none(),
+        cache: &cache,
     };
     let key = jdix_lib::narinfo_path(&closure.derivations[&drv].outputs["out"]).unwrap();
     let (dir, hit) = output::stage(
@@ -368,6 +393,9 @@ echo 'module example.org/demo' > "$4/modules.txt"
     let switched = approve(!by_sum)?;
     assert!(replay(switched.as_ref()).is_err());
     let repeated = approve(by_sum)?;
+    assert_eq!(fs::read(replay(repeated.as_ref())?)?, MODULE);
+    // Restored again, with the input if it uses one.
+    forget_retained_build(data.path())?;
     assert_eq!(fs::read(replay(repeated.as_ref())?)?, MODULE);
     let vendor_file = walkdir::WalkDir::new(root.join("runtime/local"))
         .into_iter()
