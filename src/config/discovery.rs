@@ -74,7 +74,12 @@ fn cached_glob(dir: &Path, pattern: &str, avoid_shares: bool) -> Result<Vec<Path
     let mut results = GLOB_RESULTS.lock().unwrap();
     let key = (dir.to_path_buf(), pattern.to_string(), avoid_shares);
     if let Some(glob) = results.get(&key) {
-        return Ok(glob.clone());
+        let mut paths = glob.clone();
+        if avoid_shares {
+            // One may have become a link to a share since it was found.
+            paths.retain(|path| !skip_on_share(path));
+        }
+        return Ok(paths);
     }
     // `dir` is a literal directory, so escape any glob metacharacters in it:
     // only `pattern` is meant to match.

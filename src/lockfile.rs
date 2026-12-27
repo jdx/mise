@@ -810,6 +810,10 @@ fn read_parsed_lockfile_in(
     path: &Path,
     parse: impl FnOnce(&Path) -> Result<Lockfile>,
 ) -> Result<Arc<Lockfile>> {
+    // `symlink_metadata` follows a link to a share in the folders above.
+    if skip_config_on_share(path) {
+        return Ok(Default::default());
+    }
     let (clears, cached) = {
         let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         (cache.clears, cache.files.get(path).cloned())

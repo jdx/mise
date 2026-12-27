@@ -602,6 +602,27 @@ fn read_parsed_lockfile_hands_out_one_parse_without_copying_it() {
     assert_eq!(read().lockfile_version(), 2);
 }
 
+#[cfg(windows)]
+#[test]
+fn a_cached_lockfile_in_a_folder_that_became_a_link_to_a_share_is_not_looked_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _safe = crate::test::SafeMode::on();
+    let dir = tmp.path().join("linked");
+    let path = dir.join("mise.lock");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&path, "").unwrap();
+    let cache = Mutex::new(ParsedLockfiles::default());
+    read_parsed_lockfile_in(&cache, &path, |path| Lockfile::read(path)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    // No such server, so following the link would fail.
+    if std::os::windows::fs::symlink_dir(r"\\mise-test.invalid\share", &dir).is_err() {
+        return; // this account may not create symlinks
+    }
+    // `parse` runs after the lookup of the file's metadata, so it must not run either.
+    let read = read_parsed_lockfile_in(&cache, &path, |_| panic!("looked at the share"));
+    assert!(read.unwrap().tools().is_empty());
+}
+
 #[test]
 fn read_parsed_lockfile_drops_a_parse_that_a_clear_overtook() {
     use std::time::{Duration, SystemTime};

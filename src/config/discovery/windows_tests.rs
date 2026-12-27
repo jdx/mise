@@ -121,6 +121,20 @@ fn a_conf_d_linked_to_a_share_is_skipped() {
 }
 
 #[test]
+fn a_cached_match_that_became_a_link_to_a_share_is_skipped() {
+    let Some(tmp) = project() else { return };
+    let _safe = SafeMode::on();
+    let root = tmp.path();
+    let fragments = || project_glob(root, ".mise/conf.d/*.toml").unwrap();
+    let real = root.join(".mise/conf.d/real.toml");
+    assert_eq!(fragments(), std::slice::from_ref(&real));
+    fs::remove_file(&real).unwrap();
+    symlink_file(format!(r"{SHARE}\x"), &real).unwrap();
+    assert!(fragments().is_empty());
+    assert_skip_recorded_in(root);
+}
+
+#[test]
 fn a_miserc_linked_to_a_share_is_skipped() {
     let Some(tmp) = project() else { return };
     let _safe = SafeMode::on();

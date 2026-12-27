@@ -691,8 +691,8 @@ pub(super) struct SidecarWrites {
     /// A graph recorded through a symlink, such as a linked `.mise/locks`
     /// leading into `locks/`, can be the same directory as one in the root.
     physical: std::collections::BTreeSet<PathBuf>,
-    /// Whether safe mode kept mise from reading a lockfile that may keep graphs in this root, so
-    /// that any graph there can be one of its.
+    /// Whether safe mode kept mise from reading a lockfile that may keep graphs in this root, or
+    /// from resolving the path of a graph, so that any graph there can be in use.
     unread_neighbour: bool,
 }
 
@@ -724,9 +724,13 @@ impl SidecarWrites {
     /// lockfile, a lockfile sharing the directory, or another lockfile
     /// prepared in this run uses it.
     fn is_taken(&self, dir: &Path) -> bool {
+        // Nothing is written or removed through a link, so what a share holds does not matter.
+        let is_in_use = || {
+            self.unread_neighbour && dir.is_dir()
+                || dunce::canonicalize(dir).is_ok_and(|dir| self.physical.contains(&dir))
+        };
         self.referenced.contains(dir)
-            || self.unread_neighbour && dir.is_dir()
-            || dunce::canonicalize(dir).is_ok_and(|dir| self.physical.contains(&dir))
+            || !skip_config_on_share(dir) && is_in_use()
             || CLAIMED
                 .lock()
                 .unwrap()
@@ -798,6 +802,11 @@ impl SidecarWrites {
         if dir.starts_with(&self.root) {
             self.referenced.insert(dir.to_path_buf());
         }
+        if skip_config_on_share(dir) {
+            // It can be one of the folders in this root under another name.
+            self.unread_neighbour = true;
+            return;
+        }
         if let Ok(physical) = dunce::canonicalize(dir) {
             self.physical.insert(physical);
         }
@@ -830,6 +839,7 @@ impl SidecarWrites {
         };
         self.referenced.insert(dir.clone());
         self.claim(&dir);
+        let on_share = skip_config_on_share(&dir);
         if let GraphRef::Sidecar {
             dir: source,
             digest,
@@ -837,7 +847,7 @@ impl SidecarWrites {
             ..
         } = graph
             && *source == dir
-            && source.is_dir()
+            && (on_share || source.is_dir())
         {
             // A legacy CRLF digest is upgraded to the normalized one whenever
             // the graph has already been loaded, so a lockfile written from a
@@ -868,8 +878,9 @@ impl SidecarWrites {
             let contents = normalize_newlines(&contents).into_owned();
             // Compare normalized text so a CRLF working copy of an unchanged
             // sidecar is left exactly as git checked it out.
-            let on_disk = std::fs::read_to_string(&target)
-                .ok()
+            let on_disk = (!on_share)
+                .then(|| std::fs::read_to_string(&target).ok())
+                .flatten()
                 .map(|text| normalize_newlines(&text).into_owned());
             if on_disk.as_deref() != Some(contents.as_str()) {
                 self.files.push((target, contents));
@@ -975,6 +986,46 @@ mod tests {
             aube: None,
             unsupported_platforms: Default::default(),
         }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_save_does_not_look_at_graph_folders_on_a_share() {
+        let temp = tempfile::tempdir().unwrap();
+        let _safe = crate::test::SafeMode::on();
+        let project = temp.path();
+        // No such server, so following the link would find nothing.
+        let share = r"\\mise-test.invalid\share";
+        if std::os::windows::fs::symlink_dir(share, project.join(".mise")).is_err() {
+            return; // this account may not create symlinks
+        }
+        let root = project.join(".mise/locks");
+        let dir = root.join("pypi-fixture/1.0.0");
+        let recorded: GraphRef<UvLock> = GraphRef::Sidecar {
+            dir: dir.clone(),
+            base: project.to_path_buf(),
+            digest: "sha256:0".into(),
+            cell: OnceLock::new(),
+        };
+        // Each of these asks whether the folder is on a share before it looks at it.
+        let is_checked_by = |save: &dyn Fn(&mut SidecarWrites)| {
+            crate::config::clear_safe_mode_skipped_source();
+            let mut sidecars = SidecarWrites::with_root(&project.join("mise.lock"), root.clone());
+            save(&mut sidecars);
+            assert!(sidecars.files.is_empty());
+            crate::config::safe_mode_skipped_source().is_some()
+        };
+        let checked = [
+            is_checked_by(&|sidecars| sidecars.reserve(&recorded)),
+            is_checked_by(&|sidecars| assert!(!sidecars.is_taken(&dir))),
+            is_checked_by(&|sidecars| {
+                let options = BTreeMap::new();
+                let kept = sidecars
+                    .prepare(&recorded, "pypi:fixture", "1.0.0", None, &options)
+                    .unwrap();
+                assert_eq!(kept.dir(), Some(dir.as_path()));
+            }),
+        ];
+        assert_eq!(checked, [true; 3]);
     }
     #[test]
     fn missing_sidecar_is_preserved_without_writes() {
