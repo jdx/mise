@@ -93,25 +93,19 @@ pub(crate) fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
                 .collect(),
         )
     };
+    if needs_glob_crate(pattern) {
+        return crate_glob();
+    }
     let mut current = vec![dir.to_path_buf()];
     // `components` splits on the platform's separators, so a Windows pattern
     // with backslashes walks the same way as one with slashes.
     for component in Path::new(pattern).components() {
-        let component = match component {
-            Component::Normal(name) => name.to_string_lossy(),
-            Component::CurDir => continue,
-            _ => return crate_glob(),
+        let Component::Normal(name) = component else {
+            continue;
         };
+        let component = name.to_string_lossy();
         let component = component.as_ref();
-        if component.contains("**") {
-            return crate_glob();
-        }
         if component.contains(['*', '?', '[']) {
-            // `glob::glob` also matches `.` and `..` for a wildcard that starts with a dot,
-            // which a directory listing never returns.
-            if component.starts_with('.') {
-                return crate_glob();
-            }
             let matcher = glob::Pattern::new(component)?;
             let mut next = vec![];
             for base in &current {
@@ -140,6 +134,23 @@ pub(crate) fn glob_in_dir(dir: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
         current.retain(|p| p.is_dir());
     }
     Ok(current)
+}
+
+/// Whether [`glob_in_dir`] leaves `pattern` to `glob::glob`, which follows every link it lists to
+/// find out what it is: one that is not a plain path below the folder, has `**`, or has a
+/// wildcard that starts with a dot. `glob::glob` also matches `.` and `..` for the last, which a
+/// directory listing never returns.
+pub(super) fn needs_glob_crate(pattern: &str) -> bool {
+    Path::new(pattern)
+        .components()
+        .any(|component| match component {
+            Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                name.contains("**") || (name.starts_with('.') && name.contains(['*', '?', '[']))
+            }
+            Component::CurDir => false,
+            _ => true,
+        })
 }
 
 /// Whether the directory spelled out by `pattern` before its first wildcard
