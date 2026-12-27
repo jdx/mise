@@ -374,6 +374,7 @@ export const values: Record<string, string> = {
   "daemon_providers.<name>.ready_timeout": '"15m"',
   "daemon_providers.<name>.tool": '"postgres"',
   "doctor.checks.<key>.run": '"pg_isready --quiet"',
+  "doctor.checks.<key>.skip_if": '"test ! -f compose.yaml"',
   "doctor.checks.<key>.description": '"PostgreSQL accepts connections"',
   "doctor.checks.<key>.hint": '"Start it with `mise daemons start postgres`."',
   "doctor.checks.<key>.timeout": '"5s"',

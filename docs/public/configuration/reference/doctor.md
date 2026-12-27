@@ -10,13 +10,14 @@ Project diagnostic checks, run explicitly with mise doctor project.
 - `doctor.checks` (`table`): Checks run by mise doctor project, keyed by check name.
 - `doctor.checks.<key>` (`table`): A check: a command that passes when it exits zero.
 - `doctor.checks.<key>.run` (`string`): Diagnostic command. Exit zero to pass; other exit codes fail.
+- `doctor.checks.<key>.skip_if` (`string`): Shell command that decides whether the check applies: if it exits 0, the check is reported as skipped and run does not run; any other exit status runs it.
 - `doctor.checks.<key>.description` (`string`): Human-readable requirement checked by the command.
 - `doctor.checks.<key>.hint` (`string`): Remediation guidance displayed on failure; never executed.
-- `doctor.checks.<key>.timeout` (`string`): Positive command timeout, such as 5s. Defaults to 10s.
+- `doctor.checks.<key>.timeout` (`string`): Positive timeout for run, and separately for skip_if, such as 5s. Defaults to 10s.
 - `doctor.checks.<key>.dir` (`string`): Working directory. Relative paths resolve from the declaring config's root (the invocation directory for global and system config); a leading ~/ and absolute paths are used as given.
 - `doctor.checks.<key>.shell` (`string`): Shell command, including the command flag, as in tasks.
 - `doctor.checks.<key>.os` (`string | string[]`): OS or OS/arch selectors; omit to run everywhere.
-- `doctor.checks.<key>.depends` (`string | string[]`): Names of checks that must pass first. If one does not pass, this check is reported as blocked and its command does not run.
+- `doctor.checks.<key>.depends` (`string | string[]`): Names of checks that must pass first. If one fails, errors or is blocked, this check is reported as blocked; if one is skipped, this check is skipped too. Its commands do not run in either case.
 
 ## Examples
 

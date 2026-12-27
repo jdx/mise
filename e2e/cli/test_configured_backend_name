@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+
+# A tool configured by its full backend is found by its registry name, and the
+# other way round (https://github.com/jdx/mise/issues/17629).
+full="vfox:jdx/vfox-tiny"
+cat >mise.toml <<'TOML'
+[tools]
+"vfox:jdx/vfox-tiny" = "1"
+TOML
+mise install "$full@1.0.0"
+dir=$(mise where "$full")
+
+assert "mise where tiny" "$dir"
+assert "mise where tiny@1.0.0" "$dir"
+assert "mise where tiny 1.0.0" "$dir"
+assert "MISE_OFFLINE=1 mise where tiny@latest" "$dir"
+assert_contains "mise outdated tiny" "$full"
+assert_contains "mise upgrade tiny -n" "Would install $full@1.1.0"
+assert_not_contains "mise upgrade -x tiny -n 2>&1" "Would install"
+assert_not_contains "mise upgrade tiny -x 'tiny[note=x]' -n 2>&1" "Would install"
+assert_not_contains "mise upgrade 'tiny[note=x]@1.1.0' -x tiny -n 2>&1" "Would install"
+
+# the config's own entry moves, and no second one is added
+mise upgrade tiny --bump
+assert_contains "cat mise.toml" "\"$full\" = \"3\""
+assert "mise ls --installed --json | jq 'has(\"tiny\")'" "false"
+
+mise uninstall "$full" --all
+cat >mise.toml <<'TOML'
+[tools]
+tiny = "1"
+TOML
+mise install tiny@1.0.0
+assert "mise where $full" "$(mise where tiny)"
+assert_contains "mise outdated $full" "tiny"
+assert_contains "mise upgrade $full -n" "Would install tiny@1.1.0"
+
+# An alias whose backend carries options is found by the backend alone.
+mise uninstall tiny --all
+cat >mise.toml <<'TOML'
+[tool_alias]
+kz = "github:jdx/tiny[rename_exe=my-tiny]"
+
+[tools]
+kz = "latest"
+TOML
+mise install kz@1.0.0
+assert "mise where github:jdx/tiny@1.0.0" "$(mise where kz@1.0.0)"
+# the installed one answers without asking for the releases under the other name
+for spec in github:jdx/tiny github:jdx/tiny@latest github:jdx/tiny@1; do
+  # one run for both checks: a second one could answer from the cache
+  out=$(MISE_DEBUG=1 mise where "$spec" 2>&1)
+  [[ $out == *"$(mise where kz)"* ]] || fail "mise where $spec did not find kz: $out"
+  [[ $out != *"GET http"* ]] || fail "mise where $spec asked for releases: $out"
+done
+# a version that takes the releases to work out is found too
+mise install kz@sub-1:latest
+assert "mise where github:jdx/tiny@sub-1:latest" "$(mise where kz@sub-1:latest)"
+assert_contains "mise outdated github:jdx/tiny" "kz"
+assert_contains "mise upgrade github:jdx/tiny -n" "Would install kz@"
+assert_not_contains "mise upgrade -x github:jdx/tiny -n 2>&1" "Would install"
+
+# An installation under the name given wins over the configured one, so MCP's
+# install_tool reports the one it made.
+cat >mise.toml <<'TOML'
+[tools]
+"vfox:jdx/vfox-tiny" = "1"
+TOML
+mise install "$full@1.0.0" tiny@latest
+assert "mise where tiny" "$MISE_DATA_DIR/installs/tiny/$(mise latest tiny)"
+mise uninstall tiny --all
+
+# Two names of one backend each keep their own requirement when pinned.
+cat >mise.toml <<'TOML'
+[tool_alias]
+one = "vfox:jdx/vfox-tiny"
+two = "vfox:jdx/vfox-tiny"
+
+[tools]
+one = "1"
+two = "1"
+TOML
+mise install one@1.0.0 two@1.0.0
+mise upgrade "$full" --bump --pin
+assert_contains "cat mise.toml" 'one = "3.1.0"'
+assert_contains "cat mise.toml" 'two = "3.1.0"'
+mise upgrade two@2.1.0 --bump
+assert_contains "cat mise.toml" 'one = "3.1.0"'
+assert_contains "cat mise.toml" 'two = "2.1.0"'
+
+# Which of the two is meant only matters when the name given has no installation.
+mise uninstall "$full" --all
+assert_fail_contains "mise where $full@1.0.0" "matches several configured tools: one, two"
+mise install "$full@sub-1:latest"
+assert_contains "mise where $full@sub-1:latest" "/vfox-jdx-vfox-tiny/2."
+
+# A link left from when `sub-1:latest`, or an alias of it, meant an older release is
+# not followed.
+cat >>mise.toml <<'TOML'
+
+[tool_alias."vfox:jdx/vfox-tiny".versions]
+previous = "sub-1:latest"
+TOML
+mise install "$full@1.0.0"
+for link in sub-1-latest previous; do
+  ln -sfn ./1.0.0 "$MISE_DATA_DIR/installs/vfox-jdx-vfox-tiny/$link"
+done
+assert_contains "mise where $full@sub-1:latest" "/vfox-jdx-vfox-tiny/2."
+assert_contains "mise where $full@previous" "/vfox-jdx-vfox-tiny/2."
+
+# The same goes for a version alias that only the configured name has.
+mise uninstall "$full" --all
+rm -f "$MISE_DATA_DIR/installs/vfox-jdx-vfox-tiny/"{sub-1-latest,previous}
+cat >mise.toml <<'TOML'
+[tool_alias.older]
+backend = "vfox:jdx/vfox-tiny"
+versions = { previous = "sub-1:latest" }
+
+[tools]
+older = "1"
+TOML
+mise install older@1.0.0 older@sub-1:latest
+ln -sfn ./1.0.0 "$MISE_DATA_DIR/installs/older/previous"
+assert_contains "mise where $full@previous" "/older/2."
+
+# The name given still comes first when its `latest` is an alias of such a version.
+cat >>mise.toml <<'TOML'
+
+[tool_alias."vfox:jdx/vfox-tiny".versions]
+latest = "sub-1:3.1.0"
+TOML
+mise install "$full@2.1.0"
+assert_contains "mise where $full" "/vfox-jdx-vfox-tiny/2.1.0"
+
+# A tool that nothing configures is not reported as up to date.
+for cmd in outdated upgrade; do
+  assert_contains "mise $cmd dummy 2>&1" "dummy is not configured here"
+  assert_not_contains "mise $cmd dummy 2>&1" "All tools are up to date"
+done

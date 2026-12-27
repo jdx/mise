@@ -739,7 +739,6 @@ impl ConfigFile for MiseToml {
         check: &crate::config::doctor::DoctorCheck,
     ) -> eyre::Result<crate::config::doctor::DoctorCheck> {
         let mut check = check.clone();
-        check.run = self.parse_template(&check.run)?;
         check.description = check
             .description
             .as_deref()
@@ -751,6 +750,10 @@ impl ConfigFile for MiseToml {
             .map(|s| self.parse_template(s))
             .transpose()?;
         Ok(check)
+    }
+
+    fn render_doctor_command(&self, command: &str) -> eyre::Result<String> {
+        self.parse_template(command)
     }
 
     fn bootstrap_config(&self) -> Option<BootstrapTomlConfig> {
