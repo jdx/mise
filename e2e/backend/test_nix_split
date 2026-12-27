@@ -105,7 +105,8 @@ assert_fail_contains "mise install --dry-run" "nix:sample@$other is not availabl
 assert_fail_contains "mise lock --bump $both" "refusing to replace locked version(s) $other"
 assert "cat mise.lock" "$(cat other.lock)"
 
-# A record that an earlier nixpkgs gave the other platform stays.
+# A record of an earlier nixpkgs that mise can no longer use, such as a changed local archive,
+# would not install. The default mode drops it with a warning. Merge mode keeps any old record.
 if [[ $MISE_PLATFORM == linux-x64 ]]; then changed="2.4 2.5"; else changed="2.5 2.4"; fi
 for MISE_LOCKFILE_MODE in merge generate; do
   export MISE_LOCKFILE_MODE
@@ -114,14 +115,27 @@ for MISE_LOCKFILE_MODE in merge generate; do
   request latest
   assert_succeed "mise lock $both"
   assert "grep -c '^nix_record = ' mise.lock" "2"
-  theirs=$(section "$other_platform")
+  cp mise.lock hosted.lock
   # shellcheck disable=SC2086 # two versions
   nixpkgs $changed
-  for command in "lock $both" lock; do
-    assert_succeed "mise $command"
-    assert "section $other_platform" "$theirs"
-  done
+  assert_contains "mise lock $both 2>&1" "nix:sample@2.4 is not available for $other_platform"
+  if [[ $MISE_LOCKFILE_MODE == merge ]]; then
+    assert "grep -c '^nix_record = ' mise.lock" "2"
+  else
+    assert "grep -c '^nix_record = ' mise.lock" "1"
+    assert_contains "cat mise.lock" "unsupported_platforms = [\"$other_platform\"]"
+    assert_succeed "mise lock --check"
+  fi
 done
+
+# While the hosted index can't be reached, its record stays: the index may have the version.
+sed "/$other_platform\"\]/,\$ s/^nix_record = .*/nix_record = \"v1-sha256:$(printf %064d 0)\"/" hosted.lock >mise.lock
+cp mise.lock start.lock
+assert_contains "section $other_platform" "v1-sha256:"
+unset MISE_NIX_INDEX
+assert_fail_contains "mise lock --platform $other_platform" "hosted Nix index unavailable"
+assert "cat mise.lock" "$(cat start.lock)"
+export MISE_NIX_INDEX=nixpkgs
 
 # An entry whose version this nixpkgs has nowhere is outdated, not a difference of platforms.
 cp other.lock mise.lock

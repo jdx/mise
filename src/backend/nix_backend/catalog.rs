@@ -209,9 +209,16 @@ impl Output {
         .await;
         #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
-            return native::evaluate(name, platform, Some(version), None)
+            let output = native::evaluate(name, platform, Some(version), None)
                 .await
                 .map_err(native::fallback_error);
+            // The index may have the version once it is reachable again.
+            return match result {
+                Err(outage) if outage.is::<super::hosted::Unavailable>() => {
+                    output.map_err(|error| error.wrap_err(super::hosted::Unavailable))
+                }
+                _ => output,
+            };
         }
         result
     }

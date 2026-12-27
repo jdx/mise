@@ -272,14 +272,14 @@ pub(super) async fn evaluate(
 ///
 /// One revision can give a package another version string per platform, such as openjdk
 /// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. If no platform has `version`, it is from
-/// another revision instead.
+/// another revision instead. While the hosted index can't be reached, it may have `version`.
 pub(in super::super) async fn other_version(
     error: &eyre::Report,
     name: &str,
     platform: &str,
     version: &str,
 ) -> Option<String> {
-    if !error.is::<Refused>() {
+    if !error.is::<Refused>() || error.is::<hosted::Unavailable>() {
         return None;
     }
     let (platform, _) = target(name, platform).ok()?;
