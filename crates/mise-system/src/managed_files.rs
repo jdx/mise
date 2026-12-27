@@ -1862,8 +1862,7 @@ pub(crate) fn apply_labeled(
         info!("{label}: already converged");
         return Ok(report);
     }
-    if !yes
-        && console::user_attended_stderr()
+    if mise_ui::prompt::should_ask(yes)
         && !mise_ui::prompt::confirm(format!("{label}: apply {} change(s)?", plan.actions.len()))?
             .is_yes()
     {

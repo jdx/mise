@@ -683,9 +683,8 @@ pub fn apply_with_notifications(
         .iter()
         .filter(|action| !action.dependency_changed)
         .count();
-    if !yes
+    if mise_ui::prompt::should_ask(yes)
         && independent_actions > 0
-        && console::user_attended_stderr()
         && !mise_ui::prompt::confirm(format!(
             "services: apply {independent_actions} change(s) not triggered by managed files?"
         ))?

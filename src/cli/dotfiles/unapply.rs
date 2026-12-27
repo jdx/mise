@@ -176,8 +176,7 @@ impl DotfilesUnapply {
             .filter(|path| !files.iter().any(|req| path.target.starts_with(&req.target)))
             .count();
         if !self.dry_run
-            && !self.yes
-            && console::user_attended_stderr()
+            && prompt::should_ask(self.yes)
             && (!edit_plan.is_empty() || !file_plan.is_empty() || recorded > 0)
             && !prompt::confirm(format!(
                 "dotfiles: unapply {} file(s) and {} edit(s)?",

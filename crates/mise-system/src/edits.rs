@@ -2132,7 +2132,7 @@ pub fn apply(
         }
         return Ok(true);
     }
-    if !opts.yes && console::user_attended_stderr() {
+    if prompt::should_ask(opts.yes) {
         let list = todo
             .iter()
             .map(|(r, _)| {
@@ -2559,7 +2559,7 @@ pub fn execute_unapply(todo: &[UnapplyPlan<'_>], opts: &UnapplyOpts) -> Result<(
         }
         return Ok(());
     }
-    if !opts.yes && console::user_attended_stderr() {
+    if prompt::should_ask(opts.yes) {
         let list = todo
             .iter()
             .map(|plan| format!("{} ({})", plan.req.path_raw, plan.req.describe_op()))

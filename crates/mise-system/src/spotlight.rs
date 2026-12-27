@@ -257,8 +257,7 @@ pub fn apply(indexing: bool, dry_run: bool, yes: bool) -> Result<bool> {
         miseprintln!("{command}");
         return Ok(true);
     }
-    if !yes
-        && console::user_attended_stderr()
+    if mise_ui::prompt::should_ask(yes)
         && !mise_ui::prompt::confirm(format!("spotlight: run `{command}`?"))?.is_yes()
     {
         info!("spotlight: skipped");

@@ -7342,7 +7342,7 @@ fn execute_layer(
     if !opts.yes && !Settings::get().yes && !console::user_attended_stderr() {
         refuse_unattended_overwrite(config, &plan)?;
     }
-    if !opts.yes && console::user_attended_stderr() {
+    if prompt::should_ask(opts.yes) {
         let list = plan
             .todo
             .iter()
@@ -8210,7 +8210,7 @@ pub fn execute_unapply(
         }
         return Ok(());
     }
-    if !opts.yes && console::user_attended_stderr() {
+    if prompt::should_ask(opts.yes) {
         let list = todo
             .iter()
             .map(|plan| plan.req.target_raw.clone())

@@ -209,8 +209,7 @@ pub fn apply_with_dry_run_actions(
         }
         return Ok(());
     }
-    if !yes
-        && console::user_attended_stderr()
+    if mise_ui::prompt::should_ask(yes)
         && !mise_ui::prompt::confirm(format!(
             "compose projects: apply {} change(s)?",
             changes.len()

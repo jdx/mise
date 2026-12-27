@@ -295,8 +295,7 @@ pub(crate) fn prune_orphans(
     }
     // removal is confirmed like any other apply change
     if !dry_run
-        && !yes
-        && console::user_attended_stderr()
+        && crate::ui::prompt::should_ask(yes)
         && !crate::ui::prompt::confirm(format!("files: remove orphaned {}?", present.join(", ")))?
             .is_yes()
     {

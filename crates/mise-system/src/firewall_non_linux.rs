@@ -177,8 +177,7 @@ pub fn apply(request: &FirewallRequest, dry_run: bool, yes: bool) -> Result<()> 
                 && live.enabled
                 && macos.state == macos_firewall::MacosFirewallState::Disabled
     });
-    if !yes
-        && console::user_attended_stderr()
+    if mise_ui::prompt::should_ask(yes)
         && !mise_ui::prompt::confirm(format!(
             "firewall: apply {changes} change(s){}?",
             if destructive {

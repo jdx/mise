@@ -806,7 +806,7 @@ pub async fn apply(
         .iter()
         .map(|(request, _)| request.name.clone())
         .collect::<Vec<_>>();
-    if !dry_run && !yes && console::user_attended_stderr() {
+    if !dry_run && mise_ui::prompt::should_ask(yes) {
         let msg = format!("user services: apply {}?", list.join(", "));
         if !mise_ui::prompt::confirm(msg)?.is_yes() {
             info!("user services: skipped");

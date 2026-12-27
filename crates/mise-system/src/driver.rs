@@ -88,7 +88,7 @@ pub async fn run(mgrs: Vec<ManagerPackages>, action: Action, d: &DriverOpts) -> 
     let opts = InstallOpts {
         dry_run: d.dry_run,
         update: d.update,
-        ask: !d.dry_run && !d.yes && console::user_attended_stderr(),
+        ask: !d.dry_run && prompt::should_ask(d.yes),
     };
     // Each manager runs on its own: one that fails (a removal it refuses, a
     // package that does not exist, a broken repository) must not skip the
@@ -163,7 +163,7 @@ async fn remove_packages(
         );
         return Ok(());
     }
-    if !d.dry_run && !d.yes && console::user_attended_stderr() {
+    if !d.dry_run && prompt::should_ask(d.yes) {
         let msg = format!("{name}: remove {}?", list.join(", "));
         if !prompt::confirm(msg)?.is_yes() {
             info!("{name}: removal skipped");
@@ -336,7 +336,7 @@ async fn run_manager(
         .map(|status| status.request.clone())
         .collect::<Vec<_>>();
     let list = targets.iter().map(|r| r.to_string()).collect::<Vec<_>>();
-    if !d.dry_run && !d.yes && console::user_attended_stderr() {
+    if !d.dry_run && prompt::should_ask(d.yes) {
         let msg = format!("{name}: {} {}?", action.verb(), list.join(", "));
         if !prompt::confirm(msg)?.is_yes() {
             info!("{name}: skipped");
