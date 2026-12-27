@@ -57,3 +57,11 @@ mise uninstall nix:jq@1.8.2
 assert_succeed "test -f reinstalled"
 assert_contains "mise x -- jq --version" "jq-1.8.2"
 assert "find '$MISE_NIX_ROOT' -maxdepth 1 -type d -name '??' | wc -l" "1"
+
+# A new install also has what the package keeps beside bin.
+cat >mise.toml <<'TOML'
+[tools]
+"nix:fd" = "latest"
+TOML
+MISE_OFFLINE=0 mise install
+assert_succeed "test -d '$(mise where nix:fd)/share'"

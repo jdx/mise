@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod tests;
 
 mod outage;
-pub(super) use outage::Unavailable;
+pub(super) use outage::{Unavailable, is_outage};
 
 const ORIGIN: &str = "https://nix.jdx.dev";
 // KEY is jdx/mise-pkg catalog/signing-key.hex at

@@ -223,12 +223,53 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
     gc::publish(&registry, &[install], &infos, &prefix, None, || {
+        link_siblings(&package.path, slot)?;
         symlink(bin, slot.join("bin"))?;
         Ok(())
     })?;
     drop(store_guard);
     roots::automatic::after_change(&root);
     Ok(())
+}
+
+/// Link what the package has beside `bin` into the slot. Programs such as
+/// PostgreSQL's `initdb` look for `../share` from the path they were started
+/// with, and that path is in the slot.
+///
+/// mise's own files in a slot start with a dot, so skip such names. Also skip
+/// a link that leads out of the package, and keep whatever the slot has.
+fn link_siblings(package: &Path, slot: &Path) -> Result<()> {
+    let real = package.canonicalize()?;
+    for entry in package.read_dir()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "bin"
+            || name.as_bytes().starts_with(b".")
+            || !entry
+                .path()
+                .canonicalize()
+                .is_ok_and(|path| path.starts_with(&real))
+        {
+            continue;
+        }
+        match symlink(package.join(&name), slot.join(&name)) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => (),
+        }
+    }
+    Ok(())
+}
+
+/// Complete a slot from a mise that only linked `bin`. Call this under the
+/// slot and publication locks.
+pub(super) fn complete_slot(slot: &Path) -> Result<()> {
+    let prefix = fs::read_link(slot.join(".mise-nix"))?;
+    let bin = fs::read_link(slot.join("bin"))?;
+    let package = bin
+        .parent()
+        .filter(|path| bin.ends_with("bin") && path.parent() == Some(&prefix.join("r")))
+        .ok_or_else(|| eyre!("unexpected Nix program folder {}", bin.display()))?;
+    link_siblings(package, slot)
 }
 
 pub(super) fn check_uninstall(slot: &Path) -> Result<Option<PathBuf>> {
@@ -386,6 +427,65 @@ pub(super) mod tests {
             });
             assert!(read("nar/missing").is_err());
         });
+        Ok(())
+    }
+
+    #[test]
+    fn slots_link_the_whole_package_but_nothing_outside_it() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let tmp = tmp.path().canonicalize()?;
+        let (prefix, slot) = (tmp.join("ab"), tmp.join("slot"));
+        let package = prefix.join("r/x-sample-1");
+        for dir in ["bin", "share/sample", "lib", ".mise-nix", "own"] {
+            fs::create_dir_all(package.join(dir))?;
+        }
+        fs::write(package.join("release"), "1")?;
+        fs::write(package.join("share/sample/data"), "from the package")?;
+        fs::create_dir_all(prefix.join("r/y-other/doc"))?;
+        symlink("lib", package.join("lib64"))?;
+        symlink("../y-other/doc", package.join("doc"))?;
+        symlink(tmp.join("slot"), package.join("etc"))?;
+        symlink("nowhere", package.join("dangling"))?;
+        fs::create_dir_all(slot.join("own"))?;
+        // What an earlier mise left: no links but these two.
+        symlink(&prefix, slot.join(".mise-nix"))?;
+        symlink(package.join("bin"), slot.join("bin"))?;
+        for _ in 0..2 {
+            complete_slot(&slot)?;
+            let mut names = slot
+                .read_dir()?
+                .map(|entry| Ok(entry?.file_name().into_string().unwrap()))
+                .collect::<Result<Vec<_>>>()?;
+            names.sort();
+            let expected = [
+                ".mise-nix",
+                "bin",
+                "lib",
+                "lib64",
+                "own",
+                "release",
+                "share",
+            ];
+            assert_eq!(names, expected);
+        }
+        assert!(!slot.join("own").is_symlink());
+        assert_eq!(fs::read_link(slot.join(".mise-nix"))?, prefix);
+        assert_eq!(
+            fs::read_to_string(slot.join("share/sample/data"))?,
+            "from the package"
+        );
+        // Removing the slot leaves the package alone.
+        crate::file::remove_all(&slot)?;
+        assert!(package.join("share/sample/data").exists());
+        // Only a folder of this very copy counts as the package.
+        for bin in [tmp.join("cd/r/x/bin"), package.join("lib"), tmp.join("bin")] {
+            fs::create_dir_all(&slot)?;
+            symlink(&prefix, slot.join(".mise-nix"))?;
+            symlink(bin, slot.join("bin"))?;
+            assert!(complete_slot(&slot).is_err());
+            assert!(!slot.join("share").is_symlink());
+            fs::remove_dir_all(&slot)?;
+        }
         Ok(())
     }
 

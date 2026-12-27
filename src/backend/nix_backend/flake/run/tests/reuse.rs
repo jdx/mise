@@ -212,3 +212,39 @@ fn only_attributes_the_host_assigns_replay_a_retained_build() -> Result<()> {
     crate::file::remove_all(root)?;
     Ok(())
 }
+
+#[test]
+fn a_signed_build_that_another_version_relocated_is_relocated_again_once() -> Result<()> {
+    let temp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let package = resolve(Installable::Package("tool"))?;
+    let logical = &package.closure.outputs()["bin"];
+    let signed = Cache::signed(logical)?;
+    let mut built = build::realize(&package, "bin", &root, &signed.client, false, None, |key| {
+        signed.fetch(key)
+    })?;
+    if !output::retained::supported(built.parent().unwrap()) {
+        crate::file::remove_all(root)?;
+        return Ok(());
+    }
+    let key = hex::encode(Sha256::digest(format!("output:{logical}")));
+    let metadata = root.join("runtime").join(format!("{key}.json"));
+    for version in [Some(jdix_relocate::TRANSFORM_VERSION - 1), None] {
+        let mut receipt: serde_json::Value = serde_json::from_slice(&fs::read(&metadata)?)?;
+        let fields = receipt.as_object_mut().unwrap();
+        // Before jdix recorded it, there was no version.
+        fields.remove("transform_version").unwrap();
+        fields.extend(version.map(|version| ("transform_version".to_owned(), version.into())));
+        fs::write(&metadata, serde_json::to_vec(&receipt)?)?;
+        let build = || build::realize(&package, "bin", &root, &signed.client, true, None, no_fetch);
+        let again = build()?;
+        assert_ne!(again, built);
+        assert!(built.join("bin/file").is_file());
+        assert_eq!(build()?, again);
+        built = again;
+    }
+    crate::file::remove_all(root)?;
+    Ok(())
+}
