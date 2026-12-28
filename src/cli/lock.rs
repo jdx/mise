@@ -2203,6 +2203,7 @@ impl Lock {
             lockfile_version: (self.upgrade && lockfile.needs_upgrade())
                 .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
             config: Some(run.setup.config),
+            after_install: run.setup.installed.is_some(),
         };
         *lockfile = lockfile::generate::generate(
             lockfile,
