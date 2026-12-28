@@ -356,6 +356,9 @@ fn is_better(old: &ByPlatform, new: &ByPlatform) -> bool {
     if is_safe_gone && has_new {
         return false;
     }
+    // One whose vulnerable entry is gone can have this one now.
+    let has_new_safe = new.iter().any(|(p, e)| !e.1 && old.get(*p) != Some(e));
+    let can_have_moved = has_new_safe && !is_safe_gone && !has_new;
     let is_gone = |release: &str| new.values().all(|(r, _)| *r != release);
     let mut has_progress = false;
     for platform in old.keys().chain(new.keys()) {
@@ -365,8 +368,7 @@ fn is_better(old: &ByPlatform, new: &ByPlatform) -> bool {
                 return false;
             }
             (Some((_, true)), Some((_, false))) => has_progress = true,
-            // It can have another name now, with or without a fix.
-            (Some((release, true)), None) => has_progress |= !has_new || is_gone(&release),
+            (Some((release, true)), None) => has_progress |= can_have_moved || is_gone(&release),
             _ => {}
         }
     }
@@ -940,6 +942,9 @@ mod tests {
             ("1 2-java", "1-linux 2-java"),
             ("9 2-java", "9-linux 2-jruby"),
             ("1-linux 1-java", "1-linux-gnu 1-java"),
+            // Nor do two names that become one.
+            ("9-arm 1-gnu 1-linux", "9-arm 1-gnu"),
+            ("9-arm 1-gnu 1-linux", "9-arm64 1-gnu"),
             ("9 1-arm 1-x86", "9 1-arm 1-x64 1-x86"),
             // Linux had the safe entry for any.
             ("3 1-java", "3 1-linux 9-java"),
