@@ -198,7 +198,8 @@ match the command as Codex writes it, and do not look inside `mise exec` or
 the gap, because variables set in front of the command, like the two above, also
 stop a rule from matching. The sandbox still applies. If you rely on a rule for a
 command, tell Codex in `AGENTS.md` to run that command directly, without mise or
-variables in front of it.
+variables in front of it. That is only an instruction to the agent: it makes the
+rule more likely to match, but does not enforce it.
 
 ## GitHub Copilot CLI {#copilot-cli}
 
