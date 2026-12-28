@@ -552,6 +552,63 @@ for it.
 A new major version of a package `composer.json` requires, or a new minor
 version before 1.0, counts as breaking. So does any new version of one below 0.1.
 
+### .NET packages {#nuget}
+
+`mise deps upgrade nuget` updates the versions of NuGet packages in the project
+and its subdirectories. Without `--bump` a package stays within its major
+version.
+
+```sh
+mise deps upgrade nuget --dry-run
+mise deps upgrade nuget --package Serilog
+mise deps upgrade nuget --bump --minimum-release-age 7d --pr
+```
+
+It reads:
+
+- `PackageReference`, `PackageVersion`, `GlobalPackageReference` and
+  `PackageDownload` in project files, `*.props` such as
+  `Directory.Packages.props`, and `*.targets`
+- SDKs with a version, in those files and in `msbuild-sdks` of `global.json`. The
+  version of .NET itself is one of your [tools](/dev-tools/)
+- .NET tools in `dotnet-tools.json`
+
+mise edits only the version, and it does not evaluate MSBuild. It follows a
+property such as `$(SerilogVersion)` when the repository defines it once. Packages
+that share one version are one update, named after the first of them, and move to
+the newest version they all have. Ranges, floating versions such as `1.*`, and
+versions made of several properties stay as they are.
+
+#### Package sources {#nuget-sources}
+
+mise takes the sources from `nuget.config` files, like NuGet does, with
+`packageSourceMapping` and logins (`ClearTextPassword`, `%VARIABLE%` or
+`NuGetPackageSourceCredentials_<name>`). It asks nuget.org about a package only
+when every other source for it said that it has none. If one of those cannot be
+asked, mise warns and keeps the version, so another package with the same name on
+nuget.org is never offered.
+
+- Only the server of a source gets its login, over HTTPS.
+- Sources need version 3 of the NuGet protocol. Encrypted passwords and packages
+  in a local folder are not supported, and those packages stay as they are.
+- mise updates no NuGet packages in a project that sets `RestoreSources`,
+  `RestoreAdditionalProjectSources` or `RestoreConfigFile` in MSBuild.
+- In a pull request run, a login cannot use the GitHub token variables. Give the
+  source a variable of its own.
+
+#### packages.lock.json {#nuget-lock}
+
+If an update changes what a `packages.lock.json` holds, mise runs
+`dotnet restore --force-evaluate` in a copy of the project and takes the new lock
+files from there. This needs the .NET SDK, evaluates the project's MSBuild files,
+and downloads packages. The files Git ignores are not in the copy. `--dry-run`
+skips this step, so it does not check the packages that others need.
+
+With a release cutoff, mise also checks the packages an update brings along. It
+holds an update back if one of those is too new.
+
+A new major version, or a new minor version before 1.0, counts as breaking.
+
 ### Raise version requirements
 
 Use `--bump` with a single provider to change the manifest and refresh the
@@ -585,8 +642,8 @@ mise deps upgrade cargo --exclude-package 'aws-*'
 mise deps upgrade npm --bump --allowed-version 'typescript=<7'
 ```
 
-`--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `composer`
-and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
+`--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `composer`,
+`nuget` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
 providers. If another package's update needs an excluded package to move, or a
 version that is not allowed, mise reports it and keeps the previous lockfile. A
 custom provider is not checked: mise only leaves the package out of what it asks for.
@@ -649,7 +706,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-ones you have to name, such as `composer`, `docker`, `github-actions`, `git-submodule` and
+ones you have to name, such as `composer`, `nuget`, `docker`, `github-actions`, `git-submodule` and
 `nix`, and `--bump`, which `mise upgrade --deps` does not run. Each provider gets
 its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 

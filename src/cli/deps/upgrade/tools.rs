@@ -49,6 +49,15 @@ impl Tools {
         })
     }
 
+    /// The variable `name`, as the tools have it.
+    pub(super) fn var(&self, name: &str) -> Option<String> {
+        if self.remove.contains(name) {
+            return None;
+        }
+        let own = self.env.get(name).cloned();
+        own.or_else(|| std::env::var(name).ok())
+    }
+
     /// The program `name`, run in `dir`, or None when the project and PATH both
     /// lack it.
     pub(super) fn command(&self, name: &str, dir: &Path) -> Option<Command> {

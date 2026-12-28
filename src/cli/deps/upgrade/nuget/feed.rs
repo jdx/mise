@@ -1,0 +1,297 @@
+//! Asks package sources which versions there are, with the V3 protocol.
+//! <https://learn.microsoft.com/nuget/api/registration-base-url-resource>
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex};
+
+use eyre::{OptionExt, Result, WrapErr, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use tokio::sync::OnceCell;
+use url::Url;
+
+use super::config::{Place, Settings, Source};
+use super::version::Version;
+use crate::cli::deps::upgrade::ci::docker::unavailable;
+use crate::cli::deps::upgrade::pins::Release;
+use crate::http::HTTP;
+
+const MAX_REPLY: usize = 64 << 20;
+const PAGES: usize = 4;
+
+#[derive(Deserialize)]
+struct Service {
+    resources: Vec<Resource>,
+}
+
+#[derive(Deserialize)]
+struct Resource {
+    #[serde(rename = "@id")]
+    id: String,
+    #[serde(rename = "@type")]
+    kind: OneOrMany,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl OneOrMany {
+    fn has(&self, name: &str) -> bool {
+        match self {
+            Self::One(one) => one == name,
+            Self::Many(many) => many.iter().any(|one| one == name),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Index {
+    items: Vec<Page>,
+}
+
+/// The versions between two, which a long list has at another address.
+#[derive(Deserialize)]
+struct Page {
+    #[serde(rename = "@id")]
+    id: Option<String>,
+    #[serde(default)]
+    upper: String,
+    items: Option<Vec<Leaf>>,
+}
+
+#[derive(Deserialize)]
+struct Leaf {
+    #[serde(rename = "catalogEntry")]
+    entry: Entry,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    version: String,
+    published: Option<String>,
+    listed: Option<bool>,
+}
+
+/// The lists that hold prereleases and versions with more than SemVer 1 allows,
+/// first.
+const LISTS: [&str; 5] = [
+    "RegistrationsBaseUrl/3.6.0",
+    "RegistrationsBaseUrl/Versioned",
+    "RegistrationsBaseUrl/3.4.0",
+    "RegistrationsBaseUrl/3.0.0-rc",
+    "RegistrationsBaseUrl",
+];
+
+/// The reply at `url`, or None when there is nothing.
+async fn json<T: DeserializeOwned>(source: &Source, url: &Url) -> Result<Option<T>> {
+    let reply = HTTP
+        .get_text_request(url.clone())
+        .without_host_auth()
+        .headers(&source.headers(url))
+        .max_bytes(MAX_REPLY)
+        .send()
+        .await;
+    match reply {
+        Ok(text) => {
+            let reply = serde_json::from_str(text.trim_start_matches('\u{feff}'));
+            Ok(Some(reply.wrap_err_with(|| format!("reading {url}"))?))
+        }
+        Err(err) if crate::http::error_code(&err) == Some(404) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// `link` from a reply of `feed`, which may not lead from HTTPS to HTTP.
+fn follow(feed: &Url, link: &str) -> Result<Url> {
+    let url = feed.join(link)?;
+    ensure!(
+        url.scheme() == "https" || url.scheme() == feed.scheme(),
+        "expected an https address: {url}"
+    );
+    Ok(url)
+}
+
+/// Where the feed at `url` has its lists, with a slash at the end.
+async fn lists(source: &Source, feed: &Url) -> Result<Url> {
+    static KNOWN: LazyLock<tokio::sync::Mutex<HashMap<Url, Url>>> = LazyLock::new(Default::default);
+    let mut known = KNOWN.lock().await;
+    if let Some(lists) = known.get(feed) {
+        return Ok(lists.clone());
+    }
+    let service: Service = json(source, feed)
+        .await?
+        .ok_or_eyre("there is no package source at its address")?;
+    let mut kinds = LISTS.iter().filter_map(|kind| {
+        let mut resources = service.resources.iter();
+        resources.find(|resource| resource.kind.has(kind))
+    });
+    let list = kinds.next().ok_or_eyre("it does not list versions")?;
+    let list = follow(feed, &format!("{}/", list.id.trim_end_matches('/')))?;
+    known.insert(feed.clone(), list.clone());
+    Ok(list)
+}
+
+/// The versions of `package` at the feed at `url`, or None when it has no such
+/// package. Those in parts of the list that end before `from` are left out.
+async fn ask(
+    source: &Source,
+    feed: &Url,
+    package: &str,
+    from: &Version,
+) -> Result<Option<Vec<Release>>> {
+    // NuGet's older protocol is XML at an address without a file.
+    ensure!(
+        feed.path().ends_with(".json"),
+        "mise reads only sources with version 3 of NuGet's protocol, whose address ends in .json"
+    );
+    let id = package.to_ascii_lowercase();
+    let list = lists(source, feed).await?;
+    let Some(index) = json::<Index>(source, &list.join(&format!("{id}/index.json"))?).await? else {
+        return Ok(None);
+    };
+    let pages = index.items.into_iter();
+    let pages = pages.filter(|page| Version::parse(&page.upper).is_none_or(|upper| upper >= *from));
+    let leaves: Vec<Vec<Leaf>> = stream::iter(pages)
+        .map(async |page| -> Result<Vec<Leaf>> {
+            if let Some(leaves) = page.items {
+                return Ok(leaves);
+            }
+            let link = page.id.ok_or_eyre("the list of versions has a gap")?;
+            let page: Option<Page> = json(source, &follow(feed, &link)?).await?;
+            page.and_then(|page| page.items)
+                .ok_or_eyre("the list of versions has a gap")
+        })
+        .buffered(PAGES)
+        .try_collect()
+        .await?;
+    let releases = leaves.into_iter().flatten().map(|leaf| {
+        let entry = leaf.entry;
+        // Only NuGet writes what comes after a +, and it is no part of a version
+        // in a project.
+        let version = entry.version.split('+').next().unwrap_or_default();
+        Release {
+            page: source
+                .is_public()
+                .then(|| format!("https://www.nuget.org/packages/{package}/{version}")),
+            version: version.to_string(),
+            published: entry.published.and_then(|date| date.parse().ok()),
+            withdrawn: entry.listed == Some(false),
+        }
+    });
+    let releases = releases.filter(|release| Version::parse(&release.version).is_some());
+    Ok(Some(releases.collect()))
+}
+
+/// Whether the folder at `path` has `package`, in either of the layouts NuGet
+/// reads.
+fn has(path: &Path, package: &str) -> bool {
+    let id = package.to_ascii_lowercase();
+    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+    entries.into_iter().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let file = name.strip_suffix(".nupkg");
+        name == id
+            || file
+                .and_then(|file| file.strip_prefix(&id)?.strip_prefix('.'))
+                .is_some_and(|version| Version::parse(version).is_some())
+    })
+}
+
+/// The versions of `package`, or None to leave it as it is. A public source is
+/// asked only about a package that no other source has, and only when all of
+/// them said so: a private name is not for the public one, and neither is what
+/// someone else published under it.
+async fn find(settings: &Settings, package: &str, from: &Version) -> Result<Option<Vec<Release>>> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if package.contains("..") || !package.bytes().all(plain) {
+        return Ok(None);
+    }
+    let sources = settings.sources_for(package);
+    let (public, private): (Vec<_>, Vec<_>) =
+        sources.into_iter().partition(|source| source.is_public());
+    for sources in [private, public] {
+        let mut found: Option<Vec<Release>> = None;
+        for source in sources {
+            let feed = match &source.place {
+                Place::Feed(feed) => feed,
+                Place::Folder(path) if has(path, package) => {
+                    warn_once!(
+                        "keeping {package}: it comes from the folder {}, which mise does not update from",
+                        path.display()
+                    );
+                    return Ok(None);
+                }
+                Place::Folder(_) => continue,
+            };
+            match ask(source, feed, package, from).await {
+                Ok(Some(releases)) => found.get_or_insert_default().extend(releases),
+                Ok(None) => {}
+                Err(err) if !source.is_public() || unavailable(&err) => {
+                    warn_once!(
+                        "keeping {package}: cannot ask the NuGet source {}: {err:#}",
+                        source.name
+                    );
+                    return Ok(None);
+                }
+                Err(err) => {
+                    return Err(err.wrap_err(format!("asking {} about {package}", source.name)));
+                }
+            }
+        }
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    warn_once!("keeping {package}: none of its NuGet sources has it");
+    Ok(None)
+}
+
+type Answer = Arc<OnceCell<Option<Vec<Release>>>>;
+
+/// [`find`], once in a run: a group is planned several times.
+pub(super) async fn releases(
+    settings: &Settings,
+    package: &str,
+    from: &str,
+) -> Result<Option<Vec<Release>>> {
+    type Key = (Vec<(String, Place)>, String, String);
+    static KNOWN: LazyLock<Mutex<HashMap<Key, Answer>>> = LazyLock::new(Default::default);
+    let Some(version) = Version::parse(from) else {
+        return Ok(None);
+    };
+    let sources = settings.sources_for(package).into_iter();
+    let sources = sources.map(|source| (source.name.clone(), source.place.clone()));
+    let key = (sources.collect(), package.to_ascii_lowercase(), from.into());
+    let answer = KNOWN.lock().unwrap().entry(key).or_default().clone();
+    let found = answer.get_or_try_init(|| find(settings, package, &version));
+    Ok(found.await?.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_has_a_package_in_either_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Corp.Auth.1.2.0.nupkg"), "").unwrap();
+        std::fs::create_dir(dir.path().join("corp.log")).unwrap();
+        assert!(has(dir.path(), "corp.auth"));
+        assert!(has(dir.path(), "Corp.Log"));
+        assert!(!has(dir.path(), "Corp"));
+        assert!(!has(&dir.path().join("none"), "Corp"));
+    }
+
+    #[test]
+    fn links_stay_on_https() {
+        let feed = Url::parse("https://a.example/v3/index.json").unwrap();
+        assert!(follow(&feed, "http://a.example/x").is_err());
+        assert!(follow(&feed, "https://b.example/x").is_ok());
+        assert!(follow(&feed, "/x").is_ok());
+    }
+}

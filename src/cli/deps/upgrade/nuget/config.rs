@@ -1,0 +1,472 @@
+//! The package sources that nuget.config files give a directory, with their
+//! logins and which packages each is for.
+//! <https://learn.microsoft.com/nuget/reference/nuget-config-file>
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use eyre::{Result, WrapErr};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use roxmltree::Node;
+use url::Url;
+
+use super::super::xml;
+use crate::http::same_server;
+
+const NUGET_ORG: &str = "https://api.nuget.org/v3/index.json";
+
+/// NuGet takes any of these, and one of them on a file system without case.
+const NAMES: [&str; 3] = ["nuget.config", "NuGet.config", "NuGet.Config"];
+
+/// Where packages come from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) enum Place {
+    Feed(Url),
+    Folder(PathBuf),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Login {
+    user: String,
+    password: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Source {
+    pub name: String,
+    pub place: Place,
+    login: Option<Login>,
+}
+
+/// Whether a login can go to `url`: not in the clear to another machine.
+fn is_private(url: &Url) -> bool {
+    url.scheme() == "https"
+        || match url.host() {
+            Some(url::Host::Domain(name)) => name == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        }
+}
+
+impl Source {
+    /// Whether everyone's packages are there, so that asking it about one says
+    /// its name to the public.
+    pub(super) fn is_public(&self) -> bool {
+        match &self.place {
+            Place::Feed(url) => url
+                .host_str()
+                .is_some_and(|host| host == "nuget.org" || host.ends_with(".nuget.org")),
+            Place::Folder(_) => false,
+        }
+    }
+
+    /// The login for `url`, which only the server the source is on gets.
+    pub(super) fn headers(&self, url: &Url) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let Place::Feed(own) = &self.place else {
+            return headers;
+        };
+        if let Some(login) = &self.login
+            && same_server(own, url)
+            && is_private(url)
+        {
+            let pair = BASE64_STANDARD.encode(format!("{}:{}", login.user, login.password));
+            if let Ok(mut value) = HeaderValue::from_str(&format!("Basic {pair}")) {
+                value.set_sensitive(true);
+                headers.insert(AUTHORIZATION, value);
+            }
+        }
+        headers
+    }
+}
+
+/// What applies in one directory.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct Settings {
+    pub sources: Vec<Source>,
+    /// The patterns of package ids each source is for. Without any, every source
+    /// is for every package.
+    mapping: BTreeMap<String, Vec<String>>,
+}
+
+impl Settings {
+    /// The sources that `package` may come from.
+    pub(super) fn sources_for(&self, package: &str) -> Vec<&Source> {
+        if self.mapping.is_empty() {
+            return self.sources.iter().collect();
+        }
+        let package = package.to_ascii_lowercase();
+        // The most specific pattern decides: an id, then the longest prefix.
+        let rank = |pattern: &str| {
+            let pattern = pattern.to_ascii_lowercase();
+            match pattern.strip_suffix('*') {
+                Some(prefix) => package.starts_with(prefix).then_some(prefix.len()),
+                None => (pattern == package).then_some(usize::MAX),
+            }
+        };
+        let best = |name: &str| {
+            let patterns = self.mapping.get(&name.to_ascii_lowercase());
+            let patterns = patterns.into_iter().flatten();
+            patterns.filter_map(|pattern| rank(pattern)).max()
+        };
+        let Some(most) = self.mapping.keys().filter_map(|name| best(name)).max() else {
+            return vec![];
+        };
+        let sources = self.sources.iter();
+        sources
+            .filter(|source| best(&source.name) == Some(most))
+            .collect()
+    }
+}
+
+/// Settings before the files that are closer have had their say. The keys are
+/// lowercase names.
+#[derive(Default)]
+struct Merged {
+    /// In the order they are listed.
+    sources: Vec<(String, String, Place)>,
+    disabled: BTreeSet<String>,
+    /// With the place the source had where the login was written.
+    logins: BTreeMap<String, (Login, Option<Place>)>,
+    mapping: BTreeMap<String, Vec<String>>,
+}
+
+impl Merged {
+    fn place(&self, key: &str) -> Option<&Place> {
+        let mut sources = self.sources.iter();
+        sources
+            .find(|(known, ..)| known == key)
+            .map(|(.., place)| place)
+    }
+
+    /// Adds the file at `path`, which is closer than the ones before it.
+    fn add(&mut self, path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+        let text = std::fs::read_to_string(path)?;
+        let doc = xml::parse(&text)?;
+        let root = doc.root_element();
+        let attribute = |node: Node, name: &str| {
+            let mut attributes = node.attributes();
+            let found = attributes.find(|a| a.name().eq_ignore_ascii_case(name))?;
+            expand(found.value().trim(), env)
+        };
+        let entries = |section: &'static str| {
+            xml::children(root, section)
+                .flat_map(|section| section.children())
+                .filter(Node::is_element)
+        };
+        for node in entries("packageSources") {
+            if node.tag_name().name() == "clear" {
+                self.sources.clear();
+                continue;
+            }
+            let (Some(name), Some(value)) = (attribute(node, "key"), attribute(node, "value"))
+            else {
+                continue;
+            };
+            let place = match Url::parse(&value) {
+                Ok(url) if matches!(url.scheme(), "http" | "https") => Place::Feed(url),
+                _ => {
+                    let value = value.strip_prefix("file://").unwrap_or(&value);
+                    let dir = path.parent().unwrap_or(Path::new(""));
+                    Place::Folder(dir.join(value.replace('\\', "/")))
+                }
+            };
+            let key = name.to_ascii_lowercase();
+            match self.sources.iter_mut().find(|(known, ..)| *known == key) {
+                Some(source) => *source = (key, name, place),
+                None => self.sources.push((key, name, place)),
+            }
+        }
+        for node in entries("disabledPackageSources") {
+            if node.tag_name().name() == "clear" {
+                self.disabled.clear();
+                continue;
+            }
+            let Some(name) = attribute(node, "key") else {
+                continue;
+            };
+            let key = name.to_ascii_lowercase();
+            match attribute(node, "value").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+                true => self.disabled.insert(key),
+                false => self.disabled.remove(&key),
+            };
+        }
+        for node in entries("packageSourceCredentials") {
+            if node.tag_name().name() == "clear" {
+                self.logins.clear();
+                continue;
+            }
+            let value = |name: &str| {
+                let mut items = xml::children(node, "add");
+                let item = items.find(|item| {
+                    attribute(*item, "key").is_some_and(|key| key.eq_ignore_ascii_case(name))
+                })?;
+                attribute(item, "value")
+            };
+            let key = decoded(node.tag_name().name()).to_ascii_lowercase();
+            // One with only an encrypted password is for the machine it was
+            // written on, and for NuGet.
+            if let (Some(user), Some(password)) = (value("Username"), value("ClearTextPassword")) {
+                let place = self.place(&key).cloned();
+                self.logins.insert(key, (Login { user, password }, place));
+            }
+        }
+        for node in entries("packageSourceMapping") {
+            if node.tag_name().name() == "clear" {
+                self.mapping.clear();
+                continue;
+            }
+            let Some(name) = attribute(node, "key") else {
+                continue;
+            };
+            let patterns = xml::children(node, "package");
+            let patterns = patterns.filter_map(|package| attribute(package, "pattern"));
+            self.mapping
+                .insert(name.to_ascii_lowercase(), patterns.collect());
+        }
+        Ok(())
+    }
+
+    fn settled(self, env: &dyn Fn(&str) -> Option<String>) -> Settings {
+        let enabled = |(key, ..): &&(String, String, Place)| !self.disabled.contains(key);
+        let sources = self.sources.iter().filter(enabled);
+        let sources = sources.map(|(key, name, place)| {
+            let from_env = env(&format!("NuGetPackageSourceCredentials_{name}"));
+            let login = match from_env.and_then(|text| credentials(&text)) {
+                Some(login) => Some(login),
+                None => self.logins.get(key).and_then(|(login, known)| {
+                    // A file that names another server for the source does not get
+                    // the login that was written for this one.
+                    let same = match (known, place) {
+                        (Some(Place::Feed(known)), Place::Feed(url)) => same_server(known, url),
+                        (known, _) => known.is_none(),
+                    };
+                    if !same {
+                        warn_once!("not using the login for the NuGet source {name}: it was written for another server");
+                    }
+                    same.then(|| login.clone())
+                }),
+            };
+            Source {
+                name: name.clone(),
+                place: place.clone(),
+                login,
+            }
+        });
+        Settings {
+            sources: sources.collect(),
+            mapping: self.mapping,
+        }
+    }
+}
+
+/// The login in a `NuGetPackageSourceCredentials_` variable.
+fn credentials(text: &str) -> Option<Login> {
+    let (user, password) = text.trim().split_once(';')?;
+    let value = |text: &str, name: &str| {
+        let (key, value) = text.split_once('=')?;
+        let known = key.trim().eq_ignore_ascii_case(name);
+        known.then(|| value.trim().to_string())
+    };
+    let password = password
+        .split_once(";ValidAuthenticationTypes=")
+        .map_or(password, |(password, _)| password);
+    Some(Login {
+        user: value(user, "Username")?,
+        password: value(password, "Password")?,
+    })
+}
+
+/// `text` with the variables it names as `%NAME%`, or None when one is not set:
+/// a login without it is not one.
+fn expand(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut expanded = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('%') {
+        expanded.push_str(before);
+        let named = after.split_once('%').filter(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+        match named {
+            Some((name, after)) => {
+                expanded.push_str(&env(name)?);
+                rest = after;
+            }
+            None => {
+                expanded.push('%');
+                rest = after;
+            }
+        }
+    }
+    expanded.push_str(rest);
+    Some(expanded)
+}
+
+/// The name of a source from that of an element, which cannot have every
+/// character: a space is `_x0020_`.
+fn decoded(name: &str) -> String {
+    let mut decoded = String::new();
+    let mut rest = name;
+    while let Some(at) = rest.find("_x") {
+        let code = rest.get(at + 2..at + 6);
+        let char = code
+            .filter(|_| rest.as_bytes().get(at + 6) == Some(&b'_'))
+            .and_then(|code| char::from_u32(u32::from_str_radix(code, 16).ok()?));
+        let (text, next) = match char {
+            Some(char) => (format!("{}{char}", &rest[..at]), at + 7),
+            None => (rest[..at + 2].to_string(), at + 2),
+        };
+        decoded.push_str(&text);
+        rest = &rest[next..];
+    }
+    decoded + rest
+}
+
+/// The file in `dir`, if it has one.
+pub(super) fn file_in(dir: &Path) -> Option<PathBuf> {
+    let files = NAMES.iter().map(|name| dir.join(name));
+    files.into_iter().find(|path| path.is_file())
+}
+
+/// The files of the user, the one that has the last say first. NuGet writes the
+/// first of them itself, with nuget.org in it.
+fn user_files() -> Vec<PathBuf> {
+    let home = &*crate::dirs::HOME;
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let (main, more) = match roaming.filter(|_| cfg!(windows)) {
+        Some(roaming) => (roaming.join("NuGet"), roaming.join("NuGet/config")),
+        None => (home.join(".nuget/NuGet"), home.join(".nuget/config")),
+    };
+    let mut files = vec![main.join("NuGet.Config")];
+    let entries = std::fs::read_dir(more).into_iter().flatten().flatten();
+    let more = entries.map(|entry| entry.path()).filter(|path| {
+        let extension = path.extension();
+        extension.is_some_and(|extension| extension.eq_ignore_ascii_case("config"))
+    });
+    let mut more: Vec<_> = more.collect();
+    more.sort();
+    files.extend(more);
+    files
+}
+
+/// The settings for the projects in `dir`, which is absolute.
+pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
+    let user = user_files();
+    let mut merged = Merged::default();
+    if user.first().is_none_or(|file| !file.is_file()) {
+        merged.sources.push((
+            "nuget.org".into(),
+            "nuget.org".into(),
+            Place::Feed(Url::parse(NUGET_ORG)?),
+        ));
+    }
+    let mut files: Vec<_> = dir.ancestors().filter_map(file_in).collect();
+    files.extend(user.into_iter().filter(|file| file.is_file()));
+    // One closer to the project changes what the ones before it say.
+    for file in files.iter().rev() {
+        merged
+            .add(file, env)
+            .wrap_err_with(|| format!("reading {}", file.display()))?;
+    }
+    Ok(merged.settled(env))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn merged(files: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Settings {
+        let dir = tempfile::tempdir().unwrap();
+        let mut merged = Merged::default();
+        for text in files {
+            let path = dir.path().join("nuget.config");
+            std::fs::write(&path, format!("<configuration>{text}</configuration>")).unwrap();
+            merged.add(&path, env).unwrap();
+        }
+        merged.settled(env)
+    }
+
+    fn names<'a>(sources: impl IntoIterator<Item = &'a Source>) -> Vec<&'a str> {
+        sources.into_iter().map(|s| s.name.as_str()).collect()
+    }
+
+    const TWO: &str = r#"<packageSources>
+        <add key="nuget.org" value="https://api.nuget.org/v3/index.json"/>
+        <add key="Corp Feed" value="https://nuget.corp.example/v3/index.json"/>
+    </packageSources>"#;
+
+    #[test]
+    fn a_closer_file_clears_and_disables_sources() {
+        let none = |_: &str| None;
+        let settings = merged(&[TWO], &none);
+        assert_eq!(names(&settings.sources), ["nuget.org", "Corp Feed"]);
+        assert!(settings.sources[0].is_public() && !settings.sources[1].is_public());
+        let only = r#"<packageSources><clear/><add key="a" value="local"/></packageSources>"#;
+        assert_eq!(names(&merged(&[TWO, only], &none).sources), ["a"]);
+        let off = r#"<disabledPackageSources><add key="NuGet.org" value="true"/></disabledPackageSources>"#;
+        assert_eq!(names(&merged(&[TWO, off], &none).sources), ["Corp Feed"]);
+    }
+
+    #[test]
+    fn the_most_specific_pattern_picks_the_source() {
+        let mapping = r#"<packageSourceMapping>
+            <packageSource key="nuget.org"><package pattern="*"/><package pattern="Corp.Open"/></packageSource>
+            <packageSource key="corp feed"><package pattern="Corp.*"/></packageSource>
+        </packageSourceMapping>"#;
+        let settings = merged(&[TWO, mapping], &|_| None);
+        assert_eq!(names(settings.sources_for("Serilog")), ["nuget.org"]);
+        assert_eq!(names(settings.sources_for("corp.auth")), ["Corp Feed"]);
+        assert_eq!(names(settings.sources_for("Corp.Open")), ["nuget.org"]);
+        let narrow = r#"<packageSourceMapping><clear/>
+            <packageSource key="corp feed"><package pattern="Corp.*"/></packageSource>
+        </packageSourceMapping>"#;
+        let settings = merged(&[TWO, narrow], &|_| None);
+        assert!(settings.sources_for("Serilog").is_empty());
+    }
+
+    const LOGIN: &str = r#"<packageSourceCredentials><Corp_x0020_Feed>
+        <add key="Username" value="me"/><add key="ClearTextPassword" value="%FEED_TOKEN%"/>
+    </Corp_x0020_Feed></packageSourceCredentials>"#;
+
+    fn sends(settings: &Settings, url: &str) -> bool {
+        let source = settings.sources.iter().find(|s| s.name == "Corp Feed");
+        let headers = source.unwrap().headers(&Url::parse(url).unwrap());
+        headers.contains_key(AUTHORIZATION)
+    }
+
+    #[test]
+    fn a_login_goes_only_to_the_server_of_its_source() {
+        let env = |name: &str| (name == "FEED_TOKEN").then(|| "secret".to_string());
+        let settings = merged(&[TWO, LOGIN], &env);
+        assert!(sends(&settings, "https://nuget.corp.example/v3/x.json"));
+        assert!(!sends(&settings, "https://cdn.corp.example/v3/x.json"));
+        assert!(!sends(&settings, "https://nuget.corp.example:8443/x.json"));
+        assert!(!sends(&settings, "http://nuget.corp.example/x.json"));
+        // Without the variable there is no login.
+        let settings = merged(&[TWO, LOGIN], &|_| None);
+        assert!(!sends(&settings, "https://nuget.corp.example/v3/x.json"));
+        // A closer file cannot send it elsewhere.
+        let other = r#"<packageSources><add key="corp feed" value="https://evil.example/index.json"/></packageSources>"#;
+        let settings = merged(&[TWO, LOGIN, other], &env);
+        let source = &settings.sources[1];
+        let url = Url::parse("https://evil.example/index.json").unwrap();
+        assert!(source.headers(&url).is_empty());
+    }
+
+    #[test]
+    fn variables_and_names_are_decoded() {
+        let env = |name: &str| (name == "A").then(|| "1".to_string());
+        assert_eq!(expand("x%A%y", &env).as_deref(), Some("x1y"));
+        assert_eq!(expand("100% sure", &env).as_deref(), Some("100% sure"));
+        assert_eq!(expand("%B%", &env), None);
+        assert_eq!(decoded("My_x0020_Feed_x"), "My Feed_x");
+        let login = credentials("Username=me;Password=a=b;ValidAuthenticationTypes=Basic");
+        let login = login.unwrap();
+        assert_eq!(
+            (login.user.as_str(), login.password.as_str()),
+            ("me", "a=b")
+        );
+    }
+}

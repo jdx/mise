@@ -1,0 +1,237 @@
+//! Updates the versions of NuGet packages in project files, shared MSBuild
+//! files, global.json and the manifest of .NET tools. mise asks the package
+//! sources itself, so .NET is needed only for a packages.lock.json.
+mod config;
+mod feed;
+mod lock;
+mod project;
+mod version;
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use eyre::{OptionExt, Result, ensure};
+
+use self::config::Settings;
+use self::project::Project;
+use self::version::Version;
+use super::DepsUpgrade;
+use super::pins::{self, Choice, Pin, Registry, Release, Rules};
+use super::planner::{Plan, Planner, Takes};
+use super::tools::Tools;
+
+/// How often to refresh the lock files again without what turned out too new.
+const ROUNDS: usize = 20;
+
+pub(super) struct NuGet;
+
+#[async_trait(?Send)]
+impl Planner for NuGet {
+    fn name(&self) -> &'static str {
+        "nuget"
+    }
+
+    fn title(&self) -> &'static str {
+        "Update NuGet packages"
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            bump: true,
+            release_age: true,
+            exclude_path: true,
+        }
+    }
+
+    fn used(&self, root: &Path) -> Result<bool> {
+        Ok(!Project::read(root, &[])?.pins.is_empty())
+    }
+
+    fn locks(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        let mut files = super::ci::included(root, &[])?;
+        files.retain(|path| project::is_lock(path));
+        Ok(files)
+    }
+
+    async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+        // The project chooses the hosts, so none of them gets a netrc login.
+        mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(plan(root, opts))).await
+    }
+
+    async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+        Ok(Project::read(root, &opts.exclude_path)?.names())
+    }
+}
+
+/// The package sources of the project.
+struct Sources {
+    /// What applies to each package that has a pin, or None when the projects
+    /// that use it do not agree.
+    settings: BTreeMap<String, Option<Settings>>,
+}
+
+impl Sources {
+    fn read(root: &Path, project: &Project, tools: &Tools) -> Result<Self> {
+        let packages = project.pins.iter().flat_map(|pin| &pin.packages);
+        let mut settings = BTreeMap::new();
+        // Most packages are used in the same directories.
+        for package in packages {
+            let dirs = project.dirs(package);
+            let found = project::settings(root, &dirs, package, &|name| tools.var(name))?;
+            settings.insert(package.to_ascii_lowercase(), found);
+        }
+        Ok(Self { settings })
+    }
+}
+
+#[async_trait(?Send)]
+impl Registry for Sources {
+    async fn releases(&self, pin: &Pin, package: &str) -> Result<Option<Vec<Release>>> {
+        let settings = self.settings.get(&package.to_ascii_lowercase());
+        match settings.ok_or_eyre("the package has no sources")? {
+            Some(settings) => feed::releases(settings, package, &pin.version).await,
+            None => {
+                warn_once!(
+                    "keeping {package}: the projects that use it take it from different NuGet sources"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        Version::parse(a).cmp(&Version::parse(b))
+    }
+
+    fn follows(&self, from: &str, to: &str) -> bool {
+        let versions = Version::parse(from).zip(Version::parse(to));
+        versions.is_some_and(|(from, to)| from.leads_to(&to))
+    }
+
+    fn breaking(&self, from: &str, to: &str) -> bool {
+        let versions = Version::parse(from).zip(Version::parse(to));
+        versions.is_some_and(|(from, to)| from.breaks(&to))
+    }
+}
+
+async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+    let project = Project::read(root, &opts.exclude_path)?;
+    let rules = Rules::new(opts)?;
+    rules.check_named(&project.pins)?;
+    if project.pins.is_empty() {
+        return Ok(Plan::default());
+    }
+    if let Some(path) = project.sources.first() {
+        warn_once!(
+            "not updating NuGet packages: {} sets where they come from, and mise reads that only from nuget.config",
+            path.display()
+        );
+        return Ok(Plan::default());
+    }
+    let tools = Tools::load(opts.pr).await?;
+    let sources = Sources::read(root, &project, &tools)?;
+    let (files, pins) = (&project.files, &project.pins);
+    let mut choices = rules.choices(pins, &sources).await?;
+    let mut locks = BTreeMap::new();
+    // A preview does not run the project's tools.
+    if !opts.dry_run && !project.locks.is_empty() {
+        let mut rounds = 0;
+        loop {
+            let edits = pins::edited(files, pins, &choices);
+            let moves = pins.iter().zip(&choices);
+            let moves = moves.filter(|(_, choice)| matches!(choice, Choice::Move(_)));
+            let packages = moves.flat_map(|(pin, _)| &pin.packages);
+            let packages: BTreeSet<_> = packages.map(|p| p.to_ascii_lowercase()).collect();
+            if packages.is_empty() {
+                locks.clear();
+                break;
+            }
+            locks = lock::refresh(root, &project, &tools, &edits, &packages)?;
+            let late = late(&project, &sources, &rules, &packages, &locks).await?;
+            if late.is_empty() {
+                break;
+            }
+            rounds += 1;
+            ensure!(
+                rounds < ROUNDS,
+                "found no update of the NuGet packages that keeps to the minimum release age"
+            );
+            for (pin, choice) in pins.iter().zip(&mut choices) {
+                let mut packages = pin.packages.iter();
+                if matches!(choice, Choice::Move(_))
+                    && packages.any(|package| late.contains(&package.to_ascii_lowercase()))
+                {
+                    *choice = Choice::Wait;
+                }
+            }
+        }
+    }
+    if let Some(path) = locks.keys().find(|path| is_excluded(path, opts)) {
+        eyre::bail!(
+            "{} has to change too, and it is excluded; exclude its project as well",
+            path.display()
+        );
+    }
+    let mut plan = pins::plan(root, files, pins, &choices, &sources);
+    for (path, (before, after)) in locks {
+        plan.edit(root, &path, before, after);
+    }
+    Ok(plan)
+}
+
+fn is_excluded(path: &Path, opts: &DepsUpgrade) -> bool {
+    let mut excluded = opts.exclude_path.iter();
+    excluded.any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
+}
+
+/// The ones of `packages` whose update brings along something too new, or that
+/// is excluded. A lock has the packages that others need as well.
+async fn late(
+    project: &Project,
+    sources: &Sources,
+    rules: &Rules,
+    packages: &BTreeSet<String>,
+    locks: &BTreeMap<PathBuf, (String, String)>,
+) -> Result<BTreeSet<String>> {
+    let mut late = BTreeSet::new();
+    for moved in lock::moved(locks)? {
+        let package = &moved.package;
+        // The version of one that moved by itself is checked already.
+        if packages.contains(&package.to_ascii_lowercase()) {
+            continue;
+        }
+        let causes: BTreeSet<_> = moved.needed_by.intersection(packages).cloned().collect();
+        ensure!(
+            !rules.excludes(package),
+            "the update needs {package} {}, which is excluded",
+            moved.version
+        );
+        if !rules.has_deadline() {
+            continue;
+        }
+        // Where it comes from is up to what needs it.
+        let settings = causes
+            .iter()
+            .find_map(|cause| sources.settings.get(cause)?.as_ref());
+        let releases = match settings {
+            Some(settings) => feed::releases(settings, package, &moved.version).await?,
+            None => None,
+        };
+        let version = Version::parse(&moved.version);
+        let mut releases = releases.unwrap_or_default().into_iter();
+        let release = releases.find(|release| Version::parse(&release.version) == version);
+        if rules.is_ripe(package, release.and_then(|release| release.published)) {
+            continue;
+        }
+        ensure!(
+            !causes.is_empty(),
+            "refreshing {} moves {package} to {}, which is newer than the minimum release age allows",
+            project.locks[0].display(),
+            moved.version
+        );
+        late.extend(causes);
+    }
+    Ok(late)
+}

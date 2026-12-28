@@ -38,6 +38,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "bundler",
     "uv",
     "composer",
+    "nuget",
     "github-actions",
     "docker",
     "kubernetes",

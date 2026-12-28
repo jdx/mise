@@ -7409,6 +7409,7 @@ dependencies = [
  "rmcp",
  "rmp-serde",
  "rops",
+ "roxmltree",
  "rust-embed",
  "rustix 1.1.6",
  "rustls",
@@ -10591,6 +10592,15 @@ dependencies = [
  "hashbrown 0.14.5",
  "rustc-hash 1.1.0",
  "text-size",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

@@ -54,6 +54,7 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.flutter` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.git-submodule` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.cargo` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.nuget` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.github-actions` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.docker` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.kubernetes` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
@@ -220,6 +221,14 @@ auto = true
 [deps.cargo]
 run = "cargo fetch --locked"
 sources = ["Cargo.toml", "Cargo.lock"]
+```
+
+### `deps.nuget`
+
+```toml
+# Run this provider before `mise exec` and `mise run` when it is stale
+[deps.nuget]
+auto = true
 ```
 
 ### `deps.github-actions`
