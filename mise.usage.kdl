@@ -7506,10 +7506,10 @@ Refresh project dependencies using built-in or configured upgrade providers
 
 Select docker explicitly to pin the container images in Dockerfiles,
 Compose files and GitHub workflows. Add --bump for numeric tags.
-Select kubernetes explicitly to do the same in Kubernetes manifests, which
-docker leaves alone, and to update the tags and digests in Kustomize files.
 Select github-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh-actions-lock.
+Select git-submodule explicitly to move submodules to newer commits of
+their branch, or from one version tag to the next.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -7528,23 +7528,23 @@ Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against 
 """#
             arg <MINIMUM_RELEASE_AGE>
         }
-        flag --bump help="Raise requirements, advance Docker tags or allow major GitHub Actions updates" {
+        flag --bump help="Raise requirements, advance Docker tags or allow major GitHub Actions and submodule updates" {
             long_help #"""
-Raise requirements, advance Docker tags or allow major GitHub Actions updates
+Raise requirements, advance Docker tags or allow major GitHub Actions and submodule updates
 
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 """#
         }
-        flag --package help="Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)" var=#true {
+        flag --package help="Select packages for Bundler, Cargo, Go, submodules, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --exclude-path help="Skip this project-relative file or directory with docker or kubernetes (repeatable)" var=#true {
+        flag --exclude-path help="Skip this project-relative file or directory with docker (repeatable)" var=#true {
             arg <PATH>
         }
-        flag --exclude-package help="Skip a named GitHub Action or Docker image (repeatable)" var=#true {
+        flag --exclude-package help="Skip a named GitHub Action, Docker image or git submodule (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --age-exclude help="Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)" var=#true {
+        flag --age-exclude help="Exempt a crate, GitHub Actions repository, Docker image or git submodule from --minimum-release-age (repeatable)" var=#true {
             arg <NAME>
         }
         flag --json help="Print proposed changes with --dry-run for a planner or --bump"
@@ -7553,7 +7553,7 @@ Requires an explicit provider. Keeps bare Cargo requirements that already accept
             long_help #"""
 Commit the update to a branch and open a GitHub pull request for it
 
-Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, or the files docker, kubernetes and github-actions edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the workflows, Dockerfiles and Compose files docker and github-actions edit, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
 
 A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 
