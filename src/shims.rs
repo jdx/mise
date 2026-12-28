@@ -2626,16 +2626,21 @@ fn existing_lazy_shims(
         }
     }
     let scripts = shims_are_scripts(mise_bin);
-    for name in list_shims_in(shims_dir)? {
-        let key = shim_name_key(&name);
-        let path = shims_dir.join(&name);
+    let existing = list_shims_in(shims_dir)?;
+    for name in &existing {
+        let key = shim_name_key(name);
+        let path = shims_dir.join(name);
         if wanted.as_ref().is_none_or(|wanted| wanted.contains(&key))
             // The directory can be shared with files that are not mise's.
             && is_mise_shim(&path, mise_bin).unwrap_or(false)
             // `plugin_launchers` decides on these.
             && !is_plugin_launcher(&path)
         {
-            kept.extend(kept_shim_names(&name, scripts));
+            kept.extend(kept_shim_names(
+                name,
+                is_script_shim(name, &existing),
+                scripts,
+            ));
         }
     }
     Ok(kept)
@@ -3040,32 +3045,25 @@ fn can_name_a_shim(name: &str, scripts: bool) -> bool {
                     .all(|c| c.is_alphanumeric() || "-_.+@".contains(c)))
 }
 
+/// Whether `file`, one of the `existing` shims, is a script of the Windows "file" mode. That
+/// mode writes them in pairs, so `tool.exe` is one if there is a `tool.exe.cmd`.
+fn is_script_shim(file: &str, existing: &HashSet<String>) -> bool {
+    cfg!(windows) && (!file.ends_with(".exe") || existing.contains(&format!("{file}.cmd")))
+}
+
 /// The files to keep for the existing shim `file` of another project.
-fn kept_shim_names(file: &str, scripts: bool) -> Vec<String> {
+fn kept_shim_names(file: &str, is_script: bool, scripts: bool) -> Vec<String> {
     // One of the current Windows shim mode stays as it is. Its name does not tell which command
     // it is for: `tool.cmd` belongs to `tool`, or is the Git Bash script of `tool.cmd`.
-    if cfg!(windows) && file.ends_with(".exe") != scripts {
+    if is_script == scripts {
         return vec![file.to_string()];
     }
-    // Another mode named it differently.
-    shim_file_names(shim_file_stem(file), scripts)
+    // Another mode named it differently. Any other dot is part of the name.
+    let suffix = if is_script { ".cmd" } else { ".exe" };
+    shim_file_names(file.strip_suffix(suffix).unwrap_or(file), scripts)
         .into_iter()
         .filter(|name| can_name_a_shim(name, scripts))
         .collect()
-}
-
-/// The name [`shim_file_names`] gave a shim file for. Unlike [`shim_name_key`] it drops one
-/// suffix only: `tool.cmd.exe` is the shim called `tool.cmd`.
-fn shim_file_stem(file: &str) -> &str {
-    match file.rsplit_once('.') {
-        Some((stem, ext))
-            if cfg!(windows)
-                && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("cmd")) =>
-        {
-            stem
-        }
-        _ => file,
-    }
 }
 
 /// The files of the shim called `name`, which has no executable suffix. A dot in it is part
@@ -3983,31 +3981,31 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_kept_shim_goes_on_running_the_same_command() {
-        // Of the current mode, so kept as it is on every reshim.
-        for file in [
-            "tool",
-            "tool.cmd",
-            "tool.cmd.cmd",
-            "tool.part",
-            "my tool",
-            "a&b.cmd",
-        ] {
-            assert_eq!(kept_shim_names(file, true), [file]);
+        let kept = |files: &[&str], scripts: bool| {
+            let existing: HashSet<_> = files.iter().map(|file| file.to_string()).collect();
+            existing
+                .iter()
+                .flat_map(|file| kept_shim_names(file, is_script_shim(file, &existing), scripts))
+                .collect::<BTreeSet<_>>()
+        };
+        let names = |files: &[&str]| files.iter().map(|file| file.to_string()).collect();
+        for name in ["tool", "tool.part", "tool.cmd", "tool.exe"] {
+            let exe = format!("{name}.exe");
+            let cmd = format!("{name}.cmd");
+            let files: BTreeSet<_> = names(&[name, &cmd]);
+            // Of the current mode, so kept as it is on every reshim.
+            assert_eq!(kept(&[name, &cmd], true), files);
+            assert_eq!(kept(&[&exe], false), names(&[&exe]));
+            // Of another mode.
+            assert_eq!(kept(&[&exe], true), files);
         }
-        for file in ["tool.exe", "tool.cmd.exe", "a&b.exe"] {
-            assert_eq!(kept_shim_names(file, false), [file]);
-        }
-        // Of another mode.
-        assert_eq!(kept_shim_names("tool.cmd", false), ["tool.exe"]);
-        assert_eq!(kept_shim_names("tool.part", false), ["tool.part.exe"]);
-        for name in ["tool", "tool.part", "tool.cmd"] {
-            assert_eq!(
-                kept_shim_names(&format!("{name}.exe"), true),
-                [name.to_string(), format!("{name}.cmd")]
-            );
+        for name in ["tool", "tool.part", "tool.exe"] {
+            let exe = format!("{name}.exe");
+            assert_eq!(kept(&[name, &format!("{name}.cmd")], false), names(&[&exe]));
         }
         // No new script gets a name that Bash or cmd would act on.
-        assert!(kept_shim_names("a&b.exe", true).is_empty());
+        assert_eq!(kept(&["a&b", "a&b.cmd"], true), names(&["a&b", "a&b.cmd"]));
+        assert!(kept(&["a&b.exe"], true).is_empty());
         for file in platform_shim_names(Path::new("mise.exe"), "Python3.12") {
             assert_eq!(shim_name_key(&file), "python3");
         }
