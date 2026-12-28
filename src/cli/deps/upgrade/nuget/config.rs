@@ -41,6 +41,21 @@ pub(super) struct Source {
     login: Option<Login>,
 }
 
+impl Login {
+    /// The login in `url`, which has none after that.
+    fn taken(url: &mut Url) -> Option<Self> {
+        let decoded = |text: &str| urlencoding::decode(text).map(|text| text.into_owned());
+        let user = decoded(url.username());
+        let password = url.password().map(decoded);
+        // This works for every address with a host.
+        let _ = (url.set_username(""), url.set_password(None));
+        Some(Self {
+            user: user.ok().filter(|user| !user.is_empty())?,
+            password: password.and_then(Result::ok).unwrap_or_default(),
+        })
+    }
+}
+
 /// Whether a login can go to `url`: not in the clear to another machine.
 fn is_private(url: &Url) -> bool {
     url.scheme() == "https"
@@ -258,9 +273,16 @@ impl Merged {
                     same.then(|| login.clone())
                 }),
             };
+            // One in the address follows the same rules as others.
+            let (mut place, mut login) = (place.clone(), login);
+            if let Place::Feed(url) = &mut place
+                && let Some(own) = Login::taken(url)
+            {
+                login = login.or(Some(own));
+            }
             Source {
                 name: name.clone(),
-                place: place.clone(),
+                place,
                 login,
             }
         });
@@ -426,6 +448,23 @@ mod tests {
             merged.add(&path, env).unwrap();
         }
         merged.settled(env)
+    }
+
+    #[test]
+    fn a_login_in_an_address_goes_nowhere_else() {
+        let sent = |scheme: &str| {
+            let text = format!(
+                r#"<packageSources><add key="a" value="{scheme}://me:a%40b@a.example/index.json" /></packageSources>"#
+            );
+            let source = merged(&[&text], &|_| None).sources.remove(0);
+            let Place::Feed(url) = &source.place else {
+                panic!("not a feed");
+            };
+            assert_eq!(url.as_str(), format!("{scheme}://a.example/index.json"));
+            source.headers(url).len()
+        };
+        assert_eq!(sent("https"), 1);
+        assert_eq!(sent("http"), 0);
     }
 
     #[test]

@@ -137,9 +137,9 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         );
         return Ok(Plan::default());
     }
-    if let Some(path) = project.linked_locks.first() {
+    if let Some(path) = project.hidden_locks.first() {
         warn_once!(
-            "not updating NuGet packages: {} is a link, which mise does not refresh",
+            "not updating NuGet packages: {} is a link or ignored by Git, and mise does not refresh those; --exclude-path leaves it out",
             path.display()
         );
         return Ok(Plan::default());

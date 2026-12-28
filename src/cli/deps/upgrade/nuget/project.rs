@@ -58,13 +58,15 @@ pub(super) struct Project {
     pub sources: Vec<PathBuf>,
     /// The files that put a lock file where mise does not look for one.
     pub far_locks: Vec<PathBuf>,
-    /// The lock files that are links.
-    pub linked_locks: Vec<PathBuf>,
+    /// The lock files that are links, or that Git ignores.
+    pub hidden_locks: Vec<PathBuf>,
     pub locks: Vec<PathBuf>,
     /// Every project file, also those that are not UTF-8.
     projects: Vec<PathBuf>,
     /// The excluded ones with a lock file somewhere else.
     excluded_far: Vec<PathBuf>,
+    /// The excluded ones that set where packages come from.
+    pub excluded_sources: Vec<PathBuf>,
 }
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -324,10 +326,11 @@ impl Project {
             sdks: BTreeSet::new(),
             sources: vec![],
             far_locks: vec![],
-            linked_locks: vec![],
+            hidden_locks: vec![],
             locks: vec![],
             projects: vec![],
             excluded_far: vec![],
+            excluded_sources: vec![],
         };
         // The spelling of an id that comes first is the one for all of them.
         let mut ids: BTreeMap<String, String> = BTreeMap::new();
@@ -344,7 +347,8 @@ impl Project {
         };
         let mut properties: BTreeMap<String, Vec<(PathBuf, Value)>> = BTreeMap::new();
         let mut wanted: Vec<(PathBuf, String, String)> = vec![];
-        let mut parts = BTreeSet::new();
+        // The properties that count in a way mise cannot follow, by user.
+        let mut loose: Vec<(PathBuf, String)> = vec![];
         let mut dirs = BTreeSet::new();
         let mut uses: Vec<(PathBuf, String)> = vec![];
         let excluded = |path: &Path| {
@@ -366,12 +370,15 @@ impl Project {
                 known.push((path.clone(), value));
             }
             // mise edits no version in this file.
-            parts.extend(read.parts);
-            for (_, version) in read.items {
-                if let Some(Wanted::Property(name)) = version {
-                    parts.insert(name);
-                }
-            }
+            let used = read
+                .items
+                .into_iter()
+                .filter_map(|(_, version)| match version {
+                    Some(Wanted::Property(name)) => Some(name),
+                    _ => None,
+                });
+            let used = used.chain(read.parts);
+            loose.extend(used.map(|name| (path.clone(), name)));
             if read.far_lock {
                 project.far_locks.push(path.clone());
             }
@@ -446,8 +453,13 @@ impl Project {
                 if read.far_lock {
                     project.far_locks.push(path.clone());
                 }
-            } else if read.far_lock {
-                project.excluded_far.push(path.clone());
+            } else {
+                if read.far_lock {
+                    project.excluded_far.push(path.clone());
+                }
+                if read.own_sources {
+                    project.excluded_sources.push(path.clone());
+                }
             }
             for (name, value) in read.properties {
                 let known = properties.entry(name).or_default();
@@ -455,7 +467,7 @@ impl Project {
             }
             let sdks = read.sdks.iter().map(|name| name.to_ascii_lowercase());
             project.sdks.extend(sdks);
-            parts.extend(read.parts);
+            loose.extend(read.parts.into_iter().map(|name| (path.clone(), name)));
             for (name, version) in read.items {
                 let name = id(name);
                 uses.push((path.clone(), name.clone()));
@@ -471,25 +483,39 @@ impl Project {
                 project.files.insert(path, text);
             }
         }
-        for (user, property, name) in wanted {
-            // It would change a version that mise does not check.
-            if parts.contains(&property) {
-                continue;
-            }
-            let defined = properties.get(&property).into_iter().flatten();
-            // What a project defines is for itself alone. A shared file can be
-            // for projects that define another value.
+        // What a project defines is for itself alone. A shared file can be for
+        // projects that define another value.
+        let defined = |user: &Path, property: &str| {
+            let defined = properties.get(property).into_iter().flatten();
             let defined = defined.filter(|(path, _)| {
-                !is_project(&user) || *path == user || reaches(path, &user, &dirs)
+                !is_project(user) || path == user || reaches(path, user, &dirs)
             });
+            defined.collect_vec()
+        };
+        let mut found = vec![];
+        for (user, property, name) in wanted {
             // Which of several counts is for MSBuild to say.
-            if let [(path, value)] = defined.collect_vec().as_slice()
+            if let [(path, value)] = defined(&user, &property).as_slice()
                 && (*path == user || reaches(path, &user, &dirs))
-                && let Some(Wanted::Literal(value)) = Wanted::read(value.clone())
+                && let Some(Wanted::Literal(version)) = Wanted::read(value.clone())
             {
-                pins.push(pin(path, value, name));
+                let spot = (path.clone(), value.span.start);
+                found.push((spot, pin(path, version, name)));
+            } else {
+                loose.push((user, property));
             }
         }
+        let spots = |user: &Path, property: &str| {
+            let defined = defined(user, property).into_iter();
+            let spots = defined.map(|(path, value)| {
+                let spot = (path.clone(), value.span.start);
+                (spot, properties_in(&value.text))
+            });
+            spots.collect_vec()
+        };
+        let stay = pins::behind(loose, &spots);
+        let found = found.into_iter().filter(|(spot, _)| !stay.contains(spot));
+        pins.extend(found.map(|(_, pin)| pin));
         for (path, name) in uses {
             let used = project.used.entry(name.to_ascii_lowercase()).or_default();
             if !has_extension(&path, &SHARED) || dirs.is_empty() {
@@ -501,13 +527,13 @@ impl Project {
                 .filter(|dir| reaches(&path, &dir.join("_"), &dirs));
             used.extend(reached.cloned());
         }
-        // The search for files leaves out links.
+        // The search for files leaves out links and what Git ignores.
         for dir in dirs.iter().filter(|dir| !excluded(dir)) {
             for entry in std::fs::read_dir(root.join(dir))? {
                 let entry = entry?;
                 let path = dir.join(entry.file_name());
-                if is_lock(&path) && entry.file_type()?.is_symlink() && !excluded(&path) {
-                    project.linked_locks.push(path);
+                if is_lock(&path) && !project.locks.contains(&path) && !excluded(&path) {
+                    project.hidden_locks.push(path);
                 }
             }
         }
@@ -811,15 +837,47 @@ mod tests {
         assert_eq!(with("$(V)"), 0);
     }
 
+    #[test]
+    fn a_property_counts_for_what_can_see_it() {
+        let project_with = |v: &str, items: &str| {
+            format!(
+                "<Project><PropertyGroup>{v}</PropertyGroup><ItemGroup>{items}</ItemGroup></Project>"
+            )
+        };
+        let item = |id: &str, version: &str| {
+            format!(r#"<PackageReference Include="{id}" Version="{version}" />"#)
+        };
+        let v = "<V>1.0.0</V>";
+        let a = project_with(v, &item("A", "$(V)"));
+        // Another project has a property of that name for itself.
+        let b = project_with(v, &item("B", "$(V)-rc"));
+        assert_eq!(
+            found(&[("a/a.csproj", &a), ("b/b.csproj", &b)]),
+            [("A".to_string(), "1.0.0".to_string())]
+        );
+        // One can lead to another.
+        let both = item("A", "$(V)") + &item("B", "$(W)");
+        let c = project_with(&format!("{v}<W>$(X)</W><X>$(V)-rc</X>"), &both);
+        assert_eq!(found(&[("c.csproj", &c)]), []);
+        let c = project_with(&format!("{v}<W>2.0.0</W><X>$(V)-rc</X>"), &both);
+        assert_eq!(found(&[("c.csproj", &c)]).len(), 2);
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_lock_file_that_is_a_link_is_found() {
+    fn a_lock_file_that_the_search_leaves_out_is_found() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.csproj"), "<Project />").unwrap();
         std::os::unix::fs::symlink("x", dir.path().join("packages.lock.json")).unwrap();
-        let links = |exclude: &[PathBuf]| Project::read(dir.path(), exclude).unwrap().linked_locks;
+        let links = |exclude: &[PathBuf]| Project::read(dir.path(), exclude).unwrap().hidden_locks;
         assert_eq!(links(&[]), [PathBuf::from("packages.lock.json")]);
         assert!(links(&["packages.lock.json".into()]).is_empty());
+        std::fs::remove_file(dir.path().join("packages.lock.json")).unwrap();
+        std::fs::write(dir.path().join("packages.lock.json"), "{}").unwrap();
+        assert!(links(&[]).is_empty());
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "*.lock.json").unwrap();
+        assert_eq!(links(&[]), [PathBuf::from("packages.lock.json")]);
     }
 
     #[test]

@@ -608,7 +608,8 @@ skips this step, so it does not check the packages that others need.
 
 mise updates no NuGet packages if `NuGetLockFilePath` puts a lock file in another
 directory, or gives it a name other than `packages.lock.json` or
-`packages.<project>.lock.json`.
+`packages.<project>.lock.json`. The same goes for one that is a link or that Git
+ignores, unless `--exclude-path` leaves it out.
 
 With a release cutoff, mise also checks the packages an update brings along. It
 holds an update back if one of those is too new.

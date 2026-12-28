@@ -118,9 +118,11 @@ fn follow(base: &Url, link: &str) -> Result<Url> {
 
 /// Where the feed at `url` has its lists, with a slash at the end.
 async fn lists(source: &Source, feed: &Url) -> Result<Url> {
-    static KNOWN: LazyLock<tokio::sync::Mutex<HashMap<Url, Url>>> = LazyLock::new(Default::default);
+    // What it answers can depend on the login.
+    static KNOWN: LazyLock<tokio::sync::Mutex<HashMap<Source, Url>>> =
+        LazyLock::new(Default::default);
     let mut known = KNOWN.lock().await;
-    if let Some(lists) = known.get(feed) {
+    if let Some(lists) = known.get(source) {
         return Ok(lists.clone());
     }
     let service: Service = json(source, feed)
@@ -132,7 +134,7 @@ async fn lists(source: &Source, feed: &Url) -> Result<Url> {
     });
     let list = kinds.next().ok_or_eyre("it does not list versions")?;
     let list = follow(feed, &format!("{}/", list.id.trim_end_matches('/')))?;
-    known.insert(feed.clone(), list.clone());
+    known.insert(source.clone(), list.clone());
     Ok(list)
 }
 

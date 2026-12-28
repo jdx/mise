@@ -221,6 +221,12 @@ pub(super) fn refresh(
             path.display()
         );
         for file in projects {
+            ensure!(
+                !project.excluded_sources.iter().any(|path| path == file),
+                "{} has to change too, and {} sets where packages come from, which mise reads only from nuget.config",
+                path.display(),
+                file.display()
+            );
             let dir = file.parent().unwrap_or(Path::new(""));
             let Some(mut cmd) = tools.command("dotnet", &copied.join(dir)) else {
                 bail!(

@@ -45,6 +45,33 @@ pub(super) fn merged(pins: impl IntoIterator<Item = Pin>) -> Vec<Pin> {
     merged.into_values().collect()
 }
 
+/// A place in a file, by where it starts.
+pub(super) type Spot = (PathBuf, usize);
+
+/// Where a name is set, with the others that its value names.
+pub(super) type Setting = (Spot, Vec<String>);
+
+/// Where the versions behind `uses`, names that files use in a way mise cannot
+/// follow, come from. An update there would change what mise does not check.
+/// `defined` says where a name that a file uses is set, and which others that names.
+pub(super) fn behind(
+    uses: impl IntoIterator<Item = (PathBuf, String)>,
+    defined: &dyn Fn(&Path, &str) -> Vec<Setting>,
+) -> BTreeSet<Spot> {
+    let mut next: Vec<_> = uses.into_iter().collect();
+    let (mut known, mut spots) = (BTreeSet::new(), BTreeSet::new());
+    while let Some((user, name)) = next.pop() {
+        if !known.insert((user.clone(), name.clone())) {
+            continue;
+        }
+        for (spot, names) in defined(&user, &name) {
+            spots.insert(spot);
+            next.extend(names.into_iter().map(|name| (user.clone(), name)));
+        }
+    }
+    spots
+}
+
 /// Every package in `pins`: a group can name any of those that share a version.
 pub(super) fn names(pins: &[Pin]) -> BTreeSet<String> {
     let packages = pins.iter().flat_map(|pin| &pin.packages);
