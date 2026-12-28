@@ -177,6 +177,9 @@ pub struct RegistryCompletion {
     pub source: CompletionSource,
     /// The shells it prints a script for; all of them when empty.
     pub shells: &'static [&'static str],
+    /// The environment variables set for a [`CompletionSource::Run`] alone, in whose values
+    /// `{shell}` stands for the shell.
+    pub env: &'static [(&'static str, &'static str)],
 }
 
 impl RegistryCompletion {
@@ -638,10 +641,12 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
         })
         .transpose()?;
     let test = table.get("test").map(parse_registry_test).transpose()?;
-    // The published archive hides file entries from clients that reject new options.
+    // The published archive hides options from the clients that reject them: files are
+    // under the second key, and `env` under the third (scripts/registry-completions.py).
     let completions = parse_registry_completions(
         table
-            .get("completions_v2")
+            .get("completions_v3")
+            .or_else(|| table.get("completions_v2"))
             .or_else(|| table.get("completions")),
     )?;
 
@@ -839,6 +844,13 @@ fn parse_registry_completions(value: Option<&toml::Value>) -> Result<Vec<Registr
                         .shells
                         .into_iter()
                         .map(|s| leak_string(s.to_owned()))
+                        .collect(),
+                ),
+                env: leak_vec(
+                    entry
+                        .env
+                        .into_iter()
+                        .map(|(k, v)| (leak_string(k.to_owned()), leak_string(v.to_owned())))
                         .collect(),
                 ),
             }
@@ -2285,6 +2297,28 @@ mapped = { files = { zsh = "_mapped" } }
         assert_eq!(completions[1].command, "examplectl");
         assert!(completions[1].covers("zsh"));
         assert!(!completions[1].covers("fish"));
+        assert!(completions.iter().all(|c| c.env.is_empty()));
+    }
+
+    #[test]
+    fn test_dynamic_registry_reads_completion_env() {
+        let registry = registry_from_sources(BTreeMap::from([(
+            "example".to_string(),
+            r#"
+backends = ["aqua:example/tool"]
+version_order = "semver"
+
+[completions_v3]
+example = { run = "example completions", env = { SHELL = "{shell}" }, shells = ["bash"] }
+"#
+            .to_string(),
+        )]))
+        .unwrap();
+
+        let completions = registry.get("example").unwrap().completions;
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].env, [("SHELL", "{shell}")]);
+        assert!(!completions[0].covers("zsh"));
     }
 
     #[test]
@@ -2298,6 +2332,22 @@ mapped = { files = { zsh = "_mapped" } }
             (
                 r#"completions = { example = { run = "x", file = "x" } }"#,
                 "unknown key",
+            ),
+            (
+                r#"completions = { example = { file = "x", env = { A = "b" } } }"#,
+                "unknown key",
+            ),
+            (
+                r#"completions = { example = { run = "x", env = "A=b" } }"#,
+                "env must be a table",
+            ),
+            (
+                r#"completions = { example = { run = "x", env = { A = 1 } } }"#,
+                "env.A must be a string",
+            ),
+            (
+                r#"completions = { example = { run = "x", env = { Path = "b" } } }"#,
+                "must not set",
             ),
             (r#"completions = "example completion""#, "must be a table"),
             (

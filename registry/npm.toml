@@ -10,3 +10,9 @@ idiomatic_files = ["package.json"]
 overrides = ["node"]
 test = { cmd = "npm --version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions.npm]
+run = "npm completion"
+shells = ["bash", "zsh"]
+# no update check and no log file
+env = { npm_config_update_notifier = "false", npm_config_logs_max = "0" }
