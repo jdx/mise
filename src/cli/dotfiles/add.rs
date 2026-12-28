@@ -1032,10 +1032,11 @@ fn restore_own_excluded(
     for rel in excluded {
         let from = backup.join(&rel);
         let to = source.join(capture.restored_path(&rel)?);
+        // looking for the file first would follow a link on the way to it
+        check_parents_are_directories(source, &to)?;
         if to.symlink_metadata().is_ok() {
             continue;
         }
-        check_parents_are_directories(source, &to)?;
         restored.push(to.clone());
         create_parents_like(&from, &to, |permissions| permissions)?;
         with_owner_access(to.parent(), || {

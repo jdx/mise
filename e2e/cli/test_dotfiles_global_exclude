@@ -203,6 +203,7 @@ dot_prefix = true
 "~/.config/dotted/.kept" = { exclude = ["notes.md"] }
 "~/.config/dotted/plain" = { dot_prefix = false }
 "~/.config/dotted/plain/dot-nvim/init.lua" = { source = "dot-config/dotted/plain/dot-nvim/init.lua", mode = "copy" }
+"~/.config/dotted/dot-literal" = { source = "dot-config/dotted/dot-literal", dot_prefix = false, exclude = ["notes.md"] }
 "~/.config/dotted/rc" = { source = "templates/rc", mode = "copy" }
 EOF
 mkdir -p "$DOTS/dotted/templates"
@@ -211,6 +212,9 @@ mkdir -p "$DOTS/dotted/dot-config/dotted/dot-kept" "$HOME/.config/dotted/.kept"
 echo "notes" >"$DOTS/dotted/dot-config/dotted/dot-kept/notes.md"
 echo "old" >"$DOTS/dotted/dot-config/dotted/dot-kept/old.conf"
 echo "kept" >"$HOME/.config/dotted/.kept/kept.conf"
+mkdir -p "$HOME/.config/dotted/dot-literal" "$DOTS/dotted/dot-config/dotted/dot-literal"
+echo "new" >"$HOME/.config/dotted/dot-literal/new.conf"
+echo "literal" >"$DOTS/dotted/dot-config/dotted/dot-literal/notes.md"
 mkdir -p "$HOME/.config/dotted/plain/dot-nvim"
 echo "init" >"$HOME/.config/dotted/plain/dot-nvim/init.lua"
 echo "plain" >"$HOME/.config/dotted/plain/dot-nvim/plain.lua"
@@ -265,6 +269,9 @@ assert "ls -A $HOME/.config/dotted/.kept" "kept.conf"
 assert "cat $STORED/plain/dot-nvim/init.lua" "init"
 assert "cat $HOME/.config/dotted/plain/dot-nvim/init.lua" "init"
 assert "readlink $HOME/.config/dotted/plain/dot-nvim/plain.lua" "$STORED/plain/dot-nvim/plain.lua"
+# an entry can deploy a dot- name as it is
+assert "cat $STORED/dot-literal/notes.md" "literal"
+assert "readlink $HOME/.config/dotted/dot-literal/new.conf" "$STORED/dot-literal/new.conf"
 # an entry deploys this from another file, so the live edit stays as it is
 assert "cat $HOME/.config/dotted/rc" "edited"
 assert_fail "test -e $STORED/rc"
@@ -321,3 +328,8 @@ for mode in symlink-each copy; do
   assert "cat $HOME/.config/linked-$mode/new.conf" "new"
   assert "readlink $HOME/.config/linked-$mode/docs" "$HOME/outside-$mode"
 done
+# nor taken for the file of that name the link leads to
+echo "outside" >"$HOME/outside-copy/README.md"
+assert_fail "mise dot add --yes --mode copy --no-apply --source $DOTS/linked-copy $HOME/.config/linked-copy" "is not a directory"
+assert "cat $DOTS/linked-copy/docs/README.md" "secret"
+assert "cat $HOME/outside-copy/README.md" "outside"

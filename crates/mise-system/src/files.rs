@@ -5704,6 +5704,9 @@ pub struct DirectoryCapture<'a> {
     nested: Vec<&'a FileRequest>,
     /// the nested entries that walk a directory of the source, outermost first
     walking: Vec<&'a FileRequest>,
+    /// the live path and the source of each nested entry whose source a capture
+    /// writes, relative to `live` and `stored`, outermost first
+    captured: Vec<(PathBuf, PathBuf)>,
     live: &'a Path,
     stored: &'a Path,
     /// see [`Self::respelled`]
@@ -5732,6 +5735,7 @@ impl<'a> DirectoryCapture<'a> {
             request,
             nested,
             walking: vec![],
+            captured: vec![],
             live,
             stored,
             respelled: vec![],
@@ -5749,6 +5753,7 @@ impl<'a> DirectoryCapture<'a> {
                 capture.walking.push(entry);
             }
         }
+        capture.captured = capture.captured_entries();
         capture.respelled = capture.plan_respelled();
         capture
     }
@@ -5757,18 +5762,18 @@ impl<'a> DirectoryCapture<'a> {
     /// replacing it must not lose. An excluded directory stands for everything
     /// beneath it.
     pub fn excluded_in_source(&self) -> Result<Vec<PathBuf>> {
-        Ok(self.split(self.stored, |rel| self.live_path(rel))?.0)
+        Ok(self.split(self.stored, true)?.0)
     }
 
     /// The excluded paths the source holds right after a capture, which belong
     /// in the live directory. Their names are still the live ones.
     pub fn excluded_from_capture(&self) -> Result<Vec<PathBuf>> {
-        Ok(self.split(self.stored, |rel| self.live.join(rel))?.0)
+        Ok(self.split(self.stored, false)?.0)
     }
 
     /// Whether the live directory holds excluded files and no others.
     pub fn holds_only_excluded(&self) -> Result<bool> {
-        let (excluded, others) = self.split(self.live, |rel| self.live.join(rel))?;
+        let (excluded, others) = self.split(self.live, false)?;
         Ok(!excluded.is_empty() && !others)
     }
 
@@ -5794,13 +5799,9 @@ impl<'a> DirectoryCapture<'a> {
     }
 
     /// The excluded paths in `dir`, which is `live` or `stored`, and whether it
-    /// holds a file that is not excluded. `live_path` tells where a path in it
-    /// is or goes in the live directory.
-    fn split(
-        &self,
-        dir: &Path,
-        live_path: impl Fn(&Path) -> PathBuf,
-    ) -> Result<(Vec<PathBuf>, bool)> {
+    /// holds a file that is not excluded. The paths in it have the names of the
+    /// source with `source_names`, and otherwise those of the live directory.
+    fn split(&self, dir: &Path, source_names: bool) -> Result<(Vec<PathBuf>, bool)> {
         let mut excluded = vec![];
         let mut others = false;
         let mut walk = walkdir::WalkDir::new(dir).sort_by_file_name().into_iter();
@@ -5808,13 +5809,22 @@ impl<'a> DirectoryCapture<'a> {
             let entry = entry?;
             let rel = entry.path().strip_prefix(dir)?;
             let is_dir = entry.file_type().is_dir();
-            let live = live_path(rel);
+            let live = if source_names {
+                self.live_path(rel)
+            } else {
+                self.live.join(rel)
+            };
             if !self.excludes(rel, &live)? {
                 others |= !is_dir;
                 continue;
             }
             let entry_inside = |e: &&FileRequest| e.target != live && e.target.starts_with(&live);
-            if is_dir && self.nested.iter().any(entry_inside) {
+            let source_inside =
+                |(_, source): &(PathBuf, PathBuf)| source != rel && source.starts_with(rel);
+            if is_dir
+                && (self.nested.iter().any(entry_inside)
+                    || source_names && self.captured.iter().any(source_inside))
+            {
                 // another entry deploys something in here, so each path beneath
                 // is judged on its own
                 continue;
@@ -5827,15 +5837,29 @@ impl<'a> DirectoryCapture<'a> {
         Ok((excluded, others))
     }
 
-    /// Where the path `rel` in the source deploys to.
+    /// Where the path `rel` in the source deploys to. The entry that declares it
+    /// as its source decides, before `dot_prefix` does.
     pub fn live_path(&self, rel: &Path) -> PathBuf {
         let mut live = self.live.to_path_buf();
+        let mut source = PathBuf::new();
         for name in rel.components() {
             let name = Path::new(name.as_os_str());
+            source.push(name);
             if self.dot_prefix_in(&live) {
                 live.push(undotted(name));
             } else {
                 live.push(name);
+            }
+            let mut targets = self
+                .captured
+                .iter()
+                .filter(|(_, declared)| *declared == source)
+                .map(|(target, _)| self.live.join(target))
+                .peekable();
+            if let Some(first) = targets.peek().cloned()
+                && !targets.any(|target| target == live)
+            {
+                live = first;
             }
         }
         live
@@ -5865,10 +5889,9 @@ impl<'a> DirectoryCapture<'a> {
                     .map(|rest| format!(".{rest}"))
                     .or_else(|| name.strip_prefix('.').map(|rest| format!("dot-{rest}")))
             });
-            let dotted = self.dot_prefix_in(&self.live_path(&dir));
             dir = match other.map(|name| dir.join(name)) {
                 Some(other)
-                    if dotted
+                    if self.live_path(&kept) == self.live_path(&other)
                         && !self.stored.join(&kept).is_dir()
                         && self.stored.join(&other).is_dir() =>
                 {
@@ -5965,31 +5988,33 @@ impl<'a> DirectoryCapture<'a> {
         &self.respelled
     }
 
+    fn captured_entries(&self) -> Vec<(PathBuf, PathBuf)> {
+        let stored = lexical_normalize(self.stored);
+        self.nested
+            .iter()
+            .filter(|entry| self.captures_source_of(entry))
+            .filter_map(|entry| {
+                let source = lexical_normalize(&entry.source);
+                Some((
+                    entry.target.strip_prefix(self.live).ok()?.to_path_buf(),
+                    source.strip_prefix(&stored).ok()?.to_path_buf(),
+                ))
+            })
+            .sorted_by_key(|(live, _)| live.components().count())
+            .collect()
+    }
+
     /// A directory on the way to an entry's source is renamed as a whole, so
     /// that what else is in it is not left under the other name. When entries
     /// spell the directory they share differently, it is renamed whichever
     /// comes first, and an entry that keeps the other name moves alone.
     fn plan_respelled(&self) -> Vec<(PathBuf, PathBuf)> {
         let stored = lexical_normalize(self.stored);
-        // each entry's live path and source, relative to the directory
-        let captured = self
-            .nested
-            .iter()
-            .filter(|entry| self.captures_source_of(entry))
-            .filter_map(|entry| {
-                let source = lexical_normalize(&entry.source);
-                Some((
-                    entry.target.strip_prefix(self.live).ok()?,
-                    source.strip_prefix(&stored).ok()?.to_path_buf(),
-                ))
-            })
-            .sorted_by_key(|(live, _)| live.components().count())
-            .collect_vec();
         // the other name an entry in the directory `live` has for it, given
         // where its parent is
         let renamed = |live: &Path, parent: &Path| {
             let depth = live.components().count();
-            captured
+            self.captured
                 .iter()
                 .filter(|(entry, _)| entry.starts_with(live))
                 .map(|(_, source)| {
@@ -6000,7 +6025,7 @@ impl<'a> DirectoryCapture<'a> {
         let mut renames = vec![];
         // where the renames so far leave each live path
         let mut located = HashMap::from([(PathBuf::new(), stored.clone())]);
-        for (entry, source) in &captured {
+        for (entry, source) in &self.captured {
             let mut live = PathBuf::new();
             for name in entry.components() {
                 let parent = located[&live].clone();

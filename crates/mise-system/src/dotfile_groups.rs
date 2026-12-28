@@ -1710,12 +1710,14 @@ mod tests {
             let init = live.join("sub").join(name).join("init.lua");
             // an entry may deploy from and to a literal `dot-` name
             let literal = live.join("dot-literal/rc");
-            for file in [&init, &literal] {
+            let plain = live.join("dot-plain/new.conf");
+            for file in [&init, &literal, &plain] {
                 file::create_dir_all(file.parent().unwrap())?;
                 file::write(file, "live")?;
             }
             let group: GroupToml = toml::from_str(&format!(
-                "root = {root:?}\ntarget = {target:?}\ndot_prefix = {group_dotted}\n[entries]\n{sub:?} = {{ dot_prefix = {sub_dotted}, exclude = [\"local\"] }}\n{init:?} = {{ source = \"app/sub/dot-nvim/init.lua\", mode = \"copy\" }}\n{literal:?} = {{ source = \"app/dot-literal/rc\", mode = \"copy\" }}",
+                "root = {root:?}\ntarget = {target:?}\ndot_prefix = {group_dotted}\nexclude = [\"dot-literal\"]\n[entries]\n{sub:?} = {{ dot_prefix = {sub_dotted}, exclude = [\"local\"] }}\n{init:?} = {{ source = \"app/sub/dot-nvim/init.lua\", mode = \"copy\" }}\n{literal:?} = {{ source = \"app/dot-literal/rc\", mode = \"copy\" }}\n{plain:?} = {{ source = \"app/dot-plain\", dot_prefix = false, exclude = [\"README.md\"] }}",
+                plain = live.join("dot-plain"),
                 root = dir.path().join("root"),
                 target = dir.path().join("home"),
                 sub = live.join("sub"),
@@ -1731,12 +1733,21 @@ mod tests {
             file::create_dir_all(stored.join("sub/dot-nvim"))?;
             file::write(stored.join("sub/dot-nvim/init.lua"), "old")?;
             file::write(stored.join("sub/dot-nvim/local"), "local")?;
+            for file in ["dot-literal/other", "dot-literal/rc", "dot-plain/README.md"] {
+                file::create_dir_all(stored.join(file).parent().unwrap())?;
+                file::write(stored.join(file), "old")?;
+            }
             let (files, _) = expand_group("common", group, dir.path(), &origin, &None)?;
             let capture = files::DirectoryCapture::new(&files[0], &files, &live, &stored);
-            assert_eq!(capture.deployed_entries().len(), 3, "{name}");
+            assert_eq!(capture.deployed_entries().len(), 4, "{name}");
             assert_eq!(
                 capture.excluded_in_source()?,
-                [PathBuf::from("sub/dot-nvim/local")],
+                [
+                    "dot-literal/other",
+                    "dot-plain/README.md",
+                    "sub/dot-nvim/local"
+                ]
+                .map(PathBuf::from),
                 "{name}"
             );
             assert_eq!(
@@ -1755,6 +1766,9 @@ mod tests {
                 Vec::<PathBuf>::new(),
                 "{name}"
             );
+            for kept in ["dot-literal/other", "dot-plain/README.md"] {
+                assert_eq!(capture.restored_path(Path::new(kept))?, Path::new(kept));
+            }
         }
         Ok(())
     }
