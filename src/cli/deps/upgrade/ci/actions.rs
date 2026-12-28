@@ -493,12 +493,13 @@ pub(in super::super) fn is_fixed_in(
     text: &str,
 ) -> bool {
     let release = |version: &str| Release::parse(advisories::ACTIONS, version);
+    let known = || vulnerable.iter().filter(|v| v.name == name);
+    let is_fix = |version: &str| {
+        let mut fixes = known().filter_map(|v| release(v.fix.as_ref()?));
+        release(version).is_some_and(|version| fixes.any(|fix| fix == version))
+    };
     let is_bad = |version: &str| {
-        let mut known = vulnerable.iter().filter(|v| v.name == name);
-        let mut fixes = known.clone().filter_map(|v| v.fix.as_ref());
-        let is_fix =
-            || release(version).is_some_and(|v| fixes.any(|fix| release(fix).as_ref() == Some(&v)));
-        known.any(|v| v.version == version) || (is_affected(version) && !is_fix())
+        known().any(|v| v.version == version) || (is_affected(version) && !is_fix(version))
     };
     let mut references = text.lines().filter_map(reference);
     !references.any(|(used, version)| used == name && is_bad(version))
