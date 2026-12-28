@@ -29,6 +29,24 @@ const API_PATH: &str = "/api/v1";
 /// limit, so only an empty page is the last.
 const PAGE: usize = 50;
 
+/// Fails in a job of Forgejo or Gitea Actions where `GITHUB_TOKEN` is the job's
+/// own token, as runners set it: mise reads tools, shared groups and release
+/// notes from GitHub, which must not get it.
+pub(super) fn check_job_token() -> Result<()> {
+    if crate::forgejo::in_actions()
+        && let Some((token, source)) = crate::github::resolve_token("github.com")
+        && source == crate::github::TokenSource::EnvVar("GITHUB_TOKEN")
+        && !is_github_token(&token)
+    {
+        let server = crate::forgejo::actions_server()
+            .map_or("this server".into(), |url| url.origin().ascii_serialization());
+        bail!(
+            "GITHUB_TOKEN holds this job's token for {server}, not a GitHub one, and mise would send it to github.com; run `unset GITHUB_TOKEN` before mise, and set MISE_GITHUB_TOKEN if you have a GitHub token, see {DOCS}"
+        );
+    }
+    Ok(())
+}
+
 /// Fails when the environment should name the server and does not.
 pub(super) fn check_env_server() -> Result<()> {
     if let Some((name, value)) = crate::forgejo::misnamed_env_server() {
@@ -482,18 +500,7 @@ impl Forge for ForgejoRepo {
     }
 
     fn check_token(&self, what: &str) -> Result<()> {
-        // Runners put the job's own token there, and mise reads release notes
-        // and tools from GitHub, which must not get it.
-        if crate::forgejo::in_actions()
-            && let Some((token, source)) = crate::github::resolve_token("github.com")
-            && source == crate::github::TokenSource::EnvVar("GITHUB_TOKEN")
-            && !is_github_token(&token)
-        {
-            bail!(
-                "GITHUB_TOKEN holds this job's token for {}, not a GitHub one, and mise would send it to github.com; run `unset GITHUB_TOKEN` before mise, and set MISE_GITHUB_TOKEN if you have a GitHub token, see {DOCS}",
-                self.address.server
-            );
-        }
+        check_job_token()?;
         check_env_server()?;
         if self.token().is_some() {
             return Ok(());
@@ -554,6 +561,10 @@ impl Forge for ForgejoRepo {
             Ok(method) => info!("{label} merges ({method}) once its required checks pass"),
             Err(err) => warn!("could not turn on auto-merge for {label}: {err:#}"),
         }
+    }
+
+    fn keeps_auto_merge(&self) -> bool {
+        true
     }
 
     async fn disable_auto_merge(&self, pull: &PullRequest) -> Result<()> {
@@ -713,6 +724,9 @@ impl Forge for ForgejoRepo {
     /// The API has one answer for a pull request with conflicts and one the
     /// server is still looking at, so it has to give that one for a while.
     async fn has_conflicts(&self, number: u64) -> Result<bool> {
+        // The API says the same of a conflict and of a check that is not done.
+        // Taking a slow one for a conflict only redoes mise's own update, as
+        // any run does; no commit of someone else is ever replaced for it.
         for wait in [1, 2, 4, 0] {
             if self.api_pull(number).await?.mergeable {
                 return Ok(false);

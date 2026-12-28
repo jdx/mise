@@ -7,7 +7,7 @@
 use std::process::Command;
 
 use async_trait::async_trait;
-use eyre::{Result, bail};
+use eyre::{Result, WrapErr, bail};
 use serde::Deserialize;
 
 use crate::config::Settings;
@@ -76,8 +76,11 @@ fn service(address: &Address) -> Result<Service> {
     let chosen = settings.upgrade.pr_forge.as_deref();
     if chosen.is_none() {
         // It may have been meant to name this server.
-        gitlab::check_env_server()?;
-        forgejo::check_env_server()?;
+        gitlab::check_env_server()
+            .and_then(|()| forgejo::check_env_server())
+            .wrap_err_with(|| {
+                format!("cannot tell which service {host} is; if you know, set upgrade.pr_forge")
+            })?;
     }
     match chosen {
         Some("github") => Ok(Service::GitHub),
@@ -245,6 +248,12 @@ pub(super) trait Forge: std::fmt::Debug {
 
     /// Turns off auto-merge for `pull`, if it is on.
     async fn disable_auto_merge(&self, pull: &PullRequest) -> Result<()>;
+
+    /// Whether the service leaves auto-merge on when someone else pushes to the
+    /// branch, so that mise has to turn it off.
+    fn keeps_auto_merge(&self) -> bool {
+        false
+    }
 
     async fn pull(&self, number: u64) -> Result<PullRequest>;
 

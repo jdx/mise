@@ -1113,9 +1113,20 @@ where
             "{} has commits mise did not make, so it was left alone; keep what you need from it, then {undo} to let mise update it again",
             target.branch
         );
-        if opts.rebasable() {
+        if opts.rebasable() || repo.keeps_auto_merge() {
             match repo.open_target_pull(target, opts.only).await {
-                Ok(Some(pull)) => repo.offer_rebase(&pull, &target.base, &[]).await,
+                Ok(Some(pull)) => {
+                    // It was turned on for mise's commit alone.
+                    if repo.keeps_auto_merge()
+                        && pull.is_mise()
+                        && let Err(err) = repo.disable_auto_merge(&pull).await
+                    {
+                        warn!("{err:#}");
+                    }
+                    if opts.rebasable() {
+                        repo.offer_rebase(&pull, &target.base, &[]).await;
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => warn!(
                     "could not look for the pull request of {}: {err:#}",
@@ -1920,6 +1931,12 @@ fn shown(cmd: &Command) -> String {
     }
     let words = std::iter::once(cmd.get_program()).chain(cmd.get_args());
     words.map(|word| format!("{word:?}")).join(" ")
+}
+
+/// Checks, before anything else of a run that publishes is read or planned, that
+/// it would not send GitHub a token of another service.
+pub(super) fn check_job_token() -> Result<()> {
+    forgejo::check_job_token()
 }
 
 /// The environment variables that can hold the token pull requests are

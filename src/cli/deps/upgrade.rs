@@ -151,8 +151,8 @@ pub(super) struct DepsUpgrade {
     /// other tracked file stops the pull request, and new files it does not own
     /// are left out. The package managers and commands it runs do not see the
     /// token variables of GitHub or of the service the project is on, except
-    /// for the git commands with which git-submodule looks up commits. The
-    /// checkout is left as it was.
+    /// for the git commands of git-submodule itself. The checkout is left as it
+    /// was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
     /// that changes nothing closes the pull request mise opened once every
@@ -220,6 +220,9 @@ impl DepsUpgrade {
         // the flag conflict, so check again before anything runs.
         if pr.is_some() && dry_run {
             bail!("--pr cannot be combined with --dry-run");
+        }
+        if pr.is_some() {
+            crate::cli::upgrade_pr::check_job_token()?;
         }
         // Planning runs tools the project picks, such as arbitre. Keep
         // them from reading the token from this process's environment.

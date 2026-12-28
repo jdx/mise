@@ -346,6 +346,12 @@ JOB="GITEA_ACTIONS=true GITHUB_SERVER_URL=$SERVER"
 assert_fail_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise upgrade --pr --group hex 2>&1" "GITHUB_TOKEN holds this job's token for $SERVER"
 assert_not_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise upgrade --pr --group hex 2>&1 || true" "job-secret"
 
+# It stops before it reads anything, such as shared groups on GitHub.
+sed -i 's|^\[upgrade_prs.groups.tools\]|[upgrade_prs]\nextends = "git::https://github.com/nobody/none.git//upgrade-prs.toml"\n\n&|' mise.toml
+assert_fail_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise upgrade --pr --dry-run 2>&1" "GITHUB_TOKEN holds this job's token for $SERVER"
+git checkout -q mise.toml
+assert_fail_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise deps upgrade --pr hex 2>&1" "GITHUB_TOKEN holds this job's token for $SERVER"
+
 # A redirect, as for a repository that moved, is not followed.
 touch "$API_LOG.moved"
 assert_fail_contains "mise upgrade --pr --group hex 2>&1" "the repository may have moved; set the origin remote to its address"
@@ -480,6 +486,15 @@ rm "$API_LOG.push-meanwhile"
 git -C "$REMOTE" update-ref refs/heads/mise/upgrade-hex mise/upgrade-hex^
 HEX=five mise upgrade --pr --group hex
 assert "state '.pulls[3].scheduled'" "$(git -C "$REMOTE" rev-parse mise/upgrade-hex)"
+# The server keeps it on for what someone else pushes, so mise turns it off.
+own="$(git -C "$REMOTE" rev-parse mise/upgrade-hex)"
+git fetch -q "$REMOTE" mise/upgrade-hex
+git push -q "$REMOTE" "$(git commit-tree "FETCH_HEAD^{tree}" -p FETCH_HEAD -m "someone's commit"):refs/heads/mise/upgrade-hex"
+assert_contains "HEX=five MISE_LOG_LEVEL=info mise upgrade --pr --group hex 2>&1" "turned off auto-merge for pull request #4"
+assert "state '.pulls[3].scheduled'" "null"
+git -C "$REMOTE" update-ref refs/heads/mise/upgrade-hex "$own"
+HEX=five mise upgrade --pr --group hex
+assert "state '.pulls[3].scheduled'" "$own"
 # A fixup on top of mise's commit is for review: auto-merge goes off.
 git fetch -q "$REMOTE" mise/upgrade-hex
 git switch -q -c fixup FETCH_HEAD

@@ -83,8 +83,8 @@ struct ExplicitConfigBump {
     example(r###"mise upgrade --interactive"###, help = r###"Choose tools from a menu"###),
     example(r###"mise upgrade --vulnerable"###, help = r###"Upgrade only tools with a known vulnerability (see `mise audit`)"###),
     example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###),
-    example(r###"mise upgrade --pr"###, help = r###"Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
-    example(r###"mise upgrade --bump --pr"###, help = r###"Open a GitHub pull request that upgrades every tool and relocks mise.lock"###))]
+    example(r###"mise upgrade --pr"###, help = r###"Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
+    example(r###"mise upgrade --bump --pr"###, help = r###"Open a pull request that upgrades every tool and relocks mise.lock"###))]
 pub(crate) struct Upgrade {
     /// Tools to upgrade, such as node@20 python@3.10
     ///
@@ -713,6 +713,9 @@ impl Upgrade {
         // conflict misses `mise --dry-run upgrade` and `--dry-run-code`.
         if self.pr_rebase.is_some() && self.is_dry_run() {
             eyre::bail!("--pr-rebase cannot be combined with a dry run");
+        }
+        if self.pr {
+            super::upgrade_pr::check_job_token()?;
         }
         // Checked before anything is read or planned, and unticked however the
         // run ends: the box as it is now is the request this run answers, and

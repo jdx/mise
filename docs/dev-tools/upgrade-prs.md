@@ -400,7 +400,9 @@ checks.
 ### Scheduled workflow {#forgejo-workflow}
 
 `mise generate github-action` writes a workflow for GitHub only, so add this one.
-On Gitea, put it in `.gitea/workflows/`.
+On Gitea, put it in `.gitea/workflows/`. Its `concurrency` block needs Forgejo 14
+or Gitea 1.26. On an older server two runs can overlap: neither overwrites the
+other's branch, but one of them can fail.
 
 ```yaml [.forgejo/workflows/mise-upgrade.yml]
 name: mise upgrade
