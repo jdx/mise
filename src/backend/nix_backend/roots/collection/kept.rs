@@ -99,8 +99,8 @@ impl<'a> State<'a> {
                 "leave it, as this older store can't set it aside".to_string()
             };
             return format!(
-                "{} still needs it. If no tool uses that, a later cleanup removes it, and then \
-                 says how to remove this one. Otherwise {otherwise}",
+                "{} still needs it. If no tool or damaged package uses that, a later cleanup \
+                 removes it, and then says how to remove this one. Otherwise {otherwise}",
                 name(&user.store_path)
             );
         }

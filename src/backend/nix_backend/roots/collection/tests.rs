@@ -786,7 +786,10 @@ fn a_package_that_stays_itself_is_not_one_to_wait_for() -> Result<()> {
     let stores = f.lock()?;
     let store = &stores.managed[0];
     let text = warning(store, &f.client, &store.preview(&f.client, 1)?)?;
-    let expected = format!("{} still needs it. If no tool uses that", name(&user));
+    let expected = format!(
+        "{} still needs it. If no tool or damaged package uses that",
+        name(&user)
+    );
     assert!(text.contains(&expected), "{text}");
     Ok(())
 }
@@ -830,7 +833,13 @@ fn a_package_only_a_newer_version_can_check_is_kept() -> Result<()> {
     // It may be fine, so nothing says to take it away without a condition.
     let update = "    if a newer mise installed it, update this mise and leave the package. If not";
     assert!(text.contains(update), "{text}");
-    assert!(!text.contains("\n    this older store"), "{text}");
+    let otherwise = |advice| format!("If not, it is damaged: {advice}");
+    let leave = otherwise("leave it, as this older store can't set it aside");
+    assert!(text.contains(&leave), "{text}");
+    store.registry.enable_links()?;
+    let text = warning(store, &f.client, &found)?;
+    let repair = otherwise("run `mise nix store repair ");
+    assert!(text.contains(&repair), "{text}");
     // Lets the fixture remove it.
     fs::set_permissions(&tree, fs::Permissions::from_mode(0o755))?;
     Ok(())
