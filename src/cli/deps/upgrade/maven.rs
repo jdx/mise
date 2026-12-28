@@ -850,6 +850,22 @@ mod tests {
     }
 
     #[test]
+    fn a_property_in_the_address_of_a_repository_stays() {
+        let of = |url: &str| {
+            let repo = format!(
+                "<repositories><repository><id>r</id><url>https://a.example/{url}</url></repository></repositories>"
+            );
+            let uses = dependency("a:x", "${v}");
+            pom(
+                "app",
+                &format!("<properties><v>1.0</v></properties>{repo}{uses}"),
+            )
+        };
+        assert_eq!(pins(&[("pom.xml", of("m2"))]).len(), 1);
+        assert_eq!(pins(&[("pom.xml", of("m2/${v}"))]), []);
+    }
+
+    #[test]
     fn a_property_that_the_config_sets_has_that_value() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".mvn")).unwrap();

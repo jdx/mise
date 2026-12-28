@@ -277,6 +277,15 @@ impl Pom {
         for (name, value) in given {
             addresses.insert(name.clone(), [value.clone()].into());
         }
+        // Another address can have other versions.
+        let lists = ["repositories", "pluginRepositories"];
+        let lists = root
+            .descendants()
+            .filter(|node| lists.contains(&node.tag_name().name()));
+        let urls = lists.flat_map(|list| list.descendants());
+        for url in urls.filter(|node| node.tag_name().name() == "url") {
+            pom.parts.extend(properties_in(&xml::inner(url)));
+        }
         // An edit of those would change nothing.
         pom.parts.extend(given.keys().cloned());
         let expanded = |url: &str| {
