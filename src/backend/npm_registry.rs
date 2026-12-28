@@ -21,6 +21,7 @@ use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
 use eyre::Result;
 use itertools::Itertools;
+use serde::Deserialize;
 use url::Url;
 
 use crate::backend::VersionInfo;
@@ -194,12 +195,143 @@ pub async fn public_names(
     root: &Path,
     names: BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    let context = context_in(process_env_with(env.clone(), removed), root).await?;
-    let names = names
-        .into_iter()
-        .filter(|name| context.config.is_public_npmjs(name))
-        .collect();
+    let names = names_from_public_registry(env, removed, root, names).await?;
     Ok(visible_names(PUBLIC_REGISTRY, names).await)
+}
+
+/// The packages among `names` that the project at `root` gets from the public
+/// registry, as its npm, Yarn and Bun settings in this environment say. Those
+/// on it that only some can see are among them.
+pub async fn names_from_public_registry(
+    env: &BTreeMap<String, String>,
+    removed: &BTreeSet<String>,
+    root: &Path,
+    names: BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let env = process_env_with(env.clone(), removed);
+    let others = OtherRegistries::load(root, &env);
+    let context = context_in(env, root).await?;
+    Ok(names
+        .into_iter()
+        .filter(|name| context.config.is_public_npmjs(name) && !others.may_have(name))
+        .collect())
+}
+
+/// What Yarn and Bun are told to get from another registry than the public one
+/// in settings of their own, which npm does not read. Their lockfiles do not
+/// always say where a package is from. A setting that is overridden elsewhere
+/// counts too: this only decides whose names stay private.
+#[derive(Debug, Default)]
+struct OtherRegistries {
+    everything: bool,
+    /// Without the `@`.
+    scopes: BTreeSet<String>,
+}
+
+impl OtherRegistries {
+    fn load(root: &Path, env: &[(String, String)]) -> Self {
+        let mut found = Self::default();
+        for (name, value) in env {
+            if matches!(
+                name.as_str(),
+                "YARN_NPM_REGISTRY_SERVER" | "BUN_CONFIG_REGISTRY"
+            ) {
+                found.add(None, Some(value));
+            }
+        }
+        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let home: &Path = &crate::dirs::HOME;
+        // Yarn reads the file of each directory above, too.
+        for dir in root.ancestors().chain([home]) {
+            found.add_file(&dir.join(".yarnrc.yml"), Self::add_yarn);
+        }
+        for path in [root.join("bunfig.toml"), home.join(".bunfig.toml")] {
+            found.add_file(&path, Self::add_bun);
+        }
+        found
+    }
+
+    fn add_file(&mut self, path: &Path, add: fn(&mut Self, &str) -> Result<()>) {
+        if !path.is_file() {
+            return;
+        }
+        let added = crate::file::read_to_string(path).and_then(|text| add(self, &text));
+        if let Err(err) = added {
+            debug!(
+                "could not read {}, so its packages may be private: {err:#}",
+                path.display()
+            );
+            self.everything = true;
+        }
+    }
+
+    fn add_yarn(&mut self, text: &str) -> Result<()> {
+        #[derive(Default, Deserialize)]
+        #[serde(rename_all = "camelCase", default)]
+        struct Yarn {
+            npm_registry_server: Option<String>,
+            npm_scopes: BTreeMap<String, Yarn>,
+        }
+        let yarn: Option<Yarn> = mise_util::yaml::from_str(text)?;
+        let yarn = yarn.unwrap_or_default();
+        self.add(None, yarn.npm_registry_server.as_deref());
+        for (scope, yarn) in &yarn.npm_scopes {
+            self.add(Some(scope), yarn.npm_registry_server.as_deref());
+        }
+        Ok(())
+    }
+
+    fn add_bun(&mut self, text: &str) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Registry {
+            Address(String),
+            Table { url: Option<String> },
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Install {
+            registry: Option<Registry>,
+            scopes: BTreeMap<String, Registry>,
+        }
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Bun {
+            install: Install,
+        }
+        let url = |registry: &Registry| match registry {
+            Registry::Address(url) => Some(url.clone()),
+            Registry::Table { url } => url.clone(),
+        };
+        let Bun { install } = toml::from_str(text)?;
+        self.add(None, install.registry.as_ref().and_then(url).as_deref());
+        for (scope, registry) in &install.scopes {
+            self.add(Some(scope), url(registry).as_deref());
+        }
+        Ok(())
+    }
+
+    /// Notes the `registry` of a scope, or of every package.
+    fn add(&mut self, scope: Option<&str>, registry: Option<&str>) {
+        let is_public = |registry: &str| {
+            is_public_registry(registry)
+                || registry.trim_end_matches('/') == "https://registry.yarnpkg.com"
+        };
+        if registry.is_none_or(is_public) {
+            return;
+        }
+        match scope {
+            Some(scope) => {
+                self.scopes.insert(scope.trim_start_matches('@').into());
+            }
+            None => self.everything = true,
+        }
+    }
+
+    fn may_have(&self, name: &str) -> bool {
+        let scope = name.strip_prefix('@').and_then(|name| name.split_once('/'));
+        self.everything || scope.is_some_and(|(scope, _)| self.scopes.contains(scope))
+    }
 }
 
 const PUBLIC_REGISTRY: &str = "https://registry.npmjs.org";
@@ -436,7 +568,68 @@ pub(crate) async fn download_tarball(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_listed_registry, sort_versions, visible_names};
+    use super::*;
+
+    #[tokio::test]
+    async fn only_packages_from_the_public_registry_are_named() {
+        // The packages of a project with one file, in an environment, that may
+        // be named.
+        async fn public(file: &str, text: &str, env: &[(&str, &str)]) -> String {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join(file), text).unwrap();
+            let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            let names = ["@acme/a", "@other/b", "c"].map(String::from).into();
+            names_from_public_registry(&env.collect(), &BTreeSet::new(), root.path(), names)
+                .await
+                .unwrap()
+                .into_iter()
+                .join(" ")
+        }
+        const ALL: &str = "@acme/a @other/b c";
+        assert_eq!(public("README.md", "", &[]).await, ALL);
+        // `[env]` is not in the process environment.
+        for name in [
+            "NPM_CONFIG_REGISTRY",
+            "YARN_NPM_REGISTRY_SERVER",
+            "BUN_CONFIG_REGISTRY",
+        ] {
+            let env = [(name, "https://npm.example/")];
+            assert_eq!(public("README.md", "", &env).await, "", "{name}");
+        }
+        for (file, text, expected) in [
+            (
+                ".npmrc",
+                "@acme:registry=https://npm.example/\n",
+                "@other/b c",
+            ),
+            (
+                ".yarnrc.yml",
+                "npmScopes:\n  acme:\n    npmRegistryServer: https://npm.example\n  other:\n    npmAlwaysAuth: true\n",
+                "@other/b c",
+            ),
+            (".yarnrc.yml", "npmRegistryServer: \"${REGISTRY}\"\n", ""),
+            (
+                ".yarnrc.yml",
+                "nodeLinker: node-modules\nnpmRegistryServer: https://registry.yarnpkg.com\n",
+                ALL,
+            ),
+            (".yarnrc.yml", "", ALL),
+            (".yarnrc.yml", "npmScopes: [", ""),
+            (
+                "bunfig.toml",
+                "[install.scopes]\nacme = { url = \"https://npm.example/\", token = \"t\" }\n\"@other\" = \"https://npm.example/\"\n",
+                "c",
+            ),
+            (
+                "bunfig.toml",
+                "[install]\nregistry = \"https://npm.example/\"\n",
+                "",
+            ),
+            ("bunfig.toml", "[test]\ncoverage = true\n", ALL),
+        ] {
+            assert_eq!(public(file, text, &[]).await, expected, "{file}: {text}");
+        }
+    }
 
     #[tokio::test]
     async fn a_package_with_a_scope_has_to_be_visible_to_anyone() {

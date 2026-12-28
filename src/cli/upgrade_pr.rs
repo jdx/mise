@@ -1812,7 +1812,8 @@ where
             .filter_map(|lock| lock.dependency_names().ok())
             .flatten()
             .collect();
-        let items = notes::items(repo, &tools, &changes, &lock_changes, &direct, &git.root);
+        let public = Box::pin(notes::public_npm(&git.root, &lock_changes)).await;
+        let items = notes::items(repo, &tools, &changes, &lock_changes, &direct, &public);
         Box::pin(notes::publish(repo, &pull, &commit, items)).await;
     }
     Ok(Some(pull))

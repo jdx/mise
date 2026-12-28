@@ -350,8 +350,9 @@ The notes come from GitHub releases in public repositories:
   releases of the new versions. A section says when the old version is not among
   the repository's latest 100 releases, because some in between may be missing
   then.
-- Packages that your `.npmrc` takes from another npm registry are not looked up,
-  so their names are not sent to the public one.
+- npm packages from another registry are not looked up, so their names are not
+  sent to the public one. mise reads the registry from `.npmrc`, `.yarnrc.yml`,
+  `bunfig.toml`, and the environment, including `[env]`.
 - Images, changelog files, and releases on GitLab or other servers are not read.
 - mise looks up at most 50 updates for each pull request, the ones your project
   names first. Notes that do not fit in the comment are shortened and link to
@@ -365,8 +366,18 @@ to the issues they point to.
 
 If mise cannot read some notes, for example because of a rate limit, the pull
 request opens without them. Notes that an earlier run found for the same
-versions stay in the comment, and the next run looks again. To turn release
-notes off:
+versions stay in the comment, and the next run looks again. It does not while
+the branch has [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request)
+and nothing newer to update to, because mise then leaves the pull request as it
+is.
+
+For a pull request on GitHub Enterprise, notes from github.com are read with the
+token mise has for github.com. `GITHUB_TOKEN` and the other general variables
+count for both servers. To keep the Enterprise token off github.com, set it as
+[`MISE_GITHUB_ENTERPRISE_TOKEN`](/dev-tools/github-tokens.html#github-enterprise)
+instead.
+
+To turn release notes off:
 
 ```toml [mise.toml]
 [upgrade_prs]

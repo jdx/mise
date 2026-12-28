@@ -80,7 +80,7 @@ pub(crate) mod npm_provenance;
 pub(crate) mod npm_registry;
 pub use go::private_modules as go_private_modules;
 pub use npm_registry::project_versions as npm_package_versions;
-pub use npm_registry::public_names as public_npm_names;
+pub use npm_registry::{names_from_public_registry, public_names as public_npm_names};
 mod option_spec;
 pub(crate) mod options;
 pub mod packslip;

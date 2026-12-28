@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use aube_registry::config::NpmConfig;
 use eyre::{Result, eyre};
 use futures_util::StreamExt;
 use indexmap::IndexMap;
@@ -27,6 +26,7 @@ use super::deps_upgrade::{self, PlannedChange};
 use super::links::Source;
 use super::lock_changes::LockChange;
 use super::{BODY_LIMIT, GithubRepo, PullRequest, ToolChange};
+use crate::backend::names_from_public_registry;
 
 mod html;
 
@@ -68,29 +68,49 @@ enum Origin {
     Registry(Source),
 }
 
+/// The npm packages in `changes`, by lockfile, that the project at `root` gets
+/// from the public registry. A lockfile does not always say which registry a
+/// package is from, and the name of one from another is not for the public one
+/// to know. None when that cannot be told.
+pub(super) async fn public_npm(root: &Path, changes: &[LockChange]) -> BTreeSet<(PathBuf, String)> {
+    let npm = changes
+        .iter()
+        .filter(|change| change.source() == Some(Source::Npm))
+        .map(|change| (change.path(), change.name().to_string()))
+        .into_group_map();
+    if npm.is_empty() {
+        return BTreeSet::new();
+    }
+    let public = async {
+        // `[env]` can choose the registry.
+        let (env, removed) = deps_upgrade::group::planning_env().await?;
+        let mut public = BTreeSet::new();
+        for (path, names) in npm {
+            let path = path.to_path_buf();
+            let dir = path.parent().map_or(root.into(), |dir| root.join(dir));
+            let names = names.into_iter().collect();
+            let names = names_from_public_registry(&env, &removed, &dir, names).await?;
+            public.extend(names.into_iter().map(|name| (path.clone(), name)));
+        }
+        Ok::<_, eyre::Report>(public)
+    };
+    public.await.unwrap_or_else(|err| {
+        debug!("could not tell which npm packages are from the public registry: {err:#}");
+        BTreeSet::new()
+    })
+}
+
 /// What a pull request updates, the tools and what the project itself names
-/// first. `direct` are the packages its manifests require.
+/// first. `direct` are the packages its manifests require, and `public` what
+/// [`public_npm`] found.
 pub(super) fn items(
     own: &GithubRepo,
     tools: &[ToolChange],
     changes: &[PlannedChange],
     lock_changes: &[LockChange],
     direct: &BTreeSet<String>,
-    root: &Path,
+    public: &BTreeSet<(PathBuf, String)>,
 ) -> Vec<Item> {
-    // A lockfile does not always say which registry a package is from. The name
-    // of one from a private registry is not for the public one to know.
-    let mut configs: BTreeMap<PathBuf, NpmConfig> = BTreeMap::new();
-    let mut is_public = |change: &LockChange| {
-        let dir = change
-            .path()
-            .parent()
-            .map_or(root.into(), |dir| root.join(dir));
-        configs
-            .entry(dir.clone())
-            .or_insert_with(|| NpmConfig::load(&dir))
-            .is_public_npmjs(change.name())
-    };
     let tools = tools.iter().filter_map(|tool| {
         let releases = tool
             .release_urls
@@ -130,7 +150,8 @@ pub(super) fn items(
             // Only a name and version that are safe in an address have a page.
             change.page(change.to().first()?)?;
             let source = change.source()?;
-            if source == Source::Npm && !is_public(change) {
+            let id = || (change.path().to_path_buf(), change.name().to_string());
+            if source == Source::Npm && !public.contains(&id()) {
                 return None;
             }
             Some(Item {
@@ -1213,12 +1234,7 @@ mod tests {
             release: Some("https://github.com/actions/cache/releases/tag/v5.0.0".into()),
         };
         // Its own registry's packages are not looked up in the public one.
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join(".npmrc"),
-            "registry=https://registry.npmjs.org/\n@acme:registry=https://npm.example/\n",
-        )
-        .unwrap();
+        let public = ["a", "b"].map(|name| ("pnpm-lock.yaml".into(), name.to_string()));
         assert_eq!(locked.len(), 4);
         let found = items(
             &own,
@@ -1233,7 +1249,7 @@ mod tests {
             &[action("a.yml"), action("b.yml")],
             &locked,
             &BTreeSet::from(["b".to_string()]),
-            root.path(),
+            &public.into(),
         );
         let names = found.iter().map(|item| item.name.as_str()).collect_vec();
         assert_eq!(names, ["node", "actions/cache", "b", "a"]);
