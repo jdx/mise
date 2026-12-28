@@ -323,6 +323,10 @@ fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
         )
         .unwrap()
     });
+    // Arguments that are computed can have a file in them.
+    static COMPUTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)(?:^|[^\w:.@$])ruby[\s(](?:[^;\n,]*,\s*)*[\s({*\\]*\*\s*[\w(@$:]").unwrap()
+    });
     let mut strings = vec![];
     let mut code = String::new();
     for line in ruby_lines(&std::fs::read_to_string(path)?) {
@@ -350,6 +354,12 @@ fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
         }
         code.push_str(&read);
         code.push('\n');
+    }
+    if COMPUTED.is_match(&code) {
+        bail!(
+            "expected ruby without computed arguments in {}",
+            path.display()
+        );
     }
     let mut files = vec![];
     for found in RUBY.captures_iter(&code) {
@@ -833,6 +843,11 @@ ruby file: name"##,
             "a = %q-\n__END__\n-\nruby file: name",
             "a = <<'A'\n__END__\nA\nruby file: name",
             "ruby(\n  file: File.join('a', 'b')\n)",
+            "opts = {file: 'version.txt'}\nruby(**opts)",
+            "ruby '3.4', **opts",
+            "ruby(\n  '3.4',\n  **opts\n)",
+            "ruby(*args)",
+            "ruby(**{engine: 'ruby', **opts})",
         ] {
             assert!(read(text).is_err(), "{text}");
         }
