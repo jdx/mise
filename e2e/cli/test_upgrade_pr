@@ -748,6 +748,7 @@ echo '{"name":"local","version":"1.0.0"}' >packages/local/package.json
 git add -f packages/local linked
 git commit -qm "track workspace member"
 assert_fail_contains "BUNDLE_APP_CONFIG=other mise upgrade --deps --pr" "unset BUNDLE_APP_CONFIG"
+assert_fail_contains "BUNDLE_APP_CONFIG= mise upgrade --deps --pr" "unset BUNDLE_APP_CONFIG"
 assert_fail_contains "mise upgrade --deps --pr --pr-verify edits-member" "packages/local/pyproject.toml"
 assert_empty "git status --porcelain"
 assert_contains "mise upgrade --bump --deps --pr" "https://github.example/acme/app/pull/2"
