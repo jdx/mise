@@ -6,7 +6,7 @@
 //! last run of a group found, which a run of other groups has to keep, so the
 //! issue holds it as JSON in a hidden line and the text is written from that.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use eyre::{Result, bail};
@@ -30,6 +30,9 @@ const STATE_END: &str = " -->";
 pub(in crate::cli) struct Waiting {
     pub name: String,
     pub version: String,
+    /// Whose package it is, since two providers can have one of the same name.
+    /// None for a tool of mise's.
+    pub provider: Option<String>,
 }
 
 /// What the last run of a group found.
@@ -42,10 +45,16 @@ pub(in crate::cli) struct Status {
     /// The pull requests someone closed that keep another from being opened.
     pub closed: Vec<u64>,
     pub failed: bool,
-    /// Someone else pushed to a branch of the group, so the run skipped it.
+    /// A branch of the group has commits of someone else or of another group,
+    /// so the run skipped it.
     pub left_alone: bool,
-    /// The run could not find out all that waits.
-    pub unchecked: bool,
+    /// The run skipped a branch it had updates for, and with it the look for
+    /// which tools wait and what is closed.
+    pub skipped: bool,
+    /// The providers for which the run could not find out what waits.
+    pub unchecked: BTreeSet<String>,
+    /// The run for the group did not say what it found.
+    pub unknown: bool,
     /// The group had open pull requests after its last run. When they are gone,
     /// only the next run can say whether their updates landed.
     pub had_open: bool,
@@ -54,20 +63,30 @@ pub(in crate::cli) struct Status {
 }
 
 impl Status {
-    /// Keeps what `before` found, unless this run saw everything: one that
-    /// failed, or skipped a branch or a check, did not.
+    /// Keeps what `before` found and this run did not look at.
     fn keep(&mut self, before: &Status) {
-        if !self.failed && !self.left_alone && !self.unchecked {
-            return;
+        let nothing = self.failed || self.unknown;
+        let kept = before.waiting.iter().filter(|old| {
+            let missed = match &old.provider {
+                Some(provider) => self.unchecked.contains(provider),
+                None => self.skipped,
+            };
+            let found = |new: &Waiting| new.provider == old.provider && new.name == old.name;
+            (nothing || missed) && !self.waiting.iter().any(found)
+        });
+        let kept = kept.cloned().collect_vec();
+        self.wait(kept);
+        if nothing || self.skipped || !self.unchecked.is_empty() {
+            // The ones without a name may be among those this run named.
+            let known = before.waiting.len() + before.more_waiting;
+            let more = known.saturating_sub(self.waiting.len());
+            self.more_waiting = self.more_waiting.max(more.min(before.more_waiting));
         }
-        let known = |waiting: &Waiting| self.waiting.iter().any(|w| w.name == waiting.name);
-        let waiting = before.waiting.iter().filter(|w| !known(w)).cloned();
-        let waiting = waiting.collect_vec();
-        self.waiting.extend(waiting);
-        self.more_waiting = self.more_waiting.max(before.more_waiting);
-        self.closed.extend(&before.closed);
-        self.closed.sort_unstable();
-        self.closed.dedup();
+        if nothing || self.skipped {
+            self.closed.extend(&before.closed);
+            self.closed.sort_unstable();
+            self.closed.dedup();
+        }
     }
 
     fn waits(&self) -> bool {
@@ -105,6 +124,7 @@ pub(in crate::cli) fn note_held(name: &str, version: &str) {
         held.push(Waiting {
             name: name.into(),
             version: version.into(),
+            provider: None,
         });
     }
 }
@@ -245,10 +265,10 @@ fn render(
         }
         if status.left_alone {
             body.push_str(
-                "- A branch has commits mise did not make, so the last run left it alone.\n",
+                "- A branch has commits that this group did not make, so the last run left it alone.\n",
             );
         }
-        if status.unchecked {
+        if status.unknown || !status.unchecked.is_empty() {
             body.push_str(
                 "- The last run could not check everything that waits for its release age.\n",
             );
@@ -274,7 +294,8 @@ fn render(
         if open.is_empty()
             && !status.failed
             && !status.left_alone
-            && !status.unchecked
+            && !status.unknown
+            && status.unchecked.is_empty()
             && !status.waits()
             && status.closed.is_empty()
         {
@@ -322,6 +343,7 @@ mod tests {
             waiting: vec![Waiting {
                 name: name.into(),
                 version: version.into(),
+                provider: Some("npm".into()),
             }],
             ..Default::default()
         }
@@ -349,40 +371,68 @@ mod tests {
     }
 
     #[test]
-    fn a_run_that_did_not_finish_forgets_nothing() {
-        let groups = names(&["tools"]);
+    fn a_run_forgets_only_what_it_looked_at() {
+        let groups = names(&["all"]);
         let open = BTreeMap::new();
+        let wait = |name: &str, version: &str, provider: &str| Waiting {
+            name: name.into(),
+            version: version.into(),
+            provider: (provider != "tool").then(|| provider.into()),
+        };
+        // A tool and packages with one name.
         let before = Status {
+            waiting: vec![
+                wait("buf", "1.1", "tool"),
+                wait("buf", "2.1", "npm"),
+                wait("buf", "3.1", "uv"),
+            ],
             closed: vec![4],
-            ..waiting("node", "26.0.0")
+            ..Default::default()
         };
-        let before = write("", &groups, &open, [("tools".into(), before)].into()).unwrap();
+        let before = write("", &groups, &open, [("all".into(), before)].into()).unwrap();
         let after = |status: Status| {
-            let body = write(&before, &groups, &open, [("tools".into(), status)].into());
-            section(&body.unwrap(), "tools").to_string()
+            let body = write(&before, &groups, &open, [("all".into(), status)].into());
+            section(&body.unwrap(), "all").to_string()
         };
-        let left_alone = after(Status {
+        let skipped = after(Status {
             left_alone: true,
+            skipped: true,
+            waiting: vec![wait("buf", "2.2", "npm")],
             closed: vec![6],
-            ..waiting("go", "1.30.0")
-        });
-        assert_eq!(
-            left_alone,
-            "- A branch has commits mise did not make, so the last run left it alone.\n\
-            - Waiting for the minimum release age: `go` `1.30.0`, `node` `26.0.0`\n\
-            - Closed, so not opened again until a newer version: #4, #6. Reopen one to take its updates."
-        );
-        let failed = after(Status {
-            failed: true,
-            ..waiting("node", "26.1.0")
-        });
-        assert!(failed.contains("age: `node` `26.1.0`\n"));
-        assert!(failed.contains("#4."));
-        let unchecked = after(Status {
-            unchecked: true,
             ..Default::default()
         });
-        assert!(unchecked.contains("age: `node` `26.0.0`\n"));
+        assert_eq!(
+            skipped,
+            "- A branch has commits that this group did not make, so the last run left it alone.\n\
+            - Waiting for the minimum release age: `buf` `2.2`, `buf` `1.1`\n\
+            - Closed, so not opened again until a newer version: #4, #6. Reopen one to take its updates."
+        );
+        let unchecked = after(Status {
+            unchecked: ["uv".to_string()].into(),
+            waiting: vec![wait("buf", "2.2", "npm")],
+            ..Default::default()
+        });
+        assert!(unchecked.ends_with("age: `buf` `2.2`, `buf` `3.1`"));
+        for status in [
+            Status {
+                failed: true,
+                ..Default::default()
+            },
+            Status {
+                unknown: true,
+                ..Default::default()
+            },
+        ] {
+            let after = after(status);
+            assert!(after.contains("age: `buf` `1.1`, `buf` `2.1`, `buf` `3.1`\n"));
+            assert!(after.contains("#4."));
+        }
+        // An old branch that only waits to be removed hides nothing.
+        let stale = after(Status {
+            left_alone: true,
+            ..Default::default()
+        });
+        assert!(!stale.contains("buf") && !stale.contains("#4"));
         assert_eq!(after(Status::default()), "Up to date.");
     }
 
@@ -405,6 +455,31 @@ mod tests {
             "<!-- mise dashboard for release%2F1 -->"
         );
         assert_eq!(marker("a-->b").matches("-->").count(), 1);
+    }
+
+    #[test]
+    fn repeating_a_failed_run_counts_nothing_twice() {
+        let groups = names(&["all"]);
+        let open = BTreeMap::new();
+        let status = |count: usize| Status {
+            failed: true,
+            waiting: (0..count)
+                .flat_map(|i| waiting(&format!("p{i}"), "1.0").waiting)
+                .collect(),
+            ..Default::default()
+        };
+        let mut body = String::new();
+        // The last one stopped before it found any.
+        for count in [150, 150, 150, 0] {
+            body = write(
+                &body,
+                &groups,
+                &open,
+                [("all".into(), status(count))].into(),
+            )
+            .unwrap();
+            assert!(section(&body, "all").contains(", 50 more"), "{body}");
+        }
     }
 
     #[test]
@@ -495,6 +570,7 @@ mod tests {
                 .map(|i| Waiting {
                     name: format!("package-{i}"),
                     version: "1.0.0".into(),
+                    provider: Some("npm".into()),
                 })
                 .collect(),
             ..Default::default()

@@ -358,12 +358,21 @@ git clone -q "$REMOTE" ../fixup
 )
 mise upgrade --pr --group tools
 assert "row 4 tools" '- Open: #2
-- A branch has commits mise did not make, so the last run left it alone.
+- A branch has commits that this group did not make, so the last run left it alone.
 - Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
 
-# Without access to issues the updates still go through.
+# Without access to issues the updates still go through: here one that is newer
+# than the closed one.
+for script in plan.sh apply.sh; do
+  sed 's/2\.0/3.0/' "$script" >"$script.new"
+  mv "$script.new" "$script"
+done
+git commit -qam "a newer ecto"
+git push -q "$REMOTE" HEAD:main
 touch "$API_LOG.refuse"
-assert_contains "mise upgrade --pr --group tools 2>&1" "could not update the dependency dashboard, which needs a token with write access to Issues"
+assert_contains "mise upgrade --pr --group mix 2>&1" "could not update the dependency dashboard, which needs a token with write access to Issues"
+assert "curl -fsS http://127.0.0.1:$HTTP_PORT/item/6 | jq -r .state" "open"
+assert_contains "git -C $REMOTE show mise/upgrade-mix:mix.exs" "ecto 3.0"
 rm "$API_LOG.refuse"
 
 # It is off unless the project asks for it.

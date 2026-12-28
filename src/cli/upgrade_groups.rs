@@ -1367,6 +1367,7 @@ async fn run_group(
             Ok(Outcome::LeftAlone) => {
                 left_alone = true;
                 status.left_alone = true;
+                status.skipped = true;
             }
             Err(err) => {
                 error!("{job_branch}: {err:#}");
@@ -1401,12 +1402,13 @@ async fn run_group(
         // went to another group, or that has nothing left to update stays open
         // until it lands, even next to another update of the same package.
         let retire = retire && !published.is_empty();
-        if let Err(err) = publish(ctx, name, group, job, true, retire, published.clone())
-            .await
-            .map(drop)
-        {
-            error!("{stale}: {err:#}");
-            failed.push(stale);
+        match publish(ctx, name, group, job, true, retire, published.clone()).await {
+            Ok(Outcome::LeftAlone) => status.left_alone = true,
+            Ok(_) => {}
+            Err(err) => {
+                error!("{stale}: {err:#}");
+                failed.push(stale);
+            }
         }
     }
     if !failed.is_empty() {
@@ -1469,7 +1471,9 @@ async fn plan_group(
             req.breaking = None;
             match waiting(req, &plan.packages).await {
                 Some(waiting) => status.wait(waiting),
-                None => status.unchecked = true,
+                None => {
+                    status.unchecked.insert(provider.clone());
+                }
             }
         }
         let Split { separate, together } = split_breaking(branch, group.breaking, &plan.packages);
@@ -1571,6 +1575,7 @@ async fn waiting(mut req: Request, planned: &[Package]) -> Option<Vec<Waiting>> 
             Some(Waiting {
                 name: package.name,
                 version: to,
+                provider: Some(req.provider.clone()),
             })
         })
         .collect();
@@ -1901,7 +1906,7 @@ fn run_child(
                 .and_then(|report| std::fs::read_to_string(report).ok())
                 .and_then(|text| serde_json::from_str(&text).ok());
             *status = found.unwrap_or_else(|| Status {
-                unchecked: true,
+                unknown: true,
                 ..Default::default()
             });
         }
