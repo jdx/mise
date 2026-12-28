@@ -131,6 +131,13 @@ pub(crate) fn record_install_failure() {
     INSTALL_FAILED.store(true, Ordering::Relaxed);
 }
 
+/// Lets later installs update lockfiles again, once the files that a failed one
+/// left behind are back as they were.
+pub(super) fn forget_install_failure() {
+    INSTALL_FAILED.store(false, Ordering::Relaxed);
+    *INSTALL_FAILURE_DETAIL.lock().unwrap() = None;
+}
+
 pub(crate) fn ensure_install_succeeded() -> Result<()> {
     if INSTALL_FAILED.load(Ordering::Relaxed) {
         if let Some(detail) = INSTALL_FAILURE_DETAIL.lock().unwrap().as_ref() {

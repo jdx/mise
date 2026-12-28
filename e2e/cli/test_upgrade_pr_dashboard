@@ -440,10 +440,20 @@ assert_contains "curl -fsS http://127.0.0.1:$HTTP_PORT/item/$new | jq -r .body" 
 # its other tools and does not fail, and the next run tries again. The default
 # lockfile mode refuses such a release, so this leaves the harness's merge mode.
 case "$(uname -s)" in
-  Darwin) other=linux-x64 ;;
-  *) other=macos-arm64 ;;
+  Darwin) host=macos other=linux ;;
+  *) host=linux other=macos ;;
 esac
-echo "$other" >"$API_LOG.lost"
+case "$(uname -m)" in
+  arm64 | aarch64) host+=-arm64 other+=-x64 ;;
+  *) host+=-x64 other+=-arm64 ;;
+esac
+# The version that the lockfile of the pull request has of tool $1.
+locked() {
+  git -C "$REMOTE" show mise/upgrade-held:held/mise.lock |
+    awk -v name="[[tools.\"github:acme/$1\"]]" '/^\[\[/ {on = ($0 == name)} on && /^version = / {print $3}'
+}
+export REMOTE
+export -f locked
 cat >partial.toml <<EOF
 [tools]
 "github:acme/partial" = { version = "1.0.0", api_url = "http://127.0.0.1:$HTTP_PORT/api/v3" }
@@ -460,25 +470,32 @@ bump = true
 EOF
 mise trust -q held
 (cd held && mise install && mise lock)
-assert_contains "cat held/mise.lock" "$other"
+assert_contains "cat held/mise.lock" "platforms.$host\""
+assert_contains "cat held/mise.lock" "platforms.$other\""
 git add -A
 git commit -qm "a tool whose next release lacks a build"
 git push -q "$REMOTE" HEAD:main
-out=$(MISE_LOCKFILE_MODE=generate mise upgrade --pr --group held 2>&1) || fail "the group failed: $out"
-[[ $out == *"upgrade group held leaves github:acme/partial as it is: 1.1.0 has no build for $other, which the lockfile has"* ]] ||
-  fail "no warning: $out"
-assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/tool" = { version = "1.1.0"'
-assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/partial" = { version = "1.0.0"'
-assert "git -C $REMOTE show mise/upgrade-held:held/mise.lock | grep '^version = ' | sort" 'version = "1.0.0"
-version = "1.1.0"'
-assert "git status --porcelain" ""
-assert_contains "row $new held" "- Waiting for a build for \`$other\`: \`github:acme/partial\` \`1.1.0\`"
-assert_not_contains "row $new held" "failed"
+# Without a build for this platform the install fails, and without one for another
+# platform only the lockfile shows it.
+for lost in "$host" "$other"; do
+  echo "$lost" >"$API_LOG.lost"
+  out=$(MISE_LOCKFILE_MODE=generate mise upgrade --pr --group held 2>&1) || fail "the group failed: $out"
+  [[ $out == *"upgrade group held leaves github:acme/partial as it is: mise found no build of 1.1.0 for $lost, which the lockfile has"* ]] ||
+    fail "no warning: $out"
+  assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/tool" = { version = "1.1.0"'
+  assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/partial" = { version = "1.0.0"'
+  assert "locked tool" '"1.1.0"'
+  assert "locked partial" '"1.0.0"'
+  assert "git status --porcelain" ""
+  assert_contains "row $new held" "- Waiting for a build for \`$lost\`: \`github:acme/partial\` \`1.1.0\`"
+  assert_not_contains "row $new held" "failed"
+done
 
 # Once the build is there, so is the update.
 rm "$API_LOG.lost"
 MISE_LOCKFILE_MODE=generate mise upgrade --pr --group held
 assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/partial" = { version = "1.1.0"'
+assert "locked partial" '"1.1.0"'
 assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.lock" "$other"
 assert_not_contains "row $new held" "Waiting for a build"
 

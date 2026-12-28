@@ -2348,7 +2348,7 @@ async fn publish_job(
         }
         for tool in &held {
             warn!(
-                "upgrade group {name} leaves {} as it is: {} has no build for {}, which the lockfile has",
+                "upgrade group {name} leaves {} as it is: mise found no build of {} for {}, which the lockfile has",
                 tool.short,
                 tool.version,
                 tool.platforms.iter().join(", ")

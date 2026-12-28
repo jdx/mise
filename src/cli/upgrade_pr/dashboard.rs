@@ -318,9 +318,6 @@ fn render(
                 }
             }
             let more = status.more_waiting + status.waiting.len().saturating_sub(limit);
-            if more > 0 {
-                young.push(format!("{more} more"));
-            }
             if !young.is_empty() {
                 body.push_str(&format!(
                     "- Waiting for the minimum release age: {}\n",
@@ -333,6 +330,10 @@ fn render(
                     platforms.iter().map(|platform| code(platform)).join(", "),
                     releases.join(", ")
                 ));
+            }
+            // They can wait for either.
+            if more > 0 {
+                body.push_str(&format!("- Also waiting: {more} more\n"));
             }
         }
         if !status.closed.is_empty() {
@@ -533,7 +534,10 @@ mod tests {
                 [("all".into(), status(count))].into(),
             )
             .unwrap();
-            assert!(section(&body, "all").contains(", 50 more"), "{body}");
+            assert!(
+                section(&body, "all").contains("- Also waiting: 50 more"),
+                "{body}"
+            );
         }
     }
 
@@ -548,7 +552,7 @@ mod tests {
             reference: &|number| format!("#{number}"),
         };
         let short = render("main", &groups, &open, &found, 0, &places).unwrap();
-        let expected = "- Waiting for the minimum release age: 1 more";
+        let expected = "- Also waiting: 1 more";
         assert_eq!(section(&short, "tools"), expected);
         let next = write(&short, &groups, &open, Statuses::new()).unwrap();
         assert_eq!(section(&next, "tools"), expected);
