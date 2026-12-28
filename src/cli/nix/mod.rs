@@ -90,7 +90,7 @@ pub(crate) fn usage_hint(
         }
     }
     match err {
-        usage_rs::Error::MissingRequired { .. } if commands == ["nix", "develop"] => Some(
+        usage_rs::Error::MissingRequired { .. } if commands == ["nix", "dev"] => Some(
             "To run one command in the development shell: mise nix develop -- COMMAND\n\
              To open a shell with it: mise exec --flake -- bash",
         ),
