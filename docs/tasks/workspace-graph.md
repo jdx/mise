@@ -654,8 +654,8 @@ to. Define the task in the project's own `mise.toml`: in the root config, a task
 
 A task whose project has no upstream projects drops its `^` entries, so a task
 template or root task default can use them for every project. If nothing is left
-in `sources`, the task runs every time. A change in which projects are upstream
-also makes the task run.
+in `sources`, the task runs every time. When a project joins or leaves the upstream
+projects, the task runs if a `^` entry selects a file in it, and is skipped otherwise.
 
 `^` works in the `sources` of tasks, task templates and root task defaults. It
 does not work in `task_config.global_inputs` or `task_config.input_groups`. It

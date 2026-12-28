@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+
+# `hook-env --env-only --session-dir` is for programs that run each command in a new
+# shell: it prints its last result again while nothing that result depends on changed.
+# The template in PROBE leaves a line in a log each time mise resolves [env], which
+# tells a full run from a replay.
+log="$PWD/log"
+dir=project
+sessions="$PWD/sessions"
+mkdir -p project/sub
+cat >project/mise.toml <<EOT
+[env]
+PROBE = "{{ exec(command='echo run >>$log; echo one') }}"
+
+[shell_alias]
+probe_alias = "echo alias"
+
+[hooks]
+enter = "echo hook >>$PWD/hooks"
+EOT
+
+# Runs hook-env in a new shell in project/ and prints PROBE from its output.
+probe() {
+  (cd "$dir" && env "$@" bash -c 'eval "$(mise hook-env -s bash --env-only --session-dir "$0")"; echo "$PROBE"' "$sessions")
+}
+# expect <what this checks> full|reused <value of PROBE> [VAR=value...]
+expect() {
+  local why="$1" how="$2" value="$3" actual ran=reused
+  shift 3
+  : >"$log"
+  actual="$(probe "$@")"
+  if [[ -s $log ]]; then ran=full; fi
+  if [[ "$ran $actual" != "$how $value" ]]; then
+    fail "$why: expected $how $value, got $ran $actual"
+  fi
+  ok "$why: $ran"
+}
+settle() {
+  # A file changed in the same moment as the last run could look unchanged.
+  sleep 0.1
+}
+
+# The first mise on a machine fills in its data directory, which counts as a change.
+(cd project && mise env >/dev/null)
+settle
+expect "the first shell" full one
+expect "the second shell" reused one
+expect "variables that differ between shells" reused one SHLVL=7 TRACEPARENT=x
+
+# Only tools and [env] are printed, and only the owner can read what is kept.
+out="$(cd project && mise hook-env -s bash --env-only)"
+assert_contains "echo '${out//\'/}'" "PROBE"
+assert_not_contains "echo '${out//\'/}'" "probe_alias"
+assert "test -e hooks || echo none" "none"
+assert "set -o pipefail; ls -ld sessions sessions/* | cut -c5-10 | sort -u" "------"
+
+# A normal run in the same shell still sets up what was left out, once.
+both='eval "$(mise hook-env -s bash --env-only)"; eval "$(mise hook-env -s bash)"; alias probe_alias; mise hook-env -s bash | wc -c | tr -d " "'
+assert "cd project && bash -c '$both'" "alias probe_alias='echo alias'
+0"
+assert "cat hooks" "hook"
+
+# Another environment, another directory and a changed config each need a full run.
+expect "another variable" full one OTHER=1
+expect "back again" full one
+expect "kept again" reused one
+dir=project/sub
+expect "a subdirectory" full one
+dir=project
+expect "the parent directory keeps its own" reused one
+settle
+sed -i.bak 's/echo one/echo old/' project/mise.toml
+expect "an edited config" full old
+expect "that config unchanged" reused old
+settle
+echo 'env.EXTRA = "1"' >project/mise.local.toml
+expect "a new config" full old
+expect "that config kept" reused old
+settle
+rm project/mise.local.toml
+expect "a removed config" full old
+
+# So does an entry past its time.
+expect "a short ttl" full old MISE_ENV_CACHE_TTL=1s
+sleep 1.1
+expect "an expired entry" full old MISE_ENV_CACHE_TTL=1s
+expect "no reuse" full old MISE_ENV_CACHE_TTL=0s
+expect "still none" full old MISE_ENV_CACHE_TTL=0s
+
+# A file loaded only once the tools are known is one of the things it depends on, and so is
+# a .miserc.toml, which decides which configs load.
+echo 'LATE=one' >project/late.env
+cat >project/mise.local.toml <<'EOT'
+env._.file = { path = "late.env", tools = true }
+env.PROBE = { value = "{{ exec(command='echo run >>'~env.LOG~'; echo '~env.LATE) }}", tools = true }
+EOT
+expect "a file loaded with the tools" full one LOG="$log"
+expect "that file unchanged" reused one LOG="$log"
+settle
+echo 'LATE=two' >project/late.env
+expect "that file edited" full two LOG="$log"
+expect "before a .miserc.toml" reused two LOG="$log"
+echo 'ignored_config_paths = ["mise.local.toml"]' >project/.miserc.toml
+expect "a .miserc.toml that ignores a config" full old LOG="$log"
+rm project/.miserc.toml
+
+# A script or env file that is not there yet applies once it is.
+later='eval "$(mise hook-env -s bash --env-only --session-dir "$0")"; echo "later=$LATER"'
+for directive in '_.source = "later.sh"' '_.source = "later*"' '_.file = "later.sh"' '_.file = "later*"'; do
+  echo "env.$directive" >project/mise.local.toml
+  settle
+  assert "cd project && bash -c '$later' '$sessions'" "later="
+  case "$directive" in
+    *source*) echo 'export LATER=1' >project/later.sh ;;
+    *) echo 'LATER=1' >project/later.sh ;;
+  esac
+  assert "cd project && bash -c '$later' '$sessions'" "later=1"
+  rm project/later.sh
+  settle
+done
+
+# What the shell held before mise is restored from the shell, not from the kept file.
+cat >project/mise.local.toml <<'EOT'
+env.CALLER = "project"
+EOT
+expect "a config that replaces a variable" full old CALLER=caller-value
+expect "that variable" reused old CALLER=caller-value
+decode='import base64,glob,sys,zlib
+for f in glob.glob(sys.argv[1] + "/*"):
+    raw = open(f).read()
+    sys.stdout.write(zlib.decompress(base64.b64decode(raw + "=" * (-len(raw) % 4))).decode("latin-1"))'
+assert_contains "python3 -c '$decode' '$sessions'" "project"
+assert_not_contains "python3 -c '$decode' '$sessions'" "caller-value"
+restored='eval "$(mise hook-env -s bash --env-only --session-dir "$0")"; echo "$CALLER"; cd /; eval "$(mise hook-env -s bash)"; echo "$CALLER"'
+assert "cd project && CALLER=caller-value bash -c '$restored' '$sessions'" "project
+caller-value"
+
+# Nor is what direnv holds written.
+rm -r sessions
+encode='import base64,json,os,zlib
+old = {"PATH": os.environ["PATH"], "TOKEN": "direnv-secret"}
+print(base64.urlsafe_b64encode(zlib.compress(json.dumps({"p": old, "n": old}).encode())).decode())'
+direnv_diff="$(python3 -c "$encode")"
+expect "a shell direnv set up" full old DIRENV_DIFF="$direnv_diff"
+expect "it again" full old DIRENV_DIFF="$direnv_diff"
+assert "test -e sessions || echo none" "none"
+
+# A value marked as a secret after it was kept is removed, also with a global option before the
+# command.
+mkdir marked
+for how in "mise" "mise --quiet"; do
+  echo 'env.MARKED = "marked-secret"' >marked/mise.toml
+  assert "cd marked && mise hook-env -s bash --env-only --session-dir ../kept >/dev/null"
+  assert_contains "python3 -c '$decode' kept" "marked-secret"
+  settle
+  echo 'env.MARKED = { value = "marked-secret", redact = true }' >marked/mise.toml
+  assert "cd marked && $how hook-env -s bash --env-only --session-dir ../kept >/dev/null"
+  assert "ls kept | wc -l | tr -d ' '" "0"
+done
+
+# Without --shell mise takes it from the environment, and still keeps the result.
+detect="cd project && SHELL=/bin/bash mise hook-env --env-only --session-dir '$sessions'"
+assert_contains "$detect" "PROBE"
+: >"$log"
+assert_contains "$detect" "PROBE"
+assert "wc -c <'$log' | tr -d ' '" "0"
+
+# A damaged entry is replaced.
+rm -r sessions
+expect "an entry to damage" full old
+for entry in sessions/*; do echo broken >"$entry"; done
+expect "a damaged entry" full old
+expect "its replacement" reused old
+
+# A redacted value is never written.
+rm -r sessions
+cat >project/mise.toml <<EOT
+[env]
+PROBE = { value = "{{ exec(command='echo run >>$log; echo secret') }}", redact = true }
+EOT
+expect "a redacted value" full secret
+expect "a redacted value again" full secret
+# Agreeing to an encrypted cache of redacted values does not cover these plain files.
+expect "a redacted value the env cache may hold" full secret MISE_ENV_CACHE_REDACTED=1
+expect "and again" full secret MISE_ENV_CACHE_REDACTED=1
+assert "test -e sessions || echo none" "none"
+
+# An untrusted config is reported each time, not only by the first command.
+echo 'env.PROBE = "untrusted {{ 1 }}"' >project/mise.toml
+settle
+for _ in 1 2; do
+  assert_contains "cd project && MISE_TRUSTED_CONFIG_PATHS= MISE_YES=0 mise hook-env -s bash --env-only --session-dir '$sessions' 2>&1 >/dev/null" "not trusted"
+done
+
+# A directory mise cannot write to costs only the reuse.
+touch file
+assert_contains "cd project && mise hook-env -s bash --env-only --session-dir '$PWD/file/x'" "PROBE"
+assert_fail "mise hook-env -s bash --session-dir '$sessions'" "--session-dir requires --env-only"

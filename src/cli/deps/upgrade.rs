@@ -158,7 +158,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
 
-    /// Commit the update to a branch and open a GitHub pull request for it
+    /// Commit the update to a branch and open a GitHub pull request or GitLab merge request for it
     ///
     /// Works with every provider, and with --bump and --package where the
     /// provider accepts them (a custom provider with a `run` command takes
@@ -170,8 +170,11 @@ pub(super) struct DepsUpgrade {
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
-    /// are left out. The tools it runs do not see GitHub token variables. The
-    /// checkout is left as it was.
+    /// are left out. The package managers and commands it runs do not see the
+    /// token variables of GitHub or of the service the project is on, except
+    /// for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN`
+    /// stays, as its package registries need it. The checkout is left as it
+    /// was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
     /// that changes nothing closes the pull request mise opened once every
@@ -181,8 +184,8 @@ pub(super) struct DepsUpgrade {
     /// alone until it is deleted. An amend that changes only the message is
     /// replaced.
     ///
-    /// Needs a clean working tree and a GitHub token, as `mise upgrade --pr`
-    /// does. Experimental.
+    /// Needs a clean working tree and a GitHub or GitLab token, as
+    /// `mise upgrade --pr` does. Experimental.
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
@@ -401,7 +404,7 @@ impl DepsUpgrade {
             // A project .npmrc can send a token to its registry. Keep the
             // token that pushes the pull request out of those lookups.
             if self.pr {
-                for key in github_token_vars() {
+                for key in publishing_token_vars() {
                     env.remove(&key);
                     remove.insert(key);
                 }
@@ -1396,8 +1399,13 @@ const GITHUB_TOKEN_VARS: &[&str] = &[
     "__MISE_SESSION",
 ];
 
-pub(in crate::cli) fn github_token_vars() -> BTreeSet<String> {
-    let mut keys: BTreeSet<_> = GITHUB_TOKEN_VARS.iter().map(|s| s.to_string()).collect();
+pub(in crate::cli) fn publishing_token_vars() -> BTreeSet<String> {
+    let own = crate::cli::upgrade_pr::token_vars();
+    let mut keys: BTreeSet<_> = GITHUB_TOKEN_VARS
+        .iter()
+        .chain(own)
+        .map(|s| s.to_string())
+        .collect();
     let settings = Settings::get();
     let export = settings.github.oauth_export_env.trim();
     if !export.is_empty() {
@@ -1428,7 +1436,7 @@ pub(in crate::cli) async fn run_updates(
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
     // Exclude both the inherited values and overrides from the mise environment.
     if let Some((repo, tracked)) = pr {
-        for key in github_token_vars() {
+        for key in publishing_token_vars() {
             env.remove(&key);
             remove.insert(key);
         }
