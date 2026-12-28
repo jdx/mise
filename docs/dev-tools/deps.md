@@ -530,6 +530,10 @@ a pull request run, it does not see GitHub token variables.
   `^1.2` becomes `^2.3`, `~1.2.0` becomes `~2.3.4`, and `1.2.*` becomes `2.3.*`.
   Others, such as `^1.0 || ^2.0`, stay as they are. If other packages do not
   allow a new version, mise warns and keeps that requirement.
+- With Composer's own
+  [`bump-after-update`](https://getcomposer.org/doc/06-config.md#bump-after-update)
+  setting, `composer.json` changes without `--bump` too, as it does when you run
+  Composer.
 - `--package` and `--exclude-package` take names, and the latter also globs such
   as `symfony/*`. A package you name can only take others along with `--bump`,
   when its new version needs them.

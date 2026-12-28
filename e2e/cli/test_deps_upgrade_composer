@@ -81,6 +81,9 @@ if args[0] == "show":
     print(json.dumps({"locked": [{"name": n, "version": locked[n]["version"], "latest": v, "latest-status": "update-possible"} for n, v in newest.items()]}))
     sys.exit()
 assert args[0] == "update" and "--no-install" in args, args
+if os.environ.get("FAKE_OFFLINE") and "^2" in open(path).read():
+    print("curl error 6: Could not resolve host", file=sys.stderr)
+    sys.exit(100)
 names = args[args.index("--") + 1 :]
 pins = dict(a[len("--with=") :].split(":") for a in args if a.startswith("--with="))
 others = "--with-all-dependencies" in args
@@ -97,7 +100,8 @@ def choose(name, constraints, free):
             chosen[name] = old
             return
         if not others:
-            sys.exit(f"{name} is locked to {old}")
+            print(f"{name} is locked to {old}", file=sys.stderr)
+            sys.exit(2)
     for version, requires in eligible(name):
         if fits(version):
             chosen[name] = version
@@ -190,6 +194,9 @@ assert_contains "$upgrade --bump --exclude-package acme/util --dry-run 2>&1" "ke
 assert "$upgrade --bump --exclude-package acme/util --dry-run --json 2>/dev/null | $changes" '["composer.lock","acme/log","1.0.0","1.3.0",false]
 ["composer.json","acme/test","^0.1.0","^0.2.0",true]'
 
+# A repository that does not answer is not a conflict.
+assert_fail_contains "FAKE_OFFLINE=1 $upgrade --bump --dry-run 2>&1" "Could not resolve host"
+
 # A release age is Composer's cooldown.
 $upgrade --bump --minimum-release-age 7d
 assert "$versions" "acme/log 2.0.0
@@ -211,6 +218,13 @@ assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -c '.[] | [.name
 ["acme/util","2.0.0",false]
 ["acme/dates","1.0.0",true]'
 assert_contains "$upgrade --minimum-release-age 7d --dry-run 2>&1" "keeping acme/dates 1.0.0: no eligible release"
+
+# A release the project has already stays while it is young, whatever else needs.
+reset
+jq --arg now "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" '(.packages[] | select(.name == "acme/util")).time = $now' composer.lock >lock.new
+mv lock.new composer.lock
+assert_contains "$upgrade --bump --minimum-release-age 7d --dry-run 2>&1" "keeping acme/log ^1.0: other packages do not allow a newer one"
+assert "$upgrade --bump --minimum-release-age 7d --dry-run --json 2>/dev/null | jq -r '.[] | select(.name == \"acme/util\").deferred'" "true"
 
 # A failed update changes nothing and shows what Composer said.
 reset

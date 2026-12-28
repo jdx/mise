@@ -418,6 +418,19 @@ struct Update<'a> {
     home: Option<(tempfile::TempDir, String)>,
 }
 
+/// Why an update that Composer could look for does not exist.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Conflict(String);
+
+/// Whether `err` says that no versions fit together, and not that Composer
+/// could not tell, such as when a repository does not answer.
+fn is_conflict(err: &eyre::Report) -> bool {
+    // What Composer calls ERROR_DEPENDENCY_RESOLUTION_FAILED.
+    let failed = err.downcast_ref::<tools::Failed>();
+    failed.is_some_and(|failed| failed.status.code() == Some(2)) || err.is::<Conflict>()
+}
+
 fn globs(names: &[String]) -> Result<GlobSet> {
     let mut set = GlobSetBuilder::new();
     for name in names {
@@ -563,11 +576,13 @@ impl Update<'_> {
     }
 
     /// Resolves copies of the files with `raises`, updating `names`. With
-    /// `others`, the packages those need change too, but no more than they must.
+    /// `others`, the packages those need change too, but no more than they must,
+    /// and not the ones in `held`.
     fn attempt(
         &self,
         raises: &[Raise],
         names: &BTreeSet<String>,
+        held: &BTreeSet<String>,
         others: bool,
     ) -> Result<Resolved> {
         let dir = super::private_tempdir()?;
@@ -586,7 +601,8 @@ impl Update<'_> {
             cmd.args(["--with-all-dependencies", "--minimal-changes"]);
             let kept = self.project.locked.iter();
             let kept = kept.filter(|(name, locked)| {
-                self.excluded.is_match(name.as_str()) && version(&locked.version).is_some()
+                (held.contains(*name) || self.excluded.is_match(name.as_str()))
+                    && version(&locked.version).is_some()
             });
             with.extend(kept.map(|(name, locked)| format!("{name}:{}", locked.version)));
         }
@@ -611,12 +627,17 @@ impl Update<'_> {
             });
         }
         let all = names.len() == self.project.locked.len();
-        match self.attempt(raises, &names, false) {
+        match self.attempt(raises, &names, held, false) {
             // The new version can need newer ones of packages that were not
             // asked for.
-            Err(err) if !raises.is_empty() && !all => {
+            Err(err) if !raises.is_empty() && !all && is_conflict(&err) => {
                 debug!("trying with the packages those need: {err:#}");
-                let resolved = self.attempt(raises, &names, true)?;
+                let resolved = self.attempt(raises, &names, held, true)?;
+                // A branch cannot be asked for by its commit.
+                let mut moved = self.moved(&resolved);
+                if let Some((name, ..)) = moved.find(|(name, ..)| held.contains(*name)) {
+                    bail!(Conflict(format!("it needs another version of {name}")));
+                }
                 // Those with a breaking update of their own get it on their own.
                 let surprise = self.moved(&resolved).find(|(name, old, new)| {
                     !names.contains(*name) && self.is_breaking(name, old, new)
@@ -624,7 +645,7 @@ impl Update<'_> {
                 if let Some((name, ..)) = surprise
                     && !raises.iter().any(|raise| raise.breaking)
                 {
-                    bail!("it needs a breaking update of {name}");
+                    bail!(Conflict(format!("it needs a breaking update of {name}")));
                 }
                 Ok(resolved)
             }
@@ -757,13 +778,14 @@ impl Update<'_> {
 
     /// The ones of `raises` that other packages leave room for, each added to
     /// the ones before it.
-    fn fitting(&self, raises: Vec<Raise>, held: &BTreeSet<String>) -> Vec<Raise> {
+    fn fitting(&self, raises: Vec<Raise>, held: &BTreeSet<String>) -> Result<Vec<Raise>> {
         let mut fitting: Vec<Raise> = vec![];
         for raise in raises {
             let mut next = fitting.clone();
             next.push(raise);
             match self.resolve(&next, held) {
                 Ok(_) => fitting = next,
+                Err(err) if !is_conflict(&err) => return Err(err),
                 Err(err) => {
                     let Required { name, text, .. } = &next.last().expect("just added").from;
                     warn!("keeping {name} {text}: other packages do not allow a newer one");
@@ -771,7 +793,7 @@ impl Update<'_> {
                 }
             }
         }
-        fitting
+        Ok(fitting)
     }
 
     fn plan(&self) -> Result<Plan> {
@@ -791,9 +813,9 @@ impl Update<'_> {
         let resolved = loop {
             raises.retain(|raise| !held.contains(&raise.from.name));
             let resolved = match self.resolve(&raises, &held) {
-                Err(err) if !raises.is_empty() && !checked => {
+                Err(err) if !raises.is_empty() && !checked && is_conflict(&err) => {
                     debug!("not every requirement can be raised at once: {err:#}");
-                    raises = self.fitting(raises, &held);
+                    raises = self.fitting(raises, &held)?;
                     checked = true;
                     continue;
                 }

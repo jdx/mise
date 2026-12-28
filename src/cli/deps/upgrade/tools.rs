@@ -2,7 +2,7 @@
 //! resolve a lockfile.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 
 use eyre::{Result, WrapErr};
 
@@ -62,7 +62,16 @@ impl Tools {
     }
 }
 
-/// Runs `cmd` and returns what it printed. A failure has that in its message.
+/// A tool that ran and failed.
+#[derive(Debug, thiserror::Error)]
+#[error("{what} failed with {status}\n{said}")]
+pub(super) struct Failed {
+    what: String,
+    pub status: ExitStatus,
+    said: String,
+}
+
+/// Runs `cmd` and returns what it printed. A failure is a [`Failed`].
 pub(super) fn run(cmd: &mut Command, what: &str) -> Result<Output> {
     debug!("$ {cmd:?}");
     let output = cmd.output().wrap_err_with(|| format!("running {what}"))?;
@@ -70,7 +79,11 @@ pub(super) fn run(cmd: &mut Command, what: &str) -> Result<Output> {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
         // Some tools report a failure on stdout.
         let said = [text(&output.stderr), text(&output.stdout)].join("\n");
-        eyre::bail!("{what} failed with {}\n{}", output.status, said.trim());
+        eyre::bail!(Failed {
+            what: what.to_string(),
+            status: output.status,
+            said: said.trim().to_string(),
+        });
     }
     Ok(output)
 }
