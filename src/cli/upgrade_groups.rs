@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
 use super::upgrade_pr::Outcome;
+use super::upgrade_pr::dashboard::{self, Status, Waiting};
 use crate::args::ToolArg;
 use crate::config::config_file::config_root::spelled_project;
 use crate::config::{Config, Settings, SettingsExt};
@@ -59,6 +60,10 @@ pub(super) struct Declared {
     /// for.
     #[serde(default)]
     default_age: bool,
+    /// Handed down by the run that started this one in a group's `dir`: the
+    /// file to write what the dashboard says about that group to.
+    #[serde(default)]
+    status_report: Option<PathBuf>,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
@@ -78,8 +83,14 @@ impl Declared {
             config: Default::default(),
             built_in: false,
             default_age: false,
+            status_report: None,
             inherited: false,
         })
+    }
+
+    /// Whether grouped runs keep a dependency dashboard.
+    pub(super) fn dashboard(&self) -> bool {
+        self.config.dashboard
     }
 
     pub(super) fn has_groups(&self) -> bool {
@@ -194,6 +205,7 @@ pub(super) fn declared(config: &Config) -> Option<Declared> {
             built_in: false,
             default_age: false,
             config: table,
+            status_report: None,
             inherited: false,
         })
     })
@@ -762,6 +774,9 @@ struct Context<'a> {
     /// Whether the groups are mise's own, which leave actions and images that
     /// name a tag on a tag: pinning them is for the project to choose.
     built_in: bool,
+    /// Whether to look for what the dashboard lists. A run for some of the
+    /// open pull requests leaves the rest of a group out.
+    watch: bool,
 }
 
 impl Context<'_> {
@@ -798,25 +813,37 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
         Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
         None => None,
     };
-    // Set once a run in a group's dir reports that it finished the request,
-    // even if it failed. One that stopped before that leaves it to this run.
+    // Set once the request is finished, by this run or by one in a group's dir
+    // that reports it, even if it failed. One that stopped before that leaves
+    // it to this run.
     let delegated = std::cell::Cell::new(false);
     // Set once the requested pull request is published, even if the run
     // fails afterwards.
     let rebased = std::rc::Rc::new(std::cell::Cell::new(false));
     let report = args.rebase_report.clone();
     let result = run_groups(args, declared, request.as_ref(), &delegated, &rebased).await;
-    if let Some(request) = &request
-        && !delegated.get()
-    {
-        request.finish(rebased.get()).await;
-        if let Some(report) = &report
-            && let Err(err) = std::fs::write(report, "finished")
-        {
-            warn!("could not tell the parent run the rebase request was finished: {err}");
-        }
-    }
+    finish(request.as_ref(), &delegated, &rebased, report.as_deref()).await;
     result
+}
+
+/// Finishes `request` unless that is already `done`, by this run or one in the
+/// group's dir.
+async fn finish(
+    request: Option<&super::upgrade_pr::RebaseRequest>,
+    done: &std::cell::Cell<bool>,
+    rebased: &std::cell::Cell<bool>,
+    report: Option<&Path>,
+) {
+    let Some(request) = request.filter(|_| !done.get()) else {
+        return;
+    };
+    request.finish(rebased.get()).await;
+    done.set(true);
+    if let Some(report) = report
+        && let Err(err) = std::fs::write(report, "finished")
+    {
+        warn!("could not tell the parent run the rebase request was finished: {err}");
+    }
 }
 
 /// Runs the selected groups.
@@ -834,11 +861,19 @@ async fn run_groups(
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
     mise_util::sandbox::hide_environment_from_children()?;
+    // Found before anything here runs a program of the project's, which could
+    // change the checkout's remote or branch.
+    let dashboard = (declared.dashboard()
+        && !args.dry_run
+        && !declared.inherited
+        && declared.status_report.is_none())
+    .then(|| dashboard::Target::find(args.base.as_deref()));
     let Declared {
         root,
         mut config,
         built_in,
         default_age,
+        status_report,
         inherited,
     } = declared
         // A rebase goes by the branch, so it can be for any group.
@@ -955,6 +990,7 @@ async fn run_groups(
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
         built_in,
+        watch: config.dashboard && !args.dry_run && !args.conflicts && request.is_none(),
     };
     let claims = if here
         .iter()
@@ -1008,14 +1044,26 @@ async fn run_groups(
 
     let mut reports = vec![];
     let mut failed = vec![];
+    let mut statuses = BTreeMap::new();
+    let mut checks = vec![];
     for name in &selected {
         let group = &config.groups[name];
+        let mut status = Status::default();
+        let mut asked = vec![];
         let dir = dir_of(group);
         let result = if dir == cwd {
             let claims = &claims[name.as_str()];
             match &claims.error {
                 Some(err) => Err(eyre!("{err}")),
-                None => run_group(&ctx, name, group, claims).await,
+                None => {
+                    if ctx.watch {
+                        dashboard::collect_held();
+                    }
+                    let result =
+                        run_group(&ctx, name, group, claims, &mut status, &mut asked).await;
+                    status.wait(dashboard::take_held());
+                    result
+                }
             }
         } else if inherited {
             // The parent started this run in the group's directory.
@@ -1033,8 +1081,12 @@ async fn run_groups(
                 name,
                 &dir,
                 delegated,
+                ctx.watch.then_some(&mut status),
             )
         };
+        status.failed = result.is_err();
+        statuses.insert(name.clone(), status);
+        checks.push((name, asked));
         match result {
             // A dry run shows each group as it is planned, as a group in
             // another directory does.
@@ -1052,6 +1104,41 @@ async fn run_groups(
     }
     if args.json {
         miseprintln!("{}", serde_json::to_string_pretty(&reports)?);
+    }
+    if status_report.is_some() || dashboard.is_some() {
+        // First, so that nothing about the dashboard can leave the box ticked.
+        finish(request, delegated, rebased, args.rebase_report.as_deref()).await;
+    }
+    // After every group, so that no pull request waits for what only the
+    // dashboard shows, or follows a plan that is not its own.
+    for (name, asked) in checks {
+        let Some(status) = statuses.get_mut(name) else {
+            continue;
+        };
+        for (req, planned) in asked {
+            let provider = req.provider.clone();
+            match waiting(req, &planned).await {
+                Some(waiting) => status.wait(waiting),
+                None => {
+                    status.unchecked.insert(provider);
+                }
+            }
+        }
+    }
+    if let Some(report) = &status_report {
+        // This run is for one group.
+        if let Some(status) = statuses.values().next()
+            && let Err(err) = std::fs::write(report, serde_json::to_string(status)?)
+        {
+            warn!("could not tell the parent run what the dashboard lists: {err}");
+        }
+    } else if let Some(target) = dashboard {
+        if !ctx.watch {
+            statuses.clear();
+        }
+        let groups = config.groups.keys().cloned().collect_vec();
+        let owner = |branch: &str| owning_group(&config, branch).ok();
+        Box::pin(dashboard::publish(target, &groups, owner, statuses)).await;
     }
     if !failed.is_empty() {
         bail!(
@@ -1258,14 +1345,19 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
 }
 
 /// Plans `group` and opens its pull requests, or only reports them in a dry run.
+/// `checks` gets what to ask [`waiting`] once every group had its turn.
 async fn run_group(
     ctx: &Context<'_>,
     name: &str,
     group: &UpgradePrGroup,
     claims: &Claims,
+    status: &mut Status,
+    checks: &mut Vec<(Request, Vec<Package>)>,
 ) -> Result<Vec<Report>> {
     let branch = group_branch(ctx.config, name);
-    let jobs = plan_group(ctx, name, group, claims, &branch).await?;
+    let mut asked = vec![];
+    let jobs = plan_group(ctx, name, group, claims, &branch, &mut asked).await?;
+    *checks = asked;
     if ctx.args.dry_run {
         // A group whose updates are all breaking ones has no pull request of
         // its own to show; a real run still checks whether its old one landed.
@@ -1311,8 +1403,13 @@ async fn run_group(
         match publish(ctx, name, group, job, false, false, vec![]).await {
             Ok(Outcome::Published(updates)) => published.extend(updates),
             Ok(Outcome::Done) => {}
+            Ok(Outcome::TurnedDown(number)) => status.closed.push(number),
             // Its update is on no branch, so nothing it replaces retires.
-            Ok(Outcome::LeftAlone) => left_alone = true,
+            Ok(Outcome::LeftAlone) => {
+                left_alone = true;
+                status.left_alone = true;
+                status.skipped = true;
+            }
             Err(err) => {
                 error!("{job_branch}: {err:#}");
                 failed.push(job_branch);
@@ -1346,12 +1443,13 @@ async fn run_group(
         // went to another group, or that has nothing left to update stays open
         // until it lands, even next to another update of the same package.
         let retire = retire && !published.is_empty();
-        if let Err(err) = publish(ctx, name, group, job, true, retire, published.clone())
-            .await
-            .map(drop)
-        {
-            error!("{stale}: {err:#}");
-            failed.push(stale);
+        match publish(ctx, name, group, job, true, retire, published.clone()).await {
+            Ok(Outcome::LeftAlone) => status.left_alone = true,
+            Ok(_) => {}
+            Err(err) => {
+                error!("{stale}: {err:#}");
+                failed.push(stale);
+            }
         }
     }
     if !failed.is_empty() {
@@ -1361,13 +1459,15 @@ async fn run_group(
 }
 
 /// The pull requests `group` opens: its own, and one for each breaking
-/// update it separates.
+/// update it separates. For the dashboard, `checks` gets what to ask
+/// [`waiting`] afterwards.
 async fn plan_group(
     ctx: &Context<'_>,
     name: &str,
     group: &UpgradePrGroup,
     claims: &Claims,
     branch: &str,
+    checks: &mut Vec<(Request, Vec<Package>)>,
 ) -> Result<Vec<Job>> {
     // A group that separates breaking updates keeps them apart when it
     // applies, too: its own pull request takes no breaking change, and a
@@ -1408,6 +1508,11 @@ async fn plan_group(
         let plan = deps_upgrade::group::plan(&request(provider, selection.clone(), false))
             .await
             .wrap_err_with(|| format!("planning {provider}"))?;
+        if ctx.watch {
+            let mut req = request(provider, selection.clone(), false);
+            req.breaking = None;
+            checks.push((req, plan.packages.clone()));
+        }
         let Split { separate, together } = split_breaking(branch, group.breaking, &plan.packages);
         if separate.is_empty() {
             main.packages.extend(plan.packages);
@@ -1478,6 +1583,48 @@ async fn plan_group(
         };
     }
     Ok(std::iter::once(main).chain(splits.into_values()).collect())
+}
+
+/// What `req` would update to without its release age, next to `planned`, which
+/// it does update. A lockfile that a provider refreshes as a whole does not
+/// say what it moves, so nothing is listed for it.
+async fn waiting(mut req: Request, planned: &[Package]) -> Option<Vec<Waiting>> {
+    if req
+        .minimum_release_age
+        .as_deref()
+        .is_none_or(|age| age == "0s")
+    {
+        return Some(vec![]);
+    }
+    req.minimum_release_age = Some("0s".into());
+    req.dry_run = true;
+    let all = match deps_upgrade::group::plan(&req).await {
+        Ok(plan) => plan.packages,
+        Err(err) => {
+            warn!(
+                "could not tell which {} releases wait for their release age: {err:#}",
+                req.provider
+            );
+            return None;
+        }
+    };
+    let waiting = all
+        .into_iter()
+        .filter(|package| {
+            !planned
+                .iter()
+                .any(|p| p.name == package.name && p.path == package.path && p.to == package.to)
+        })
+        .filter_map(|package| {
+            let to = package.shown.map(|(_, to)| to).or(package.to)?;
+            Some(Waiting {
+                name: package.name,
+                version: to,
+                provider: Some(req.provider.clone()),
+            })
+        })
+        .collect();
+    Some(waiting)
 }
 
 /// The single package updated across `packages`, if every entry names the same
@@ -1703,6 +1850,7 @@ fn run_child(
     name: &str,
     dir: &Path,
     delegated: &std::cell::Cell<bool>,
+    status_for: Option<&mut Status>,
 ) -> Result<Vec<Report>> {
     // The child publishes from the checkout it runs in, which must be this
     // one: a dir in another repository, or a submodule, is not this run's.
@@ -1734,11 +1882,19 @@ fn run_child(
             ours.display()
         );
     }
+    let status_dir = match status_for {
+        Some(_) => tempfile::tempdir()
+            .inspect_err(|err| warn!("could not ask the {name} group for its status: {err}"))
+            .ok(),
+        None => None,
+    };
+    let status_report = status_dir.as_ref().map(|dir| dir.path().join("status"));
     let table = serde_json::to_string(&Declared {
         root: root.to_path_buf(),
         config: config.clone(),
         built_in,
         default_age,
+        status_report: status_report.clone(),
         inherited: true,
     })?;
     let mut cmd = Command::new(&*crate::env::MISE_BIN);
@@ -1788,6 +1944,16 @@ fn run_child(
         let status = cmd.status();
         if report.as_ref().is_some_and(|report| report.exists()) {
             delegated.set(true);
+        }
+        // One that failed can still say what it found before that.
+        if let Some(status) = status_for {
+            let found = status_report
+                .and_then(|report| std::fs::read_to_string(report).ok())
+                .and_then(|text| serde_json::from_str(&text).ok());
+            *status = found.unwrap_or_else(|| Status {
+                unknown: true,
+                ..Default::default()
+            });
         }
         let status =
             status.wrap_err_with(|| format!("running the {name} group in {}", dir.display()))?;

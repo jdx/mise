@@ -13,6 +13,7 @@ use eyre::Result;
 
 use super::{
     MonorepoUnion, UniqueRequests, load_config_hierarchy, lockfile_of, project_tools, same_install,
+    same_install_here,
 };
 use crate::args::{BackendArg, ProjectTools};
 use crate::config::Config;
@@ -264,7 +265,7 @@ impl MonorepoUnion {
             for request in requests.drain(..) {
                 let version = request.pinned_version(config);
                 if !(kept.iter())
-                    .any(|(other, locked)| *locked == version && same_install(other, &request))
+                    .any(|(other, locked)| *locked == version && same_install_here(other, &request))
                 {
                     kept.push((request, version));
                 }

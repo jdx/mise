@@ -190,16 +190,18 @@ fn check_pin(info: Option<&PlatformInfo>, record_prefix: &str) -> Result<()> {
 }
 
 impl Output {
+    /// With `_suggest`, an error about the version can name another package that has it.
     pub(super) async fn fetch(
         name: &str,
         platform: &str,
         version: &str,
         locked: Option<&PlatformInfo>,
+        _suggest: bool,
     ) -> Result<Self> {
         let source = Source::configured()?;
         #[cfg(nix_store)]
         if native::replay(source, locked)? {
-            return native::evaluate(name, platform, Some(version), locked).await;
+            return native::evaluate(name, platform, Some(version), locked, _suggest).await;
         }
         let automatic = source.allows_fallback(locked);
         let exact = version.to_owned();
@@ -213,7 +215,7 @@ impl Output {
         .await;
         #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
-            let output = native::evaluate(name, platform, Some(version), None)
+            let output = native::evaluate(name, platform, Some(version), None, _suggest)
                 .await
                 .map_err(native::fallback_error);
             // The index may have the version once it is reachable again.
@@ -330,7 +332,7 @@ impl Output {
         locked: Option<&PlatformInfo>,
     ) -> Result<Self> {
         let output = if native::replay(Source::configured()?, locked)? {
-            native::evaluate(name, platform, Some(version), locked).await?
+            native::evaluate(name, platform, Some(version), locked, false).await?
         } else {
             let (platform, system) = target(name, platform)?;
             super::hosted::with_cached(name, system, |shard| {

@@ -74,7 +74,7 @@ pub(super) struct TasksAdd {
     target: TargetArgs,
 
     #[usage(flatten)]
-    fields: TaskFields,
+    pub(super) fields: TaskFields,
 }
 
 impl TasksAdd {

@@ -70,6 +70,11 @@ ls -l ~/.local/share/mise/shims/node
 ~/.local/share/mise/shims/prettier --version
 ```
 
+On Windows, a tool may also provide PowerShell scripts. The shim for a `.ps1`
+runs the script with `pwsh`, or with Windows PowerShell if `pwsh` is not
+installed, so it works from `cmd` and other programs that cannot start a `.ps1`
+themselves. Your PowerShell execution policy still applies.
+
 A shim covers every installed version of its tool. Each time it runs, it reads
 the config for the current directory, picks the version, sets that project's
 `[env]` variables, and runs the real executable.
@@ -414,6 +419,38 @@ the system interpreter. Use the version-qualified command, such as
 `python3.12 -m venv`, to get the mise-managed version. The setting affects only
 shims: under `mise activate` without `--shims`, a tool's whole `bin` directory
 joins `PATH`, so excluded names are still found there.
+
+### Exclude one tool's commands {#exclude-tool-commands}
+
+Set `exclude_bins` on a tool to skip shims for commands it ships that you never
+run. It works with every backend, core tools included:
+
+```toml
+[tools]
+node = { version = "lts", exclude_bins = ["install_tools", "nodevars"] }
+java = { version = "temurin-21", exclude_bins = ["jabswitch", "jaccessinspector"] }
+```
+
+List command names without a path; `.exe` and `.cmd` are optional on Windows. A
+comma-separated string works too, and a name the tool does not have is ignored,
+so one list can serve every platform. Run `mise reshim` after changing the
+option. Unlike `shims.exclude`, it leaves a command of the same name from
+another tool alone.
+
+All your projects share one shims directory, so a command loses its shim only
+when every config that lists the tool, global config included, excludes it. If
+a project lists `java = "21"` without the option, the shims stay. Use
+`shims.exclude` in global config to drop a name whatever each project says.
+While mise cannot read the config of a project it knows, because it is untrusted
+or invalid, shims that already exist stay; `mise --debug reshim` names the file.
+Only system config can exclude a command from a separate system shims directory.
+Set the option under `[tools]`: in a task's own `tools`, it covers only the shims
+of [lazy tools](#lazy-tools) that are not installed yet.
+
+Like `shims.exclude`, this affects only shims. Under `mise activate` without
+`--shims` the commands are still found in the tool's directory. The `github`,
+`gitlab`, `forgejo` and `http` backends can keep commands off `PATH` too, with
+an allow list: [`filter_bins`](/dev-tools/backends/github.html#filter-bins).
 
 ::: warning
 Do not install shells such as `bash` or `zsh` with mise. Nearly every script

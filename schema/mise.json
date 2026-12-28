@@ -5318,7 +5318,7 @@
       ]
     },
     "tool_alias_entry": {
-      "description": "the backend this tool name points to, or a table with its backend and version aliases",
+      "description": "the backend this tool name points to, or a table with its backend, version aliases, description, url and os",
       "oneOf": [
         {
           "description": "where the alias goes",
@@ -5334,6 +5334,18 @@
             },
             "versions": {
               "$ref": "#/$defs/tool_alias_versions"
+            },
+            "description": {
+              "description": "what the tool is, shown by `mise tool` and `mise search`",
+              "type": "string"
+            },
+            "url": {
+              "description": "the tool's homepage or repository, shown by `mise tool` and `mise search`",
+              "type": "string"
+            },
+            "os": {
+              "description": "operating systems the tool is available on, in place of the registry's list; mise skips it on others",
+              "$ref": "#/$defs/os_filter"
             }
           },
           "additionalProperties": {
@@ -5560,6 +5572,22 @@
           }
         }
       }
+    },
+    "tool_command_names": {
+      "description": "command names, without a path: a list, or one string",
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[^/\\\\]*$"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^/\\\\]*$"
+          }
+        }
+      ]
     },
     "tool_conda": {
       "description": "a tool installed with the conda backend",
@@ -6608,6 +6636,10 @@
         "skills": {
           "description": "false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`",
           "$ref": "#/$defs/tool_bool"
+        },
+        "exclude_bins": {
+          "description": "command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH",
+          "$ref": "#/$defs/tool_command_names"
         },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
@@ -13705,6 +13737,11 @@
         "automerge_breaking": {
           "type": "boolean",
           "description": "also turn on auto-merge for the pull request of each breaking update that breaking = \"separate\" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review",
+          "default": false
+        },
+        "dashboard": {
+          "type": "boolean",
+          "description": "keep one issue in the repository that lists, for each group, its open pull requests, the releases waiting for minimum_release_age, the pull requests someone closed that are not opened again, and whether its last run failed; needs a token with write access to Issues",
           "default": false
         },
         "groups": {
