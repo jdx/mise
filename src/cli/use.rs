@@ -338,7 +338,10 @@ impl Use {
         // change while the tools install.
         if !self.is_dry_run() {
             config_file::symlink_check_before_write(cf.get_path())?;
-            if matches!(cf.source(), ToolSource::MiseToml(_)) {
+            if matches!(
+                cf.source(),
+                ToolSource::MiseToml(_) | ToolSource::ToolVersions(_)
+            ) {
                 config_file::permission_check_before_write(cf.get_path())?;
             }
         }

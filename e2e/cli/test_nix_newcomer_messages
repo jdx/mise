@@ -10,7 +10,7 @@ esac
 source "$ROOT/e2e/fixtures/nixpkgs.sh"
 export MISE_EXPERIMENTAL=1
 
-for command in "mise nix develop" "mise nix dev ." "mise nix develop --no-build"; do
+for command in "mise nix develop" "mise nix dev ." "mise nix develop --no-build" "mise nix -C . develop"; do
   assert_fail_contains "$command" "To open a shell with it: mise exec --flake -- bash"
 done
 for command in "mise nix shell" "mise nix shell nixpkgs#jq"; do
@@ -18,8 +18,13 @@ for command in "mise nix shell" "mise nix shell nixpkgs#jq"; do
 done
 assert_not_contains "mise nix develop --unknown -- true 2>&1 || true" "To open a shell"
 assert_not_contains "mise nix unknown 2>&1 || true" "To run a tool"
+# "nix" can also be a word of another command.
+assert_fail_contains "mise config get nix shell" "shell"
+assert_not_contains "mise config get nix shell 2>&1 || true" "To run a tool"
+assert_not_contains "mise exec nix develop 2>&1 || true" "To open a shell"
 
 assert_fail_contains "mise use nix:" "write the tool after the backend, as in 'nix:<tool>'"
+assert_fail_contains "mise use core:" "write the tool after the backend, as in 'asdf:<tool>'"
 
 # Nothing is installed if the config can't be saved. Root can write anywhere.
 mkdir -p readonly/.config
@@ -27,6 +32,7 @@ chmod a-w readonly readonly/.config
 if [[ ! -w readonly ]]; then
   assert_fail_contains "mise -C readonly use nix:jq" "no permission to write in"
   assert_fail_contains "mise -C readonly use --path .config/mise/config.toml nix:jq" "no permission to write in"
+  assert_fail_contains "mise -C readonly use --path .tool-versions nix:jq" "no permission to write in"
   assert_not_contains "mise -C readonly use nix:jq 2>&1 || true" "offline"
   # A preview writes nothing.
   assert_not_contains "mise -C readonly use --dry-run nix:jq 2>&1 || true" "no permission"

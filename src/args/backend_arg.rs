@@ -576,7 +576,9 @@ impl BackendArg {
         } else if let Some(msg) = self.removed_backend_error() {
             bail!("{msg}");
         } else if self.tool_name.trim().is_empty() {
-            let backend = self.short.split(':').next().unwrap_or("asdf");
+            // `core:` has an empty short name.
+            let backend = self.short.split(':').next().map(str::trim);
+            let backend = backend.filter(|name| !name.is_empty()).unwrap_or("asdf");
             bail!(
                 "'{self}' does not name a tool: write the tool after the backend, as in '{backend}:<tool>'"
             );

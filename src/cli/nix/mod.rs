@@ -81,16 +81,20 @@ pub(crate) fn usage_hint(
     argv: &[&std::ffi::OsStr],
     err: &usage_rs::Error<'_, '_>,
 ) -> Option<&'static str> {
-    let mut words = argv.iter().skip_while(|word| **word != "nix").skip(1);
-    let command = words.find(|word| !word.as_encoded_bytes().starts_with(b"-"))?;
-    match err {
-        usage_rs::Error::MissingRequired { .. } if *command == "develop" || *command == "dev" => {
-            Some(
-                "To run one command in the development shell: mise nix develop -- COMMAND\n\
-                 To open a shell with it: mise exec --flake -- bash",
-            )
+    // The commands that the parser enters. A word can also be the value of a flag, or a tool.
+    let mut parser = usage_rs::Parser::new(crate::cli::Cli::command(), argv);
+    let mut commands = vec![];
+    while let Some(Ok(event)) = parser.next_event() {
+        if let usage_rs::Event::Command(command) = event {
+            commands.push(command.name);
         }
-        usage_rs::Error::UnexpectedArg { token: b"shell" } if *command == "shell" => {
+    }
+    match err {
+        usage_rs::Error::MissingRequired { .. } if commands == ["nix", "develop"] => Some(
+            "To run one command in the development shell: mise nix develop -- COMMAND\n\
+             To open a shell with it: mise exec --flake -- bash",
+        ),
+        usage_rs::Error::UnexpectedArg { token: b"shell" } if commands == ["nix"] => {
             Some("To run a tool from nixpkgs: mise exec nix:TOOL -- COMMAND")
         }
         _ => None,
