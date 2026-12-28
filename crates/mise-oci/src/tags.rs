@@ -65,16 +65,23 @@ pub fn next_page(headers: &HeaderMap) -> Option<String> {
     static LINKS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"<([^>]*)>((?:\s*;\s*[^\s=;,]+=(?:"[^"]*"|[^\s;,]*))*)"#).unwrap()
     });
-    static NEXT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i);\s*rel=(?:"(?:[^"]*\s)?next(?:\s[^"]*)?"|next(?:\s*;|$))"#).unwrap()
-    });
+    static PARAM: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#";\s*([^\s=;,]+)=(?:"([^"]*)"|([^\s;,]*))"#).unwrap());
+    let is_next = |params: &str| {
+        PARAM.captures_iter(params).any(|param| {
+            let value = param.get(2).or(param.get(3)).map_or("", |v| v.as_str());
+            let mut relations = value.split_whitespace();
+            param[1].eq_ignore_ascii_case("rel")
+                && relations.any(|relation| relation.eq_ignore_ascii_case("next"))
+        })
+    };
     let links = headers
         .get_all(LINK)
         .iter()
         .filter_map(|link| link.to_str().ok());
     links
         .flat_map(|link| LINKS.captures_iter(link))
-        .find(|link| NEXT.is_match(&link[2]))
+        .find(|link| is_next(&link[2]))
         .and_then(|link| Some(link[1].split_once('?')?.1.to_string()))
 }
 
@@ -195,6 +202,11 @@ mod tests {
             )
             .as_deref(),
             Some("last=c,d")
+        );
+        assert_eq!(
+            next("<?last=1>; title=\"a; rel=next;\"; rel=\"prev\", <?last=2>; rel=\"last next\"")
+                .as_deref(),
+            Some("last=2")
         );
         assert_eq!(next("</v2/app/tags/list>; rel=\"next\""), None);
         assert_eq!(next_page(&HeaderMap::new()), None);
