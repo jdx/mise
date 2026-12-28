@@ -352,7 +352,15 @@ impl ProjectLock {
         let mut kept: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         if self.provider == "npm" {
             let packages = locked.iter().map(|(package, _)| package.clone());
-            let packages = audit::known_packages(packages.unique().collect()).await?;
+            let packages = audit::known_packages(packages.unique().collect()).await;
+            // The fixes do not depend on it.
+            let packages = packages.unwrap_or_else(|err| {
+                warn!(
+                    "could not look up which packages in {} have advisories, so versions that are younger than the release age may move back: {err:#}",
+                    self.lockfile.display()
+                );
+                Default::default()
+            });
             for (package, version) in &locked {
                 if !worse.contains(&(package.name.clone(), version.clone()))
                     && packages.contains(package)
@@ -616,6 +624,38 @@ impl ActionAdvisories {
         self.0.iter().filter(affects).cloned().collect()
     }
 
+    /// What [`fixed_actions`] tells.
+    fn fixed(
+        &self,
+        moved: Vec<(&str, &str, &str)>,
+        used: &BTreeSet<(String, String)>,
+    ) -> Vec<Fixed> {
+        let mut fixed = vec![];
+        for (name, from, to) in moved {
+            // Nothing says what a commit without a version has.
+            if Release::parse(ACTIONS, to).is_none() {
+                continue;
+            }
+            let package = action_package(name);
+            let others = used
+                .iter()
+                .filter(|(other, _)| action_repo(other).eq_ignore_ascii_case(&package.name));
+            let versions = others.map(|(_, version)| version.as_str()).chain([to]);
+            let left = versions.flat_map(|version| self.possible(&package, version));
+            let left = left.collect_vec();
+            for advisory in self.affecting(&package, from) {
+                if !left.iter().any(|left| left.is_same(&advisory)) {
+                    fixed.push(Fixed {
+                        advisory,
+                        package: package.name.clone(),
+                        version: from.to_string(),
+                    });
+                }
+            }
+        }
+        fixed
+    }
+
     /// For each repository of actions, the release that fixes an advisory for a
     /// version in `used`, and that version.
     pub(super) fn fixes(
@@ -675,9 +715,11 @@ fn action_package(name: &str) -> OsvPackage {
 }
 
 /// The advisories that updates of actions fix, given each one's name and the
-/// versions it moves from and to.
+/// versions it moves from and to, and all that are in use after them. One that
+/// another use of the action still has is not fixed.
 pub(in crate::cli) async fn fixed_actions<'a>(
     moved: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    used: &BTreeSet<(String, String)>,
 ) -> Result<Vec<Fixed>> {
     let moved = moved.into_iter().collect_vec();
     if moved.is_empty() {
@@ -686,24 +728,7 @@ pub(in crate::cli) async fn fixed_actions<'a>(
     let Some(known) = ActionAdvisories::read().await? else {
         return Ok(vec![]);
     };
-    let mut fixed = vec![];
-    for (name, from, to) in moved {
-        let package = action_package(name);
-        let left = known.possible(&package, to);
-        // Nothing says what a commit without a version has.
-        if Release::parse(ACTIONS, to).is_none() {
-            continue;
-        }
-        for advisory in known.affecting(&package, from) {
-            if !left.iter().any(|left| left.is_same(&advisory)) {
-                fixed.push(Fixed {
-                    advisory,
-                    package: package.name.clone(),
-                    version: from.to_string(),
-                });
-            }
-        }
-    }
+    let mut fixed = known.fixed(moved, used);
     fixed.truncate(MAX_LISTED);
     Ok(fixed)
 }
@@ -878,6 +903,16 @@ mod tests {
         assert_eq!(fix("acme/files", "main"), "");
         // The fix has an advisory of its own.
         assert_eq!(fix("acme/bad", "v1.0.0"), "");
+        // An update fixes an advisory only when no other use still has it.
+        let fixed = |used: &[(&str, &str)]| {
+            let used = used.iter().map(|(n, v)| (n.to_string(), v.to_string()));
+            let moved = vec![("acme/scan/init", "v3.27.0", "v3.28.3")];
+            let fixed = known.fixed(moved, &used.collect()).into_iter();
+            fixed.map(|fixed| fixed.advisory.id).join(" ")
+        };
+        let init = ("acme/scan/init", "v3.28.3");
+        assert_eq!(fixed(&[init, ("acme/files", "v45.0.7")]), "B");
+        assert_eq!(fixed(&[init, ("Acme/scan/analyze", "v3.27.0")]), "");
     }
     #[test]
     fn aube_takes_fixes_and_keeps_the_ones_it_took() {

@@ -208,6 +208,21 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     })
 }
 
+/// The actions that workflows and composite actions at `root` use, each with its
+/// version.
+pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String)>> {
+    let mut used = BTreeSet::new();
+    for path in files(root, false) {
+        let path = path?;
+        if workflow(&path) || is_action(&path) {
+            let text = std::fs::read_to_string(root.join(&path))?;
+            let references = text.lines().filter_map(reference);
+            used.extend(references.map(|(name, version)| (name.to_string(), version.to_string())));
+        }
+    }
+    Ok(used)
+}
+
 /// Whether a workflow or composite action at `root` uses an action of another
 /// repository.
 fn used(root: &Path) -> Result<bool> {
