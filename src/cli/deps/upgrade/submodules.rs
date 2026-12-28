@@ -1040,10 +1040,10 @@ impl Checkouts {
         )
     }
 
-    fn command<'a>(&'a self, args: impl Iterator<Item = &'a str>) -> String {
+    fn command<'a>(&self, args: impl Iterator<Item = &'a str>) -> String {
         let root = self.root.to_string_lossy();
-        let words = ["git", "-C", &root].into_iter().chain(args);
-        shell_words::join(words)
+        let git = ["git", "-C", &root].map(str::to_owned);
+        shell_words::join(git.into_iter().chain(args.map(str::to_owned)))
     }
 
     /// The submodules inside the ones here that are not checked out.
