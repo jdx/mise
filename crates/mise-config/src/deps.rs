@@ -28,6 +28,19 @@ pub const BUILTIN_PROVIDERS: &[&str] = &[
     "git-submodule", // Git
 ];
 
+/// The providers `mise deps upgrade` has built in, whose names a project's own
+/// `[deps.<name>.upgrade]` cannot take. The first five refresh a lockfile, and the others plan
+/// their edits ahead; a test in mise compares both with the code.
+pub const UPGRADE_PROVIDERS: &[&str] = &[
+    "cargo",
+    "npm",
+    "go",
+    "bundler",
+    "uv",
+    "github-actions",
+    "docker",
+];
+
 /// Refresh the project's dependencies in a temporary copy of the listed files.
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
@@ -115,18 +128,14 @@ fn named_providers(schema: &mut schemars::Schema) {
         .get_mut("properties")
         .and_then(serde_json::Value::as_object_mut)
     {
-        for name in BUILTIN_PROVIDERS
+        let upgrade_only = UPGRADE_PROVIDERS
             .iter()
-            .copied()
-            .chain(["cargo", "github-actions", "docker"])
-        {
+            .filter(|name| !BUILTIN_PROVIDERS.contains(name));
+        for name in BUILTIN_PROVIDERS.iter().chain(upgrade_only).copied() {
             let mut schema = provider.clone();
             // These names already have an upgrade implementation. Keep
             // their install settings, including custom Cargo installers.
-            if matches!(
-                name,
-                "bundler" | "cargo" | "go" | "npm" | "uv" | "github-actions" | "docker"
-            ) {
+            if UPGRADE_PROVIDERS.contains(&name) {
                 schema["type"] = serde_json::json!("object");
                 // Install keys come from the reference above. Close the combined
                 // schema only after both sets of properties have been evaluated.

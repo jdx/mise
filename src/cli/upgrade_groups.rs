@@ -263,7 +263,7 @@ struct Claims {
 struct Universe {
     tools: Vec<String>,
     providers: BTreeMap<String, Option<BTreeSet<String>>>,
-    /// The docker images a group sees past its `exclude_paths`, by those
+    /// The packages a group sees past its `exclude_paths`, by those
     /// paths: a file one group skips is read only for the groups that do not.
     excluding: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
     /// The cargo requirements a bump can raise, and the packages a `plan`
@@ -271,7 +271,7 @@ struct Universe {
     /// it leaves the others to a group that refreshes them.
     bumpable: BTreeMap<String, BTreeSet<String>>,
     /// Providers whose names could not be listed, with why, by the
-    /// `exclude_paths` of the listing for docker. The groups that name one
+    /// `exclude_paths` of the listing if it reads them. The groups that name one
     /// fail, and the others still run.
     failed: BTreeMap<(String, Vec<String>), String>,
     /// Providers whose names for a group with `bump` could not be listed,
@@ -288,13 +288,14 @@ struct Universe {
 }
 
 impl Universe {
-    /// The key of a listing of `provider`'s names: only docker reads
-    /// `exclude_paths`.
+    /// The key of a listing of `provider`'s names, which only some providers
+    /// read `exclude_paths` for.
     fn key(provider: &str, exclude_paths: &[String]) -> (String, Vec<String>) {
-        match provider {
-            "docker" => (provider.to_string(), exclude_paths.to_vec()),
-            _ => (provider.to_string(), vec![]),
-        }
+        let paths = match deps_upgrade::group::excludes_paths(provider) {
+            true => exclude_paths.to_vec(),
+            false => vec![],
+        };
+        (provider.to_string(), paths)
     }
 
     /// Why `provider`'s names could not be listed for a group with
@@ -390,11 +391,23 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 ));
             }
         }
+        if !group.exclude_paths.is_empty()
+            && !group
+                .providers
+                .keys()
+                .any(|provider| deps_upgrade::group::excludes_paths(provider))
+        {
+            errors.push(format!(
+                "[upgrade_prs.groups.{name}] exclude_paths applies only to {}, which this group does not take",
+                deps_upgrade::group::excluding_paths()
+            ));
+        }
         for provider in group.providers.keys() {
-            // These two match excluded names themselves.
-            let excluded: &[String] = match provider.as_str() {
-                "github-actions" | "docker" => &[],
-                _ => &group.exclude_packages,
+            // A planner matches excluded names itself.
+            let excluded: &[String] = if deps_upgrade::group::is_planner(provider) {
+                &[]
+            } else {
+                &group.exclude_packages
             };
             if let Err(err) = Limits::new(provider, excluded, &group.allowed_versions) {
                 errors.push(format!("[upgrade_prs.groups.{name}] {err:#}"));
@@ -526,7 +539,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         .collect_vec();
                     earlier.extend(matched.iter().cloned());
                     let whole = untouched && matched.len() == names.len();
-                    if !matches!(provider.as_str(), "github-actions" | "docker")
+                    if !deps_upgrade::group::is_planner(provider)
                         && let Some(excluded) = &excluded
                     {
                         let own = withheld.entry(provider.as_str()).or_default();
@@ -1335,7 +1348,7 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
             universe.providers.insert(provider.to_string(), None);
             continue;
         }
-        if provider == "docker" {
+        if deps_upgrade::group::excludes_paths(provider) {
             // Each `exclude_paths` gets a listing of its own, so a file a
             // group skips is not read for it.
             for paths in uses.iter().map(|group| &group.exclude_paths).unique() {
@@ -1598,6 +1611,14 @@ async fn plan_group(
             .map(|(_, name)| name.clone())
             .collect();
         let plan = deps_upgrade::group::plan(&req).await?;
+        // One that a registry did not show in the first plan would land here
+        // without the pull request of its own that the group asks for.
+        if let Some(package) = plan.packages.iter().find(|package| package.breaking) {
+            bail!(
+                "a breaking update of {} appeared while the group was planned; run it again",
+                package.name
+            );
+        }
         main.packages.extend(plan.packages);
         main.upgrades.extend(plan.upgrades)?;
         for (split, packages) in separate {

@@ -8,6 +8,7 @@ pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod inputs;
 pub(in crate::cli) mod limits;
+pub(in crate::cli) mod planner;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -37,8 +38,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
-/// Select docker explicitly to pin Docker Hub and GHCR images in
-/// Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
+/// Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
+/// Compose files and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
@@ -127,8 +128,8 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, or the workflows and Dockerfiles docker and github-actions
-    /// edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a
+    /// --bump edits, or the workflows, Dockerfiles and Compose files docker and
+    /// github-actions edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a
     /// provider (`--pr-branch`), pushes it to the `origin` remote, and opens or
     /// updates a pull request against the current branch (`--pr-base`). A
     /// change to any other tracked file stops the pull request, and new files
@@ -179,10 +180,11 @@ struct PrFlags {
 fn default_pr_title(provider: Option<&str>) -> String {
     match provider {
         None => "Update project dependencies".into(),
-        Some("github-actions") => "Update GitHub Actions".into(),
-        Some("docker") => "Update Docker images".into(),
         Some("cargo") => "Update Cargo dependencies".into(),
-        Some(name) => format!("Update {name} dependencies"),
+        Some(name) => match planner::find(name) {
+            Some(planner) => planner.title().into(),
+            None => format!("Update {name} dependencies"),
+        },
     }
 }
 
@@ -256,8 +258,9 @@ impl DepsUpgrade {
     /// Discovers and plans the update. Returns what is left to run, or
     /// nothing when this was a preview or the update is already written.
     async fn prepare(mut self) -> Result<Option<Upgrades>> {
-        if self.provider.as_deref() != Some("docker") && !self.exclude_path.is_empty() {
-            bail!("--exclude-path requires docker");
+        let planner = self.provider.as_deref().and_then(planner::find);
+        if !self.exclude_path.is_empty() && !planner.is_some_and(|p| p.takes().exclude_path) {
+            bail!("--exclude-path requires {}", planner::excluding_paths());
         }
         let mut allowed = IndexMap::new();
         for arg in &self.allowed_version {
@@ -269,8 +272,15 @@ impl DepsUpgrade {
         if !allowed.is_empty() && !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
             bail!("--allowed-version requires the cargo or npm provider");
         }
-        if matches!(self.provider.as_deref(), Some("github-actions" | "docker")) {
-            return Ok(ci::run(&self).await?.map(|planned| Upgrades {
+        if let Some(planner) = planner {
+            if !self.age_exclude.is_empty() && !planner.takes().release_age {
+                bail!("--age-exclude does not apply to {}", planner.name());
+            }
+            // The warning reads the project's config, which can need the network.
+            planner::ensure_allowed()?;
+            custom::warn_unused(planner.name()).await;
+            let planned = planner::run(planner, &self).await?;
+            return Ok(planned.map(|planned| Upgrades {
                 planned: vec![planned],
                 ..Default::default()
             }));
@@ -1175,12 +1185,13 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         }
         locks.push(lock);
     }
-    let custom = if matches!(only, Some("bundler" | "cargo" | "go" | "npm" | "uv")) {
-        Vec::new()
-    } else {
-        let config = Config::get().await?;
-        custom::discover(&config, &cwd, only, enforced).await?
-    };
+    let custom =
+        if only.is_some_and(|name| BUILT_IN.iter().any(|(built_in, _, _)| *built_in == name)) {
+            Vec::new()
+        } else {
+            let config = Config::get().await?;
+            custom::discover(&config, &cwd, only, enforced).await?
+        };
     if let Some(name) = only
         && locks.is_empty()
         && custom.is_empty()

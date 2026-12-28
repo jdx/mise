@@ -176,7 +176,7 @@ pub static LOCAL_APPDATA: Lazy<PathBuf> =
 pub static MISE_FRIENDLY_ERROR: Lazy<bool> = Lazy::new(|| {
     // default behavior: friendly in release mode unless debug logging
     var_bool("MISE_FRIENDLY_ERROR")
-        .unwrap_or_else(|| !cfg!(debug_assertions) && log::max_level() < log::LevelFilter::Debug)
+        .unwrap_or_else(|| !cfg!(debug_assertions) && term_log_level() < LevelFilter::Debug)
 });
 
 pub static MISE_TOOL_STUB: Lazy<bool> =
@@ -412,6 +412,19 @@ pub static MISE_BIN_NAME: Lazy<&str> = Lazy::new(|| filename(&ARGV0));
 pub static MISE_LOG_FILE: Lazy<Option<PathBuf>> = Lazy::new(|| var_path("MISE_LOG_FILE"));
 
 pub static MISE_LOG_FILE_LEVEL: Lazy<Option<LevelFilter>> = Lazy::new(log_file_level);
+
+static TERM_LOG_LEVEL: RwLock<LevelFilter> = RwLock::new(LevelFilter::Off);
+
+/// The level the terminal shows, `Off` until the logger is set up. Ask this rather than
+/// `log::max_level()` whether the user wants verbose output: a log file can raise that one.
+pub fn term_log_level() -> LevelFilter {
+    *TERM_LOG_LEVEL.read().unwrap()
+}
+
+/// Only the logger calls this, when it applies the settings.
+pub fn set_term_log_level(level: LevelFilter) {
+    *TERM_LOG_LEVEL.write().unwrap() = level;
+}
 
 pub fn find_in_tree(base: &Path, rels: &[&[&str]]) -> Option<PathBuf> {
     for rel in rels {
