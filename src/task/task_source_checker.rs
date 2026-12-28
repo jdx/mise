@@ -545,7 +545,9 @@ pub(crate) async fn save_checksum(
         if let Some(dir) = path.parent() {
             file::create_dir_all(dir)?;
         }
-        file::write(&path, baseline_contents(task, &hash))?;
+        // Replaced whole: writing in place could leave the end of an overlapping run's longer
+        // list of upstream projects behind this one's hash.
+        file::write_atomic_unsynced(&path, baseline_contents(task, &hash))?;
     }
     // This run did all of the task's work.
     let _ = std::fs::remove_file(partial_run_path(task, &root));

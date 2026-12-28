@@ -197,10 +197,11 @@ for hash_contents in 0 1; do
   echo "$hash_contents again" >packages/lib/src/index.js
   assert_contains "mise run //packages/app:unmatched" "../config/src/index.js"
 
-  # With the same projects as the last run, it lists only what changed.
+  # With the same projects as the last run, it lists only what changed. `config` would come
+  # before `lib`, so this also shows that its file is left out.
   sleep 0.1
   echo "$hash_contents last" >packages/lib/src/index.js
-  assert_not_contains "mise run //packages/app:unmatched" "../config/src/index.js"
+  assert_contains "mise run //packages/app:unmatched" "files:../lib/src/index.js"
   rm -r packages/config/src
 done
 echo "$without_config" >packages/app/package.json
