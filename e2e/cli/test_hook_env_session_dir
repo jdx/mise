@@ -143,6 +143,12 @@ old"
 settle
 echo 'export LATER=1' >project/later.sh
 expect "the script added" full old
+for kind in source file; do
+  echo "env._.$kind = 'later/*'" >project/mise.local.toml
+  settle
+  expect "a $kind glob" full old
+  expect "a $kind glob, which more can match later" full old
+done
 cat >project/mise.local.toml <<'EOT'
 env._.file = "later.env"
 EOT
@@ -180,6 +186,32 @@ echo 'shell_alias.other_alias = "echo other"' >other/mise.toml
 both='eval "$(mise hook-env -s bash)"; cd ../other; eval "$(mise hook-env -s bash --env-only)"; eval "$(mise hook-env -s bash)"; alias; mise hook-env -s bash | wc -c | tr -d " "'
 assert "cd project && bash -c '$both'" "alias other_alias='echo other'
 0"
+
+# Hooks run for the change since the last normal run, which env-only runs are not.
+mkdir left entered
+echo "hooks.leave = 'echo left >>../events'" >left/mise.toml
+echo "hooks.enter = 'echo entered >>../events'" >entered/mise.toml
+cat >hooks.sh <<'EOT'
+eval "$(mise hook-env -s bash)"
+eval "$(mise hook-env -s bash --env-only)"
+cd ../entered
+eval "$(mise hook-env -s bash --env-only)"
+eval "$(mise hook-env -s bash)"
+eval "$(mise hook-env -s bash)"
+EOT
+assert "cd left && bash ../hooks.sh"
+assert "cat events" "left
+entered"
+# The same goes for a config that is added without leaving the directory.
+cat >added.sh <<'EOT'
+eval "$(mise hook-env -s bash)"
+echo "hooks.enter = 'echo added >>../events'" >mise.toml
+eval "$(mise hook-env -s bash --env-only)"
+eval "$(mise hook-env -s bash)"
+EOT
+mkdir added
+assert "cd added && bash ../added.sh"
+assert "tail -n1 events" "added"
 
 # What direnv holds is not written either.
 encode='import base64,json,os,zlib

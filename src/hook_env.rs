@@ -414,6 +414,16 @@ fn shell_setup_pending() -> bool {
     PREV_SESSION.env_only && !replay::env_only_requested()
 }
 
+/// The configs the shell was last set up for, which this run compares its own with to find the
+/// hooks to run.
+pub(crate) fn previous_configs() -> &'static IndexSet<PathBuf> {
+    if shell_setup_pending() {
+        &PREV_SESSION.entered_configs
+    } else {
+        &PREV_SESSION.loaded_configs
+    }
+}
+
 pub(crate) fn dir_change() -> Option<(Option<PathBuf>, PathBuf)> {
     let previous = if shell_setup_pending() {
         &PREV_SESSION.entered
@@ -554,6 +564,9 @@ pub struct HookEnvSession {
     /// With `env_only`, the directory of the last normal run, if the shell had one.
     #[serde(default, with = "session_paths::option")]
     entered: Option<PathBuf>,
+    /// With `env_only`, the configs of that run, whose hooks the shell ran.
+    #[serde(default, with = "session_paths")]
+    entered_configs: IndexSet<PathBuf>,
     /// Whether the full run that wrote this session found `hook_env.chpwd_only`
     /// off and `hook_env.cache_ttl` unset, which lets the fast path skip
     /// loading settings. False in sessions from older mise versions.
@@ -597,11 +610,13 @@ impl HookEnvSession {
     /// Records that this run set no aliases and ran no hooks, so the next normal run has to.
     pub fn leave_setup_pending(&mut self) {
         self.env_only = true;
-        self.entered = if PREV_SESSION.env_only {
-            PREV_SESSION.entered.clone()
+        let (dir, configs) = if PREV_SESSION.env_only {
+            (&PREV_SESSION.entered, &PREV_SESSION.entered_configs)
         } else {
-            PREV_SESSION.dir.clone()
+            (&PREV_SESSION.dir, &PREV_SESSION.loaded_configs)
         };
+        self.entered.clone_from(dir);
+        self.entered_configs.clone_from(configs);
     }
 
     /// When the newest of the session's files last changed, in milliseconds since the epoch.
@@ -1118,6 +1133,7 @@ pub async fn build_session(
         latest_update: mtime_to_millis(max_modtime),
         env_only: false,
         entered: None,
+        entered_configs: IndexSet::new(),
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
     })
 }

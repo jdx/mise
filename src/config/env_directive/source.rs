@@ -29,6 +29,10 @@ impl EnvResults {
         let operator_owned = crate::config::is_global_config(ctx.source)
             && !crate::config::is_glob_pattern(&s)
             && !super::is_templated(&input);
+        if path.dir.is_some() {
+            // A script that starts to match a glob is not in the env cache key.
+            ctx.results.has_uncacheable = true;
+        }
         for p in ctx.expand_path(&path) {
             if !p.exists() {
                 // Nothing to run until it is there.

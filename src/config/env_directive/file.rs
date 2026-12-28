@@ -177,6 +177,10 @@ impl EnvResults {
             return Ok(out);
         }
         let expand = expand && crate::config::Settings::get().env_shell_expand;
+        if patterns.iter().any(|pattern| pattern.dir.is_some()) {
+            // A file that starts to match a glob is not in the env cache key.
+            ctx.results.has_uncacheable = true;
+        }
         // Accumulate loaded vars so opted-in expansion can reference values from
         // an earlier file in the same directive or an earlier env block.
         let mut acc: TeraEnvMap = ctx.exec_env.clone();
