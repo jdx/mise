@@ -299,13 +299,12 @@ impl Session<'_> {
                     return Err(err).wrap_err("running the trusted development command");
                 }
             };
-            // Bubblewrap's own status if it can't start. A hook can change what the
-            // shell finds, so nothing is said with one.
-            let reason = (status.code() == Some(1) && !self.options.shell_hook)
-                .then(|| nested::explain(&args[0], &plan))
-                .flatten();
             running.finish()?;
-            if let Some(reason) = reason {
+            // Bubblewrap's own status if it can't start.
+            if status.code() == Some(1)
+                && let inputs = plan.inputs().map(|object| object.path.as_path())
+                && let Some(reason) = nested::explain(&args[0], inputs)
+            {
                 warn!("{reason}");
             }
             status

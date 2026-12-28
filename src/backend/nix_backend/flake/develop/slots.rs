@@ -139,7 +139,7 @@ pub(super) fn acquire<T>(
     for _ in 0..3 {
         let existing = slots(&dir)?;
         let mut stale = None;
-        let mut old = BTreeSet::new();
+        let mut old = false;
         for &n in &existing {
             let slot = Slot::new(&dir, n);
             if slot.id().as_deref() != Some(id.as_str()) {
@@ -161,7 +161,7 @@ pub(super) fn acquire<T>(
                      its buildFHSEnv program, which needs a store in /nix",
                     slot.inputs.display()
                 );
-                old.insert(n);
+                old = true;
                 continue;
             }
             match fill(&slot.inputs, Fill::Reusable) {
@@ -185,7 +185,7 @@ pub(super) fn acquire<T>(
             }
         }
         let recorded = kept(&dir);
-        for n in candidates(&dir, &existing, &recorded, stale, &old) {
+        for n in candidates(&dir, &existing, &recorded, stale, old) {
             let slot = Slot::new(&dir, n);
             let lock = open_lock(&slot.lock)?;
             if lock.try_lock().is_err() {
@@ -275,14 +275,14 @@ impl Slot {
 /// Slots to fill, in order of preference: the one that failed verification,
 /// then any never filled, then a new one while fewer than [KEEP] exist, then
 /// the least recently filled, then new ones up to [MAX] when every kept slot
-/// is in use. The ones that records of prepared shells keep come last, without
-/// those in `old`: this shell's own inputs, which work but for one program.
+/// is in use. The ones that records of prepared shells keep come last, and not
+/// at all if this shell has `old` inputs, which work but for one program.
 fn candidates(
     dir: &Path,
     existing: &[usize],
     recorded: &BTreeSet<usize>,
     stale: Option<usize>,
-    old: &BTreeSet<usize>,
+    old: bool,
 ) -> Vec<usize> {
     let mut kept: Vec<(Option<std::time::SystemTime>, usize)> = existing
         .iter()
@@ -309,8 +309,9 @@ fn candidates(
     }
     order.extend(filled.iter().map(|(_, n)| n));
     order.extend(fresh);
-    let last = recorded.difference(old);
-    order.extend(last.filter(|n| Some(**n) != stale));
+    if !old {
+        order.extend(recorded.iter().filter(|n| Some(**n) != stale));
+    }
     order
 }
 
@@ -567,16 +568,16 @@ mod tests {
         }
         let existing = slots(&dir)?;
         let recorded = [0, 1].into();
-        let order = candidates(&dir, &existing, &recorded, None, &BTreeSet::new());
+        let order = candidates(&dir, &existing, &recorded, None, false);
         // Two others are filled, so there is room for new ones first.
         assert_eq!(order[..4], [4, 2, 3, 5]);
         assert_eq!(order[MAX - 2..], [0, 1]);
         assert_eq!(order.len(), MAX);
-        // Terminals may have this one's inputs open, so not even then. Without
-        // a record, it is like any other.
-        let order = candidates(&dir, &existing, &recorded, None, &[1, 2].into());
-        assert_eq!(order[..3], [4, 2, 3]);
-        assert_eq!(order[MAX - 3..], [99, 0]);
+        // Terminals may have those open, which old inputs are no reason to break.
+        let order = candidates(&dir, &existing, &recorded, None, true);
+        assert_eq!(order[..4], [4, 2, 3, 5]);
+        assert_eq!(order.len(), MAX - 2);
+        assert!(!order.contains(&0) && !order.contains(&1));
         Ok(())
     }
 
