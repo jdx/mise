@@ -353,7 +353,10 @@ a redirect with it:
   (`MISE_GITLAB_ENTERPRISE_TOKEN` never goes to gitlab.com).
 - Tokens from [`gitlab_tokens.toml`](/dev-tools/github-tokens.html),
   the glab CLI, a [credential command](/dev-tools/github-tokens.html#credential-command)
-  or git's credential helpers belong to a host already.
+  or git's credential helpers belong to a host already. For a server with a port of
+  its own, use the name with the port, such as `"gitlab.example.com:8443"`, because
+  another port can be another service. A credential command gets the same name, and
+  one that ignores it answers for every server.
 - A server with plain `http` gets none of them, unless it is on the same computer or
   `GITLAB_HOST` names it with `http://`. A CI job on such a server needs that too.
 

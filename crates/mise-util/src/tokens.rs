@@ -438,6 +438,17 @@ fn credential_host(host: &str, port: Option<u16>) -> String {
     }
 }
 
+/// The name `server` has in a file of tokens: its host, with the port unless it
+/// is the usual one, as another port can be another service.
+pub fn server_key(server: &url::Url) -> Option<String> {
+    Some(credential_host(server.host_str()?, server.port()))
+}
+
+/// Whether `name`, a key of a file of tokens, is a server on `host`.
+pub fn is_on_host(name: &str, host: &str) -> bool {
+    url::Url::parse(&format!("https://{name}")).is_ok_and(|url| url.host_str() == Some(host))
+}
+
 /// Get a token by running `git credential fill`.
 ///
 /// Git identifies a credential by protocol and by host including any port, so
@@ -1095,6 +1106,23 @@ logins:
                 "{cmd} inherited it in {inherited_in:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_server_is_named_with_a_port_of_its_own() {
+        for (server, key) in [
+            ("https://git.example.com", "git.example.com"),
+            ("https://git.example.com:443", "git.example.com"),
+            ("https://git.example.com:8443", "git.example.com:8443"),
+            ("https://[2001:db8::1]:8443", "[2001:db8::1]:8443"),
+        ] {
+            let server = url::Url::parse(server).unwrap();
+            assert_eq!(super::server_key(&server).as_deref(), Some(key));
+        }
+        let on_host = |name| super::is_on_host(name, "git.example.com");
+        assert!(on_host("git.example.com"));
+        assert!(on_host("git.example.com:8443"));
+        assert!(!on_host("git.example.com.evil.example"));
     }
 
     #[test]

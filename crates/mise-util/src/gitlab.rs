@@ -497,7 +497,8 @@ pub fn resolve_token_to_write(server: &url::Url) -> Option<(String, TokenSource)
     if is_in_the_clear(server) {
         return None;
     }
-    resolve_token_from(host, Some(server), env_tokens_are_for(server))
+    let key = tokens::server_key(server)?;
+    resolve_token_from(host, &key, Some(server), env_tokens_are_for(server))
 }
 
 /// Whether anyone on the way to `server` could read a token: it has plain http,
@@ -576,19 +577,23 @@ fn server_url(server: &str) -> Option<url::Url> {
 /// mise or the glab CLI has a token for it.
 pub fn is_known_host(host: &str) -> bool {
     env_server().is_some_and(|server| server.host_str() == Some(host))
-        || MISE_GITLAB_TOKENS.contains_key(host)
-        || (Settings::get().gitlab.glab_cli_tokens && GLAB_HOSTS.contains_key(host))
+        || MISE_GITLAB_TOKENS
+            .keys()
+            .any(|name| tokens::is_on_host(name, host))
+        || (Settings::get().gitlab.glab_cli_tokens
+            && GLAB_HOSTS.keys().any(|name| tokens::is_on_host(name, host)))
 }
 
 /// [`resolve_token`] for a request to `url`, when the caller has one.
 fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, TokenSource)> {
-    resolve_token_from(host, url, true)
+    resolve_token_from(host, host, url, true)
 }
 
 /// [`resolve_token_inner`], reading the token environment variables only with
-/// `from_env`.
+/// `from_env`, and the other places for the server they name `key`.
 fn resolve_token_from(
     host: &str,
+    key: &str,
     url: Option<&url::Url>,
     from_env: bool,
 ) -> Option<(String, TokenSource)> {
@@ -627,20 +632,19 @@ fn resolve_token_from(
     // 3. credential_command
     let credential_command = &settings.gitlab.credential_command;
     if !credential_command.is_empty()
-        && let Some(token) =
-            tokens::get_credential_command_token("gitlab", credential_command, host)
+        && let Some(token) = tokens::get_credential_command_token("gitlab", credential_command, key)
     {
         return Some((token, TokenSource::CredentialCommand));
     }
 
     // 4. gitlab_tokens.toml
-    if let Some(token) = MISE_GITLAB_TOKENS.get(host) {
+    if let Some(token) = MISE_GITLAB_TOKENS.get(key) {
         return Some((token.clone(), TokenSource::TokensFile));
     }
 
     // 5. glab CLI config.yml
     if settings.gitlab.glab_cli_tokens
-        && let Some(token) = GLAB_HOSTS.get(host)
+        && let Some(token) = GLAB_HOSTS.get(key)
     {
         return Some((token.clone(), TokenSource::GlabCli));
     }
