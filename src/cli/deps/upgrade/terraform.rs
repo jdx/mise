@@ -278,7 +278,7 @@ impl Project {
         let files = self.configs.keys().chain(self.links.keys());
         let dirs: BTreeSet<&Path> = files.map(|path| parent(path)).collect();
         let (mut providers, mut modules) = (vec![], vec![]);
-        for (dir, opentofu) in dirs.into_iter().cartesian_product(tools) {
+        for (dir, opentofu) in dirs.into_iter().cartesian_product(Vec::from_iter(tools)) {
             let settled = self.settled(dir, opentofu);
             providers.extend(settled.providers);
             modules.extend(settled.calls.iter().filter_map(|call| {
