@@ -215,3 +215,61 @@ assert_contains "cat compose.yaml" "$registry/team/closed:v1.9.0@sha256:$(digest
 printf 'FROM 127.0.0.1:1/team/app:1.0\nFROM redis:7.2\n' >Dockerfile
 assert "MISE_HTTP_RETRIES=0 $upgrade --dry-run --json --exclude-path compose.yaml | jq -r '.[] | .name + \" \" + (.deferred | tostring)'" "redis false
 127.0.0.1:1/team/app true"
+
+# Images in Kubernetes manifests and Kustomize files are for the kubernetes
+# provider, which only a command or a group that names it runs.
+rm compose.yaml Dockerfile
+mkdir -p k8s/upstream
+cat >k8s/app.yaml <<YAML
+# The app.
+apiVersion: apps/v1
+kind: Deployment
+spec:
+  template:
+    spec:
+      initContainers:
+        - image: 'redis:7.2' # quoted
+      containers:
+        - {name: app, image: $registry/team/open:v1.9.0}
+        - {name: chosen, image: "\${IMAGE}:1.0"}
+---
+apiVersion: v1
+kind: ConfigMap
+data: {image: "redis:7.2"}
+YAML
+cp k8s/app.yaml k8s/upstream/app.yml
+cat >k8s/kustomization.yaml <<YAML
+images:
+  - name: db
+    newName: postgres
+    newTag: "16" # major only
+  - name: redis
+    newTag: "7.2"
+    digest: sha256:$(digest old)
+YAML
+printf 'apiVersion: v1\nkind: Pod\nmetadata:\n{{ toYaml .x }\nspec: {containers: [{image: redis:7.2}]}\n' >k8s/template.yaml
+cp -R k8s before
+upgrade="mise deps upgrade kubernetes"
+assert "mise deps upgrade docker --bump --dry-run --json" "[]"
+assert "mise upgrade --pr --dry-run --json | jq -r '.[].branch'" ""
+assert "$upgrade --dry-run --json --exclude-path k8s/upstream --exclude-path before | jq -r '.[] | .path + \" \" + .from'" "k8s/app.yaml $registry/team/open:v1.9.0
+k8s/app.yaml redis:7.2
+k8s/kustomization.yaml redis:7.2@sha256:$(digest old)"
+$upgrade --bump --minimum-release-age 7d --age-exclude "$registry/team/open" --exclude-path k8s/upstream --exclude-path before
+redis="$(digest library/redis:8.0)"
+assert "diff before/app.yaml k8s/app.yaml | grep '^>'" ">         - image: 'redis:8.0@sha256:$redis' # quoted
+>         - {name: app, image: $open}"
+assert "diff before/kustomization.yaml k8s/kustomization.yaml | grep '^>'" ">     newTag: \"17\" # major only
+>     newTag: \"8.0\"
+>     digest: sha256:$redis"
+assert "diff before/upstream/app.yml k8s/upstream/app.yml && diff before/template.yaml k8s/template.yaml" ""
+rm -r k8s
+mv before k8s
+cat >mise.toml <<'TOML'
+[upgrade_prs.groups.cluster]
+kubernetes = ["re*"]
+bump = true
+breaking = "separate"
+exclude_paths = ["k8s/upstream", "k8s/app.yaml"]
+TOML
+assert "mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + .packages[0].to'" "mise/upgrade-cluster--kubernetes/redis redis:8.0@sha256:$redis"

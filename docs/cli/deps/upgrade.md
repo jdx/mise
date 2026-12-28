@@ -13,6 +13,8 @@ Refresh project dependencies using built-in or configured upgrade providers
 
 Select docker explicitly to pin the container images in Dockerfiles,
 Compose files and GitHub workflows. Add --bump for numeric tags.
+Select kubernetes explicitly to do the same in Kubernetes manifests and
+Kustomize files, which docker leaves alone.
 Select github-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh-actions-lock.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
@@ -36,7 +38,7 @@ make it unreadable by older clients such as npm 6.
 
   Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 - **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)
-- **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker (repeatable)
+- **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker or kubernetes (repeatable)
 - **`--exclude-package <NAME>`** — Skip a named GitHub Action or Docker image (repeatable)
 - **`--age-exclude <NAME>`** — Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump

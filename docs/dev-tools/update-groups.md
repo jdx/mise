@@ -63,7 +63,8 @@ Custom `github-actions` and `docker` groups pin actions to commit SHAs with
 version comments and Docker images to digests, just as
 `mise deps upgrade github-actions` and `mise deps upgrade docker` do. A `docker`
 group reads [Dockerfiles, Compose files and workflows](/dev-tools/deps.html#docker-images);
-use `exclude_paths` to leave out files it should not change. The
+use `exclude_paths` to leave out files it should not change. Images in Kubernetes
+manifests need a [`kubernetes`](/dev-tools/deps.html#kubernetes) group. The
 `actions` group uses [arbitre](/dev-tools/deps.html#github-actions), and
 relocks `.github/workflows/actions.lock` with `gh-actions-lock` when the
 repository tracks one. mise installs the latest release of both when the project
@@ -108,14 +109,14 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                      |
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                             |
-| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, or a custom `[deps.<name>.upgrade]` provider                               |
-| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `docker`, `github-actions`, and `plan` providers                              |
+| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, or a custom `[deps.<name>.upgrade]` provider                 |
+| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `docker`, `kubernetes`, `github-actions`, and `plan` providers                |
 | `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                      |
 | `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                      |
 | `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                        |
 | `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                           |
 | `age_exclude`         | Crates, GitHub Actions repositories, or Docker images exempt from `minimum_release_age`                                                                                                                       |
-| `exclude_paths`       | Project-relative files or directories the `docker` provider skips                                                                                                                                             |
+| `exclude_paths`       | Project-relative files or directories the `docker` and `kubernetes` providers skip                                                                                                                            |
 | `exclude_packages`    | GitHub Actions, reusable workflows, or Docker images (`name` or `name:tag`) left untouched; they do not fall through to a later group, and an excluded action is skipped by every group in the same directory |
 | `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                              |
 | `verify`              | Task to run after upgrading (as `--pr-verify`, without GitHub token variables); the group opens no pull request if it fails                                                                                   |
@@ -157,15 +158,15 @@ and lists globs of package names:
 
 - `cargo` and `npm` match manifest requirements (`cargo` packages also include
   crates present only in `Cargo.lock`). `go` matches modules required by
-  `go.mod`, `bundler` matches gems in `Gemfile.lock`, `docker` matches image
-  names, and `github-actions` and custom `plan` providers match packages with
+  `go.mod`, `bundler` matches gems in `Gemfile.lock`, `docker` and
+  `kubernetes` match image names, and `github-actions` and custom `plan` providers match packages with
   an available update.
 - `uv` and custom providers with a `run` command update their files as a whole,
   so a group must take them with `["*"]` and cannot combine them with
   `bump = true`.
 - Without `bump`, the first group taking all of a provider's packages refreshes
   the lockfile as `mise deps upgrade` does. A partial subset updates only those
-  packages for `cargo`, `bundler`, `go`, `github-actions`, `docker`, and `plan`
+  packages for `cargo`, `bundler`, `go`, `github-actions`, `docker`, `kubernetes`, and `plan`
   providers; `npm` refreshes its lockfile whole and requires `bump = true` for
   a subset.
 - A `cargo` or `npm` group with `bump = true` raises requirements where a newer
@@ -255,7 +256,7 @@ Some package managers have constraints on release-age filtering:
   `minimum_release_age = "0s"` on Cargo groups instead.
 - `bundler` requires a Bundler version that supports `bundle lock --cooldown`
   (rounded up to whole days).
-- `docker` checks when the registry received an image, which
+- `docker` and `kubernetes` check when the registry received an image, which
   [not every registry says](/dev-tools/deps.html#image-registries). If a date
   cannot be verified, the update is deferred; `age_exclude` lets that image move.
 

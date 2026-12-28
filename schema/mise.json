@@ -7932,6 +7932,14 @@
           "properties": {
             "upgrade": false
           }
+        },
+        "kubernetes": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         }
       },
       "additionalProperties": {
@@ -13712,7 +13720,7 @@
           "description": "the groups, each opening its own pull request on the branch named after it",
           "additionalProperties": {
             "type": "object",
-            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
+            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, kubernetes, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
             "properties": {
               "tools": {
                 "type": "array",
@@ -13771,7 +13779,7 @@
               },
               "exclude_paths": {
                 "type": "array",
-                "description": "project-relative files or directories the docker provider skips",
+                "description": "project-relative files or directories the docker and kubernetes providers skip",
                 "items": {
                   "type": "string"
                 }

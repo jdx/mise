@@ -682,6 +682,46 @@ Registries use HTTPS, except loopback addresses and those in
 [`url_replacements`](/configuration/settings.html#url_replacements) apply only
 to Docker Hub and `ghcr.io`.
 
+### Kubernetes images {#kubernetes}
+
+`mise deps upgrade kubernetes` updates images in Kubernetes manifests and
+Kustomize files. It resolves images, tags and release ages as
+[`docker`](#docker-images) does, and takes the same options:
+
+```sh
+mise deps upgrade kubernetes --dry-run --json
+mise deps upgrade kubernetes --bump --minimum-release-age 7d --exclude-path vendor-manifests
+```
+
+It is a provider of its own because a project can hold manifests it copied from
+another, such as an operator's release, and those should move with that release.
+The `docker` provider and mise's
+[built-in update pull requests](/dev-tools/upgrade-prs.html) leave manifests
+alone. To get pull requests for them, add a group, which also says which
+directories to skip:
+
+```toml [mise.toml]
+[upgrade_prs.groups.kubernetes]
+kubernetes = ["*"]
+bump = true
+exclude_paths = ["deploy/cert-manager"]
+```
+
+It reads:
+
+- Kubernetes objects: YAML documents with `apiVersion` and `kind`, in any
+  `.yaml` or `.yml` file that Git does not ignore. It updates the `image` of
+  `containers`, `initContainers` and `ephemeralContainers` at any depth, so
+  custom resources with a pod template work too. It reads no other YAML
+  document, no image field a custom resource defines itself, and no manifest
+  inside a string
+- Kustomize files (`kustomization.yaml`, `kustomization.yml`, `Kustomization`):
+  entries of `images` with a `newTag`, which it moves together with their
+  `digest`. An entry without a digest does not get one
+
+Values with variables or templates stay as they are, and a file that is not YAML
+until it is rendered, like most Helm chart templates, is skipped.
+
 ### GitHub Actions
 
 Use `mise deps upgrade github-actions` to update GitHub Actions, reusable
