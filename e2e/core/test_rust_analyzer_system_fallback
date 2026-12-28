@@ -87,9 +87,10 @@ assert_contains "$TEST_SHIMS/rust-analyzer +with-ra" "$TEST_SHIMS"
 assert_fail_contains "$TEST_SHIMS/rust-analyzer +other" "rust-analyzer is not installed"
 
 # rustup is not asked outside the sandbox the command is to run in
+assert_contains "cat '$RUSTUP_HOME/calls'" "which --toolchain with-ra rust-analyzer"
 rm "$RUSTUP_HOME/calls"
 assert_contains "mise exec --deny-env --allow-env='*' -- rust-analyzer +with-ra" "component "
-assert_not_contains "cat '$RUSTUP_HOME/calls' 2>/dev/null || true" "which rust-analyzer"
+assert_not_contains "cat '$RUSTUP_HOME/calls' 2>/dev/null || true" "which"
 mv "$RUSTUP_HOME/with-ra" "$RUSTUP_HOME/rust-analyzer"
 
 # An activated shell remembers what a command wrapper ran. That must not keep the

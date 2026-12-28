@@ -1898,15 +1898,19 @@ fn rustup_proxy_dir_is_usable(bin_dir: &Path) -> bool {
 }
 
 /// Whether `program` is a proxy of the `rustup` beside it, which installs its proxies as links to
-/// itself. For an external rustup on Windows mise copies both, so there the two are the same size.
+/// itself. For an external rustup on Windows mise copies both, so there the two hold the same bytes.
 pub(crate) fn is_rustup_proxy(program: &Path, rustup: &Path) -> bool {
     same_file::is_same_file(program, rustup).unwrap_or(false)
         || (cfg!(windows)
             && program.starts_with(rust_proxies_root())
-            && matches!(
-                (program.metadata(), rustup.metadata()),
-                (Ok(program), Ok(rustup)) if program.len() == rustup.len()
-            ))
+            && has_same_contents(program, rustup))
+}
+
+fn has_same_contents(a: &Path, b: &Path) -> bool {
+    let len = |path: &Path| path.metadata().map(|metadata| metadata.len()).ok();
+    len(a).is_some()
+        && len(a) == len(b)
+        && matches!((std::fs::read(a), std::fs::read(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Whether `toolchain`, or without one the toolchain `rustup` selects in this process's
@@ -3225,6 +3229,24 @@ targets = ["wasm32-wasip1", " wasm32-wasip1 "]
     /// working directory's rust-toolchain.toml, which a project nobody trusted
     /// can name.
     #[cfg(unix)]
+    #[test]
+    fn a_program_of_the_size_of_rustup_is_not_its_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let [rustup, copy, standalone, linked] =
+            ["rustup", "copy", "standalone", "linked"].map(|name| dir.path().join(name));
+        std::fs::write(&rustup, "rustup").unwrap();
+        std::fs::write(&copy, "rustup").unwrap();
+        std::fs::write(&standalone, "analyz").unwrap();
+        std::fs::hard_link(&rustup, &linked).unwrap();
+
+        assert!(has_same_contents(&copy, &rustup));
+        assert!(!has_same_contents(&standalone, &rustup));
+        assert!(!has_same_contents(&dir.path().join("missing"), &rustup));
+
+        assert!(is_rustup_proxy(&linked, &rustup));
+        assert!(!is_rustup_proxy(&standalone, &rustup));
+    }
+
     #[test]
     fn rustup_proxy_probe_never_uses_the_directory_toolchain() {
         let root = tempfile::tempdir().unwrap();

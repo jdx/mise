@@ -1095,10 +1095,16 @@ pub fn leads_to_shim(path: &Path) -> bool {
 /// Whether `program` is a rustup `rust-analyzer` proxy. What it runs depends on whether the active
 /// toolchain has that component, see [`rust_analyzer_proxy_path`].
 pub fn is_rust_analyzer_proxy(program: &Path) -> bool {
-    program
-        .file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| command_name_without_exe_suffix(name) == RUST_ANALYZER)
+    // A bare name is one no lookup resolved. The files of that name in the working directory are
+    // not what it would run.
+    let is_path = program
+        .parent()
+        .is_some_and(|dir| !dir.as_os_str().is_empty());
+    is_path
+        && program
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| command_name_without_exe_suffix(name) == RUST_ANALYZER)
         && crate::plugins::core::rust::is_rustup_proxy(program, &rustup_beside(program))
 }
 
