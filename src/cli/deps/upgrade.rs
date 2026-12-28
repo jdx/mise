@@ -157,7 +157,8 @@ pub(super) struct DepsUpgrade {
     /// other tracked file stops the pull request, and new files it does not own
     /// are left out. The package managers and commands it runs do not see the
     /// token variables of GitHub or of the service the project is on, except
-    /// for the git commands of git-submodule itself. The checkout is left as it
+    /// for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN`
+    /// stays, as its package registries need it. The checkout is left as it
     /// was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
