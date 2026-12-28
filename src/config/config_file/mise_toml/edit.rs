@@ -48,14 +48,23 @@ impl MiseToml {
     }
 
     pub fn set_backend_alias(&mut self, fa: &BackendArg, to: &str) -> eyre::Result<()> {
-        self.doc_mut()?
+        let mut doc = self.doc_mut()?;
+        let aliases = doc
             .get_mut()
             .unwrap()
             .entry("tool_alias")
             .or_insert_with(table)
             .as_table_like_mut()
-            .unwrap()
-            .insert(&fa.short, value(to));
+            .unwrap();
+        // Keep the other keys of an entry written as a table.
+        match aliases.get_mut(&fa.short) {
+            Some(alias) if alias.is_table_like() => {
+                insert_preserving_decor(alias, "backend", value(to));
+            }
+            _ => {
+                aliases.insert(&fa.short, value(to));
+            }
+        }
         Ok(())
     }
 
@@ -88,7 +97,7 @@ impl MiseToml {
         let doc = doc.get_mut().unwrap();
         // Remove from both tool_alias and deprecated alias sections
         for section in ["tool_alias", "alias"] {
-            if let Some(aliases) = doc.get_mut(section).and_then(|v| v.as_table_mut()) {
+            if let Some(aliases) = doc.get_mut(section).and_then(|v| v.as_table_like_mut()) {
                 aliases.remove(&fa.short);
                 if aliases.is_empty() {
                     doc.as_table_mut().remove(section);
@@ -103,7 +112,10 @@ impl MiseToml {
         for alias_map in [&mut self.tool_alias, &mut self.alias] {
             if let Some(aliases) = alias_map.get_mut(&fa.short) {
                 aliases.versions.shift_remove(from);
-                if aliases.versions.is_empty() && aliases.backend.is_none() {
+                if aliases.versions.is_empty()
+                    && aliases.backend.is_none()
+                    && aliases.metadata.is_empty()
+                {
                     alias_map.shift_remove(&fa.short);
                 }
             }
@@ -112,12 +124,14 @@ impl MiseToml {
         let doc = doc.get_mut().unwrap();
         // Remove from both tool_alias and deprecated alias sections in doc
         for section in ["tool_alias", "alias"] {
-            if let Some(aliases) = doc.get_mut(section).and_then(|v| v.as_table_mut()) {
+            if let Some(aliases) = doc.get_mut(section).and_then(|v| v.as_table_like_mut()) {
                 if let Some(alias) = aliases
                     .get_mut(&fa.to_string())
-                    .and_then(|v| v.as_table_mut())
+                    .and_then(|v| v.as_table_like_mut())
                 {
-                    if let Some(versions) = alias.get_mut("versions").and_then(|v| v.as_table_mut())
+                    if let Some(versions) = alias
+                        .get_mut("versions")
+                        .and_then(|v| v.as_table_like_mut())
                     {
                         versions.remove(from);
                         if versions.is_empty() {

@@ -303,16 +303,24 @@ impl Search {
 
 fn search_description(tool: &ToolCatalogEntry) -> String {
     match &tool.source {
-        ToolCatalogSource::Registry(registry_tool) => get_description(registry_tool),
-        ToolCatalogSource::Backend => tool.description.clone().unwrap_or_else(|| tool.id.clone()),
+        ToolCatalogSource::Registry(registry_tool) => get_description(
+            registry_tool,
+            tool.description.as_deref(),
+            tool.url.as_deref(),
+        ),
+        ToolCatalogSource::Backend => format_description(
+            tool.description.as_deref().unwrap_or(&tool.id),
+            tool.url.as_deref().unwrap_or_default(),
+        ),
     }
 }
 
-fn get_description(tool: &RegistryTool) -> String {
-    let description = tool.description.unwrap_or_default();
+/// `description` and `url` are the ones to show for `tool`: a `[tool_alias]` can set its own.
+fn get_description(tool: &RegistryTool, description: Option<&str>, url: Option<&str>) -> String {
+    let description = description.unwrap_or_default();
     // an explicit registry url is the real homepage; the backend-derived link
     // is only a guess (e.g. a tool published from a monorepo)
-    let url = tool.url.map(str::to_string).or_else(|| {
+    let url = url.or(tool.url).map(str::to_string).or_else(|| {
         tool.backends()
             .into_iter()
             .filter(|b| crate::backend::is_backend_name_allowed(b.split(':').next().unwrap_or(b)))
@@ -407,7 +415,7 @@ mod tests {
         // oc's first backend is http:oc, which must not become github.com/oc
         let tool = crate::registry::REGISTRY.get("oc").unwrap();
         assert_eq!(
-            get_description(tool),
+            get_description(tool, tool.description, None),
             "OpenShift Client CLI (oc). https://github.com/openshift/oc"
         );
     }
@@ -416,9 +424,10 @@ mod tests {
     fn description_does_not_repeat_the_packslip_host() {
         let tool = crate::registry::REGISTRY.get("jactionlint").unwrap();
         assert!(
-            get_description(tool).ends_with(". https://github.com/jdx/jactionlint"),
+            get_description(tool, tool.description, None)
+                .ends_with(". https://github.com/jdx/jactionlint"),
             "{}",
-            get_description(tool)
+            get_description(tool, tool.description, None)
         );
     }
 

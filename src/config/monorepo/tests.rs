@@ -316,6 +316,75 @@ find = "ripgrep"
     Ok(())
 }
 
+/// A request that gets another project's backend is still for the platforms that its own
+/// `[tool_alias]` says.
+#[tokio::test]
+async fn a_request_keeps_its_os_limit_on_another_backend() -> Result<()> {
+    let config = Config::get().await?;
+    let temp_dir = TempDir::new()?;
+    let path = temp_dir.path().join(".test.mise.toml");
+    fs::write(
+        &path,
+        r#"
+[tools]
+kit = "1"
+apollo-ios = "1"
+
+[tool_alias.kit]
+backend = "aqua:owner/kit"
+os = "windows/x64"
+
+[tool_alias]
+apollo-ios = "github:apollographql/apollo-ios"
+"#,
+    )?;
+    let mut config_files: ConfigMap = Default::default();
+    config_files.insert(
+        path.clone(),
+        Arc::new(config_file::mise_toml::MiseToml::from_file(&path)?),
+    );
+    let project = project_tools(&config, temp_dir.path().to_path_buf(), &config_files)?;
+    let requests = project
+        .scope(|| config_files[&path].to_tool_request_set())?
+        .in_project(&project);
+    let request = |short: &str| {
+        (requests.tools.values().flatten())
+            .find(|request| request.ba().short == short)
+            .unwrap()
+            .clone()
+    };
+
+    let kit = request("kit");
+    let other = ToolRequest::new(
+        Arc::new(BackendArg::new(
+            "kit".into(),
+            Some("github:owner/kit".into()),
+        )),
+        "1",
+        ToolSource::Argument,
+    )?;
+    let limit = Some(vec!["windows/x64".to_string()]);
+    assert_eq!(kit.ba().os_limit(), limit);
+    assert_eq!(other.ba().os_limit(), None);
+    let moved = kit.clone().provided_by(&other);
+    assert_eq!(moved.ba().full(), "github:owner/kit");
+    assert_eq!(moved.ba().os_limit(), limit);
+    // It has no project anymore, but still counts for other platforms than `other` does.
+    assert!(moved.ba().project().is_none());
+    assert!(!same_install(&moved, &other));
+    assert!(same_install(&moved, &moved.clone()));
+    assert_eq!(other.provided_by(&kit).ba().os_limit(), None);
+    let recorded = kit.with_recorded_backend("github:owner/kit");
+    assert_eq!(recorded.ba().os_limit(), limit);
+
+    // The alias names the registry's backend, but not the registry's limit.
+    let ios = request("apollo-ios");
+    assert!(ios.ba().project().is_some());
+    assert_eq!(ios.ba().os_limit(), None);
+    assert!(BackendArg::from("apollo-ios").os_limit().is_some());
+    Ok(())
+}
+
 /// A project's `[plugins]` entry decides the type of a plugin, as it does when mise runs
 /// there, whatever plugin of that name is installed.
 #[tokio::test]

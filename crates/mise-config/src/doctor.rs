@@ -43,7 +43,7 @@ pub struct DoctorCheck {
     #[schemars(extend("examples" = ["bash -c", "pwsh -Command"]))]
     pub shell: Option<String>,
     /// OS or OS/arch selectors; omit to run everywhere.
-    #[serde(default, deserialize_with = "deserialize_os")]
+    #[serde(default, deserialize_with = "crate::de::deserialize_os")]
     #[schemars(schema_with = "refs::os_filter")]
     pub os: Vec<String>,
     /// Names of checks that must pass first. If one fails, errors or is blocked, this check is reported as blocked; if one is skipped, this check is skipped too. Its commands do not run in either case.
@@ -59,32 +59,6 @@ fn depends_schema(_: &mut SchemaGenerator) -> Schema {
             {"type": "array", "items": {"type": "string"}}
         ]
     })
-}
-
-// Omitted selectors run everywhere; an explicit empty list is almost always a
-// mistake and is rejected, consistent with the shared os_filter schema.
-fn deserialize_os<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let selectors: Vec<String> = crate::de::deserialize_arr(deserializer)?;
-    if selectors.is_empty()
-        || selectors.iter().any(|selector| {
-            let parts = selector.split('/').collect::<Vec<_>>();
-            parts.len() > 2
-                || parts.iter().any(|part| {
-                    part.is_empty()
-                        || !part
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"_.+-".contains(&c))
-                })
-        })
-    {
-        return Err(serde::de::Error::custom(
-            "os must contain at least one valid OS or OS/arch selector",
-        ));
-    }
-    Ok(selectors)
 }
 
 #[cfg(test)]
