@@ -304,6 +304,7 @@ assert "mise deps upgrade terraform --dry-run --exclude-path deploy/versions.tf"
 
 # A provider of the project's with this name no longer runs.
 reset
+# schema: invalid
 cat >>mise.toml <<'TOML'
 [deps.terraform.upgrade]
 files = ["deploy/main.tf"]

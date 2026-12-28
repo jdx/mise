@@ -15,11 +15,11 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use semver::Version;
 
-use self::config::{Address, Config, Constraint, Locked, REGISTRIES, Source};
+use self::config::{Address, Config, Constraint, Literal, Locked, REGISTRIES, Source};
 use self::constraint::Part;
 use self::registry::{Kind, Package, Registry};
 use super::DepsUpgrade;
-use super::ci::files;
+use super::ci::walk;
 use super::planner::{Change, Plan, Planner, Takes, cutoff};
 
 const LOCK: &str = ".terraform.lock.hcl";
@@ -49,7 +49,10 @@ impl Planner for Terraform {
     }
 
     fn locks(&self, root: &Path) -> Result<Vec<PathBuf>> {
-        Ok(Project::read(root, &[])?.locks.into_keys().collect())
+        let paths = paths(root).map_ok(|(path, _)| path);
+        paths
+            .filter_ok(|path| path.file_name().is_some_and(|name| name == LOCK))
+            .collect()
     }
 
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -66,6 +69,48 @@ impl Planner for Terraform {
 struct File<T> {
     text: String,
     says: T,
+}
+
+/// The files and symlinks of the project at `root`, relative to it, with whether
+/// each is a symlink.
+fn paths(root: &Path) -> impl Iterator<Item = Result<(PathBuf, bool)>> + '_ {
+    walk(root).filter_map(move |entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => return Some(Err(err.into())),
+        };
+        let kind = entry.file_type()?;
+        let path = entry.path().strip_prefix(root).expect("walked below root");
+        // Terraform's own copies of modules and providers, which some projects
+        // commit.
+        let own = path.iter().any(|part| part == ".terraform");
+        ((kind.is_file() || kind.is_symlink()) && !own)
+            .then(|| Ok((path.to_owned(), kind.is_symlink())))
+    })
+}
+
+/// A version constraint on a module, and the file it is in.
+#[derive(Clone, Copy)]
+struct Module<'a> {
+    path: &'a Path,
+    address: &'a Address,
+    literal: &'a Literal,
+}
+
+/// What the files of one directory say together, once the ones that override
+/// others have.
+#[derive(Default)]
+struct Settled<'a> {
+    /// Whether there are any files.
+    any: bool,
+    providers: Vec<(&'a Path, &'a Constraint)>,
+    calls: Vec<Called<'a>>,
+}
+
+struct Called<'a> {
+    name: &'a str,
+    source: Option<&'a Source>,
+    version: Option<(&'a Path, &'a Literal)>,
 }
 
 /// The project's files, by path relative to it.
@@ -91,13 +136,9 @@ impl Project {
             default_host: REGISTRIES[0],
         };
         let mut opentofu = false;
-        for path in files(root, false) {
-            let path = path?;
-            // Terraform's own copies of modules and providers, which some
-            // projects commit.
-            if path.iter().any(|part| part == ".terraform") {
-                continue;
-            }
+        let mut links = vec![];
+        for path in paths(root) {
+            let (path, is_link) = path?;
             let excluded = is_excluded(&path, exclude);
             let name = path.file_name().and_then(|name| name.to_str());
             let is_lock = name == Some(LOCK);
@@ -115,6 +156,13 @@ impl Project {
             if !is_lock && !is_config(&path) {
                 continue;
             }
+            if is_link {
+                if is_lock {
+                    bail!("refusing to follow symlink {}", path.display());
+                }
+                links.push(path);
+                continue;
+            }
             let mut read = || -> Result<()> {
                 let text = std::fs::read_to_string(root.join(&path))?;
                 if is_lock {
@@ -128,50 +176,26 @@ impl Project {
             };
             read().wrap_err_with(|| format!("reading {}", path.display()))?;
         }
-        project.read_links(root, exclude)?;
+        // A symlink counts where it is, as the file in the project it leads to.
+        let real = dunce::canonicalize(root)?;
+        for path in links {
+            let target = dunce::canonicalize(root.join(&path)).ok();
+            let target = target.and_then(|path| Some(path.strip_prefix(&real).ok()?.to_owned()));
+            match target.filter(|path| project.configs.contains_key(path)) {
+                Some(target) => {
+                    project.links.insert(path, target);
+                }
+                None => {
+                    project.unread.insert(parent(&path).to_owned());
+                }
+            }
+        }
         let locked = project.locks.values().flat_map(|lock| &lock.says);
         let hosts: BTreeSet<&str> = locked.map(|locked| locked.host.as_str()).collect();
         if !hosts.contains(REGISTRIES[0]) && (hosts.contains(REGISTRIES[1]) || opentofu) {
             project.default_host = REGISTRIES[1];
         }
         Ok(project)
-    }
-
-    /// Finds the symlinks next to the files that were read, which the walk over
-    /// the project leaves out.
-    fn read_links(&mut self, root: &Path, exclude: &[PathBuf]) -> Result<()> {
-        let real = dunce::canonicalize(root)?;
-        let files = self.configs.keys().chain(self.locks.keys());
-        let dirs: BTreeSet<PathBuf> = files.map(|path| parent(path).to_owned()).collect();
-        for dir in dirs {
-            for entry in std::fs::read_dir(root.join(&dir))? {
-                let entry = entry?;
-                let path = dir.join(entry.file_name());
-                let is_lock = path.file_name().is_some_and(|name| name == LOCK);
-                if !entry.file_type()?.is_symlink() || !(is_lock || is_config(&path)) {
-                    continue;
-                }
-                let excluded = is_excluded(&path, exclude);
-                if is_lock {
-                    if !excluded {
-                        bail!("refusing to follow symlink {}", path.display());
-                    }
-                    continue;
-                }
-                let target = dunce::canonicalize(root.join(&path)).ok();
-                let target =
-                    target.and_then(|path| Some(path.strip_prefix(&real).ok()?.to_owned()));
-                match target.filter(|path| !excluded && self.configs.contains_key(path)) {
-                    Some(target) => {
-                        self.links.insert(path, target);
-                    }
-                    None => {
-                        self.unread.insert(dir.clone());
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Whether the lock file with `locked` is OpenTofu's.
@@ -208,24 +232,90 @@ impl Project {
             .collect()
     }
 
+    /// What the files in `dir` say to Terraform, or OpenTofu.
+    fn settled(&self, dir: &Path, opentofu: bool) -> Settled<'_> {
+        let mut settled = Settled::default();
+        for (overrides, path, config) in self.loaded(dir, opentofu) {
+            settled.any = true;
+            if overrides {
+                let providers = &mut settled.providers;
+                providers.retain(|(_, c)| !config.requires.contains(&c.name));
+            }
+            let providers = config.providers.iter();
+            settled.providers.extend(providers.map(|c| (path, c)));
+            for call in &config.calls {
+                let version = call.version.as_ref().map(|version| (path, version));
+                let mut calls = settled.calls.iter_mut();
+                let base = calls.find(|base| overrides && base.name == call.name);
+                let Some(base) = base else {
+                    settled.calls.push(Called {
+                        name: &call.name,
+                        source: call.source.as_ref(),
+                        version,
+                    });
+                    continue;
+                };
+                // Each part of a call is overridden by itself.
+                if call.source.is_some() {
+                    base.source = call.source.as_ref();
+                }
+                if call.versioned {
+                    base.version = version;
+                }
+            }
+        }
+        settled
+    }
+
+    /// Every constraint on a provider and on a module that one of the project's
+    /// tools uses. Another file can override one, or take the place of its own.
+    fn asked(&self) -> (Vec<(&Path, &Constraint)>, Vec<Module<'_>>) {
+        let locked = self.locks.values().flat_map(|lock| &lock.says);
+        let mut tools: BTreeSet<bool> = locked.map(|locked| self.is_opentofu(locked)).collect();
+        if tools.is_empty() {
+            tools.extend([false, true]);
+        }
+        let files = self.configs.keys().chain(self.links.keys());
+        let dirs: BTreeSet<&Path> = files.map(|path| parent(path)).collect();
+        let (mut providers, mut modules) = (vec![], vec![]);
+        for (dir, opentofu) in dirs.into_iter().cartesian_product(tools) {
+            let settled = self.settled(dir, opentofu);
+            providers.extend(settled.providers);
+            modules.extend(settled.calls.iter().filter_map(|call| {
+                let (Some(Source::Registry(address)), Some((path, literal))) =
+                    (call.source, call.version)
+                else {
+                    return None;
+                };
+                Some(Module {
+                    path,
+                    address,
+                    literal,
+                })
+            }));
+        }
+        // A file can count in several directories, and for both tools.
+        providers.sort_by_key(|(path, c)| (*path, c.literal.span.start));
+        providers.dedup_by_key(|(path, c)| (*path, c.literal.span.start));
+        modules.sort_by_key(|module| (module.path, module.literal.span.start));
+        modules.dedup_by_key(|module| (module.path, module.literal.span.start));
+        (providers, modules)
+    }
+
     fn names(&self) -> BTreeSet<String> {
-        let asked = self.configs.values().flat_map(|file| {
-            let Config {
-                providers, modules, ..
-            } = &file.says;
-            providers.iter().chain(modules).map(|c| c.address.name())
-        });
+        let (providers, modules) = self.asked();
         let locked = self.locks.values().flat_map(|file| &file.says);
-        asked
-            .chain(locked.map(|locked| locked.address.name()))
-            .collect()
+        let addresses = providers.iter().map(|(_, constraint)| &constraint.address);
+        let addresses = addresses.chain(modules.iter().map(|module| module.address));
+        let addresses = addresses.chain(locked.map(|locked| &locked.address));
+        addresses.map(Address::name).collect()
     }
 
     /// The constraints on providers that the module in `dir` and the local
     /// modules it calls have, with the file each is in, as Terraform or OpenTofu
-    /// reads them. The lock file in `dir`
-    /// is for all of them. Also whether that is every constraint there is,
-    /// which it is not when one of them calls a module that is elsewhere.
+    /// reads them. The lock file in `dir` is for all of them. Also whether that
+    /// is every constraint there is, which it is not when one of them calls a
+    /// module that is elsewhere.
     fn constraints(&self, dir: &Path, opentofu: bool) -> (Vec<(&Path, &Constraint)>, bool) {
         let (mut found, mut seen) = (vec![], BTreeSet::new());
         let mut complete = true;
@@ -234,34 +324,17 @@ impl Project {
             if !seen.insert(dir.clone()) {
                 continue;
             }
-            let here = self.loaded(&dir, opentofu);
-            // The last file that overrides a provider or a call decides.
-            let (mut provider, mut called) = (BTreeMap::new(), BTreeMap::new());
-            for (index, (_, _, config)) in here.iter().enumerate().filter(|(_, f)| f.0) {
-                provider.extend(config.requires.iter().map(|name| (name.as_str(), index)));
-                let calls = config.calls.iter();
-                let calls = calls.filter(|(_, source)| *source != Source::Unsaid);
-                called.extend(calls.map(|(name, _)| (name.as_str(), index)));
-            }
-            let counts = |decides: &BTreeMap<&str, usize>, name: &str, index: usize| {
-                decides.get(name).is_none_or(|last| *last == index)
-            };
-            complete &= !here.is_empty() && !self.unread.contains(&dir);
-            for (index, (overrides, path, config)) in here.into_iter().enumerate() {
-                let providers = config.providers.iter();
-                let providers = providers.filter(|c| counts(&provider, &c.name, index));
-                found.extend(providers.map(|constraint| (path, constraint)));
-                let calls = config.calls.iter();
-                for (_, source) in calls.filter(|(name, _)| counts(&called, name, index)) {
-                    let below = match source {
-                        Source::Local(call) => config::below(&dir, call),
-                        Source::Unsaid if overrides => continue,
-                        Source::Unsaid | Source::Elsewhere => None,
-                    };
-                    match below {
-                        Some(dir) => left.push(dir),
-                        None => complete = false,
-                    }
+            let here = self.settled(&dir, opentofu);
+            complete &= here.any && !self.unread.contains(&dir);
+            found.extend(here.providers);
+            for call in here.calls {
+                let below = match call.source {
+                    Some(Source::Local(call)) => config::below(&dir, call),
+                    _ => None,
+                };
+                match below {
+                    Some(dir) => left.push(dir),
+                    None => complete = false,
                 }
             }
         }
@@ -397,8 +470,11 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         (opts.package.is_empty() || opts.package.contains(name))
             && !opts.exclude_package.contains(name)
     };
+    let (providers, modules) = project.asked();
     let mut updates = Updates {
         project: &project,
+        providers,
+        modules,
         opts,
         cutoff: cutoff(opts)?,
         registry: Registry::default(),
@@ -435,6 +511,8 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
 
 struct Updates<'a> {
     project: &'a Project,
+    providers: Vec<(&'a Path, &'a Constraint)>,
+    modules: Vec<Module<'a>>,
     opts: &'a DepsUpgrade,
     cutoff: Option<Timestamp>,
     registry: Registry,
@@ -457,10 +535,7 @@ impl Updates<'_> {
     async fn providers(&mut self, name: &str) -> Result<()> {
         let project = self.project;
         let is_it = |address: &Address| address.name() == name;
-        let asked = project.configs.iter().flat_map(|(path, file)| {
-            let providers = file.says.providers.iter();
-            providers.map(move |constraint| (path.as_path(), constraint))
-        });
+        let asked = self.providers.iter().copied();
         let asked = asked.filter(|(_, c)| is_it(&c.address)).collect_vec();
         let locks = project.locks.iter().flat_map(|(path, file)| {
             let locked = file.says.iter().map(move |locked| (path, locked));
@@ -609,42 +684,45 @@ impl Updates<'_> {
         if !self.opts.bump {
             return Ok(());
         }
-        for (path, file) in &self.project.configs {
-            let modules = file.says.modules.iter();
-            for module in modules.filter(|module| module.address.name() == name) {
-                let literal = &module.literal;
-                let parts = constraint::parse(&literal.text)
-                    .wrap_err_with(|| format!("reading {}", path.display()))?;
-                let search = self.search(Kind::Module, &module.address);
-                let fits = |version: &Version| {
-                    !constraint::accepts(&parts, version) && constraint::reaches(&parts, version)
-                };
-                let base = constraint::base(&parts);
-                let (to, breaking, deferred, release) = match search.newest(base, fits).await? {
-                    Found::Current => continue,
-                    Found::Wait => (literal.text.clone(), false, true, None),
-                    Found::Move(target) => (
-                        constraint::raise(&literal.text, &target)?,
-                        base.is_none_or(|base| constraint::is_breaking(base, &target)),
-                        false,
-                        search.package.page(&target),
-                    ),
-                };
-                if !deferred {
-                    let edits = self.edits.entry(path.clone()).or_default();
-                    edits.push((literal.span.clone(), to.clone()));
-                }
-                self.changes.push(Change {
-                    path: path.clone(),
-                    name: name.to_owned(),
-                    from: literal.text.clone(),
-                    to,
-                    breaking,
-                    deferred,
-                    shown: None,
-                    release,
-                });
+        let modules = self.modules.iter().copied();
+        let modules = modules.filter(|module| module.address.name() == name);
+        for Module {
+            path,
+            address,
+            literal,
+        } in modules.collect_vec()
+        {
+            let parts = constraint::parse(&literal.text)
+                .wrap_err_with(|| format!("reading {}", path.display()))?;
+            let search = self.search(Kind::Module, address);
+            let fits = |version: &Version| {
+                !constraint::accepts(&parts, version) && constraint::reaches(&parts, version)
+            };
+            let base = constraint::base(&parts);
+            let (to, breaking, deferred, release) = match search.newest(base, fits).await? {
+                Found::Current => continue,
+                Found::Wait => (literal.text.clone(), false, true, None),
+                Found::Move(target) => (
+                    constraint::raise(&literal.text, &target)?,
+                    base.is_none_or(|base| constraint::is_breaking(base, &target)),
+                    false,
+                    search.package.page(&target),
+                ),
+            };
+            if !deferred {
+                let edits = self.edits.entry(path.to_owned()).or_default();
+                edits.push((literal.span.clone(), to.clone()));
             }
+            self.changes.push(Change {
+                path: path.to_owned(),
+                name: name.to_owned(),
+                from: literal.text.clone(),
+                to,
+                breaking,
+                deferred,
+                shown: None,
+                release,
+            });
         }
         Ok(())
     }
@@ -777,6 +855,60 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn only_what_a_tool_uses_is_raised() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let versions = |version: &str| {
+            format!("terraform {{\n  required_providers {{\n    aws = \"{version}\"\n  }}\n}}\n")
+        };
+        write(root, "versions.tf", &versions(">= 7.0"))?;
+        write(root, "versions.tofu", &versions("2.0"))?;
+        write(root, "a/main.tf", &versions(">= 8.0"))?;
+        write(root, "a/main_override.tf", &versions("3.0"))?;
+        write(
+            root,
+            "calls.tf",
+            "module \"m\" {\n  source = \"a/b/c\"\n  version = \"1.0\"\n}\n",
+        )?;
+        // The source stays when only the version is overridden.
+        write(
+            root,
+            "calls_override.tf",
+            "module \"m\" {\n  version = \"1.5\"\n}\n",
+        )?;
+        let asked = || -> Result<(String, String)> {
+            let project = Project::read(root, &[])?;
+            let (providers, modules) = project.asked();
+            let modules = modules.iter();
+            Ok((
+                providers.iter().map(|(_, c)| &c.literal.text).join(" "),
+                modules
+                    .map(|m| {
+                        format!(
+                            "{} {} {}",
+                            m.path.display(),
+                            m.address.name(),
+                            m.literal.text
+                        )
+                    })
+                    .join(" "),
+            ))
+        };
+        // Without a lock file, the project can be for either tool.
+        let module = "calls_override.tf a/b/c 1.5";
+        assert_eq!(asked()?, ("3.0 >= 7.0 2.0".into(), module.into()));
+        for (host, providers) in [
+            ("registry.terraform.io", "3.0 >= 7.0"),
+            ("registry.opentofu.org", "3.0 2.0"),
+        ] {
+            let lock = format!("provider \"{host}/hashicorp/aws\" {{\n  version = \"2.0.0\"\n}}\n");
+            write(root, LOCK, &lock)?;
+            assert_eq!(asked()?, (providers.into(), module.into()));
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlink_counts_where_it_is() -> Result<()> {
@@ -798,10 +930,19 @@ mod tests {
         assert_eq!(constraints(&[])?, (vec!["shared/versions.tf".into()], true));
         assert_eq!(constraints(&["shared".into()])?, (vec![], false));
         assert_eq!(constraints(&["env/versions.tf".into()])?, (vec![], false));
+        // So does one in a directory with nothing else.
+        std::fs::create_dir(root.join("links"))?;
+        symlink("../shared/versions.tf", root.join("links/versions.tf"))?;
+        let project = Project::read(root, &[])?;
+        let (found, complete) = project.constraints(Path::new("links"), false);
+        assert_eq!((found.len(), complete), (1, true));
         symlink("missing.tf", root.join("env/other.tf"))?;
         assert!(!constraints(&[])?.1);
         symlink("elsewhere", root.join("env").join(LOCK))?;
         assert!(constraints(&[]).is_err());
+        // Which lock files there are does not depend on what the files say.
+        write(root, "broken.tf", "terraform {")?;
+        assert_eq!(Terraform.locks(root)?, [Path::new("env").join(LOCK)]);
         Ok(())
     }
 }

@@ -111,9 +111,19 @@ pub(super) struct Constraint {
 pub(super) enum Source {
     /// A directory, as the file writes it.
     Local(String),
+    Registry(Address),
     Elsewhere,
-    /// An override file can leave it to the file it overrides.
-    Unsaid,
+}
+
+/// A `module` block. In an override file it can leave any of this to the file
+/// that it overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Call {
+    pub name: String,
+    pub source: Option<Source>,
+    /// Whether it has a version, which `version` holds when it can be edited.
+    pub versioned: bool,
+    pub version: Option<Literal>,
 }
 
 /// What one `*.tf` file says.
@@ -122,9 +132,7 @@ pub(super) struct Config {
     pub providers: Vec<Constraint>,
     /// The names of the providers it requires, with or without a version.
     pub requires: BTreeSet<String>,
-    pub modules: Vec<Constraint>,
-    /// The modules it calls, by name.
-    pub calls: Vec<(String, Source)>,
+    pub calls: Vec<Call>,
 }
 
 fn parse(text: &str) -> Result<Body> {
@@ -173,34 +181,24 @@ impl Config {
             }
         }
         for block in body.get_blocks("module") {
-            let string = |name| {
-                let attribute = block.body.get_attribute(name)?;
-                Literal::new(text, &attribute.value)
-            };
+            let attribute = |name| block.body.get_attribute(name);
             let label = block.labels.first().map(|label| label.as_str());
-            let name = label.unwrap_or_default().to_owned();
-            let Some(source) = string("source") else {
-                let source = match block.body.get_attribute("source") {
-                    Some(_) => Source::Elsewhere,
-                    None => Source::Unsaid,
+            let source = attribute("source").map(|source| {
+                let Some(Literal { text, .. }) = Literal::new(text, &source.value) else {
+                    return Source::Elsewhere;
                 };
-                config.calls.push((name, source));
-                continue;
-            };
-            if source.text.starts_with("./") || source.text.starts_with("../") {
-                config.calls.push((name, Source::Local(source.text)));
-                continue;
-            }
-            config.calls.push((name.clone(), Source::Elsewhere));
-            if let (Some(address), Some(literal)) =
-                (Address::module(&source.text), string("version"))
-            {
-                config.modules.push(Constraint {
-                    name,
-                    address,
-                    literal,
-                });
-            }
+                if text.starts_with("./") || text.starts_with("../") {
+                    return Source::Local(text);
+                }
+                Address::module(&text).map_or(Source::Elsewhere, Source::Registry)
+            });
+            let version = attribute("version");
+            config.calls.push(Call {
+                name: label.unwrap_or_default().to_owned(),
+                source,
+                versioned: version.is_some(),
+                version: version.and_then(|version| Literal::new(text, &version.value)),
+            });
         }
         Ok(config)
     }
@@ -350,32 +348,31 @@ resource "null_resource" "a" {
     #[test]
     fn reads_the_versions_a_file_asks_for() {
         let config = Config::read(MAIN).unwrap();
-        let read = |constraints: &[Constraint]| {
-            constraints
-                .iter()
-                .map(|c| format!("{} {}", c.address.name(), &MAIN[c.literal.span.clone()]))
-                .collect::<Vec<_>>()
+        let read = |address: &Address, version: &Literal| {
+            format!("{} {}", address.name(), &MAIN[version.span.clone()])
         };
+        let providers = config.providers.iter();
         assert_eq!(
-            read(&config.providers),
+            Vec::from_iter(providers.map(|c| read(&c.address, &c.literal))),
             [
                 "hashicorp/azurerm ~> 5.0",
                 "hashicorp/aws >= 4.0",
                 "example.com/team/odd 1.0.0"
             ]
         );
+        let modules = config.calls.iter().filter_map(|call| match &call.source {
+            Some(Source::Registry(address)) => Some(read(address, call.version.as_ref()?)),
+            _ => None,
+        });
         assert_eq!(
-            read(&config.modules),
+            Vec::from_iter(modules),
             ["terraform-aws-modules/vpc/aws ~> 5.0"]
         );
-        let local = config
-            .calls
-            .iter()
-            .filter_map(|(name, source)| match source {
-                Source::Local(dir) => Some(format!("{name} {dir}")),
-                _ => None,
-            });
-        assert_eq!(local.collect::<Vec<_>>(), ["local ./modules/x"]);
+        let local = config.calls.iter().filter_map(|call| match &call.source {
+            Some(Source::Local(dir)) => Some(format!("{} {dir}", call.name)),
+            _ => None,
+        });
+        assert_eq!(Vec::from_iter(local), ["local ./modules/x"]);
         assert_eq!(config.calls.len(), 4);
         assert!(config.requires.contains("docker"));
         let edits = vec![(config.providers[0].literal.span.clone(), "~> 6.1".into())];
