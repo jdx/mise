@@ -1863,10 +1863,14 @@ fn display_args(args: &[String], stored: &[(&str, &str)]) -> String {
             .filter_map(|(key, value)| {
                 let before = arg.strip_suffix(value)?.len();
                 let hide = match arg[..before].strip_suffix('=') {
-                    // `KEY=VALUE`, or `--flag=KEY=VALUE`
-                    Some(name) => name
-                        .strip_suffix(key)
-                        .is_some_and(|flag| flag.is_empty() || flag.ends_with('=')),
+                    // `KEY=VALUE` or `--flag=KEY=VALUE`, and nothing else: cutting the end off
+                    // a URL would keep its credentials from being recognized.
+                    Some(name) => name.strip_suffix(key).is_some_and(|flag| {
+                        flag.is_empty()
+                            || flag
+                                .strip_suffix('=')
+                                .is_some_and(|flag| flag.starts_with("--") && !flag.contains('='))
+                    }),
                     None => before == 0 && args[..i].iter().any(|arg| arg == key),
                 };
                 hide.then_some(before)
@@ -1948,6 +1952,22 @@ mod tests {
             (
                 &["mise", "set", "B=A=tail", "A=tail"],
                 "mise set B=[redacted] A=[redacted]",
+            ),
+            // a URL that ends like a stored value keeps its own redaction
+            (
+                &[
+                    "mise",
+                    "tasks",
+                    "add",
+                    "t",
+                    "--env-var",
+                    "MAIL=me@example.com",
+                    "--",
+                    "curl",
+                    "https://alice:pw=MAIL=me@example.com",
+                    "--url=https://alice:pw=MAIL=me@example.com",
+                ],
+                "mise tasks add t --env-var MAIL=[redacted] -- curl https://[redacted]@example.com --url=https://[redacted]@example.com",
             ),
             // an argument that only looks like the value stays
             (&["mise", "set", "A=set"], "mise set A=[redacted]"),
