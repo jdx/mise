@@ -261,7 +261,9 @@ impl ProjectLock {
         // What uv wrote with all of them.
         restore()?;
         let mut kept = exemptions.clone();
-        kept.retain(|name, _| !names.contains(name));
+        for name in names {
+            leave_out(&mut kept, name);
+        }
         let usual = match attempt(&kept)? {
             Ok(young) => young,
             // None of them is the reason, so nothing tells them apart.
@@ -276,7 +278,7 @@ impl ProjectLock {
         // Mostly it is one of them. The others can need each other.
         for name in names {
             let mut others = exemptions.clone();
-            others.remove(name);
+            leave_out(&mut others, name);
             if attempt(&others)?.is_ok_and(|young| young.is_subset(&usual)) {
                 let why = along.err().unwrap_or(TAKES_ANOTHER);
                 return Ok(blame(std::slice::from_ref(name), why));
@@ -299,7 +301,7 @@ impl ProjectLock {
                     Ok(_) => TAKES_ANOTHER.to_string(),
                     Err(why) => why,
                 };
-                kept.remove(name);
+                leave_out(&mut kept, name);
                 blamed.insert(name.clone(), why);
             }
             if blamed.is_empty() || blamed.len() == left {
@@ -693,6 +695,21 @@ fn add_fix(
         is_locked: false,
     };
     known.push(fix);
+}
+
+/// Leaves out what is tried of `name`. Without a fix, uv may still keep the young
+/// version that uv.lock has, which would move back otherwise.
+fn leave_out(exemptions: &mut Exemptions, name: &str) {
+    let Some(known) = exemptions.get_mut(name) else {
+        return;
+    };
+    if known.last().is_some_and(|last| last.is_locked) {
+        known.clear();
+    }
+    known.retain(|e| e.is_locked);
+    if known.is_empty() {
+        exemptions.remove(name);
+    }
 }
 
 /// `cmd`, an update with uv, with `exemptions` from its cutoff. The lockfile has
@@ -1100,6 +1117,25 @@ mod tests {
             )),
         });
         assert_eq!(read(), old);
+        // What comes only when the young version in uv.lock moves back does not come anyway.
+        let held = Exemption {
+            is_locked: true,
+            ..exemption("1.0.1", "2026-01-11")
+        };
+        let fix = Exemptions::from([("a".into(), vec![held, exemption("1.0.2", "2026-01-12")])]);
+        let holds = uv_lock(&[("a", "1.0.1", "2026-01-11")]);
+        let lock_a = self::lock(dir.path(), &[("a", "1.0.2")]);
+        run(&lock_a, &holds, fix, |args| {
+            if args.contains("=2026-01-11") {
+                return Ok(holds.clone());
+            }
+            let moved = match args.contains("=2026-01-12") {
+                true => ("a", "1.0.2", "2026-01-12"),
+                false => ("a", "1.0.0", "2025-01-01"),
+            };
+            Ok(format!("{}{young}", uv_lock(&[moved])))
+        });
+        assert_eq!(read(), holds);
         // When uv fails in any case, it runs once more without them, and says so.
         let runs = run(&lock, &before, fixes.into(), |args| match args {
             "" => Ok(before.clone()),
