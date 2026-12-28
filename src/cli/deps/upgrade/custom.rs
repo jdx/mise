@@ -161,7 +161,7 @@ async fn render_env(
     let (env, mut removed) = tools.env_with_path_and_removals(config).await?;
     // Discovery can precede PR preparation. Never expand a GitHub
     // credential into a command (including its printed dry run).
-    removed.extend(super::github_token_vars());
+    removed.extend(super::publishing_token_vars());
     Ok((env, removed))
 }
 

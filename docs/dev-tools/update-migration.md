@@ -8,9 +8,11 @@ Start with one update that you understand. Keep your current scheduler in
 place while you compare local previews. Turn off overlapping rules before
 letting mise publish.
 
-Update PRs are experimental and publishing requires GitHub. The
+Update PRs are experimental and publishing requires GitHub or GitLab. The
 [generated workflow](/dev-tools/upgrade-prs.html#generated-workflow)
-runs on GitHub.com. GitHub Enterprise Server needs its own workflow.
+runs on GitHub.com. GitHub Enterprise Server needs its own workflow. On GitLab,
+use [its pipeline](/dev-tools/upgrade-prs.html#gitlab-ci) wherever the steps below
+name the workflow or Actions.
 
 ## Decide what to hand over
 
@@ -20,7 +22,7 @@ runs on GitHub.com. GitHub Enterprise Server needs its own workflow.
 | Shared presets                                | Translate the preset once into a [shared file](#shared-presets) that every repository extends.                                                            |
 | Custom extraction rules                       | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                   |
 | A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.         |
-| Non-GitHub PRs                                | Keep a service for these. The JSON preview reports groups locally.                                                                                        |
+| PRs outside GitHub and GitLab                 | Keep a service for these. The JSON preview reports groups locally. For GitLab, see [the setup](/dev-tools/upgrade-prs.html#gitlab).                       |
 | Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for Cargo and npm fixes apply when the workflow runs. |
 | Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                    |
 
@@ -116,7 +118,7 @@ Use the table to translate individual rules. mise reads the policy from
 | `schedule`                                      | The workflow's `cron`, and `--daily-group` for groups that run more often                                                                                                                                                                      |
 | `commitMessagePrefix`, `semanticCommits`        | `commit_message`, such as <code v-pre>"chore(deps): {{ summary }}"</code> (the default)                                                                                                                                                        |
 | `postUpgradeTasks`                              | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                                                                                                                                   |
-| `automerge`                                     | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; `automerge_breaking = true` includes split-off breaking updates                                                                                                   |
+| `automerge`                                     | `automerge = true`, for all groups or per group, turns on auto-merge; `automerge_breaking = true` includes split-off breaking updates                                                                                                          |
 | `fetchChangeLogs`                               | `release_notes`, on by default: a [comment](/dev-tools/upgrade-prs.html#release-notes) with the notes from GitHub releases                                                                                                                     |
 | `dependencyDashboard`                           | `dashboard = true` keeps [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                                                                                                      |
 | The rebase checkbox                             | The [rebase box](/dev-tools/update-automation.html#rebase-a-pull-request) mise comments on each pull request                                                                                                                                   |
