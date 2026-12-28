@@ -6,6 +6,7 @@
 //! path.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 use eyre::{Result, bail};
@@ -689,29 +690,52 @@ impl CapturedFile {
 }
 
 /// `rel` as the directories in `root` list it. A filesystem that ignores case
-/// also finds it by other names.
-fn listed_spelling(root: &Path, rel: &Path) -> PathBuf {
-    let mut spelled = PathBuf::new();
+/// also finds it by other names. There is more than one answer when hard links
+/// to the same file leave open which of them it is.
+fn listed_spellings(root: &Path, rel: &Path) -> Vec<PathBuf> {
+    let mut spelled = vec![PathBuf::new()];
     for name in rel {
-        let dir = root.join(&spelled);
-        let found = entry_id(&dir.join(name)).and_then(|id| {
-            let names: Vec<_> = std::fs::read_dir(&dir)
-                .ok()?
-                .filter_map(|entry| Some(entry.ok()?.file_name()))
-                .collect();
-            if names.iter().any(|listed| listed == name) {
-                return None;
-            }
-            let lower = name.to_string_lossy().to_lowercase();
-            names
-                .into_iter()
-                .filter(|listed| entry_id(&dir.join(listed)) == Some(id))
-                // hard links to the file have its identity too
-                .max_by_key(|listed| listed.to_string_lossy().to_lowercase() == lower)
-        });
-        spelled.push(found.as_deref().unwrap_or(name));
+        spelled = spelled
+            .into_iter()
+            .flat_map(|parent| {
+                let dir = root.join(&parent);
+                let names = listed_names(&dir, name).unwrap_or_default();
+                if names.is_empty() {
+                    vec![parent.join(name)]
+                } else {
+                    names.iter().map(|listed| parent.join(listed)).collect()
+                }
+            })
+            .collect();
     }
     spelled
+}
+
+/// The names under which `dir` lists what it finds as `name`, if anything.
+fn listed_names(dir: &Path, name: &OsStr) -> Option<Vec<OsString>> {
+    let id = entry_id(&dir.join(name))?;
+    let names: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| Some(entry.ok()?.file_name()))
+        .collect();
+    if names.iter().any(|listed| listed == name) {
+        return None;
+    }
+    let same = names
+        .into_iter()
+        .filter(|listed| entry_id(&dir.join(listed)) == Some(id))
+        .collect();
+    Some(closest_names(name, same))
+}
+
+/// The one of `names` that differs from `name` in case only. Other rules that a
+/// filesystem has for names are not known here, so without one it can be any.
+fn closest_names(name: &OsStr, names: Vec<OsString>) -> Vec<OsString> {
+    let lower = |name: &OsStr| name.to_string_lossy().to_lowercase();
+    match names.iter().find(|listed| lower(listed) == lower(name)) {
+        Some(listed) => vec![listed.clone()],
+        None => names,
+    }
 }
 
 /// The outermost paths in the source `root` that the live directory no longer
@@ -735,13 +759,13 @@ fn stale_paths(
     }
     let spelled = |path: &PathBuf| {
         if listed.contains(path) {
-            path.clone()
+            vec![path.clone()]
         } else {
-            listed_spelling(root, path)
+            listed_spellings(root, path)
         }
     };
-    let names: HashSet<_> = names.iter().map(spelled).collect();
-    let reached: Vec<_> = reached.iter().map(spelled).collect();
+    let names: HashSet<_> = names.iter().flat_map(spelled).collect();
+    let reached: Vec<_> = reached.iter().flat_map(spelled).collect();
     let mut stale = vec![];
     let mut walk = WalkDir::new(root).min_depth(1).into_iter();
     while let Some(entry) = walk.next() {
@@ -867,6 +891,28 @@ mod tests {
         if root.join("X.CONF").exists() {
             assert_eq!(stale(&["X.conf", "dir", "dir/Kept"], &[])?, gone);
             assert_eq!(stale(&["dir"], &["X.conf", "dir/Kept"])?, gone);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_name_that_can_be_several_hard_links_is_all_of_them() -> Result<()> {
+        let names = |names: &[&str]| names.iter().map(OsString::from).collect::<Vec<_>>();
+        let closest = |name: &str, listed: &[&str]| closest_names(OsStr::new(name), names(listed));
+        assert_eq!(closest("X.conf", &["a.conf", "x.conf"]), names(&["x.conf"]));
+        let both = ["a.conf", "\u{df}.conf"];
+        assert_eq!(closest("SS.conf", &both), names(&both));
+
+        // only where the filesystem takes the two names for one
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        file::write(root.join(both[1]), "")?;
+        std::fs::hard_link(root.join(both[1]), root.join(both[0]))?;
+        file::write(root.join("gone.conf"), "")?;
+        if root.join("SS.conf").exists() {
+            let names = [PathBuf::from("SS.conf")].into_iter().collect();
+            let stale = stale_paths(root, &names, &[], |_| false)?;
+            assert_eq!(stale, [root.join("gone.conf")]);
         }
         Ok(())
     }
