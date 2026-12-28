@@ -124,6 +124,11 @@ impl Declared {
         })
     }
 
+    /// Whether pull requests get a comment with release notes.
+    pub(super) fn release_notes(&self) -> bool {
+        self.config.release_notes()
+    }
+
     /// Whether grouped runs keep a dependency dashboard.
     pub(super) fn dashboard(&self) -> bool {
         self.config.dashboard
@@ -425,6 +430,19 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
         on
     });
     Ok(Some(declared))
+}
+
+/// Whether the closest project config wants release notes on its pull
+/// requests, for `mise deps upgrade --pr`, which does not read the file that
+/// config extends.
+pub(super) fn release_notes(config: &Config) -> bool {
+    config
+        .config_files
+        .values()
+        .filter(|cf| !crate::config::is_global_config(cf.get_path()))
+        .find_map(|cf| cf.upgrade_prs_config())
+        .unwrap_or_default()
+        .release_notes()
 }
 
 /// The `[upgrade_prs]` a parent run handed to this one with `--upgrade-prs-json`.
@@ -2105,6 +2123,7 @@ async fn publish_job(
             None => Default::default(),
         },
         automerge,
+        release_notes: Some(ctx.config.release_notes()),
     };
     if !tools {
         return super::upgrade_pr::run(opts, async { Ok(()) }).await;

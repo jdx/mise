@@ -331,6 +331,11 @@ pub(crate) struct Upgrade {
     #[usage(long, hide = true, requires = "pr", value_name = "JSON")]
     upgrade_prs_json: Option<String>,
 
+    /// What `[upgrade_prs]` says about release notes, with the file it extends,
+    /// for a run without groups.
+    #[usage(skip)]
+    release_notes: Option<bool>,
+
     /// Branch to push the upgrade to [default: mise/upgrade]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_branch: Option<String>,
@@ -760,6 +765,7 @@ impl Upgrade {
             Some(json) => Some(super::upgrade_groups::inherited(&json)?),
             None => super::upgrade_groups::declared(&*Config::get().await?).await?,
         };
+        self.release_notes = declared.as_ref().map(|declared| declared.release_notes());
         // Without groups, a run that says what to upgrade opens one pull
         // request with that. A bare one gets mise's own groups.
         let declared = match declared {
@@ -859,6 +865,7 @@ impl Upgrade {
                 fixup_authors: vec![],
                 published: published.clone(),
                 automerge: false,
+                release_notes: self.release_notes,
             };
             return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
                 .await

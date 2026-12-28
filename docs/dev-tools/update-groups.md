@@ -209,7 +209,8 @@ the same change to a repository's own `[upgrade_prs]` does:
 
 mise reads the file only for `mise upgrade --pr` and
 `mise generate github-action --upgrade-pr`, and only in a
-[trusted](/cli/trust.html) project. It keeps no copy. If the file cannot be read
+[trusted](/cli/trust.html) project. `mise deps upgrade --pr` takes
+`release_notes` only from the repository's own file. mise keeps no copy. If the file cannot be read
 or is not valid, or mise is offline, the command fails before it updates
 anything. It does not fall back to an earlier version or to the built-in groups.
 
@@ -237,6 +238,7 @@ anything. It does not fall back to an earlier version or to the built-in groups.
 | `fixup_authors`       | string[] | `[]`                                            | Commit author emails treated as [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request), matched case-insensitively |
 | `automerge`           | bool     | `false`                                         | Turn on [GitHub auto-merge](/dev-tools/update-automation.html#auto-merge) for every group that does not set its own `automerge`         |
 | `automerge_breaking`  | bool     | `false`                                         | With `automerge`, also turn it on for breaking updates split off by `breaking = "separate"`, in every group that does not set its own   |
+| `release_notes`       | bool     | `true`                                          | [Comment the release notes](/dev-tools/upgrade-prs.html#release-notes) of the new versions on each pull request                         |
 | `dashboard`           | bool     | `false`                                         | Keep [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                   |
 | `groups`              | table    | `{}`                                            | Named groups under `[upgrade_prs.groups.<name>]`, matched in the order written                                                          |
 
