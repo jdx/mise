@@ -911,14 +911,22 @@ impl Update<'_> {
             }
         }
         let mut fitting: Vec<Raise> = vec![];
+        let mut kept = vec![];
         for raise in raises {
             let mut next = fitting.clone();
             next.push(raise);
             match self.resolve(&next, held) {
                 Ok(_) => fitting = next,
                 Err(err) if !is_conflict(&err) => return Err(err),
-                Err(err) => keeping(next.last().expect("just added"), err),
+                Err(err) => kept.extend(next.pop().map(|raise| (raise, err))),
             }
+        }
+        if fitting.is_empty() {
+            // What fails without them too is not about them.
+            self.resolve(&[], held)?;
+        }
+        for (raise, err) in kept {
+            keeping(&raise, err);
         }
         Ok(fitting)
     }

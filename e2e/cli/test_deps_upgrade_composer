@@ -90,6 +90,9 @@ assert args[0] == "update" and "--no-install" in args, args
 if os.environ.get("FAKE_OFFLINE") and "^2" in open(path).read():
     print("curl error 6: Could not resolve host", file=sys.stderr)
     sys.exit(100)
+if os.environ.get("FAKE_NO_EXTENSION"):
+    print("Root composer.json requires PHP extension ext-gone *", file=sys.stderr)
+    sys.exit(2)
 assert manifest["config"]["bump-after-update"] is False
 names = args[args.index("--") + 1 :]
 pins = dict(a[len("--with=") :].split(":") for a in args if a.startswith("--with="))
@@ -208,6 +211,10 @@ assert "$upgrade --bump --exclude-package acme/util --dry-run --json 2>/dev/null
 
 # A repository that does not answer is not a conflict.
 assert_fail_contains "FAKE_OFFLINE=1 $upgrade --bump --dry-run 2>&1" "Could not resolve host"
+
+# Nor is what fails without the new requirements too.
+assert_fail_contains "FAKE_NO_EXTENSION=1 $upgrade --bump --dry-run 2>&1" "requires PHP extension ext-gone"
+assert_not_contains "FAKE_NO_EXTENSION=1 $upgrade --bump --dry-run 2>&1 || true" "do not allow a newer one"
 
 # A release age is Composer's cooldown.
 $upgrade --bump --minimum-release-age 7d
