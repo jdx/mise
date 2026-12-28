@@ -740,7 +740,7 @@ Maven Central is never offered.
   `username` and `password`, which can be `${env.NAME}`, or `httpHeaders`. Passwords
   that Maven encrypted are not supported.
 - Packages in a repository that is a folder stay as they are.
-- In a pull request run, a login cannot use the GitHub token variables. Give the
+- In a pull request run, a login cannot use the token variables of GitHub or of the service the project is on. Give the
   repository a variable of its own.
 
 A new major version, or a new minor version before 1.0, counts as breaking.
