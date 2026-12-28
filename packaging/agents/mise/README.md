@@ -12,6 +12,8 @@ installation ahead of any checkout-controlled directory on `PATH`.
   the child environment. This can expose secrets to commands and run scripts
   from trusted configuration. If the lookup fails or times out after ten
   seconds, the command keeps its original environment. This includes older mise versions that lack the flag.
+  mise reuses its last result while nothing it depends on has changed, and an older
+  mise loads the config for every command.
 
 The hook does not trust projects or install missing tools. Review the project
 config before trusting it. Run `mise install` to install its tools.

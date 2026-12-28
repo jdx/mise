@@ -1302,6 +1302,20 @@ impl Cli {
         hook_env_module::replay::try_replay(args)
     }
 
+    /// Answers the lookup an agent plugin makes before each command with the last result, before
+    /// `main` starts the async runtime, when nothing has changed since. Otherwise `run` loads the
+    /// config as usual.
+    pub(crate) fn replay_agent_env(args: &[String]) -> bool {
+        if !hook_env_module::replay::is_agent_env(args)
+            || !crate::env::is_mise_binary(*crate::env::MISE_BIN_NAME)
+            || *crate::env::MISE_TOOL_STUB
+        {
+            return false;
+        }
+        *crate::env::ARGS.write().unwrap() = args.to_vec();
+        init_miserc(args).is_ok() && hook_env_module::replay::try_replay_env(args)
+    }
+
     /// Runs the command a wrapper shim ran last time, before `main` starts the
     /// async runtime, when the shell's session shows nothing has changed since.
     /// Returns when it cannot, and `run` then handles the shim in full.

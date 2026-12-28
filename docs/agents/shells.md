@@ -31,6 +31,21 @@ ones. If the lookup fails, the command keeps its original environment.
 With older versions that lack this flag, the plugins for OpenCode, Pi, Codex, Copilot CLI and Cursor can still point to
 the bundled docs. Upgrade mise before asking the agent to run project commands.
 
+These two agents look the environment up before every command, so mise keeps the
+result and prints it again while it is current. The next command loads the config
+in full when the directory, a variable of the agent, the project's trust or
+something an activated shell's prompt would notice has changed, such as an edited
+config or a new tool. So does one that starts after
+[`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has passed: set it
+to `"0s"` to load the config for every command, as an older mise does. The same
+changes go unnoticed as with the [Claude Code hook](#claude-code-hook).
+
+The files hold your `[env]` values unencrypted in `env-cache/agent/` in mise's
+[state directory](/directories.html#local-state-mise), where only you can read
+them. `mise cache clear` deletes them. mise does not keep an environment that has
+decrypted values, values marked `redact = true`, a plugin that asks to run each
+time or a [flake shell](/dev-tools/backends/nix.html#project-flake).
+
 An agent's shell may skip the interactive startup files where you put
 `mise activate`. Automatic activation uses the directory where the command
 starts. To switch projects, start a new command in the other directory so the

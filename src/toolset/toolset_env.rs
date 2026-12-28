@@ -220,7 +220,12 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, BTreeSet<String>)> {
-        let (mise_env, env_remove, _, caller_keys) = self.env_and_caller_keys(config).await?;
+        let SplitEnv {
+            env: mise_env,
+            env_remove,
+            caller_env_keys: caller_keys,
+            ..
+        } = self.child_split_before_certificates(config).await?;
         let mise_keys = mise_env.keys().cloned().collect();
         let mut env = config.base_env();
         remove_unset(&mut env, &env_remove);
@@ -520,71 +525,28 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
-        let (env, env_remove, paths, _) = self.env_and_caller_keys(config).await?;
-        Ok((env, env_remove, paths))
+        let split = self.child_split_before_certificates(config).await?;
+        let paths = split.user_paths.into_iter().chain(split.tool_paths);
+        Ok((split.env, split.env_remove, paths.collect()))
     }
 
-    /// `env_before_certificates`, and the names the `tools = true` directives leave to the
-    /// caller.
-    async fn env_and_caller_keys(
-        &self,
-        config: &Arc<Config>,
-    ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>, BTreeSet<String>)> {
-        // Try to load from cache if enabled
-        if self.env_cache_enabled_for(config)
-            && let Some(cached) = self.try_load_env_cache_full(config).await?
-        {
-            trace!("env_cache: using cached environment");
-            let mut env = cached.env;
-            let added = cached
-                .user_paths
-                .into_iter()
-                .chain(cached.tool_paths)
-                .collect::<Vec<_>>();
-            env.insert(PATH_KEY.to_string(), self.child_path(added.iter().cloned()));
-            github::oauth::inject_token_env(&mut env);
-            let mut env_remove = cached.env_remove;
-            leave_activated_flake(&mut env, &mut env_remove);
-            return Ok((env, env_remove, added, cached.caller_env_keys));
-        }
+    /// The environment of `env_with_path`, with what `env_with_path_and_split` says about it.
+    pub async fn child_env_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
+        let mut split = self.child_split_before_certificates(config).await?;
+        self.certificates(config)
+            .decide(&mut split.env, &mut split.env_remove);
+        Ok(split)
+    }
 
-        let (mut env, mut env_results) = self.final_env_before_certificates(config).await?;
-        // Use split paths so we save a cache compatible with env_with_path_and_split
-        let (user_paths, tool_paths) = self
-            .list_final_paths_split(config, env_results.clone())
-            .await?;
-        env.insert(
-            PATH_KEY.to_string(),
-            self.child_path(user_paths.iter().chain(tool_paths.iter()).cloned()),
-        );
-
-        // Save to cache if enabled and no uncacheable directives
-        // Use save_env_cache_split to ensure cache is compatible with env_with_path_and_split
-        if self.env_cache_enabled_for(config) {
-            if env_results.has_uncacheable {
-                debug!(
-                    "env_cache: not caching the environment: it has decrypted or redacted values \
-                     (see env_cache_redacted) or a directive that is not cacheable"
-                );
-            } else if let Err(e) = self
-                .save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
-                .await
-            {
-                debug!("env_cache: failed to save: {}", e);
-            }
-        }
-
-        // Inject GitHub OAuth token (if configured) after cache save so the
-        // ephemeral token is never persisted to disk.
-        github::oauth::inject_token_env(&mut env);
-        leave_activated_flake(&mut env, &mut env_results.env_remove);
-
-        Ok((
-            env,
-            env_results.env_remove,
-            user_paths.into_iter().chain(tool_paths).collect(),
-            env_results.caller_env_keys,
-        ))
+    /// `split_before_certificates` for a child process: with the PATH of one, and without what
+    /// an activated shell set for its flake shell.
+    async fn child_split_before_certificates(&self, config: &Arc<Config>) -> Result<SplitEnv> {
+        let mut split = self.split_before_certificates(config).await?;
+        let paths = split.user_paths.iter().chain(&split.tool_paths).cloned();
+        let path = self.child_path(paths);
+        split.env.insert(PATH_KEY.to_string(), path);
+        leave_activated_flake(&mut split.env, &mut split.env_remove);
+        Ok(split)
     }
 
     /// Get environment with split paths (user_paths and tool_paths separate)

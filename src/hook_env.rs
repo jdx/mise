@@ -77,6 +77,22 @@ fn write_last_full_check(timestamp: u128) {
     }
 }
 
+/// The `hook_env.cache_ttl` setting in milliseconds, 0 when it is off.
+fn cache_ttl_ms(settings: &Settings) -> u128 {
+    duration::parse_duration(&settings.hook_env.cache_ttl)
+        .map(|d| d.as_millis())
+        .inspect_err(|e| warn!("invalid hook_env.cache_ttl setting: {e}"))
+        .unwrap_or(0)
+}
+
+/// Starts the `hook_env.cache_ttl` window, if that is on, after a full `hook-env`. Not part of
+/// [`build_session`]: a session that no shell gets must not keep prompts from checking files.
+pub fn record_full_check() {
+    if cache_ttl_ms(&Settings::get()) > 0 {
+        write_last_full_check(mtime_to_millis(SystemTime::now()));
+    }
+}
+
 /// Set when [`should_exit_early_fast`] determines a full hook-env run is
 /// required because something looks stale.
 ///
@@ -269,11 +285,7 @@ fn check_exit_early_fast() -> bool {
         (false, 0)
     } else {
         let settings = Settings::get();
-        let cache_ttl_ms = duration::parse_duration(&settings.hook_env.cache_ttl)
-            .map(|d| d.as_millis())
-            .inspect_err(|e| warn!("invalid hook_env.cache_ttl setting: {e}"))
-            .unwrap_or(0);
-        (settings.hook_env.chpwd_only, cache_ttl_ms)
+        (settings.hook_env.chpwd_only, cache_ttl_ms(&settings))
     };
 
     // Compute TTL window check only if cache_ttl is enabled (avoid unnecessary file read)
@@ -955,19 +967,6 @@ pub async fn build_session(
         .collect();
 
     let settings = Settings::get();
-    let cache_ttl_ms = duration::parse_duration(&settings.hook_env.cache_ttl)
-        .map(|d| d.as_millis())
-        .inspect_err(|e| warn!("invalid hook_env.cache_ttl setting: {e}"))
-        .unwrap_or(0);
-    // Update the last full check timestamp (only if cache_ttl feature is enabled)
-    if cache_ttl_ms > 0 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        write_last_full_check(now);
-    }
-
     let on_share = files_on_share(
         loaded_configs
             .iter()
@@ -1004,7 +1003,7 @@ pub async fn build_session(
         config_paths,
         latest_update: mtime_to_millis(max_modtime),
         env_only: false,
-        hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
+        hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms(&settings) == 0,
     })
 }
 

@@ -1,4 +1,4 @@
-//! Printing the last `hook-env --env-only` output again without loading the config.
+//! Printing an agent's last environment again without loading the config.
 //!
 //! An agent runs each command in a new shell, so `__MISE_SESSION` never reaches the next
 //! `hook-env` and its fast path has nothing to compare with. `--session-dir` names a directory
@@ -6,25 +6,33 @@
 //! activated shell's prompt exit early decide whether it is current, so what is kept is as fresh
 //! as that prompt. The new shell also has to start from the same environment.
 //!
+//! The plugins for OpenCode and Pi run `mise env --json --require-trust` for each command instead,
+//! because they set the variables themselves. mise keeps the result of exactly that command line
+//! the same way, in its own state directory.
+//!
 //! The files hold the values of `[env]`, so the caller does not save one with values that the
 //! environment cache would not store either. A value the shell had before mise is not written:
 //! only its name is, and a replay takes the value from the environment it was given, which it
 //! has checked is the same one.
 
 use super::{
-    HookEnvSession, build_env_commands, clear_old_env_patches, mtime_to_millis, session_paths,
+    HookEnvSession, WatchFilePattern, build_env_commands, build_session, clear_old_env_patches,
+    mtime_to_millis, session_paths,
 };
-use crate::config::{Settings, SettingsExt};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::env::PATH_KEY;
 use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvDiffPatches, EnvMap};
 use crate::hash::hash_to_str;
-use crate::shell::{Shell, ShellType, get_shell};
-use crate::{env, tool_update};
+use crate::shell::{ShellType, get_shell};
+use crate::toolset::SplitEnv;
+use crate::toolset::env_cache::CachedEnv;
+use crate::{dirs, env, tool_update};
 use eyre::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 /// Bumped when an entry written by this code must not be read by code that differs from it.
@@ -32,8 +40,17 @@ const ENTRY_VERSION: u32 = 1;
 const ENV_ONLY_ENV: &str = "__MISE_HOOK_ENV_ONLY";
 const SESSION_DIR_ENV: &str = "__MISE_HOOK_ENV_SESSION_DIR";
 
+/// The arguments the agent plugins look an environment up with.
+const AGENT_ENV_ARGS: [&str; 3] = ["env", "--json", "--require-trust"];
+/// Names the format in [`entry_path`], where the others are shells.
+const JSON: &str = "json";
+
 const DIFF_ENV: &str = "__MISE_DIFF";
 const DIRENV_DIFF_ENV: &str = "DIRENV_DIFF";
+
+/// Why [`discard`] is called for an environment that is not [`SplitEnv::cacheable`].
+pub const NOT_CACHEABLE: &str =
+    "it has decrypted or redacted values or a directive that is not cacheable";
 
 /// Variables that differ between two shells, which would leave nothing to reuse. A config that
 /// reads one gets the value of the run that was kept.
@@ -208,13 +225,17 @@ fn env_fingerprint(vars: impl Iterator<Item = (String, String)>) -> String {
     vars.sort();
     // `.miserc.toml` decides which config files load, and is not one of the session's files.
     let miserc = format!("{:?}", crate::config::miserc::get());
-    hash_to_str(&(vars, &*env::MISE_ENV, miserc))
+    // The session compares these with its newest file, so a config dated in the future would hide
+    // that trust was taken back.
+    let trust = [&*dirs::TRUSTED_CONFIGS, &*dirs::IGNORED_CONFIGS]
+        .map(|dir| dir.metadata().and_then(|dir| dir.modified()).ok());
+    hash_to_str(&(vars, &*env::MISE_ENV, miserc, trust))
 }
 
-/// The file in `dir` for a shell in the current directory.
-fn entry_path(dir: &Path, shell: &str) -> Option<PathBuf> {
+/// The file in `dir` for the current directory and `format`, a shell or [`JSON`].
+fn entry_path(dir: &Path, format: &str) -> Option<PathBuf> {
     let cwd = std::env::current_dir().ok()?;
-    let name = hash_to_str(&(&cwd, shell));
+    let name = hash_to_str(&(&cwd, format));
     Some(cwd.join(dir).join(name))
 }
 
@@ -234,20 +255,13 @@ pub fn try_replay(args: &[String]) -> bool {
     let Some(shell) = get_shell(request.shell) else {
         return false;
     };
-    let inherited = INHERITED.get_or_init(|| env_fingerprint(env::vars_safe()));
-    let Some(entry) = entry_path(&dir, &shell.to_string())
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|raw| super::deserialize::<Entry>(raw).ok())
-    else {
+    let Some(patches) = kept(&dir, &shell.to_string()) else {
         return false;
     };
     // An opted-in tool's update check is due: the full run starts it.
-    if !entry.is_current(inherited) || tool_update::prompt_check_due() {
+    if tool_update::prompt_check_due() {
         return false;
     }
-    let Some(patches) = restore(entry.patches, &env::PRISTINE_ENV) else {
-        return false;
-    };
     let undo = clear_old_env_patches(&*shell);
     // A failed write means nobody reads the output, and a full run would only print it again.
     let _ = print(&format!(
@@ -256,6 +270,59 @@ pub fn try_replay(args: &[String]) -> bool {
         build_env_commands(&*shell, &patches)
     ));
     true
+}
+
+/// Answers an agent plugin's `mise env --json --require-trust` the same way. Returns whether it
+/// did.
+pub fn try_replay_env(args: &[String]) -> bool {
+    if !is_agent_env(args) {
+        return false;
+    }
+    let Some(patches) = kept(&agent_env_dir(), JSON) else {
+        return false;
+    };
+    let Ok(json) = serde_json::to_string_pretty(&into_env(patches)) else {
+        return false;
+    };
+    let _ = print(&format!("{json}\n"));
+    true
+}
+
+/// Whether `args` is the lookup of an agent plugin, whose result is kept.
+pub fn is_agent_env(args: &[String]) -> bool {
+    args.get(1..).is_some_and(|args| args == AGENT_ENV_ARGS)
+}
+
+/// `mise cache clear` and `mise cache prune` delete what is in the environment cache's directory.
+fn agent_env_dir() -> PathBuf {
+    CachedEnv::cache_dir().join("agent")
+}
+
+fn into_env(patches: EnvDiffPatches) -> EnvMap {
+    patches
+        .into_iter()
+        .filter_map(|patch| match patch {
+            EnvDiffOperation::Add(key, value) | EnvDiffOperation::Change(key, value) => {
+                Some((key, value))
+            }
+            EnvDiffOperation::Remove(_) => None,
+        })
+        .collect()
+}
+
+/// What an earlier run in this directory kept in `dir` for `format`, if it is still current.
+fn kept(dir: &Path, format: &str) -> Option<EnvDiffPatches> {
+    // mise changes to that directory only once it loads settings.
+    if std::env::var_os("MISE_CD").is_some_and(|cd| !cd.is_empty()) {
+        return None;
+    }
+    let inherited = INHERITED.get_or_init(|| env_fingerprint(env::vars_safe()));
+    let raw = std::fs::read_to_string(entry_path(dir, format)?).ok()?;
+    let entry: Entry = super::deserialize(raw).ok()?;
+    if !entry.is_current(inherited) {
+        return None;
+    }
+    restore(entry.patches, &env::PRISTINE_ENV)
 }
 
 fn restore(patches: Vec<Patch>, pristine: &EnvMap) -> Option<EnvDiffPatches> {
@@ -269,27 +336,68 @@ fn print(output: &str) -> std::io::Result<()> {
     miseprint!("{output}")
 }
 
+/// Keeps what an agent plugin's lookup printed for the next one. Failing to is not an error.
+pub async fn save_env(config: &Arc<Config>, split: &SplitEnv) {
+    let dir = agent_env_dir();
+    if !split.cacheable {
+        return discard(&dir, JSON, NOT_CACHEABLE);
+    }
+    if crate::flake::selection(config).is_some() {
+        // `mise env` does not record the files a flake shell depends on.
+        return discard(&dir, JSON, "it uses a flake shell");
+    }
+    let session = async {
+        let watch_files = config
+            .watch_files()
+            .await?
+            .into_iter()
+            .chain(split.watch_files.iter().map(|p| p.as_path().into()))
+            .collect::<BTreeSet<WatchFilePattern>>();
+        // The other arguments are for a shell's next prompt.
+        build_session(
+            config,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            watch_files,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+    };
+    match session.await {
+        Ok(session) => {
+            let patches = split
+                .env
+                .iter()
+                .map(|(key, value)| EnvDiffOperation::Add(key.clone(), value.clone()))
+                .collect();
+            save(&dir, JSON, session, &patches);
+        }
+        Err(err) => discard(&dir, JSON, &format!("{err:#}")),
+    }
+}
+
 /// Keeps `patches`, what this run set, in `dir` for the next shell that starts like this one.
 /// Failing to is not an error: a sandboxed agent may not be allowed to write there.
-pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &EnvDiffPatches) {
-    let shell = shell.to_string();
+pub fn save(dir: &Path, format: &str, session: HookEnvSession, patches: &EnvDiffPatches) {
     let github = &Settings::get().github;
     if !github.oauth_export_env.trim().is_empty() && !github.oauth_client_id.trim().is_empty() {
-        return discard(dir, &shell, "it can hold a GitHub token");
+        return discard(dir, format, "it can hold a GitHub token");
     }
     // `env_cache_redacted` makes these cacheable, but that cache is encrypted and this is not.
     if crate::config::has_config_redactions() {
-        return discard(dir, &shell, "it has redacted values");
+        return discard(dir, format, "it has redacted values");
     }
     let Some(patches) = patches
         .iter()
         .map(|op| Patch::new(op, &env::PRISTINE_ENV))
         .collect::<Option<Vec<_>>>()
     else {
-        return discard(dir, &shell, "it has values from before mise");
+        return discard(dir, format, "it has values from before mise");
     };
     // Not set when the command line has options a replay does not know.
-    let (Some(env), Some(path)) = (INHERITED.get(), entry_path(dir, &shell)) else {
+    let (Some(env), Some(path)) = (INHERITED.get(), entry_path(dir, format)) else {
         return;
     };
     let entry = Entry {
@@ -302,16 +410,16 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
         patches,
     };
     match write(&path, &entry) {
-        Ok(()) => debug!("hook-env: kept the environment in {}", path.display()),
-        Err(err) => debug!("hook-env: could not keep the environment: {err:#}"),
+        Ok(()) => debug!("kept the environment in {}", path.display()),
+        Err(err) => debug!("could not keep the environment: {err:#}"),
     }
 }
 
 /// Removes what an earlier run kept, which this one replaces but must not write: it can hold a
 /// value that has been marked `redact = true` since.
-pub fn discard(dir: &Path, shell: &str, reason: &str) {
-    debug!("hook-env: not keeping the environment: {reason}");
-    if let Some(path) = entry_path(dir, shell) {
+pub fn discard(dir: &Path, format: &str, reason: &str) {
+    debug!("not keeping the environment: {reason}");
+    if let Some(path) = entry_path(dir, format) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -386,6 +494,23 @@ mod tests {
         );
         assert_ne!(print(&[("A", "1"), ("B", "3")]), base);
         assert_ne!(print(&[("A", "1")]), base);
+    }
+
+    #[test]
+    fn keeps_only_the_lookup_of_the_agent_plugins() {
+        let is_agent_env = |args: &[&str]| {
+            is_agent_env(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+        };
+        assert!(is_agent_env(&["mise", "env", "--json", "--require-trust"]));
+        for args in [
+            &["mise", "env", "--json"][..],
+            &["mise", "env", "--json", "--require-trust", "node@24"],
+            &["mise", "-q", "env", "--json", "--require-trust"],
+            &["mise"],
+            &[],
+        ] {
+            assert!(!is_agent_env(args), "{args:?}");
+        }
     }
 
     fn map(vars: &[(&str, &str)]) -> EnvMap {

@@ -104,6 +104,10 @@ environment; clear or disable the cache when such an edit does not show up.
 Changes in an external service, such as a rotated secret, are not file changes,
 so choose a suitable TTL.
 
+`env-cache/agent/` is separate from this setting. It holds the last environment of
+the [OpenCode and Pi plugins](/agents/shells.html) in each directory, unencrypted
+in files only you can read.
+
 mise does not cache secrets. A config with an `age`-encrypted value, a
 sops-encrypted `_.file`, a directive with `redact = true`, or an env plugin that
 returns `redact = true` is never written to the environment cache; mise

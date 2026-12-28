@@ -124,6 +124,9 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     cli::Cli::replay_command_wrapper(&early_args);
     cli::init_agent_trust(&early_args);
+    if cli::Cli::replay_agent_env(&early_args) {
+        return ExitCode::SUCCESS;
+    }
     let nprocs = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or_default();
