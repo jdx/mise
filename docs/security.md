@@ -208,6 +208,8 @@ needs trust when the version of such a tool is:
   (`v1.0.0-3-g5a457dc`), which Git can read as that commit
 - a ref outside `refs/heads/` and `refs/tags/`, such as `refs/pull/1/head`,
   `pull/1/head` or `merge-requests/1/head`
+- a ref with a `.` or `..` path segment, such as `refs/heads/../pull/1/head`,
+  which a URL parser reads as `refs/pull/1/head`
 - anything with a character other than letters, digits, `.`, `_`, `-`, `+`, `/`
   and `@`, which can be a Git revision expression (`5a457dc^0`) or a selector
   the package manager reads (`commit=5a457dc`). `semver:` ranges and
@@ -796,6 +798,24 @@ Safe mode withholds your credentials from hosts that project config chooses:
 
 Global and system config still applies, apart from these rules. Review it and the
 environment of the process that runs mise.
+
+#### URLs in `mise.lock` in safe mode
+
+A project's `mise.lock` does not choose where mise downloads from in safe mode:
+
+- An install ignores the URLs of the lockfile. It downloads from where the
+  tool's backend says and checks the locked checksum.
+- `mise lock` sends requests for a tool's artifacts only to the URLs it resolves
+  for the tool. When it updates an entry, it leaves out a URL that only the
+  lockfile names, with a warning if it would have kept it. The warning names the
+  tool and platform, not the URL.
+- An entry `mise lock` does not need to update stays as it is, with its URLs and
+  without a request. Safe mode does not check them, so review changes to
+  `mise.lock` like changes to `mise.toml`.
+
+This covers the lockfile only. `mise.toml` can still name a URL for a tool, such
+as the `url` of an `http:` tool. mise requests that URL, within the limits on
+credentials above.
 
 ### What still works
 

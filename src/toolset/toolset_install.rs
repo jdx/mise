@@ -548,7 +548,7 @@ impl Toolset {
         if !opts.dry_run && opts.reload_config {
             // Reload config and resolve (ignoring errors like the original does)
             trace!("install: reloading config");
-            *config = Config::reset().await?;
+            crate::lockfile::reload_config_after_install(config, &installed).await?;
             trace!("install: resolving");
             if let Err(err) = self
                 .resolve_with_opts(config, &opts.after_install_resolve)
