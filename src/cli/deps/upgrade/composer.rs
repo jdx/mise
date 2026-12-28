@@ -383,12 +383,15 @@ impl Project {
     fn symfony(&self) -> Option<Symfony> {
         let doc: Value = serde_json::from_str(&self.manifest).unwrap_or_default();
         let limit = doc["extra"]["symfony"]["require"].as_str()?;
-        let mut numbers = limit.split(|c: char| !c.is_ascii_digit());
+        let first = |part: &str| {
+            let mut numbers = part.split(|c: char| !c.is_ascii_digit());
+            numbers.find_map(|n| n.parse().ok())
+        };
         let has_plugin = self.locked.contains_key("symfony/flex");
         has_plugin.then(|| Symfony {
             limit: limit.to_string(),
             single: Single::parse(limit),
-            major: numbers.find_map(|n| n.parse().ok()).unwrap_or_default(),
+            major: limit.split('|').filter_map(first).max().unwrap_or_default(),
         })
     }
 
@@ -406,7 +409,7 @@ impl Project {
     /// The constraints for packages of Symfony that `resolved` adds or moves to a
     /// version that is not allowed.
     fn with_new_symfony(&self, resolved: &BTreeMap<String, Locked>) -> Vec<String> {
-        let Some(symfony) = self.symfony().filter(|symfony| symfony.major >= 5) else {
+        let Some(symfony) = self.symfony() else {
             return vec![];
         };
         let new = resolved.iter().filter(|(name, locked)| {
@@ -425,7 +428,7 @@ struct Symfony {
     limit: String,
     /// None for a limit in several parts, which only Composer can read.
     single: Option<Single>,
-    /// The first number in it.
+    /// The highest first number of its parts.
     major: u64,
 }
 
@@ -441,10 +444,7 @@ impl Symfony {
         let Some(version) = version(text).filter(|_| is_symfony(name)) else {
             return false;
         };
-        match self.major >= 5 {
-            true => version.numbers[0] >= 5,
-            false => self.allows(text),
-        }
+        version.numbers[0] >= 5 || self.major < 5 && self.allows(text)
     }
 
     /// The constraint for a package that is at `locked` now. As with the plugin, it
@@ -1307,6 +1307,17 @@ mod tests {
             project.with_symfony(),
             ["symfony/console:^6.4 || ^7.0 || v7.2.0"]
         );
+        // Its first part can be older than the versions that belong together.
+        project.manifest = project.manifest.replace("^6.4 || ^7.0", "^4.4 || ^5.0");
+        let with = ["symfony/string:^4.4 || ^5.0"];
+        let moved = BTreeMap::from([package("symfony/string", "v6.0.0")]);
+        assert_eq!(project.with_new_symfony(&moved), with);
+        project.manifest = project.manifest.replace("^4.4 || ^5.0", "4.4.*");
+        let moved = BTreeMap::from([
+            package("symfony/string", "v5.0.0"),
+            package("symfony/service-contracts", "v3.6.0"),
+        ]);
+        assert_eq!(project.with_new_symfony(&moved), ["symfony/string:4.4.*"]);
     }
 
     #[test]
