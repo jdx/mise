@@ -528,7 +528,11 @@ impl dyn Forge + '_ {
                 // One that cannot be reset must not leave the rest ticked.
                 let mut done = Ok(());
                 for comment in stale {
-                    done = done.and(self.replace_comment(pull.number, comment, &wanted).await);
+                    done = done.and(
+                        self.replace_comment(pull.number, comment, &wanted)
+                            .await
+                            .map(drop),
+                    );
                 }
                 return done;
             }
@@ -583,21 +587,24 @@ impl dyn Forge + '_ {
         self.comment(pull.number, &body("")).await
     }
 
-    /// Unticks the box in `seen`, unless the comment changed since.
-    pub(super) async fn untick_comment(&self, number: u64, seen: &Comment) -> Result<()> {
+    /// Unticks the box in `seen`, unless the comment changed since. Returns
+    /// whether it did.
+    pub(super) async fn untick_comment(&self, number: u64, seen: &Comment) -> Result<bool> {
         let body = untick_rebase(seen.body.as_deref().unwrap_or_default());
         self.replace_comment(number, seen, &body).await
     }
 
     /// Writes `body` over the comment `seen`, unless it changed since it was
-    /// read, as when someone ticks its box in the meantime.
-    async fn replace_comment(&self, number: u64, seen: &Comment, body: &str) -> Result<()> {
+    /// read, as when someone ticks its box in the meantime. Returns whether it
+    /// did.
+    async fn replace_comment(&self, number: u64, seen: &Comment, body: &str) -> Result<bool> {
         let comment = self.read_comment(number, seen.id).await?;
         if comment.body != seen.body || comment.updated_at != seen.updated_at {
             debug!("a rebase box changed during the run, so it was left as it is");
-            return Ok(());
+            return Ok(false);
         }
-        self.edit_comment(number, seen.id, body).await
+        self.edit_comment(number, seen.id, body).await?;
+        Ok(true)
     }
 
     /// Closes pull request `number`, which has nothing left to update. Its

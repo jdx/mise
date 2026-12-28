@@ -301,7 +301,7 @@ dummy = "1.0.0"
 
 [deps.hex.upgrade]
 files = ["hex.lock"]
-run = '[ -z "$MOVE" ] || git -C "$CHECKOUT" remote set-url origin "$MOVE"; env | grep -c -e github-tok[e]n -e test-tok[e]n >"$TOKENS" || true; echo "${HEX:-bumped}" >hex.lock'
+run = '[ -z "$EDIT" ] || sh "$EDIT"; [ -z "$MOVE" ] || git -C "$CHECKOUT" remote set-url origin "$MOVE"; env | grep -c -e github-tok[e]n -e test-tok[e]n >"$TOKENS" || true; echo "${HEX:-bumped}" >hex.lock'
 
 [tasks.token]
 run = 'env | grep -c -e github-tok[e]n -e test-tok[e]n >"$MISE_PROJECT_ROOT/../verify.out" || true'
@@ -408,6 +408,11 @@ assert_not_contains "cat $API_LOG $API_LOG.git" "localhost"
 curl -fsS -X POST -H 'Content-Type: application/json' \
   -d '{"number": 2, "body": "- [x] <!-- mise rebase --> Tick"}' "$SERVER/test/note" >/dev/null
 assert_fail_contains "mise upgrade --pr --pr-rebase 2" "pull request #2 does not have its rebase box ticked"
+# Nor does one in the description, where mise writes none.
+description="$(state '.pulls[1].body')"
+change pull 2 "$(jq -nc --arg text "$description" '{body: ("- [x] <!-- mise rebase --> Tick\n" + $text)}')"
+assert_fail_contains "mise upgrade --pr --pr-rebase 2" "pull request #2 does not have its rebase box ticked"
+change pull 2 "$(jq -nc --arg text "$description" '{body: $text}')"
 
 # Someone's commit freezes the branch. Ticking mise's box replaces it.
 git fetch -q "$REMOTE" mise/upgrade-hex
@@ -425,6 +430,12 @@ tick 2
 touch "$API_LOG.no-edits"
 assert_fail_contains "mise upgrade --pr --pr-rebase 2" "could not untick the rebase box of pull request #2, so it was not rebased"
 rm "$API_LOG.no-edits"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade-hex" "someone's commit"
+# Nor when someone changes the box during the run, to withdraw it or ask anew.
+cat >../edit.sh <<'SH'
+curl -fsS -X PATCH -H 'Content-Type: application/json' -d '{"updated_at": "later"}' "$SERVER/test/edit/2"
+SH
+assert_fail_contains "EDIT=$PWD/../edit.sh mise upgrade --pr --pr-rebase 2" "the rebase box of pull request #2 changed during the run, so it was not rebased"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade-hex" "someone's commit"
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-rebase 2 2>&1" "replacing the commits mise did not make on mise/upgrade-hex"
 assert_fail "git -C $REMOTE cat-file -e mise/upgrade-hex:someone.txt"
