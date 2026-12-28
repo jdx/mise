@@ -129,10 +129,13 @@ platform that runs `mise lock`. Later runs keep it, also on the other platform.
 A tool from the pinned `nixpkgs` keeps its locked build while its version stays the same,
 also after a newer mise release pins another `nixpkgs` revision. So one lockfile can name
 several revisions, and mise downloads each one it needs. A platform that is missing from an
-entry is added from the revision of that entry. If your mise does not know a locked
-revision, `mise lock` says so and locks the tool from its own revision, or fails if that has
-another version. To take a newer build of the same version, remove the tool's entry from
-`mise.lock` and run `mise lock` and `mise install`.
+entry is added from the revision of that entry. With `MISE_NIX_INDEX=hosted`, an existing
+entry from `nixpkgs` keeps its build too, but a missing platform comes from the catalog.
+
+If your mise does not know a locked revision, `mise install` fails. `mise lock` warns and
+locks the tool as if it had no entry, and fails if the version is not available that way.
+To take a newer build of the same version, remove the tool's entry from `mise.lock` and
+run `mise lock` and `mise install`.
 
 ### Prefer nix for registry tools {#prefer-nix}
 
@@ -694,7 +697,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | ------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                           |
 | `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                               |
-| `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first and lets unlocked lookups fall back to embedded `nixpkgs`. `hosted` uses only the catalog; `nixpkgs` evaluates embedded `nixpkgs` directly. |
+| `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first, then embedded `nixpkgs`. `hosted` uses the catalog, or an entry locked from `nixpkgs`; `nixpkgs` evaluates embedded `nixpkgs` directly.    |
 
 ## Troubleshooting {#troubleshooting}
 
