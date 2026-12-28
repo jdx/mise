@@ -18,9 +18,6 @@ use crate::cli::upgrade_pr::links::Source;
 use crate::cli::upgrade_pr::lock_changes::{all_packages, public_packages};
 use crate::http::HTTP;
 
-/// A name, a version, and when its first and last files were published.
-type Published = BTreeMap<(String, String), (Timestamp, Timestamp)>;
-
 /// What uv may take of one package after the cutoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Exemption {
@@ -105,7 +102,8 @@ impl ProjectLock {
     }
 
     /// Runs uv until every version it locks is old enough or one of `exemptions`,
-    /// with fewer of them each time.
+    /// with fewer of them each time. The fixes go first: without the others, a release
+    /// that uv.lock has already would move back.
     fn run_uv(
         &self,
         cmd: &DepsCommand,
@@ -122,16 +120,16 @@ impl ProjectLock {
                 return result;
             }
             let mut why = "uv cannot take it without another release that is too young".to_string();
-            let dropped = match result {
+            let dropped: BTreeSet<_> = match result {
                 // A pin that no requirement takes, or a uv without the option.
                 Err(err) => {
                     // Or anything else. The other updates go on without the fix, and
                     // the next run tries it again.
                     why = format!("uv failed with it: {err:#}");
-                    let is_pinned = |e: &Vec<Exemption>| e.last().is_some_and(|e| e.pinned);
-                    let pinned = exemptions.values().any(is_pinned);
-                    let names = exemptions.iter().filter(|(_, e)| !pinned || is_pinned(e));
-                    names.map(|(name, _)| name.clone()).collect_vec()
+                    let rank = |e: &[Exemption]| e.last().map(|e| (e.is_locked, !e.pinned));
+                    let first = exemptions.values().map(|e| rank(e)).min();
+                    let names = exemptions.iter().filter(|(_, e)| Some(rank(e)) == first);
+                    names.map(|(name, _)| name.clone()).collect()
                 }
                 Ok(()) => {
                     let after = std::fs::read_to_string(&self.lockfile)?;
@@ -144,15 +142,23 @@ impl ProjectLock {
                     let (own, other): (Vec<_>, Vec<_>) = young
                         .into_iter()
                         .partition(|name| exemptions.contains_key(name));
-                    let mut dropped = vec![];
+                    let mut dropped = BTreeSet::new();
+                    if !other.is_empty() {
+                        let fixes = exemptions.iter();
+                        let fixes = fixes.filter(|(_, e)| e.last().is_some_and(|e| !e.is_locked));
+                        dropped.extend(fixes.map(|(name, _)| name.clone()));
+                        // No fix brought it, so uv takes it in any case.
+                        if dropped.is_empty() && own.is_empty() {
+                            return Ok(());
+                        }
+                    }
                     for name in own {
                         match exemptions.get_mut(&name).and_then(|e| e.last_mut()) {
                             Some(e) if e.can_pin && !e.pinned => e.pinned = true,
-                            _ => dropped.push(name),
+                            _ => {
+                                dropped.insert(name);
+                            }
                         }
-                    }
-                    if !other.is_empty() {
-                        dropped = exemptions.keys().cloned().collect();
                     }
                     if std::fs::read_to_string(&self.lockfile)? == after {
                         crate::file::write_atomic(&self.lockfile, before)?;
@@ -188,7 +194,11 @@ impl ProjectLock {
     /// move back.
     fn locked_after(&self, contents: &str, cutoff: Timestamp) -> Result<Exemptions> {
         let mut exemptions = Exemptions::new();
-        for ((name, version), (first, published)) in uv_dates(contents)?.0 {
+        for package in uv_packages(contents)? {
+            let (name, version) = (package.name, package.version);
+            let Some((first, published)) = package.dates else {
+                continue;
+            };
             if first <= cutoff || self.fixes.is_worse(&name, &version) {
                 continue;
             }
@@ -213,18 +223,22 @@ impl ProjectLock {
     /// from another index is not known to have the fix. One without a date is not
     /// known to be old enough.
     fn too_young(&self, before: &str, after: &str, cutoff: Timestamp) -> Result<BTreeSet<String>> {
-        let before = all_packages(&self.lockfile, before)?;
+        let before = uv_packages(before)?;
+        // The same version from another index is another release.
+        let before: BTreeSet<_> = before.iter().map(UvPackage::id).collect();
         let public = public_packages(&self.lockfile, after)?;
-        let is_fix = |(name, version): &(String, String)| {
+        let is_fix = |UvPackage { name, version, .. }: &UvPackage| {
             let mut public = public.iter();
             self.is_fix(name, version)
                 && public.any(|(n, v, source)| (n, v) == (name, version) && *source == Source::PyPi)
         };
-        let (dates, undated) = uv_dates(after)?;
-        let young = dates.into_iter().filter(|(_, (first, _))| *first > cutoff);
-        let young = young.map(|(package, _)| package).chain(undated);
-        let young = young.filter(|package| !before.contains(package) && !is_fix(package));
-        Ok(young.map(|(name, _)| name).collect())
+        let is_young = |package: &UvPackage| match package.dates {
+            Some((first, _)) => first > cutoff,
+            None => package.registry.is_some(),
+        };
+        let young = uv_packages(after)?.into_iter().filter(is_young);
+        let young = young.filter(|package| !before.contains(&package.id()) && !is_fix(package));
+        Ok(young.map(|package| package.name).collect())
     }
 
     /// Moves the gems with a fix that `cmd`, an ordinary Bundler update, left at
@@ -341,8 +355,9 @@ impl Gems<'_> {
         Ok(Taken::No)
     }
 
-    /// Whether `name` moved to a fix, and nothing moved that is neither one nor
-    /// old enough.
+    /// Whether `name` moved to a fix, with no version left that has an advisory, and
+    /// nothing moved that is neither a fix nor old enough. A gem can be locked at
+    /// another version for another platform.
     async fn is_taken(&mut self, name: &str, before: &str, after: &str) -> Result<bool> {
         if let Err(err) = self.lock.limits.check(self.copy, before, after) {
             debug!("{err:#}");
@@ -375,7 +390,7 @@ impl Gems<'_> {
                 }
             }
         }
-        Ok(taken)
+        Ok(taken && !self.lock.is_affected(&public, name))
     }
 
     async fn published(&mut self, name: &str, version: &str) -> Result<Timestamp> {
@@ -494,9 +509,23 @@ async fn pypi_release(name: &str, version: &str) -> Result<(Timestamp, Timestamp
     }
 }
 
-/// The versions in uv.lock with the dates of their files, and the ones from an index
-/// that gave no date.
-fn uv_dates(contents: &str) -> Result<(Published, BTreeSet<(String, String)>)> {
+/// A version in uv.lock.
+struct UvPackage {
+    name: String,
+    version: String,
+    /// The index it is from, if it is from one.
+    registry: Option<String>,
+    /// When its first and last files were published, if the index said so.
+    dates: Option<(Timestamp, Timestamp)>,
+}
+
+impl UvPackage {
+    fn id(&self) -> (&str, &str, Option<&str>) {
+        (&self.name, &self.version, self.registry.as_deref())
+    }
+}
+
+fn uv_packages(contents: &str) -> Result<Vec<UvPackage>> {
     #[derive(Deserialize)]
     struct Lock {
         #[serde(default)]
@@ -518,25 +547,23 @@ fn uv_dates(contents: &str) -> Result<(Published, BTreeSet<(String, String)>)> {
         upload_time: Option<String>,
     }
     let lock: Lock = toml::from_str(contents)?;
-    let mut published = Published::new();
-    let mut undated = BTreeSet::new();
-    for package in lock.package {
-        let Some(version) = package.version else {
-            continue;
-        };
+    let packages = lock.package.into_iter().filter_map(|package| {
         let files = package.sdist.iter().chain(&package.wheels);
         let dates = files.filter_map(|file| file.upload_time.as_ref()?.parse().ok());
-        match dates.minmax().into_option() {
-            Some(dates) => {
-                published.insert((package.name, version), dates);
-            }
-            None if package.source.contains_key("registry") => {
-                undated.insert((package.name, version));
-            }
-            None => {}
-        }
-    }
-    Ok((published, undated))
+        let dates = dates.minmax().into_option();
+        let registry = package.source.get("registry");
+        let registry = registry.map(|url| match url.as_str() {
+            Some(url) => url.trim_end_matches('/').to_string(),
+            None => url.to_string(),
+        });
+        Some(UvPackage {
+            name: package.name,
+            version: package.version?,
+            registry,
+            dates,
+        })
+    });
+    Ok(packages.collect())
 }
 
 #[cfg(test)]
@@ -708,6 +735,83 @@ mod tests {
             lock.locked_after(&contents, cutoff).unwrap(),
             Exemptions::from([("a".into(), vec![locked])])
         );
+    }
+
+    #[test]
+    fn a_fix_that_fails_does_not_move_a_young_locked_version_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock(dir.path(), &[("a", "1.0.1")]);
+        let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("b", "1.0.1", "2026-01-11")]);
+        let mut exemptions = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let published = exemption("1.0.1", "2026-01-12").published;
+        add_fix(&mut exemptions, "a", "1.0.1".into(), published, true);
+        let fix = "--exclude-newer-package=a=2026-01-12T00:00:01Z";
+        let kept = "--exclude-newer-package=b=2026-01-11T00:00:01Z";
+        let both = format!("{fix} {kept}");
+        let young = "[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = { registry = \"https://example.com/simple\" }\n";
+        // uv fails with it, or takes another young release along.
+        for brings_another in [false, true] {
+            let runs = run(&lock, &before, exemptions.clone(), |args| {
+                match args.contains(fix) {
+                    true if brings_another => Ok(format!("{before}{young}")),
+                    true => bail!("no solution"),
+                    false => Ok(before.clone()),
+                }
+            });
+            assert_eq!(runs, [both.as_str(), kept]);
+        }
+        // What comes without the fix as well is not held against the kept version.
+        let runs = run(&lock, &before, exemptions, |_| {
+            Ok(format!("{before}{young}"))
+        });
+        assert_eq!(runs, [both.as_str(), kept]);
+    }
+
+    #[test]
+    fn the_same_version_from_another_index_is_another_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock(dir.path(), &[]);
+        let after = uv_lock(&[("a", "1.0.0", "2026-01-12")]);
+        let before = after.replace("https://pypi.org/simple", "https://example.com/simple");
+        let young = |before: &str| {
+            lock.too_young(before, &after, lock.cutoff.unwrap())
+                .unwrap()
+        };
+        assert!(young(&after).is_empty());
+        assert_eq!(young(&before), BTreeSet::from(["a".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn a_gem_is_not_fixed_while_a_vulnerable_version_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = lock(dir.path(), &[]);
+        lock.provider = "bundler";
+        lock.lockfile = dir.path().join("Gemfile.lock");
+        let mut fixes = Fixes::default();
+        for (affected, fix) in [("1.0.0", "1.0.1"), ("2.0.0", "2.0.1")] {
+            fixes.affected.insert(("a".into(), affected.into()));
+            let releases = fixes.releases.entry("a".into()).or_default();
+            releases.insert(Release::parse("RubyGems", fix).unwrap());
+        }
+        lock.fixes = fixes.into();
+        let contents = |versions: [&str; 2]| {
+            let specs = versions
+                .map(|version| format!("    a ({version})\n"))
+                .concat();
+            format!("GEM\n  remote: https://rubygems.org/\n  specs:\n{specs}")
+        };
+        let before = contents(["1.0.0", "2.0.0-java"]);
+        let mut gems = Gems {
+            lock: &lock,
+            cmd: &lock.command,
+            copy: &lock.lockfile,
+            cutoff: lock.cutoff.unwrap(),
+            dates: Default::default(),
+        };
+        let one = contents(["1.0.0", "2.0.1-java"]);
+        assert!(!gems.is_taken("a", &before, &one).await.unwrap());
+        let both = contents(["1.0.1", "2.0.1-java"]);
+        assert!(gems.is_taken("a", &before, &both).await.unwrap());
     }
 
     #[test]
