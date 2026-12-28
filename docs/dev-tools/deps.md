@@ -734,13 +734,16 @@ OpenTofu registry has those hashes. For the Terraform registry, mise checks the
 release's signature and downloads the provider for each of those platforms, which
 can take a while for a large provider locked for many. If the lock covers only
 some platforms and one of its hashes is of no package in the registry, mise stops
-and leaves the lock file alone.
+and leaves the lock file alone. If the new version has no package for one of the
+platforms, mise says so and locks the others.
 
 `--package`, `--exclude-package` and `--age-exclude` take the address without the
 registry's host: `hashicorp/aws` for a provider, or
 `terraform-aws-modules/vpc/aws` for a module. For a registry other than
 `registry.terraform.io` and `registry.opentofu.org`, put its host in front.
-`--exclude-path` skips a directory or file.
+`--exclude-path` skips a directory or file. A `*.tf` file that is left out, or that
+mise cannot read, can still have constraints, so `--bump` then keeps the ones in
+the lock file it is for.
 
 Not updated:
 

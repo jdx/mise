@@ -439,6 +439,15 @@ impl Project {
         (found.collect(), complete)
     }
 
+    /// Whether `constraints` lacks one that a file in the project can have,
+    /// because it is left out or cannot be read.
+    fn is_partial(&self, dir: &Path, tool: Option<bool>) -> bool {
+        let tools = tool.map_or(vec![false, true], |tool| vec![tool]);
+        let dirs = tools.into_iter().flat_map(|tool| self.reached(dir, tool).0);
+        dirs.map(|(dir, _)| dir)
+            .any(|dir| self.unread.contains(&dir))
+    }
+
     /// The directory `dir` and the ones of the local modules it calls, with what
     /// their files say. Also whether that is everything it uses.
     fn reached(&self, dir: &Path, opentofu: bool) -> (Vec<(PathBuf, Settled<'_>)>, bool) {
@@ -737,7 +746,13 @@ impl Updates<'_> {
                 if stale {
                     elsewhere.clear();
                 }
-                Ok((path, locked, known, elsewhere, stale))
+                // Such a file can repeat what another one says, which would only
+                // be raised in the other.
+                let held = match project.is_partial(parent(path), tool) {
+                    true => all,
+                    false => vec![],
+                };
+                Ok((path, locked, known, held, elsewhere, stale))
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -747,6 +762,15 @@ impl Updates<'_> {
         {
             let elsewhere = locks.iter().flat_map(|(.., elsewhere, _)| elsewhere);
             let mut elsewhere: Vec<Part> = elsewhere.cloned().collect();
+            for (path, _, _, held, ..) in &locks {
+                if !held.is_empty() {
+                    info!(
+                        "{}: --bump keeps the constraints on {name}, since a file that is left out or cannot be read can have them too",
+                        path.display()
+                    );
+                    elsewhere.extend(held.iter().cloned());
+                }
+            }
             let all = asked.iter().map(|(path, c)| parts(path, c, &raised));
             let all = all.collect::<Result<Vec<_>>>()?;
             // Raising what a lock file that stays is for would leave its version
@@ -802,13 +826,15 @@ impl Updates<'_> {
             }
         }
 
-        for (path, locked, known, elsewhere, stale) in locks {
+        for (path, locked, known, held, elsewhere, stale) in locks {
             let mut wanted = elsewhere;
             for (path, constraint) in known {
                 wanted.extend(parts(path, constraint, &raised)?);
             }
             let search = self.search(Kind::Provider, &locked.address);
-            let fits = |version: &Version| constraint::accepts(&wanted, version);
+            let fits = |version: &Version| {
+                constraint::accepts(&wanted, version) && constraint::accepts(&held, version)
+            };
             let version = match search.newest(Some(&locked.version), fits).await? {
                 Found::Current if raised.is_empty() || fits(&locked.version) => continue,
                 Found::Current => bail!(
@@ -1182,11 +1208,17 @@ mod tests {
             ("{ source = \"hashicorp/aws\" }", true),
             ("\"~> 5.\\u0030\"", false),
             ("{ version = \"~> 5.\\u0030\" }", false),
+            (
+                "{ source = \"acme/a\\u0077s\", version = \"~> 5.0\" }",
+                false,
+            ),
         ] {
             write(root, "main.tf", &versions(value))?;
             let project = Project::read(root, &[])?;
             let (_, all) = project.constraints(Path::new(""), Some(false));
             assert_eq!(all, complete, "{value}");
+            // It is not a provider by the name it has here, either.
+            assert_eq!(project.asked().0.is_empty(), value != "\"~> 5.0\"");
         }
         Ok(())
     }

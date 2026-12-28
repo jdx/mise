@@ -340,6 +340,18 @@ done
 assert_contains "cat shared/override.tf" '"1.0"'
 rm -r shared
 
+# With --bump too, also when another file has the same constraint.
+reset
+cat >deploy/escaped.tf <<'HCL'
+terraform {
+  required_providers {
+    azurerm = "~> 5.\u0030"
+  }
+}
+HCL
+assert "mise deps upgrade terraform --bump --package hashicorp/azurerm" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+assert_succeed "diff $HOME/deploy/main.tf deploy/main.tf"
+
 # A provider of the project's with this name no longer runs.
 reset
 # schema: invalid

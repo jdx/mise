@@ -162,7 +162,7 @@ impl Config {
             for provider in block.body.attributes() {
                 let name = provider.key.as_str().to_owned();
                 config.requires.insert(name.clone());
-                let mut source = name.clone();
+                let mut source = Some(name.clone());
                 // `aws = "~> 5.0"` is the older way to write it.
                 let mut version = Literal::new(text, &provider.value);
                 config.partial |= version.is_none() && !provider.value.is_object();
@@ -172,12 +172,14 @@ impl Config {
                     config.partial |=
                         literal.is_none() && matches!(attribute, Some("source" | "version"));
                     match (attribute, literal) {
-                        (Some("source"), Some(literal)) => source = literal.text,
+                        // Not the default one when it cannot be read.
+                        (Some("source"), literal) => source = literal.map(|l| l.text),
                         (Some("version"), literal) => version = literal,
                         _ => {}
                     }
                 }
-                if let (Some(address), Some(literal)) = (Address::provider(&source), version) {
+                let address = source.as_deref().and_then(Address::provider);
+                if let (Some(address), Some(literal)) = (address, version) {
                     config.providers.push(Constraint {
                         name,
                         address,
