@@ -66,10 +66,7 @@ async fn locked(
     let npm: BTreeSet<_> = npm.map(|(name, ..)| name.clone()).collect();
     let npm = match npm.is_empty() {
         true => npm,
-        false => {
-            let root = path.parent().unwrap_or(Path::new("."));
-            public_npm_names(&env, &removed, root, npm).await?
-        }
+        false => public_npm_names(&env, &removed, path, npm).await?,
     };
     let ecosystem = |name: &str, source| match source {
         Source::CratesIo => Some("crates.io"),
@@ -95,11 +92,11 @@ async fn locked(
 }
 
 /// How many elements of a module's path a pattern is for, and what they match.
-type ModuleGlob = (usize, Regex);
+pub(in crate::cli) type ModuleGlob = (usize, Regex);
 
 /// The patterns of private modules, or none when one is no glob and so could
 /// be for any module.
-fn module_globs(patterns: &[String]) -> Option<Vec<ModuleGlob>> {
+pub(in crate::cli) fn module_globs(patterns: &[String]) -> Option<Vec<ModuleGlob>> {
     let globs = patterns.iter().map(|pattern| {
         let elements = pattern.split('/').count();
         Some((elements, go_glob(pattern)?))
@@ -109,7 +106,7 @@ fn module_globs(patterns: &[String]) -> Option<Vec<ModuleGlob>> {
 
 /// Whether one of `globs` matches `module`, as Go does it: each is for the
 /// first elements of a module's path.
-fn is_private_module(module: &str, globs: &[ModuleGlob]) -> bool {
+pub(in crate::cli) fn is_private_module(module: &str, globs: &[ModuleGlob]) -> bool {
     globs.iter().any(|(elements, glob)| {
         let prefix = module.split('/').take(*elements).join("/");
         glob.is_match(&prefix)
@@ -521,6 +518,8 @@ mod tests {
             let globs = module_globs(&[pattern.to_string()]);
             globs.map(|globs| is_private_module("github.com/acme/lib", &globs))
         };
+        // What stands for every module.
+        assert_eq!(matches("*"), Some(true));
         for pattern in [
             "[!a]cme", "[ab]cme", "[a-c]cme", "[^b]cme", "?cme", r"\acme", "a*", "**/lib",
         ] {
