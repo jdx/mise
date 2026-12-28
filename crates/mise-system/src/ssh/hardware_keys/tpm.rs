@@ -132,16 +132,21 @@ impl SealedKey {
             *tag == FIELD_EMPTY_AUTH
                 && matches!(der_element(content), Some((DER_BOOLEAN, [value], [])) if *value != 0)
         });
-        let signs = matches!(
-            device::public_key(&halves.public),
-            Some(PublicKey::Ecdsa {
-                bits: 256,
-                other_hash: false,
-                ..
-            })
-        );
-        let unusable = if !signs {
-            Some("it is not a P-256 key")
+        let public_key = device::public_key(&halves.public);
+        let Some(PublicKey::Ecdsa {
+            bits: 256,
+            other_scheme,
+            ..
+        }) = public_key
+        else {
+            return Some(Self {
+                parent,
+                halves,
+                unusable: Some("it is not a P-256 key"),
+            });
+        };
+        let unusable = if other_scheme {
+            Some("it is bound to a scheme other than ECDSA with SHA-256")
         } else if !no_password {
             Some("it has a PIN")
         } else if fields
@@ -546,6 +551,11 @@ mod tests {
                 .unwrap()
                 .contains("policy")
         );
+
+        // bound to Schnorr signatures, which ssh cannot use
+        let schnorr = [&public[..12], b"\x00\x1c\x00\x0b", &public[14..]].concat();
+        let schnorr = read(NO_PASSWORD, OWNER, &schnorr);
+        assert!(schnorr.unusable.unwrap().contains("other than ECDSA"));
 
         // An RSA key, which only another agent serves, still has a .pub file
         let half = |modulus: u8| {

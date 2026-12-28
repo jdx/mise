@@ -167,8 +167,8 @@ pub(super) enum PublicKey {
         bits: u16,
         x: Vec<u8>,
         y: Vec<u8>,
-        /// The key signs only what another hash than SHA-256 made.
-        other_hash: bool,
+        /// The key is bound to something other than ECDSA with SHA-256.
+        other_scheme: bool,
     },
     Rsa {
         exponent: u32,
@@ -186,9 +186,9 @@ pub(super) fn public_key(public: &[u8]) -> Option<PublicKey> {
         reader.sized()?; // policy
         ensure!(reader.u16()? == ALG_NULL, "a parent key");
         // a key may be bound to one scheme and hash
-        let hash = match reader.u16()? {
+        let scheme = match reader.u16()? {
             ALG_NULL => None,
-            _ => Some(reader.u16()?),
+            scheme => Some((scheme, reader.u16()?)),
         };
         let key = match kind {
             ALG_ECC => {
@@ -203,7 +203,7 @@ pub(super) fn public_key(public: &[u8]) -> Option<PublicKey> {
                     bits,
                     x: pad(reader.sized()?, size)?,
                     y: pad(reader.sized()?, size)?,
-                    other_hash: hash.is_some_and(|hash| hash != ALG_SHA256),
+                    other_scheme: scheme.is_some_and(|scheme| scheme != (ALG_ECDSA, ALG_SHA256)),
                 }
             }
             ALG_RSA => {
@@ -586,9 +586,18 @@ pub(super) mod tests {
                 bits: 384,
                 x: [vec![0], vec![1; 47]].concat(),
                 y: vec![2; 48],
-                other_hash: true,
+                other_scheme: true,
             })
         );
+
+        // P-256 bound to a scheme: ECDSA, and Schnorr, which ssh cannot use
+        for (scheme, other) in [("0018000b", false), ("001c000b", true)] {
+            let bound = [&public[..12], &hex::decode(scheme).unwrap(), &public[14..]].concat();
+            let Some(PublicKey::Ecdsa { other_scheme, .. }) = public_key(&bound) else {
+                panic!("{scheme}");
+            };
+            assert_eq!(other_scheme, other, "{scheme}");
+        }
 
         // RSA with the usual exponent, which is written as 0
         let rsa = Message::default()

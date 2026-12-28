@@ -9,13 +9,14 @@
 //! The messages are those of the SSH agent protocol, draft-ietf-sshm-ssh-agent.
 
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
-use nix::sys::stat::Mode;
+use nix::sys::socket;
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -133,7 +134,7 @@ fn accept(
 /// An agent holds the lock on a file next to its socket for as long as it runs,
 /// so that of two that start together one gives up. The file stays, since
 /// removing it would let a third agent lock another one.
-fn listen(socket: &Path) -> Result<(UnixListener, Flock<std::fs::File>)> {
+fn listen(socket: &Path) -> Result<(UnixListener, Option<Flock<std::fs::File>>)> {
     let taken = || {
         eyre::eyre!(
             "another agent already listens on {}; stop it or set --socket",
@@ -149,10 +150,17 @@ fn listen(socket: &Path) -> Result<(UnixListener, Flock<std::fs::File>)> {
         .open(&lock_path)
         .wrap_err_with(|| format!("failed to open {}", lock_path.display()))?;
     let lock = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-        Ok(lock) => lock,
+        Ok(lock) => Some(lock),
         Err((_, Errno::EWOULDBLOCK)) => return Err(taken()),
+        // Some network file systems cannot lock. Without it, only two agents
+        // that start at the same moment can get in each other's way: one that
+        // already listens is found below.
         Err((_, error)) => {
-            return Err(error).wrap_err_with(|| format!("failed to lock {}", lock_path.display()));
+            warn!(
+                "ssh agent: cannot lock {}: {error}; start only one agent for this socket",
+                lock_path.display()
+            );
+            None
         }
     };
     match socket.symlink_metadata() {
@@ -177,13 +185,27 @@ fn listen(socket: &Path) -> Result<(UnixListener, Flock<std::fs::File>)> {
             return Err(error).wrap_err_with(|| format!("failed to look at {}", socket.display()));
         }
     }
-    // nobody else may connect, not even before the permissions could be set
-    let umask = nix::sys::stat::umask(Mode::from_bits_truncate(0o177));
-    let listener = UnixListener::bind(socket);
-    nix::sys::stat::umask(umask);
     let listener =
-        listener.wrap_err_with(|| format!("failed to listen on {}", socket.display()))?;
+        bind(socket).wrap_err_with(|| format!("failed to listen on {}", socket.display()))?;
     Ok((listener, lock))
+}
+
+/// Bind a socket that only this user can connect to.
+///
+/// Nobody can connect before `listen`, so the permissions are set by then. A
+/// umask would do that too, but it is the whole process's, and other threads
+/// may be creating files.
+fn bind(path: &Path) -> Result<UnixListener> {
+    let socket = socket::socket(
+        socket::AddressFamily::Unix,
+        socket::SockType::Stream,
+        socket::SockFlag::SOCK_CLOEXEC,
+        None,
+    )?;
+    socket::bind(socket.as_raw_fd(), &socket::UnixAddr::new(path)?)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    socket::listen(&socket, socket::Backlog::MAXCONN)?;
+    Ok(socket.into())
 }
 
 /// Answer requests until the other side hangs up.
@@ -336,8 +358,6 @@ fn take<'a>(message: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::super::device::tests::{FakeTpm, verifies};
     use super::*;
 
