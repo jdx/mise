@@ -782,7 +782,7 @@ impl Update<'_> {
     /// The packages to leave alone, for what `resolved` has that the release age
     /// does not allow. Composer checks that too, but not for branches, releases
     /// without a date, and packages the project has it ignore. It also takes a
-    /// young release back that the project has already.
+    /// young release back that the project has already, which stays.
     fn too_new(&self, resolved: &Resolved) -> Result<BTreeSet<String>> {
         if self.deadline.is_none() {
             return Ok(BTreeSet::new());
@@ -795,7 +795,7 @@ impl Update<'_> {
             }
             let back = old.is_some_and(|old| {
                 let versions = version(&old.version).zip(version(&new.version));
-                versions.is_some_and(|(old, new)| new < old)
+                versions.is_some_and(|(old, new)| new < old) && self.is_young(name, old)
             });
             if !back && !self.is_young(name, new) {
                 continue;
