@@ -327,13 +327,15 @@ pub(super) fn stage<R: Read>(
         )
     })?;
     let prepared = prepared.expect("local policy checked above");
+    let checked = policy.go.is_some_and(go::Approvals::is_public);
+    let modules = |url: &str| go::download(url, checked);
     let built = match purpose {
         output::Purpose::Run(app) => policy
-            .realize(prepared, root, client, &dir, offline, (fetch, go::get))
+            .realize(prepared, root, client, &dir, offline, (fetch, modules))
             .and_then(|report| Ok(app.path(&report, &dir.path.join("r"))?))
             .map(|path| (dir, path)),
         output::Purpose::Build(_) => {
-            policy.realize_build(prepared, root, client, dir, offline, (fetch, go::get))
+            policy.realize_build(prepared, root, client, dir, offline, (fetch, modules))
         }
     };
     match no_answer {

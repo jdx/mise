@@ -248,7 +248,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&payload)?;
     // Only save metadata after verification. Recheck signatures and the
     // root digest even when all the inputs came from the local cache.
-    let metadata = root.join(format!("{}.json", output.metadata_key()));
+    let metadata = metadata(&root, output);
     let mut infos = gc::load_infos(&metadata)?;
     let store = root.join("store");
     let client = Default::default();
@@ -302,9 +302,13 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Build the package as `mise nix build` does, which takes a signed copy if the cache has one
+/// Build the package as `mise nix build` does with `env`, which takes a signed copy if the cache has one
 /// by now, and link the slot to the result.
-pub(super) async fn install_built(output: &Output, slot: &Path) -> Result<()> {
+pub(super) async fn install_built(
+    output: &Output,
+    slot: &Path,
+    env: std::collections::BTreeMap<String, String>,
+) -> Result<()> {
     let tool = output
         .tool()
         .ok_or_else(|| eyre!("only a package from nixpkgs can be built"))?;
@@ -316,7 +320,7 @@ pub(super) async fn install_built(output: &Output, slot: &Path) -> Result<()> {
         source,
         record: selected,
     };
-    let (path, cleanup, held) = super::flake::build_tool(package)
+    let (path, cleanup, held) = super::flake::build_tool(package, env)
         .await
         .wrap_err_with(|| format!("building {name}"))?;
     check_program(&path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
@@ -339,6 +343,11 @@ pub(super) async fn install_built(output: &Output, slot: &Path) -> Result<()> {
         super::flake::clean_builds(&root);
     }
     Ok(())
+}
+
+/// Where an installed signed package has its cache metadata.
+pub(super) fn metadata(root: &Path, output: &Output) -> PathBuf {
+    root.join(format!("{}.json", output.metadata_key()))
 }
 
 /// A tool needs its main program. One that the package does not declare is a guess, and then

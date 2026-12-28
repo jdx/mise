@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# A nix: tool that mise builds gets its public Go modules without asking. The user's Go
+# settings still count, and a flake still needs approval.
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+unset GOPROXY GOPRIVATE GONOPROXY GOENV
+nixpkgs 1.0
+tool gotool ", build = true"
+slot="$MISE_DATA_DIR/installs/nix-gotool/1"
+module=github.com/google/shlex
+
+# The build stops before anything is sent, and says why.
+refuses() {
+  local output
+  output=$(eval "$1 mise install" 2>&1) && fail "it did not stop with $1"
+  assert_contains "cat <<<'${output//\'/}'" "$2"
+  assert_not_contains "cat <<<'${output//\'/}'" "getting 1 Go module"
+  [[ ! -e $slot/bin ]] || fail "it was installed with $1"
+}
+refuses GOPROXY=off "GOPROXY names off first"
+refuses GOPROXY=https://goproxy.example "GOPROXY names https://goproxy.example first"
+refuses "GOPRIVATE=example.org/*,github.com/google/*" "GOPRIVATE says that the Go module $module@"
+refuses "GONOPROXY=$module" "GONOPROXY says that the Go module $module@"
+# As in the go backend, the settings can come from mise.toml or `go env -w`.
+printf '[env]\nGOPRIVATE = "github.com/google/*"\n' >>mise.toml
+refuses "" "GOPRIVATE says that the Go module $module@"
+tool gotool ", build = true"
+echo "GOPRIVATE=github.com/google/*" >goenv
+refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@"
+
+# The same package in a flake needs approval.
+mkdir flake
+cp -R source-1.0/. flake
+cat >flake/flake.nix <<'NIX'
+{
+  outputs = { self }: {
+    packages.x86_64-linux.default =
+      (import ./. { system = "x86_64-linux"; config = { }; overlays = [ ]; }).gotool;
+  };
+}
+NIX
+assert_succeed "mise trust flake"
+assert_fail_contains "cd flake && mise nix build" "public Go proxy fetch requires host approval"
+
+# The hash of the modules is still checked.
+nixpkgs 0.9 sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+assert_fail_contains "mise install" "hash mismatch"
+[[ ! -e $slot/bin ]] || fail "it was installed"
+nixpkgs 1.0
+
+# A pattern for other modules changes nothing.
+assert_contains "GOPRIVATE=example.org/* mise install 2>&1" \
+  "getting 1 Go module from proxy.golang.org, which learns its name"
+assert "mise x -- sample" "sample 1.0
+# $module v0.0.0-20191202100458-e7afc7fbc510"
+# Nothing is asked for again.
+assert_succeed "mise uninstall nix:gotool@1"
+assert_succeed "MISE_OFFLINE=1 mise install"

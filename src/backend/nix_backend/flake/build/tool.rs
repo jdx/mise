@@ -3,12 +3,14 @@
 use super::super::super::nixpkgs::Source;
 use super::super::{Evaluation, cache::Cache, dirs, ensure_enabled, project::Project};
 use super::super::{Target, evaluate_project, runtime};
-use super::{Local, realize_held};
+use super::{Local, go, realize_held};
 use crate::backend::nix_backend::roots::{self, NixRoot};
 use eyre::{Result, ensure};
 use jdix_lib::nix::nixpkgs::Record;
-use jdix_nix_build::SourceCache;
+use jdix_nix_build::{GoSettings, SourceCache};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -21,17 +23,26 @@ pub(in crate::backend::nix_backend) struct Package {
 /// As [super::build].
 pub(in crate::backend::nix_backend) async fn build(
     package: Package,
+    go_env: BTreeMap<String, String>,
 ) -> Result<(PathBuf, Option<PathBuf>, fs::File)> {
     ensure_enabled()?;
     ensure!(
         super::local_builds_enabled(false),
         super::no_local_builds_reason()
     );
-    tokio::task::spawn_blocking(move || build_blocking(&package)).await?
+    tokio::task::spawn_blocking(move || build_blocking(&package, &go_env)).await?
 }
 
-fn build_blocking(package: &Package) -> Result<(PathBuf, Option<PathBuf>, fs::File)> {
+fn build_blocking(
+    package: &Package,
+    go_env: &BTreeMap<String, String>,
+) -> Result<(PathBuf, Option<PathBuf>, fs::File)> {
     let record = &package.record;
+    // The environment of mise.toml first, as when mise runs Go.
+    let go = go::Approvals::public(GoSettings::from_vars(|name| {
+        let set = go_env.get(name).map(OsString::from);
+        set.or_else(|| std::env::var_os(name))
+    })?);
     let project = write_flake(package)?;
     let options = Evaluation {
         large_eval: false,
@@ -61,7 +72,7 @@ fn build_blocking(package: &Package) -> Result<(PathBuf, Option<PathBuf>, fs::Fi
                 snapshot: flake,
                 project: &project.root,
                 data: &dirs::DATA,
-                go: None,
+                go: Some(&go),
                 trees: None,
                 fetched,
                 cache,

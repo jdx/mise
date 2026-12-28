@@ -1,11 +1,16 @@
 //! Only command-line approvals can authorize traffic. A flake, receipt,
 //! proxy environment variable or fixed-output URL cannot add a destination.
+//! A package of mise's own nixpkgs needs none ([Approvals::public]).
 use super::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
+use jdix_nix_build::{
+    BuildError, GoProxyRequest, GoRefusal, GoSettings, LocalBuildReceipt, LocalFlake, LocalPackage,
+    PublicGoProxy, RecordedPlan,
+};
 #[cfg(target_os = "linux")]
 use jdix_nix_build::{FlakeClosure, GoVendorPackage};
-use jdix_nix_build::{LocalFlake, PublicGoProxy};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use std::sync::Arc;
@@ -30,6 +35,8 @@ pub(in super::super) struct Approvals {
     pub(in super::super) policy: PublicGoProxy,
     urls: BTreeSet<String>,
     pub(super) versions: BTreeSet<String>,
+    /// Allow what the build asks for, unless these settings keep it private.
+    settings: Option<GoSettings>,
 }
 
 /// Vendoring runs the signed Go toolchain in the Linux program sandbox.
@@ -54,6 +61,71 @@ impl<'a> Vendor<'a> {
 }
 
 impl Approvals {
+    /// For a package of mise's own nixpkgs, whose sources and Go modules are public.
+    /// The names of modules that `settings` keep private are still never sent, and the
+    /// build stops if it needs one.
+    pub(super) fn public(settings: GoSettings) -> Self {
+        Self {
+            #[cfg(test)]
+            fixture: None,
+            reviewed_sum: None,
+            vendor: None,
+            // jdix asks [Self::choose] when it knows the modules.
+            policy: PublicGoProxy::undecided(),
+            urls: BTreeSet::new(),
+            versions: BTreeSet::new(),
+            settings: Some(settings),
+        }
+    }
+
+    pub(super) fn is_public(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// Run a plan that may get Go modules which [Self::choose] allows.
+    pub(super) fn realize_public<M: Read>(
+        &self,
+        plan: RecordedPlan,
+        mut modules: impl FnMut(&str) -> io::Result<M>,
+        mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>>,
+    ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
+        let downloads = RefCell::new(self.downloads());
+        plan.realize_trusted_choosing(
+            |request| {
+                if request.body.is_some() || !request.headers.is_empty() {
+                    return Err(io::Error::other("unsupported request for a source"));
+                }
+                let mut downloads = downloads.borrow_mut();
+                route(request.url, Some(&mut *downloads), &mut modules, &mut other)
+            },
+            |requests| {
+                let allowed = self.choose(requests)?;
+                let count = allowed.modules().count();
+                let (modules, names) = match count {
+                    1 => ("module", "its name"),
+                    _ => ("modules", "their names"),
+                };
+                info!(
+                    "getting {count} Go {modules} from proxy.golang.org, which learns {names}. \
+                     GOPRIVATE keeps names private"
+                );
+                let urls = allowed.modules().flat_map(urls);
+                downloads.borrow_mut().urls.extend(urls);
+                Ok(Some(allowed))
+            },
+        )
+    }
+
+    /// Which of the requested modules the public proxy may be asked for.
+    fn choose(&self, requests: &[GoProxyRequest]) -> Result<PublicGoProxy, BuildError> {
+        let settings = self.settings.as_ref().ok_or_else(|| {
+            BuildError::Unsupported("public Go proxy fetch requires host approval".into())
+        })?;
+        settings
+            .approve(requests, |_, _| false)
+            .map_err(|refusal| BuildError::Unsupported(explain(&refusal)))
+    }
+
     pub(super) fn for_snapshot(
         root: &LocalFlake,
         options: super::BuildOptions,
@@ -139,17 +211,9 @@ impl Approvals {
         let policy = PublicGoProxy::new(versions.iter().copied())?;
         let urls = versions
             .into_iter()
-            .flat_map(|(path, version)| {
-                // Generate the only permitted wire spelling from validated argv.
-                let mut url = String::from("https://proxy.golang.org/");
-                for ch in format!("{path}/@v/{version}").chars() {
-                    if ch.is_ascii_uppercase() {
-                        url.push('!');
-                    }
-                    url.push(ch.to_ascii_lowercase());
-                }
-                std::iter::once(format!("{url}.zip"))
-                    .chain(vendor.as_ref().map(|_| format!("{url}.mod")))
+            .flat_map(|module| {
+                let [zip, manifest, _] = urls(module);
+                std::iter::once(zip).chain(vendor.as_ref().map(|_| manifest))
             })
             .collect();
         Ok(Some(Self {
@@ -160,6 +224,7 @@ impl Approvals {
             policy,
             urls,
             versions: args.iter().cloned().collect(),
+            settings: None,
         }))
     }
 
@@ -187,6 +252,52 @@ impl Approvals {
             urls: self.urls.clone(),
             archives: BTreeMap::new(),
         }
+    }
+}
+
+/// The only permitted wire spelling of the ZIP, `go.mod` and metadata of a validated
+/// module version.
+fn urls((path, version): (&str, &str)) -> [String; 3] {
+    let mut url = String::from("https://proxy.golang.org/");
+    for ch in format!("{path}/@v/{version}").chars() {
+        if ch.is_ascii_uppercase() {
+            url.push('!');
+        }
+        url.push(ch.to_ascii_lowercase());
+    }
+    ["zip", "mod", "info"].map(|kind| format!("{url}.{kind}"))
+}
+
+/// Why the user's Go settings stop the build of a tool, and what they can do.
+fn explain(refusal: &GoRefusal) -> String {
+    match refusal {
+        GoRefusal::Private {
+            module,
+            others,
+            setting,
+            ..
+        } => {
+            let more = match others {
+                0 => String::new(),
+                others => format!(" and {others} more"),
+            };
+            format!(
+                "{setting} says that the Go module {module}{more} is private, so mise did not ask \
+                 proxy.golang.org for it"
+            )
+        }
+        GoRefusal::Proxy { proxy, modules, .. } => {
+            let names = match modules {
+                1 => "the name of 1 module".into(),
+                modules => format!("the names of {modules} modules"),
+            };
+            format!(
+                "GOPROXY names {proxy} first, and mise gets the Go modules of a nix: tool only \
+                 from https://proxy.golang.org. If that may learn {names}, run this again with \
+                 GOPROXY=https://proxy.golang.org"
+            )
+        }
+        refusal => refusal.reason(),
     }
 }
 
@@ -257,15 +368,22 @@ pub(in super::super) fn upstream<'a, M: Read>(
     mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a,
 ) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a {
     let mut downloads = approvals.map(Approvals::downloads);
-    move |url| {
-        let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
-        if !super::super::runtime::is_go_proxy(&parsed) {
-            return other(url);
-        }
-        match downloads.as_mut() {
-            Some(downloads) => Ok(Box::new(downloads.request(url, &mut modules)?)),
-            None => Err(io::Error::other("unapproved public Go module download")),
-        }
+    move |url| route(url, downloads.as_mut(), &mut modules, &mut other)
+}
+
+fn route<M: Read>(
+    url: &str,
+    downloads: Option<&mut Downloads>,
+    modules: impl FnMut(&str) -> io::Result<M>,
+    mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>>,
+) -> io::Result<Box<dyn Read>> {
+    let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
+    if !super::super::runtime::is_go_proxy(&parsed) {
+        return other(url);
+    }
+    match downloads {
+        Some(downloads) => Ok(Box::new(downloads.request(url, modules)?)),
+        None => Err(io::Error::other("unapproved public Go module download")),
     }
 }
 
@@ -283,12 +401,17 @@ fn public_proxy_allowed(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> boo
 }
 
 pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
+    download(url, false)
+}
+
+/// `checked`: [Approvals::choose] compared the module with the user's Go settings.
+pub(super) fn download(url: &str, checked: bool) -> io::Result<impl Read + use<>> {
     if Settings::get().offline() {
         return Err(io::Error::other(
             "public Go module downloads disabled offline",
         ));
     }
-    if !public_proxy_allowed(|key| std::env::var_os(key)) {
+    if !checked && !public_proxy_allowed(|key| std::env::var_os(key)) {
         return Err(io::Error::other(
             "refusing public Go downloads under custom Go privacy or proxy settings",
         ));
@@ -401,6 +524,38 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nix_tool_only_gets_the_modules_that_were_allowed() {
+        let approvals = Approvals::public(GoSettings::new("", "example.org/*", ""));
+        // Nothing before the modules are known, and never one that nobody listed.
+        let mut downloads = approvals.downloads();
+        let [zip, manifest, info] = urls(("github.com/Azure/x", "v1.0.0"));
+        assert_eq!(
+            zip,
+            "https://proxy.golang.org/github.com/!azure/x/@v/v1.0.0.zip"
+        );
+        let mut sent = Vec::new();
+        let mut get = |downloads: &mut Downloads, url: &str| {
+            let send = |url: &str| {
+                sent.push(url.to_owned());
+                Ok(&b"x"[..])
+            };
+            route(url, Some(downloads), send, |_| unreachable!()).is_ok()
+        };
+        assert!(!get(&mut downloads, &zip));
+        downloads
+            .urls
+            .extend([zip.clone(), manifest.clone(), info.clone()]);
+        for url in [&zip, &manifest, &info] {
+            assert!(get(&mut downloads, url));
+        }
+        assert!(!get(
+            &mut downloads,
+            "https://proxy.golang.org/example.org/private/@v/v1.0.0.zip"
+        ));
+        assert_eq!(sent, [zip, manifest, info]);
+    }
 
     #[test]
     fn custom_privacy_or_proxy_settings_block_requests() {

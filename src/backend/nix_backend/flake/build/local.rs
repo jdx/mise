@@ -468,11 +468,14 @@ impl Local<'_> {
         let vendored = vendor.is_some();
         #[cfg(not(target_os = "linux"))]
         let vendored = false;
-        let realized = recorded.realize_trusted_with_downloads(go::upstream(
-            self.go.filter(|_| !vendored),
-            &mut modules,
-            super::super::runtime::download,
-        ));
+        let realized = match self.go.filter(|go| go.is_public()) {
+            Some(go) => go.realize_public(recorded, &mut modules, super::super::runtime::download),
+            None => recorded.realize_trusted_with_downloads(go::upstream(
+                self.go.filter(|_| !vendored),
+                &mut modules,
+                super::super::runtime::download,
+            )),
+        };
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }

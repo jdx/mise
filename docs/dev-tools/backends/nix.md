@@ -239,6 +239,11 @@ nobody has signed the result. So:
 - If the cache gets the package later, mise downloads the signed one instead of building,
   and the lockfile stays valid. `mise lock` keeps the entry as it is.
 
+For tools written in Go, mise downloads the public modules from `proxy.golang.org`, which
+learns their names, and checks them against the hash in nixpkgs. It respects `GOPROXY`,
+`GOPRIVATE` and `GONOPROXY`: a private module or another proxy stops the build before
+any name is sent. [Flakes](#local-builds) still need your approval for modules.
+
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
 After you uninstall the tool, the [cleanup](#cleanup) removes the build.
 

@@ -156,14 +156,19 @@ impl NixBackend {
         locked: Option<&PlatformInfo>,
         output: Output,
     ) -> Result<Output> {
-        let output = if output.is_build()
-            || !may_build(tv)
-            || (locked.is_some() && (ctx.locked || Settings::get().offline()))
-        {
-            output
-        } else {
-            output.or_build().await?
-        };
+        let offline = Settings::get().offline();
+        let output =
+            if output.is_build() || !may_build(tv) || (locked.is_some() && (ctx.locked || offline))
+            {
+                output
+            } else if offline {
+                // Nobody can be asked: a finished build, unless a signed copy was installed before.
+                let root = roots::installation_root(&output, true)?;
+                let signed = install::metadata(&root, &output).try_exists()?;
+                output.with_build(!signed)
+            } else {
+                output.or_build().await?
+            };
         if output.is_build() {
             ensure!(
                 flake::local_builds_enabled(false),
@@ -449,7 +454,8 @@ impl Backend for NixBackend {
             let path = tv.install_path();
             let lock = output.lock();
             if output.is_build() {
-                install::install_built(&output, &path).await?;
+                let env = self.dependency_env(&_ctx.config).await?;
+                install::install_built(&output, &path, env).await?;
                 tv.lock_platforms.insert(platform, lock);
                 return Ok(tv);
             }
