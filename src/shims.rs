@@ -25,6 +25,7 @@ use indexmap::IndexMap;
 use indoc::formatdoc;
 use itertools::Itertools;
 use path_absolutize::Absolutize;
+use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 
 #[cfg(any(windows, test))]
@@ -391,6 +392,31 @@ async fn lazy_exclusions(
             };
             Ok(ConfiguredTools::from_files(config, none, shims_dir, mise_bin, scope)?.excluded)
         }
+    }
+}
+
+/// What the configs exclude from the bootstrap shims, read once for each shims directory.
+#[derive(Default)]
+pub struct LazyShimExclusions {
+    user: OnceCell<ExcludedToolBins>,
+    system: OnceCell<ExcludedToolBins>,
+}
+
+impl LazyShimExclusions {
+    /// What applies to the directory that `request` has its shims in.
+    async fn for_request(
+        &self,
+        config: &Arc<Config>,
+        request: &ToolRequest,
+        mise_bin: &Path,
+    ) -> Result<&ExcludedToolBins> {
+        let (cell, shims_dir) = if shim_scope_contains_request(ShimScope::System, request) {
+            (&self.system, dirs::system_shims())
+        } else {
+            (&self.user, dirs::shims())
+        };
+        cell.get_or_try_init(|| lazy_exclusions(config, &shims_dir, mise_bin))
+            .await
     }
 }
 
@@ -2695,6 +2721,7 @@ fn shim_name_key(name: &str) -> String {
 /// at least one of the `bins` of a lazy `request`, as [`ensure_lazy_shims`] decides it.
 pub(crate) async fn lazy_bins_keep_a_shim(
     config: &Arc<Config>,
+    exclusions: &LazyShimExclusions,
     request: &ToolRequest,
     bins: &[String],
 ) -> Result<bool> {
@@ -2709,15 +2736,11 @@ pub(crate) async fn lazy_bins_keep_a_shim(
     } else {
         PathBuf::new()
     };
+    let none = ExcludedToolBins::default();
     let tool_excluded = if excludes_bins {
-        let shims_dir = if shim_scope_contains_request(ShimScope::System, request) {
-            dirs::system_shims()
-        } else {
-            dirs::shims()
-        };
-        lazy_exclusions(config, &shims_dir, &mise_bin).await?
+        exclusions.for_request(config, request, &mise_bin).await?
     } else {
-        ExcludedToolBins::default()
+        &none
     };
     Ok(tool_excluded
         .lazy_shims(request, bins, &mise_bin)
