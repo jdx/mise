@@ -28,6 +28,14 @@ const API_PATH: &str = "/api/v1";
 /// limit, so only an empty page is the last.
 const PAGE: usize = 50;
 
+/// Fails when the environment should name the server and does not.
+pub(super) fn check_env_server() -> Result<()> {
+    if let Some((name, value)) = crate::forgejo::misnamed_env_server() {
+        bail!("{name} is `{value}`, which is not a host or an http(s) URL; see {DOCS}");
+    }
+    Ok(())
+}
+
 /// The environment variables that can hold a token for these servers. mise reads
 /// the first three.
 pub(super) const TOKEN_VARS: &[&str] = &[
@@ -485,6 +493,7 @@ impl Forge for ForgejoRepo {
                 self.address.server
             );
         }
+        check_env_server()?;
         if self.token().is_some() {
             return Ok(());
         }

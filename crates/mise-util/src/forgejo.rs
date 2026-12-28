@@ -332,7 +332,8 @@ pub fn is_in_the_clear(server: &url::Url) -> bool {
 
 /// Whether the token environment variables are for the server at `server`.
 pub fn env_tokens_are_for(server: &url::Url) -> bool {
-    tokens::env_tokens_are_for(env_server().as_ref(), "codeberg.org", server)
+    misnamed_env_server().is_none()
+        && tokens::env_tokens_are_for(env_server().as_ref(), "codeberg.org", server)
 }
 
 /// Whether this is a job of Forgejo or Gitea Actions.
@@ -355,10 +356,25 @@ pub fn actions_server() -> Option<url::Url> {
 /// The Forgejo or Gitea server the environment names: `FORGEJO_SERVER_URL`,
 /// which newer Forgejo runners set too, or the one that runs this job.
 pub fn env_server() -> Option<url::Url> {
-    match std::env::var("FORGEJO_SERVER_URL") {
-        Ok(server) if !server.is_empty() => tokens::server_url(&server),
-        _ => actions_server(),
+    env_server_name().and_then(|(_, server)| tokens::server_url(&server))
+}
+
+/// The variable that should name the server and does not, with its value. No
+/// server may be assumed then, not even codeberg.org.
+pub fn misnamed_env_server() -> Option<(&'static str, String)> {
+    env_server_name().filter(|(_, server)| tokens::server_url(server).is_none())
+}
+
+/// The variable that names the server, and its value.
+fn env_server_name() -> Option<(&'static str, String)> {
+    let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
+    if let Some(server) = var("FORGEJO_SERVER_URL") {
+        return Some(("FORGEJO_SERVER_URL", server));
     }
+    if !in_actions() {
+        return None;
+    }
+    Some(("GITHUB_SERVER_URL", var("GITHUB_SERVER_URL")?))
 }
 
 /// Whether `host` is known to be a Forgejo or Gitea server: the environment
