@@ -300,18 +300,12 @@ fn allowed_instead<'a>(
     selected: &str,
     locked: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
-    let locked: Vec<_> = locked.into_iter().collect();
-    let oldest_locked = locked
-        .iter()
-        .filter_map(|v| semver::Version::parse(v).ok())
-        .min();
     let (releases, prereleases): (BTreeMap<_, _>, BTreeMap<_, _>) = releases
         .filter_map(|v| Some((semver::Version::parse(v).ok()?, v)))
         .partition(|(version, _)| version.pre.is_empty());
     // In order, so the last one of a release is its newest.
     let prereleases: BTreeMap<_, _> = prereleases
         .into_iter()
-        .filter(|(version, _)| oldest_locked.as_ref().is_none_or(|old| version > old))
         .map(|(version, v)| ((version.major, version.minor, version.patch), v))
         .collect();
     let compatible = |version: &semver::Version| {
@@ -688,14 +682,15 @@ mod tests {
             ),
             ["1.0.0-beta.2", "1.0.0-beta.1", "0.9.0"]
         );
-        // One that Cargo refuses for `^1` does not hide the stable release.
+        // One that Cargo refuses for `^1` does not hide the stable release, and
+        // one below the locked version comes after it.
         assert_eq!(
             instead(
                 &["1.4.0-rc.1", "1.5.0", "1.6.0-rc.1", "1.6.0-rc.2"],
                 "2.0.0",
                 &["1.4.0"]
             ),
-            ["1.6.0-rc.2", "1.5.0", "1.4.0"]
+            ["1.6.0-rc.2", "1.5.0", "1.4.0", "1.4.0-rc.1"]
         );
     }
 
