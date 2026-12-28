@@ -190,6 +190,19 @@ echo "apply from: 'private.gradle'" >~/.gradle/init.gradle
 assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where the repository that"
 assert_empty "cat $REQUESTS"
 rm ~/.gradle/init.gradle
+# Nor one that it has where mise cannot look.
+ln -s init.d ~/.gradle/init.d
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where the repository that"
+rm ~/.gradle/init.d
+# What was built on this machine can be anywhere that Maven's settings say.
+echo "repositories { mavenLocal() }" >>build.gradle
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
+mkdir -p ~/.m2
+ln -s settings.xml ~/.m2/settings.xml
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where mavenLocal() is"
+assert_empty "cat $REQUESTS"
+rm ~/.m2/settings.xml
 
 # mise's own groups take it, with each new major version on its own.
 cd ../project || exit
