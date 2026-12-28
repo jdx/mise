@@ -122,6 +122,52 @@ is "$PATH" "$before"
 SH
 in_shells
 
+# Programs from nixpkgs find the certificates of macOS, unless the user or the
+# project chooses others. mise exec and mise run record trust, which the checks
+# further down must not find.
+if [[ $MISE_PLATFORM == macos-* && ! -e /etc/ssl/certs/ca-certificates.crt && ! -e /nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt ]]; then
+  cat >steps.sh <<'SH'
+unset SSL_CERT_FILE NIX_SSL_CERT_FILE
+certs() { is "${NIX_SSL_CERT_FILE-none}" "$1"; is "${SSL_CERT_FILE-none}" "$2"; }
+cd ../outside; prompt; certs none none
+cd "$project"; prompt; certs /etc/ssl/cert.pem none
+export SSL_CERT_FILE=/own.pem; prompt; certs none /own.pem
+unset SSL_CERT_FILE; prompt; certs /etc/ssl/cert.pem none
+is "$(MISE_STATE_DIR=$PWD/../certs-state mise exec -- printenv NIX_SSL_CERT_FILE)" /etc/ssl/cert.pem
+is "$(SSL_CERT_FILE=/own.pem MISE_STATE_DIR=$PWD/../certs-state mise exec -- sh -c 'echo ${NIX_SSL_CERT_FILE-none}')" none
+export NIX_SSL_CERT_FILE=/own.pem; prompt; certs /own.pem none
+cd ../outside; prompt; certs /own.pem none
+unset NIX_SSL_CERT_FILE; prompt; certs none none
+SH
+  in_shells
+  cat >steps.sh <<'SH'
+unset SSL_CERT_FILE NIX_SSL_CERT_FILE
+export MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q=
+certs() { MISE_STATE_DIR=$PWD/../certs-state mise exec -- sh -c 'echo ${NIX_SSL_CERT_FILE-none}'; }
+for _ in 1 2; do is "$(SSL_CERT_FILE=/own.pem certs)" none; done
+for _ in 1 2; do is "$(certs)" /etc/ssl/cert.pem; done
+is "$(SSL_CERT_FILE=/own.pem certs)" none
+SH
+  in_shells
+  cp mise.toml ../plain.toml
+  echo 'NIX_SSL_CERT_FILE = false' >>mise.toml
+  assert_not_contains "mise env -s bash" "NIX_SSL_CERT_FILE=/"
+  cp ../plain.toml mise.toml
+  echo 'SSL_CERT_FILE = "/own.pem"' >>mise.toml
+  assert_not_contains "mise env -s bash" "NIX_SSL_CERT_FILE"
+  cp ../plain.toml mise.toml
+  cat >>mise.toml <<'TOML'
+[tasks.own]
+env.SSL_CERT_FILE = "/own.pem"
+run = 'echo "certs ${NIX_SSL_CERT_FILE-none}"'
+[tasks.plain]
+run = 'echo "certs ${NIX_SSL_CERT_FILE-none}"'
+TOML
+  assert_contains "MISE_STATE_DIR=$PWD/../certs-state mise run own" "certs none"
+  assert_contains "MISE_STATE_DIR=$PWD/../certs-state mise run plain" "certs /etc/ssl/cert.pem"
+  cp ../plain.toml mise.toml
+fi
+
 if command -v fish >/dev/null; then
   cat >steps.fish <<'FISH'
 set -e PAGER

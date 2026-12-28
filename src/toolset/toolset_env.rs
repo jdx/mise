@@ -13,9 +13,9 @@ use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
 use crate::env_diff::EnvMap;
 use crate::install_context::InstallDependencyContext;
 use crate::path_env::PathEnv;
-use crate::toolset::Toolset;
 use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash, get_file_mtime};
 use crate::toolset::tool_request::ToolRequest;
+use crate::toolset::{Toolset, certificates};
 use crate::{dirs, env, file, github, parallel, uv};
 
 /// PATH without the mise-managed install dirs that would sit ahead of the ones mise adds.
@@ -271,6 +271,7 @@ impl Toolset {
             tool_paths,
         };
         mise_env.insert(PATH_KEY.to_string(), base.path(self, &[], &[]));
+        self.apply_certificates(config, &mut mise_env, &BTreeSet::new());
         github::oauth::inject_token_env(&mut mise_env);
         base.keys = mise_env.keys().cloned().collect();
         base.env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
@@ -470,6 +471,8 @@ impl Toolset {
             }
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
+        let removed = &config.env_results().await?.env_remove;
+        self.apply_certificates(config, &mut env, removed);
         Ok(env)
     }
 
@@ -995,6 +998,28 @@ impl Toolset {
         Ok(())
     }
 
+    /// See [certificates::apply]. Only for programs from nixpkgs: `nix:` tools and flake shells.
+    /// Returns whether there are any, so that the caller's own choice matters.
+    fn apply_certificates(
+        &self,
+        config: &Arc<Config>,
+        env: &mut EnvMap,
+        removed: &BTreeSet<String>,
+    ) -> bool {
+        let from_nixpkgs = || {
+            self.flake.is_some()
+                || self
+                    .list_current_installed_versions(config)
+                    .iter()
+                    .any(|(backend, _)| backend.get_type() == BackendType::Nix)
+        };
+        let applies = cfg!(target_os = "macos") && from_nixpkgs();
+        if applies {
+            certificates::apply(env, removed, &env::PRISTINE_ENV);
+        }
+        applies
+    }
+
     /// Resolve the complete environment, including tools-aware directives.
     pub async fn final_env(&self, config: &Arc<Config>) -> Result<(EnvMap, EnvResults)> {
         let (mut env, (add_paths, add_paths_below)) = self.env(config).await?;
@@ -1072,6 +1097,13 @@ impl Toolset {
         // every layer above, and list_final_paths puts its PATH entries first.
         if let Some(layer) = self.explicit_flake() {
             layer.apply_variables(&mut env, &mut env_results.env_remove)?;
+        }
+
+        if self.apply_certificates(config, &mut env, &env_results.env_remove) {
+            // The env cache compares only these with the caller's, and the
+            // user may choose certificates later, or no longer.
+            let chosen_by = certificates::CHOSEN_BY.map(String::from);
+            env_results.caller_env_keys.extend(chosen_by);
         }
 
         // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)
