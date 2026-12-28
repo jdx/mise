@@ -12,12 +12,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use aube_registry::config::NpmConfig;
-use eyre::Result;
+use eyre::{Result, eyre};
 use futures_util::StreamExt;
 use indexmap::IndexMap;
 use itertools::Itertools;
@@ -194,7 +193,7 @@ async fn source_of(
     source: Source,
     name: &str,
     version: &str,
-    cargo: &BTreeMap<String, BTreeSet<String>>,
+    cargo: Option<&BTreeMap<String, BTreeSet<String>>>,
 ) -> Result<Option<GithubRepo>> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -228,6 +227,7 @@ async fn source_of(
         Source::Go => repository(&format!("https://{name}")),
         // Copies locked from repositories of their own cannot be told apart.
         Source::CratesIo => cargo
+            .ok_or_else(|| eyre!("cargo did not say"))?
             .get(name)
             .and_then(|urls| urls.iter().exactly_one().ok())
             .and_then(|url| repository(url)),
@@ -380,12 +380,12 @@ struct Section {
 }
 
 /// What `lookups` find within `patience`, in their order, `at_once` at a time.
-/// One that is still going then is left out, which the second value says.
+/// One that is still going then is left out.
 async fn within<T, F: Future<Output = T>>(
     patience: Duration,
     lookups: impl IntoIterator<Item = F>,
     at_once: usize,
-) -> (Vec<T>, bool) {
+) -> Vec<T> {
     let deadline = tokio::time::Instant::now() + patience;
     let lookups = lookups
         .into_iter()
@@ -394,15 +394,11 @@ async fn within<T, F: Future<Output = T>>(
     let stream = futures_util::stream::iter(lookups).buffer_unordered(at_once);
     let mut stream = std::pin::pin!(stream);
     let mut found = vec![];
-    let late = loop {
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(item)) => found.push(item),
-            Ok(None) => break false,
-            Err(_) => break true,
-        }
-    };
+    while let Ok(Some(item)) = tokio::time::timeout_at(deadline, stream.next()).await {
+        found.push(item);
+    }
     found.sort_by_key(|(i, _)| *i);
-    (found.into_iter().map(|(_, item)| item).collect(), late)
+    found.into_iter().map(|(_, item)| item).collect()
 }
 
 /// The tags to ask GitHub for by name, for the versions of `item` that are not
@@ -448,29 +444,20 @@ async fn releases_for(
     Ok((releases, listed))
 }
 
-/// Looks up the notes for `items`. What cannot be found is left out; the second
-/// value says whether some could not be looked up this time.
-async fn sections(items: Vec<Item>) -> (Vec<Section>, bool) {
+/// Looks up the notes for `items`. What cannot be found is left out. Also the
+/// [`Item::id`] of each that was looked up, whether or not it has notes.
+async fn sections(items: Vec<Item>) -> (Vec<Section>, BTreeSet<String>) {
     let is_crate = |item: &Item| item.origin == Origin::Registry(Source::CratesIo);
-    let mut partial = false;
-    let mut cargo = BTreeMap::new();
+    let mut cargo = None;
     if items.iter().any(is_crate) {
         let urls = deps_upgrade::group::source_urls("cargo");
         match tokio::time::timeout(PATIENCE, urls).await {
-            Ok(Ok(urls)) => cargo = urls.unwrap_or_default(),
-            Ok(Err(err)) => {
-                partial = true;
-                debug!("could not read where the crates come from: {err:#}");
-            }
-            Err(_) => {
-                partial = true;
-                debug!("cargo took too long to say where the crates come from");
-            }
+            Ok(Ok(urls)) => cargo = urls,
+            Ok(Err(err)) => debug!("could not read where the crates come from: {err:#}"),
+            Err(_) => debug!("cargo took too long to say where the crates come from"),
         }
     }
-    let cargo = &cargo;
-    let unread = AtomicBool::new(false);
-    let unread = &unread;
+    let cargo = cargo.as_ref();
     let lookups = items.into_iter().map(|item| async move {
         let (repo, tags) = match &item.origin {
             Origin::Releases(repo, tags) => {
@@ -479,25 +466,27 @@ async fn sections(items: Vec<Item>) -> (Vec<Section>, bool) {
             }
             Origin::Registry(source) => {
                 let version = item.to.first().map_or("", String::as_str);
-                let repo = source_of(*source, &item.name, version, cargo).await;
-                let tags = item.to.iter().map(|to| tags(&item.name, to)).collect_vec();
-                (
-                    repo.unwrap_or_else(|err| {
-                        unread.store(true, Ordering::Relaxed);
+                let repo = match source_of(*source, &item.name, version, cargo).await {
+                    Ok(repo) => repo,
+                    Err(err) => {
                         debug!("could not read where {} comes from: {err:#}", item.name);
-                        None
-                    }),
-                    tags,
-                )
+                        return None;
+                    }
+                };
+                let tags = item.to.iter().map(|to| tags(&item.name, to)).collect_vec();
+                (repo, tags)
             }
         };
-        Some((repo?, item, tags))
+        Some((repo, item, tags))
     });
-    let (found, late) = within(PATIENCE, lookups, 8).await;
-    partial |= late || unread.load(Ordering::Relaxed);
+    let mut read = BTreeSet::new();
     // Packages of one repository take one request.
     let mut repos: IndexMap<String, (GithubRepo, Vec<_>)> = IndexMap::new();
-    for (repo, item, tags) in found.into_iter().flatten() {
+    for (repo, item, tags) in within(PATIENCE, lookups, 8).await.into_iter().flatten() {
+        let Some(repo) = repo else {
+            read.insert(item.id());
+            continue;
+        };
         let key = format!("{}/{}/{}", repo.api_url, repo.owner, repo.name).to_lowercase();
         let entry = repos.entry(key).or_insert_with(|| (repo, vec![]));
         entry.1.push((item, tags));
@@ -509,35 +498,39 @@ async fn sections(items: Vec<Item>) -> (Vec<Section>, bool) {
     let (refused, failed) = (&refused, &failed);
     let lookups = repos.into_values().map(|(repo, items)| async move {
         if refused.lock().unwrap().contains(&repo.api_url) {
-            return vec![];
+            return None;
         }
+        let ids = items.iter().map(|(item, _)| item.id()).collect_vec();
         match releases_for(&repo, &items).await {
-            Ok((releases, listed)) => in_sections(&repo, items, &releases, listed),
+            Ok((releases, listed)) => Some((in_sections(&repo, items, &releases, listed), ids)),
             Err(err) => {
                 let name = format!("{}/{}", repo.owner, repo.name);
                 debug!("could not read the releases of {name}: {err:#}");
+                if is_missing(&err) {
+                    return Some((vec![], ids));
+                }
                 if is_refused(&err) {
                     refused.lock().unwrap().insert(repo.api_url.clone());
                 }
-                if !is_missing(&err) {
-                    failed.lock().unwrap().push((repo.host.clone(), name, err));
-                }
-                vec![]
+                failed.lock().unwrap().push((repo.host.clone(), name, err));
+                None
             }
         }
     });
-    let (found, late) = within(PATIENCE, lookups, 4).await;
-    partial |= late;
+    let mut sections = vec![];
+    for (found, ids) in within(PATIENCE, lookups, 4).await.into_iter().flatten() {
+        sections.extend(found);
+        read.extend(ids);
+    }
     let failed = failed.lock().unwrap();
     if let Some((host, name, err)) = failed.first() {
-        partial = true;
         let more = match failed.len() {
             1 => String::new(),
             count => format!(" and {} more", count - 1),
         };
         warn!("could not read release notes from {host} for {name}{more}: {err:#}");
     }
-    (found.into_iter().flatten().collect(), partial)
+    (sections, read)
 }
 
 /// The notes in `releases` of `repo` for each of `items`. The first `listed`
@@ -628,63 +621,107 @@ impl Item {
 const IDS: &str = "<!-- mise notes: ";
 const IDS_END: &str = " -->";
 
-/// The sections in the text of a comment, with the ids of their updates. No
-/// notes can add one: a section is a single line, without comments in it.
-fn written(body: &str) -> impl Iterator<Item = (Vec<&str>, &str)> {
+/// A section in the text of a comment.
+struct Written<'a> {
+    ids: Vec<&'a str>,
+    /// The end of its title, which names the repository.
+    repo: &'a str,
+    notes: &'a str,
+}
+
+/// The sections in the text of a comment. No notes can add one: a section is a
+/// single line, without comments in it.
+fn written(body: &str) -> impl Iterator<Item = Written<'_>> {
     body.lines().filter_map(|line| {
-        let line = line.trim_end();
-        let (_, ids) = line
-            .starts_with("<details>")
-            .then(|| line.rsplit_once(IDS))??;
-        Some((ids.strip_suffix(IDS_END)?.split(' ').collect(), line))
+        let line = line.trim_end().strip_prefix("<details><summary>")?;
+        let (title, line) = line.split_once("</summary>")?;
+        let (notes, ids) = line.rsplit_once(IDS)?;
+        Some(Written {
+            ids: ids.strip_suffix(IDS_END)?.split(' ').collect(),
+            repo: title.rsplit_once(" (")?.1.strip_suffix(')')?,
+            notes,
+        })
     })
 }
 
-/// The comment for `sections`, within GitHub's limit. `ids` are the updates it
-/// is about. When some could not be looked up (`partial`), what `now`, the text
-/// it has, says about those stays.
+/// An update a comment is about.
+struct Update {
+    /// The [`Item::id`].
+    id: String,
+    name: String,
+    from: Vec<String>,
+    to: Vec<String>,
+    /// Whether it was looked up, with or without a result.
+    read: bool,
+}
+
+/// A section's line up to its notes. `repo` is HTML.
+fn heading(names: &[impl AsRef<str>], from: &[String], to: &[String], repo: &str) -> String {
+    let shown = names.iter().take(MAX_NAMES).map(AsRef::as_ref).join(", ");
+    let more = match names.len().saturating_sub(MAX_NAMES) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let from = match from {
+        [] => String::new(),
+        from => format!("{} → ", from.join(", ")),
+    };
+    let title = html::plain(&format!("{shown}{more} {from}{}", to.join(", ")));
+    format!("<details><summary>{title} ({repo})</summary>")
+}
+
+/// The comment for `sections`, within GitHub's limit. `updates` are the ones it
+/// is about. Of those that could not be looked up, the notes in `now`, the text
+/// it has, stay. `host` is the server it is posted on, and `skipped` how many
+/// updates were not looked up on purpose.
 fn comment_body(
     sections: &[Section],
-    ids: &[String],
-    partial: bool,
+    updates: &[Update],
     skipped: usize,
     host: &str,
     now: &str,
 ) -> String {
-    // Room for the last line.
-    let limit = BODY_LIMIT - 200;
     let mut body = format!("{MARKER}\n{HEADING}\n");
-    let place = |id: &str| ids.iter().position(|known| known == id);
-    let mut new = sections
-        .iter()
-        .map(|section| (&section.ids, section))
-        .collect_vec();
+    // Room for the last line.
+    let mut room = BODY_LIMIT - 200 - body.len();
     // Each with the place of its first update.
     let mut lines: Vec<(usize, String)> = vec![];
-    let mut room = limit - body.len();
-    if partial {
-        for (old, line) in written(now) {
-            let current = old.iter().all(|id| place(id).is_some());
-            let found = |id: &&str| new.iter().any(|(ids, _)| ids.iter().any(|new| new == id));
-            if !current || old.iter().all(found) || line.len() + 2 > room {
-                continue;
-            }
-            // It covers all that a new section about fewer of them says.
-            new.retain(|(ids, _)| !ids.iter().all(|id| old.contains(&id.as_str())));
+    let mut unread = updates
+        .iter()
+        .enumerate()
+        .filter(|(_, update)| !update.read)
+        .collect_vec();
+    let partial = !unread.is_empty();
+    for old in written(now) {
+        // It can also be about updates that were looked up again, or are gone.
+        let (kept, rest): (Vec<_>, Vec<_>) = unread
+            .into_iter()
+            .partition(|(_, update)| old.ids.contains(&update.id.as_str()));
+        unread = rest;
+        let Some((place, first)) = kept.first() else {
+            continue;
+        };
+        let names = kept.iter().map(|(_, update)| &update.name).collect_vec();
+        let ids = kept.iter().map(|(_, update)| &update.id).join(" ");
+        let line = format!(
+            "{}{}{IDS}{ids}{IDS_END}",
+            heading(&names, &first.from, &first.to, old.repo),
+            old.notes
+        );
+        if line.len() + 2 <= room {
             room -= line.len() + 2;
-            let first = old.iter().filter_map(|id| place(id)).min();
-            lines.push((first.unwrap_or(usize::MAX), line.to_string()));
+            lines.push((*place, line));
         }
     }
     let mut left_out = 0;
     // What a short section leaves goes to the rest.
-    for (i, (ids, section)) in new.iter().enumerate() {
-        let share = room / (new.len() - i);
-        match section_html(section, ids, host, share.saturating_sub(2)) {
+    for (i, section) in sections.iter().enumerate() {
+        let share = room / (sections.len() - i);
+        match section_html(section, host, share.saturating_sub(2)) {
             Some(line) => {
                 room -= line.len() + 2;
-                let first = ids.iter().filter_map(|id| place(id)).min();
-                lines.push((first.unwrap_or(usize::MAX), line));
+                let place = updates.iter().position(|u| section.ids.contains(&u.id));
+                lines.push((place.unwrap_or(usize::MAX), line));
             }
             None => left_out += 1,
         }
@@ -709,23 +746,11 @@ fn comment_body(
 
 /// `section` on one line of at most `limit` bytes, folded away. None if not
 /// even the start of its first notes fits.
-fn section_html(section: &Section, ids: &[String], host: &str, limit: usize) -> Option<String> {
-    let end = format!("</details>{IDS}{}{IDS_END}", ids.join(" "));
+fn section_html(section: &Section, host: &str, limit: usize) -> Option<String> {
     const GAPS: &str = "<p>Some releases in between may be missing.</p>";
-    let names = section.names.iter().take(MAX_NAMES).join(", ");
-    let more = match section.names.len().saturating_sub(MAX_NAMES) {
-        0 => String::new(),
-        more => format!(" and {more} more"),
-    };
-    let from = match section.from.as_slice() {
-        [] => String::new(),
-        from => format!("{} → ", from.join(", ")),
-    };
-    let mut out = format!(
-        "<details><summary>{} ({})</summary>",
-        html::plain(&format!("{names}{more} {from}{}", section.to.join(", "))),
-        html::plain(&format!("{}/{}", section.repo.owner, section.repo.name)),
-    );
+    let end = format!("</details>{IDS}{}{IDS_END}", section.ids.join(" "));
+    let repo = html::plain(&format!("{}/{}", section.repo.owner, section.repo.name));
+    let mut out = heading(&section.names, &section.from, &section.to, &repo);
     let mut shown = 0;
     for release in section.releases.iter().take(MAX_RELEASES) {
         let link = |text: &str| match html::link(&release.url, host) {
@@ -775,9 +800,21 @@ pub(super) async fn publish(
 ) {
     let skipped = items.len().saturating_sub(MAX_ITEMS);
     items.truncate(MAX_ITEMS);
-    let ids = items.iter().map(Item::id).collect_vec();
-    let (sections, partial) = sections(items).await;
-    let body = |now: &str| comment_body(&sections, &ids, partial, skipped, &own.host, now);
+    let mut updates = items
+        .iter()
+        .map(|item| Update {
+            id: item.id(),
+            name: item.name.clone(),
+            from: item.from.clone(),
+            to: item.to.clone(),
+            read: false,
+        })
+        .collect_vec();
+    let (sections, read) = sections(items).await;
+    for update in &mut updates {
+        update.read = read.contains(&update.id);
+    }
+    let body = |now: &str| comment_body(&sections, &updates, skipped, &own.host, now);
     // The lookup takes a while, in which another run can publish newer versions
     // and their notes.
     match own.head(pull.number).await {
@@ -926,47 +963,59 @@ mod tests {
         assert_eq!(names, ["a,b", "c"]);
         // Only the last one's old release is not among the listed ones.
         assert_eq!(sections.iter().map(|s| s.gaps).collect_vec(), [false, true]);
-        let html = section_html(&sections[1], &[], "github.com", 1000).unwrap();
+        let html = section_html(&sections[1], "github.com", 1000).unwrap();
         assert!(html.contains("may be missing"));
+    }
+
+    /// Updates with their names as ids, the ones ending in `?` not looked up.
+    fn updates(names: &[&str]) -> Vec<Update> {
+        let update = |name: &&str| Update {
+            id: name.trim_end_matches('?').into(),
+            name: name.trim_end_matches('?').into(),
+            from: strings(&["1.0"]),
+            to: strings(&["2.0"]),
+            read: !name.ends_with('?'),
+        };
+        names.iter().map(update).collect()
     }
 
     #[test]
     fn a_failed_lookup_keeps_the_notes_of_the_same_update() {
-        let both = |notes: &str| Section {
-            names: strings(&["a", "b"]),
-            ids: strings(&["a", "b"]),
-            ..section("a", notes)
+        let shared = |names: &[&str], notes: &str| Section {
+            names: strings(names),
+            ids: strings(names),
+            ..section("", notes)
         };
-        let ids = |sections: &[Section]| sections.iter().flat_map(|s| s.ids.clone()).collect_vec();
-        let all = ids(&[both(""), section("c", ""), section("d", "")]);
-        let write = |sections: &[Section], ids: &[String], partial, now: &str| {
-            comment_body(sections, ids, partial, 0, "github.com", now)
+        let write = |sections: &[Section], names: &[&str], now: &str| {
+            comment_body(sections, &updates(names), 0, "github.com", now)
         };
-        // d could not be read, and later only it can: it joins the others.
-        let now = write(&[both("old"), section("c", "old c")], &all, true, "");
+        let now = write(
+            &[shared(&["a", "b"], "old"), section("c", "old c")],
+            &["a", "b", "c", "d?"],
+            "",
+        );
         let now = now.replace('\n', "\r\n");
-        let next = write(&[section("d", "new d")], &all, true, &now);
+        // Later only d can be looked up: it joins the others.
+        let next = write(&[section("d", "new d")], &["a?", "b?", "c?", "d"], &now);
         let at = |text: &str| next.find(text).unwrap_or_else(|| panic!("{text}: {next}"));
+        assert!(at("a, b 1.0 → 2.0 (o/r)") < at("<p>old</p>"));
         assert!(at("<p>old</p>") < at("old c") && at("old c") < at("new d"));
-        // b failed: the section it shares with a stays, without another for a.
-        let next = write(&[section("a", "new a")], &all, true, &now);
-        assert!(next.contains("a, b 1.0") && !next.contains("new a"));
-        // All were looked up, so what is not found is gone.
-        let next = write(&[section("d", "new d")], &all, false, &now);
-        assert!(!next.contains("old"));
-        // c moves to another version, and nothing could be read.
-        let moved = Section {
-            ids: strings(&["c3"]),
-            ..section("c", "")
-        };
-        let moved = ids(&[both(""), moved]);
-        let next = write(&[], &moved, true, &now);
-        assert!(next.contains("<p>old</p>") && !next.contains("old c"));
-        assert!(write(&[], &moved[2..], true, &now).contains(UNREAD));
+        // b fails, a is now released with c: each is there once, and what was
+        // looked up is new.
+        let next = write(&[shared(&["a", "c"], "new")], &["a", "b?", "c", "d"], &now);
+        assert!(next.contains("<summary>b 1.0 → 2.0 (o/r)</summary>"));
+        assert!(next.contains("a, c 1.0") && !next.contains("old c"));
+        assert_eq!(written(&next).count(), 2);
+        // One that has no notes any more is gone though another failed.
+        let next = write(&[], &["a", "b", "c?", "d"], &now);
+        assert!(next.contains("old c") && !next.contains("<p>old</p>"));
+        // So are those the pull request no longer makes.
+        assert!(write(&[], &["x?"], &now).contains(UNREAD));
+        assert!(write(&[], &["x"], &now).contains(NONE));
         // Two comments' worth of notes still fit in one.
         let long = "word ".repeat(BODY_LIMIT / 4);
-        let now = write(&[section("c", &long)], &all, true, "");
-        let next = write(&[section("d", &long)], &all, true, &now);
+        let now = write(&[section("c", &long)], &["c", "d?"], "");
+        let next = write(&[section("d", &long)], &["c?", "d"], &now);
         assert!(now.len() <= BODY_LIMIT && next.len() <= BODY_LIMIT);
         assert_eq!(written(&next).count(), 1);
     }
@@ -995,9 +1044,9 @@ mod tests {
             i
         };
         let found = within(Duration::from_millis(200), (0..4).map(lookup), 4).await;
-        assert_eq!(found, (vec![1, 2, 3], true));
+        assert_eq!(found, [1, 2, 3]);
         let found = within(Duration::from_secs(30), (1..3).map(lookup), 2).await;
-        assert_eq!(found, (vec![1, 2], false));
+        assert_eq!(found, [1, 2]);
     }
 
     #[test]
@@ -1089,7 +1138,6 @@ mod tests {
         let body = comment_body(
             &[section("a", "New: `x`"), section("<b>", "b")],
             &[],
-            false,
             3,
             "github.com",
             "",
@@ -1108,8 +1156,8 @@ mod tests {
                 3 more updates are not shown here.\n"
             )
         );
-        assert!(comment_body(&[], &[], false, 0, "github.com", "").contains(NONE));
-        assert!(comment_body(&[], &[], true, 0, "github.com", "").contains(UNREAD));
+        assert!(comment_body(&[], &[], 0, "github.com", "").contains(NONE));
+        assert!(comment_body(&[], &updates(&["a?"]), 0, "github.com", "").contains(UNREAD));
     }
 
     #[test]
@@ -1121,7 +1169,7 @@ mod tests {
         for (count, notes) in [(1, &long), (3, &long), (50, &long), (2000, &some)] {
             let mut sections = vec![section("short", "short notes")];
             sections.extend((0..count).map(|i| section(&format!("p{i}"), notes)));
-            let body = comment_body(&sections, &[], false, 0, "github.com", "");
+            let body = comment_body(&sections, &[], 0, "github.com", "");
             assert!(body.len() <= BODY_LIMIT, "{count}: {}", body.len());
             assert_eq!(
                 body.matches("<details>").count(),
