@@ -268,3 +268,47 @@ rm uv.toml
 sed -i.bak '/^\[tool.uv\]$/d; /^package = false$/d; s/"django==6.1.2", "member"/"django==4.2"/; /^\[tool.uv/,$d' pyproject.toml
 mise x -- uv lock
 assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==6.1.2"
+
+# What the build backend of a project requires limits a bump too. uv.lock has it, so
+# a preview does not run that code.
+mkdir "$HOME/dynamic"
+cd "$HOME/dynamic" || exit 1
+mise use uv@0.14.0
+cat >pyproject.toml <<TOML
+[build-system]
+requires = []
+build-backend = "backend"
+backend-path = ["."]
+[project]
+name = "dynamic"
+version = "1.0"
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+[dependency-groups]
+dev = ["django==4.2"]
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+TOML
+cat >backend.py <<'PY'
+import os
+def prepare_metadata_for_build_wheel(directory, settings=None):
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ran"), "w").close()
+    os.makedirs(directory + "/dynamic-1.0.dist-info")
+    with open(directory + "/dynamic-1.0.dist-info/METADATA", "w") as f:
+        f.write("Metadata-Version: 2.1\nName: dynamic\nVersion: 1.0\nRequires-Dist: django<6\n")
+    return "dynamic-1.0.dist-info"
+prepare_metadata_for_build_editable = prepare_metadata_for_build_wheel
+def get_requires_for_build_wheel(settings=None):
+    return []
+get_requires_for_build_editable = get_requires_for_build_wheel
+def build_wheel(*args, **kwargs):
+    raise SystemExit("not to be built")
+build_editable = build_wheel
+PY
+mise x -- uv lock
+rm ran
+assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==5.2.1"
+assert_fail "test -e ran"
+mise deps upgrade uv --bump
+assert "locked django" "5.2.1"
