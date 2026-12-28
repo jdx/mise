@@ -209,14 +209,16 @@ copy of the configuration:
 
 ```sh
 cd ~/.local/state/mise/bootstrap-user/config
+export MISE_CEILING_PATHS=~/.local/state/mise/bootstrap-user
+export MISE_GLOBAL_CONFIG_FILE=/nonexistent
 mise trust
 mise bootstrap linux systemd-units status
 mise bootstrap services status
 ```
 
-If you installed with `--env`, set the same environments first, such as
-`export MISE_ENV=production`. These commands also read the account's own global
-config, which a pull run leaves out.
+The two variables leave out the account's own configuration, as a pull run does.
+If you installed with `--env`, set the same environments too, such as
+`export MISE_ENV=production`.
 
 ## Keep mise up to date {#self-update}
 
