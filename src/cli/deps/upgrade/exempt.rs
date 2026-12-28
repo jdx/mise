@@ -365,7 +365,8 @@ fn is_better(old: &ByPlatform, new: &ByPlatform) -> bool {
                 return false;
             }
             (Some((_, true)), Some((_, false))) => has_progress = true,
-            (Some((release, true)), None) => has_progress |= is_gone(&release),
+            // It can have another name now, with or without a fix.
+            (Some((release, true)), None) => has_progress |= !has_new || is_gone(&release),
             _ => {}
         }
     }
@@ -925,6 +926,7 @@ mod tests {
             ("9 2-java", "9"),
             ("1 2-java", "1-linux 9-java"),
             ("1-linux", "9-linux-gnu"),
+            ("1-linux 1-java", "9-linux-gnu 1-java"),
             ("1 3-java", "3-linux 9-java"),
             // One platform gets a fix, and the others keep the entry for any.
             ("1", "1 9-java"),
@@ -937,6 +939,7 @@ mod tests {
             // Another name for a platform fixes nothing.
             ("1 2-java", "1-linux 2-java"),
             ("9 2-java", "9-linux 2-jruby"),
+            ("1-linux 1-java", "1-linux-gnu 1-java"),
             ("9 1-arm 1-x86", "9 1-arm 1-x64 1-x86"),
             // Linux had the safe entry for any.
             ("3 1-java", "3 1-linux 9-java"),
