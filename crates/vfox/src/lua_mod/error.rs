@@ -2,6 +2,8 @@ use std::ffi::{CStr, c_int};
 
 use mlua::{Error, Lua, Result, Value, ffi};
 
+use super::pcall::mod_pcall;
+
 const DELIBERATE_ERROR: &str = "mise_deliberate_error";
 const DELIBERATE_ERROR_KEY: &CStr = c"mise_deliberate_error";
 const NATIVE_XPCALL: &str = "mise_native_xpcall";
@@ -17,20 +19,24 @@ const TRACEBACK: &str = "\nstack traceback:";
 /// position in `return error(message)`, whose tail call drops the caller's frame.
 ///
 /// Also replaces every function that can catch an error, so that a caught one is
-/// forgotten and a later failure with the same text keeps its trace. Call this
-/// after [`super::pcall`], which replaces the global `pcall`.
+/// forgotten and a later failure with the same text keeps its trace. That
+/// includes the `pcall` of [`mod_pcall`], which this installs.
+///
+/// Does nothing the second time. A plugin that failed to load is set up again on
+/// the next try, and wrapping the replacements would nest them, or make `xpcall`
+/// call itself without end.
 pub(crate) fn mod_error(lua: &Lua) -> Result<()> {
+    if !lua.named_registry_value::<Value>(NATIVE_XPCALL)?.is_nil() {
+        return Ok(());
+    }
+    mod_pcall(lua)?;
     // SAFETY: `raise` follows the calling convention of a Lua C function.
     let error = unsafe { lua.create_c_function(raise)? };
     lua.globals().set("error", error)?;
     // `pcall` and `coroutine.resume` run the function on its own stack, so a Lua
     // wrapper does not change the levels it sees. `xpcall` uses the caller's.
-    // A plugin that failed to load is set up again on the next try. The global is
-    // then already the replacement, which would call itself without end.
-    if lua.named_registry_value::<Value>(NATIVE_XPCALL)?.is_nil() {
-        let native: Value = lua.globals().get("xpcall")?;
-        lua.set_named_registry_value(NATIVE_XPCALL, native)?;
-    }
+    let native: Value = lua.globals().get("xpcall")?;
+    lua.set_named_registry_value(NATIVE_XPCALL, native)?;
     // SAFETY: `xpcall` follows the calling convention of a Lua C function.
     let xpcall = unsafe { lua.create_c_function(xpcall)? };
     lua.globals().set("xpcall", xpcall)?;
@@ -137,7 +143,6 @@ mod tests {
 
     async fn message(code: &str) -> (Option<String>, String) {
         let lua = Lua::new();
-        crate::lua_mod::pcall(&lua).unwrap();
         mod_error(&lua).unwrap();
         let fail = lua
             .create_function(|_, ()| Err::<(), _>(Error::RuntimeError("no device".into())))
@@ -249,7 +254,9 @@ mod tests {
             }, "|")
         "#;
         let run = |lua: &Lua| -> String { lua.load(code).set_name("=hook").eval().unwrap() };
-        let native = run(&Lua::new());
+        let lua = Lua::new();
+        mod_pcall(&lua).unwrap();
+        let native = run(&lua);
         assert!(
             native.starts_with("false hook:4: boom|hook:7: boom|true|1|"),
             "{native}"
@@ -262,10 +269,14 @@ mod tests {
     #[test]
     fn can_be_set_up_again() {
         let lua = Lua::new();
-        for _ in 0..2 {
-            crate::lua_mod::pcall(&lua).unwrap();
-            mod_error(&lua).unwrap();
-        }
+        let functions = || -> Vec<mlua::Function> {
+            let get = "return { error, pcall, xpcall, coroutine.resume }";
+            lua.load(get).eval().unwrap()
+        };
+        mod_error(&lua).unwrap();
+        let first = functions();
+        mod_error(&lua).unwrap();
+        assert_eq!(functions(), first);
         let out: String = lua
             .load(
                 r#"

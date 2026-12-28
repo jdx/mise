@@ -369,8 +369,7 @@ impl Plugin {
             };
             set_paths(&self.lua, &paths)?;
 
-            // Plugins wrap async calls such as http.get in pcall
-            lua_mod::pcall(&self.lua)?;
+            // `error`, and a `pcall` that plugins can wrap async calls such as http.get in
             lua_mod::error(&self.lua)?;
 
             // Load standard Lua modules (http, json, etc.) FIRST
