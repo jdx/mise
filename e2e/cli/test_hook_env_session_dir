@@ -119,6 +119,18 @@ for directive in '_.source = "later.sh"' '_.source = "later*"' '_.file = "later.
   settle
 done
 
+# So does a virtualenv, once it exists.
+echo 'settings.python.uv_venv_auto = "source"' >project/mise.local.toml
+settle
+expect "no uv project" full old
+expect "still none" reused old
+mkdir -p project/.venv/bin
+touch project/uv.lock
+expect "a new virtualenv" full old
+expect "that virtualenv" reused old
+rm -r project/.venv project/uv.lock
+settle
+
 # What the shell held before mise is restored from the shell, not from the kept file.
 cat >project/mise.local.toml <<'EOT'
 env.CALLER = "project"

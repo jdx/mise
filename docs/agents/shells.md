@@ -33,12 +33,18 @@ the bundled docs. Upgrade mise before asking the agent to run project commands.
 
 These two agents look the environment up before every command, so mise keeps the
 result and prints it again while it is current. The next command loads the config
-in full when the directory, a variable of the agent, the project's trust or
-something an activated shell's prompt would notice has changed, such as an edited
-config or a new tool. So does one that starts after
-[`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has passed: set it
-to `"0s"` to load the config for every command, as an older mise does. The same
-changes go unnoticed as with the [Claude Code hook](#claude-code-hook).
+in full when one of these changes:
+
+- the directory or a variable of the agent
+- the project's trust
+- something an activated shell's prompt would notice, such as an edited config or
+  a new tool
+- whether a virtualenv that mise activates exists, for example after `uv sync`
+
+It also does once [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl)
+has passed: set that to `"0s"` to load the config for every command, as an older
+mise does. The same changes go unnoticed as with the
+[Claude Code hook](#claude-code-hook).
 
 The files hold your `[env]` values unencrypted in `env-cache/agent/` in mise's
 [state directory](/directories.html#local-state-mise), where only you can read
@@ -150,7 +156,8 @@ parent project's.
   of the command before it, so without this every command loads the config and
   resolves the tools again. With it, `hook-env` prints the kept result until the
   directory, an environment variable or something an activated shell's prompt
-  would notice changes, such as an edited config or a new tool. It is also
+  would notice changes, such as an edited config or a new tool, or until a
+  virtualenv that mise activates is created or removed. It is also
   dropped once [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has
   passed. Like that prompt, mise misses a file replaced by one with an older
   modification time, and changes to the files that a `_.source` script or an

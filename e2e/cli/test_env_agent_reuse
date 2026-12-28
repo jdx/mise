@@ -86,6 +86,37 @@ settle
 mise link "http:probe@1.0.0" "$PWD/tool"
 assert_contains "cd project && mise env --json --require-trust | jq -r .PATH" "http-probe"
 
+# A virtualenv is active as soon as it exists, and no longer once it is gone.
+venv() {
+  assert "cd project && mise env --json --require-trust 2>/dev/null | jq -r '.VIRTUAL_ENV // \"none\"'" "$1"
+}
+cat >>project/mise.toml <<'EOT'
+[settings]
+python.uv_venv_auto = "source"
+EOT
+venv none
+expect "no uv project" reused two
+mkdir -p project/.venv/bin
+touch project/uv.lock
+venv "$PWD/project/.venv"
+expect "that uv project" reused two
+rm -r project/.venv
+venv none
+expect "its virtualenv missing" reused two
+mkdir -p project/.venv/bin
+venv "$PWD/project/.venv"
+rm -r project/.venv project/uv.lock
+echo 'env._.python.venv = "declared"' >project/mise.local.toml
+assert_succeed "mise trust -q project/mise.local.toml"
+venv none
+expect "a declared virtualenv missing" reused two
+mkdir -p project/declared/bin
+venv "$PWD/project/declared"
+rm -r project/declared
+venv none
+rm project/mise.local.toml
+settle
+
 # What an earlier command left is not used past its time.
 expect "a short ttl" full two MISE_ENV_CACHE_TTL=1s
 sleep 1.1

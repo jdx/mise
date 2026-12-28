@@ -351,7 +351,9 @@ impl HookEnv {
                 };
                 match refused {
                     Some(reason) => hook_env::replay::discard(dir, &shell.to_string(), reason),
-                    None => hook_env::replay::save(dir, &shell.to_string(), session, &patches),
+                    None => {
+                        hook_env::replay::save(&config, dir, &shell.to_string(), session, &patches)
+                    }
                 }
             }
             return Ok(());

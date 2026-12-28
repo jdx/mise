@@ -19,6 +19,7 @@ use super::{
     HookEnvSession, WatchFilePattern, build_env_commands, build_session, clear_old_env_patches,
     mtime_to_millis, session_paths,
 };
+use crate::config::env_directive::venv::VenvState;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::env::PATH_KEY;
 use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvDiffPatches, EnvMap};
@@ -36,7 +37,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 /// Bumped when an entry written by this code must not be read by code that differs from it.
-const ENTRY_VERSION: u32 = 1;
+const ENTRY_VERSION: u32 = 2;
 const ENV_ONLY_ENV: &str = "__MISE_HOOK_ENV_ONLY";
 const SESSION_DIR_ENV: &str = "__MISE_HOOK_ENV_SESSION_DIR";
 
@@ -69,6 +70,9 @@ struct Entry {
     /// When to stop using it, in milliseconds since the epoch.
     expires: u128,
     session: HookEnvSession,
+    /// A prompt misses a new virtualenv until something else changes, but an agent that ran
+    /// `uv sync` needs it in its next command.
+    venvs: VenvState,
     patches: Vec<Patch>,
 }
 
@@ -157,6 +161,7 @@ impl Entry {
             && !super::deps_sources_changed(&self.session)
             && !super::flake_changed(&self.session)
             && !super::deps_reminder_due(&self.session)
+            && !self.venvs.changed()
     }
 }
 
@@ -374,7 +379,7 @@ pub async fn save_env(config: &Arc<Config>, split: &SplitEnv) {
                 .iter()
                 .map(|(key, value)| EnvDiffOperation::Add(key.clone(), value.clone()))
                 .collect();
-            save(&dir, JSON, session, &patches);
+            save(config, &dir, JSON, session, &patches);
         }
         Err(err) => discard(&dir, JSON, &format!("{err:#}")),
     }
@@ -382,7 +387,13 @@ pub async fn save_env(config: &Arc<Config>, split: &SplitEnv) {
 
 /// Keeps `patches`, what this run set, in `dir` for the next shell that starts like this one.
 /// Failing to is not an error: a sandboxed agent may not be allowed to write there.
-pub fn save(dir: &Path, format: &str, session: HookEnvSession, patches: &EnvDiffPatches) {
+pub fn save(
+    config: &Config,
+    dir: &Path,
+    format: &str,
+    session: HookEnvSession,
+    patches: &EnvDiffPatches,
+) {
     let github = &Settings::get().github;
     if !github.oauth_export_env.trim().is_empty() && !github.oauth_client_id.trim().is_empty() {
         return discard(dir, format, "it can hold a GitHub token");
@@ -409,6 +420,7 @@ pub fn save(dir: &Path, format: &str, session: HookEnvSession, patches: &EnvDiff
         expires: mtime_to_millis(SystemTime::now())
             .saturating_add(Settings::get().env_cache_ttl().as_millis()),
         session,
+        venvs: VenvState::new(config),
         patches,
     };
     match write(&path, &entry) {

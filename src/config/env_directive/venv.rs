@@ -10,10 +10,11 @@ use crate::lock_file::LockFile;
 use crate::toolset::Toolset;
 use crate::{backend, plugins};
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone, Debug)]
@@ -76,6 +77,44 @@ pub(crate) fn load_venv(
     Venv {
         venv_path: venv_root.join(venv_bin_dir),
         env,
+    }
+}
+
+/// Each virtualenv a `_.python.venv` directive named in this run, and whether it was there.
+static DECLARED_VENVS: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+
+/// What decides, beside the files a config names, whether a virtualenv is active: one can be
+/// created or removed without a change to any of them.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct VenvState {
+    /// Whether `python.uv_venv_auto` looks for a uv project.
+    uv_auto: bool,
+    /// The uv project it found.
+    uv_root: Option<PathBuf>,
+    /// The virtualenvs looked for, and whether each was there.
+    venvs: BTreeMap<PathBuf, bool>,
+}
+
+impl VenvState {
+    pub(crate) fn new(config: &Config) -> Self {
+        let mut venvs = DECLARED_VENVS.lock().unwrap().clone();
+        let uv_auto = Settings::get().python.uv_venv_auto.should_source();
+        let uv_root = uv_auto.then(crate::uv::uv_root).flatten();
+        if let Some(root) = &uv_root {
+            let venv = crate::uv::uv_venv_path(config, root);
+            let exists = venv.exists();
+            venvs.insert(venv, exists);
+        }
+        Self {
+            uv_auto,
+            uv_root,
+            venvs,
+        }
+    }
+
+    pub(crate) fn changed(&self) -> bool {
+        (self.uv_auto && crate::uv::uv_root() != self.uv_root)
+            || self.venvs.iter().any(|(venv, was)| venv.exists() != *was)
     }
 }
 
@@ -335,7 +374,9 @@ impl EnvResults {
             create_python_venv(ctx.config, &ts, &venv, ctx.exec_env.clone(), options).await?;
         }
         drop(venv_lock);
-        if venv.exists() {
+        let exists = venv.exists();
+        DECLARED_VENVS.lock().unwrap().insert(venv.clone(), exists);
+        if exists {
             let Venv {
                 venv_path,
                 env: venv_env,
