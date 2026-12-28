@@ -585,7 +585,7 @@ async fn choose<'a>(
     };
     let deferred = !candidates.is_empty();
     let mut young = vec![];
-    for release in candidates {
+    for &release in &candidates {
         if let Some(cutoff) = deadline {
             let created = match &mut registry {
                 Some(registry) => registry.dated(&release.text.replace('+', "_")).await?,
@@ -606,10 +606,19 @@ async fn choose<'a>(
             false => moved(&dep.version, release),
         };
         // Without a lock, Helm takes the newest release a requirement allows,
-        // which must not be one that is too new.
+        // which must not be one that is too new. Of builds of one version it
+        // can take any.
+        let same = |other: &&Release| {
+            *other != release && other.version.cmp_precedence(&release.version).is_eq()
+        };
         let written = requirement.as_deref().and_then(Requirement::parse);
+        let mut others = young
+            .iter()
+            .copied()
+            .chain(candidates.iter().copied().filter(same));
         if locked.is_none()
-            && written.is_some_and(|r| young.iter().any(|young| r.allows(&young.version)))
+            && deadline.is_some()
+            && written.is_some_and(|r| others.any(|other| r.allows(&other.version)))
         {
             return Ok(Choice::Defer);
         }
@@ -882,6 +891,14 @@ generated: "2026-12-27T17:33:13.464545313-06:00"
                 "{requirement} {choice:?}"
             );
         }
+        // Helm can take either build, so neither is chosen.
+        let builds: Vec<_> = ["2.0.0+a", "2.0.0+z"]
+            .into_iter()
+            .map(|version| Release::new(version, time("2020-01-01T00:00:00Z")).unwrap())
+            .collect();
+        let dep = dependency("^1.0.0");
+        let choice = choose(&dep, None, &source, &builds, true, deadline).await;
+        assert_eq!(choice.unwrap(), Choice::Defer);
     }
 
     #[test]
