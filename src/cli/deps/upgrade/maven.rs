@@ -89,11 +89,15 @@ pub(super) fn plain(path: &Path) -> Option<PathBuf> {
 }
 
 /// The text of the file at `path`, whether mise can edit it, and what it says.
-fn read_pom(root: &Path, path: &Path) -> Result<(String, bool, Pom)> {
+fn read_pom(
+    root: &Path,
+    path: &Path,
+    given: &BTreeMap<String, String>,
+) -> Result<(String, bool, Pom)> {
     let (text, is_editable) = xml::decoded(std::fs::read(root.join(path))?);
     let dir = root.join(path);
     let dir = dir.parent().unwrap_or(root).display().to_string();
-    let pom = Pom::parse(&text, &dir)?;
+    let pom = Pom::parse(&text, &dir, given)?;
     Ok((text, is_editable, pom))
 }
 
@@ -105,7 +109,12 @@ pub(super) fn local(tools: &Tools) -> Vec<PathBuf> {
 impl Project {
     /// Adds the parents that the search for files leaves out: links, and what Git
     /// ignores. What they say counts, and mise edits none of them.
-    fn add_missed(&mut self, root: &Path, paths: &[PathBuf]) -> Result<()> {
+    fn add_missed(
+        &mut self,
+        root: &Path,
+        paths: &[PathBuf],
+        given: &BTreeMap<String, String>,
+    ) -> Result<()> {
         let mut next: Vec<_> = self.poms.keys().cloned().collect();
         while let Some(path) = next.pop() {
             let Some(parent) = &self.poms[&path].parent else {
@@ -119,7 +128,7 @@ impl Project {
                 if is_known || !root.join(&file).is_file() {
                     continue;
                 }
-                let read = read_pom(root, &file);
+                let read = read_pom(root, &file, given);
                 let (.., pom) = read.wrap_err_with(|| format!("reading {}", file.display()))?;
                 if pom.package.as_ref() != Some(&parent.package) {
                     continue;
@@ -142,12 +151,13 @@ impl Project {
             pins: vec![],
             used: BTreeMap::new(),
         };
+        let given = settings::given(root)?;
         let paths = super::ci::included(root, &[])?;
         for path in paths.iter().cloned() {
             if !path.ends_with("pom.xml") && !path.ends_with(".mvn/extensions.xml") {
                 continue;
             }
-            match read_pom(root, &path) {
+            match read_pom(root, &path, &given) {
                 Ok((text, is_editable, pom)) => {
                     if let Some(package) = &pom.package {
                         project.own.insert(package.clone(), path.clone());
@@ -163,7 +173,7 @@ impl Project {
                 Err(err) => warn_once!("not updating {}: {err}", path.display()),
             }
         }
-        project.add_missed(root, &paths)?;
+        project.add_missed(root, &paths, &given)?;
         let mut pins = vec![];
         let mut used_by: BTreeMap<Taken, BTreeSet<_>> = BTreeMap::new();
         // The versions that have to stay, such as those of the project's modules.
@@ -483,7 +493,7 @@ async fn inherited(
         let Some(text) = read else {
             return Ok(None);
         };
-        let pom = match Pom::parse(&text, "") {
+        let pom = match Pom::parse(&text, "", &settings.given) {
             Ok(pom) => pom,
             Err(err) => {
                 debug!("reading {file}: {err:#}");
@@ -787,6 +797,27 @@ mod tests {
         let project = Project::read(dir.path(), &[]).unwrap();
         assert_eq!(project.chain("app/pom.xml".as_ref()).len(), 2);
         assert!(project.pins.is_empty() && project.files.len() == 1);
+    }
+
+    #[test]
+    fn a_property_that_the_config_sets_has_that_value() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".mvn")).unwrap();
+        let config = "-Dv=2.0\n-Dhost=private.example\n";
+        std::fs::write(dir.path().join(".mvn/maven.config"), config).unwrap();
+        let body = "<properties><v>1.0</v><w>1.0</w><host>old.example</host></properties><repositories><repository><id>r</id><url>https://${host}/m2</url></repository></repositories>";
+        let text = format!(
+            "{body}<dependencies>{}{}</dependencies>",
+            "<dependency><groupId>a</groupId><artifactId>x</artifactId><version>${v}</version></dependency>",
+            "<dependency><groupId>a</groupId><artifactId>y</artifactId><version>${w}</version></dependency>"
+        );
+        std::fs::write(dir.path().join("pom.xml"), pom("app", &text)).unwrap();
+        let project = Project::read(dir.path(), &[]).unwrap();
+        let names: Vec<_> = project.pins.iter().flat_map(|pin| &pin.packages).collect();
+        assert_eq!(names, ["a:y"]);
+        let repos = &project.poms[Path::new("pom.xml")].repositories.packages;
+        let place = repo::Place::Remote(url::Url::parse("https://private.example/m2/").unwrap());
+        assert!(repos[0].place == place);
     }
 
     #[test]
