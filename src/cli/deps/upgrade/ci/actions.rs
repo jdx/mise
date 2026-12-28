@@ -391,7 +391,7 @@ fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<
         .envs(crate::env::mise_env_for_child())
         .env("MISE_SKILLS_AUTO_SYNC", "0")
         .stdout(Stdio::null());
-    for key in super::super::github_token_vars() {
+    for key in super::super::publishing_token_vars() {
         cmd.env_remove(key);
     }
     // One that fails is reported there, and is missing afterwards.
@@ -496,7 +496,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     // A pull request run keeps the token that publishes it away from the
     // tools the project picks, as the lockfile providers do.
     let tokens = if opts.pr {
-        super::super::github_token_vars()
+        super::super::publishing_token_vars()
     } else {
         Default::default()
     };

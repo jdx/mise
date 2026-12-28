@@ -980,24 +980,24 @@ pub(super) async fn publish(own: &dyn Forge, pull: &PullRequest, root: &Path, pe
     match own.head(pull.number).await {
         Ok(now) if now != head => {
             debug!(
-                "pull request #{} changed, so its notes were left alone",
-                pull.number
+                "{} changed, so its notes were left alone",
+                own.label(pull.number)
             );
             return;
         }
         Ok(_) => {}
         Err(err) => {
             warn!(
-                "could not check that pull request #{} is still the one the release notes are for, so they were left alone: {err:#}",
-                pull.number
+                "could not check that {} is still the one the release notes are for, so they were left alone: {err:#}",
+                own.label(pull.number)
             );
             return;
         }
     }
     if let Err(err) = own.put_notes(pull, body, sections.is_empty()).await {
         warn!(
-            "could not comment the release notes on pull request #{}: {err:#}",
-            pull.number
+            "could not comment the release notes on {}: {err:#}",
+            own.label(pull.number)
         );
     }
 }

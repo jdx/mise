@@ -13,7 +13,7 @@ use crate::hash::hash_sha256_to_str;
 use super::deps_upgrade::PlannedChange;
 use super::forge::{Forge, PullCommit, PullRequest};
 use super::lock_changes::LockChange;
-use super::{Target, ToolChange, has_trailers, is_fixup};
+use super::{GitRepo, Target, ToolChange, has_trailers, is_fixup};
 
 /// Starts the line that names the updates in a description.
 const MARKER: &str = "<!-- mise updates:";
@@ -77,6 +77,7 @@ impl Updates {
     /// someone who took those commits over lets mise update the branch again.
     pub(super) async fn turned_down(
         &self,
+        git: &GitRepo,
         repo: &dyn Forge,
         target: &Target,
         fixup_authors: &[String],
@@ -91,7 +92,10 @@ impl Updates {
                 if left.is_disjoint(&closed) {
                     continue;
                 }
-                let commits = repo.pull_commits(pull.number).await?;
+                let mut commits = repo.pull_commits(pull.number).await?;
+                if let Some(commits) = &mut commits {
+                    git.read_commits(repo, commits);
+                }
                 if commits.is_some_and(|commits| only_own(&commits, branch, fixup_authors)) {
                     left.retain(|update| !closed.contains(update));
                     latest.get_or_insert(pull);
@@ -109,13 +113,17 @@ impl Updates {
 }
 
 /// Whether a pull request for `branch` had mise's commit and its fixups alone.
-/// A merge brings in other commits, whoever made it.
+/// A merge brings in other commits, whoever made it. A commit whose tree is
+/// not known may be someone's amend of mise's, or a merge, so it does not
+/// count: at worst, an update someone declined is offered once more.
 fn only_own(commits: &[PullCommit], branch: &str, fixup_authors: &[String]) -> bool {
     !commits.is_empty()
         && commits.iter().all(|commit| {
-            commit.parents <= 1
-                && (has_trailers(&commit.message, branch, &commit.tree)
-                    || is_fixup(&commit.message, &commit.author, branch, fixup_authors))
+            commit.tree.as_ref().is_some_and(|tree| {
+                commit.parents <= 1
+                    && (has_trailers(&commit.message, branch, tree)
+                        || is_fixup(&commit.message, &commit.author, branch, fixup_authors))
+            })
         })
 }
 
@@ -210,7 +218,7 @@ mod tests {
             sha: "0".into(),
             message: message.into(),
             author: email.into(),
-            tree: tree.into(),
+            tree: Some(tree.into()),
             parents: 1,
         };
         let own = "Upgrade\n\nMise-Upgrade-Branch: mise/upgrade\nMise-Upgrade-Tree: abc\n";
@@ -224,7 +232,14 @@ mod tests {
         merge.parents = 2;
         assert!(!only_own(&[mise(), merge]));
         // An amended commit no longer has the tree it names.
-        assert!(!only_own(&[commit("def", "me@example.com", own)]));
+        let mut amended = commit("def", "me@example.com", own);
+        assert!(!only_own(std::slice::from_ref(&amended)));
+        // Nor does one that nobody could read count as mise's.
+        amended.tree = None;
+        assert!(!only_own(&[amended]));
+        let mut unread = commit("def", &bot[0], "Relock");
+        unread.tree = None;
+        assert!(!only_own(&[mise(), unread]));
         assert!(!only_own(&[]));
     }
 

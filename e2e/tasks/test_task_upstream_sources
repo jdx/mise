@@ -144,6 +144,121 @@ assert_contains "mise run //packages/app:mtime" "checked"
 assert_contains "mise run //packages/app:mtime 2>&1" "$skipped"
 unset MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS
 
+# A project that joins or leaves with no file a `^` entry selects changes nothing, whether
+# contents or modification times are compared.
+mkdir -p packages/config
+echo '{ "name": "config", "version": "1.0.0" }' >packages/config/package.json
+cat <<'EOF' >packages/app/mise.toml
+[tasks.unmatched]
+run = "echo 'files:{{ task_source_files(only_changed=true) | join(sep=\" \") }}' && touch out"
+sources = ["src/**", "^src/**"]
+outputs = ["out"]
+EOF
+with_config='{ "name": "app", "version": "1.0.0", "dependencies": { "lib": "*", "config": "*" } }'
+without_config='{ "name": "app", "version": "1.0.0", "dependencies": { "lib": "*" } }'
+for hash_contents in 0 1; do
+  export MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=$hash_contents
+  echo "$without_config" >packages/app/package.json
+  assert_contains "mise run --force //packages/app:unmatched" "files:"
+  echo "$with_config" >packages/app/package.json
+  assert_contains "mise tasks info //packages/app:unmatched --json" "../config/src/**"
+  assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
+  echo "$without_config" >packages/app/package.json
+  assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
+
+  # A file older than the outputs still makes the task run, once it has one that matches.
+  echo "$with_config" >packages/app/package.json
+  mkdir packages/config/src
+  echo one >packages/config/src/index.js
+  touch -t 202001010000 packages/config/src/index.js
+  assert_contains "mise run //packages/app:unmatched" "files:"
+  assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
+  echo "$without_config" >packages/app/package.json
+  assert_contains "mise run //packages/app:unmatched" "files:"
+  assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
+
+  # `only_changed` lists the old files of a project that joins together with an edit.
+  sleep 0.1
+  echo "$hash_contents edit" >packages/lib/src/index.js
+  echo "$with_config" >packages/app/package.json
+  assert_contains "mise run //packages/app:unmatched" "../config/src/index.js"
+
+  # It lists them too when the last run, without that project, selected the same files as the
+  # run before it: the project's file is older than that run, which did not have it.
+  rm -r packages/config/src
+  assert_contains "mise run //packages/app:unmatched" "files:"
+  echo "$without_config" >packages/app/package.json
+  mkdir packages/config/src
+  echo two >packages/config/src/index.js
+  sleep 0.1
+  assert_contains "mise run --force //packages/app:unmatched" "files:"
+  sleep 0.1
+  echo "$with_config" >packages/app/package.json
+  echo "$hash_contents again" >packages/lib/src/index.js
+  assert_contains "mise run //packages/app:unmatched" "../config/src/index.js"
+
+  # With the same projects as the last run, it lists only what changed. `config` would come
+  # before `lib`, so this also shows that its file is left out.
+  sleep 0.1
+  echo "$hash_contents last" >packages/lib/src/index.js
+  assert_contains "mise run //packages/app:unmatched" "files:../lib/src/index.js"
+  rm -r packages/config/src
+done
+echo "$without_config" >packages/app/package.json
+unset MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS
+
+# A run in one freshness mode replaces the outputs, so the other mode's record of an earlier
+# set of upstream projects does not make the task fresh when that set is back.
+mkdir packages/config/src
+echo one >packages/config/src/index.js
+for first in 0 1; do
+  second=$((1 - first))
+  echo "$without_config" >packages/app/package.json
+  assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=$first mise run --force //packages/app:unmatched" "files:"
+  echo "$with_config" >packages/app/package.json
+  assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=$second mise run //packages/app:unmatched" "files:"
+  echo "$without_config" >packages/app/package.json
+  assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=$first mise run //packages/app:unmatched" "files:"
+done
+
+# The same holds when that run changes the outputs and then fails.
+cat <<'EOF' >packages/app/mise.toml
+[tasks.fails]
+run = "echo ran && touch out && test ! -f fail"
+sources = ["src/**", "^src/**"]
+outputs = ["out"]
+EOF
+echo "$without_config" >packages/app/package.json
+assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=0 mise run --force //packages/app:fails" "ran"
+assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=0 mise run //packages/app:fails 2>&1" "$skipped"
+echo "$with_config" >packages/app/package.json
+touch packages/app/fail
+assert_fail "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=1 mise run //packages/app:fails"
+rm packages/app/fail
+echo "$without_config" >packages/app/package.json
+assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=0 mise run //packages/app:fails" "ran"
+rm -r packages/config/src
+
+# With no upstream project left the task has no sources and runs. It runs again when the
+# project is back, although the files are the ones of the last run that had it.
+cat <<'EOF' >packages/app/mise.toml
+[tasks.only-upstream]
+run = "echo checked && touch out"
+sources = ["^src/**"]
+outputs = ["out"]
+EOF
+for hash_contents in 0 1; do
+  export MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=$hash_contents
+  assert_contains "mise run --force //packages/app:only-upstream" "checked"
+  assert_contains "mise run //packages/app:only-upstream 2>&1" "$skipped"
+  echo '{ "name": "app", "version": "1.0.0" }' >packages/app/package.json
+  assert_contains "mise run //packages/app:only-upstream" "checked"
+  echo "$without_config" >packages/app/package.json
+  assert_contains "mise run //packages/app:only-upstream" "checked"
+  assert_contains "mise run //packages/app:only-upstream 2>&1" "$skipped"
+done
+unset MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS
+
 # Glob characters in an upstream directory name stay literal.
 mkdir -p "packages/odd[1]"
 echo '{ "name": "odd", "version": "1.0.0" }' >"packages/odd[1]/package.json"

@@ -213,6 +213,7 @@ mod tests {
         ("oci.", "OCI"),
         ("otel.", "OpenTelemetry export"),
         ("task.cache", "TASK_CACHE"),
+        ("upgrade.pr_forge", "upgrade pull requests"),
         ("verify_installs", "install verification"),
     ];
 
