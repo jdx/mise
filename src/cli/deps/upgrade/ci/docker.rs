@@ -1031,7 +1031,7 @@ fn names(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<BTreeSet<Strin
 
 /// Whether the registry answered that there is no such image, or none it
 /// shows without a login, such as one that is only built on this machine.
-fn unavailable(err: &eyre::Report) -> bool {
+pub(in super::super) fn unavailable(err: &eyre::Report) -> bool {
     err.chain()
         .filter_map(|err| err.downcast_ref::<reqwest::Error>()?.status())
         .any(|status| matches!(status.as_u16(), 401 | 403 | 404))

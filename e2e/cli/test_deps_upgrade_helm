@@ -142,6 +142,8 @@ chart "^1.1.0" 5.0.0 >app/Chart.yaml
 assert_contains "$upgrade 2>&1" "Chart.lock is out of date"
 reset
 mkdir app/charts
+touch app/charts/cache-14-1.0.0.tgz # another chart's
+assert_not_contains "$upgrade --dry-run 2>&1" "committed next to it"
 touch app/charts/cache-1.0.0.tgz
 assert_contains "$upgrade --bump 2>&1" "are committed next to it"
 assert_contains "$upgrade --bump --exclude-path app/charts 2>&1" "are committed next to it"

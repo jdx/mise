@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use yaml_edit::{Document, YamlFile, YamlNode};
 
 use super::DepsUpgrade;
-use super::ci::docker::{Hosted, scalar_span};
+use super::ci::docker::{Hosted, scalar_span, unavailable};
 use super::ci::included;
 use super::planner::{Change, Plan, Planner, Takes, cutoff};
 use crate::http::HTTP;
@@ -200,7 +200,7 @@ impl Listing {
 }
 
 /// A requirement as Helm reads it: any of several sets of comparators. None
-/// for one mise does not read, such as a hyphen range.
+/// for one mise does not read, such as `!=1.0.0`.
 struct Requirement(Vec<VersionReq>);
 
 impl Requirement {
@@ -247,8 +247,10 @@ impl Requirement {
             }
             (any || !comparators.is_empty()).then_some(VersionReq { comparators })
         };
+        static HYPHEN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\s*([^\s<>=~^]+)\s+-\s+([^\s<>=~^]+)\s*$").unwrap());
         text.split("||")
-            .map(set)
+            .map(|text| set(&HYPHEN.replace(text, ">=$1 <=$2")))
             .collect::<Option<Vec<_>>>()
             .map(Self)
     }
@@ -461,14 +463,9 @@ fn charts(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<Chart>> {
                         let (Some(file), Some(name)) = (file.to_str(), dep.to_str()) else {
                             return false;
                         };
-                        file.ends_with(".tgz")
-                            && file.strip_prefix(name).is_some_and(|rest| {
-                                rest.strip_prefix('-').is_some_and(|rest| {
-                                    rest.starts_with([
-                                        'v', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-                                    ])
-                                })
-                            })
+                        let rest = file.strip_suffix(".tgz").and_then(|f| f.strip_prefix(name));
+                        rest.and_then(|rest| rest.strip_prefix('-'))
+                            .is_some_and(|text| version(text).is_some())
                     })
             })
             .collect();
@@ -549,7 +546,7 @@ fn candidates<'a>(
     };
     let mut found: Vec<_> = releases
         .iter()
-        .filter(|release| release.version > current)
+        .filter(|release| release.version.cmp_precedence(&current).is_gt())
         // A prerelease moves to a later one of the same version, or a release.
         .filter(|release| {
             let Version {
@@ -594,7 +591,14 @@ async fn choose<'a>(
     for &release in &candidates {
         if let Some(cutoff) = deadline {
             let created = match &mut registry {
-                Some(registry) => registry.dated(&release.text.replace('+', "_")).await?,
+                Some(registry) => match registry.dated(&release.text.replace('+', "_")).await {
+                    // A listed tag can be gone.
+                    Err(err) if unavailable(&err) => {
+                        debug!("passing over {} {}: {err:#}", dep.name, release.text);
+                        continue;
+                    }
+                    created => created?,
+                },
                 None => release.created,
             };
             match created {
@@ -769,12 +773,15 @@ mod tests {
             ("^1.0.0 || ^3.0.0", "3.1.0", true),
             ("^1.0.0 || ^3.0.0", "2.1.0", false),
             ("^1.0.0", "1.1.0-rc.1", false),
+            ("1.0.0 - 2.0.0", "2.0.0", true),
+            ("1.0.0 - 2.0.0", "2.0.1", false),
+            ("1.0 - 2", "2.9.0", true),
         ] {
             let parsed = Requirement::parse(requirement).unwrap();
             let version = Version::parse(version).unwrap();
             assert_eq!(parsed.allows(&version), allowed, "{requirement} {version}");
         }
-        for text in ["1.0.0 - 2.0.0", "!=1.0.0", "latest", "", "{{ .x }}"] {
+        for text in ["1.0.0 - ", "!=1.0.0", "latest", "", "{{ .x }}"] {
             assert!(Requirement::parse(text).is_none(), "{text}");
         }
     }
@@ -897,6 +904,12 @@ generated: "2026-12-27T17:33:13.464545313-06:00"
                 "{requirement} {choice:?}"
             );
         }
+        // Another build of a version is not a newer release.
+        let builds = [Release::new("1.0.0+meta", None).unwrap()];
+        assert_eq!(
+            candidates(&dependency("^1.0.0"), Some("1.0.0"), &builds, true),
+            Vec::<&Release>::new()
+        );
         // Helm can take either build, so neither is chosen.
         let builds: Vec<_> = ["2.0.0+a", "2.0.0+z"]
             .into_iter()

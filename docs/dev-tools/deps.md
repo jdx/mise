@@ -744,7 +744,8 @@ mise deps upgrade helm --bump --minimum-release-age 7d --package postgresql
 Without `--bump`, mise moves `Chart.lock` to the newest releases the
 requirements in `Chart.yaml` allow. `--bump` also raises requirements, and keeps
 their form: `^1.2.0` becomes `^2.0.0`, and `1.2.x` becomes `2.0.x`. A
-requirement with more than one part, such as `>=1.0.0 <2.0.0`, is not rewritten.
+requirement with more than one part, such as `>=1.0.0 <2.0.0` or `1.0.0 - 2.0.0`,
+is not rewritten. A dependency whose requirement uses `!=` stays as it is.
 mise does not add a `Chart.lock` to a chart without one. There, a range that would
 also allow a release newer than the cutoff is `deferred`, since Helm would take it.
 
