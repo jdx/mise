@@ -4,6 +4,7 @@
 //! without their files: nothing a submodule contains is
 //! read, and no hook of one runs.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -584,8 +585,9 @@ fn along(
 /// out where the server can do that, and never checked out.
 struct Scratch {
     dir: tempfile::TempDir,
-    /// How the project's repository reaches its remotes.
-    config: Vec<(String, String)>,
+    /// How the project's repository reaches its remotes, and then what the
+    /// environment has for git, which wins.
+    config: Vec<(OsString, OsString)>,
 }
 
 impl Scratch {
@@ -610,8 +612,14 @@ impl Scratch {
         let config = config
             .split_terminator('\0')
             .filter_map(|entry| entry.split_once('\n'))
-            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .collect();
+            .map(|(key, value)| (key.into(), value.into()));
+        let count = std::env::var("GIT_CONFIG_COUNT").ok();
+        let count = count.and_then(|count| count.parse::<usize>().ok());
+        let inherited = (0..count.unwrap_or_default()).map_while(|i| {
+            let var = |name| std::env::var_os(format!("GIT_CONFIG_{name}_{i}"));
+            Some((var("KEY")?, var("VALUE")?))
+        });
+        let config = config.chain(inherited).collect();
         Ok(Self { dir, config })
     }
 

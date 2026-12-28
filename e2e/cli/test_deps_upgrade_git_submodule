@@ -116,6 +116,18 @@ assert_fail "test -e $HOOK_RAN"
 assert "$upgrade --bump --dry-run --json" "[]"
 git commit -qm updated
 
+# Settings for git can come from the environment, next to the repository's own.
+commit branch environment 2026-02-20T00:00:00Z
+git config --global --remove-section "url.file://$remotes/"
+git config "url.file:///nowhere/.insteadOf" https://nowhere.example/
+assert_fail "$upgrade --package lib/branch --dry-run"
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$remotes/.insteadOf" GIT_CONFIG_VALUE_0=https://git.example/
+assert_contains "$upgrade --package lib/branch --dry-run --json" "$(at branch main)"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+git config --remove-section "url.file:///nowhere/"
+git -C "$remotes/branch" reset -q --hard HEAD~1
+git config --global "url.file://$remotes/.insteadOf" https://git.example/
+
 # Someone's own commit in a submodule is not moved.
 commit branch five 2026-03-01T00:00:00Z
 git -C lib/branch checkout -q HEAD~1
