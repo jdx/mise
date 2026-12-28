@@ -617,13 +617,14 @@ where
     let target = Target { branch, base };
     let left_alone = std::cell::Cell::new(false);
     let named = std::cell::RefCell::new(vec![]);
+    let notes = std::cell::RefCell::new(None);
     let result = publish(
         &opts,
         &git,
         &repo,
         &target,
         &start,
-        (&left_alone, &named),
+        (&left_alone, &named, &notes),
         run,
     )
     .await;
@@ -668,6 +669,11 @@ where
         .collect_vec();
     if let Ok(Some(pr)) = &result {
         miseprintln!("{}", pr.html_url);
+        // Only now, so that a run stopped while it waits for others leaves the
+        // checkout as it was.
+        if let Some(pending) = notes.take() {
+            Box::pin(notes::publish(&repo, pr, pending)).await;
+        }
     }
     if !failures.is_empty() {
         let restoring = format!(
@@ -1036,6 +1042,14 @@ fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
+/// What [`publish`] finds besides the pull request: whether it left the branch
+/// alone, the updates it published, and the release notes left to look up.
+type Found<'a> = (
+    &'a std::cell::Cell<bool>,
+    &'a std::cell::RefCell<Vec<String>>,
+    &'a std::cell::RefCell<Option<notes::Pending>>,
+);
+
 /// Runs the upgrade, commits what it changed, and opens or updates the pull
 /// request. Returns no pull request when the upgrade changed nothing.
 async fn publish<F>(
@@ -1044,7 +1058,7 @@ async fn publish<F>(
     repo: &GithubRepo,
     target: &Target,
     start: &Start,
-    (left_alone, named): (&std::cell::Cell<bool>, &std::cell::RefCell<Vec<String>>),
+    (left_alone, named, notes): Found<'_>,
     run: F,
 ) -> Result<Option<PullRequest>>
 where
@@ -1812,9 +1826,9 @@ where
             .filter_map(|lock| lock.dependency_names().ok())
             .flatten()
             .collect();
-        let public = Box::pin(notes::public_npm(&git.root, &lock_changes)).await;
-        let items = notes::items(repo, &tools, &changes, &lock_changes, &direct, &public);
-        Box::pin(notes::publish(repo, &pull, &commit, items)).await;
+        let updates = (&tools[..], &changes[..], &lock_changes[..]);
+        let pending = notes::prepare(repo, commit, &git.root, updates, &direct);
+        notes.replace(Some(Box::pin(pending).await));
     }
     Ok(Some(pull))
 }

@@ -351,8 +351,10 @@ The notes come from GitHub releases in public repositories:
   the repository's latest 100 releases, because some in between may be missing
   then.
 - npm packages from another registry are not looked up, so their names are not
-  sent to the public one. mise reads the registry from `.npmrc`, `.yarnrc.yml`,
-  `bunfig.toml`, and the environment, including `[env]`.
+  sent to the public one. mise reads the registry from `.npmrc`, `.yarnrc.yml`
+  for a `yarn.lock`, `bunfig.toml` for a Bun lockfile, and the environment,
+  including `[env]`. Go modules are looked up only if `GOPROXY` is Go's default
+  and neither `GOPRIVATE` nor `GONOPROXY` matches them.
 - Images, changelog files, and releases on GitLab or other servers are not read.
 - mise looks up at most 50 updates for each pull request, the ones your project
   names first. Notes that do not fit in the comment are shortened and link to

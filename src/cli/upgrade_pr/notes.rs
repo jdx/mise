@@ -26,7 +26,8 @@ use super::deps_upgrade::{self, PlannedChange};
 use super::links::Source;
 use super::lock_changes::LockChange;
 use super::{BODY_LIMIT, GithubRepo, PullRequest, ToolChange};
-use crate::backend::names_from_public_registry;
+use crate::backend::{go_private_modules, names_from_public_registry};
+use crate::cli::deps::upgrade::advisories::{is_private_module, module_globs};
 
 mod html;
 
@@ -66,50 +67,83 @@ enum Origin {
     Releases(GithubRepo, Vec<String>),
     /// A registry that can say where the package is developed.
     Registry(Source),
+    /// A registry that may not be asked: whether the package is from there
+    /// could not be told, so it counts as not read.
+    Untold(Source),
 }
 
-/// The npm packages in `changes`, by lockfile, that the project at `root` gets
-/// from the public registry. A lockfile does not always say which registry a
-/// package is from, and the name of one from another is not for the public one
-/// to know. None when that cannot be told.
-pub(super) async fn public_npm(root: &Path, changes: &[LockChange]) -> BTreeSet<(PathBuf, String)> {
-    let npm = changes
+/// The packages of lockfiles, and whether others may be asked about them.
+type Named = BTreeMap<(PathBuf, String), bool>;
+
+fn named_by(change: &LockChange) -> (PathBuf, String) {
+    (change.path().to_path_buf(), change.name().to_string())
+}
+
+/// Which npm packages and Go modules in `changes` the project at `root` gets
+/// from the public registry or proxy. A lockfile does not always say so, and
+/// the name of any other is nobody else's to know. Empty when that cannot be
+/// told.
+async fn named(root: &Path, changes: &[LockChange]) -> Named {
+    let changes = changes
         .iter()
-        .filter(|change| change.source() == Some(Source::Npm))
-        .map(|change| (change.path(), change.name().to_string()))
-        .into_group_map();
-    if npm.is_empty() {
-        return BTreeSet::new();
+        .filter(|change| matches!(change.source(), Some(Source::Npm | Source::Go)))
+        .collect_vec();
+    if changes.is_empty() {
+        return Named::new();
     }
-    let public = async {
+    let named = async {
         // `[env]` can choose the registry.
         let (env, removed) = deps_upgrade::group::planning_env().await?;
-        let mut public = BTreeSet::new();
-        for (path, names) in npm {
-            let path = path.to_path_buf();
-            let dir = path.parent().map_or(root.into(), |dir| root.join(dir));
-            let names = names.into_iter().collect();
-            let names = names_from_public_registry(&env, &removed, &dir, names).await?;
-            public.extend(names.into_iter().map(|name| (path.clone(), name)));
+        let (npm, go): (Vec<_>, Vec<_>) = changes
+            .into_iter()
+            .partition(|change| change.source() == Some(Source::Npm));
+        let mut named = Named::new();
+        if !go.is_empty() {
+            // Without an answer from Go, any module could be private.
+            let private = go_private_modules(&env, &removed).await;
+            let private = private.and_then(|patterns| module_globs(&patterns));
+            named.extend(go.into_iter().map(|change| {
+                let is_public = private
+                    .as_ref()
+                    .is_some_and(|globs| !is_private_module(change.name(), globs));
+                (named_by(change), is_public)
+            }));
         }
-        Ok::<_, eyre::Report>(public)
+        for (path, names) in npm.into_iter().map(named_by).into_group_map() {
+            let names: BTreeSet<_> = names.into_iter().collect();
+            let lockfile = root.join(&path);
+            let public =
+                names_from_public_registry(&env, &removed, &lockfile, names.clone()).await?;
+            named.extend(names.into_iter().map(|name| {
+                let is_public = public.contains(&name);
+                ((path.clone(), name), is_public)
+            }));
+        }
+        Ok::<_, eyre::Report>(named)
     };
-    public.await.unwrap_or_else(|err| {
-        debug!("could not tell which npm packages are from the public registry: {err:#}");
-        BTreeSet::new()
-    })
+    match tokio::time::timeout(PATIENCE, named).await {
+        Ok(Ok(named)) => named,
+        Ok(Err(err)) => {
+            debug!("could not tell which packages are public: {err:#}");
+            Named::new()
+        }
+        Err(_) => {
+            debug!("it took too long to tell which packages are public");
+            Named::new()
+        }
+    }
 }
 
 /// What a pull request updates, the tools and what the project itself names
-/// first. `direct` are the packages its manifests require, and `public` what
-/// [`public_npm`] found.
-pub(super) fn items(
+/// first. `direct` are the packages its manifests require, and `asked` what
+/// [`named`] found.
+fn items(
     own: &GithubRepo,
     tools: &[ToolChange],
     changes: &[PlannedChange],
     lock_changes: &[LockChange],
     direct: &BTreeSet<String>,
-    public: &BTreeSet<(PathBuf, String)>,
+    asked: &Named,
 ) -> Vec<Item> {
     let tools = tools.iter().filter_map(|tool| {
         let releases = tool
@@ -150,15 +184,16 @@ pub(super) fn items(
             // Only a name and version that are safe in an address have a page.
             change.page(change.to().first()?)?;
             let source = change.source()?;
-            let id = || (change.path().to_path_buf(), change.name().to_string());
-            if source == Source::Npm && !public.contains(&id()) {
-                return None;
-            }
+            let origin = match (source, asked.get(&named_by(change))) {
+                (Source::Npm | Source::Go, Some(false)) => return None,
+                (Source::Npm | Source::Go, None) => Origin::Untold(source),
+                _ => Origin::Registry(source),
+            };
             Some(Item {
                 name: change.name().to_string(),
                 from: change.from().to_vec(),
                 to: change.to().to_vec(),
-                origin: Origin::Registry(source),
+                origin,
             })
         });
     let mut items = vec![];
@@ -465,26 +500,35 @@ async fn releases_for(
     Ok((releases, listed))
 }
 
+/// Where cargo says the crates among `items` are developed. It reads the
+/// project's updated lockfile.
+async fn crate_urls(items: &[Item]) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let is_crate = |item: &Item| item.origin == Origin::Registry(Source::CratesIo);
+    if !items.iter().any(is_crate) {
+        return None;
+    }
+    let urls = deps_upgrade::group::source_urls("cargo");
+    match tokio::time::timeout(PATIENCE, urls).await {
+        Ok(Ok(urls)) => return urls,
+        Ok(Err(err)) => debug!("could not read where the crates come from: {err:#}"),
+        Err(_) => debug!("cargo took too long to say where the crates come from"),
+    }
+    None
+}
+
 /// Looks up the notes for `items`. What cannot be found is left out. Also the
 /// [`Item::id`] of each that was looked up, whether or not it has notes.
-async fn sections(items: Vec<Item>) -> (Vec<Section>, BTreeSet<String>) {
-    let is_crate = |item: &Item| item.origin == Origin::Registry(Source::CratesIo);
-    let mut cargo = None;
-    if items.iter().any(is_crate) {
-        let urls = deps_upgrade::group::source_urls("cargo");
-        match tokio::time::timeout(PATIENCE, urls).await {
-            Ok(Ok(urls)) => cargo = urls,
-            Ok(Err(err)) => debug!("could not read where the crates come from: {err:#}"),
-            Err(_) => debug!("cargo took too long to say where the crates come from"),
-        }
-    }
-    let cargo = cargo.as_ref();
+async fn sections(
+    items: Vec<Item>,
+    cargo: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> (Vec<Section>, BTreeSet<String>) {
     let lookups = items.into_iter().map(|item| async move {
         let (repo, tags) = match &item.origin {
             Origin::Releases(repo, tags) => {
                 let tags = tags.iter().map(|tag| vec![tag.clone()]).collect();
                 (Some(repo.clone()), tags)
             }
+            Origin::Untold(_) => return None,
             Origin::Registry(source) => {
                 let version = item.to.first().map_or("", String::as_str);
                 let repo = match source_of(*source, &item.name, version, cargo).await {
@@ -629,7 +673,7 @@ impl Item {
             Origin::Releases(repo, tags) => {
                 format!("{}/{}/{}@{tags:?}", repo.host, repo.owner, repo.name)
             }
-            Origin::Registry(source) => format!("{source:?}"),
+            Origin::Registry(source) | Origin::Untold(source) => format!("{source:?}"),
         };
         let update = (&self.name, &self.from, &self.to, source);
         let mut id = crate::hash::hash_blake3_to_str(&format!("{update:?}"));
@@ -810,17 +854,48 @@ fn section_html(section: &Section, host: &str, limit: usize) -> Option<String> {
     Some(out)
 }
 
-/// Comments the notes for `items` on `pull`, or edits the comment that has
-/// them. Only warns when it cannot: the pull request is published either way.
-/// `head` is the commit the notes are for.
-pub(super) async fn publish(
+/// The notes a published pull request is to get, with all that takes the
+/// project's updated files to find out.
+pub(super) struct Pending {
+    /// The commit they are for.
+    head: String,
+    items: Vec<Item>,
+    /// How many more updates there are than `items`.
+    skipped: usize,
+    cargo: Option<BTreeMap<String, BTreeSet<String>>>,
+}
+
+/// Prepares the notes for the pull request of `own` at `head`. The rest waits
+/// for others, so it can run once the checkout is as it was.
+pub(super) async fn prepare(
     own: &GithubRepo,
-    pull: &PullRequest,
-    head: &str,
-    mut items: Vec<Item>,
-) {
+    head: String,
+    root: &Path,
+    (tools, changes, lock_changes): (&[ToolChange], &[PlannedChange], &[LockChange]),
+    direct: &BTreeSet<String>,
+) -> Pending {
+    let asked = named(root, lock_changes).await;
+    let mut items = items(own, tools, changes, lock_changes, direct, &asked);
     let skipped = items.len().saturating_sub(MAX_ITEMS);
     items.truncate(MAX_ITEMS);
+    let cargo = crate_urls(&items).await;
+    Pending {
+        head,
+        items,
+        skipped,
+        cargo,
+    }
+}
+
+/// Comments the `pending` notes on `pull`, or edits the comment that has them.
+/// Only warns when it cannot: the pull request is published either way.
+pub(super) async fn publish(own: &GithubRepo, pull: &PullRequest, pending: Pending) {
+    let Pending {
+        head,
+        items,
+        skipped,
+        cargo,
+    } = pending;
     let mut updates = items
         .iter()
         .map(|item| Update {
@@ -831,7 +906,7 @@ pub(super) async fn publish(
             read: false,
         })
         .collect_vec();
-    let (sections, read) = sections(items).await;
+    let (sections, read) = sections(items, cargo.as_ref()).await;
     for update in &mut updates {
         update.read = read.contains(&update.id);
     }
@@ -1234,7 +1309,14 @@ mod tests {
             release: Some("https://github.com/actions/cache/releases/tag/v5.0.0".into()),
         };
         // Its own registry's packages are not looked up in the public one.
-        let public = ["a", "b"].map(|name| ("pnpm-lock.yaml".into(), name.to_string()));
+        let asked = |names: &[(&str, bool)]| {
+            let named = names.iter().map(|(name, is_public)| {
+                let id = (PathBuf::from("pnpm-lock.yaml"), name.to_string());
+                (id, *is_public)
+            });
+            named.collect::<Named>()
+        };
+        let known = asked(&[("a", true), ("b", true), ("@acme/x", false)]);
         assert_eq!(locked.len(), 4);
         let found = items(
             &own,
@@ -1249,11 +1331,48 @@ mod tests {
             &[action("a.yml"), action("b.yml")],
             &locked,
             &BTreeSet::from(["b".to_string()]),
-            &public.into(),
+            &known,
         );
         let names = found.iter().map(|item| item.name.as_str()).collect_vec();
         assert_eq!(names, ["node", "actions/cache", "b", "a"]);
         assert_eq!(found[1].from, ["v4.0.0"]);
         assert_eq!(found[2].origin, Origin::Registry(Source::Npm));
+        // When nothing says which ones are public, none is asked about, and
+        // each still is the update it was.
+        let direct = BTreeSet::new();
+        let untold = items(&own, &[], &[], &locked, &direct, &asked(&[]));
+        let is_untold = |item: &Item| item.origin == Origin::Untold(Source::Npm);
+        assert_eq!(untold.iter().filter(|item| is_untold(item)).count(), 3);
+        let same = |item: &&Item| item.name == "a";
+        assert_eq!(
+            untold.iter().find(same).map(Item::id),
+            found.iter().find(same).map(Item::id)
+        );
+        // A Go module that is private is not either.
+        let go = super::super::lock_changes::changes(
+            std::path::Path::new("go.mod"),
+            "module m\nrequire github.com/acme/x v1.0.0\nrequire github.com/o/y v1.0.0\n",
+            "module m\nrequire github.com/acme/x v1.1.0\nrequire github.com/o/y v1.1.0\n",
+        )
+        .unwrap();
+        let known = go.iter().map(|change| {
+            let is_public = !change.name().starts_with("github.com/acme");
+            (named_by(change), is_public)
+        });
+        let found = items(&own, &[], &[], &go, &direct, &known.collect());
+        let names = found.iter().map(|item| item.name.as_str()).collect_vec();
+        assert_eq!(names, ["github.com/o/y"]);
+    }
+
+    #[tokio::test]
+    async fn a_package_that_may_be_private_is_not_looked_up() {
+        let item = Item {
+            name: "a".into(),
+            from: strings(&["1.0"]),
+            to: strings(&["2.0"]),
+            origin: Origin::Untold(Source::Npm),
+        };
+        let (sections, read) = sections(vec![item], None).await;
+        assert!(sections.is_empty() && read.is_empty());
     }
 }

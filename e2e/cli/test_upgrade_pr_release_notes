@@ -199,6 +199,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "releases(" not in body["query"] or os.path.exists(LOG + ".down"):
                 return self.send(502, {"message": "Server Error"})
             host, repo = self.headers["Host"], variables["name"]
+            # What the run has changed in the checkout by now.
+            with open(LOG + ".status", "a") as f:
+                f.write(subprocess.run(
+                    ["git", "-C", "project", "status", "--porcelain"], capture_output=True, text=True
+                ).stdout + "asked\n")
             return self.send(200, {"data": {"repository": {
                 "visibility": "PUBLIC" if repo == "tool" else "PRIVATE",
                 "releases": {"nodes": [graphql_release(host, repo, tag) for tag in tags()]},
@@ -264,6 +269,9 @@ assert_contains "cat ../notes" "Adds a <strong>thing</strong>"
 assert_not_contains "cat ../notes" "The old version"
 assert_not_contains "cat ../notes" "A preview"
 assert_not_contains "cat ../notes" "Secret notes"
+
+# They are looked up once the checkout is as it was.
+assert "sort -u $API_LOG.status" "asked"
 
 # Nothing in them mentions, refers to or closes anything, and mise's own
 # markers appear only where mise writes them.

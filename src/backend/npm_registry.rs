@@ -186,30 +186,31 @@ pub(crate) async fn list_versions(config: &Arc<Config>, name: &str) -> Result<Ve
     Ok(versions(&fetch_packument(config, name).await?))
 }
 
-/// The packages among `names` that the project at `root` gets from the public
-/// registry and that anyone can see there. The name of any other package is
+/// The packages among `names` that the project with `lockfile` gets from the
+/// public registry and that anyone can see there. The name of any other package is
 /// nobody else's to know.
 pub async fn public_names(
     env: &BTreeMap<String, String>,
     removed: &BTreeSet<String>,
-    root: &Path,
+    lockfile: &Path,
     names: BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    let names = names_from_public_registry(env, removed, root, names).await?;
+    let names = names_from_public_registry(env, removed, lockfile, names).await?;
     Ok(visible_names(PUBLIC_REGISTRY, names).await)
 }
 
-/// The packages among `names` that the project at `root` gets from the public
-/// registry, as its npm, Yarn and Bun settings in this environment say. Those
-/// on it that only some can see are among them.
+/// The packages among `names` that the project with `lockfile` gets from the
+/// public registry, as the settings of npm and of the manager whose lockfile it
+/// is say in this environment. Those on it that only some can see are among them.
 pub async fn names_from_public_registry(
     env: &BTreeMap<String, String>,
     removed: &BTreeSet<String>,
-    root: &Path,
+    lockfile: &Path,
     names: BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
     let env = process_env_with(env.clone(), removed);
-    let others = OtherRegistries::load(root, &env);
+    let others = OtherRegistries::load(lockfile, &env);
+    let root = lockfile.parent().unwrap_or(Path::new("."));
     let context = context_in(env, root).await?;
     Ok(names
         .into_iter()
@@ -229,23 +230,45 @@ struct OtherRegistries {
 }
 
 impl OtherRegistries {
-    fn load(root: &Path, env: &[(String, String)]) -> Self {
+    fn load(lockfile: &Path, env: &[(String, String)]) -> Self {
         let mut found = Self::default();
-        for (name, value) in env {
-            // In any case, as Windows and Yarn read them.
-            let is = |known: &str| name.eq_ignore_ascii_case(known);
-            if is("YARN_NPM_REGISTRY_SERVER") || is("BUN_CONFIG_REGISTRY") {
-                found.add(None, Some(value));
+        // In any case, as Windows, npm and Yarn read them.
+        let set = |known: &'static str| {
+            env.iter()
+                .filter(move |(name, _)| name.eq_ignore_ascii_case(known))
+                .map(|(_, value)| value.as_str())
+        };
+        for registry in set("NPM_CONFIG_REGISTRY") {
+            found.add(None, Some(registry));
+        }
+        let lockfile = std::path::absolute(lockfile).unwrap_or_else(|_| lockfile.to_path_buf());
+        let root = lockfile.parent().unwrap_or(Path::new("."));
+        let home: &Path = &crate::dirs::HOME;
+        // The settings of a manager the project does not use say nothing.
+        let (yarn, bun) = match lockfile.file_name().and_then(|name| name.to_str()) {
+            Some("yarn.lock") => (true, false),
+            Some("bun.lock" | "bun.lockb") => (false, true),
+            _ => (false, false),
+        };
+        if yarn {
+            for registry in set("YARN_NPM_REGISTRY_SERVER") {
+                found.add(None, Some(registry));
+            }
+            // Yarn reads the file of each directory above, too.
+            for dir in root.ancestors().chain([home]) {
+                found.add_file(&dir.join(".yarnrc.yml"), Self::add_yarn);
             }
         }
-        let root = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
-        let home: &Path = &crate::dirs::HOME;
-        // Yarn reads the file of each directory above, too.
-        for dir in root.ancestors().chain([home]) {
-            found.add_file(&dir.join(".yarnrc.yml"), Self::add_yarn);
-        }
-        for path in [root.join("bunfig.toml"), home.join(".bunfig.toml")] {
-            found.add_file(&path, Self::add_bun);
+        if bun {
+            for registry in set("BUN_CONFIG_REGISTRY") {
+                found.add(None, Some(registry));
+            }
+            found.add_file(&root.join("bunfig.toml"), Self::add_bun);
+            // Which of the two Bun prefers depends on its version.
+            let config = set("XDG_CONFIG_HOME").map(Path::new);
+            for dir in config.filter(|dir| dir.is_absolute()).chain([home]) {
+                found.add_file(&dir.join(".bunfig.toml"), Self::add_bun);
+            }
         }
         found
     }
@@ -571,31 +594,58 @@ mod tests {
 
     #[tokio::test]
     async fn only_packages_from_the_public_registry_are_named() {
+        const VARIABLES: [&str; 7] = [
+            "NPM_CONFIG_REGISTRY",
+            "npm_config_registry",
+            "Npm_Config_Registry",
+            "YARN_NPM_REGISTRY_SERVER",
+            "yarn_npm_registry_server",
+            "BUN_CONFIG_REGISTRY",
+            "XDG_CONFIG_HOME",
+        ];
         // The packages of a project with one file, in an environment, that may
-        // be named.
-        async fn public(file: &str, text: &str, env: &[(&str, &str)]) -> String {
+        // be named. What the shell that runs the test sets does not count.
+        async fn public(lock: &str, file: &str, text: &str, env: &[(&str, &str)]) -> String {
             let root = tempfile::tempdir().unwrap();
             std::fs::write(root.path().join(file), text).unwrap();
             let env = env.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            let removed = VARIABLES.map(String::from).into();
             let names = ["@acme/a", "@other/b", "c"].map(String::from).into();
-            names_from_public_registry(&env.collect(), &BTreeSet::new(), root.path(), names)
+            let lock = root.path().join(lock);
+            names_from_public_registry(&env.collect(), &removed, &lock, names)
                 .await
                 .unwrap()
                 .into_iter()
                 .join(" ")
         }
         const ALL: &str = "@acme/a @other/b c";
-        assert_eq!(public("README.md", "", &[]).await, ALL);
+        let lock = |text: &str| match text.to_lowercase() {
+            text if text.contains("yarn") => "yarn.lock",
+            text if text.contains("bun") => "bun.lock",
+            _ => "package-lock.json",
+        };
+        assert_eq!(public("yarn.lock", "README.md", "", &[]).await, ALL);
         // `[env]` is not in the process environment.
-        for name in [
-            "NPM_CONFIG_REGISTRY",
-            "YARN_NPM_REGISTRY_SERVER",
-            "yarn_npm_registry_server",
-            "BUN_CONFIG_REGISTRY",
-        ] {
-            let env = [(name, "https://npm.example/")];
-            assert_eq!(public("README.md", "", &env).await, "", "{name}");
+        for name in &VARIABLES[..6] {
+            let env = [(*name, "https://npm.example/")];
+            let found = public(lock(name), "README.md", "", &env).await;
+            assert_eq!(found, "", "{name}");
         }
+        let scoped = "[install.scopes]\nacme = \"https://npm.example/\"\n";
+        // Another manager's settings are not the project's.
+        let env = [("BUN_CONFIG_REGISTRY", "https://npm.example/")];
+        assert_eq!(
+            public("pnpm-lock.yaml", "bunfig.toml", scoped, &env).await,
+            ALL
+        );
+        // Bun's settings for every project.
+        let config = tempfile::tempdir().unwrap();
+        std::fs::write(config.path().join(".bunfig.toml"), scoped).unwrap();
+        let env = [("XDG_CONFIG_HOME", config.path().to_str().unwrap())];
+        assert_eq!(
+            public("bun.lock", "README.md", "", &env).await,
+            "@other/b c"
+        );
         for (file, text, expected) in [
             (
                 ".npmrc",
@@ -627,7 +677,8 @@ mod tests {
             ),
             ("bunfig.toml", "[test]\ncoverage = true\n", ALL),
         ] {
-            assert_eq!(public(file, text, &[]).await, expected, "{file}: {text}");
+            let found = public(lock(file), file, text, &[]).await;
+            assert_eq!(found, expected, "{file}: {text}");
         }
     }
 
