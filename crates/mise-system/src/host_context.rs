@@ -107,10 +107,14 @@ pub(crate) fn insert(context: &mut tera::Context) {
 }
 
 /// The context the content of a dotfile renders with, as the config at `config_path` declares it:
-/// the bootstrap context, with `[env]` in `env`.
+/// the bootstrap context, with `[env]` in `env`. An independently selected bootstrap root gets only
+/// the environment mise started with: its own `[env]` is not resolved, and the one that is belongs
+/// to another configuration.
 pub(crate) fn dotfile_context(config: &Config, config_path: &Path) -> tera::Context {
     let mut context = config.bootstrap_tera_ctx(config_path).clone();
-    context.insert("env", &config.env());
+    if !config.is_in_selected_bootstrap_root(config_path) {
+        context.insert("env", &config.env());
+    }
     insert(&mut context);
     context
 }

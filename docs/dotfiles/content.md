@@ -45,6 +45,8 @@ also repairs changed permissions.
 in [`[env]`](/environments/), which win when both set a variable. Entries with
 [`tools = true`](/environments/#lazy-eval) are not included. A
 project's `[env]` also applies to your global dotfiles when you run mise there.
+Dotfiles in a root that the deprecated `[bootstrap] config_roots` selects get no
+`[env]` values.
 
 `exec()` finds the installed tools of your [`[tools]`](/dev-tools/) on `PATH`,
 even when the shell you run mise from has not activated them. It also gets the

@@ -98,3 +98,25 @@ assert_succeed "MISE_SAFE=1 mise dot apply --yes ~/global"
 assert "cat ~/global" "mine unset"
 assert_succeed "mise dot apply --yes ~/global"
 assert "cat ~/global" "mine plain"
+
+# an independently selected bootstrap root does not get the [env] of the config
+# that selects it, which can set the same variable to something else
+mkdir -p ../selecting/root
+cd ../selecting || exit 1
+cat >mise.toml <<'TOML'
+[bootstrap]
+config_roots = ["root"]
+
+[env]
+INHERITED = "from-selecting"
+TOML
+cat >root/mise.toml <<'TOML'
+[env]
+INHERITED = "from-root"
+
+[dotfiles]
+"~/root-out" = { source = "root.tera", mode = "template" }
+TOML
+echo '{{ env.INHERITED }}' >root/root.tera
+assert_succeed "mise dot apply --yes ~/root-out"
+assert "cat ~/root-out" "from-shell"

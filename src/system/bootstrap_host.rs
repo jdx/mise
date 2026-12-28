@@ -155,17 +155,14 @@ impl BootstrapConfig for Config {
 
     fn env(&self) -> EnvMap {
         let mut env = crate::env::PRISTINE_ENV.clone();
-        // a view of the loaded config, such as one a dry run simulates, has not resolved its own
-        // env, which can run commands. `without_environments` is only compared by path and key, so
-        // no template renders with what this falls back to there.
-        let loaded = Config::maybe_get();
-        let results = self
-            .env_results_cached()
-            .or_else(|| loaded.as_ref()?.env_results_cached());
-        if let Some(results) = results {
-            env.retain(|key, _| !results.env_remove.contains(key));
-            let set = results.env.iter();
-            env.extend(set.map(|(key, (value, _))| (key.clone(), value.clone())));
+        // resolved when the config loads; views made from it have none, and render no dotfiles
+        if let Some(results) = self.env_results_cached() {
+            for key in &results.env_remove {
+                env.remove(key);
+            }
+            for (key, (value, _)) in &results.env {
+                env.insert(key.clone(), value.clone());
+            }
         }
         env
     }
