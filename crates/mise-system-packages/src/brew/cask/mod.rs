@@ -505,6 +505,10 @@ struct CaskReceipt {
     /// Absent from receipts written before mise recorded `zap` stanzas
     #[serde(default, skip_serializing_if = "Option::is_none")]
     zap: Option<CaskZapRecord>,
+    /// Whether the cask came from `homebrew/cask`. Absent from receipts written
+    /// before mise recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    official_tap: Option<bool>,
 }
 
 impl CaskReceipt {
@@ -1497,7 +1501,19 @@ impl SystemPackageManager for BrewCaskManager {
             let Some(receipt) = previous_receipt(&cask)? else {
                 continue;
             };
+            // A third-party cask can share an official one's token and app names.
+            if receipt.official_tap == Some(false) {
+                info!(
+                    "brew-cask:{}: stays with mise: it was installed from a third-party tap",
+                    cask.token
+                );
+                continue;
+            }
             let Some(appdir) = installed_app_dir(&cask, &receipt) else {
+                info!(
+                    "brew-cask:{}: stays with mise: its installed apps are not where Homebrew would put them",
+                    cask.token
+                );
                 continue;
             };
             if let Some(version) = mise_installed_cask_version(&cask)?

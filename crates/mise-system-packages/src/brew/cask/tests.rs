@@ -577,6 +577,39 @@ fn existing_install_is_handed_over_with_the_appdir_in_its_receipt() -> Result<()
 }
 
 #[test]
+fn receipt_records_whether_the_cask_is_official() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let recorded = |cask: &Cask| -> Result<Option<bool>> {
+        let artifacts = CaskArtifacts::default();
+        write_receipt_with_flight_targets(
+            tmp.path(),
+            cask,
+            &artifacts,
+            &[],
+            &BTreeMap::new(),
+            &[],
+            &[],
+        )?;
+        Ok(read_receipt(tmp.path())?.unwrap().official_tap)
+    };
+    let mut cask = test_cask("example", "1.0.0");
+    cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
+    assert_eq!(recorded(&cask)?, Some(true));
+    cask.tap_name = Some(("vendor".to_string(), "tools".to_string()));
+    assert_eq!(recorded(&cask)?, Some(false));
+    // A dependency resolved from its parent's tap has no tap name of its own.
+    cask.tap_name = None;
+    cask.raw_base = Some("https://raw.githubusercontent.com/vendor/homebrew-tools/HEAD".into());
+    assert_eq!(recorded(&cask)?, Some(false));
+
+    let old: CaskReceipt = toml::from_str("version = \"1.0.0\"")?;
+    assert_eq!(old.official_tap, None);
+    Ok(())
+}
+
+#[test]
 fn dependency_receipt_is_not_marked_as_requested() {
     let receipt = install_receipt("1.0.0", false, 1_700_000_000);
     assert_eq!(receipt["installed_on_request"], false);
@@ -2733,6 +2766,7 @@ fn interrupted_new_flight_target_preserves_completed_receipt() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -2994,6 +3028,7 @@ fn receipt_flight_symlinks_exclude_standard_and_drifted_targets() -> Result<()> 
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     assert_eq!(receipt_flight_symlink_targets(&receipt)?, vec![flight]);
@@ -7272,6 +7307,7 @@ fn installed_cask_version_uses_only_recorded_legacy_targets() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     mise_util::file::write(
         caskroom.join(".mise-cask.toml"),
@@ -7309,6 +7345,7 @@ fn installed_cask_version_rejects_unknown_receipt_schema() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -7581,6 +7618,7 @@ fn cask_prune_skips_configured_drifted_and_legacy_casks() -> Result<()> {
             prune_safe: false,
             prune_blocker: None,
             zap: None,
+            official_tap: None,
         })?,
     )?;
 
@@ -8064,6 +8102,7 @@ fn write_macos_app_claim(state_dir: &Path, token: &str, app: &Path) -> Result<()
             prune_safe: false,
             prune_blocker: None,
             zap: None,
+            official_tap: None,
         })?,
     )
 }
@@ -8274,6 +8313,7 @@ fn installed_cask_version_does_not_invent_wrapper_from_current_api() -> Result<(
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -9745,6 +9785,7 @@ fn appdir_upgrade_removes_the_unchanged_previously_owned_app() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     remove_obsolete_app_targets(&cask, Some(&receipt), &[root.join("new/Example.app")]);
@@ -9784,6 +9825,7 @@ fn appdir_upgrade_keeps_a_previously_owned_app_that_changed() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(old_target.join("Contents/version"), "changed")?;
 
@@ -9824,6 +9866,7 @@ fn appdir_upgrade_keeps_an_app_now_claimed_by_another_cask() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     let other = caskroom_version_dir(CaskManager::BrewCask, "other", "1.0.0");
     file::create_dir_all(&other)?;
@@ -10065,6 +10108,7 @@ fn installed_cask_version_does_not_invent_pkg_ids_from_current_api() -> Result<(
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     mise_util::file::write(
         caskroom.join(".mise-cask.toml"),
@@ -10166,6 +10210,7 @@ fn installed_cask_version_uses_metadata_token() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::write(
         caskroom.join(".mise-cask.toml"),
@@ -10840,6 +10885,7 @@ fn auto_updates_pkg_cask_upgrade_consults_package_receipts() -> Result<()> {
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     let reason = installed_skip_reason(
@@ -10946,6 +10992,7 @@ fn brew_cask_auto_update_appdir_relocation_checks_old_owned_bundle() -> Result<(
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     assert_eq!(
@@ -11023,6 +11070,7 @@ fn brew_cask_install_preserves_same_version_when_appdir_changes() -> Result<()> 
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     assert_eq!(
         installed_skip_reason(
@@ -11947,6 +11995,7 @@ fn cask_ownership_does_not_follow_a_changed_target() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     // The recorded target may be replaced: that is an ordinary upgrade.
@@ -12053,6 +12102,7 @@ fn app_target_ownership_does_not_follow_a_replaced_bundle_symlink() -> Result<()
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     file::create_dir_all(new.parent().unwrap())?;
     file::remove_all(&old)?;
@@ -12280,6 +12330,7 @@ fn macos_app_same_version_retarget_is_not_already_installed() -> Result<()> {
         prune_safe: true,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
 
     // The declaration now names Other.app, which that receipt does not cover.
@@ -12600,6 +12651,7 @@ fn adopt_is_suggested_only_for_a_first_install_over_an_unowned_app() -> Result<(
         prune_safe: false,
         prune_blocker: None,
         zap: None,
+        official_tap: None,
     };
     let owned = receipt(vec![target.to_path_buf()]);
     let elsewhere = receipt(vec![tmp.path().join("Other.app")]);
@@ -12772,6 +12824,7 @@ fn write_zap_test_cask(caskroom: &Path, token: &str, zap: Option<CaskZapRecord>)
         prune_safe: true,
         prune_blocker: None,
         zap,
+        official_tap: None,
     };
     file::write(
         version_dir.join(".mise-cask.toml"),

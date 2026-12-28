@@ -220,6 +220,12 @@ pub(super) fn is_official_cask_request(name: &str) -> bool {
     }
 }
 
+/// Whether the cask's definition came from `homebrew/cask`. A dependency can be
+/// named without a tap and still come from its parent's, so the source counts.
+pub(super) fn is_from_official_tap(cask: &Cask) -> bool {
+    cask.tap_name.is_none() && cask.raw_base.as_deref() == Some(HOMEBREW_CASK_RAW)
+}
+
 /// Whether the Homebrew metadata handoff applies to this cask.
 ///
 /// Homebrew only reads a Caskroom that is its own, and mise records casks under
@@ -852,6 +858,7 @@ pub(super) fn write_receipt_with_flight_targets(
         prune_safe: prune_blocker.is_none(),
         prune_blocker,
         zap: Some(CaskZapRecord::from_cask(cask)),
+        official_tap: Some(is_from_official_tap(cask)),
     };
     let body = toml::to_string_pretty(&receipt)?;
     write_durable_file(&caskroom.join(".mise-cask.toml"), body.as_bytes())?;

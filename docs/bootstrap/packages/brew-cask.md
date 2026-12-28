@@ -265,7 +265,7 @@ mise records where it put the app in `.metadata/config.json`, as
 `brew install --cask --appdir` does, so `brew upgrade` keeps an app in
 `~/Applications` there. Homebrew does not relocate a cask that spells out an
 `/Applications/...` path, so if mise installed such a cask somewhere else, it
-stays with mise.
+stays with mise. `apply` says so when it leaves an installed cask with mise.
 
 The setting applies on Apple Silicon Macs only, where mise's Caskroom is
 Homebrew's, and only when Homebrew is 6.0.22 or newer: older releases recover a
