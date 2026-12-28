@@ -662,13 +662,13 @@ Container Registry: then the command fails.
 
 With a release cutoff, mise asks the registry when it received the image:
 
-| Registry                                              | Date                                                                                           |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Docker Hub                                            | The tag's push time                                                                            |
-| `ghcr.io`                                             | The package version's creation time, which can require a token with `packages: read`           |
-| `quay.io`                                             | When the tag was moved to the image, for public repositories                                   |
-| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                        |
-| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything |
+| Registry                                              | Date                                                                                                                 |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Docker Hub                                            | The tag's push time                                                                                                  |
+| `ghcr.io`                                             | The package version's creation time, which can require a token with `read:packages` (`packages: read` in a workflow) |
+| `quay.io`                                             | When the tag was moved to the image, for public repositories                                                         |
+| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                                              |
+| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything                       |
 
 If mise cannot verify the date, the preview marks the update as `deferred` and
 keeps the current reference. Use `--age-exclude` to exempt an image, or
