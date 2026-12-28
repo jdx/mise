@@ -584,14 +584,14 @@ assert "state '.issues | length'" "3"
 
 # With --pr-security, a merge request takes only what has an advisory, and gets a
 # label. One that has the fix already is enough, and one closes once the base has it.
-mkdir ../bin
-export PATH="${PWD%/*}/bin:$PATH" MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$SERVER/osv\"}"
-cat >../bin/uv <<'SH'
+mkdir ../uv-bin
+export PATH="${PWD%/*}/uv-bin:$PATH" MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$SERVER/osv\", \"https://pypi.org/pypi\": \"$SERVER/pypi\"}"
+cat >../uv-bin/uv <<'SH'
 #!/bin/sh
 [ "$*" != "workspace dir" ] || exec pwd
 sed "s/1\.0\.0/1.0.1/" uv.lock >uv.new && mv uv.new uv.lock
 SH
-chmod +x ../bin/uv
+chmod +x ../uv-bin/uv
 printf '[upgrade_prs]\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.python]\nuv = ["*"]\n' >mise.toml
 printf '[project]\nname = "app"\nversion = "1.0.0"\n' >pyproject.toml
 printf '[[package]]\nname = "demo"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n' >uv.lock
@@ -609,7 +609,8 @@ mise upgrade --pr --pr-security
 assert "state '.requests[5] | .source_branch, .state, .add_labels'" "mise/upgrade-python--security
 opened
 security"
-sed -i.bak 's/1\.0\.0/1.0.1/' uv.lock
+# Not the same file as the merge request has, which would be another reason.
+sed -i.bak 's/1\.0\.0/1.0.2/' uv.lock
 rm uv.lock.bak
 git commit -qam "fix demo"
 git push -q "$REMOTE" HEAD:main
