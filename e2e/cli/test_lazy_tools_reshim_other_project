@@ -73,6 +73,12 @@ for args in "" "--force"; do
   assert_fail "test -e '$MISE_DATA_DIR/shims/unwanted'"
 done
 
+# Paranoid mode does not look into an untrusted config, so nothing is removed.
+ln -s "$(readlink "$shim")" "$MISE_DATA_DIR/shims/unwanted"
+(cd proj-b && MISE_PARANOID=config MISE_TRUSTED_CONFIG_PATHS="$proj_b" mise reshim)
+assert_succeed "test -e '$shim'"
+assert_succeed "test -e '$MISE_DATA_DIR/shims/unwanted'"
+
 # What a config that does not parse declares is unknown, so nothing is removed.
 cp proj-a/mise.toml proj-a/mise.toml.bak
 printf '[tools\n' >proj-a/mise.toml

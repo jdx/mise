@@ -14,7 +14,8 @@ use crate::config::{
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path, is_generated_shell_shim};
 use crate::lock_file::LockFile;
 use crate::toolset::{
-    ToolRequest, ToolRequestSet, ToolSource, ToolVersion, ToolVersionList, Toolset,
+    ToolRequest, ToolRequestSet, ToolSource, ToolVersion, ToolVersionList, ToolVersionOptions,
+    Toolset,
 };
 use crate::{backend, dirs, env, fake_asdf, file};
 use color_eyre::eyre::{Result, bail, eyre};
@@ -2572,12 +2573,15 @@ fn existing_lazy_shims(
     }
     for name in list_shims_in(shims_dir)? {
         let key = shim_name_key(&name);
+        let path = shims_dir.join(&name);
         if wanted.as_ref().is_none_or(|wanted| wanted.contains(&key))
             // The directory can be shared with files that are not mise's.
-            && is_mise_shim(&shims_dir.join(&name), mise_bin).unwrap_or(false)
+            && is_mise_shim(&path, mise_bin).unwrap_or(false)
+            // `plugin_launchers` decides on these.
+            && !is_plugin_launcher(&path)
         {
             // The shim may be from another Windows shim mode, which names it differently.
-            kept.extend(platform_shim_names(mise_bin, &key));
+            kept.extend(shim_file_names(mise_bin, &key));
         }
     }
     Ok(kept)
@@ -2586,11 +2590,21 @@ fn existing_lazy_shims(
 /// The commands of the lazy tools written in a config that this process does not trust or
 /// cannot resolve, or `None` when the text does not tell. Nothing in it is rendered or run.
 fn written_lazy_bins(path: &Path) -> Option<BTreeSet<String>> {
-    let text = fs::read_to_string(path).ok()?;
-    lazy_bins_in_toml(&text).or_else(|| {
-        // Formats such as `.tool-versions` cannot declare a lazy tool.
-        (path.extension().is_none_or(|ext| ext != "toml")).then(BTreeSet::new)
-    })
+    // This format cannot declare a lazy tool. Any other name can be a mise.toml: another
+    // process may have chosen it with `MISE_OVERRIDE_CONFIG_FILENAMES`.
+    if path.file_name().is_some_and(|name| {
+        name == ".tool-versions" || name == env::MISE_DEFAULT_TOOL_VERSIONS_FILENAME.as_str()
+    }) {
+        return Some(BTreeSet::new());
+    }
+    // Paranoid mode does not look into a config that is not trusted.
+    if Settings::get().paranoid.config()
+        && !crate::config::is_global_config(path)
+        && !crate::config::config_file::is_path_trusted(path)
+    {
+        return None;
+    }
+    lazy_bins_in_toml(&file::read_config_to_string(path).ok()?)
 }
 
 fn lazy_bins_in_toml(text: &str) -> Option<BTreeSet<String>> {
@@ -2599,44 +2613,42 @@ fn lazy_bins_in_toml(text: &str) -> Option<BTreeSet<String>> {
     if config.contains_key("include") {
         return None;
     }
+    let is_template = |text: &String| text.contains("{{") || text.contains("{%");
     let mut bins = BTreeSet::new();
-    let Some(tools) = config.get("tools").and_then(|tools| tools.as_table()) else {
+    let Some(tools) = config.get("tools") else {
         return Some(bins);
     };
-    for (tool, value) in tools {
+    for (tool, value) in tools.as_table()? {
         let entries = match value {
             toml::Value::Array(entries) => entries.as_slice(),
             entry => std::slice::from_ref(entry),
         };
         for entry in entries.iter().filter_map(|entry| entry.as_table()) {
-            if entry.get("lazy").and_then(|lazy| lazy.as_bool()) != Some(true) {
+            let mut options = ToolVersionOptions::default();
+            for key in ["lazy", "lazy_bins", "os"] {
+                if let Some(value) = entry.get(key) {
+                    options.insert_option(key.to_string(), value.clone()).ok()?;
+                }
+            }
+            let ba = BackendArg::from(tool.as_str());
+            let on_this_os = ba.is_os_supported()
+                && options.os.as_ref().is_none_or(|os| {
+                    os.iter()
+                        .any(|os| is_template(os) || crate::platform::os_selector_matches(os))
+                });
+            if options.lazy != Some(true) || !on_this_os {
                 continue;
             }
-            match entry.get("lazy_bins") {
-                Some(toml::Value::String(bin)) => {
-                    bins.insert(bin.clone());
-                }
-                Some(toml::Value::Array(names)) => {
-                    bins.extend(
-                        names
-                            .iter()
-                            .filter_map(|bin| bin.as_str())
-                            .map(String::from),
-                    );
-                }
-                _ => {
-                    if let Some(tool) = BackendArg::from(tool.as_str()).registry_tool() {
-                        bins.extend(tool.bins.iter().map(|bin| bin.to_string()));
-                    }
-                }
+            // As in `ToolRequest::lazy_bins`, an empty list means the registry's.
+            if !options.lazy_bins.is_empty() {
+                bins.extend(options.lazy_bins.clone());
+            } else if let Some(tool) = ba.registry_tool() {
+                bins.extend(tool.bins.iter().map(|bin| bin.to_string()));
             }
         }
     }
     // A templated name is only known to the config's own project.
-    let templated = bins
-        .iter()
-        .any(|bin| bin.contains("{{") || bin.contains("{%"));
-    (!templated).then_some(bins)
+    (!bins.iter().any(is_template)).then_some(bins)
 }
 
 async fn get_desired_shims(
@@ -2897,7 +2909,18 @@ pub(crate) fn shim_name_excluded(excluded: &BTreeSet<String>, name: &str) -> boo
     excluded.iter().any(|e| shim_name_key(e) == key)
 }
 
-fn platform_shim_names(_mise_bin: &Path, bin: &str) -> Vec<String> {
+fn platform_shim_names(mise_bin: &Path, bin: &str) -> Vec<String> {
+    if cfg!(windows) {
+        let stem = Path::new(bin).with_extension("");
+        shim_file_names(mise_bin, &stem.to_string_lossy())
+    } else {
+        shim_file_names(mise_bin, bin)
+    }
+}
+
+/// The files of the shim called `name`, which has no executable suffix. A dot in it is part
+/// of the name.
+fn shim_file_names(_mise_bin: &Path, name: &str) -> Vec<String> {
     if cfg!(windows) {
         #[cfg(windows)]
         let shim_mode = effective_shim_mode(_mise_bin);
@@ -2906,19 +2929,16 @@ fn platform_shim_names(_mise_bin: &Path, bin: &str) -> Vec<String> {
         // Windows resolves ASCII case variants to the same file. Match lazy
         // declarations (JQ.EXE) to installed tool names (jq.exe) before diffing,
         // so installing through a hardlink never replaces the executing shim.
-        let p = PathBuf::from(bin.to_ascii_lowercase());
+        let name = name.to_ascii_lowercase();
         // Loading settings rejects any other mode, and add_shim errors on one.
         match shim_mode.as_ref() {
-            "file" => vec![
-                p.with_extension("").to_string_lossy().to_string(),
-                p.with_extension("cmd").to_string_lossy().to_string(),
-            ],
-            _ => vec![p.with_extension("exe").to_string_lossy().to_string()],
+            "file" => vec![name.clone(), format!("{name}.cmd")],
+            _ => vec![format!("{name}.exe")],
         }
     } else if cfg!(macos) {
-        vec![bin.to_lowercase()]
+        vec![name.to_lowercase()]
     } else {
-        vec![bin.to_string()]
+        vec![name.to_string()]
     }
 }
 
@@ -3722,20 +3742,52 @@ mod tests {
                 a = { version = "{{ vars.v }}", lazy = true, lazy_bins = ["a1", "a2"] }
                 b = [{ version = "1", lazy = true, lazy_bins = "b" }, "2"]
                 c = { version = "1", lazy = false, lazy_bins = ["c"] }
-                tiny = { version = "1", lazy = true }
+                tiny = { version = "1", lazy = true, lazy_bins = [] }
+                e = { version = "1", lazy = true, lazy_bins = ["e"], os = ["plan9"] }
+                f = { version = "1", lazy = true, lazy_bins = ["f"], os = ["{{ x }}"] }
                 d = "1"
                 "#
             )
             .unwrap(),
-            ["a1", "a2", "b", "rtx-tiny"]
+            ["a1", "a2", "b", "f", "rtx-tiny"]
         );
         assert_eq!(bins("[env]\nA = '1'\n"), Some(vec![]));
         for unknown in [
             "[tools\n",
             "include = ['x']\n",
             "[tools]\na = { version = '1', lazy = true, lazy_bins = ['{{ x }}'] }\n",
+            "[tools]\na = { version = '1', lazy = '{{ x }}', lazy_bins = ['a'] }\n",
+            "[tools]\na = { version = '1', lazy = true, lazy_bins = 7 }\n",
         ] {
             assert_eq!(bins(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn written_lazy_bins_go_by_content_except_for_tool_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let conf = write("project.conf", "include = ['x']\n");
+        assert_eq!(written_lazy_bins(&conf), None);
+        let versions = write(".tool-versions", "dummy 1.0.0\n");
+        assert_eq!(written_lazy_bins(&versions), Some(BTreeSet::new()));
+        // Not a regular file.
+        assert_eq!(written_lazy_bins(dir.path()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_shim_keeps_the_dots_in_its_name() {
+        let mise_bin = Path::new("mise.exe");
+        for file in shim_file_names(mise_bin, "tool.part") {
+            assert_eq!(shim_name_key(&file), "tool.part");
+        }
+        for file in platform_shim_names(mise_bin, "Python3.12") {
+            assert_eq!(shim_name_key(&file), "python3");
         }
     }
 
