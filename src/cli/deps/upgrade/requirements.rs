@@ -112,6 +112,8 @@ enum Line {
         text: Range<usize>,
         specifier: Range<usize>,
         has_marker: bool,
+        /// The options of pip's for only this one, such as settings for its build.
+        options: String,
     },
     Include {
         file: String,
@@ -229,10 +231,11 @@ fn parse_line(line: &str, at: usize) -> (Option<Line>, bool) {
         return (Some(parsed), false);
     }
     // Options of the one requirement follow it.
-    let options = [" --", "\t--"].iter().filter_map(|start| line.find(start));
+    let options = [" -", "\t-"].iter().filter_map(|start| line.find(start));
     let options = options.min().unwrap_or(line.len());
-    let has_hash = line[options..].contains("--hash");
-    let requirement = line[..options].trim_end();
+    let (requirement, options) = line.split_at(options);
+    let has_hash = options.contains("--hash");
+    let requirement = requirement.trim_end();
     let start = requirement.len() - requirement.trim_start().len();
     let requirement = requirement.trim_start();
     let parsed = match Requirement::parse(requirement) {
@@ -241,6 +244,7 @@ fn parse_line(line: &str, at: usize) -> (Option<Line>, bool) {
             text: at + start..at + start + requirement.len(),
             specifier: at + start + parsed.specifier.start..at + start + parsed.specifier.end,
             has_marker: parsed.has_marker,
+            options: options.trim().to_string(),
         },
         _ => Line::Local(requirement.into()),
     };
@@ -1397,6 +1401,7 @@ impl Copy<'_> {
                     name,
                     text,
                     specifier,
+                    options,
                     ..
                 } => {
                     let mut line = file.text[text.clone()].to_string();
@@ -1412,7 +1417,9 @@ impl Copy<'_> {
                         line.replace_range(range, &version);
                     }
                     // It can go on after a backslash.
-                    line.replace("\\\r\n", " ").replace("\\\n", " ")
+                    let line = line.replace("\\\r\n", " ").replace("\\\n", " ");
+                    // The build can go by them when it says what the package needs.
+                    format!("{line} {options}").trim_end().to_string()
                 }
             };
             // An option counts wherever it is, and a constraint file takes fewer.
@@ -1580,6 +1587,14 @@ mod tests {
         assert_eq!(file.pins().keys().join(" "), "django last requests");
         assert!(file.has_hashes);
         assert!(File::parse("a==1\t--hash=sha256:00\n".into()).has_hashes);
+        let settings = "a==1 ; python_version > '3' -C x=y \\\n  --config-settings=\"z=1\" # why\n";
+        let settings = File::parse(settings.into());
+        let [Line::Requirement { options, .. }] = &settings.lines[..] else {
+            panic!("{settings:?}");
+        };
+        let words = options.split_whitespace().join(" ");
+        assert_eq!(words, "-C x=y --config-settings=\"z=1\"");
+        assert_eq!(settings.pins()["a"], ["1"]);
         let others = file.lines.iter();
         let others = others.filter(|line| !matches!(line, Line::Requirement { .. }));
         let include = |file: &str, is_constraint| Line::Include {
@@ -1803,7 +1818,7 @@ mod tests {
             &root,
             &[
                 ("pyproject.toml", "[project]\nname = 'app'\n"),
-                ("requirements/base.txt", "a==1.0\nb>=2\n-f wheels\n-e .\n"),
+                ("requirements/base.txt", "a==1.0 --config-settings=x=y\nb>=2\n-f wheels\n-e .\n"),
                 (
                     "requirements/dev.txt",
                     "-r base.txt\n-c ../limits.txt\nc==1.0\n",
@@ -1847,7 +1862,10 @@ mod tests {
         let wheels = root.join("requirements").join("wheels");
         assert_eq!(
             copy.requirements,
-            format!("a>=1.0\nb>=2\n--find-links={}\nc==1.5\n", wheels.display())
+            format!(
+                "a>=1.0 --config-settings=x=y\nb>=2\n--find-links={}\nc==1.5\n",
+                wheels.display()
+            )
         );
         let app = url::Url::from_file_path(&root).unwrap();
         assert_eq!(copy.constraints, format!("app @ {app}\na>=1.0\nd==1.0\n"));

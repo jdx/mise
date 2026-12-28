@@ -239,3 +239,11 @@ django==5.2 ; python_version >= "3.12"
 TXT
 assert_contains "mise deps upgrade pip --package django 2>&1" "leaving django as it is: it has several requirements"
 assert_contains "mise deps upgrade pip 2>&1" "it has several requirements for different environments"
+
+# Settings for the build of one package go to pip with it, and stay in the file.
+mkdir "$HOME/settings"
+cd "$HOME/settings" || exit 1
+printf '%s\n' "--index-url $AUTH" "django==4.2 --config-settings=a=b" "internal==1.0 -C a=b" >requirements.txt
+mise deps upgrade pip
+assert "tail -2 requirements.txt" "django==6.1.2 --config-settings=a=b
+internal==2.0 -C a=b"
