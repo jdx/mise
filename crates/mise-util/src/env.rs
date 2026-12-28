@@ -1077,6 +1077,24 @@ pub fn reset_env_cache_key() {
     remove_var("__MISE_ENV_CACHE_KEY");
 }
 
+/// Where programs from nixpkgs look for certificates first.
+pub const NIX_SSL_CERT_FILE: &str = "NIX_SSL_CERT_FILE";
+/// Its value from mise on a Mac without Nix: the file that macOS shows as
+/// `/etc/ssl/cert.pem`. People write it that way. jdix uses this spelling too, so each knows
+/// the other's value when nested.
+pub const MACOS_CERTIFICATES: &str = "/private/etc/ssl/cert.pem";
+/// With one of these, the user or the project chose certificates. OpenSSL uses
+/// [NIX_SSL_CERT_FILE] before the first and in addition to the second.
+pub const CERTIFICATES_CHOSEN_BY: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+/// Whether mise's own certificates would win over chosen ones in the environment `get`.
+pub fn overrules_certificates(get: impl Fn(&str) -> Option<OsString>) -> bool {
+    get(NIX_SSL_CERT_FILE).is_some_and(|value| value == MACOS_CERTIFICATES)
+        && CERTIFICATES_CHOSEN_BY
+            .iter()
+            .any(|name| get(name).is_some())
+}
+
 /// Safe wrapper around std::env::vars() that handles invalid UTF-8 gracefully.
 /// This function uses vars_os() and converts OsString to String, skipping any
 /// environment variables that contain invalid UTF-8 sequences.
@@ -2877,5 +2895,23 @@ mod tests {
             uv_data_dir(true, xdg, None, home),
             home.join("AppData").join("Roaming").join("uv")
         );
+    }
+
+    #[test]
+    fn mises_certificates_do_not_overrule_chosen_ones() {
+        let overrules = |vars: &[(&str, &str)]| {
+            overrules_certificates(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+        };
+        let ours = (NIX_SSL_CERT_FILE, MACOS_CERTIFICATES);
+        assert!(!overrules(&[ours]));
+        assert!(overrules(&[ours, ("SSL_CERT_FILE", "/own.pem")]));
+        assert!(overrules(&[ours, ("SSL_CERT_DIR", "/own")]));
+        // The user's own value stays.
+        let own = (NIX_SSL_CERT_FILE, "/own.pem");
+        assert!(!overrules(&[own, ("SSL_CERT_FILE", "/other.pem")]));
     }
 }

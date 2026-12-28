@@ -2310,7 +2310,7 @@ impl<'a> CmdLineRunner<'a> {
         V: AsRef<OsStr>,
     {
         self.cmd.envs(vars);
-        self
+        self.respect_certificates()
     }
 
     pub fn env_values<I, K>(mut self, vars: I) -> Self
@@ -2323,6 +2323,28 @@ impl<'a> CmdLineRunner<'a> {
                 Some(value) => self.cmd.env(key, value),
                 None => self.cmd.env_remove(key),
             };
+        }
+        self
+    }
+
+    /// Keeps the command from inheriting the certificates that mise chose for an activated
+    /// shell where the user or the project chose others: an environment that is laid over
+    /// mise's own cannot say that a variable has to go.
+    fn respect_certificates(mut self) -> Self {
+        if !cfg!(target_os = "macos") || !self.inherit_env {
+            return self;
+        }
+        let set = self.cmd.as_std().get_envs().collect::<HashMap<_, _>>();
+        // Set for this command: decided with everything that the command gets.
+        if set.contains_key(OsStr::new(env::NIX_SSL_CERT_FILE)) {
+            return self;
+        }
+        let overruled = env::overrules_certificates(|name| match set.get(OsStr::new(name)) {
+            Some(value) => value.map(OsStr::to_owned),
+            None => env::var_os(name),
+        });
+        if overruled {
+            self.cmd.env_remove(env::NIX_SSL_CERT_FILE);
         }
         self
     }

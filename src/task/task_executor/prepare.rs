@@ -355,6 +355,8 @@ impl TaskExecutor {
             layer.mark(&mut env, &mut env_remove);
             pristine = std::borrow::Cow::Owned(layer.over(&pristine)?);
         }
+        let mut certificates = toolset.certificates(config);
+        certificates.decide(&mut env, &mut env_remove);
         let env_for_diff = self.env_for_nested_mise_diff(&env, &nested_mise_diff_exclude_keys);
         if let Ok(serialized) = EnvDiff::from_final_env(&pristine, &env_for_diff).serialize() {
             env.insert("__MISE_DIFF".into(), serialized);
@@ -385,6 +387,7 @@ impl TaskExecutor {
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
+            certificates,
         })
     }
 

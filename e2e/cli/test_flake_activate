@@ -122,6 +122,117 @@ is "$PATH" "$before"
 SH
 in_shells
 
+# Programs from nixpkgs find the certificates of macOS, unless the user or the
+# project chooses others. mise exec and mise run record trust, which the checks
+# further down must not find.
+if [[ $MISE_PLATFORM == macos-* && ! -e /etc/ssl/certs/ca-certificates.crt && ! -e /nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt ]]; then
+  cat >steps.sh <<'SH'
+unset SSL_CERT_FILE NIX_SSL_CERT_FILE
+certs() { is "${NIX_SSL_CERT_FILE-none}" "$1"; is "${SSL_CERT_FILE-none}" "$2"; }
+cd ../outside; prompt; certs none none
+cd "$project"; prompt; certs /private/etc/ssl/cert.pem none
+export SSL_CERT_FILE=/own.pem; prompt; certs none /own.pem
+unset SSL_CERT_FILE; prompt; certs /private/etc/ssl/cert.pem none
+export SSL_CERT_DIR=/own; prompt; certs none none
+unset SSL_CERT_DIR; prompt; certs /private/etc/ssl/cert.pem none
+is "$(MISE_STATE_DIR=$PWD/../certs-state mise exec -- printenv NIX_SSL_CERT_FILE)" /private/etc/ssl/cert.pem
+is "$(SSL_CERT_FILE=/own.pem MISE_STATE_DIR=$PWD/../certs-state mise exec -- sh -c 'echo ${NIX_SSL_CERT_FILE-none}')" none
+export NIX_SSL_CERT_FILE=/own.pem; prompt; certs /own.pem none
+cd ../outside; prompt; certs /own.pem none
+unset NIX_SSL_CERT_FILE; prompt; certs none none
+SH
+  in_shells
+  cat >steps.sh <<'SH'
+unset SSL_CERT_FILE NIX_SSL_CERT_FILE
+export MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q=
+certs() { MISE_STATE_DIR=$PWD/../certs-state mise exec -- sh -c 'echo ${NIX_SSL_CERT_FILE-none}'; }
+for _ in 1 2; do is "$(SSL_CERT_FILE=/own.pem certs)" none; done
+for _ in 1 2; do is "$(certs)" /private/etc/ssl/cert.pem; done
+is "$(SSL_CERT_FILE=/own.pem certs)" none
+SH
+  in_shells
+  cp mise.toml ../plain.toml
+  echo 'NIX_SSL_CERT_FILE = false' >>mise.toml
+  assert_not_contains "mise env -s bash" "NIX_SSL_CERT_FILE=/"
+  cp ../plain.toml mise.toml
+  echo 'SSL_CERT_FILE = "/own.pem"' >>mise.toml
+  assert_not_contains "mise env -s bash" "NIX_SSL_CERT_FILE"
+  cp ../plain.toml mise.toml
+  cat >>mise.toml <<'TOML'
+[secrets.fnox]
+[tasks]
+plain = "./certs.sh"
+own = { run = "./certs.sh", env.SSL_CERT_FILE = "/own.pem" }
+secret = { run = "./certs.sh", env.SSL_CERT_FILE = "{{ secrets.DEPLOY_KEY }}" }
+unset = { run = "./certs.sh", env.SSL_CERT_FILE = false }
+default = { run = "./certs.sh", env.NIX_SSL_CERT_FILE = { default = "/default.pem" } }
+nested = { run = "mise run own" }
+denied = { run = "./certs.sh", deny_env = true }
+TOML
+  mkdir ../fnox
+  sed "s|^SECRETS = {|&'NIX_SSL_CERT_FILE': {'env': 'exec', 'value': '/secret.pem'},|" "$TEST_ROOT/helpers/scripts/fnox_stub.py" >../fnox/fnox
+  printf '#!/bin/sh\necho "certs ${NIX_SSL_CERT_FILE-none} ${SSL_CERT_FILE-none}"\n' >certs.sh
+  cat >../fnox/cargo <<EOF
+$(cat certs.sh) >"$PWD/../cargo.log"
+while [ "\$1" != --root ]; do shift; done
+/bin/mkdir -p "\$2/bin"
+EOF
+  chmod +x ../fnox/fnox ../fnox/cargo certs.sh
+  cp mise.toml ../tasks.toml
+  cat >steps.sh <<'SH'
+export PATH="$project/../fnox:$PATH" MISE_STATE_DIR="$project/../certs-state"
+unset SSL_CERT_FILE NIX_SSL_CERT_FILE
+task() { mise run "$@" 2>/dev/null | grep -o 'certs .*'; }
+for _ in plain activated; do
+  is "$(task plain)" "certs /private/etc/ssl/cert.pem none"
+  is "$(task own)" "certs none /own.pem"
+  is "$(task secret)" "certs none [redacted]"
+  is "$(SSL_CERT_FILE=/caller.pem task plain)" "certs none /caller.pem"
+  is "$(SSL_CERT_FILE=/caller.pem task unset)" "certs /private/etc/ssl/cert.pem none"
+  is "$(task default)" "certs /default.pem none"
+  is "$(task nested)" "certs none /own.pem"
+  is "$(task denied)" "certs none none"
+  is "$(env -u __MISE_DIFF NIX_SSL_CERT_FILE=/private/etc/ssl/cert.pem mise run denied 2>/dev/null | grep -o 'certs .*')" "certs none none"
+  is "$(SSL_CERT_FILE=/own.pem mise exec -- ./certs.sh)" "certs none /own.pem"
+  # As in a shell of jdix, which uses the same value.
+  is "$(env -u __MISE_DIFF NIX_SSL_CERT_FILE=/private/etc/ssl/cert.pem SSL_CERT_FILE=/own.pem mise exec -- ./certs.sh)" "certs none /own.pem"
+  is "$(env -u __MISE_DIFF NIX_SSL_CERT_FILE=/private/etc/ssl/cert.pem mise exec --deny-env -- /bin/sh -c 'echo ${NIX_SSL_CERT_FILE-none}')" none
+  # mise's value is no collision with a secret.
+  mise exec --secrets NIX_SSL_CERT_FILE -- /bin/sh -c '[ "$NIX_SSL_CERT_FILE" = /secret.pem ]'
+  # An install command inherits mise's environment.
+  rm -f ../cargo.log
+  SSL_CERT_FILE=/own.pem MISE_CARGO_BINSTALL=0 mise install --force cargo:certs-test@1.0.0 >/dev/null 2>&1
+  is "$(cat ../cargo.log)" "certs none /own.pem"
+  prompt
+  is "$NIX_SSL_CERT_FILE" /private/etc/ssl/cert.pem
+done
+SH
+  in_shells
+  # The usual spelling from the project is the project's choice.
+  sed 's|^\[env\]$|&\nNIX_SSL_CERT_FILE = "/etc/ssl/cert.pem"|' ../tasks.toml >mise.toml
+  assert_contains "MISE_STATE_DIR=$PWD/../certs-state mise run own" "certs /etc/ssl/cert.pem /own.pem"
+  # So is mise's own spelling, from the project or from a task,
+  sed 's|^\[env\]$|&\nNIX_SSL_CERT_FILE = "/private/etc/ssl/cert.pem"|' ../tasks.toml >mise.toml
+  cat >steps.sh <<'SH'
+export PATH="$project/../fnox:$PATH" MISE_STATE_DIR="$project/../certs-state"
+unset SSL_CERT_FILE NIX_SSL_CERT_FILE
+task() { mise run "$@" 2>/dev/null | grep -o 'certs .*'; }
+for _ in plain activated; do
+  is "$(task own)" "certs /private/etc/ssl/cert.pem /own.pem"
+  is "$(task secret)" "certs /private/etc/ssl/cert.pem [redacted]"
+  prompt
+done
+SH
+  in_shells
+  sed 's|env.SSL_CERT_FILE = "|env.NIX_SSL_CERT_FILE = "/private/etc/ssl/cert.pem", &|' ../tasks.toml >mise.toml
+  in_shells
+  # and without a flake or a tool from nixpkgs.
+  printf '[env]\nNIX_SSL_CERT_FILE = "/private/etc/ssl/cert.pem"\n' >mise.toml
+  assert "MISE_STATE_DIR=$PWD/../certs-state mise exec -- ./certs.sh" "certs /private/etc/ssl/cert.pem none"
+  rm certs.sh
+  cp ../plain.toml mise.toml
+fi
+
 if command -v fish >/dev/null; then
   cat >steps.fish <<'FISH'
 set -e PAGER
