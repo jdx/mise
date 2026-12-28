@@ -1939,7 +1939,7 @@ pub async fn generate(
         &aube_config,
         &mut candidate,
         &aube_tools,
-        Some(report.as_ref()),
+        report_targets.then_some(report.as_ref()),
         false,
     ))
     .await?;
