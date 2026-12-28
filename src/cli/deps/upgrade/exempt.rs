@@ -192,13 +192,20 @@ impl ProjectLock {
     }
 
     /// The packages with a version in uv.lock that is neither old enough, nor a
-    /// fix, nor was there `before`.
+    /// fix, nor was there `before`. An advisory is about the release on PyPI, so one
+    /// from another index is not known to have the fix.
     fn too_young(&self, before: &str, after: &str, cutoff: Timestamp) -> Result<BTreeSet<String>> {
         let before = all_packages(&self.lockfile, before)?;
+        let public = public_packages(&self.lockfile, after)?;
+        let is_fix = |(name, version): &(String, String)| {
+            let mut public = public.iter();
+            self.is_fix(name, version)
+                && public.any(|(n, v, source)| (n, v) == (name, version) && *source == Source::PyPi)
+        };
         let young = uv_dates(after)?
             .into_iter()
             .filter(|(package, (first, _))| {
-                *first > cutoff && !before.contains(package) && !self.is_fix(&package.0, &package.1)
+                *first > cutoff && !before.contains(package) && !is_fix(package)
             });
         Ok(young.map(|((name, _), _)| name).collect())
     }
@@ -604,6 +611,17 @@ mod tests {
             "" => Ok(before.clone()),
             args if args.contains("==") => bail!("no solution"),
             _ => Ok(other.clone()),
+        });
+        assert_eq!(runs, [until, &pinned, ""]);
+        assert_eq!(read(), before);
+
+        // Another index has the version, which need not be the release with the fix.
+        let elsewhere = fixed.replace("https://pypi.org/simple", "https://example.com/simple");
+        let runs = run(&lock, &before, fixes(), |args| {
+            Ok(match args {
+                "" => before.clone(),
+                _ => elsewhere.clone(),
+            })
         });
         assert_eq!(runs, [until, &pinned, ""]);
         assert_eq!(read(), before);
