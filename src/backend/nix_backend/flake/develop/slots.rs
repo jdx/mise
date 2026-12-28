@@ -125,7 +125,7 @@ fn unsupported(err: &BuildError) -> bool {
 /// Use a slot with these inputs, or fill a free one. `fill` provides them and
 /// returns what the command needs. A populated slot that fails verification is
 /// filled again. Where no slot can be verified, such as in a terminal whose
-/// files macOS labels, each call fills one.
+/// files macOS labels, each call fills another one.
 pub(super) fn acquire<T>(
     root: &Path,
     identity: &str,
@@ -157,13 +157,12 @@ pub(super) fn acquire<T>(
                     trim(&dir, n);
                     return Ok((slot.hold(lock), value));
                 }
-                // Nobody can tell whether they changed. Open terminals can use
-                // the ones that a record names, so those stay.
+                // Nobody can tell whether they changed. Not `stale`: open
+                // terminals can use them without a lock, also for a while after
+                // a record named another slot. So they wait their turn, which
+                // for recorded ones only comes when all [MAX] slots are taken.
                 Err(err) if unsupported(&err) => {
                     debug!("not using flake shell inputs {n:02} again: {err}");
-                    if !kept(&dir).contains(&n) {
-                        stale = Some(n);
-                    }
                 }
                 // An interrupted fill, or inputs that changed on disk.
                 Err(BuildError::Io(err)) => {
@@ -439,14 +438,21 @@ mod tests {
         assert_eq!(calls[1..], new);
         assert_ne!(first.inputs(), second.inputs());
         assert!(first.inputs().join("closure").is_file());
-        // An idle one is filled again.
+        // An idle one too: a terminal may use it until its next prompt, also if
+        // the record that named it has another by now.
         let idle = second.inputs().to_owned();
         drop(second);
         let (third, calls) = open()?;
         assert_eq!(calls[calls.len() - 2..], new);
-        assert_eq!(third.inputs(), idle);
+        assert_ne!(third.inputs(), idle);
+        assert!(idle.join("closure").is_file());
+        // It is filled again after the others.
+        let (fourth, _) = open()?;
+        assert_ne!(fourth.inputs(), idle);
+        let (fifth, _) = open()?;
+        assert_eq!(fifth.inputs(), idle);
         // Any other error still counts.
-        drop((first, third));
+        drop((first, third, fourth, fifth));
         let failed = acquire(root.path(), "b", |_, _| -> Result<(), _> {
             Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
         });
