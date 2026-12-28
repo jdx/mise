@@ -712,8 +712,11 @@ A submodule with `update = none` stays where it is, and so does one whose
 
 With a release age, mise takes the newest commit the branch had by then, or the
 newest tag, going by the dates in the commits and annotated tags. Whoever makes
-a commit sets its date, so this delays an update but does not prove its age. A
-submodule never moves to an older commit.
+a commit sets its date, so this delays an update but does not prove its age.
+
+A submodule never goes back along its branch. If the remote's branch was rewound
+to an older commit, the submodule stays where it is, with a warning. If the branch
+was rewritten, the submodule goes to its new commits.
 
 `--package`, `--exclude-package` and `--age-exclude` take the submodule's name,
 the one in `[submodule "test/bats"]`.

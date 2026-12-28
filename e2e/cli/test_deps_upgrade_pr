@@ -512,7 +512,14 @@ cd "$HOME" || exit 1
 git init -q -b main dep
 git -C dep config user.email test@example.com
 git -C dep config user.name Test
-git -C dep commit -q --allow-empty -m one
+# It has a submodule of its own, which moves with it.
+git init -q -b main inner
+git -C inner -c user.email=test@example.com -c user.name=Test commit -q --allow-empty -m one
+git config --file dep/.gitmodules submodule.inner.path inner
+git config --file dep/.gitmodules submodule.inner.url https://git.example/inner
+git -C dep add .gitmodules
+git -C dep update-index --add --cacheinfo "160000,$(git -C inner rev-parse HEAD),inner"
+git -C dep commit -qm one
 old=$(git -C dep rev-parse HEAD)
 git clone -q "$REMOTE" submodules
 cd submodules || exit 1
@@ -520,6 +527,7 @@ git config user.email test@example.com
 git config user.name Test
 git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
 git config --global "url.file://$HOME/dep.insteadOf" https://git.example/dep
+git config --global "url.file://$HOME/inner.insteadOf" https://git.example/inner
 export GIT_ALLOW_PROTOCOL=file:http
 for name in here absent; do
   git config --file .gitmodules submodule.$name.path $name
@@ -533,15 +541,21 @@ cat >>mise.toml <<'TOML'
 run = """
 test "$(git -C here rev-parse HEAD)" = "$(git ls-files --stage here | cut -d' ' -f2)"
 test "$(git -C here log -1 --format=%s)" = two
+test "$(git -C here/inner log -1 --format=%s)" = two
 echo leftover >here/leftover
+echo leftover >here/inner/leftover
 """
 TOML
 git add mise.toml .gitmodules
 git commit -qm "add submodules"
 git push -q "$REMOTE" HEAD:main
-git submodule --quiet update --init here
+git submodule --quiet update --init --recursive here
 git -C here switch -q main
-git -C "$HOME/dep" commit -q --allow-empty -m two
+git -C here/inner switch -q main
+inner=$(git -C here/inner rev-parse HEAD)
+git -C "$HOME/inner" -c user.email=test@example.com -c user.name=Test commit -q --allow-empty -m two
+git -C "$HOME/dep" update-index --cacheinfo "160000,$(git -C "$HOME/inner" rev-parse HEAD),inner"
+git -C "$HOME/dep" commit -qm two
 new=$(git -C "$HOME/dep" rev-parse HEAD)
 mise trust -q
 assert_contains "mise deps upgrade git-submodule --pr --pr-verify same-commit 2>&1" "without these submodules, which are not checked out: absent"
@@ -552,6 +566,8 @@ assert_contains "grep '\"POST\"' $API_LOG | tail -1" "| absent | ${old:0:7} | ${
 assert_empty "git status --porcelain --ignore-submodules=none"
 assert "git -C here rev-parse HEAD" "$old"
 assert "git -C here branch --show-current" "main"
+assert "git -C here/inner rev-parse HEAD" "$inner"
+assert "git -C here/inner branch --show-current" "main"
 assert_fail "test -e absent/.git"
 
 # Once the base has the commits, the pull request closes.

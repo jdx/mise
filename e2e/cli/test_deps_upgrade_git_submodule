@@ -134,6 +134,34 @@ printf '\n[deps.git-submodule.upgrade]\nfiles = ["mise.toml"]\nrun = "true"\n' >
 assert_contains "mise upgrade --pr --dry-run --group tools 2>&1" "cannot override the built-in git-submodule"
 git checkout -q mise.toml
 
+# A branch that was rewound does not take the submodule back with it. One that
+# was written anew does.
+git config --file .gitmodules submodule.lib/branch.branch other
+git -C "$remotes/branch" branch other main~2
+assert_contains "$upgrade --package lib/branch --dry-run 2>&1" "went back to an older commit"
+assert "$upgrade --package lib/branch --dry-run --json" "[]"
+git -C "$remotes/branch" switch -q other
+commit branch anew 2026-04-01T00:00:00Z
+assert "$(show --package lib/branch)" "lib/branch $(at branch other) false false"
+git -C "$remotes/branch" switch -q main
+git checkout -q .gitmodules
+
+# When one submodule cannot be moved, the others go back, and nothing that
+# someone changed is lost.
+echo text >"$remotes/followed/file"
+git -C "$remotes/followed" add file
+commit followed file 2026-04-01T00:00:00Z
+git submodule --quiet update --init lib/followed
+echo mine >lib/followed/file
+before="$(git -C lib/branch rev-parse HEAD)"
+git -C lib/branch switch -q -c mine
+assert_fail "$upgrade --package lib/branch --package followed"
+assert_empty "git diff --cached --name-only"
+assert "git -C lib/branch rev-parse HEAD" "$before"
+assert "git -C lib/branch branch --show-current" "mine"
+assert "cat lib/followed/file" "mine"
+rm lib/followed/file
+
 mkdir sub
 echo '[env]' >sub/mise.toml
 assert_fail_contains "mise --cd sub deps upgrade git-submodule" "needs"

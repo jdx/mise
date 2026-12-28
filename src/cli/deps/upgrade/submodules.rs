@@ -1,7 +1,7 @@
 //! Moves git submodules to newer commits. A submodule is a gitlink in the
 //! repository's tree, not a file, so a plan holds the commits to record
-//! rather than edits. The remote is only asked for its refs and, for a release
-//! age, for commits without their files: nothing a submodule contains is
+//! rather than edits. The remote is only asked for its refs and for commits
+//! without their files: nothing a submodule contains is
 //! read, and no hook of one runs.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -21,9 +21,11 @@ const MODULES: &str = ".gitmodules";
 /// otherwise. A repository chooses its submodules' addresses, so ones that
 /// read local files, run a command or skip authentication are left out.
 const PROTOCOLS: &str = "https:ssh";
-/// How many commits of a branch to fetch at first when looking for one that is
-/// old enough.
+/// How many commits of a branch to fetch at first when looking for the one a
+/// submodule is at.
 const DEPTH: usize = 100;
+/// What git takes for all of them.
+const MAX_DEPTH: usize = i32::MAX as usize;
 /// How many tags to fetch at once when looking for one that is old enough.
 const TAGS: usize = 20;
 
@@ -249,12 +251,14 @@ impl Module {
         if tip == &self.commit {
             return Ok(Found::Current);
         }
-        let commit = match cutoff {
-            None => tip.clone(),
-            Some(cutoff) => match older_commit(root, url, &branch, &self.commit, cutoff)? {
-                Some(commit) if commit != self.commit => commit,
-                _ => return Ok(Found::Wait),
-            },
+        let commit = match along(root, url, &branch, &self.commit, cutoff)? {
+            Step::To(commit) => commit,
+            Step::Wait => return Ok(Found::Wait),
+            Step::Ahead => {
+                let name = branch.trim_start_matches("refs/heads/");
+                warn!("{}: the remote's {name} went back to an older commit, so the submodule stays where it is", self.name);
+                return Ok(Found::Current);
+            }
         };
         self.check(&commit)?;
         Ok(Found::Move(Target {
@@ -303,7 +307,10 @@ fn modules(config: &str, links: &HashMap<&str, &str>) -> Vec<Module> {
         .into_iter()
         .filter_map(|(name, settings)| {
             let path = settings.get("path")?.trim_end_matches('/');
-            if settings.get("update") == Some(&"none") {
+            // Git has no such path in its index either.
+            let mut parts = Path::new(path).components();
+            let plain = parts.all(|part| matches!(part, std::path::Component::Normal(_)));
+            if settings.get("update") == Some(&"none") || !plain {
                 return None;
             }
             Some(Module {
@@ -462,53 +469,99 @@ fn is_before(date: &str, cutoff: Timestamp) -> bool {
         .is_ok_and(|date| date <= cutoff.as_second())
 }
 
-/// The newest commit `branch` was at by `cutoff`: only first parents, since a
-/// merged commit is older than its merge. None when that is `current` or
-/// older, so a submodule never goes back.
-fn older_commit(
+/// Where a submodule goes on its branch.
+enum Step {
+    To(String),
+    /// Nothing after its commit is old enough.
+    Wait,
+    /// The branch is at a commit from before the submodule's.
+    Ahead,
+}
+
+/// Follows `branch` from `current` to its newest commit, or with a `cutoff` to
+/// the newest one it had by then: only first parents, since a merged commit is
+/// older than its merge. The history says which way that goes, so a submodule
+/// never goes back.
+fn along(
     root: &Path,
     url: &str,
     branch: &str,
     current: &str,
-    cutoff: Timestamp,
-) -> Result<Option<String>> {
+    cutoff: Option<Timestamp>,
+) -> Result<Step> {
+    const TIP: &str = "refs/heads/tip";
+    const CURRENT: &str = "refs/heads/current";
     let scratch = Scratch::new(root, current)?;
+    let tip = format!("+{branch}:{TIP}");
+    let this = format!("+{current}:{CURRENT}");
     let mut depth = DEPTH;
-    let commits = loop {
-        let refs = [format!("+{branch}:refs/heads/tip")];
-        scratch.fetch(url, &[&format!("--depth={depth}")], refs)?;
-        let log = ["log", "--first-parent", "--format=%ct %H", "refs/heads/tip"];
-        let log = scratch.read(&log)?;
-        let commits = log
+    loop {
+        let args = [&*format!("--depth={depth}")];
+        // Most often `current` is not far down the branch. Only when it is not
+        // there is it asked for by its ID, which not every server allows.
+        let mut has_current = false;
+        if depth > DEPTH {
+            match scratch.fetch(url, &args, [tip.clone(), this.clone()]) {
+                Ok(()) => has_current = true,
+                Err(err) => debug!("fetching {current}: {err:#}"),
+            }
+        }
+        if !has_current {
+            scratch.fetch(url, &args, [tip.clone()])?;
+        }
+        let log = scratch.read(&["log", "--first-parent", "--format=%ct %H", TIP])?;
+        let target = log
             .lines()
             .filter_map(|line| line.split_once(' '))
-            .map(|(date, commit)| (is_before(date, cutoff), commit.to_owned()))
-            .collect_vec();
-        let complete = scratch.read(&["rev-parse", "--is-shallow-repository"])? == "false";
-        // `current` can be further down: go on until it, or a commit that is
-        // old enough, shows which way the update goes.
-        if complete
-            || commits
-                .iter()
-                .any(|(old, commit)| *old || commit == current)
+            .find(|(date, _)| cutoff.is_none_or(|cutoff| is_before(date, cutoff)));
+        if let Some((_, target)) = target
+            && target != current
+            && scratch.leads_to(current, target)?
         {
-            break commits;
+            return Ok(Step::To(target.to_owned()));
         }
-        depth *= 10;
-    };
-    for (old, commit) in &commits {
-        if commit == current {
-            return Ok(None);
+        if scratch.leads_to(current, TIP)? {
+            return Ok(Step::Wait);
         }
-        if *old {
-            // Without `current` above it, that is older or on another branch.
-            return match scratch.is_newer(url, current, commit)? {
-                true => Ok(None),
-                false => Ok(Some(commit.clone())),
-            };
+        if has_current && scratch.leads_to(TIP, CURRENT)? {
+            return Ok(Step::Ahead);
         }
+        if let Some((_, target)) = target
+            && has_current
+            && scratch.leads_to(target, CURRENT)?
+        {
+            return Ok(Step::Wait);
+        }
+        let shallow = scratch.read(&["rev-parse", "--is-shallow-repository"])? == "true";
+        if shallow && depth < MAX_DEPTH {
+            depth = (depth * 10).min(MAX_DEPTH);
+            continue;
+        }
+        // The first round can have all of the branch, and not `current`.
+        if depth == DEPTH {
+            depth = MAX_DEPTH;
+            continue;
+        }
+        if !has_current {
+            bail!(
+                "the remote's {} does not have the commit it is at, {}, and the remote does not send that, so mise cannot tell which is newer; move it with `git submodule update --remote`",
+                branch.trim_start_matches("refs/heads/"),
+                short(current)
+            );
+        }
+        // The branch was written anew, or the commit is from another one.
+        return Ok(match (target, cutoff) {
+            (Some((_, target)), None) => Step::To(target.to_owned()),
+            (Some((date, target)), Some(_)) => {
+                let now = scratch.read(&["log", "--no-walk", "--format=%ct", CURRENT])?;
+                match date.parse::<i64>()? >= now.parse::<i64>()? {
+                    true => Step::To(target.to_owned()),
+                    false => Step::Wait,
+                }
+            }
+            (None, _) => Step::Wait,
+        });
     }
-    Ok(None)
 }
 
 /// A repository of its own for commits that are only looked at. Files are left
@@ -578,27 +631,21 @@ impl Scratch {
         read(&mut cmd).map(drop)
     }
 
-    /// Whether `commit` is newer than `other`, which is here already.
-    fn is_newer(&self, url: &str, commit: &str, other: &str) -> Result<bool> {
-        let fetched = self.fetch(
-            url,
-            &["--depth=1"],
-            [format!("+{commit}:refs/heads/current")],
-        );
-        if let Err(err) = fetched {
-            debug!("fetching {commit}: {err:#}");
-            bail!(
-                "the remote does not have the commit it is at, {}, so mise cannot tell whether {} is newer; use --minimum-release-age 0s to move it anyway",
-                short(commit),
-                short(other)
-            );
+    /// Whether `commit` is `other` or in its history, as far as that is here.
+    fn leads_to(&self, commit: &str, other: &str) -> Result<bool> {
+        let mut cmd = self.cmd();
+        let here = output(cmd.args(["cat-file", "-e", &format!("{commit}^{{commit}}")]))?;
+        if !here.status.success() {
+            return Ok(false);
         }
-        let date = |commit: &str| -> Result<i64> {
-            // `git show` would need the files, which are not here.
-            let args = ["log", "--no-walk", "--format=%ct", commit];
-            Ok(self.read(&args)?.trim().parse()?)
-        };
-        Ok(date(commit)? >= date(other)?)
+        let mut cmd = self.cmd();
+        cmd.args(["merge-base", "--is-ancestor", commit, other]);
+        let output = output(&mut cmd)?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => text(&mut cmd, output).map(|_| false),
+        }
     }
 }
 
@@ -787,6 +834,9 @@ pub(super) fn apply(root: &Path, links: &Gitlinks) -> Result<()> {
         // The index goes back with the checkouts, so a second run starts over.
         let old = links.iter().map(|(path, (from, _))| (path, from));
         set_index(&mut git(root), old)?;
+        if let Err(back) = checkouts.move_back() {
+            warn!("{back:#}. Run `git submodule update` to put the submodules back");
+        }
         return Err(err);
     }
     let absent = checkouts.absent();
@@ -806,26 +856,73 @@ struct Checkout {
     path: String,
     /// The commit the plan started from.
     from: String,
-    /// The commit and branch it has checked out, if it is checked out.
-    head: Option<(String, Option<String>)>,
+    /// What it has checked out, if it is checked out.
+    head: Option<Head>,
+    /// The submodules in it that are checked out, by path from the
+    /// repository's root. They move with it.
+    nested: Vec<(PathBuf, Head)>,
+}
+
+/// The commit and branch a repository has checked out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Head {
+    commit: String,
+    branch: Option<String>,
+}
+
+impl Head {
+    /// None when the submodule in `dir` is not checked out.
+    fn read(dir: &Path) -> Result<Option<Self>> {
+        if !is_checked_out(dir) {
+            return Ok(None);
+        }
+        let branch = read(git(dir).args(["branch", "--show-current"]))?;
+        Ok(Some(Self {
+            commit: read(git(dir).args(["rev-parse", "--verify", "HEAD"]))?,
+            branch: Some(branch).filter(|branch| !branch.is_empty()),
+        }))
+    }
+
+    /// Checks the branch out again in `dir`, which is at the commit.
+    fn back_to_branch(&self, dir: &Path) -> Result<()> {
+        let Some(branch) = &self.branch else {
+            return Ok(());
+        };
+        let name = format!("refs/heads/{branch}");
+        if read(git(dir).args(["rev-parse", "--verify", &name]))? != self.commit {
+            bail!("its branch {branch} moved during the run");
+        }
+        read(git(dir).args(["checkout", "--quiet", branch, "--"])).map(drop)
+    }
+}
+
+/// Adds the submodules in `root/path` that are checked out, and theirs.
+fn read_nested(root: &Path, path: &Path, found: &mut Vec<(PathBuf, Head)>) -> Result<()> {
+    let index = read(git(&root.join(path)).args(["ls-files", "--stage", "-z"]))?;
+    for inner in gitlinks(&index).into_keys().sorted() {
+        let inner = path.join(inner);
+        if let Some(head) = Head::read(&root.join(&inner))? {
+            found.push((inner.clone(), head));
+            read_nested(root, &inner, found)?;
+        }
+    }
+    Ok(())
 }
 
 impl Checkouts {
     pub(in crate::cli) fn read(root: &Path, links: &Gitlinks) -> Result<Self> {
         let modules = links.iter().map(|(path, (from, _))| {
             let dir = root.join(path);
-            let head = match is_checked_out(&dir) {
-                true => {
-                    let commit = read(git(&dir).args(["rev-parse", "--verify", "HEAD"]))?;
-                    let branch = read(git(&dir).args(["branch", "--show-current"]))?;
-                    Some((commit, Some(branch).filter(|branch| !branch.is_empty())))
-                }
-                false => None,
-            };
+            let head = Head::read(&dir)?;
+            let mut nested = vec![];
+            if head.is_some() {
+                read_nested(root, path, &mut nested)?;
+            }
             Ok(Checkout {
                 path: path_text(path)?.to_owned(),
                 from: from.clone(),
                 head,
+                nested,
             })
         });
         Ok(Self {
@@ -838,7 +935,7 @@ impl Checkouts {
     /// the repository records, which is someone's work in progress.
     fn check_unmoved(&self) -> Result<()> {
         for module in &self.modules {
-            if let Some((commit, _)) = &module.head
+            if let Some(Head { commit, .. }) = &module.head
                 && commit != &module.from
             {
                 bail!(
@@ -901,6 +998,33 @@ impl Checkouts {
             .wrap_err("checking out the updated submodules")
     }
 
+    /// Undoes an update that failed partway, once the index is back. It forces
+    /// nothing: changes someone has in a submodule stay.
+    fn move_back(&self) -> Result<()> {
+        let mut moved = vec![];
+        for module in &self.modules {
+            let dir = self.root.join(&module.path);
+            if let Some(head) = &module.head
+                && Head::read(&dir)?.as_ref() != Some(head)
+            {
+                moved.push((module, head));
+            }
+        }
+        self.submodule_update(&["--no-fetch"], |module| {
+            moved.iter().any(|(moved, _)| moved.path == module.path)
+        })?;
+        for (module, head) in moved {
+            head.back_to_branch(&self.root.join(&module.path))?;
+            for (path, head) in &module.nested {
+                let dir = self.root.join(path);
+                if Head::read(&dir)?.is_some_and(|now| now.commit == head.commit) {
+                    head.back_to_branch(&dir)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Puts the submodules back as they were, once the index is: the ones that
     /// were checked out at their commit and branch, and without what the run
     /// left in them, and the ones it checked out removed again.
@@ -919,7 +1043,7 @@ impl Checkouts {
 
     fn restore_one(&self, module: &Checkout) -> Result<()> {
         let dir = self.root.join(&module.path);
-        let Some((commit, branch)) = &module.head else {
+        let Some(head) = &module.head else {
             if is_checked_out(&dir) {
                 let args = ["submodule", "--quiet", "deinit", "--force", "--"];
                 read(git(&self.root).args(args).arg(&module.path))?;
@@ -929,25 +1053,27 @@ impl Checkouts {
         if !is_checked_out(&dir) {
             bail!("it is not checked out anymore");
         }
-        let now = read(git(&dir).args(["rev-parse", "--verify", "HEAD"]))?;
         let clean = |dir: &Path| -> Result<bool> {
             let args = ["status", "--porcelain=v1", "--ignore-submodules=none"];
             Ok(read(git(dir).args(args))?.is_empty())
         };
-        if &now == commit && clean(&dir)? {
+        if Head::read(&dir)?.as_ref() == Some(head) && clean(&dir)? {
             return Ok(());
         }
         self.submodule_update(&["--force", "--no-fetch"], |other| {
             other.path == module.path
         })?;
-        // It was clean before, so whatever is left came from the run.
-        read(git(&dir).args(["clean", "--quiet", "--force", "-d"]))?;
-        if let Some(branch) = branch {
-            let name = format!("refs/heads/{branch}");
-            if read(git(&dir).args(["rev-parse", "--verify", &name]))? != *commit {
-                bail!("its branch {branch} moved during the run");
+        let nested = module.nested.iter();
+        let nested = nested.map(|(path, head)| (self.root.join(path), head));
+        for (dir, head) in std::iter::once((dir, head)).chain(nested) {
+            if !is_checked_out(&dir) {
+                bail!("{} is not checked out anymore", dir.display());
             }
-            read(git(&dir).args(["checkout", "--quiet", branch, "--"]))?;
+            // Its parent can record another commit than it had.
+            read(git(&dir).args(["checkout", "--quiet", "--force", "--detach", &head.commit]))?;
+            // It was clean before, so whatever is left came from the run.
+            read(git(&dir).args(["clean", "--quiet", "--force", "-d"]))?;
+            head.back_to_branch(&dir)?;
         }
         Ok(())
     }
@@ -970,13 +1096,14 @@ mod tests {
     #[test]
     fn modules_are_the_ones_with_a_gitlink() {
         let index = format!(
-            "100644 {B} 0\t.gitmodules\0160000 {A} 0\ttest/bats\0160000 {A} 0\tother\0160000 {A} 0\tleft\0"
+            "100644 {B} 0\t.gitmodules\0160000 {A} 0\ttest/bats\0160000 {A} 0\tother\0160000 {A} 0\tleft\0160000 {A} 0\t../up\0"
         );
         let config = "submodule.test/bats.path\ntest/bats\0\
             submodule.test/bats.url\nhttps://github.com/bats-core/bats-core.git\0\
             submodule.v1.2.path\nother\0submodule.v1.2.url\n../o.git\0submodule.v1.2.branch\nmain\0\
             submodule.gone.path\ngone\0submodule.gone.url\n../g.git\0\
-            submodule.left.path\nleft\0submodule.left.url\n../l.git\0submodule.left.update\nnone\0";
+            submodule.left.path\nleft\0submodule.left.url\n../l.git\0submodule.left.update\nnone\0\
+            submodule.up.path\n../up\0submodule.up.url\n../u.git\0";
         let found = modules(config, &gitlinks(&index));
         assert_eq!(
             found,
