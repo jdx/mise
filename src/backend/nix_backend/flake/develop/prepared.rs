@@ -378,7 +378,7 @@ impl Prepared {
         }
         temp.persist(path).map_err(|err| err.error)?;
         // Open terminals use the last inputs until their next prompt.
-        if let Some(last) = last.filter(|last| last.drv != self.drv)
+        if let Some(last) = last.filter(|last| last.slot != self.slot || last.drv != self.drv)
             && let Some(runtime) = dir.parent()
         {
             super::slots::note_replaced(runtime, last.slot, &last.drv);
@@ -808,6 +808,31 @@ mod tests {
         write(&dir.join("flake.nix"), "{ outputs = 2; }");
         slow.save(&path, &shell).unwrap();
         assert_eq!(last(), "old.drv");
+    }
+
+    /// The same shell gets another slot too: see
+    /// [super::super::slots::acquire].
+    #[test]
+    fn the_slot_of_a_replaced_record_counts_as_used_then() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().canonicalize().unwrap().join("runtime");
+        fs::create_dir_all(runtime.join("l/03")).unwrap();
+        let project = tmp.path().join("p");
+        fs::create_dir(&project).unwrap();
+        write(&project.join("flake.nix"), "{ }");
+        let shell = shell(&project, false, "");
+        let path = shell.record(runtime.parent().unwrap());
+        let mut prepared = prepared(&project, reads(&[], &[]));
+        prepared.save(&path, &shell).unwrap();
+        let id = runtime.join("l/03.id");
+        fs::write(&id, hex::encode(Sha256::digest(&prepared.drv))).unwrap();
+        let file = fs::File::options().write(true).open(&id).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        prepared.save(&path, &shell).unwrap();
+        assert!(unused_for(&id).unwrap() > NOTE);
+        prepared.slot += 1;
+        prepared.save(&path, &shell).unwrap();
+        assert!(unused_for(&id).unwrap() < NOTE);
     }
 
     #[test]

@@ -137,6 +137,16 @@ pub(super) fn acquire<T>(
             if slot.id().as_deref() != Some(id.as_str()) {
                 continue;
             }
+            // Not `stale`: open terminals may use it without a lock, and all
+            // but that program works.
+            if has_old_fhs_start(&slot.inputs) {
+                debug!(
+                    "setting up the flake shell inputs in {} again: an earlier version made \
+                     its buildFHSEnv program, which needs a store in /nix",
+                    slot.inputs.display()
+                );
+                continue;
+            }
             match fill(&slot.inputs) {
                 Ok(value) => {
                     trim(&dir, n);
@@ -181,6 +191,23 @@ pub(super) fn acquire<T>(
         "could not keep flake shell inputs in {}: every slot is in use",
         dir.display()
     )
+}
+
+/// Whether `inputs` has a start script of nixpkgs' `buildFHSEnv` as jdix 1.8.1
+/// and earlier relocated them. Verification accepts it, because it only
+/// notices what changed since, but the program needs a store in `/nix`.
+fn has_old_fhs_start(inputs: &Path) -> bool {
+    let entries = inputs.read_dir().into_iter().flatten().flatten();
+    let objects: BTreeSet<PathBuf> = entries.map(|entry| entry.path()).collect();
+    let is_object = |path: &str| {
+        let object = objects.get(Path::new(path));
+        object.is_some_and(|object| object.as_os_str() == path)
+    };
+    objects.iter().any(|path| {
+        // nixpkgs names them so since 23.05.
+        path.as_os_str().as_encoded_bytes().ends_with(b"-bwrap")
+            && jdix_relocate::is_old_fhs_start(path, &is_object)
+    })
 }
 
 struct Slot {
@@ -525,6 +552,47 @@ mod tests {
         let (_, again) = acquire(root.path(), "a", shell("a"))?;
         assert_eq!(again, inputs);
         assert_eq!(fs::read_to_string(again.join("closure"))?, "a");
+        Ok(())
+    }
+
+    /// The start script that nixpkgs 25.11 makes, with one object in place of
+    /// all packages. Taken from jdix's tests, and the text itself from
+    /// `build-fhsenv-bubblewrap` of nixpkgs (MIT).
+    const FHS_START: &str = include_str!("fhs-start.txt");
+
+    #[test]
+    fn a_shell_with_an_old_fhs_program_gets_another_slot_once() -> eyre::Result<()> {
+        let root = root();
+        let path = root.path().canonicalize()?;
+        let mut fills = 0;
+        let mut relocate = |adapted: bool| {
+            acquire(&path, "a", |inputs: &Path| {
+                let start = inputs.join("1-demo-bwrap");
+                if !start.exists() {
+                    fills += 1;
+                    let libc = inputs.join("0-glibc-1");
+                    fs::create_dir(&libc)?;
+                    let mut text = FHS_START.replace("@libc@", libc.to_str().unwrap());
+                    if adapted {
+                        text = text
+                            .replace("\n  \"${auto_mounts[@]}\"\n", "\n")
+                            .replace("  --bind /nix", "\"${auto_mounts[@]}\" --bind-try /nix");
+                    }
+                    fs::write(&start, text)?;
+                }
+                Ok(())
+            })
+        };
+        let (old, ()) = relocate(false)?;
+        let (new, ()) = relocate(true)?;
+        assert_ne!(old.slot(), new.slot());
+        // Open terminals can still use it.
+        assert!(is_filled(&path, old.slot(), "a"));
+        drop(old);
+        let kept = new.slot();
+        drop(new);
+        assert_eq!(relocate(true)?.0.slot(), kept);
+        assert_eq!(fills, 2);
         Ok(())
     }
 
