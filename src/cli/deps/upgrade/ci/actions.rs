@@ -224,29 +224,24 @@ pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String
     Ok(used)
 }
 
-/// The actions that a workflow or composite action uses. The lines give the version
-/// in the comment next to a commit, and the YAML also has the ones that are not on
-/// a line of their own, such as `- {uses: a/b@v1}`.
+/// The actions that the jobs and steps of a workflow or composite action use, such
+/// as `- {uses: a/b@v1}`. The version of a commit is in the comment next to it, which
+/// takes a line of its own.
 fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
     /// A key whose value is the text in the lines below it, as in `run: |`.
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r##"^( *(?:- +)*)[\w"'.-]+ *:[ \t]+[|>][0-9+-]*[ \t]*(?:#.*)?$"##).unwrap()
     });
-    fn collect(value: &yaml::Value, found: &mut Vec<String>) {
-        for (key, value) in value.as_mapping().into_iter().flatten() {
-            if let (Some("uses"), Some(action)) = (key.as_str(), value.as_str()) {
-                found.push(action.to_string());
-            }
-            collect(value, found);
-        }
-        for value in value.as_sequence().into_iter().flatten() {
-            collect(value, found);
-        }
-    }
-    let mut found = vec![];
-    if let Some(value) = yaml::from_str::<Option<yaml::Value>>(text)? {
-        collect(&value, &mut found);
-    }
+    let file = yaml::from_str::<Option<yaml::Value>>(text)?.unwrap_or(yaml::Value::Null);
+    let jobs = file.get("jobs").and_then(|jobs| jobs.as_mapping());
+    let jobs = jobs.into_iter().flatten().map(|(_, job)| job).collect_vec();
+    let steps = jobs.iter().copied().chain(file.get("runs"));
+    let steps = steps.filter_map(|job| job.get("steps")?.as_sequence());
+    let users = jobs.iter().copied().chain(steps.flatten());
+    let mut found = users
+        .filter_map(|user| user.get("uses")?.as_str())
+        .filter(|action| !action.starts_with("./") && !action.starts_with("docker://"))
+        .collect_vec();
     let mut used = BTreeSet::new();
     // The column of the key whose text, such as a script, the lines are in.
     let mut block = None;
@@ -256,22 +251,16 @@ fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
             continue;
         }
         block = BLOCK.captures(line).map(|m| m[1].len());
-        let Some((name, version)) = reference(line) else {
-            continue;
-        };
-        used.insert((name.to_string(), version.to_string()));
         let action = USE.captures(line).map(|m| format!("{}@{}", &m[2], &m[3]));
-        if let Some(at) = found
+        let at = found
             .iter()
-            .position(|found| Some(found) == action.as_ref())
-        {
+            .position(|found| Some(*found) == action.as_deref());
+        if let (Some(at), Some((name, version))) = (at, reference(line)) {
             found.swap_remove(at);
+            used.insert((name.to_string(), version.to_string()));
         }
     }
-    let others = found
-        .iter()
-        .filter(|action| !action.starts_with("./") && !action.starts_with("docker://"))
-        .filter_map(|action| action.split_once('@'));
+    let others = found.iter().filter_map(|action| action.split_once('@'));
     used.extend(others.map(|(name, version)| (name.to_string(), version.to_string())));
     Ok(used)
 }
@@ -840,6 +829,9 @@ mod tests {
           acme/files@v45
       # - uses: acme/old@v1
       - uses: ./local
+        with:
+          uses: acme/input@v1
+        env: {{uses: acme/env@v1}}
       - uses: docker://alpine@sha256
       - run: 'echo uses: acme/text@v1'
       - run: |
@@ -866,7 +858,7 @@ mod tests {
         ];
         assert_eq!(used.collect_vec(), expected);
         // A comment gives the version of the commit next to it, and of no other.
-        let commented = format!("steps:\n  - uses: acme/scan@{commit} # v3.28.3\n");
+        let commented = format!("runs:\n steps:\n  - uses: acme/scan@{commit} # v3.28.3\n");
         let used = references_in(&commented).unwrap();
         assert_eq!(used, [("acme/scan".into(), "v3.28.3".into())].into());
         let both = references_in(&format!("{commented}  - {{uses: acme/scan@{commit}}}\n"));
