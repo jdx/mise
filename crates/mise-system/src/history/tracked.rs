@@ -4095,7 +4095,6 @@ mod tests {
                 depends: vec![],
                 requires_tools: false,
                 only: vec![],
-                claimed: vec![],
             }]);
         }
         assert!(set.entries.is_empty());
@@ -5501,7 +5500,6 @@ mod tests {
             depends: vec![],
             requires_tools: false,
             only: vec![],
-            claimed: vec![],
         }]);
         assert_eq!(set.manifest.enrollment.len(), 1);
         assert_eq!(

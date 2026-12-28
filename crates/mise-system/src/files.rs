@@ -1083,10 +1083,6 @@ pub struct FileRequest {
     /// narrowed to (see [`crate::target_filter`]). Empty means the whole tree;
     /// configuration never sets it
     pub only: Vec<PathBuf>,
-    /// the patterns in `exclude` that a dotfile group generated, for paths
-    /// another of its entries deploys. The walk skips those paths too, but no
-    /// `exclude` list asked to keep them out of the source
-    pub claimed: Vec<glob::Pattern>,
 }
 
 const SYMLINK_EACH_STATE_VERSION: u8 = 1;
@@ -2592,7 +2588,6 @@ fn merge_file_entry(
             depends: vec![],
             requires_tools: false,
             only: vec![],
-            claimed: vec![],
         };
         // a later file of the same directory (`config.local.toml` after
         // `config.toml`) repeating a track declaration overrides only what
@@ -2745,7 +2740,6 @@ fn merge_file_entry(
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
-                claimed: vec![],
             },
         );
         return;
@@ -2908,7 +2902,6 @@ fn merge_file_entry(
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
-                claimed: vec![],
             },
         );
         return;
@@ -2946,7 +2939,6 @@ fn merge_file_entry(
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
-                claimed: vec![],
             },
         );
         return;
@@ -2977,7 +2969,6 @@ fn merge_file_entry(
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
-                claimed: vec![],
             },
         );
         return;
@@ -3048,7 +3039,6 @@ fn merge_file_entry(
         depends,
         requires_tools,
         only: vec![],
-        claimed: vec![],
     }) {
         // after expansion, so each match maps on its own
         let mapped = if main_checkout == Some(true) {
@@ -3297,7 +3287,6 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             depends,
             requires_tools,
             only: vec![],
-            claimed: vec![],
         }];
     }
 
@@ -3361,7 +3350,6 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             depends,
             requires_tools,
             only: vec![],
-            claimed: vec![],
             group,
         }];
     }
@@ -3409,7 +3397,6 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
-                claimed: vec![],
             })
         })
         .collect()
@@ -5705,11 +5692,13 @@ pub fn with_global_exclude(mode: FileMode, mut exclude: Vec<glob::Pattern>) -> V
 }
 
 /// The capture of a live directory into the source of the entry or group that
-/// deploys it, which leaves out what an `exclude` list skips.
+/// deploys it, which leaves out what applying would not bring back.
 ///
 /// Every path is judged by the entry that deploys it. That is the request the
 /// directory is captured for, or another entry of the same group whose target
-/// lies in the directory: its own list applies beneath that target.
+/// lies in the directory: its own `exclude` list applies beneath that target.
+/// An entry that deploys from a file the capture does not write keeps its live
+/// one, which may hold an edit its source does not.
 pub struct DirectoryCapture<'a> {
     request: &'a FileRequest,
     nested: Vec<&'a FileRequest>,
@@ -5761,14 +5750,16 @@ impl<'a> DirectoryCapture<'a> {
         self.nested
             .iter()
             .filter(|entry| {
-                matches!(
-                    entry.mode,
-                    FileMode::Symlink
-                        | FileMode::SymlinkEach
-                        | FileMode::Copy
-                        | FileMode::Template
-                        | FileMode::Content
-                ) && entry.target.symlink_metadata().is_ok()
+                self.captures_source_of(entry)
+                    && matches!(
+                        entry.mode,
+                        FileMode::Symlink
+                            | FileMode::SymlinkEach
+                            | FileMode::Copy
+                            | FileMode::Template
+                            | FileMode::Content
+                    )
+                    && entry.target.symlink_metadata().is_ok()
             })
             .map(|entry| (*entry).clone())
             .collect()
@@ -5789,7 +5780,8 @@ impl<'a> DirectoryCapture<'a> {
                 continue;
             }
             let live = self.live.join(rel);
-            if is_dir && self.nested.iter().any(|e| e.target.starts_with(&live)) {
+            let entry_inside = |e: &&FileRequest| e.target != live && e.target.starts_with(&live);
+            if is_dir && self.nested.iter().any(entry_inside) {
                 // another entry deploys something in here, so each path beneath
                 // is judged on its own
                 continue;
@@ -5809,6 +5801,9 @@ impl<'a> DirectoryCapture<'a> {
             .iter()
             .filter(|entry| live.starts_with(&entry.target))
             .max_by_key(|entry| entry.target.components().count());
+        if owner.is_some_and(|owner| !self.captures_source_of(owner)) {
+            return Ok(true);
+        }
         // names are matched as the source holds them: a capture stores them as
         // they are in the live directory, in a `dot_prefix` tree too
         let (request, rel) = match owner {
@@ -5825,13 +5820,16 @@ impl<'a> DirectoryCapture<'a> {
         if rel.as_os_str().is_empty() {
             return Ok(false);
         }
-        let exclude = request
-            .exclude
-            .iter()
-            .filter(|pattern| !request.claimed.contains(pattern))
-            .cloned()
-            .collect_vec();
-        Ok(is_excluded(&rel, &exclude))
+        Ok(is_excluded(&rel, &request.exclude))
+    }
+
+    /// Whether capturing the live target of `entry` writes the source it
+    /// deploys from.
+    fn captures_source_of(&self, entry: &FileRequest) -> bool {
+        let Ok(rel) = entry.target.strip_prefix(self.live) else {
+            return false;
+        };
+        entry.source == self.stored.join(rel)
     }
 }
 
@@ -11189,7 +11187,6 @@ variants = [{{ {field} = "linux" }}]"#
             depends: vec![],
             requires_tools: false,
             only: vec![],
-            claimed: vec![],
         }
     }
 
@@ -12228,7 +12225,6 @@ source = "oldrc""#,
             depends: vec![],
             requires_tools: false,
             only: vec![],
-            claimed: vec![],
         };
         let mut first = request(vec!["sessions"], true);
         first.override_from(request(vec!["cache"], true));
@@ -12384,7 +12380,6 @@ source = "oldrc""#,
             depends: vec![],
             requires_tools: false,
             only: vec![],
-            claimed: vec![],
         }
     }
 
