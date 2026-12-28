@@ -15,8 +15,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{BODY_LIMIT, GithubRepo};
 
-/// Starts the issue that is the dashboard.
-pub(super) const MARKER: &str = "<!-- mise dashboard -->";
+/// Starts the issue that is the dashboard of the pull requests into `base`.
+/// Each base has its own: what one run found says nothing about another base.
+fn marker(base: &str) -> String {
+    format!("<!-- mise dashboard for {} -->", urlencoding::encode(base))
+}
 const TITLE: &str = "Dependency dashboard";
 /// Starts the line that holds what the runs found.
 const STATE: &str = "<!-- mise dashboard state: ";
@@ -39,11 +42,38 @@ pub(in crate::cli) struct Status {
     /// The pull requests someone closed that keep another from being opened.
     pub closed: Vec<u64>,
     pub failed: bool,
+    /// Someone else pushed to a branch of the group, so the run skipped it.
+    pub left_alone: bool,
+    /// The run could not find out all that waits.
+    pub unchecked: bool,
+    /// The group had open pull requests after its last run. When they are gone,
+    /// only the next run can say whether their updates landed.
+    pub had_open: bool,
     /// The GitHub Actions run that failed.
     pub run: Option<u64>,
 }
 
 impl Status {
+    /// Keeps what `before` found, unless this run saw everything: one that
+    /// failed, or skipped a branch or a check, did not.
+    fn keep(&mut self, before: &Status) {
+        if !self.failed && !self.left_alone && !self.unchecked {
+            return;
+        }
+        let known = |waiting: &Waiting| self.waiting.iter().any(|w| w.name == waiting.name);
+        let waiting = before.waiting.iter().filter(|w| !known(w)).cloned();
+        let waiting = waiting.collect_vec();
+        self.waiting.extend(waiting);
+        self.more_waiting = self.more_waiting.max(before.more_waiting);
+        self.closed.extend(&before.closed);
+        self.closed.sort_unstable();
+        self.closed.dedup();
+    }
+
+    fn waits(&self) -> bool {
+        !self.waiting.is_empty() || self.more_waiting > 0
+    }
+
     /// Adds what waits, each release once.
     pub(in crate::cli) fn wait(&mut self, waiting: Vec<Waiting>) {
         for release in waiting {
@@ -114,13 +144,10 @@ pub(in crate::cli) async fn publish(
         for status in found.values_mut().filter(|status| status.failed) {
             status.run = run;
         }
-        let runs = format!(
-            "https://{}/{}/{}/actions/runs",
-            repo.host, repo.owner, repo.name
-        );
-        let now = repo.dashboard().await?;
+        let runs = format!("{}/actions/runs", repo.page());
+        let now = repo.dashboard(&marker(&base)).await?;
         let text = now.as_ref().map_or("", |(_, text)| text);
-        let body = body(text, groups, &open, found, &runs)?;
+        let body = body(text, &base, groups, &open, found, &runs)?;
         match &now {
             // GitHub can send the text back with other line ends.
             Some((_, text)) if text.replace("\r\n", "\n").trim_end() == body.trim_end() => Ok(()),
@@ -149,22 +176,29 @@ fn statuses(body: &str) -> Statuses {
 /// what this run found for the groups it covered. A run's page is under `runs`.
 fn body(
     now: &str,
+    base: &str,
     groups: &[String],
     open: &BTreeMap<String, Vec<u64>>,
     found: Statuses,
     runs: &str,
 ) -> Result<String> {
     let mut statuses = statuses(now);
-    statuses.extend(found);
+    for (name, mut status) in found {
+        if let Some(before) = statuses.get(&name) {
+            status.keep(before);
+        }
+        statuses.insert(name, status);
+    }
     statuses.retain(|name, _| groups.contains(name));
     for (name, status) in &mut statuses {
         // One that was reopened is listed as open.
         let open = open.get(name).map_or(&[][..], Vec::as_slice);
         status.closed.retain(|number| !open.contains(number));
+        status.had_open |= !open.is_empty();
     }
     // As much of what waits as there is room for.
     for limit in [100, 10, 0] {
-        let body = render(groups, open, &statuses, limit, runs)?;
+        let body = render(base, groups, open, &statuses, limit, runs)?;
         if body.len() <= BODY_LIMIT {
             return Ok(body);
         }
@@ -176,6 +210,7 @@ fn body(
 }
 
 fn render(
+    base: &str,
     groups: &[String],
     open: &BTreeMap<String, Vec<u64>>,
     statuses: &Statuses,
@@ -183,7 +218,9 @@ fn render(
     runs: &str,
 ) -> Result<String> {
     let mut body = format!(
-        "{MARKER}\nThe update pull requests of each `[upgrade_prs]` group. Runs of `mise upgrade --pr` rewrite this issue.\n"
+        "{}\nThe update pull requests of each `[upgrade_prs]` group into {}. Runs of `mise upgrade --pr` rewrite this issue.\n",
+        marker(base),
+        code(base)
     );
     let numbers = |numbers: &[u64]| numbers.iter().map(|n| format!("#{n}")).join(", ");
     let mut kept = Statuses::new();
@@ -206,7 +243,17 @@ fn render(
             };
             body.push_str(&format!("- The last run failed. {log}\n"));
         }
-        if !status.waiting.is_empty() {
+        if status.left_alone {
+            body.push_str(
+                "- A branch has commits mise did not make, so the last run left it alone.\n",
+            );
+        }
+        if status.unchecked {
+            body.push_str(
+                "- The last run could not check everything that waits for its release age.\n",
+            );
+        }
+        if status.waits() {
             let shown = status.waiting.iter().take(limit);
             let shown = shown.map(|w| format!("{} {}", code(&w.name), code(&w.version)));
             let more = match status.more_waiting + status.waiting.len().saturating_sub(limit) {
@@ -226,10 +273,17 @@ fn render(
         }
         if open.is_empty()
             && !status.failed
-            && status.waiting.is_empty()
+            && !status.left_alone
+            && !status.unchecked
+            && !status.waits()
             && status.closed.is_empty()
         {
-            body.push_str("Up to date.\n");
+            body.push_str(match status.had_open {
+                true => {
+                    "Nothing is open. The next run of this group says whether it is up to date.\n"
+                }
+                false => "Up to date.\n",
+            });
         }
         let mut status = status.clone();
         status.more_waiting += status.waiting.len().saturating_sub(limit);
@@ -281,6 +335,7 @@ mod tests {
     ) -> Result<String> {
         body(
             now,
+            "main",
             groups,
             open,
             found,
@@ -291,6 +346,78 @@ mod tests {
     fn section<'a>(body: &'a str, name: &str) -> &'a str {
         let (_, rest) = body.split_once(&format!("### {name}\n\n")).unwrap();
         rest.split("\n\n").next().unwrap().trim_end()
+    }
+
+    #[test]
+    fn a_run_that_did_not_finish_forgets_nothing() {
+        let groups = names(&["tools"]);
+        let open = BTreeMap::new();
+        let before = Status {
+            closed: vec![4],
+            ..waiting("node", "26.0.0")
+        };
+        let before = write("", &groups, &open, [("tools".into(), before)].into()).unwrap();
+        let after = |status: Status| {
+            let body = write(&before, &groups, &open, [("tools".into(), status)].into());
+            section(&body.unwrap(), "tools").to_string()
+        };
+        let left_alone = after(Status {
+            left_alone: true,
+            closed: vec![6],
+            ..waiting("go", "1.30.0")
+        });
+        assert_eq!(
+            left_alone,
+            "- A branch has commits mise did not make, so the last run left it alone.\n\
+            - Waiting for the minimum release age: `go` `1.30.0`, `node` `26.0.0`\n\
+            - Closed, so not opened again until a newer version: #4, #6. Reopen one to take its updates."
+        );
+        let failed = after(Status {
+            failed: true,
+            ..waiting("node", "26.1.0")
+        });
+        assert!(failed.contains("age: `node` `26.1.0`\n"));
+        assert!(failed.contains("#4."));
+        let unchecked = after(Status {
+            unchecked: true,
+            ..Default::default()
+        });
+        assert!(unchecked.contains("age: `node` `26.0.0`\n"));
+        assert_eq!(after(Status::default()), "Up to date.");
+    }
+
+    #[test]
+    fn a_pull_request_that_is_gone_may_not_have_landed() {
+        let groups = names(&["tools"]);
+        let found = || Statuses::from([("tools".into(), Status::default())]);
+        let open = BTreeMap::from([("tools".to_string(), vec![7])]);
+        let body = write("", &groups, &open, found()).unwrap();
+        let body = write(&body, &groups, &BTreeMap::new(), Statuses::new()).unwrap();
+        assert!(section(&body, "tools").starts_with("Nothing is open."));
+        let body = write(&body, &groups, &BTreeMap::new(), found()).unwrap();
+        assert_eq!(section(&body, "tools"), "Up to date.");
+    }
+
+    #[test]
+    fn each_base_has_its_own_marker() {
+        assert_eq!(
+            marker("release/1"),
+            "<!-- mise dashboard for release%2F1 -->"
+        );
+        assert_eq!(marker("a-->b").matches("-->").count(), 1);
+    }
+
+    #[test]
+    fn a_count_alone_still_waits() {
+        let groups = names(&["tools"]);
+        let open = BTreeMap::new();
+        let found = [("tools".into(), waiting("node", "26.0.0"))].into();
+        // What a dashboard without room for any names keeps.
+        let short = render("main", &groups, &open, &found, 0, "").unwrap();
+        let expected = "- Waiting for the minimum release age: 1 more";
+        assert_eq!(section(&short, "tools"), expected);
+        let next = write(&short, &groups, &open, Statuses::new()).unwrap();
+        assert_eq!(section(&next, "tools"), expected);
     }
 
     #[test]
@@ -310,7 +437,7 @@ mod tests {
         ]);
         let open = BTreeMap::from([("tools".to_string(), vec![7])]);
         let body1 = write("", &groups, &open, first).unwrap();
-        assert!(body1.starts_with(MARKER));
+        assert!(body1.starts_with("<!-- mise dashboard for main -->\n"));
         assert_eq!(
             section(&body1, "tools"),
             "- Open: #7\n- Waiting for the minimum release age: `node` `26.0.0`"

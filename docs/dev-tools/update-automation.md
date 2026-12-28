@@ -229,9 +229,11 @@ groups or use the built-in ones:
   it can hold details that do not belong in an issue.
 
 A run of some groups, such as one with `--group`, updates those groups and keeps
-what the issue says about the others. `--pr-conflicts` and `--pr-rebase` runs
-only update which pull requests are open. Dry runs and
-[single pull request runs](#single-pull-request) leave the issue alone.
+what the issue says about the others. A group whose run failed, or that has a
+branch someone else pushed to, keeps what was listed before and adds what the
+run found. `--pr-conflicts` and `--pr-rebase` runs only update which pull
+requests are open. Dry runs and [single pull request runs](#single-pull-request)
+leave the issue alone.
 
 The publishing token needs `issues: write`. Run
 [`mise generate github-action --upgrade-pr`](/cli/generate/github-action.html)
@@ -246,7 +248,13 @@ and still publishes its pull requests.
 mise finds the issue by a hidden marker, and only trusts one opened by a bot, or
 by an owner, member or collaborator of the repository. You can rename it, but
 runs overwrite its text. If you close it, the next run opens another: remove
-`dashboard = true` first.
+`dashboard = true` first. Pull requests into another base branch get a dashboard
+of their own.
+
+The workflow that mise generates runs one update at a time. If you also run
+`mise upgrade --pr` elsewhere at the same time, for example on your computer,
+the later write to the issue can drop what the other run found. The next run of
+those groups adds it again.
 
 ## Single pull request and single-provider runs {#single-pull-request}
 

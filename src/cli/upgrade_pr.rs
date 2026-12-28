@@ -3301,9 +3301,10 @@ impl GithubRepo {
     }
 
     /// The number and text of the open issue that is the dependency dashboard,
+    /// which starts with `marker`,
     /// the oldest if there are several. Anyone can open an issue that looks
     /// like it, so only one by someone the repository let in counts.
-    async fn dashboard(&self) -> Result<Option<(u64, String)>> {
+    async fn dashboard(&self, marker: &str) -> Result<Option<(u64, String)>> {
         #[derive(Deserialize)]
         struct Issue {
             number: u64,
@@ -3324,9 +3325,7 @@ impl GithubRepo {
             let last = issues.len() < 100;
             let found = issues.into_iter().find(|issue| {
                 let body = issue.text.body.as_deref().unwrap_or_default();
-                issue.pull_request.is_none()
-                    && body.starts_with(dashboard::MARKER)
-                    && issue.text.is_trusted()
+                issue.pull_request.is_none() && body.starts_with(marker) && issue.text.is_trusted()
             });
             if let Some(issue) = found {
                 return Ok(Some((issue.number, issue.text.body.unwrap_or_default())));
@@ -3336,6 +3335,16 @@ impl GithubRepo {
             }
         }
         Ok(None)
+    }
+
+    /// The address of this repository in a browser.
+    fn page(&self) -> String {
+        // An Enterprise Server has both on one origin; github.com does not.
+        let server = match self.api_url.strip_suffix("/api/v3") {
+            Some(server) => server.to_string(),
+            None => format!("https://{}", self.host),
+        };
+        format!("{server}/{}/{}", self.owner, self.name)
     }
 
     async fn open_issue(&self, title: &str, body: &str) -> Result<()> {

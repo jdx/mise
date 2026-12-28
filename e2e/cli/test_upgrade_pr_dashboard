@@ -43,7 +43,7 @@ ITEMS = [
         "id": 1,
         "number": 1,
         "title": "Dependency dashboard",
-        "body": "<!-- mise dashboard -->\nnot by mise",
+        "body": "<!-- mise dashboard for main -->\nnot by mise",
         "state": "open",
         "user": {"login": "stranger", "type": "User"},
         "author_association": "NONE",
@@ -312,9 +312,9 @@ assert "row 4 tools" '- Open: #2
 - Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
 assert "row 4 mix" '- Open: #3
 - Waiting for the minimum release age: `plug` `9.0`'
-assert "row 4 hex" "- The last run failed. [Its log](https://127.0.0.1/acme/app/actions/runs/77) says why."
+assert "row 4 hex" "- The last run failed. [Its log](http://127.0.0.1:$HTTP_PORT/acme/app/actions/runs/77) says why."
 assert "row 4 sub" '- Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
-assert "curl -fsS http://127.0.0.1:$HTTP_PORT/item/1 | jq -r .body" "<!-- mise dashboard -->
+assert "curl -fsS http://127.0.0.1:$HTTP_PORT/item/1 | jq -r .body" "<!-- mise dashboard for main -->
 not by mise"
 
 # A run of one group edits the same issue and keeps the rows of the others.
@@ -339,10 +339,27 @@ assert "row 4 mix" '- Waiting for the minimum release age: `plug` `9.0`
 # only lists what is open now.
 closes 5
 mise upgrade --pr --pr-conflicts
-assert "row 4 hex" "Up to date."
+assert "row 4 hex" "Nothing is open. The next run of this group says whether it is up to date."
 assert_contains "row 4 mix" "#3. Reopen"
 assert_contains "row 4 tools" "- Open: #2"
 assert_contains "row 4 tools" '`2.0.0`'
+
+# Someone else's commit on a branch: the run leaves it alone, and with it goes
+# the look for what waits, so the dashboard keeps what it said.
+tools_branch=$(curl -fsS "http://127.0.0.1:$HTTP_PORT/item/2" | jq -r '.head | if type == "object" then .ref else . end')
+git clone -q "$REMOTE" ../fixup
+(
+  cd ../fixup || exit 1
+  git checkout -q "$tools_branch"
+  echo more >more.txt
+  git add more.txt
+  git -c user.email=other@example.com -c user.name=Other commit -qm "fix up"
+  git push -q origin "$tools_branch"
+)
+mise upgrade --pr --group tools
+assert "row 4 tools" '- Open: #2
+- A branch has commits mise did not make, so the last run left it alone.
+- Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
 
 # Without access to issues the updates still go through.
 touch "$API_LOG.refuse"

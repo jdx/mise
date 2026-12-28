@@ -1364,7 +1364,10 @@ async fn run_group(
             Ok(Outcome::Done) => {}
             Ok(Outcome::TurnedDown(number)) => status.closed.push(number),
             // Its update is on no branch, so nothing it replaces retires.
-            Ok(Outcome::LeftAlone) => left_alone = true,
+            Ok(Outcome::LeftAlone) => {
+                left_alone = true;
+                status.left_alone = true;
+            }
             Err(err) => {
                 error!("{job_branch}: {err:#}");
                 failed.push(job_branch);
@@ -1464,7 +1467,10 @@ async fn plan_group(
         if ctx.watch {
             let mut req = request(provider, selection.clone(), false);
             req.breaking = None;
-            status.wait(waiting(req, &plan.packages).await);
+            match waiting(req, &plan.packages).await {
+                Some(waiting) => status.wait(waiting),
+                None => status.unchecked = true,
+            }
         }
         let Split { separate, together } = split_breaking(branch, group.breaking, &plan.packages);
         if separate.is_empty() {
@@ -1533,13 +1539,13 @@ async fn plan_group(
 /// What `req` would update to without its release age, next to `planned`, which
 /// it does update. A lockfile that a provider refreshes as a whole does not
 /// say what it moves, so nothing is listed for it.
-async fn waiting(mut req: Request, planned: &[Package]) -> Vec<Waiting> {
+async fn waiting(mut req: Request, planned: &[Package]) -> Option<Vec<Waiting>> {
     if req
         .minimum_release_age
         .as_deref()
         .is_none_or(|age| age == "0s")
     {
-        return vec![];
+        return Some(vec![]);
     }
     req.minimum_release_age = Some("0s".into());
     req.dry_run = true;
@@ -1550,10 +1556,11 @@ async fn waiting(mut req: Request, planned: &[Package]) -> Vec<Waiting> {
                 "could not tell which {} releases wait for their release age: {err:#}",
                 req.provider
             );
-            return vec![];
+            return None;
         }
     };
-    all.into_iter()
+    let waiting = all
+        .into_iter()
         .filter(|package| {
             !planned
                 .iter()
@@ -1566,7 +1573,8 @@ async fn waiting(mut req: Request, planned: &[Package]) -> Vec<Waiting> {
                 version: to,
             })
         })
-        .collect()
+        .collect();
+    Some(waiting)
 }
 
 /// The single package updated across `packages`, if every entry names the same
@@ -1825,7 +1833,9 @@ fn run_child(
         );
     }
     let status_dir = match status_for {
-        Some(_) => Some(tempfile::tempdir()?),
+        Some(_) => tempfile::tempdir()
+            .inspect_err(|err| warn!("could not ask the {name} group for its status: {err}"))
+            .ok(),
         None => None,
     };
     let status_report = status_dir.as_ref().map(|dir| dir.path().join("status"));
@@ -1886,10 +1896,14 @@ fn run_child(
             delegated.set(true);
         }
         // One that failed can still say what it found before that.
-        if let (Some(status), Some(report)) = (status_for, &status_report)
-            && let Ok(text) = std::fs::read_to_string(report)
-        {
-            *status = serde_json::from_str(&text)?;
+        if let Some(status) = status_for {
+            let found = status_report
+                .and_then(|report| std::fs::read_to_string(report).ok())
+                .and_then(|text| serde_json::from_str(&text).ok());
+            *status = found.unwrap_or_else(|| Status {
+                unchecked: true,
+                ..Default::default()
+            });
         }
         let status =
             status.wrap_err_with(|| format!("running the {name} group in {}", dir.display()))?;
