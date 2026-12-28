@@ -760,8 +760,8 @@ mise deps upgrade gradle --bump --minimum-release-age 7d --pr
 It covers:
 
 - Libraries and plugins in version catalogs, such as `gradle/libs.versions.toml`.
-  Those that share a version are one update, named after the first of them, and move
-  to the newest version they all have.
+  Those that share a version are one update, named after the first of them or the
+  one you asked for, and move to the newest version they all have.
 - Versions written out in `*.gradle` and `*.gradle.kts` files, as in
   `implementation("com.google.guava:guava:33.0-jre")` and
   `id("com.diffplug.spotless") version "6.25.0"`. A variable, as in
@@ -769,8 +769,8 @@ It covers:
   `gradle.properties`, sets it.
 - Gradle itself, as the package `gradle`, in
   `gradle/wrapper/gradle-wrapper.properties`, with its `distributionSha256Sum` if there
-  is one. `gradlew` and `gradle-wrapper.jar` stay as they are; `./gradlew wrapper`
-  refreshes them.
+  is one. A wrapper that comes from a server other than Gradle's own stays as it is.
+  `gradlew` and `gradle-wrapper.jar` stay too; `./gradlew wrapper` refreshes them.
 
 Libraries are named `group:name`, and plugins by their id. Ranges, versions such as
 `1.+`, strict versions with `!!`, snapshots, and versions in the source code of
@@ -783,7 +783,7 @@ builds the project.
 If the project has a `gradle.lockfile` or `gradle/verification-metadata.xml`, mise
 updates only the wrapper and says so. Those files have to change with the
 dependencies, and only Gradle can do that, by running the build scripts. To update
-such a project, write a [custom provider](#upgrade) that runs Gradle.
+such a project, write a [custom provider](#upgrade-another-ecosystem) that runs Gradle.
 
 #### Repositories {#gradle-repositories}
 

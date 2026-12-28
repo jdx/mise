@@ -194,15 +194,15 @@ fn nearest<'a>(
             false => dir,
         };
         if user.starts_with(build) {
-            // The projects in a build have its catalogs, whatever is next to them.
-            near.push(((is_build(build), build.components().count()), path));
+            near.push((build.components().count(), build, path));
         }
     }
     let count = near.len();
-    let most = near.iter().map(|(rank, _)| *rank).max();
-    let mut near = near.into_iter().filter(|(rank, _)| Some(*rank) == most);
+    let most = near.iter().map(|(depth, ..)| *depth).max();
+    let mut near = near.into_iter().filter(|(depth, ..)| Some(*depth) == most);
     match (near.next(), near.next()) {
-        (Some(((is_build, _), path)), None) if is_build || count == 1 => Some(path),
+        // One next to a project of a larger build may not count for it.
+        (Some((_, build, path)), None) if count == 1 || is_build(build) => Some(path),
         _ => None,
     }
 }
@@ -307,9 +307,14 @@ impl Project {
             let known = known.filter(|(_, v)| v.accessor == used.version);
             let known = known.collect_vec();
             let named = known.iter().map(|(path, _)| path.as_path());
+            // Also with settings that are a link or that Git ignores.
             let is_build = |dir: &Path| {
-                let mut files = paths.iter();
-                files.any(|path| path.parent() == Some(dir) && is_settings(path))
+                let mut kinds = ["", ".kts", ".dcl"].into_iter();
+                dir.ends_with("buildSrc")
+                    || kinds.any(|kind| {
+                        let name = format!("settings.gradle{kind}");
+                        root.join(dir).join(name).is_file()
+                    })
             };
             let nearest = nearest(named, &used.catalog, &user, &is_build);
             // When it can be one of several, all of them stay.
@@ -750,7 +755,6 @@ log = { module = "a:log", version.ref = "my-log" }"#;
             ("settings.gradle.kts", ""),
             ("other/settings.gradle.kts", ""),
             ("other/gradle/libs.versions.toml", catalog),
-            ("other/app/gradle/libs.versions.toml", catalog),
             ("other/app/build.gradle.kts", script),
         ]);
         assert_eq!(
@@ -758,10 +762,31 @@ log = { module = "a:log", version.ref = "my-log" }"#;
             [
                 "gradle/libs.versions.toml a:log 1.0",
                 "gradle/test.versions.toml a:log 1.0",
-                "other/app/gradle/libs.versions.toml a:log 1.0",
                 "other/gradle/libs.versions.toml a:log,a:y 1.0",
             ]
         );
+        // buildSrc is a build of its own.
+        let project = read(&[
+            ("gradle/libs.versions.toml", catalog),
+            ("settings.gradle.kts", ""),
+            ("buildSrc/gradle/libs.versions.toml", catalog),
+            ("buildSrc/build.gradle.kts", script),
+        ]);
+        assert_eq!(
+            pins(&project),
+            [
+                "buildSrc/gradle/libs.versions.toml a:log,a:y 1.0",
+                "gradle/libs.versions.toml a:log 1.0",
+            ]
+        );
+        // What is next to a project may be for it or not.
+        let project = read(&[
+            ("gradle/libs.versions.toml", catalog),
+            ("settings.gradle.kts", ""),
+            ("app/gradle/libs.versions.toml", catalog),
+            ("app/build.gradle.kts", script),
+        ]);
+        assert_eq!(pins(&project), [""; 0]);
         // One with a name that is set elsewhere can be any.
         let project = read(&[
             ("gradle/a.versions.toml", catalog),
