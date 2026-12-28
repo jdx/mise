@@ -157,6 +157,7 @@ for prefer_offline in 0 1; do
 done
 assert "MISE_LOCKED=0 mise x -- dummy --version" "$good"
 unset MISE_PREFER_OFFLINE
+MISE_LOCKED=0 mise install tiny@1.0.0
 
 # The command for a parent project's lockfile works as it is printed.
 mkdir -p "../a parent/child"
@@ -235,5 +236,5 @@ assert_contains "mise run //app:other" "This is Dummy 1.0.0!"
 cd ../project
 
 # A misspelled tool without locked mode is still a warning.
-echo 'dummyy = "1"' | sed '1i [tools]' >"$MISE_CONFIG_DIR/config.toml"
+printf '[tools]\ndummyy = "1"\n' >"$MISE_CONFIG_DIR/config.toml"
 assert "MISE_LOCKED=0 mise x -- dummy --version 2>/dev/null" "$good"
