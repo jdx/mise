@@ -610,7 +610,7 @@ impl DotfilesAdd {
                             if item.source.is_dir()
                                 && !file::is_symlink_or_junction(&item.source) =>
                         {
-                            capture.excluded()?
+                            capture.excluded_in_source()?
                         }
                         _ => vec![],
                     };
@@ -682,7 +682,11 @@ impl DotfilesAdd {
                             ),
                         }
                         if let Some(capture) = &capture {
-                            put_back_excluded(capture.excluded()?, item, &mut moved_targets)?;
+                            put_back_excluded(
+                                capture.excluded_from_capture()?,
+                                item,
+                                &mut moved_targets,
+                            )?;
                             for (from, to) in capture.respelled() {
                                 if respell(&item.source, from, to)? {
                                     moved_targets.push(MovedTarget {
@@ -726,7 +730,7 @@ impl DotfilesAdd {
                         } else {
                             system::files::copy_path(&item.target, &item.source)?;
                             if let Some(capture) = &capture {
-                                for rel in capture.excluded()? {
+                                for rel in capture.excluded_from_capture()? {
                                     let copied = item.source.join(rel);
                                     with_owner_access(copied.parent(), || remove_path(&copied))?;
                                 }
@@ -777,7 +781,7 @@ impl DotfilesAdd {
                                 &item.target,
                                 &item.source,
                             );
-                            warn_left_excluded(item, &capture, capture.excluded()?);
+                            warn_left_excluded(item, &capture, capture.excluded_in_source()?);
                         }
                     }
                     target_backups.push((

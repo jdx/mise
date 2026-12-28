@@ -201,6 +201,8 @@ dot_prefix = true
 "~/.config/dotted/.hidden" = { mode = "copy" }
 "~/.config/dotted/.private/.deep" = { mode = "copy" }
 "~/.config/dotted/.kept" = { exclude = ["notes.md"] }
+"~/.config/dotted/plain" = { dot_prefix = false }
+"~/.config/dotted/plain/dot-nvim/init.lua" = { source = "dot-config/dotted/plain/dot-nvim/init.lua", mode = "copy" }
 "~/.config/dotted/rc" = { source = "templates/rc", mode = "copy" }
 EOF
 mkdir -p "$DOTS/dotted/templates"
@@ -209,6 +211,9 @@ mkdir -p "$DOTS/dotted/dot-config/dotted/dot-kept" "$HOME/.config/dotted/.kept"
 echo "notes" >"$DOTS/dotted/dot-config/dotted/dot-kept/notes.md"
 echo "old" >"$DOTS/dotted/dot-config/dotted/dot-kept/old.conf"
 echo "kept" >"$HOME/.config/dotted/.kept/kept.conf"
+mkdir -p "$HOME/.config/dotted/plain/dot-nvim"
+echo "init" >"$HOME/.config/dotted/plain/dot-nvim/init.lua"
+echo "plain" >"$HOME/.config/dotted/plain/dot-nvim/plain.lua"
 mkdir -p "$HOME/.config/dotted/.private"
 echo "deep" >"$HOME/.config/dotted/.private/.deep"
 echo "beside" >"$HOME/.config/dotted/.private/beside.conf"
@@ -256,6 +261,10 @@ assert "readlink $HOME/.config/dotted/.kept/kept.conf" "$STORED/dot-kept/kept.co
 assert "cat $STORED/dot-kept/notes.md" "notes"
 assert_fail "test -e $STORED/dot-kept/old.conf"
 assert "ls -A $HOME/.config/dotted/.kept" "kept.conf"
+# an entry without dot_prefix in the group keeps the names in it as they are
+assert "cat $STORED/plain/dot-nvim/init.lua" "init"
+assert "cat $HOME/.config/dotted/plain/dot-nvim/init.lua" "init"
+assert "readlink $HOME/.config/dotted/plain/dot-nvim/plain.lua" "$STORED/plain/dot-nvim/plain.lua"
 # an entry deploys this from another file, so the live edit stays as it is
 assert "cat $HOME/.config/dotted/rc" "edited"
 assert_fail "test -e $STORED/rc"
