@@ -302,6 +302,16 @@ fn replaces_urls() -> bool {
         .is_some_and(|urls| !urls.is_empty())
 }
 
+/// `host` without the default port, where that is a registry mise treats in a
+/// way of its own.
+fn known(host: &str) -> &str {
+    match host {
+        "ghcr.io:443" => "ghcr.io",
+        "quay.io:443" => "quay.io",
+        host => host,
+    }
+}
+
 /// Google's registries, whose tag listings say when each image was uploaded.
 fn google(host: &str) -> bool {
     let host = host.strip_suffix(":443").unwrap_or(host);
@@ -355,6 +365,7 @@ pub(in super::super) struct Hosted<'a> {
 
 impl<'a> Hosted<'a> {
     pub(in super::super) async fn open(host: &'a str, repo: &'a str) -> Result<Self> {
+        let host = known(host);
         Ok(Self {
             host,
             repo,
@@ -1070,7 +1081,8 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
                         // nor must a registry this machine cannot reach.
                         Err(err)
                             if unavailable(&err)
-                                || r.registry().is_some_and(|(host, _)| host != "ghcr.io") =>
+                                || r.registry()
+                                    .is_some_and(|(host, _)| known(host) != "ghcr.io") =>
                         {
                             warn!("keeping {}: {err:#}", image.text);
                             None
@@ -1208,6 +1220,10 @@ mod tests {
         assert!(image("https://quay.io/app:1", 0).is_none());
         assert!(image("quay.io:$PORT/app:1", 0).is_none());
         assert!(google("us-docker.pkg.dev") && google("eu.gcr.io") && google("gcr.io:443"));
+        assert_eq!(
+            (known("ghcr.io:443"), known("ghcr.io:8443")),
+            ("ghcr.io", "ghcr.io:8443")
+        );
         assert!(!google("evilgcr.io") && !google("gcr.io.example.com"));
     }
 

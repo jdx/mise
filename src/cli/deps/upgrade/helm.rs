@@ -10,7 +10,6 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use eyre::{OptionExt, Result, WrapErr, bail};
 use jiff::Timestamp;
-use mise_util::redactions::strip_credentials_in_value;
 use regex::Regex;
 use semver::{Comparator, Op, Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -118,6 +117,25 @@ enum Source {
     Index(String),
     /// A registry, and the repository of the chart on it.
     Oci(String, String),
+}
+
+impl Source {
+    /// The host, for messages: the rest of an address can hold a login.
+    fn host(&self) -> String {
+        let url = match self {
+            Self::Index(url) => url.clone(),
+            Self::Oci(host, _) => format!("https://{host}"),
+        };
+        let url = reqwest::Url::parse(&url).ok();
+        let host = url
+            .as_ref()
+            .and_then(|url| Some((url.host_str()?, url.port())));
+        match host {
+            Some((host, Some(port))) => format!("{host}:{port}"),
+            Some((host, None)) => host.to_string(),
+            None => "its repository".to_string(),
+        }
+    }
 }
 
 /// A released version of a chart, as its repository writes it.
@@ -673,10 +691,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             if !listings.contains_key(&source) {
                 let listing = Listing::read(&source)
                     .await
-                    .wrap_err_with(|| {
-                        let repository = strip_credentials_in_value(&dep.repository);
-                        format!("listing releases in {repository}")
-                    })
+                    .wrap_err_with(|| format!("listing releases on {}", source.host()))
                     .inspect_err(keep);
                 listings.insert(source.clone(), listing.ok());
             }
@@ -919,6 +934,21 @@ generated: "2026-12-27T17:33:13.464545313-06:00"
         let dep = dependency("^1.0.0");
         let choice = choose(&dep, None, &source, &builds, true, deadline).await;
         assert_eq!(choice.unwrap(), Choice::Defer);
+    }
+
+    #[test]
+    fn a_message_names_only_the_host() {
+        let index = |url: &str| Source::Index(url.into()).host();
+        assert_eq!(
+            index("https://me:pw@charts.example/token/x?key=y"),
+            "charts.example"
+        );
+        assert_eq!(index("http://127.0.0.1:80801/x"), "its repository");
+        assert_eq!(index("http://127.0.0.1:8080/x"), "127.0.0.1:8080");
+        assert_eq!(
+            Source::Oci("localhost:5000".into(), "app".into()).host(),
+            "localhost:5000"
+        );
     }
 
     #[test]

@@ -162,7 +162,7 @@ assert "$upgrade --bump --minimum-release-age 7d --package undated --package gon
 ["gone",true]'
 # A login in the repository's address stays out of the output.
 sed -i.bak "s|$http/gone|http://me:hunter2@127.0.0.1:$HTTP_PORT/gone|" other/Chart.yaml
-assert_contains "$upgrade --bump --package gone 2>&1" "keeping gone 1.0.0: listing releases in http"
+assert_contains "$upgrade --bump --package gone 2>&1" "keeping gone 1.0.0: listing releases on 127.0.0.1:$HTTP_PORT"
 assert_not_contains "$upgrade --bump --package gone 2>&1" "hunter2"
 rm -r other
 
