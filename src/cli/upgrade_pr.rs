@@ -34,6 +34,7 @@ use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 use super::deps::upgrade as deps_upgrade;
 
 mod closed;
+pub(super) mod dashboard;
 pub(super) mod links;
 pub(super) mod lock_changes;
 mod notes;
@@ -458,6 +459,9 @@ pub(super) enum Outcome {
     Published(Vec<String>),
     /// There was nothing to publish.
     Done,
+    /// Someone closed this pull request with the same updates, so no other was
+    /// opened.
+    TurnedDown(u64),
     /// The branch has commits mise did not make, so the run left it alone.
     LeftAlone,
 }
@@ -616,6 +620,7 @@ where
 
     let target = Target { branch, base };
     let left_alone = std::cell::Cell::new(false);
+    let turned_down = std::cell::Cell::new(None);
     let named = std::cell::RefCell::new(vec![]);
     let notes = std::cell::RefCell::new(None);
     let result = publish(
@@ -624,7 +629,7 @@ where
         &repo,
         &target,
         &start,
-        (&left_alone, &named, &notes),
+        (&left_alone, &turned_down, &named, &notes),
         run,
     )
     .await;
@@ -685,10 +690,11 @@ where
             Ok(_) => eyre!(restoring),
         });
     }
-    result.map(|pr| match (left_alone.get(), pr) {
-        (true, _) => Outcome::LeftAlone,
-        (false, Some(_)) => Outcome::Published(named.take()),
-        (false, None) => Outcome::Done,
+    result.map(|pr| match (left_alone.get(), pr, turned_down.get()) {
+        (true, _, _) => Outcome::LeftAlone,
+        (false, Some(_), _) => Outcome::Published(named.take()),
+        (false, None, Some(number)) => Outcome::TurnedDown(number),
+        (false, None, None) => Outcome::Done,
     })
 }
 
@@ -842,15 +848,11 @@ impl RebaseRequest {
     }
 }
 
-/// The branches that `wanted` accepts whose open pull requests to `base`, or
-/// without one to the current branch, mise opened and have merge conflicts,
-/// with the pull requests' numbers.
-pub(super) async fn conflicting(
-    base: Option<&str>,
-    wanted: impl Fn(&str) -> bool,
-) -> Result<BTreeMap<String, u64>> {
-    let root = crate::git::Git::get_root()
-        .wrap_err("`mise upgrade --pr-conflicts` runs in a git repository")?;
+/// The checkout, the GitHub repository its remote names, and the branch pull
+/// requests target: `base`, or else the current one. `what` needs a token for it.
+fn remote_repo(base: Option<&str>, what: &str) -> Result<(GitRepo, GithubRepo, String)> {
+    let root =
+        crate::git::Git::get_root().wrap_err_with(|| format!("{what} needs a git repository"))?;
     let git = GitRepo::new(root, true)?;
     let base = match base {
         Some(base) => base.to_string(),
@@ -859,13 +861,24 @@ pub(super) async fn conflicting(
         })?,
     };
     let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
-    git.check_push_urls(&repo)?;
     if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
         bail!(
-            "--pr-conflicts needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+            "{what} needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
             repo.host
         );
     }
+    Ok((git, repo, base))
+}
+
+/// The branches that `wanted` accepts whose open pull requests to `base`, or
+/// without one to the current branch, mise opened and have merge conflicts,
+/// with the pull requests' numbers.
+pub(super) async fn conflicting(
+    base: Option<&str>,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, u64>> {
+    let (git, repo, base) = remote_repo(base, "--pr-conflicts")?;
+    git.check_push_urls(&repo)?;
     let mut branches = BTreeMap::new();
     for (number, branch) in repo.open_mise_pulls(&base).await? {
         if wanted(&branch) && repo.has_conflicts(number).await? {
@@ -1043,9 +1056,11 @@ fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 /// What [`publish`] finds besides the pull request: whether it left the branch
-/// alone, the updates it published, and the release notes left to look up.
+/// alone, the closed pull request that turned the update down, the updates it
+/// published, and the release notes left to look up.
 type Found<'a> = (
     &'a std::cell::Cell<bool>,
+    &'a std::cell::Cell<Option<u64>>,
     &'a std::cell::RefCell<Vec<String>>,
     &'a std::cell::RefCell<Option<notes::Pending>>,
 );
@@ -1058,7 +1073,7 @@ async fn publish<F>(
     repo: &GithubRepo,
     target: &Target,
     start: &Start,
-    (left_alone, named, notes): Found<'_>,
+    (left_alone, turned_down, named, notes): Found<'_>,
     run: F,
 ) -> Result<Option<PullRequest>>
 where
@@ -1516,6 +1531,7 @@ where
             "pull request #{} with these updates was closed, so no other was opened; reopen it to have them after all, or wait for a newer version: {}",
             pull.number, pull.html_url
         );
+        turned_down.set(Some(pull.number));
         return Ok(None);
     }
     let body = pr_body(
@@ -3330,6 +3346,74 @@ impl GithubRepo {
             }
         }
         Ok(found)
+    }
+
+    /// The number and text of the open issue that is the dependency dashboard,
+    /// which starts with `marker`. The newest if there are several: an old one
+    /// that someone reopened does not take over from the one that replaced it.
+    /// Anyone can open an issue that looks like it, so only one by someone the
+    /// repository let in counts.
+    async fn dashboard(&self, marker: &str) -> Result<Option<(u64, String)>> {
+        #[derive(Deserialize)]
+        struct Issue {
+            number: u64,
+            /// Set for a pull request, which GitHub lists as an issue too.
+            pull_request: Option<serde_json::Value>,
+            #[serde(flatten)]
+            text: Comment,
+        }
+        for page in 1.. {
+            let mut url = self.url("issues")?;
+            url.query_pairs_mut()
+                .append_pair("state", "open")
+                .append_pair("sort", "created")
+                .append_pair("direction", "desc")
+                .append_pair("per_page", "100")
+                .append_pair("page", &page.to_string());
+            let issues: Vec<Issue> = self.request(Method::GET, url, None).await?;
+            let last = issues.len() < 100;
+            let found = issues.into_iter().find(|issue| {
+                let body = issue.text.body.as_deref().unwrap_or_default();
+                issue.pull_request.is_none() && body.starts_with(marker) && issue.text.is_trusted()
+            });
+            if let Some(issue) = found {
+                return Ok(Some((issue.number, issue.text.body.unwrap_or_default())));
+            }
+            if last {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// The address of this repository in a browser.
+    fn page(&self) -> String {
+        // An Enterprise Server has both on one origin; github.com does not.
+        let server = match self.api_url.strip_suffix("/api/v3") {
+            Some(server) => server.to_string(),
+            None => format!("https://{}", self.host),
+        };
+        format!("{server}/{}/{}", self.owner, self.name)
+    }
+
+    async fn open_issue(&self, title: &str, body: &str) -> Result<()> {
+        let url = self.url("issues")?;
+        let _: serde_json::Value = self
+            .request(
+                Method::POST,
+                url,
+                Some(json!({ "title": title, "body": body })),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn edit_issue(&self, number: u64, body: &str) -> Result<()> {
+        let url = self.url(&format!("issues/{number}"))?;
+        let _: serde_json::Value = self
+            .request(Method::PATCH, url, Some(json!({ "body": body })))
+            .await?;
+        Ok(())
     }
 
     /// Whether pull request `number` has merge conflicts. GitHub works that

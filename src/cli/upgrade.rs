@@ -2825,10 +2825,11 @@ async fn warn_hidden_release_ignored_by_minimum_release_age(
     age: Option<&str>,
     suffix: &str,
 ) {
+    let name = crate::toolset::install_state::state_short(&tv.ba().short);
+    super::upgrade_pr::dashboard::note_held(&name, hidden_version);
     let (released, age) = hidden_release_details(config, tv, hidden_version, age).await;
     warn!(
-        "newer {} release {hidden_version}{released} ignored by minimum_release_age{age}; {suffix}",
-        crate::toolset::install_state::state_short(&tv.ba().short)
+        "newer {name} release {hidden_version}{released} ignored by minimum_release_age{age}; {suffix}"
     );
 }
 

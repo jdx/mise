@@ -42,6 +42,9 @@ pub struct UpgradePrsConfig {
     /// comment the release notes of the new versions on each pull request, copied from the GitHub releases of the tools and packages it updates; set to false to leave them out
     #[schemars(extend("default" = true))]
     pub release_notes: Option<bool>,
+    /// keep one issue in the repository that lists, for each group, its open pull requests, the releases waiting for minimum_release_age, the pull requests someone closed that are not opened again, and whether its last run failed; needs a token with write access to Issues
+    #[serde(default)]
+    pub dashboard: bool,
     /// the groups, each opening its own pull request on the branch named after it
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": GROUP_NAME_PATTERN}))]

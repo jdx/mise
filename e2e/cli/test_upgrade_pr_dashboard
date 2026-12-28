@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+
+# With `dashboard = true`, `mise upgrade --pr` keeps one issue that lists, for
+# each group, its open pull requests, the releases that wait for their release
+# age, the updates someone closed, and whether its last run failed. A run of
+# some groups keeps what the others found. A stand-in for GitHub answers on
+# loopback: the API, the releases of a tool, and git's smart HTTP protocol for
+# a local bare repository.
+
+export MISE_LOCKFILE=1 MISE_EXPERIMENTAL=1 MISE_USE_VERSIONS_HOST=0
+export MISE_FETCH_REMOTE_VERSIONS_CACHE=0s
+export MISE_GITHUB_TOKEN=test-token GITHUB_TOKEN=test-token
+export GITHUB_REPOSITORY=acme/app GITHUB_RUN_ID=77
+unset GITHUB_API_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN
+export API_LOG="$PWD/api.log"
+touch "$API_LOG"
+
+git init -q --bare -b main git/acme/app.git
+git -C git/acme/app.git config http.receivepack true
+REMOTE="$PWD/git/acme/app.git"
+
+start_http_server --handler - "$API_LOG" "$PWD/git" <<'PY'
+import datetime
+import http.server
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+
+LOG = sys.argv[1]
+GIT_ROOT = sys.argv[2]
+BOT = {"login": "mise-bot", "type": "Bot"}
+REPO = "/api/v3/repos/acme/app"
+RELEASES = "/api/v3/repos/acme/tool/releases"
+NOW = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+TAGS = {"v2.0.0": NOW, "v1.1.0": "2026-01-02T00:00:00Z", "v1.0.0": "2026-01-01T00:00:00Z"}
+COMMENTS = []
+# Issues and pull requests, which share their numbers. Anyone can open an issue
+# that looks like the dashboard.
+ITEMS = [
+    {
+        "id": 1,
+        "number": 1,
+        "title": "Dependency dashboard",
+        "body": "<!-- mise dashboard for main -->\nnot by mise",
+        "state": "open",
+        "user": {"login": "stranger", "type": "User"},
+        "author_association": "NONE",
+    }
+]
+
+
+def release(host, tag):
+    url = f"http://{host}/dl/{tag}/tool-"
+    return {
+        "tag_name": tag,
+        "draft": False,
+        "prerelease": False,
+        "created_at": TAGS[tag],
+        "published_at": TAGS[tag],
+        "assets": [
+            {"name": f"tool-{name}", "browser_download_url": url + name, "url": url + name}
+            for name in ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
+        ],
+    }
+
+
+def show(pull):
+    """A pull request as GitHub shows one, with its head and base in full."""
+    head = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
+    return dict(pull, head=head, base={"ref": pull["base"]}, mergeable=True)
+
+
+def commits(pull):
+    bare = ["git", "-C", f"{GIT_ROOT}/acme/app.git"]
+    shas = subprocess.run(
+        [*bare, "rev-list", f"main..{pull['head']}"], capture_output=True, text=True
+    ).stdout.split()
+    found = []
+    for sha in shas:
+        shown = subprocess.run(
+            [*bare, "show", "-s", "--format=%T%n%ae%n%P%n%B", sha], capture_output=True, text=True
+        ).stdout
+        tree, email, parents, message = shown.split("\n", 3)
+        found.append({
+            "sha": sha,
+            "commit": {"message": message, "tree": {"sha": tree}, "author": {"email": email}},
+            "parents": [{"sha": parent} for parent in parents.split()],
+        })
+    return found
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"method": self.command, "path": self.path, "body": body}) + "\n")
+        return body
+
+    def git(self):
+        path, _, query = self.path.partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        env = dict(
+            os.environ,
+            GIT_PROJECT_ROOT=GIT_ROOT,
+            GIT_HTTP_EXPORT_ALL="1",
+            REQUEST_METHOD=self.command,
+            PATH_INFO=path,
+            QUERY_STRING=query,
+            CONTENT_TYPE=self.headers.get("Content-Type", ""),
+            CONTENT_LENGTH=str(length),
+            HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""),
+            GIT_PROTOCOL=self.headers.get("Git-Protocol", ""),
+            REMOTE_ADDR="127.0.0.1",
+        )
+        out = subprocess.run(
+            ["git", "http-backend"],
+            input=self.rfile.read(length),
+            env=env,
+            capture_output=True,
+        ).stdout
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+        head, _, data = out.partition(sep)
+        status, headers = 200, []
+        for line in head.decode().splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            else:
+                headers.append((name, value.strip()))
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        host = self.headers["Host"]
+        path, _, query = self.path.partition("?")
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(query).items()}
+        first = query.get("page", "1") == "1"
+        if path.startswith("/acme/app.git/"):
+            return self.git()
+        if path.startswith("/item/"):
+            return self.send(200, ITEMS[int(path.rsplit("/", 1)[1]) - 1])
+        if path.startswith("/dl/"):
+            return self.send(200, b"#!/bin/sh\necho tool\n")
+        if path == RELEASES:
+            return self.send(200, [release(host, tag) for tag in TAGS if first])
+        if path.removeprefix(RELEASES + "/tags/") in TAGS:
+            return self.send(200, release(host, path.rsplit("/", 1)[1]))
+        self.record()
+        if path == REPO + "/issues":
+            # LOG.refuse makes issues fail, as for a token without access.
+            if os.path.exists(LOG + ".refuse"):
+                return self.send(403, {"message": "Resource not accessible by integration"})
+            found = [i for i in ITEMS if first and i["state"] == query["state"]]
+            return self.send(200, found[::-1] if query["direction"] == "desc" else found)
+        if path == REPO + "/pulls":
+            pulls = [i for i in ITEMS if "pull_request" in i and i["state"] == query["state"]]
+            head = query.get("head", "").partition(":")[2]
+            return self.send(200, [show(p) for p in pulls if first and head in ("", p["head"])])
+        parts = path.removeprefix(REPO + "/").split("/")
+        if parts[0] == "issues" and parts[-1] == "comments":
+            number = int(parts[1])
+            return self.send(200, [c for c in COMMENTS if first and c["number"] == number])
+        if parts[0] == "pulls":
+            pull = ITEMS[int(parts[1]) - 1]
+            if parts[-1] == "commits":
+                return self.send(200, commits(pull) if first else [])
+            return self.send(200, dict(show(pull), commits=len(commits(pull))))
+        self.send(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        if self.path.startswith("/acme/app.git/"):
+            return self.git()
+        body = self.record()
+        parts = self.path.removeprefix(REPO + "/").split("/")
+        if parts[-1] == "comments":
+            comment = {"id": len(COMMENTS) + 1, "number": int(parts[1]), "body": body["body"], "user": BOT}
+            COMMENTS.append(comment)
+            return self.send(201, comment)
+        if parts not in (["issues"], ["pulls"]):
+            return self.send(404, {"message": "Not Found"})
+        number = len(ITEMS) + 1
+        item = dict(body, id=number, number=number, state="open", user=BOT, author_association="NONE")
+        item["html_url"] = f"https://github.example/acme/app/pull/{number}"
+        if parts == ["pulls"]:
+            item["pull_request"] = {}
+        else:
+            # GitHub can change the line ends and drop the last one.
+            item["body"] = body["body"].strip().replace("\n", "\r\n")
+        ITEMS.append(item)
+        self.send(201, item)
+
+    def do_PATCH(self):
+        body = self.record()
+        item = ITEMS[int(self.path.rsplit("/", 1)[1]) - 1]
+        item.update(body)
+        self.send(200, item)
+PY
+
+# The section of a group in the dashboard, which is issue $1.
+row() {
+  curl -fsS "http://127.0.0.1:$HTTP_PORT/item/$1" | jq -r .body | tr -d '\r' |
+    awk -v name="### $2" '/^###/ || /^<!--/ {on = ($0 == name); next} on && NF'
+}
+# How many times mise wrote to an issue that is not a pull request.
+writes() {
+  jq -s --arg issue "/issues/$1" '[.[] | select(.method == "PATCH" and (.path | endswith($issue)))] | length' "$API_LOG"
+}
+# The assertions run their command in another shell.
+export HTTP_PORT
+export -f row writes
+closes() {
+  curl -fsS -X PATCH -H 'Content-Type: application/json' -d '{"state":"closed"}' \
+    "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/$1" >/dev/null
+}
+
+mkdir -p project/sub
+cd project || exit 1
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+
+# One old release, and one from just now.
+cat >plan.sh <<'SH'
+cat >/dev/null
+if [ -n "$MOVE_ORIGIN" ]; then git -C CHECKOUT remote set-url origin "$MOVE_ORIGIN"; fi
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+out=
+if grep -q '^ecto 1.0$' mix.exs; then
+  out='{"name":"ecto","path":"mix.exs","from":"1.0","to":"2.0","published_at":"2026-01-01T00:00:00Z"},'
+fi
+# Whether the pull request is there already when this plan is made.
+if git --git-dir=REMOTE rev-parse -q --verify mise/upgrade-mix >/dev/null; then
+  echo published >>PLANS
+else
+  echo planning >>PLANS
+fi
+echo "[$out{\"name\":\"plug\",\"path\":\"mix.exs\",\"from\":\"1.0\",\"to\":\"9.0\",\"published_at\":\"$now\"}]"
+SH
+PLANS=$PWD/../plans.log
+sed "s|REMOTE|$REMOTE|; s|PLANS|$PLANS|; s|CHECKOUT|$PWD|" plan.sh >plan.sh.new
+mv plan.sh.new plan.sh
+cat >apply.sh <<'SH'
+cat >/dev/null
+sed 's/^ecto 1.0$/ecto 2.0/' mix.exs >mix.exs.new
+mv mix.exs.new mix.exs
+SH
+printf 'ecto 1.0\nplug 1.0\n' >mix.exs
+echo start >hex.lock
+cat >mise.toml <<EOF
+[tools]
+"github:acme/tool" = { version = "1.0.0", api_url = "http://127.0.0.1:$HTTP_PORT/api/v3" }
+
+[deps.mix.upgrade]
+files = ["mix.exs"]
+plan = 'sh "{{ config_root }}/plan.sh"'
+apply = 'sh "\$MISE_DEPS_ROOT/apply.sh"'
+
+[deps.hex.upgrade]
+files = ["hex.lock"]
+run = 'echo hex >>"$PLANS"; [ -z "\$FAIL_HEX" ] || exit 1; echo bumped >hex.lock'
+
+[upgrade_prs]
+dashboard = true
+minimum_release_age = "7d"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+
+[upgrade_prs.groups.mix]
+mix = ["*"]
+
+[upgrade_prs.groups.hex]
+hex = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.sub]
+dir = "sub"
+tools = ["*"]
+bump = true
+EOF
+cat >sub/mise.toml <<EOF
+[tools]
+"github:acme/tool" = { version = "1.1.0", api_url = "http://127.0.0.1:$HTTP_PORT/api/v3" }
+EOF
+mise trust -q
+mise trust -q sub
+mise install
+(cd sub && mise install && mise lock)
+mise lock
+git add -A
+git commit -qm init
+git push -q "$REMOTE" HEAD:main
+
+# A dry run writes no dashboard.
+mise upgrade --pr --dry-run >/dev/null
+assert_not_contains "cat $API_LOG" '"POST"'
+
+# A run of every group opens it, though a stranger's issue has its marker, and
+# lists a group that failed and one in another directory too.
+assert_fail "FAIL_HEX=1 mise upgrade --pr"
+assert_contains "grep '\"title\": \"Dependency dashboard\"' $API_LOG" '"POST"'
+assert "row 4 tools" '- Open: #2
+- Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
+assert "row 4 mix" '- Open: #3
+- Waiting for the minimum release age: `plug` `9.0`'
+# What waits is looked up once the pull request is there and the groups after it
+# had their turn.
+assert "tail -n 2 $PLANS" "hex
+published"
+assert "row 4 hex" "- The last run failed. [Its log](http://127.0.0.1:$HTTP_PORT/acme/app/actions/runs/77) says why."
+assert "row 4 sub" '- Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
+assert "curl -fsS http://127.0.0.1:$HTTP_PORT/item/1 | jq -r .body" "<!-- mise dashboard for main -->
+not by mise"
+
+# A run of one group edits the same issue and keeps the rows of the others.
+mise upgrade --pr --group hex
+assert "row 4 hex" "- Open: #5"
+assert_contains "row 4 tools" '`2.0.0`'
+assert_contains "row 4 mix" '`9.0`'
+assert_contains "row 4 sub" '`2.0.0`'
+assert "writes 4" "1"
+
+# With nothing new, it stays as it is.
+mise upgrade --pr --group hex
+assert "writes 4" "1"
+
+# An update someone closed is not opened again, and the dashboard says so.
+closes 3
+mise upgrade --pr --group mix
+assert "row 4 mix" '- Waiting for the minimum release age: `plug` `9.0`
+- Closed, so not opened again until a newer version: #3. Reopen one to take its updates.'
+
+# A run for pull requests with conflicts finds nothing about the groups, so it
+# only lists what is open now.
+closes 5
+mise upgrade --pr --pr-conflicts
+assert "row 4 hex" "Nothing is open. The next run of this group says whether it is up to date."
+assert_contains "row 4 mix" "#3. Reopen"
+assert_contains "row 4 tools" "- Open: #2"
+assert_contains "row 4 tools" '`2.0.0`'
+
+# Someone else's commit on a branch: the run leaves it alone, and with it goes
+# the look for what waits, so the dashboard keeps what it said.
+tools_branch=$(curl -fsS "http://127.0.0.1:$HTTP_PORT/item/2" | jq -r '.head | if type == "object" then .ref else . end')
+git clone -q "$REMOTE" ../fixup
+(
+  cd ../fixup || exit 1
+  git checkout -q "$tools_branch"
+  echo more >more.txt
+  git add more.txt
+  git -c user.email=other@example.com -c user.name=Other commit -qm "fix up"
+  git push -q origin "$tools_branch"
+)
+mise upgrade --pr --group tools
+assert "row 4 tools" '- Open: #2
+- A branch has commits that this group did not make, so the last run left it alone.
+- Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
+
+# Without access to issues the updates still go through: here one that is newer
+# than the closed one.
+for script in plan.sh apply.sh; do
+  sed 's/2\.0/3.0/' "$script" >"$script.new"
+  mv "$script.new" "$script"
+done
+git commit -qam "a newer ecto"
+git push -q "$REMOTE" HEAD:main
+touch "$API_LOG.refuse"
+assert_contains "mise upgrade --pr --group mix 2>&1" "could not update the dependency dashboard, which needs a token with write access to Issues"
+assert "curl -fsS http://127.0.0.1:$HTTP_PORT/item/6 | jq -r .state" "open"
+assert_contains "git -C $REMOTE show mise/upgrade-mix:mix.exs" "ecto 3.0"
+rm "$API_LOG.refuse"
+
+# A plan that changes the remote does not take the dashboard elsewhere, whether
+# or not the group itself goes through.
+assert_not_contains "row 4 mix" "#6"
+# Naming packages takes a plan before any group runs.
+assert_contains "cat mise.toml" 'mix = ["*"]'
+sed 's/^mix = \["\*"\]$/mix = ["ecto", "plug"]/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "name the packages"
+git push -q "$REMOTE" HEAD:main
+MOVE_ORIGIN="http://127.0.0.1:$HTTP_PORT/acme/other.git" mise upgrade --pr --group mix || true
+assert "git remote get-url origin" "http://127.0.0.1:$HTTP_PORT/acme/other.git"
+assert_contains "row 4 mix" "- Open: #6"
+assert_not_contains "cat $API_LOG" "/acme/other/issues"
+git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+
+# An old dashboard that someone reopens does not take over from the one that
+# replaced it.
+closes 4
+mise upgrade --pr --group hex
+new=$(curl -fsS "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues?state=open&direction=desc" |
+  jq '[.[] | select(.title == "Dependency dashboard")][0].number')
+for change in '4 {"state":"open"}' "$new {\"body\":\"<!-- mise dashboard for main -->\"}"; do
+  curl -fsS -X PATCH -H 'Content-Type: application/json' -d "${change#* }" \
+    "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/${change%% *}" >/dev/null
+done
+old=$(writes 4)
+mise upgrade --pr --group hex
+assert "writes 4" "$old"
+assert "writes $new" "1"
+assert_contains "curl -fsS http://127.0.0.1:$HTTP_PORT/item/$new | jq -r .body" "### hex"
+
+# It is off unless the project asks for it.
+sed 's/^dashboard = true$//' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "no dashboard"
+git push -q "$REMOTE" HEAD:main
+listed=$(grep -c '/app/issues?' "$API_LOG")
+mise upgrade --pr --group tools
+assert "grep -c '/app/issues?' $API_LOG" "$listed"

@@ -384,6 +384,10 @@ const keyGuides: Record<string, Guide> = {
     text: "Release notes",
     link: "/dev-tools/upgrade-prs.html#release-notes",
   },
+  "upgrade_prs.dashboard": {
+    text: "Dependency dashboard",
+    link: "/dev-tools/update-automation.html#dependency-dashboard",
+  },
   "upgrade_prs.groups.<key>.minimum_release_age": {
     text: "Release age",
     link: "/dev-tools/update-groups.html#release-age",

@@ -1,7 +1,7 @@
 //! Explicit package realization against the current evaluation and trust keys.
 use super::super::roots::NixRoot;
 use super::{Config, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
-use super::{output, runtime};
+use super::{asked, output, runtime};
 use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{LocalFlake, ResolvedInstallable};
@@ -283,19 +283,30 @@ pub(super) fn stage<R: Read>(
         .as_ref()
         .map(|policy| policy.prepare(resolved, name))
         .transpose()?;
-    let (dir, path) = output::stage(
-        resolved,
-        purpose,
-        root,
-        client,
-        if offline && local.is_some() {
+    let asked = asked::Asked::default();
+    let look = |lookup| {
+        output::stage(resolved, purpose, root, client, lookup, |key: &str| {
+            asked.fetch(key, &fetch)
+        })
+        .map_err(|err| super::super::roots::hint_short_root(err, root))
+    };
+    let (found, unanswered) = asked.run(|| {
+        look(if offline && local.is_some() {
             output::Lookup::LocalOffline
         } else {
             output::Lookup::signed(offline)
-        },
-        &fetch,
-    )
-    .map_err(|err| super::super::roots::hint_short_root(err, root))?;
+        })
+    });
+    let (found, no_answer) = match (found, local) {
+        (Err(err), Some(policy)) if unanswered => {
+            let err = policy.finished(root, (resolved, name), err)?;
+            // As with --offline from here on: no request, and no new build.
+            (look(output::Lookup::LocalOffline), Some(err))
+        }
+        (found, _) => (found, None),
+    };
+    let offline = offline || no_answer.is_some();
+    let (dir, path) = found?;
     if let Some(path) = path {
         return Ok((dir, path));
     }
@@ -306,15 +317,18 @@ pub(super) fn stage<R: Read>(
         )
     })?;
     let prepared = prepared.expect("local policy checked above");
-    match purpose {
-        output::Purpose::Run(app) => {
-            let report = policy.realize(prepared, root, client, &dir, offline, (fetch, go::get))?;
-            let path = app.path(&report, &dir.path.join("r"))?;
-            Ok((dir, path))
-        }
+    let built = match purpose {
+        output::Purpose::Run(app) => policy
+            .realize(prepared, root, client, &dir, offline, (fetch, go::get))
+            .and_then(|report| Ok(app.path(&report, &dir.path.join("r"))?))
+            .map(|path| (dir, path)),
         output::Purpose::Build(_) => {
             policy.realize_build(prepared, root, client, dir, offline, (fetch, go::get))
         }
+    };
+    match no_answer {
+        Some(err) => asked::instead(logical, &err, built),
+        None => built,
     }
 }
 
