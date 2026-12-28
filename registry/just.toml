@@ -9,3 +9,8 @@ backends = [
 description = "Just a command runner"
 test = { cmd = "just --version", expected = "just {{version}}" }
 version_order = "semver"
+
+# JUST_COMPLETE makes just print the script itself. Without it, recent versions print a line
+# that runs just again. Older versions ignore it and print a script for --completions.
+[completions]
+just = { run = "just --completions {shell}", env = { JUST_COMPLETE = "{shell}" } }

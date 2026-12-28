@@ -21,9 +21,43 @@ const EMPTIED: &str = ".emptied";
 pub(super) const OFFLINE_MISS: &str =
     "missing signed flake build receipt and no independent local build pin in offline mode";
 
+/// How to get rid of a finished build that `pin` refers to, unless `err` says
+/// that the system refused to read or write. Then nothing is known to be wrong
+/// with that build, and a new one needs the same access.
+pub(super) fn from_scratch(pin: &Path, err: &eyre::Report) -> String {
+    use nix::errno::Errno::*;
+    let refused = err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .filter_map(|cause| cause.raw_os_error().map(nix::errno::Errno::from_raw))
+        .any(|errno| {
+            matches!(
+                errno,
+                EACCES | EPERM | EIO | ENOSPC | EDQUOT | EROFS | EMFILE | ENFILE | ENOMEM
+            )
+        });
+    if refused {
+        return String::new();
+    }
+    format!(
+        ". To build it from scratch, delete {} and run this again with network access",
+        pin.display()
+    )
+}
+
 // Open the host pin without following links or blocking on special files.
 // It names one immutable generation and authenticates the entire receipt.
 fn read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
+    try_read_pin(path).map_err(|err| {
+        let hint = from_scratch(path, &err);
+        err.wrap_err(format!(
+            "cannot read the record of a finished local build in {}{hint}",
+            path.display()
+        ))
+    })
+}
+
+fn try_read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
     let mut file = match File::options()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -240,7 +274,17 @@ impl Entry {
         // A previous commit may have made the pin visible before its sync failed.
         gc::sync_dir(self.pin.parent().unwrap())?;
         let work = self.generations.join(id);
-        roots::private(&work)?;
+        self.open(&work, pin).map(Some).map_err(|err| {
+            let hint = from_scratch(&self.pin, &err);
+            err.wrap_err(format!(
+                "cannot use the finished local build in {}{hint}",
+                work.display()
+            ))
+        })
+    }
+
+    fn open(&self, work: &Path, pin: [u8; 32]) -> Result<(LocalBuildReceipt, PathBuf, PathBuf)> {
+        roots::private(work)?;
         let store = work.join("store");
         let builds = work.join("builds");
         if self.is_emptied()? {
@@ -250,8 +294,7 @@ impl Entry {
         roots::private(&store)?;
         roots::private(&builds)?;
         let receipt = LocalBuildReceipt::open(&work.join("receipt"), pin)?;
-
-        Ok(Some((receipt, store, builds)))
+        Ok((receipt, store, builds))
     }
 
     /// Whether only the relocated copy of the finished build is left.
@@ -511,6 +554,59 @@ mod tests {
         assert!(read_pin(&pin).is_err());
         fs::write(&pin, "short")?;
         assert!(read_pin(&pin).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_build_that_cannot_be_used_is_named() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let dir = tmp.path().canonicalize()?;
+        let entry = Entry {
+            _lock: File::open(&dir)?,
+            generations: dir.clone(),
+            pin: dir.join("key"),
+        };
+        let pin = |bytes: &[u8]| -> Result<()> {
+            fs::write(&entry.pin, bytes)?;
+            Ok(fs::set_permissions(
+                &entry.pin,
+                fs::Permissions::from_mode(0o600),
+            )?)
+        };
+        let error = || format!("{:#}", entry.existing().err().unwrap());
+        let hint = format!("To build it from scratch, delete {}", entry.pin.display());
+        pin(&[b'a'; ID + 32])?;
+        let work = dir.join("a".repeat(ID));
+        let build = format!("the finished local build in {}", work.display());
+        let named = |cause: &str| {
+            let err = error();
+            assert!(err.contains(&build) && err.contains(&hint), "{err}");
+            assert!(err.ends_with(cause), "{err}");
+        };
+        // The whole folder, the receipt, and one that is not the pinned one.
+        named("No such file or directory (os error 2)");
+        for name in ["store", "builds"] {
+            runtime::private_dir(&work)?;
+            runtime::private_dir(&work.join(name))?;
+        }
+        named("No such file or directory (os error 2)");
+        let receipt = work.join("receipt");
+        fs::write(&receipt, "{}")?;
+        named("local build receipt digest mismatch");
+        // Deleting anything doesn't help here.
+        fs::set_permissions(&receipt, fs::Permissions::from_mode(0o000))?;
+        if File::open(&receipt).is_err() {
+            let err = error();
+            assert!(err.contains(&build) && !err.contains("delete"), "{err}");
+        }
+        pin(b"short")?;
+        let err = error();
+        assert!(
+            err.contains(&hint) && err.ends_with("Nix build pin"),
+            "{err}"
+        );
         Ok(())
     }
 

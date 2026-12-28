@@ -2,3 +2,6 @@ backends = ["aqua:apple/pkl", "asdf:mise-plugins/asdf-pkl"]
 description = "A configuration as code language with rich validation and tooling"
 test = { cmd = "pkl --version", expected = "Pkl {{version}}" }
 version_order = "semver"
+
+[completions]
+pkl = { run = "pkl shell-completion {shell}", shells = ["bash", "fish"] }

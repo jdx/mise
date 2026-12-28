@@ -271,8 +271,8 @@ pub(crate) struct Upgrade {
     /// one each for GitHub Actions and Docker images. It moves
     /// past the configured ranges, and gives each breaking package update a
     /// pull request of its own. Releases have to be 7 days old, or as old as
-    /// `minimum_release_age` says when it is set, except for Go modules, a
-    /// `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run`
+    /// `minimum_release_age` says when it is set, except for a `run`
+    /// provider, and Cargo before 1.97, which cannot wait. `--dry-run`
     /// lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take
     /// their place.
     ///

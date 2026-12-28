@@ -326,9 +326,10 @@ impl TaskExecutor {
                     let source_baseline = if task.sources.is_empty() {
                         None
                     } else {
-                        crate::task::task_source_checker::source_baseline_path(task, config)
+                        crate::task::task_source_checker::source_baseline(task, config)
                             .await
                             .ok()
+                            .flatten()
                     };
                     let parallel_parent = crate::task::ParallelParent {
                         dependency_outputs,
