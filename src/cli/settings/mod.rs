@@ -136,8 +136,8 @@ impl Commands {
 }
 
 impl Settings {
-    /// The value given on the command line.
-    pub(crate) fn stored_values(&self) -> Vec<&str> {
+    /// The key and value given on the command line.
+    pub(crate) fn stored_values(&self) -> Vec<(&str, &str)> {
         let (key, value) = match &self.command {
             Some(Commands::Add(cmd)) => (Some(&cmd.setting), &cmd.value),
             Some(Commands::Set(cmd)) => (Some(&cmd.setting), &cmd.value),

@@ -117,12 +117,12 @@ pub(crate) struct Set {
 }
 
 impl Set {
-    /// The values given on the command line.
-    pub(crate) fn stored_values(&self) -> Vec<&str> {
+    /// The keys and values given on the command line.
+    pub(crate) fn stored_values(&self) -> Vec<(&str, &str)> {
         self.env_vars
             .iter()
             .flatten()
-            .filter_map(|var| var.value.as_deref())
+            .filter_map(|var| Some((var.key.as_str(), var.value.as_deref()?)))
             .collect()
     }
 

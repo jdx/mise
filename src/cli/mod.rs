@@ -435,8 +435,8 @@ pub(crate) enum Commands {
 }
 
 impl Commands {
-    /// The values given on the command line for the command to write to a config file.
-    fn stored_values(&self) -> Vec<&str> {
+    /// The keys and values given on the command line for the command to write to a config file.
+    fn stored_values(&self) -> Vec<(&str, &str)> {
         match self {
             Self::Config(cmd) => cmd.stored_values(),
             Self::Set(cmd) => cmd.stored_values(),
@@ -1839,9 +1839,12 @@ fn validate_cd_path(cd: &Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// The value of a `KEY VALUE` or `KEY=VALUE` command line.
-fn stored_value<'a>(key: &'a str, value: Option<&'a str>) -> Option<&'a str> {
-    value.or_else(|| key.split_once('=').map(|(_, value)| value))
+/// The key and value of a `KEY VALUE` or `KEY=VALUE` command line.
+fn stored_value<'a>(key: &'a str, value: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+    match value {
+        Some(value) => Some((key, value)),
+        None => key.split_once('='),
+    }
 }
 
 /// `args` joined for the debug log. Each argument is redacted on its own:
@@ -1849,23 +1852,36 @@ fn stored_value<'a>(key: &'a str, value: Option<&'a str>) -> Option<&'a str> {
 /// and registered secrets are matched in the argument as written, so one that
 /// is a whole URL is hidden whole.
 ///
-/// `stored` are the values the command writes to a config file. One can be a
-/// secret nobody registered, so they are hidden, alone or after a `KEY=`.
-fn display_args(args: &[String], stored: &[&str]) -> String {
+/// `stored` are the keys and values the command writes to a config file. A
+/// value can be a secret nobody registered, so it is hidden, in `KEY=VALUE` or
+/// as an argument after its key.
+fn display_args(args: &[String], stored: &[(&str, &str)]) -> String {
+    let before_value = |i: usize, arg: &'_ str| {
+        stored
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .filter_map(|(key, value)| {
+                let before = arg.strip_suffix(value)?.len();
+                let hide = match arg[..before].strip_suffix('=') {
+                    // `KEY=VALUE`, or `--flag=KEY=VALUE`
+                    Some(name) => name
+                        .strip_suffix(key)
+                        .is_some_and(|flag| flag.is_empty() || flag.ends_with('=')),
+                    None => before == 0 && args[..i].iter().any(|arg| arg == key),
+                };
+                hide.then_some(before)
+            })
+            // One value can end another that has a `=` in it: hide the longest.
+            .min()
+    };
     args.iter()
-        .map(|arg| {
-            let key = stored
-                .iter()
-                .filter(|value| !value.is_empty())
-                .filter_map(|value| arg.strip_suffix(value))
-                .find(|key| key.is_empty() || key.ends_with('='));
-            match key {
-                Some(key) => format!(
-                    "{}[redacted]",
-                    mise_util::redactions::redact_output_in_arg(key)
-                ),
-                None => mise_util::redactions::redact_output_in_arg(arg),
-            }
+        .enumerate()
+        .map(|(i, arg)| match before_value(i, arg) {
+            Some(end) => format!(
+                "{}[redacted]",
+                mise_util::redactions::redact_output_in_arg(&arg[..end])
+            ),
+            None => mise_util::redactions::redact_output_in_arg(arg),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -1920,6 +1936,24 @@ mod tests {
             (
                 &["mise", "set", "-g", "A=hunter2", "B=x=y", "C="][..],
                 "mise set -g A=[redacted] B=[redacted] C=",
+            ),
+            (
+                &["mise", "set", "A=tail", "B=private=tail"],
+                "mise set A=[redacted] B=[redacted]",
+            ),
+            (
+                &["mise", "set", "A==", "B=c2VjcmV0=="],
+                "mise set A=[redacted] B=[redacted]",
+            ),
+            (
+                &["mise", "set", "B=A=tail", "A=tail"],
+                "mise set B=[redacted] A=[redacted]",
+            ),
+            // an argument that only looks like the value stays
+            (&["mise", "set", "A=set"], "mise set A=[redacted]"),
+            (
+                &["mise", "config", "set", "env.A", "config"],
+                "mise config set env.A [redacted]",
             ),
             (&["mise", "set", "A"], "mise set A"),
             (

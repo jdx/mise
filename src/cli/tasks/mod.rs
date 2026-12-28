@@ -88,8 +88,8 @@ impl Commands {
 }
 
 impl Tasks {
-    /// The environment values given on the command line.
-    pub(crate) fn stored_values(&self) -> Vec<&str> {
+    /// The environment variables given on the command line.
+    pub(crate) fn stored_values(&self) -> Vec<(&str, &str)> {
         let fields = match &self.command {
             Some(Commands::Add(cmd)) => &cmd.fields,
             Some(Commands::Set(cmd)) => &cmd.fields,

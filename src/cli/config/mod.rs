@@ -56,8 +56,8 @@ impl Config {
         matches!(&self.command, Some(Commands::Explain(cmd)) if cmd.reads_named_file(dir))
     }
 
-    /// The value given on the command line.
-    pub(crate) fn stored_values(&self) -> Vec<&str> {
+    /// The key and value given on the command line.
+    pub(crate) fn stored_values(&self) -> Vec<(&str, &str)> {
         match &self.command {
             Some(Commands::Set(cmd)) => super::stored_value(&cmd.key, cmd.value.as_deref())
                 .into_iter()
