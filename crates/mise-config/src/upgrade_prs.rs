@@ -85,7 +85,7 @@ impl UpgradePrsConfig {
     }
 }
 
-/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
+/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, git-submodule, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
 // No deny_unknown_fields: the provider keys are the flattened map.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct UpgradePrGroup {
@@ -108,13 +108,13 @@ pub struct UpgradePrGroup {
     pub dir: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age
     pub minimum_release_age: Option<String>,
-    /// packages exempt from minimum_release_age: crates, GitHub Actions repositories, Docker images, or Terraform providers and modules
+    /// packages exempt from minimum_release_age: crates, GitHub Actions repositories, Docker images, git submodules, or Terraform providers and modules
     #[serde(default)]
     pub age_exclude: Vec<String>,
     /// project-relative files or directories the docker and terraform providers skip
     #[serde(default)]
     pub exclude_paths: Vec<String>,
-    /// GitHub Actions, Docker images, and Terraform providers and modules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, provider or module); the ones this group's globs match do not go to a later group, and an excluded action is left alone by every group in the same directory
+    /// GitHub Actions, Docker images, git submodules, and Terraform providers and modules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, submodule, provider or module); the ones this group's globs match do not go to a later group, and an excluded action is left alone by every group in the same directory
     #[serde(default)]
     pub exclude_packages: Vec<String>,
     /// globs of the source repository URLs this group's packages come from, such as "https://github.com/jdx/*"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`

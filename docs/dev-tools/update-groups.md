@@ -106,24 +106,24 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 Each `[upgrade_prs.groups.<name>]` table accepts these keys. A group name may
 contain letters and digits with a single `.`, `_`, or `-` between them.
 
-| Key                   | What it does                                                                                                                                                                                                                                   |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                       |
-| `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                              |
-| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `terraform`, or a custom `[deps.<name>.upgrade]` provider                                                   |
-| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `docker`, `github-actions`, `terraform`, and `plan` providers                                                  |
-| `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                       |
-| `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                       |
-| `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                         |
-| `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                            |
-| `age_exclude`         | Crates, GitHub Actions repositories, Docker images, or Terraform providers and modules exempt from `minimum_release_age`                                                                                                                       |
-| `exclude_paths`       | Project-relative files or directories the `docker` and `terraform` providers skip                                                                                                                                                              |
-| `exclude_packages`    | GitHub Actions, reusable workflows, Docker images (`name` or `name:tag`), or Terraform providers and modules left untouched; they do not fall through to a later group, and an excluded action is skipped by every group in the same directory |
-| `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                                               |
-| `verify`              | Task to run after upgrading (as `--pr-verify`, without GitHub token variables); the group opens no pull request if it fails                                                                                                                    |
-| `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                                                          |
-| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                                                                |
-| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                                                                |
+| Key                   | What it does                                                                                                                                                                                                                                               |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                   |
+| `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                          |
+| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `git-submodule`, `terraform`, or a custom `[deps.<name>.upgrade]` provider                                              |
+| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `docker`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers                                             |
+| `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                                   |
+| `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                                   |
+| `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                     |
+| `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                                        |
+| `age_exclude`         | Crates, GitHub Actions repositories, Docker images, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                                                                       |
+| `exclude_paths`       | Project-relative files or directories the `docker` and `terraform` providers skip                                                                                                                                                                          |
+| `exclude_packages`    | GitHub Actions, reusable workflows, Docker images (`name` or `name:tag`), submodules, or Terraform providers and modules left untouched; they do not fall through to a later group, and an excluded action is skipped by every group in the same directory |
+| `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                                                           |
+| `verify`              | Task to run after upgrading (as `--pr-verify`, without GitHub token variables); the group opens no pull request if it fails                                                                                                                                |
+| `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                                                                      |
+| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                                                                            |
+| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                                                                            |
 
 ### How groups match tools and packages
 
@@ -160,15 +160,15 @@ and lists globs of package names:
 - `cargo` and `npm` match manifest requirements (`cargo` packages also include
   crates present only in `Cargo.lock`). `go` matches modules required by
   `go.mod`, `bundler` matches gems in `Gemfile.lock`, `docker` matches image
-  names, `terraform` matches providers and modules, such as `hashicorp/*`, and `github-actions` and custom `plan` providers match packages with
+  names, `git-submodule` matches the names in `.gitmodules`, `terraform` matches providers and modules, such as `hashicorp/*`, and `github-actions` and custom `plan` providers match packages with
   an available update.
 - `uv` and custom providers with a `run` command update their files as a whole,
   so a group must take them with `["*"]` and cannot combine them with
   `bump = true`.
 - Without `bump`, the first group taking all of a provider's packages refreshes
   the lockfile as `mise deps upgrade` does. A partial subset updates only those
-  packages for `cargo`, `bundler`, `go`, `github-actions`, `docker`, `terraform`, and `plan`
-  providers; `npm` refreshes its lockfile whole and requires `bump = true` for
+  packages for `cargo`, `bundler`, `go`, `github-actions`, `docker`,
+  `git-submodule`, `terraform`, and `plan` providers; `npm` refreshes its lockfile whole and requires `bump = true` for
   a subset.
 - A `cargo` or `npm` group with `bump = true` raises requirements where a newer
   release needs it and also refreshes within existing requirements (`cargo`
@@ -259,6 +259,8 @@ Some package managers have constraints on release-age filtering:
   (rounded up to whole days).
 - `docker` checks Docker Hub tag push times and GitHub Container Registry
   package creation times; if a date cannot be verified, the update is deferred.
+- `git-submodule` goes by the dates in commits and annotated tags, which their
+  authors set.
 - `terraform` uses the dates from the Terraform and OpenTofu registries. Other
   registries give none, so their updates are deferred. Exempt them with
   `age_exclude`.

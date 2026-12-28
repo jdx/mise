@@ -8,6 +8,7 @@ pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod inputs;
 pub(in crate::cli) mod planner;
+pub(in crate::cli) mod submodules;
 mod terraform;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +41,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Compose files and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
+/// Select git-submodule explicitly to move submodules to newer commits of
+/// their branch, or from one version tag to the next.
 /// Select terraform explicitly to update .terraform.lock.hcl files here and in
 /// subdirectories. Add --bump to raise provider and module constraints in *.tf
 /// files. Neither Terraform nor OpenTofu is run.
@@ -73,7 +76,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
-    /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions updates
+    /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
     /// already accept the new release. Skips path, git and, except for
@@ -81,7 +84,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, Terraform, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, submodules, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -89,7 +92,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Skip a named GitHub Action, Docker image, or Terraform provider or module (repeatable)
+    /// Skip a named GitHub Action, Docker image, git submodule, or Terraform provider or module (repeatable)
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
@@ -98,7 +101,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, GitHub Actions repository, Docker image, or Terraform provider or module from --minimum-release-age (repeatable)
+    /// Exempt a crate, GitHub Actions repository, Docker image, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -117,7 +120,8 @@ pub(super) struct DepsUpgrade {
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, the workflows, Dockerfiles and Compose files docker and
-    /// github-actions edit, or the files terraform edits) to the
+    /// github-actions edit, the files terraform edits, or the commits
+    /// git-submodule records) to the
     /// `mise/deps-<provider>` branch, or `mise/deps` without a provider
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
@@ -891,8 +895,9 @@ enum PlannedEdit {
     /// New manifest requirements, then a lockfile refresh to match them.
     Bump(Box<(ProjectLock, bump::Plan)>),
     /// Whole files, keyed by absolute path, as (before, after). Unchanged
-    /// entries are inputs that must still read as they did when planned.
-    Files(BTreeMap<PathBuf, (String, String)>),
+    /// entries are inputs that must still read as they did when planned. With
+    /// them, the commits to record for submodules.
+    Files(BTreeMap<PathBuf, (String, String)>, submodules::Gitlinks),
 }
 
 impl Planned {
@@ -904,11 +909,24 @@ impl Planned {
         }
     }
 
-    fn files(changes: Vec<PlannedChange>, files: BTreeMap<PathBuf, (String, String)>) -> Self {
+    fn files(
+        changes: Vec<PlannedChange>,
+        files: BTreeMap<PathBuf, (String, String)>,
+        gitlinks: submodules::Gitlinks,
+    ) -> Self {
         Self {
             changes,
-            edit: PlannedEdit::Files(files),
+            edit: PlannedEdit::Files(files, gitlinks),
             links: BTreeMap::new(),
+        }
+    }
+
+    /// The commits this update records for submodules, by path from the root
+    /// of the repository.
+    pub(in crate::cli) fn gitlinks(&self) -> Option<&submodules::Gitlinks> {
+        match &self.edit {
+            PlannedEdit::Bump(_) => None,
+            PlannedEdit::Files(_, gitlinks) => Some(gitlinks),
         }
     }
 
@@ -916,7 +934,7 @@ impl Planned {
     pub(in crate::cli) fn edited(&self) -> Vec<&PathBuf> {
         let files = match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.files(),
-            PlannedEdit::Files(files) => files,
+            PlannedEdit::Files(files, _) => files,
         };
         files
             .iter()
@@ -929,7 +947,7 @@ impl Planned {
     pub(in crate::cli) fn inputs(&self) -> Vec<&PathBuf> {
         match &self.edit {
             PlannedEdit::Bump(_) => vec![],
-            PlannedEdit::Files(files) => files
+            PlannedEdit::Files(files, _) => files
                 .iter()
                 .filter(|(_, (before, after))| before == after)
                 .map(|(path, _)| path)
@@ -941,7 +959,7 @@ impl Planned {
     pub(in crate::cli) fn lock(&self) -> Option<&ProjectLock> {
         match &self.edit {
             PlannedEdit::Bump(bump) => Some(&bump.0),
-            PlannedEdit::Files(_) => None,
+            PlannedEdit::Files(..) => None,
         }
     }
 
@@ -951,9 +969,12 @@ impl Planned {
     ) -> Result<Option<(PathBuf, String)>> {
         match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.apply(&bump.0, pr).await,
-            PlannedEdit::Files(files) => {
+            PlannedEdit::Files(files, gitlinks) => {
                 bump::check_links(&self.links)?;
                 bump::commit(files)?;
+                if let Some((root, _)) = pr {
+                    submodules::stage(root, gitlinks)?;
+                }
                 Ok(None)
             }
         }

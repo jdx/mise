@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+
+# `mise deps upgrade git-submodule` records newer commits for the submodules in
+# .gitmodules. It asks the remotes for refs and commits, never for files, and
+# moves the checkout only of submodules that are checked out.
+export MISE_EXPERIMENTAL=1
+export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com
+
+remotes="$PWD/remotes"
+commit() { # <repository> <name> <date>
+  echo "$2" >"$remotes/$1/file"
+  git -C "$remotes/$1" add file
+  GIT_AUTHOR_DATE="$3" GIT_COMMITTER_DATE="$3" git -C "$remotes/$1" commit -qm "$2"
+}
+at() { git -C "$remotes/$1" rev-parse "$2^{commit}"; }
+for repo in branch tagged followed; do
+  git init -q -b main "$remotes/$repo"
+  # As GitHub does, so mise gets no files.
+  git -C "$remotes/$repo" config uploadpack.allowFilter true
+  commit $repo one 2020-01-01T00:00:00Z
+done
+git -C "$remotes/tagged" tag v1.0.0
+# A hook the submodule's remote or checkout has must never run.
+export HOOK_RAN="$PWD/hook-ran"
+
+mkdir project
+cd project || exit 1
+git init -q -b main
+echo '[env]' >mise.toml
+git config --file .gitmodules submodule.lib/branch.path lib/branch
+git config --file .gitmodules submodule.lib/branch.url https://git.example/branch
+git config --file .gitmodules submodule.tagged.path lib/tagged
+git config --file .gitmodules submodule.tagged.url https://git.example/tagged
+git config --file .gitmodules submodule.followed.path lib/followed
+git config --file .gitmodules submodule.followed.url https://git.example/followed
+git config --file .gitmodules submodule.followed.branch next
+git config --global "url.file://$remotes/.insteadOf" https://git.example/
+git add mise.toml .gitmodules
+for repo in branch tagged followed; do
+  git update-index --add --cacheinfo "160000,$(at $repo main),lib/$repo"
+done
+mkdir -p lib/branch lib/tagged lib/followed
+git commit -qm init
+
+upgrade="mise deps upgrade git-submodule"
+link() { git ls-files --stage "lib/$1" | cut -d' ' -f2; }
+
+# The addresses come from the repository, so only https and ssh are allowed.
+assert_fail_contains "$upgrade --dry-run" "transport 'file' not allowed"
+git config --file .gitmodules submodule.lib/branch.url "ext::sh -c touch% $PWD/ran"
+assert_fail_contains "$upgrade --package lib/branch --dry-run" "transport 'ext' not allowed"
+assert_fail "test -e ran"
+git checkout -q .gitmodules
+export GIT_ALLOW_PROTOCOL=file
+
+assert_fail_contains "$upgrade --package followed --dry-run" "no next"
+git -C "$remotes/followed" branch next
+assert "$upgrade --dry-run --json" "[]"
+
+commit branch two 2020-02-01T00:00:00Z
+commit branch three 2026-01-01T00:00:00Z
+commit tagged two 2020-02-01T00:00:00Z
+git -C "$remotes/tagged" -c tag.gpgSign=false tag v1.10.0
+GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git -C "$remotes/tagged" -c tag.gpgSign=false tag -am new v1.11.0
+commit tagged three 2020-03-01T00:00:00Z
+git -C "$remotes/tagged" tag v2.0.0
+commit tagged four 2020-04-01T00:00:00Z
+git -C "$remotes/tagged" tag v3.0.0-rc1
+git -C "$remotes/followed" switch -q next
+commit followed two 2020-02-01T00:00:00Z
+
+show() { printf '%s\n' "$upgrade $* --dry-run --json | jq -r 'map(\"\(.name) \(.to) \(.breaking) \(.deferred)\") | join(\"\n\")'"; }
+# One on a branch goes to its tip, and one on a version tag to the next tag; a
+# tag with a new leading number needs --bump. Pre-releases are left out.
+assert "$(show)" "followed $(at followed next) false false
+lib/branch $(at branch main) false false
+tagged $(at tagged v1.11.0) false false"
+assert "$(show --bump --package tagged)" "tagged $(at tagged v2.0.0) true false"
+assert "$(show --exclude-package tagged --exclude-package followed)" "lib/branch $(at branch main) false false"
+assert_fail_contains "$upgrade --package other --dry-run" "no submodule is named other"
+assert "$upgrade --package tagged --dry-run --json | jq -r '.[0].path'" "lib/tagged"
+
+# A release age takes the newest commit or tag that is old enough, and leaves
+# the submodule alone when there is none.
+assert "$(show --minimum-release-age 2025-01-01)" "followed $(at followed next) false false
+lib/branch $(at branch main~1) false false
+tagged $(at tagged v1.10.0) false false"
+assert "$(show --minimum-release-age 2025-01-01 --age-exclude lib/branch --package lib/branch)" "lib/branch $(at branch main) false false"
+assert "$(show --minimum-release-age 2020-01-15 --package lib/branch)" "lib/branch $(link branch) false true"
+# It never goes back to an older one.
+git update-index --cacheinfo "160000,$(at branch main),lib/branch"
+commit branch four 2026-02-01T00:00:00Z
+assert "$(show --minimum-release-age 2025-01-01 --package lib/branch)" "lib/branch $(link branch) false true"
+git reset -q
+
+# mise's own groups have one for submodules, with breaking tags apart.
+plan="mise upgrade --pr --dry-run --json --group git-submodule | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'"
+assert "MISE_MINIMUM_RELEASE_AGE=2025-01-01 $plan" "mise/upgrade-git-submodule followed,lib/branch
+mise/upgrade-git-submodule--git-submodule/tagged tagged"
+
+# An update is staged. Only a submodule that is checked out gets the new
+# commit checked out too, without running its hooks.
+git submodule --quiet update --init lib/branch
+mkdir -p .git/modules/lib/branch/hooks
+printf '#!/bin/sh\ntouch "$HOOK_RAN"\n' >.git/modules/lib/branch/hooks/post-checkout
+chmod +x .git/modules/lib/branch/hooks/post-checkout
+assert_contains "$upgrade --bump 2>&1" "not checked out here"
+assert "git diff --cached --name-only" "lib/branch
+lib/followed
+lib/tagged"
+assert "git -C lib/branch rev-parse HEAD" "$(at branch main)"
+assert_empty "git -C lib/branch status --porcelain"
+assert_fail "test -e lib/tagged/.git"
+assert_fail "test -e $HOOK_RAN"
+assert "$upgrade --bump --dry-run --json" "[]"
+git commit -qm updated
+
+# Settings for git can come from the environment, next to the repository's own.
+commit branch environment 2026-02-20T00:00:00Z
+git config --global --remove-section "url.file://$remotes/"
+git config "url.file:///nowhere/.insteadOf" https://nowhere.example/
+assert_fail "$upgrade --package lib/branch --dry-run"
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.file://$remotes/.insteadOf" GIT_CONFIG_VALUE_0=https://git.example/
+assert_contains "$upgrade --package lib/branch --dry-run --json" "$(at branch main)"
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+git config --remove-section "url.file:///nowhere/"
+git -C "$remotes/branch" reset -q --hard HEAD~1
+git config --global "url.file://$remotes/.insteadOf" https://git.example/
+
+# Someone's own commit in a submodule is not moved.
+commit branch five 2026-03-01T00:00:00Z
+git -C lib/branch checkout -q HEAD~1
+assert_fail_contains "$upgrade --package lib/branch" "commit that or run"
+assert_empty "git diff --cached --name-only"
+git submodule --quiet update lib/branch
+
+# `branch` can name a tag, which git submodule cannot follow either.
+git config --file .gitmodules submodule.followed.branch v1
+git -C "$remotes/followed" tag v1
+assert_contains "$upgrade --package followed --dry-run 2>&1" "gives the tag v1 as its branch"
+git checkout -q .gitmodules
+
+# A project cannot have a provider of its own by that name.
+printf '\n[deps.git-submodule.upgrade]\nfiles = ["mise.toml"]\nrun = "true"\n' >>mise.toml
+assert_contains "mise upgrade --pr --dry-run --group tools 2>&1" "cannot override the built-in git-submodule"
+git checkout -q mise.toml
+
+# A branch that was rewound does not take the submodule back with it. One that
+# was written anew does.
+git config --file .gitmodules submodule.lib/branch.branch other
+git -C "$remotes/branch" branch other main~2
+assert_contains "$upgrade --package lib/branch --dry-run 2>&1" "went back to an older commit"
+assert "$upgrade --package lib/branch --dry-run --json" "[]"
+git -C "$remotes/branch" switch -q other
+commit branch anew 2026-04-01T00:00:00Z
+assert "$(show --package lib/branch)" "lib/branch $(at branch other) false false"
+git -C "$remotes/branch" switch -q main
+git checkout -q .gitmodules
+
+# When one submodule cannot be moved, the others go back, and nothing that
+# someone changed is lost.
+echo text >"$remotes/followed/file"
+git -C "$remotes/followed" add file
+commit followed file 2026-04-01T00:00:00Z
+git submodule --quiet update --init lib/followed
+echo mine >lib/followed/file
+before="$(git -C lib/branch rev-parse HEAD)"
+git -C lib/branch switch -q -c mine
+assert_fail "$upgrade --package lib/branch --package followed"
+assert_empty "git diff --cached --name-only"
+assert "git -C lib/branch rev-parse HEAD" "$before"
+assert "git -C lib/branch branch --show-current" "mine"
+assert "cat lib/followed/file" "mine"
+rm lib/followed/file
+
+mkdir sub
+echo '[env]' >sub/mise.toml
+assert_fail_contains "mise --cd sub deps upgrade git-submodule" "needs"

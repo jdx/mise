@@ -847,7 +847,7 @@ impl Upgrades {
                 edit,
                 links,
             } = planned;
-            let PlannedEdit::Files(files) = edit else {
+            let PlannedEdit::Files(files, gitlinks) = edit else {
                 self.planned.push(Planned {
                     changes,
                     edit,
@@ -859,20 +859,24 @@ impl Upgrades {
                 .planned
                 .iter_mut()
                 .find_map(|planned| match &mut planned.edit {
-                    PlannedEdit::Files(existing) => {
-                        Some((&mut planned.changes, existing, &mut planned.links))
-                    }
+                    PlannedEdit::Files(existing, existing_gitlinks) => Some((
+                        &mut planned.changes,
+                        existing,
+                        existing_gitlinks,
+                        &mut planned.links,
+                    )),
                     PlannedEdit::Bump(_) => None,
                 });
             match existing {
-                Some((existing_changes, existing, existing_links)) => {
+                Some((existing_changes, existing, existing_gitlinks, existing_links)) => {
                     merge_files(existing, files)?;
+                    existing_gitlinks.extend(gitlinks);
                     existing_links.extend(links);
                     existing_changes.extend(changes);
                 }
                 None => self.planned.push(Planned {
                     links,
-                    ..Planned::files(changes, files)
+                    ..Planned::files(changes, files, gitlinks)
                 }),
             }
         }

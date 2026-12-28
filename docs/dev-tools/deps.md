@@ -586,9 +586,9 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-`docker`, `github-actions` and `terraform` providers and `--bump`, which
-`mise upgrade --deps` does not run. Each provider gets its own branch,
-`mise/deps-<provider>`, so separate updates can land separately:
+ones you have to name, such as `docker`, `github-actions`, `git-submodule` and
+`terraform`, and `--bump`, which `mise upgrade --deps` does not run. Each provider
+gets its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 
 ```sh
 mise deps upgrade github-actions --minimum-release-age 7d --pr
@@ -599,16 +599,16 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 
 The commit holds only the files that update owns: the lockfile, the files a
 custom provider declares, the manifests `--bump` raises, the workflows,
-Dockerfiles, Compose files and `actions.lock` the CI providers edit, or the
-Terraform files. A change to any other tracked file stops the pull request, and a
-new file the update does not own is left out. Because `git status` cannot show
-changes to a file the index marks `assume-unchanged` or `skip-worktree`, the
+Dockerfiles, Compose files and `actions.lock` the CI providers edit, the
+Terraform files, or the submodules' commits. A change to any other tracked file stops the pull request,
+and a new file the update does not own is left out. Because `git status` cannot
+show changes to a file the index marks `assume-unchanged` or `skip-worktree`, the
 command refuses to run while any file carries those flags. The tools mise runs
 for the update do not see GitHub token variables, so the token that publishes the
 pull request stays with mise, and a branch that already has an open pull request
-against another base is left alone. For `--bump` and the `docker`,
-`github-actions` and `terraform` providers, the description lists each package or
-reference that moved; a plain lockfile refresh lists the files.
+against another base is left alone. For `--bump` and the providers you have to
+name, the description lists each package or reference that moved; a plain
+lockfile refresh lists the files.
 
 As with `mise upgrade --pr`, the checkout is left as it was, a later run
 force-pushes the branch and updates the open pull request or closes it once
@@ -696,6 +696,56 @@ arbitre is the new name of jactionlint. When only `jactionlint` is
 installed, mise still runs it and prints a deprecation warning; run
 `mise use arbitre` to switch.
 :::
+
+### Git submodules {#git-submodules}
+
+Use `mise deps upgrade git-submodule` to move the submodules in `.gitmodules`
+to newer commits. Run it at the root of the repository.
+
+```sh
+mise deps upgrade git-submodule --dry-run
+mise deps upgrade git-submodule --package test/bats --bump
+mise deps upgrade git-submodule --minimum-release-age 7d --pr
+```
+
+Where a submodule goes depends on where it is:
+
+- With a `branch` in `.gitmodules`, it goes to that branch's newest commit.
+  `branch = .` is the branch your repository has checked out.
+- Without one, a submodule whose commit has a version tag, such as `v1.10.0`,
+  goes to the newest tag written the same way: the same text before the number,
+  and as many parts in it. Tags with anything after the number, such as
+  `v2.0.0-rc1`, are left out. A tag whose first number changes, or the second
+  when the first is `0`, counts as breaking and needs `--bump`.
+- Any other submodule goes to the newest commit of the remote's default
+  branch. To follow the branch from a commit that has a tag, set `branch`.
+
+A submodule with `update = none` stays where it is, and so does one whose
+`branch` names a tag, with a warning.
+
+With a release age, mise takes the newest commit the branch had by then, or the
+newest tag, going by the dates in the commits and annotated tags. Whoever makes
+a commit sets its date, so this delays an update but does not prove its age.
+
+A submodule never goes back along its branch. If the remote's branch was rewound
+to an older commit, the submodule stays where it is, with a warning. If the branch
+was rewritten, the submodule goes to its new commits.
+
+`--package`, `--exclude-package` and `--age-exclude` take the submodule's name,
+the one in `[submodule "test/bats"]`.
+
+The new commits are staged for you to commit, like the ones
+`git submodule update --remote` leaves in the working tree. A submodule that is
+checked out moves to its new commit; the others are only recorded, and
+[`mise deps`](#built-in-providers) or `git submodule update --init` checks them out.
+mise asks each remote for branches, tags and commits, and does not run a
+submodule's hooks or read its files. Submodules can only use `https` and `ssh`
+addresses, unless you set git's own `GIT_ALLOW_PROTOCOL` variable.
+
+A pull request does not need the submodules checked out. A `--pr-verify` task
+that uses them does: pass `submodules: true` to `actions/checkout`, and mise
+checks out the new commits before it runs the task. A private submodule also
+needs a token that can read it.
 
 ### Terraform and OpenTofu {#terraform}
 
