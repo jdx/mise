@@ -269,7 +269,8 @@ async fn late(
             let releases = feed::releases(&settings, package, &moved.version).await?;
             let mut releases = releases.unwrap_or_default().into_iter();
             let release = releases.find(|release| Version::parse(&release.version) == version);
-            if rules.is_ripe(package, release.and_then(|release| release.published)) {
+            let published = release.and_then(|release| release.published);
+            if rules.is_ripe(package, published) {
                 continue;
             }
             let mut causes: BTreeSet<_> = moved.needed_by.intersection(packages).cloned().collect();
@@ -279,9 +280,13 @@ async fn late(
             }
             ensure!(
                 !causes.is_empty(),
-                "refreshing {} moves {package} to {}, which is newer than the minimum release age allows",
+                "refreshing {} moves {package} to {}, {}",
                 path.display(),
-                moved.version
+                moved.version,
+                match published {
+                    Some(_) => "which is newer than the minimum release age allows",
+                    None => "and its sources do not say when that was released",
+                }
             );
             late.extend(causes);
         }
