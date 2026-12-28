@@ -17,6 +17,9 @@ Select github-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh-actions-lock.
 Select git-submodule explicitly to move submodules to newer commits of
 their branch, or from one version tag to the next.
+Select terraform explicitly to update .terraform.lock.hcl files here and in
+subdirectories. Add --bump to raise provider and module constraints in *.tf
+files. Neither Terraform nor OpenTofu is run.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -34,18 +37,18 @@ make it unreadable by older clients such as npm 6.
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
   Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
-- **`--bump`** — Raise requirements, advance Docker tags or allow major GitHub Actions and submodule updates
+- **`--bump`** — Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-  Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
-- **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, submodules, planners or --bump (repeatable)
-- **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker (repeatable)
-- **`--exclude-package <NAME>`** — Skip a named GitHub Action, Docker image or git submodule (repeatable)
-- **`--age-exclude <NAME>`** — Exempt a crate, GitHub Actions repository, Docker image or git submodule from --minimum-release-age (repeatable)
+  Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges.
+- **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, submodules, Terraform, planners or --bump (repeatable)
+- **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker or terraform (repeatable)
+- **`--exclude-package <NAME>`** — Skip a named GitHub Action, Docker image, git submodule, or Terraform provider or module (repeatable)
+- **`--age-exclude <NAME>`** — Exempt a crate, GitHub Actions repository, Docker image, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`--pr`** — Commit the update to a branch and open a GitHub pull request for it
 
-  Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the workflows, Dockerfiles and Compose files docker and github-actions edit, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+  Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the workflows, Dockerfiles and Compose files docker and github-actions edit, the files terraform edits, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
 
   A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 
