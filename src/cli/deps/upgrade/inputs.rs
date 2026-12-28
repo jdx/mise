@@ -243,7 +243,8 @@ static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
         let mark = format!(r"\x{:02x}", mark as u32);
         format!("|%[a-zA-Z]?{mark}[^{mark}]*{mark}")
     });
-    let same: String = same.collect();
+    // Without a letter, that is an assignment.
+    let same: String = same.chain(["|%[a-zA-Z]=[^=]*=".to_string()]).collect();
     let brackets = concat!(
         r#"'(?:[^'\\]|\\.)*'|"(?:#\{[^{}]*\}|[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`"#,
         r"|%[a-zA-Z]?(?:\[[^\[\]]*\]|\([^()]*\)|\{[^{}]*\}|<[^<>]*>)",
@@ -253,8 +254,9 @@ static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
 });
 static HEREDOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<<[~-]?['\w]").unwrap());
 // What starts a literal, where those that end on the line are gone.
-static OPEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"["'`]|%[a-zA-Z]?[^\w\s=]|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap());
+static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["'`]|%(?:[a-zA-Z]=|[a-zA-Z]?[^\w\s=])|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap()
+});
 
 // The lines of a Ruby file, each with where it starts, without its block comments and
 // what follows the code.
@@ -777,24 +779,8 @@ fn poetry_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     let dir = path.parent().expect("absolute path");
     let doc = read(path)?;
     direct_references(path, &doc, std::iter::empty(), files)?;
-    let poetry = doc.get("tool").and_then(|tool| tool.get("poetry"));
-    let groups = values(poetry.and_then(|poetry| poetry.get("group")));
-    let tables = ["dependencies", "dev-dependencies"]
-        .into_iter()
-        .filter_map(|key| poetry?.get(key))
-        .chain(groups.filter_map(|group| group.get("dependencies")));
-    for dependency in tables.flat_map(|table| values(Some(table))) {
-        let entries = dependency
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_else(|| std::slice::from_ref(dependency));
-        for entry in entries {
-            for key in ["path", "file", "directory"] {
-                if let Some(path) = entry.get(key).and_then(Value::as_str) {
-                    uv_local_source(dir.join(path), files);
-                }
-            }
-        }
+    for local in super::poetry::local_paths(&std::fs::read_to_string(path)?)? {
+        uv_local_source(dir.join(local), files);
     }
     Ok(())
 }
@@ -833,6 +819,10 @@ mod tests {
         };
         assert_eq!(read(uv_paths), [dir.path().join("a/pyproject.toml")]);
         assert_eq!(read(poetry_paths), [dir.path().join("b/pyproject.toml")]);
+        // Next to requirements in `[project]`, the table only adds to those.
+        let text = "[project]\ndependencies = ['a']\n[tool.poetry.dependencies]\na = [{ path = 'a' }]\nb = { path = 'b' }\n";
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(read(poetry_paths), [dir.path().join("a/pyproject.toml")]);
     }
 
     #[test]
@@ -911,6 +901,7 @@ ruby file: name"##,
             "a = %w[\n__END__\n]\nruby file: name",
             "a = %r/\n__END__\n/\nruby file: name",
             "a = %q-\n__END__\n-\nruby file: name",
+            "a = %q=\n__END__\n=\nruby file: name",
             "a = <<'A'\n__END__\nA\nruby file: name",
             "ruby(\n  file: File.join('a', 'b')\n)",
             "opts = {file: 'version.txt'}\nruby(**opts)",

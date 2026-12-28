@@ -13,7 +13,10 @@ cat >index.json <<JSON
     "packaging": {"23.0": {}, "26.4": {}, "27.0": {"time": "$YOUNG"}},
     "helper": {"1.0": {}, "1.1": {}, "2.0": {}},
     "needs-helper": {"1.0": {"requires": ["helper>=1"]}, "2.0": {"requires": ["helper>=1.1"]}},
+    "modern": {"1.0": {"python": ">=3.13"}},
     "numpy": {"1.26": {}, "2.3": {}},
+    "pair-a": {"1.0": {"requires": ["pair-b==1.0"]}, "2.0": {"requires": ["pair-b==2.0"]}},
+    "pair-b": {"1.0": {}, "2.0": {}},
     "pytest": {"7.4.4": {}, "9.2.0": {}},
     "internal": {"99.0": {}}
   },
@@ -173,6 +176,17 @@ git commit -qam groups
 plan="$(mise upgrade --pr --dry-run --json --group python)"
 assert_contains "jq -r '.[].branch' <<<'$plan'" "mise/upgrade-python--uv/django"
 assert_not_contains "jq -r '.[].branch' <<<'$plan'" "internal"
+# Two that only move together have no breaking update on their own, and no other
+# update goes into its place.
+sed -i.bak 's/^dependencies = \[$/&"pair-a==1.0", "pair-b==1.0",/' pyproject.toml
+rm pyproject.toml.bak
+mise x -- uv lock
+git commit -qam pair
+plan="$(mise upgrade --pr --dry-run --json --group python 2>stderr)"
+assert_not_contains "jq -r '.[].packages[].name' <<<'$plan'" "pair-"
+assert_contains "jq -r '.[].packages[].name' <<<'$plan'" "django"
+assert_contains "cat stderr" "leaving pair-a as it is"
+rm stderr
 
 # uv.toml takes the place of [tool.uv], also from a directory above, and can name
 # an index by a relative path. A workspace is raised from its root, members too.
@@ -201,8 +215,12 @@ dependencies = ["helper~=1.0"]
 [build-system]
 requires = ["not-in-the-index"]
 build-backend = "none"
+[dependency-groups]
+new = ["modern==1.0"]
 [tool.uv]
 package = false
+[tool.uv.dependency-groups]
+new = { requires-python = ">=3.13" }
 TOML
 # A [tool.uv] table of the project's own hides the file above.
 assert_fail "mise x -- uv lock --offline"
