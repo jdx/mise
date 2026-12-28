@@ -91,6 +91,20 @@ done
 last=$(mise nix build)
 [[ $last != "$again" ]] || fail "the output of another version was reused"
 assert "mise nix build" "$last"
+
+# A finished build that lost its receipt or everything is an error, which says
+# what to delete. That works.
+work=$(echo "$MISE_NIX_ROOT"/runtime/local/*/*)
+pin=$MISE_DATA_DIR/nix-local-pins/$(basename "$(dirname "$work")")
+says="cannot use the finished local build in $work. To build it from scratch, delete $pin and run this again with network access"
+mv "$work/receipt" ../receipt
+assert_fail_contains "mise nix build" "$says"
+mv ../receipt "$work/receipt"
+mv "$work" ../work
+assert_fail_contains "mise nix build" "$says"
+rm "$pin"
+last=$(MISE_OFFLINE=0 mise nix build)
+assert "mise nix build" "$last"
 # Not if it was changed.
 older
 chmod u+w "$last"
