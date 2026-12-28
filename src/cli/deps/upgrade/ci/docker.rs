@@ -320,31 +320,29 @@ fn compose_images(text: &str) -> Result<Vec<Image<'_>>> {
     // another service, so that is read with those resolved. The scalars to edit
     // are then found where they are written.
     let resolved: Vec<Value> = mise_util::yaml::from_lockfile_str(text)?;
-    let services: Vec<_> = resolved
+    let written: Vec<_> = resolved
         .iter()
         .filter_map(|doc| doc.get("services")?.as_mapping())
         .flatten()
         .filter_map(|(name, service)| Some((name.as_str()?, service)))
         .collect();
-    let local: BTreeSet<_> = services
-        .iter()
-        .filter(|(_, service)| builds(&services, service))
-        .map(|(name, _)| *name)
-        .collect();
-    let own: BTreeSet<_> = services
-        .iter()
-        .filter(|(name, _)| local.contains(name))
-        .filter_map(|(_, service)| Some(image(service.get("image")?.as_str()?, 0)?.reference.key()))
-        .collect();
+    let mut pulled = BTreeSet::new();
+    let mut own = BTreeSet::new();
+    for (name, service) in &written {
+        let service = Service::new(&written, service);
+        if !service.local() {
+            pulled.insert(*name);
+        } else if let Some(name) = service.get("image").and_then(Value::as_str) {
+            own.extend(image(name, 0).map(|image| image.reference.key()));
+        }
+    }
     let mut results = Vec::new();
     for doc in yaml_edit::YamlFile::parse(text).to_result()?.documents() {
-        let Some(written) = doc.get("services") else {
+        let Some(services) = doc.get("services") else {
             continue;
         };
-        let pulled = services.iter().filter(|(name, _)| !local.contains(name));
-        let names: BTreeSet<_> = pulled.map(|(name, _)| *name).collect();
-        for name in names {
-            let node = written.get(name).and_then(|service| service.get("image"));
+        for name in &pulled {
+            let node = services.get(*name).and_then(|service| service.get("image"));
             results.extend(node.and_then(|node| scalar_image(text, &node)));
         }
     }
@@ -353,39 +351,49 @@ fn compose_images(text: &str) -> Result<Vec<Image<'_>>> {
     Ok(results)
 }
 
-/// Whether a Compose `service` runs an image that is built or loaded on the
-/// machine, by its own settings or those of a service it extends.
-fn builds<'a>(services: &[(&str, &'a Value)], mut service: &'a Value) -> bool {
-    // `!reset null` and `!reset []` take away what another file set.
-    fn set<'a>(service: &'a Value, key: &str) -> Option<&'a Value> {
-        service.get(key).filter(|value| {
-            **value != Value::Null && value.as_sequence().is_none_or(|list| !list.is_empty())
-        })
+/// A Compose service with those it extends in the same file, nearest first.
+struct Service<'a> {
+    chain: Vec<&'a Value>,
+    /// Whether it also extends one in another file, which is not read.
+    elsewhere: bool,
+}
+
+impl<'a> Service<'a> {
+    fn new(services: &[(&str, &'a Value)], service: &'a Value) -> Self {
+        let mut chain = vec![service];
+        let mut seen = BTreeSet::new();
+        let mut elsewhere = false;
+        while let Some(extends) = chain.last().and_then(|service| service.get("extends")) {
+            if extends.get("file").is_some() {
+                elsewhere = true;
+                break;
+            }
+            let base = extends
+                .as_str()
+                .or_else(|| extends.get("service")?.as_str())
+                .filter(|base| seen.insert(*base));
+            match services.iter().find(|(name, _)| Some(*name) == base) {
+                Some((_, base)) => chain.push(base),
+                None => break,
+            }
+        }
+        Self { chain, elsewhere }
     }
-    let mut policy = None;
-    let mut seen = BTreeSet::new();
-    loop {
-        if set(service, "build").is_some() {
-            return true;
-        }
-        policy = policy.or_else(|| set(service, "pull_policy")?.as_str());
-        let Some(extends) = set(service, "extends") else {
-            break;
-        };
-        // The other file is not read, so this one could be built there.
-        if extends.get("file").is_some() {
-            return true;
-        }
-        let base = extends
-            .as_str()
-            .or_else(|| extends.get("service")?.as_str())
-            .filter(|base| seen.insert(*base));
-        match services.iter().find(|(name, _)| Some(*name) == base) {
-            Some((_, base)) => service = base,
-            None => break,
-        }
+
+    /// The nearest value of `key`. `!reset null` and `!reset []` take away what
+    /// the service would inherit.
+    fn get(&self, key: &str) -> Option<&'a Value> {
+        let value = self.chain.iter().find_map(|service| service.get(key))?;
+        let empty = value.as_sequence().is_some_and(<[Value]>::is_empty);
+        (*value != Value::Null && !empty).then_some(value)
     }
-    matches!(policy, Some("build" | "never"))
+
+    /// Whether it runs an image that is built or loaded on the machine, or that
+    /// the other file could say is.
+    fn local(&self) -> bool {
+        let policy = self.get("pull_policy").and_then(Value::as_str);
+        self.elsewhere || self.get("build").is_some() || matches!(policy, Some("build" | "never"))
+    }
 }
 
 fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
@@ -740,6 +748,8 @@ mod tests {
             "a: {build: .}\n  b: {extends: {service: a}, image: 'postgres:16'}",
             "a: {build: .}\n  b: {extends: a, pull_policy: missing, image: 'postgres:16'}",
             "b: {extends: {service: a, file: other.yaml}, image: 'postgres:16'}",
+            // The built service gets the image from the one it extends.
+            "a: {image: 'postgres:16'}\n  b: {extends: a}\n  c: {extends: b, build: .}",
         ] {
             assert!(pulled(&format!("services:\n  {own}\n")).is_empty(), "{own}");
         }
@@ -747,6 +757,7 @@ mod tests {
             "a: {build: !reset null, image: 'postgres:16'}",
             "a: {build: !reset [], image: 'postgres:16'}",
             "a: {pull_policy: always, image: 'postgres:16'}",
+            "a: {build: .}\n  b: {extends: a, build: !reset null, image: 'postgres:16'}",
             "a: {pull_policy: never}\n  b: {extends: a, pull_policy: always, image: 'postgres:16'}",
             "a: {extends: b, image: 'postgres:16'}\n  b: {extends: a}",
         ] {
