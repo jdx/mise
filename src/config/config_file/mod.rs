@@ -255,6 +255,15 @@ pub struct ToolOptionTemplate {
     pub rendered: ToolVersionOptions,
 }
 
+/// What a config file declares for one tool, to tell whether another command changed it: every
+/// version with its options, as far as possible as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDeclaration {
+    /// The options in the name, as in `"http:tool[url=...]"`.
+    pub name_options: Option<ToolVersionOptions>,
+    pub versions: Vec<(String, Option<ToolVersionOptions>)>,
+}
+
 pub trait ConfigFile: Debug + Send + Sync {
     fn get_path(&self) -> &Path;
     /// The `cwd` and `vars` this file's templates render with, instead of those
@@ -347,6 +356,19 @@ pub trait ConfigFile: Debug + Send + Sync {
     /// A top-level field mise does not know, so the config may not mean what mise read.
     fn unknown_field(&self) -> Option<&str> {
         None
+    }
+    /// What this config declares for `ba`, or `None` if it doesn't have the tool.
+    fn tool_declaration(&self, ba: &BackendArg) -> Option<ToolDeclaration> {
+        let requests = self.to_tool_request_set().ok()?;
+        let versions = requests
+            .tools
+            .get(ba)?
+            .iter()
+            .map(|tr| (tr.version(), None));
+        Some(ToolDeclaration {
+            name_options: None,
+            versions: versions.collect(),
+        })
     }
     /// Every tool this config sets, templated or not.
     fn tool_backends(&self) -> Vec<String> {

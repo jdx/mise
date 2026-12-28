@@ -1558,6 +1558,13 @@ impl Lock {
         } else {
             None
         };
+        // The lockfiles are for the bumped config, so if another command changed it meanwhile,
+        // neither may be written. Atomic runs hold these locks already.
+        let config_locks = if !self.dry_run && !run.setup.atomic {
+            crate::toolset::outdated_info::lock_for_all_bumps(&run.config_bumps).await?
+        } else {
+            vec![]
+        };
         for target in prepared_targets {
             self.lock_target(&run, &mut outcome, target).await?;
         }
@@ -1569,6 +1576,7 @@ impl Lock {
             self.report_no_lock_targets(&run, &outcome)?;
         }
         let deferred_config_bumps = self.plan_config_bumps(&run).await?;
+        drop(config_locks);
 
         let LockOutcome {
             resolution_errors,
@@ -2660,7 +2668,7 @@ impl Lock {
             } else if run.setup.atomic {
                 deferred_config_bumps = bumps.clone();
             } else {
-                crate::toolset::outdated_info::apply_config_bumps(run.setup.config, bumps).await?;
+                crate::toolset::outdated_info::write_config_bumps(bumps).await?;
             }
         }
         Ok(deferred_config_bumps)
