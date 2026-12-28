@@ -270,7 +270,7 @@ fn header_str(resp: &reqwest::Response, name: &str) -> String {
 /// optimization so the first real request usually already carries a token;
 /// callers must still retry once when an operation returns `401`, feeding the
 /// operation's own challenge back into [`AuthSession::answer_challenge`].
-struct AuthSession {
+pub(crate) struct AuthSession {
     reference: Reference,
     credential: Option<Credential>,
     /// Full scope strings for token requests, e.g.
@@ -281,7 +281,7 @@ struct AuthSession {
 }
 
 impl AuthSession {
-    async fn new(reference: Reference, actions: &str) -> Result<Self> {
+    pub(crate) async fn new(reference: Reference, actions: &str) -> Result<Self> {
         let scope = format!("repository:{}:{actions}", reference.repository);
         Self::with_scopes(reference, vec![scope]).await
     }
@@ -350,6 +350,17 @@ impl AuthSession {
         let www_auth = header_str(resp, "www-authenticate");
         match parse_auth_challenge(&www_auth) {
             Some(AuthChallenge::Bearer { realm, service }) => {
+                // A login that reached the registry over TLS must not leave it in
+                // the clear because the registry named such a token service.
+                if self.credential.is_some()
+                    && self.reference.registry_url().starts_with("https:")
+                    && !realm.to_ascii_lowercase().starts_with("https:")
+                {
+                    bail!(
+                        "{} asks for its login to be sent to {realm}, which is not HTTPS",
+                        self.reference.registry
+                    );
+                }
                 let token = fetch_bearer_token(
                     &realm,
                     service.as_deref(),
@@ -377,7 +388,7 @@ impl AuthSession {
     /// called with the current `Authorization` header (if any) and must
     /// produce a complete request — it may be invoked twice, so it reopens
     /// any streamed body itself.
-    async fn send<F>(&mut self, build: F) -> Result<reqwest::Response>
+    pub(crate) async fn send<F>(&mut self, build: F) -> Result<reqwest::Response>
     where
         F: Fn(Option<&str>) -> Result<reqwest::RequestBuilder>,
     {

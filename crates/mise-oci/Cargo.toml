@@ -16,6 +16,7 @@ flate2 = "1"
 futures-util = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 jdx-tar = "1"
+jiff = "1"
 log = "0.4"
 mise-settings = { path = "../mise-settings", version = "2026" }
 mise-system = { path = "../mise-system", version = "0.1" }

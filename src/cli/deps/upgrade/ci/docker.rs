@@ -1,11 +1,12 @@
-//! Resolve literal Docker Hub and GHCR image references. Never evaluate
-//! Dockerfile variables or send a registry request to a host from the file.
+//! Resolve literal image references. Never evaluate a file's variables. A
+//! registry gets no credentials but the login saved for that registry.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use jiff::Timestamp;
+use mise_oci::tags::{MANIFESTS, Repository, Tags, next_page};
 use mise_util::yaml::Value;
 use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -28,11 +29,15 @@ struct Page {
 }
 
 // Only advance tags whose format explicitly identifies a numeric series.
-// A date suffix stays with its codename. Ubuntu LTS stays on LTS releases.
+// A date suffix stays with its codename, and a tag that starts with v with
+// others that do. Ubuntu LTS stays on LTS releases.
 fn series(tag: &str) -> Option<(&str, Vec<u64>)> {
     let (prefix, numbers) = match tag.rsplit_once('-') {
         Some((name, date)) if date.len() == 8 && !name.is_empty() => (name, date),
-        None => ("", tag),
+        None => match tag.strip_prefix('v') {
+            Some(numbers) => ("v", numbers),
+            None => ("", tag),
+        },
         _ => return None,
     };
     let parts = numbers
@@ -145,46 +150,147 @@ async fn published(repo: &str, digest: &str) -> Option<Timestamp> {
     None
 }
 
-async fn ghcr(
+/// A registry other than Docker Hub, opened for one repository.
+enum Registry {
+    Ghcr(HeaderMap),
+    Oci(Repository),
+}
+
+impl Registry {
+    async fn open(host: &str, repo: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Token {
+            token: String,
+        }
+        if host != "ghcr.io" {
+            return Ok(Self::Oci(Repository::open(host, repo).await?));
+        }
+        let response: Token = HTTP
+            .json(format!(
+                "https://ghcr.io/token?scope=repository:{repo}:pull&service=ghcr.io"
+            ))
+            .await?;
+        let mut headers = HeaderMap::new();
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", response.token))?;
+        authorization.set_sensitive(true);
+        headers.insert(AUTHORIZATION, authorization);
+        headers.insert(ACCEPT, HeaderValue::from_static(MANIFESTS));
+        Ok(Self::Ghcr(headers))
+    }
+
+    async fn digest(&mut self, repo: &str, tag: &str) -> Result<String> {
+        match self {
+            Self::Ghcr(headers) => {
+                let url = format!("https://ghcr.io/v2/{repo}/manifests/{tag}");
+                let response = HTTP.head_async_with_headers(url, headers).await?;
+                let digest = response.headers().get("docker-content-digest");
+                Ok(digest.wrap_err("missing GHCR digest")?.to_str()?.to_owned())
+            }
+            Self::Oci(repository) => repository.digest(tag).await,
+        }
+    }
+
+    async fn tags(&mut self, repo: &str) -> Result<Tags> {
+        match self {
+            Self::Ghcr(headers) => {
+                let mut all = Tags::default();
+                let mut query = Some("n=1000".to_string());
+                while let Some(page) = query.take() {
+                    let url = format!("https://ghcr.io/v2/{repo}/tags/list?{page}");
+                    let (tags, links) = HTTP.json_headers_with_headers(url, headers).await?;
+                    all.extend(tags);
+                    query = next_page(&links).filter(|next| *next != page);
+                }
+                Ok(all)
+            }
+            Self::Oci(repository) => repository.tags().await,
+        }
+    }
+}
+
+/// Google's registries, whose tag listings say when each image was uploaded.
+fn google(host: &str) -> bool {
+    matches!(host, "gcr.io" | "registry.k8s.io")
+        || host.ends_with(".gcr.io")
+        || host.ends_with(".pkg.dev")
+}
+
+/// Quay's own API's answer about a tag.
+#[derive(Deserialize)]
+struct QuayTags {
+    tags: Vec<QuayTag>,
+}
+
+#[derive(Deserialize)]
+struct QuayTag {
+    start_ts: i64,
+    manifest_digest: String,
+}
+
+impl QuayTags {
+    /// When the tag started to name the image with `digest`.
+    fn published(&self, digest: &str) -> Option<Timestamp> {
+        let tag = self.tags.iter().find(|t| t.manifest_digest == digest)?;
+        Timestamp::from_second(tag.start_ts).ok()
+    }
+}
+
+async fn quay_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp> {
+    let url = format!(
+        "https://quay.io/api/v1/repository/{repo}/tag/?onlyActiveTags=true&specificTag={tag}"
+    );
+    HTTP.json::<QuayTags, _>(url).await.ok()?.published(digest)
+}
+
+/// Moves `tag` on a registry other than Docker Hub: to the newest one of its
+/// series with `bump`, or else to what it names now. None when that is too
+/// new, or when the registry does not say how old it is.
+async fn oci(
+    host: &str,
     repo: &str,
     tag: &str,
     pinned: Option<&str>,
+    bump: bool,
     deadline: Option<Timestamp>,
 ) -> Result<Resolution> {
-    #[derive(Deserialize)]
-    struct Token {
-        token: String,
+    let mut registry = Registry::open(host, repo).await?;
+    let bump = bump && series(tag).is_some();
+    let tags = match bump || (deadline.is_some() && google(host)) {
+        true => registry.tags(repo).await?,
+        false => Tags::default(),
+    };
+    let mut candidates: Vec<&str> = tags
+        .names()
+        .iter()
+        .map(String::as_str)
+        .filter(|name| bump && newer(repo, tag, name))
+        .collect();
+    candidates.sort_by_key(|name| std::cmp::Reverse(series(name).map(|(_, parts)| parts)));
+    candidates.push(tag);
+    for name in candidates {
+        let digest = registry.digest(repo, name).await?;
+        // A young tag already pinned to this digest requires no change.
+        let unchanged = name == tag && pinned == Some(digest.as_str());
+        let Some(cutoff) = deadline.filter(|_| !unchanged) else {
+            return Ok(Some((name.to_owned(), digest)));
+        };
+        let published = match host {
+            "ghcr.io" => published(repo, &digest).await,
+            "quay.io" => quay_published(repo, name, &digest).await,
+            _ => tags.uploaded(&digest),
+        };
+        match published {
+            Some(date) if date <= cutoff => return Ok(Some((name.to_owned(), digest))),
+            Some(_) => {}
+            None => {
+                info!(
+                    "{host} does not say when it received {repo}:{name}, so its release age cannot be checked"
+                );
+                return Ok(None);
+            }
+        }
     }
-    let response: Token = HTTP
-        .json(format!(
-            "https://ghcr.io/token?scope=repository:{repo}:pull&service=ghcr.io"
-        ))
-        .await?;
-    let mut headers = HeaderMap::new();
-    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", response.token))?;
-    authorization.set_sensitive(true);
-    headers.insert(AUTHORIZATION, authorization);
-    headers.insert(ACCEPT,HeaderValue::from_static("application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"));
-    let response = HTTP
-        .head_async_with_headers(
-            format!("https://ghcr.io/v2/{repo}/manifests/{tag}"),
-            &headers,
-        )
-        .await?;
-    let digest = response
-        .headers()
-        .get("docker-content-digest")
-        .wrap_err("missing GHCR digest")?
-        .to_str()?;
-    if let Some(cutoff) = deadline
-        && Some(digest) != pinned
-        && published(repo, digest)
-            .await
-            .is_none_or(|date| date > cutoff)
-    {
-        return Ok(None);
-    }
-    Ok(Some((tag.to_owned(), digest.to_owned())))
+    Ok(None)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -197,8 +303,13 @@ struct Reference {
 impl Reference {
     /// Whether an update can move it without pinning it to a digest.
     fn moves(&self) -> bool {
-        let numeric = self.tag.as_deref().is_some_and(|tag| series(tag).is_some());
-        self.digest.is_some() || (numeric && !self.name.starts_with("ghcr.io/"))
+        self.digest.is_some() || self.tag.as_deref().is_some_and(|tag| series(tag).is_some())
+    }
+
+    /// The registry and the repository on it, or None on Docker Hub.
+    fn registry(&self) -> Option<(&str, &str)> {
+        let (host, repo) = self.name.split_once('/')?;
+        (host != "docker.io" && host.contains(['.', ':'])).then_some((host, repo))
     }
 
     /// The image and tag, the same for every way to write them.
@@ -221,8 +332,8 @@ impl Reference {
 
     async fn resolve(&self, bump: bool, cutoff: Option<Timestamp>) -> Result<Resolution> {
         let tag = self.tag.as_deref().unwrap_or("latest");
-        if let Some(repo) = self.name.strip_prefix("ghcr.io/") {
-            ghcr(repo, tag, self.digest.as_deref(), cutoff).await
+        if let Some((host, repo)) = self.registry() {
+            oci(host, repo, tag, self.digest.as_deref(), bump, cutoff).await
         } else {
             hub(&self.name, tag, self.digest.as_deref(), bump, cutoff).await
         }
@@ -253,14 +364,13 @@ struct Image<'a> {
 fn image(raw: &str, start: usize) -> Option<Image<'_>> {
     static IMAGE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"^(?P<name>[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*)(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]*))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?$"
+        r"^(?P<name>(?:[a-z0-9][a-z0-9.-]*:[0-9]+/)?[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*)(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9_.-]*))?(?:@(?P<digest>sha256:[0-9a-f]{64}))?$"
     ).unwrap()
     });
     let caps = IMAGE.captures(raw)?;
     let name = &caps["name"];
-    if name.split_once('/').is_some_and(|(host, _)| {
-        (host.contains('.') || host == "localhost") && !matches!(host, "ghcr.io" | "docker.io")
-    }) {
+    // Podman's name for the images on this machine, not a registry.
+    if name.starts_with("localhost/") {
         return None;
     }
     Some(Image {
@@ -553,7 +663,7 @@ fn image_files(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<(PathBuf, Ki
 }
 
 /// Whether a file at `root` references an image an update can move while it
-/// keeps its tag: one with a digest, or a numeric tag on Docker Hub.
+/// keeps its tag: one with a digest or a numeric tag.
 pub(super) fn used(root: &Path) -> Result<bool> {
     for (path, kind) in image_files(root, &[])? {
         let text = std::fs::read_to_string(root.join(&path))?;
@@ -604,8 +714,12 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
                     let resolution = match r.resolve(opts.bump, deadline).await {
-                        // One image nobody can pull must not hold up the others.
-                        Err(err) if unavailable(&err) => {
+                        // One image nobody can pull must not hold up the others,
+                        // nor must a registry this machine cannot reach.
+                        Err(err)
+                            if unavailable(&err)
+                                || r.registry().is_some_and(|(host, _)| host != "ghcr.io") =>
+                        {
                             warn!("keeping {}: {err:#}", image.text);
                             None
                         }
@@ -640,7 +754,9 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                     .as_deref()
                     .and_then(series)
                     .zip(series(tag))
-                    .is_some_and(|((prefix, old), (_, new))| prefix.is_empty() && old[0] != new[0]);
+                    .is_some_and(|((prefix, old), (_, new))| {
+                        matches!(prefix, "" | "v") && old[0] != new[0]
+                    });
                 next.replace_range(image.span, &to);
                 (to, breaking, false)
             } else {
@@ -668,15 +784,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ignores_stages_and_dynamic_or_unsupported_registries() {
-        let input = "# syntax=docker/dockerfile:1\nFROM ${BASE} AS builder\nFROM builder\nFROM --platform=$P alpine:3.19 AS final\nFROM final\nFROM scratch\nFROM registry.example.com/team/thing:1\n";
+    fn ignores_stages_variables_and_images_of_this_machine() {
+        let input = "# syntax=docker/dockerfile:1\nFROM ${BASE} AS builder\nFROM builder\nFROM --platform=$P alpine:3.19 AS final\nFROM final\nFROM scratch\nFROM localhost/team/thing:1\nFROM registry.example.com/team/thing:1\nFROM localhost:5000/thing:1\n";
         let found = dockerfile_images(input);
         assert_eq!(
             found
                 .iter()
                 .map(|i| &input[i.span.clone()])
                 .collect::<Vec<_>>(),
-            ["docker/dockerfile:1", "alpine:3.19"]
+            [
+                "docker/dockerfile:1",
+                "alpine:3.19",
+                "registry.example.com/team/thing:1",
+                "localhost:5000/thing:1",
+            ]
         );
     }
 
@@ -700,7 +821,55 @@ mod tests {
         )));
         assert!(!moves("alpine:edge"));
         assert!(!moves("postgres"));
-        assert!(!moves("ghcr.io/org/app:1.2"));
+        assert!(moves("ghcr.io/org/app:1.2"));
+        assert!(moves("registry.k8s.io/pause:v3.9"));
+        assert!(!moves("quay.io/org/app:latest"));
+    }
+
+    #[test]
+    fn which_registry_an_image_is_on() {
+        for (text, name, registry) in [
+            ("postgres:16", "postgres", None),
+            ("org/app", "org/app", None),
+            ("docker.io/org/app:1", "docker.io/org/app", None),
+            (
+                "ghcr.io/org/app:1",
+                "ghcr.io/org/app",
+                Some(("ghcr.io", "org/app")),
+            ),
+            (
+                "public.ecr.aws/docker/library/alpine:3",
+                "public.ecr.aws/docker/library/alpine",
+                Some(("public.ecr.aws", "docker/library/alpine")),
+            ),
+            (
+                "registry:5000/app:1",
+                "registry:5000/app",
+                Some(("registry:5000", "app")),
+            ),
+        ] {
+            let reference = image(text, 0).unwrap().reference;
+            assert_eq!(reference.name, name);
+            assert_eq!(reference.registry(), registry, "{text}");
+        }
+        assert!(image("localhost/app:1", 0).is_none());
+        assert!(image("https://quay.io/app:1", 0).is_none());
+        assert!(image("quay.io:$PORT/app:1", 0).is_none());
+        assert!(google("us-docker.pkg.dev") && google("eu.gcr.io"));
+        assert!(!google("evilgcr.io") && !google("gcr.io.example.com"));
+    }
+
+    #[test]
+    fn quay_dates_the_image_a_tag_names() {
+        let tags: QuayTags = serde_json::from_str(
+            r#"{"tags": [{"name": "v1", "start_ts": 1577836800, "manifest_digest": "sha256:a", "size": null}], "page": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            tags.published("sha256:a").unwrap().to_string(),
+            "2020-01-01T00:00:00Z"
+        );
+        assert_eq!(tags.published("sha256:b"), None);
     }
 
     #[test]
@@ -847,5 +1016,8 @@ mod tests {
         assert!(newer("library/ubuntu", "noble-20260101", "noble-20260201"));
         assert!(!newer("library/ubuntu", "noble-20260101", "next-20260201"));
         assert!(!newer("library/alpine", "edge", "latest"));
+        assert!(newer("pause", "v1.9.2", "v1.10.0"));
+        assert!(!newer("pause", "v1.9.2", "1.10.0"));
+        assert!(!newer("pause", "v1.9.2", "v1.10.0-rc.1"));
     }
 }

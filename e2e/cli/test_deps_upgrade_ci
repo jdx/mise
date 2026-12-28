@@ -170,7 +170,7 @@ cat >Dockerfile <<'DOCKER'
 FROM ${BASE} AS build
 FROM build
 FROM scratch
-FROM ignored.example.invalid/alpine:latest
+FROM localhost/alpine:latest
 DOCKER
 assert "mise deps upgrade docker --dry-run --json --exclude-path ./ignored" "[]"
 assert "mise deps upgrade docker --dry-run --json --exclude-package alpine" "[]"

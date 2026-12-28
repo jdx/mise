@@ -7608,6 +7608,7 @@ dependencies = [
  "futures-util",
  "indexmap 2.15.0",
  "jdx-tar",
+ "jiff 1.1.1",
  "log",
  "mise-config",
  "mise-settings",
