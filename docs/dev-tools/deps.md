@@ -633,8 +633,8 @@ for literal images in:
   It skips a service with `build` or `pull_policy: never`, also when it gets them
   from an alias, a merge key or `extends`, and other services in the same file
   that run its image. A service that extends one in another file is skipped too.
-  Each file is read on its own, so use `--exclude-path` for one whose images
-  another file builds
+  mise reads the Compose files of a directory together, so a service that
+  `compose.override.yaml` builds is also skipped in `compose.yaml`
 - GitHub workflows: job containers and services
 
 It skips values with variables, and `localhost/` images, which are Podman's name
@@ -662,13 +662,13 @@ Container Registry: then the command fails.
 
 With a release cutoff, mise asks the registry when it received the image:
 
-| Registry                                              | Date                                                                                           |
-| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Docker Hub                                            | The tag's push time                                                                            |
-| `ghcr.io`                                             | The package version's creation time, which can require a token with `packages: read`           |
-| `quay.io`                                             | When the tag was moved to the image, for public repositories                                   |
-| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                        |
-| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything |
+| Registry                                              | Date                                                                                                                 |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Docker Hub                                            | The tag's push time                                                                                                  |
+| `ghcr.io`                                             | The package version's creation time, which can require a token with `read:packages` (`packages: read` in a workflow) |
+| `quay.io`                                             | When the tag was moved to the image, for public repositories                                                         |
+| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                                              |
+| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything                       |
 
 If mise cannot verify the date, the preview marks the update as `deferred` and
 keeps the current reference. Use `--age-exclude` to exempt an image, or

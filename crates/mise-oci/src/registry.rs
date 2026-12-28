@@ -502,14 +502,18 @@ async fn fetch_bearer_token(
         if let Some(s) = service {
             form.push(("service", s));
         }
+        // The body has the login, which is only for this token service.
         let resp = HTTP
-            .reqwest()?
+            .without_redirects()?
             .post(realm)
             .form(&form)
             .send()
             .await
             .wrap_err_with(|| format!("fetching OAuth2 token from {realm}"))?
             .error_for_status()?;
+        if resp.status().is_redirection() {
+            bail!("{realm} redirects the request for a token, and mise does not send the login on");
+        }
         let resp: TokenResponse = buffer_body(resp).await?.json().await?;
         return Ok(resp.access_token.or(resp.token));
     }
@@ -3040,6 +3044,36 @@ mod tests {
         assert!(!shown.contains("sig-1234"), "{shown}");
         assert!(shown.contains("retry-after: 10s"), "{shown}");
         assert!(mise_util::http::is_transient(&err));
+    }
+
+    #[tokio::test]
+    async fn an_identity_token_does_not_follow_a_redirect() {
+        let mut service = mockito::Server::new_async().await;
+        let mut other = mockito::Server::new_async().await;
+        service
+            .mock("POST", "/token")
+            .with_status(307)
+            .with_header("location", &format!("{}/token", other.url()))
+            .create_async()
+            .await;
+        let elsewhere = other
+            .mock("POST", "/token")
+            .with_body(r#"{"access_token": "stolen"}"#)
+            .expect(0)
+            .create_async()
+            .await;
+        let login = Credential {
+            username: "<token>".to_string(),
+            secret: "identity".to_string(),
+        };
+
+        let realm = format!("{}/token", service.url());
+        let err = fetch_bearer_token(&realm, None, &[], Some(&login))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("redirects"), "{err:#}");
+        elsewhere.assert_async().await;
     }
 
     #[tokio::test]

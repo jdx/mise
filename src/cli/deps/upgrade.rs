@@ -38,8 +38,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 ///
 /// Select docker explicitly to pin the container images in Dockerfiles,
 /// Compose files and GitHub workflows. Add --bump for numeric tags.
-/// Select kubernetes explicitly to do the same in Kubernetes manifests and
-/// Kustomize files, which docker leaves alone.
+/// Select kubernetes explicitly to do the same in Kubernetes manifests, which
+/// docker leaves alone, and to update the tags and digests in Kustomize files.
 /// Select helm explicitly to update the charts in Chart.yaml and Chart.lock.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.

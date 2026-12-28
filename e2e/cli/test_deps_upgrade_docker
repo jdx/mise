@@ -178,6 +178,13 @@ plan="mise upgrade --pr --dry-run --json --group docker | jq -r '.[] | .branch +
 assert "$plan" "mise/upgrade-docker--docker/redis redis redis:8.0
 mise/upgrade-docker--docker/postgres postgres postgres:17"
 
+# What an override file builds is not pulled for the file it overrides either.
+echo 'services: {db: {build: ./db}}' >compose.override.yaml
+assert "$upgrade --dry-run --json | jq -r '.[].from'" "ghcr.io/org/app:v1
+redis:7.2
+postgres:16"
+rm compose.override.yaml
+
 # A template that is not YAML yet is left alone, with a warning.
 printf 'services:\n  db: {{ image }\n  - {image: postgres:16}\n' >compose.dev.yaml
 assert_contains "$upgrade --dry-run 2>&1" "not updating images in compose.dev.yaml"
@@ -251,7 +258,7 @@ printf 'apiVersion: v1\nkind: Pod\nmetadata:\n{{ toYaml .x }\nspec: {containers:
 cp -R k8s before
 upgrade="mise deps upgrade kubernetes"
 assert "mise deps upgrade docker --bump --dry-run --json" "[]"
-assert "mise upgrade --pr --dry-run --json | jq -r '.[].branch'" ""
+assert "mise upgrade --pr --dry-run --json | jq length" "0"
 assert "$upgrade --dry-run --json --exclude-path k8s/upstream --exclude-path before | jq -r '.[] | .path + \" \" + .from'" "k8s/app.yaml $registry/team/open:v1.9.0
 k8s/app.yaml redis:7.2
 k8s/kustomization.yaml redis:7.2@sha256:$(digest old)"
