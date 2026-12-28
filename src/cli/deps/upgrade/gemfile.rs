@@ -295,7 +295,7 @@ impl ProjectLock {
             let inherited = std::env::var("BUNDLE_APP_CONFIG").ok();
             inherited.filter(|_| !remove.contains("BUNDLE_APP_CONFIG"))
         });
-        let config = config.filter(|config| !config.is_empty());
+        // An empty one is the project's directory itself.
         set(
             "BUNDLE_APP_CONFIG",
             &root.join(config.as_deref().unwrap_or(".bundle")),

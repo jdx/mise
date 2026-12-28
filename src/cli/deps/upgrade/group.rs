@@ -34,6 +34,12 @@ pub(in crate::cli) fn excluding_paths() -> String {
     planner::excluding_paths()
 }
 
+/// Whether `age_exclude` can exempt a package of `provider`. These look for
+/// releases themselves, with one age for all.
+pub(in crate::cli) fn exempts_packages(provider: &str) -> bool {
+    !matches!(provider, "bundler" | "uv")
+}
+
 /// Which of a provider's packages a group takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::cli) enum Selection {
@@ -762,7 +768,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         if !super::bumps(provider) {
             bail!("bump needs the cargo, npm, go, bundler or uv provider, not {provider}");
         }
-        return plan_bump(provider, lock, only, &req.held).await;
+        return plan_bump(provider, lock, only, req).await;
     }
     let packages = match only {
         None if !lock.leave_out_excluded()? => return Ok(ProviderPlan::default()),
@@ -816,8 +822,9 @@ async fn plan_bump(
     provider: &str,
     lock: ProjectLock,
     only: Option<Vec<String>>,
-    held: &[String],
+    req: &Request,
 ) -> Result<ProviderPlan> {
+    let held = &req.held;
     let (whole_refresh, only) = match only {
         None => (true, None),
         Some(names) => (
@@ -940,6 +947,17 @@ async fn plan_bump(
             upgrades.planned.push(Planned::bump(lock, plan, planned));
         }
         break;
+    }
+    // One that moves only together with another package has no breaking update
+    // on its own, and an update within its range is not for this pull request.
+    if req.breaking == Some(true) && !packages.iter().any(|package| package.breaking) {
+        for package in &packages {
+            warn!(
+                "leaving {} as it is: its breaking update needs another package to move with it, and breaking = \"separate\" keeps them apart",
+                package.name
+            );
+        }
+        return Ok(ProviderPlan::default());
     }
     Ok(ProviderPlan { packages, upgrades })
 }

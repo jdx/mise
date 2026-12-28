@@ -236,7 +236,8 @@ static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
         let mark = format!(r"\x{:02x}", mark as u32);
         format!("|%[a-zA-Z]?{mark}[^{mark}]*{mark}")
     });
-    let same: String = same.collect();
+    // Without a letter, that is an assignment.
+    let same: String = same.chain(["|%[a-zA-Z]=[^=]*=".to_string()]).collect();
     let brackets = concat!(
         r#"'(?:[^'\\]|\\.)*'|"(?:#\{[^{}]*\}|[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`"#,
         r"|%[a-zA-Z]?(?:\[[^\[\]]*\]|\([^()]*\)|\{[^{}]*\}|<[^<>]*>)",
@@ -246,8 +247,9 @@ static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
 });
 static HEREDOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<<[~-]?['\w]").unwrap());
 // What starts a literal, where those that end on the line are gone.
-static OPEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"["'`]|%[a-zA-Z]?[^\w\s=]|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap());
+static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["'`]|%(?:[a-zA-Z]=|[a-zA-Z]?[^\w\s=])|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap()
+});
 
 // The lines of a Ruby file, each with where it starts, without its block comments and
 // what follows the code.
@@ -846,6 +848,7 @@ ruby file: name"##,
             "a = %w[\n__END__\n]\nruby file: name",
             "a = %r/\n__END__\n/\nruby file: name",
             "a = %q-\n__END__\n-\nruby file: name",
+            "a = %q=\n__END__\n=\nruby file: name",
             "a = <<'A'\n__END__\nA\nruby file: name",
             "ruby(\n  file: File.join('a', 'b')\n)",
             "opts = {file: 'version.txt'}\nruby(**opts)",

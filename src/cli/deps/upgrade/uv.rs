@@ -417,6 +417,7 @@ impl Project {
         // The group the copy has for each list of a member.
         let mut moved = BTreeMap::new();
         let mut indexes = vec![];
+        let mut group_settings = vec![];
         for (i, (path, text)) in self.texts.iter().enumerate().skip(1) {
             let member = Document::parse(text.as_str())?;
             let member = member.as_table();
@@ -444,6 +445,12 @@ impl Project {
             for (extra, mut list) in self.dynamic(lock, member, None)? {
                 list.retain(|text| is_other(text));
                 lists.push((extra.map(|extra| ("extra", extra)), list));
+            }
+            let settings = uv_table(member).and_then(|uv| uv.get("dependency-groups"));
+            let settings = settings.and_then(Item::as_table_like);
+            for (name, settings) in settings.into_iter().flat_map(|all| all.iter()) {
+                let group = format!("{prefix}-{i}-group-{}", normalize(name));
+                group_settings.push((group, settings.clone()));
             }
             for (kind, list) in lists {
                 let group = match &kind {
@@ -521,6 +528,15 @@ impl Project {
                 items.all(|item| !item.contains_key("package") && !item.is_empty())
             };
             conflicts.retain(is_known);
+        }
+        if !group_settings.is_empty() {
+            let known = uv.entry("dependency-groups");
+            let known = known.or_insert(Item::Table(Table::new()));
+            if let Some(known) = known.as_table_like_mut() {
+                for (group, settings) in group_settings {
+                    known.insert(&group, settings);
+                }
+            }
         }
         absolute_paths(&mut uv, root);
         add_indexes(&mut uv, indexes)?;
@@ -1375,6 +1391,8 @@ sibling = { path = "../sibling" }
         std::fs::write(
             member.join("pyproject.toml"),
             "[project]\nname = 'api'\ndependencies = ['httpx~=0.27', 'demo']\n\
+             [dependency-groups]\nDev = ['ruff']\n\
+             [tool.uv.dependency-groups]\nDev = { requires-python = '>=3.13' }\n\
              [tool.uv.sources]\ndemo = { workspace = true }\n",
         )
         .unwrap();
@@ -1394,6 +1412,13 @@ sibling = { path = "../sibling" }
             groups["mise-member-1"].as_array().unwrap().as_slice(),
             ["rich".into()]
         );
+        // A group of the member keeps its versions of Python.
+        assert_eq!(
+            copy["tool"]["uv"]["dependency-groups"]["mise-member-of-1-group-dev"]["requires-python"]
+                .as_str(),
+            Some(">=3.13")
+        );
+        assert!(groups.contains_key("mise-member-of-1-group-dev"));
         // No index is asked for the member, whatever requires it.
         let overrides = copy["tool"]["uv"]["override-dependencies"].as_array();
         let stub = stand_in(&std::env::temp_dir(), "api").unwrap();
