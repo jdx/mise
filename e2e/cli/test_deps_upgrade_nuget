@@ -229,7 +229,9 @@ cp ../before/* app/
 assert_fail_contains "DRIFT=$PWD/app/packages.lock.json $upgrade --minimum-release-age 7d 2>&1" "app/packages.lock.json changed"
 assert "wc -l <$CALLS | tr -d ' '" "2"
 assert_empty "diff ../before/app.csproj app/app.csproj"
-assert_contains "cat app/packages.lock.json" '"resolved": "1.0.0"'
+cp ../before/packages.lock.json ../drifted.json
+echo >>../drifted.json
+assert_empty "diff ../drifted.json app/packages.lock.json"
 cp ../before/* app/
 assert_fail_contains "$upgrade --exclude-package Acme.Deep 2>&1" "the update needs Acme.Deep 1.1.0, which is excluded"
 assert_fail_contains "$upgrade --exclude-path app/packages.lock.json 2>&1" "app/packages.lock.json has to change too, and it is excluded"
