@@ -105,7 +105,7 @@ sudo mise bootstrap pull install --repo ... --allowed-signers ... --user admin
 ```
 
 The bootstrap still runs as root, and parts that need root, such as system
-files, LaunchDaemons, services, and hooks, run as root. With `--user`:
+files, LaunchDaemons, system services, and hooks, run as root. With `--user`:
 
 - The bootstrap sees the account as `SUDO_USER`, `SUDO_UID`, and `SUDO_GID`,
   as if the account had run `sudo mise bootstrap`, and as
@@ -122,6 +122,9 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
   - Homebrew formulae and casks (`brew:` and `brew-cask:` packages)
   - per-user [macOS preferences](/bootstrap/macos-defaults.html) and login items
   - [LaunchAgents](/bootstrap/launchd.html)
+  - [systemd user units](/bootstrap/systemd.html) and
+    [user services](/bootstrap/services.html#user-services); see
+    [User units on Linux](#user-units)
   - [dotfiles](/dotfiles.html), [shell activation](/bootstrap/shell.html), and
     [repositories](/bootstrap/repos.html)
   - [tools](/dev-tools/index.html), installed in the account's mise directories
@@ -129,6 +132,10 @@ files, LaunchDaemons, services, and hooks, run as root. With `--user`:
   account as the user running bootstrap: `auto_login = true` expects it, and
   `screen_lock` reads the account's screen lock, in its login session
   (`launchctl asuser`).
+
+In parts that run as root, `~` is root's home, not the account's. For example,
+`[bootstrap.files."~/app.conf"]` writes `/root/app.conf` on Linux, also with
+`--user`. Use [dotfiles](/dotfiles.html) for files in the account's home.
 
 ### How per-user parts run
 
@@ -150,8 +157,8 @@ run and is cloned or edited again on the next run. Tools that only a dotfile
 with [`requires_tools`](/dotfiles/lifecycle.html#requires-tools) adds to a config there are not
 installed, because each run writes that dotfile after the tools. Dotfiles linked
 from the repository link into that copy. A dry run previews from a separate
-copy, so it leaves existing links alone but lists every linked dotfile as
-changed.
+copy, so it leaves existing links alone but lists every linked dotfile, and
+every user unit whose template uses `config_root`, as changed.
 
 The account never reads root's checkout, and root never writes into a directory
 the account owns, so root never works inside a Homebrew prefix or home
@@ -160,8 +167,7 @@ not loaded (only the verified checkout applies), and secret inputs that only
 root can read are not available to these parts.
 
 Machine-wide preferences, Spotlight, power settings, the login shell, and
-everything else run as root. Linux systemd user units are skipped, as they
-are under `sudo mise bootstrap`. Package and settings plugins also run as
+everything else run as root. Package and settings plugins also run as
 root, so a plugin whose `requires` names a tool from `[tools]` does not find
 the copy the account's tools part installed.
 
@@ -169,6 +175,44 @@ The account must exist when you run `install`, and must not be root. The
 mise executable must be one the account can run, which a root-owned
 `/usr/local/bin/mise` or `/usr/local/libexec/mise` is. Changing `--user`
 applies the current commit again, and `--no-user` removes it.
+
+### User units on Linux {#user-units}
+
+The account's [`[bootstrap.linux.systemd.units]`](/bootstrap/systemd.html) and
+its `scope = "user"` entries of
+[`[bootstrap.services]`](/bootstrap/services.html#user-services) are written to
+the account's `~/.config/systemd/user` and applied with `systemctl --user` as
+the account. An entry with `state = "absent"` is removed the same way.
+
+This needs the account's systemd user manager to be running. systemd starts it
+when the account logs in and stops it after the last session ends, so on a
+server where nobody logs in as the account, enable lingering once:
+
+```sh
+sudo loginctl enable-linger admin
+```
+
+Without a running user manager, mise leaves these units and services as they
+are, applies everything else, and lists what it skipped in the follow-up
+summary at the end of `pull.log`:
+
+```text
+bootstrap: follow-up
+  - systemd: 2 unit(s) skipped (no systemd user manager runs for admin; `loginctl enable-linger admin` keeps one running)
+```
+
+The commit still counts as applied. Once the user manager runs, apply it again
+with `sudo mise bootstrap pull run --force`.
+
+To check the units, log in as the account and run the status commands in its
+copy of the configuration:
+
+```sh
+cd ~/.local/state/mise/bootstrap-user/config
+mise trust
+mise bootstrap linux systemd-units status
+mise bootstrap services status
+```
 
 ## Keep mise up to date {#self-update}
 

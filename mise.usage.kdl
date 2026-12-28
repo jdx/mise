@@ -947,7 +947,7 @@ without hooks: the root bootstrap runs those.
         flag --upgrade help="Upgrade installed packages and tools as well"
         flag --skip-dirty help="Skip repositories with uncommitted changes"
         flag --prune-dotfiles help="Remove dotfiles that are no longer declared"
-        flag --after-tools help="Apply the dotfiles that wait for the tools, and no others"
+        flag --after-tools help="Apply what waits for the tools, and nothing else"
         flag --run help="The root run this part belongs to; its first part replaces the copy" required=#true {
             arg <ID>
         }
@@ -2461,7 +2461,7 @@ The first time, the one that runs `install`; installing again keeps the pinned o
                 long_help #"""
 The account the bootstrap acts for, such as the one that owns Homebrew
 
-The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
+The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, systemd user units, user services, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
 """#
                 arg <NAME>
             }

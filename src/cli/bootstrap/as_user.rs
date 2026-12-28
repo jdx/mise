@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use eyre::{Result, WrapErr, bail};
 
-use super::{BootstrapPart, bootstrap_part_name};
+use super::{BootstrapFollowUp, BootstrapPart, bootstrap_part_name};
 use crate::hash;
 use crate::system::bootstrap_user::{self, BootstrapUser};
 
@@ -23,11 +23,12 @@ pub(super) const DEFERRED_EXIT_CODE: i32 = 75;
 /// checkout does not, once a dotfile has edited it.
 const WAITING_EXIT_CODE: i32 = 76;
 
-/// Set for the second dotfiles part of a root run, which applies what waits
-/// for the account's tools (`requires_tools`). The first one leaves it out.
+/// Set for the second dotfiles or services part of a root run, which applies
+/// what waits for the account's tools (`requires_tools`). The first one leaves
+/// it out.
 const AFTER_TOOLS_ENV: &str = "__MISE_BOOTSTRAP_AFTER_TOOLS";
 
-/// Whether this mise applies the dotfiles that waited for the tools.
+/// Whether this mise applies what waited for the tools.
 pub(super) fn after_tools() -> bool {
     std::env::var_os(AFTER_TOOLS_ENV).is_some_and(|value| !value.is_empty())
 }
@@ -100,7 +101,7 @@ pub(super) struct BootstrapAsUser {
     #[usage(long)]
     prune_dotfiles: bool,
 
-    /// Apply the dotfiles that wait for the tools, and no others
+    /// Apply what waits for the tools, and nothing else
     #[usage(long)]
     after_tools: bool,
 
@@ -117,7 +118,7 @@ pub(super) struct PartFlags {
     pub upgrade: bool,
     pub skip_dirty: bool,
     pub prune_dotfiles: bool,
-    /// for the dotfiles part: only the entries that wait for the tools
+    /// for the dotfiles and services parts: only what waits for the tools
     pub after_tools: bool,
 }
 
@@ -450,6 +451,31 @@ pub(super) fn run_part(user: &BootstrapUser, part: BootstrapPart, flags: PartFla
         Some(deferred) => Err(deferred),
         None => Ok(()),
     }
+}
+
+/// Runs `part`, which holds `count` services or units that `user`'s own service
+/// manager runs. Without a running manager they are left for the follow-up
+/// summary instead of failing the root run: an account that nobody logs in to
+/// has none until something enables lingering for it.
+pub(super) fn run_service_part(
+    user: &BootstrapUser,
+    part: BootstrapPart,
+    flags: PartFlags,
+    count: usize,
+    follow_up: &mut BootstrapFollowUp,
+) -> Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let Some(reason) = crate::system::user_services::unavailable_reason_for(user) else {
+        return run_part(user, part, flags);
+    };
+    let what = match part {
+        BootstrapPart::Systemd => format!("systemd: {count} unit(s)"),
+        _ => format!("user services: {count} service(s)"),
+    };
+    follow_up.add_skipped(format!("{what} skipped ({reason})"));
+    Ok(())
 }
 
 /// Runs the first dotfiles part as `user`, and returns whether the account has

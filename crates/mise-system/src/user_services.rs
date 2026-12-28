@@ -417,7 +417,9 @@ fn is_durable(path: &Path) -> bool {
 }
 
 pub(crate) fn is_available() -> bool {
-    if cfg!(target_os = "linux") {
+    if crate::bootstrap_user::acting_for_account() {
+        false
+    } else if cfg!(target_os = "linux") {
         systemd::is_available()
     } else if cfg!(target_os = "macos") {
         launchd::is_available()
@@ -429,7 +431,9 @@ pub(crate) fn is_available() -> bool {
 }
 
 pub(crate) fn unavailable_reason() -> String {
-    if cfg!(target_os = "linux") {
+    if crate::bootstrap_user::acting_for_account() {
+        "the bootstrap user's own service manager runs it".to_string()
+    } else if cfg!(target_os = "linux") {
         systemd::unavailable_reason()
     } else if cfg!(target_os = "macos") {
         launchd::unavailable_reason()
@@ -437,6 +441,16 @@ pub(crate) fn unavailable_reason() -> String {
         scheduled_tasks::unavailable_reason()
     } else {
         "user services are only supported on linux, macos, and windows".to_string()
+    }
+}
+
+/// Why the service manager of `user`, an account a root bootstrap acts for,
+/// cannot be used, or `None` when it can.
+pub fn unavailable_reason_for(user: &crate::bootstrap_user::BootstrapUser) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        (!launchd::is_available()).then(launchd::unavailable_reason)
+    } else {
+        systemd::unavailable_reason_for(user)
     }
 }
 

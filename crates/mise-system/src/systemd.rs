@@ -308,6 +308,28 @@ pub fn unavailable_reason() -> String {
     }
 }
 
+/// Why the systemd user manager of `user`, an account a root bootstrap acts
+/// for, cannot be used, or `None` when it can.
+pub(crate) fn unavailable_reason_for(
+    user: &crate::bootstrap_user::BootstrapUser,
+) -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        Some("only available on linux".to_string())
+    } else if mise_util::file::which("systemctl").is_none() {
+        Some("`systemctl` not found".to_string())
+    } else if !user
+        .runtime_dir()
+        .is_some_and(|dir| user_manager_socket_available(&dir))
+    {
+        let name = &user.name;
+        Some(format!(
+            "no systemd user manager runs for {name}; `loginctl enable-linger {name}` keeps one running"
+        ))
+    } else {
+        None
+    }
+}
+
 /// The units these declarations stand for. A unit declared absent need not
 /// say whether it was a service or a timer, so it becomes one request per
 /// installed `dev.mise.<name>.timer` and `dev.mise.<name>.service`, timer

@@ -77,7 +77,9 @@ fs.inotify.max_user_watches = 524288
 A relative `source` is resolved from the directory that contains the declaring
 config file, and a `source` that starts with `~/` from your home directory.
 
-Targets must be absolute paths or start with `~/`. mise refuses to manage `/`
+Targets must be absolute paths or start with `~/`. `~` is the home directory of
+the user who runs mise. That is root in [pull mode](/bootstrap/pull.html#user),
+also with `--user`. mise refuses to manage `/`
 itself. A file without `source`, `content`, or a [`block`](#blocks) manages
 only its [permissions](#permissions-without-content).
 

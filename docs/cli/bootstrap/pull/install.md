@@ -51,7 +51,7 @@ head. Different `--env` or `--user` values apply the current commit again.
   The first time, the one that runs `install`; installing again keeps the pinned one.
 - **`--user <NAME>`** — The account the bootstrap acts for, such as the one that owns Homebrew
 
-  The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
+  The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, systemd user units, user services, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
 - **`--no-user`** — Clear the pinned account, so root acts for itself
 - **`--self-update`** — Keep the mise executable at the newest release
 
