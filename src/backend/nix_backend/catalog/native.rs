@@ -556,7 +556,7 @@ pub(in super::super) async fn explain_not_built(
 pub(in super::super) fn to_build(name: &str, version: &str) -> String {
     format!(
         "To build it on this machine, set `\"nix:{name}\" = {{ version = \"{version}\", \
-         build = true }}`"
+         build = true }}`. A build can take long and needs several GB of disk space"
     )
 }
 

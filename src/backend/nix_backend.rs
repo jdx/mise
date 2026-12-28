@@ -49,12 +49,19 @@ const BUILT_LINK: &str = ".mise-nix-build";
 
 /// Whether the user lets mise build this tool if the cache does not have it.
 #[cfg(nix_store)]
-fn may_build(tv: &ToolVersion) -> bool {
-    tv.request
-        .options()
-        .opts
-        .get("build")
-        .is_some_and(|value| crate::backend::options::bool_value_or_default("build", value, false))
+fn may_build(tv: &ToolVersion) -> Result<bool> {
+    let options = tv.request.options();
+    build_option(options.opts.get("build"))
+        .map_err(|err| err.wrap_err(format!("tool {}", tv.ba().full())))
+}
+
+#[cfg(nix_store)]
+fn build_option(value: Option<&toml::Value>) -> Result<bool> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    crate::backend::options::parse_bool_value(value)
+        .ok_or_else(|| eyre!("the `build` option must be true or false, not {value}"))
 }
 
 #[derive(Debug)]
@@ -157,18 +164,19 @@ impl NixBackend {
         output: Output,
     ) -> Result<Output> {
         let offline = Settings::get().offline();
-        let output =
-            if output.is_build() || !may_build(tv) || (locked.is_some() && (ctx.locked || offline))
-            {
-                output
-            } else if offline {
-                // Nobody can be asked: a finished build, unless a signed copy was installed before.
-                let root = roots::installation_root(&output, true)?;
-                let signed = install::metadata(&root, &output).try_exists()?;
-                output.with_build(!signed)
-            } else {
-                output.or_build().await?
-            };
+        let output = if output.is_build()
+            || !may_build(tv)?
+            || (locked.is_some() && (ctx.locked || offline))
+        {
+            output
+        } else if offline {
+            // Nobody can be asked: a finished build, unless a signed copy was installed before.
+            let root = roots::installation_root(&output, true)?;
+            let signed = install::metadata(&root, &output).try_exists()?;
+            output.with_build(!signed)
+        } else {
+            output.or_build().await?
+        };
         if output.is_build() {
             ensure!(
                 flake::local_builds_enabled(false),
@@ -314,6 +322,8 @@ impl Backend for NixBackend {
         tv: &ToolVersion,
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
+        #[cfg(nix_store)]
+        let build = may_build(tv)?;
         let platform = target.to_key();
         let own = locked_from_nixpkgs(&tv.lock_platforms, &platform);
         if let Some(info) = own
@@ -358,7 +368,7 @@ impl Backend for NixBackend {
         }
         let output = output?;
         #[cfg(nix_store)]
-        let output = if !may_build(tv) {
+        let output = if !build {
             output.with_build(false)
         } else if own.is_some() && (catalog::is_build(own) || Settings::get().offline()) {
             output
@@ -390,7 +400,7 @@ impl Backend for NixBackend {
         ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
         #[cfg(nix_store)]
         ensure!(
-            may_build(&tv) || !catalog::is_build(locked),
+            may_build(&tv)? || !catalog::is_build(locked),
             "mise.lock expects mise to build nix:{0}, but its `build` option is not set. {1}",
             self.tool_name(),
             catalog::to_build(&self.tool_name(), &tv.version)
@@ -464,7 +474,7 @@ impl Backend for NixBackend {
             // this poll while allowing Tokio to schedule other tasks.
             let installed = tokio::task::block_in_place(|| install::install(&output, &path));
             if let Err(err) = installed {
-                return Err(catalog::explain_not_built(&output, may_build(&tv), err).await);
+                return Err(catalog::explain_not_built(&output, may_build(&tv)?, err).await);
             }
             tv.lock_platforms.insert(platform, lock);
             Ok(tv)
@@ -515,6 +525,32 @@ impl Backend for NixBackend {
 #[cfg(all(test, nix_store))]
 mod tests {
     use super::*;
+
+    #[cfg(nix_store)]
+    #[test]
+    fn the_build_option_is_a_boolean() {
+        assert!(!build_option(None).unwrap());
+        for (value, build) in [
+            (true.into(), true),
+            (false.into(), false),
+            ("true".into(), true),
+            ("false".into(), false),
+        ] {
+            assert_eq!(build_option(Some(&value)).unwrap(), build, "{value}");
+        }
+        for value in [
+            "yes".into(),
+            "".into(),
+            2.into(),
+            toml::Value::Array(vec![]),
+        ] {
+            let err = build_option(Some(&value)).unwrap_err().to_string();
+            assert!(
+                err.contains("`build` option must be true or false"),
+                "{err}"
+            );
+        }
+    }
 
     #[cfg(any(
         all(

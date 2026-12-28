@@ -128,6 +128,65 @@ pub(super) fn take_inputs(
     Ok(taken)
 }
 
+/// Remove what builds in `local` left behind because mise was killed, which can be gigabytes,
+/// and return how many there were. The lock of [Entry] shows which builds still run.
+pub(in super::super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
+    let entries = match fs::read_dir(local) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        other => other?,
+    };
+    let mut count = 0;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let generations = entry.path();
+        let lock = open_generations(&generations)?;
+        if lock.try_lock().is_ok() {
+            count += remove_unfinished_of(&generations, dry_run)?;
+        }
+    }
+    Ok(count)
+}
+
+/// The same for the generations of one build, whose lock the caller holds. One without a
+/// receipt never finished, so nothing was ever started from it. Its sandbox ends with mise.
+/// Should a process of it live on, it has the folder in its own mount namespace, and nobody
+/// publishes what it writes.
+fn remove_unfinished_of(generations: &Path, dry_run: bool) -> Result<usize> {
+    let mut count = 0;
+    for entry in fs::read_dir(generations)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        let receipt = entry.path().join("receipt").symlink_metadata();
+        if name.len() != ID
+            || !name.iter().all(u8::is_ascii_alphanumeric)
+            || !entry.file_type()?.is_dir()
+            || !receipt.is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        if !dry_run && let Err(err) = crate::file::remove_all(entry.path()) {
+            warn!(
+                "failed to remove the unfinished local Nix build {}: {err}",
+                entry.path().display()
+            );
+            continue;
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn open_generations(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(path)
+}
+
 /// Forget a finished build whose inputs are gone, so that the next one starts from scratch.
 pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
     if !generations.join(EMPTIED).try_exists()? {
@@ -244,10 +303,7 @@ impl Entry {
         gc::sync_dir(root)?;
         // The shared runtime lease covers the complete operation. Serialize
         // this selection only, without holding the signed cache writer lock.
-        let lock = File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-            .open(&generations)?;
+        let lock = open_generations(&generations)?;
         lock.lock()?;
         Ok(Entry {
             _lock: lock,
@@ -309,6 +365,12 @@ impl Entry {
     }
 
     pub(super) fn stage(&self) -> Result<(Staged, PathBuf, PathBuf)> {
+        // Before this one needs the space. A failure must not stop it.
+        let removed = remove_unfinished_of(&self.generations, false)
+            .and_then(|_| remove_unfinished(self.generations.parent().unwrap(), false));
+        if let Err(err) = removed {
+            debug!("not removing unfinished local Nix builds: {err:#}");
+        }
         let dir = tempfile::Builder::new()
             .prefix("")
             .rand_bytes(ID)
@@ -689,6 +751,44 @@ mod tests {
         fs::write(r.join("pkg/bin/hello"), b"v2")?;
         let d3 = hash_prefix_tree(&r)?;
         assert_ne!(d1, d3);
+        Ok(())
+    }
+
+    #[test]
+    fn only_unfinished_builds_that_do_not_run_are_removed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = tmp.path().join("local");
+        assert_eq!(remove_unfinished(&local, false)?, 0);
+        let make = |key: &str, id: &str| -> Result<PathBuf> {
+            let work = local.join(key).join(id);
+            fs::create_dir_all(work.join("store"))?;
+            fs::set_permissions(work.join("store"), fs::Permissions::from_mode(0o555))?;
+            Ok(work)
+        };
+        let killed = make("a", &"a".repeat(ID))?;
+        let finished = make("a", &"b".repeat(ID))?;
+        fs::write(finished.join("receipt"), "")?;
+        let unknown = make("a", "store")?;
+        let running = make("b", &"a".repeat(ID))?;
+        let lock = open_generations(&local.join("b"))?;
+        lock.lock()?;
+        // Not a folder of builds, and one that leads elsewhere.
+        fs::write(local.join("file"), "")?;
+        let elsewhere = tmp.path().join("elsewhere").join("c".repeat(ID));
+        fs::create_dir_all(&elsewhere)?;
+        symlink(elsewhere.parent().unwrap(), local.join("link"))?;
+        symlink(&elsewhere, local.join("a").join("d".repeat(ID)))?;
+
+        assert_eq!(remove_unfinished(&local, true)?, 1);
+        assert!(killed.exists());
+        assert_eq!(remove_unfinished(&local, false)?, 1);
+        assert!(!killed.exists());
+        for kept in [&finished, &unknown, &running, &elsewhere] {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        drop(lock);
+        assert_eq!(remove_unfinished(&local, false)?, 1);
+        assert!(!running.exists());
         Ok(())
     }
 

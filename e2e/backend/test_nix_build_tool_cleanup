@@ -62,6 +62,44 @@ assert_fail "MISE_OFFLINE=1 mise install"
 assert_contains "mise install 2>&1" "building 2 in the sandbox"
 assert_contains "mise x -- sample" "sample 1.0"
 
+# What a killed build leaves goes with the next build of any tool, or with `mise nix store gc`.
+unfinished() {
+  find "$local_builds" -mindepth 2 -maxdepth 2 -type d | while read -r dir; do
+    [[ -e $dir/receipt ]] || echo "$dir"
+  done | wc -l
+}
+kill_build() {
+  local config
+  config=$(<mise.toml)
+  tool endless ", build = true"
+  mise install >killed.log 2>&1 &
+  local pid=$!
+  for _ in {1..300}; do
+    grep -q "it runs" killed.log && break
+    sleep 0.1
+  done
+  grep -q "it runs" killed.log || fail "$(<killed.log)"
+  [[ $(unfinished) == 1 ]] || fail "there are $(unfinished) unfinished builds, not 1"
+  # A build that runs is left alone.
+  mise nix store gc >/dev/null 2>&1 || true
+  [[ $(unfinished) == 1 ]] || fail "there are $(unfinished) unfinished builds, not 1"
+  kill -9 "$pid"
+  wait "$pid" || true
+  [[ $(unfinished) == 1 ]] || fail "there are $(unfinished) unfinished builds, not 1"
+  echo "$config" >mise.toml
+}
+kill_build
+want 4.0
+assert_succeed "mise install"
+[[ $(unfinished) == 0 ]] || fail "there are $(unfinished) unfinished builds, not 0"
+assert_contains "mise x -- sample" "sample 4.0"
+kill_build
+assert_contains "mise nix store gc --dry-run 2>&1 || true" "unfinished builds: 1"
+[[ $(unfinished) == 1 ]] || fail "there are $(unfinished) unfinished builds, not 1"
+assert_contains "mise nix store gc 2>&1 || true" "unfinished builds: 1"
+[[ $(unfinished) == 0 ]] || fail "there are $(unfinished) unfinished builds, not 0"
+want 1.0
+
 # So is one whose finished build somebody deleted.
 built=$(readlink "$slot/1.0/.mise-nix-build")
 chmod -R u+w "$built"

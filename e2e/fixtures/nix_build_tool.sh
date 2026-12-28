@@ -99,6 +99,7 @@ in {
   '') // { version = "1"; meta.mainProgram = "sample"; };
   library = sh "mise-e2e-library-1" (bb + "b mkdir -p $out/bin; echo > $out/bin/readme")
     // { version = "1"; };
+  endless = sh "mise-e2e-endless-1" "echo it runs; while :; do :; done" // { version = "1"; };
   broken = sh "mise-e2e-broken-1" "echo it does not compile; exit 3" // { version = "1"; };
 }""".replace("VERSION", sys.argv[2]).replace("MODULES", sys.argv[3])
 # This BusyBox has no chmod, but its tar unpacks a program with its mode.
