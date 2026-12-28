@@ -189,17 +189,21 @@ fn check_options(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<()> {
     Ok(())
 }
 
-async fn plan(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<Plan> {
+/// Refuses to plan at all where the settings do.
+pub(super) fn ensure_allowed() -> Result<()> {
     Settings::get().ensure_experimental("project dependency upgrades")?;
-    Settings::ensure_not_safe("project dependency upgrades")?;
+    Settings::ensure_not_safe("project dependency upgrades")
+}
+
+async fn plan(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<Plan> {
+    ensure_allowed()?;
     check_options(planner, opts)?;
     planner.plan(&dunce::canonicalize(".")?, opts).await
 }
 
 /// The names of the packages the update could move.
 pub(super) async fn names(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
-    Settings::get().ensure_experimental("project dependency upgrades")?;
-    Settings::ensure_not_safe("project dependency upgrades")?;
+    ensure_allowed()?;
     planner.names(&dunce::canonicalize(".")?, opts).await
 }
 
