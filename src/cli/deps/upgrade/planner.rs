@@ -1,0 +1,271 @@
+//! The built-in providers that plan their edits before writing any: they read
+//! the project's files, look up releases, and hand back whole-file edits or
+//! new gitlinks. mise previews, applies, groups and publishes those the same
+//! way for every provider, so a new one only has to implement [`Planner`].
+//!
+//! To add one, write its module, add it to [`PLANNERS`], and add its name to
+//! `UPGRADE_PROVIDERS` in `crates/mise-config/src/deps.rs`. The tests here
+//! fail while the two lists disagree.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use eyre::{Result, bail};
+use itertools::Itertools;
+use jiff::Timestamp;
+use serde::Serialize;
+
+use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci};
+
+/// Every planner, in the order mise's own groups run them.
+const PLANNERS: &[&dyn Planner] = &[&ci::actions::Actions, &ci::docker::Docker];
+
+/// A provider that works out its edits ahead.
+#[async_trait(?Send)]
+pub(super) trait Planner: Sync {
+    /// What `mise deps upgrade <name>` and a group call it.
+    fn name(&self) -> &'static str;
+
+    /// The title of a pull request with only its updates.
+    fn title(&self) -> &'static str;
+
+    /// The options it can honor. The others are refused before it plans.
+    fn takes(&self) -> Takes;
+
+    /// Whether the project at `root` has anything it updates, which gives the
+    /// project a group of mise's own. It reads files only: nothing is
+    /// downloaded, and no tool is run.
+    fn used(&self, root: &Path) -> Result<bool>;
+
+    /// The files at `root` that hold the versions it moves, if it has files of
+    /// its own for that. When the project's own provider updates one of them,
+    /// mise's groups leave this one out.
+    fn locks(&self, _root: &Path) -> Result<Vec<PathBuf>> {
+        Ok(vec![])
+    }
+
+    /// What to change at `root`, which is canonical. It writes nothing there.
+    async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan>;
+
+    /// The names of the packages an update could move, which the globs of a
+    /// group match. One that can read them from the files does so here.
+    async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+        let plan = self.plan(root, opts).await?;
+        Ok(plan.changes.into_iter().map(|change| change.name).collect())
+    }
+}
+
+/// The options a planner honors, besides `--package` and `--exclude-package`,
+/// which each one does.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Takes {
+    /// `--bump`: there are updates it makes only when asked.
+    pub bump: bool,
+    /// `--minimum-release-age` and `--age-exclude`: it can tell when what it
+    /// moves to was published.
+    pub release_age: bool,
+    /// `--exclude-path`.
+    pub exclude_path: bool,
+}
+
+/// One package or reference a plan moves.
+#[derive(Serialize)]
+pub(super) struct Change {
+    /// The file it is in, relative to the project.
+    pub path: PathBuf,
+    pub name: String,
+    pub from: String,
+    pub to: String,
+    pub breaking: bool,
+    /// Whether it stays as it is because no newer release is old enough.
+    pub deferred: bool,
+    /// See `PlannedChange::shown`.
+    #[serde(skip)]
+    pub shown: Option<(String, String)>,
+    /// See `PlannedChange::release`.
+    #[serde(skip)]
+    pub release: Option<String>,
+}
+
+impl Change {
+    fn into_planned(self) -> PlannedChange {
+        PlannedChange {
+            path: self.path,
+            name: self.name,
+            from: self.from,
+            to: self.to,
+            shown: self.shown,
+            release: self.release,
+        }
+    }
+}
+
+/// What a planner wants to change.
+#[derive(Default)]
+pub(super) struct Plan {
+    pub changes: Vec<Change>,
+    edits: BTreeMap<PathBuf, (String, String)>,
+}
+
+impl Plan {
+    /// Replaces the contents of `path`, relative to `root`. An edit that
+    /// changes nothing marks an input: a file the plan depends on, which has
+    /// to be the same when the plan is applied.
+    pub(super) fn edit(&mut self, root: &Path, path: &Path, before: String, after: String) {
+        self.edits.insert(root.join(path), (before, after));
+    }
+
+    fn into_planned(self) -> super::Planned {
+        let changes = self.changes.into_iter().filter(|change| !change.deferred);
+        super::Planned::files(changes.map(Change::into_planned).collect(), self.edits)
+    }
+}
+
+/// The planner named `name`, if it is one of them.
+pub(super) fn find(name: &str) -> Option<&'static dyn Planner> {
+    PLANNERS.iter().copied().find(|p| p.name() == name)
+}
+
+/// The names of the planners `which` holds for, as a message lists them.
+fn names_of(which: impl Fn(Takes) -> bool, or: &str) -> String {
+    let names = PLANNERS.iter().filter(|p| which(p.takes()));
+    names.map(|p| p.name()).join(or)
+}
+
+/// The names of all planners, joined with `or`.
+pub(super) fn all(or: &str) -> String {
+    names_of(|_| true, or)
+}
+
+/// The names of the planners that take `--exclude-path`.
+pub(super) fn excluding_paths() -> String {
+    names_of(|takes| takes.exclude_path, " or ")
+}
+
+/// The planners with something to update at `root`, for mise's own groups. Not
+/// the ones with a lock file that is `owned` by a provider of the project's.
+pub(super) fn found(
+    root: &Path,
+    owned: impl Fn(&Path) -> bool,
+) -> Result<Vec<(&'static str, Takes)>> {
+    let root = dunce::canonicalize(root)?;
+    let used = |planner: &&&dyn Planner| {
+        if let Ok(locks) = planner.locks(&root)
+            && locks.iter().any(|lock| owned(&root.join(lock)))
+        {
+            return false;
+        }
+        // Files that cannot be read still get their group, which reports that
+        // and leaves the others to run.
+        planner.used(&root).unwrap_or_else(|err| {
+            debug!("looking for {} updates: {err:#}", planner.name());
+            true
+        })
+    };
+    let found = PLANNERS.iter().filter(used);
+    Ok(found.map(|p| (p.name(), p.takes())).collect())
+}
+
+/// The newest release the options allow, or None when any will do.
+pub(super) fn cutoff(opts: &DepsUpgrade) -> Result<Option<Timestamp>> {
+    let age = opts.minimum_release_age.as_deref();
+    if age.is_some_and(|age| crate::duration::parse_duration(age).is_ok_and(|d| d.is_zero())) {
+        return Ok(None);
+    }
+    crate::install_before::resolve_cli_minimum_release_age(age)
+}
+
+/// Refuses an option `planner` would have to ignore.
+fn check_options(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<()> {
+    let (name, takes) = (planner.name(), planner.takes());
+    if opts.bump && !takes.bump {
+        bail!("{name} has nothing to bump; leave out --bump, or `bump = true` in its group");
+    }
+    if !takes.release_age && cutoff(opts)?.is_some() {
+        bail!(
+            "{name} cannot enforce a minimum release age; use --minimum-release-age 0s, or `minimum_release_age = \"0s\"` in a group of its own"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses to plan at all where the settings do.
+pub(super) fn ensure_allowed() -> Result<()> {
+    Settings::get().ensure_experimental("project dependency upgrades")?;
+    Settings::ensure_not_safe("project dependency upgrades")
+}
+
+async fn plan(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<Plan> {
+    ensure_allowed()?;
+    check_options(planner, opts)?;
+    planner.plan(&dunce::canonicalize(".")?, opts).await
+}
+
+/// The names of the packages the update could move.
+pub(super) async fn names(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+    ensure_allowed()?;
+    planner.names(&dunce::canonicalize(".")?, opts).await
+}
+
+/// Plans the update without printing or writing it, for a pull request
+/// group: each change with whether it is breaking, and the edits to write.
+pub(super) async fn plan_group(
+    planner: &dyn Planner,
+    opts: &DepsUpgrade,
+) -> Result<(Vec<(PlannedChange, bool)>, super::Planned)> {
+    let plan = plan(planner, opts).await?;
+    let breaking = plan.changes.iter().filter(|change| !change.deferred);
+    let breaking = breaking.map(|change| change.breaking).collect_vec();
+    let planned = plan.into_planned();
+    let changes = planned.changes.iter().cloned().zip(breaking).collect();
+    Ok((changes, planned))
+}
+
+/// Plans and prints the update. With `--pr` it returns the edits for the
+/// pull request to write; otherwise it writes them, or only previews.
+pub(super) async fn run(
+    planner: &dyn Planner,
+    opts: &DepsUpgrade,
+) -> Result<Option<super::Planned>> {
+    if opts.json && !opts.dry_run {
+        bail!("--json requires --dry-run")
+    }
+    let plan = plan(planner, opts).await?;
+    if opts.json {
+        miseprintln!("{}", serde_json::to_string(&plan.changes)?);
+        return Ok(None);
+    }
+    for change in &plan.changes {
+        let path = change.path.display();
+        if change.deferred {
+            info!("{path}: keeping {}: no eligible release found", change.from);
+            continue;
+        }
+        let Change { name, from, to, .. } = change;
+        miseprintln!("{path}: {name} {from} -> {to}");
+    }
+    if opts.dry_run {
+        return Ok(None);
+    }
+    if opts.pr {
+        return Ok(Some(plan.into_planned()));
+    }
+    bump::commit(&plan.edits)?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_upgrade_provider_is_listed_in_the_config_schema() {
+        let managers = super::super::BUILT_IN.iter().map(|(name, _, _)| *name);
+        let ours = managers.chain(PLANNERS.iter().map(|p| p.name()));
+        let listed = mise_config::deps::UPGRADE_PROVIDERS.iter().copied();
+        assert_eq!(
+            ours.collect::<BTreeSet<_>>(),
+            listed.collect::<BTreeSet<_>>()
+        );
+    }
+}

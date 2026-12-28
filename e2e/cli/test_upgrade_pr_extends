@@ -215,6 +215,9 @@ dir = "sub"
 tools = ["*"]
 cargo = ["*"]
 source_urls = ["https://example.test/*"]
+docker = ["*"]
+exclude_paths = ["vendor"]
+exclude_packages = ["postgres"]
 minimum_release_age = "0s"
 
 [upgrade_prs.groups.locks]

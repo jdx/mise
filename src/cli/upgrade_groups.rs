@@ -76,10 +76,10 @@ pub(super) struct Declared {
     /// task: a script's path would run something this project never offered.
     #[serde(default)]
     shared_verify: BTreeSet<String>,
-    /// The groups whose `source_urls` the shared file wrote, which go when the
-    /// group turns out to take no cargo packages.
+    /// By group, those of [`FILTERS`] that the project did not write, which go
+    /// when the group turns out to take nothing they apply to.
     #[serde(default)]
-    shared_source_urls: BTreeSet<String>,
+    shared_filters: BTreeMap<String, Vec<String>>,
     /// By group, the providers the shared file names for another directory,
     /// whose config can declare them or take over their lockfile. The run there
     /// looks for them again.
@@ -116,7 +116,7 @@ impl Declared {
             declares_groups: false,
             shared: None,
             shared_verify: Default::default(),
-            shared_source_urls: Default::default(),
+            shared_filters: Default::default(),
             shared_providers: Default::default(),
             left_out: Default::default(),
             status_report: None,
@@ -177,9 +177,9 @@ impl Declared {
             if group.verify.is_some() && !own.writes(name, "verify") {
                 self.shared_verify.insert(name.clone());
             }
-            if !group.source_urls.is_empty() && !own.writes(name, "source_urls") {
-                self.shared_source_urls.insert(name.clone());
-            }
+            let filters = FILTERS.iter().filter(|key| !own.writes(name, key));
+            let filters = filters.map(|key| key.to_string()).collect_vec();
+            self.shared_filters.insert(name.clone(), filters.clone());
             let dir = canonical(&root.join(group.dir.as_deref().unwrap_or(".")));
             if !dir.is_dir() {
                 // A directory the project names itself is a mistake its group
@@ -235,16 +235,7 @@ impl Declared {
                 absent.push(name.clone());
                 continue;
             }
-            // These name packages of a provider the group no longer takes, which
-            // is a mistake only in a group the project wrote.
-            let takes =
-                |names: &[&str]| names.iter().any(|name| group.providers.contains_key(*name));
-            if !takes(&["github-actions", "docker"]) && !own.writes(name, "exclude_packages") {
-                group.exclude_packages.clear();
-            }
-            if !group.providers.contains_key("cargo") && !own.writes(name, "source_urls") {
-                group.source_urls.clear();
-            }
+            clear_unused(group, &filters);
         }
         self.config.groups.retain(|name, _| !absent.contains(name));
         self.left_out.extend(absent);
@@ -278,11 +269,11 @@ impl Declared {
                 .collect_vec();
             for provider in &lacks {
                 group.providers.shift_remove(*provider);
-                // It names packages of that provider, which is a mistake only
-                // where the project wrote it.
-                if *provider == "cargo" && self.shared_source_urls.contains(name) {
-                    group.source_urls.clear();
-                }
+            }
+            if !lacks.is_empty()
+                && let Some(filters) = self.shared_filters.get(name)
+            {
+                clear_unused(group, filters);
             }
             if !lacks.is_empty() && group.tools.is_empty() && group.providers.is_empty() {
                 info!(
@@ -411,7 +402,7 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             declares_groups: !table.groups.is_empty(),
             shared: None,
             shared_verify: Default::default(),
-            shared_source_urls: Default::default(),
+            shared_filters: Default::default(),
             shared_providers: Default::default(),
             left_out: Default::default(),
             config: table,
@@ -484,7 +475,7 @@ struct Claims {
 struct Universe {
     tools: Vec<String>,
     providers: BTreeMap<String, Option<BTreeSet<String>>>,
-    /// The docker images a group sees past its `exclude_paths`, by those
+    /// The packages a group sees past its `exclude_paths`, by those
     /// paths: a file one group skips is read only for the groups that do not.
     excluding: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
     /// The cargo requirements a bump can raise, and the packages a `plan`
@@ -492,7 +483,7 @@ struct Universe {
     /// it leaves the others to a group that refreshes them.
     bumpable: BTreeMap<String, BTreeSet<String>>,
     /// Providers whose names could not be listed, with why, by the
-    /// `exclude_paths` of the listing for docker. The groups that name one
+    /// `exclude_paths` of the listing if it reads them. The groups that name one
     /// fail, and the others still run.
     failed: BTreeMap<(String, Vec<String>), String>,
     /// Providers whose names for a group with `bump` could not be listed,
@@ -506,13 +497,14 @@ struct Universe {
 }
 
 impl Universe {
-    /// The key of a listing of `provider`'s names: only docker reads
-    /// `exclude_paths`.
+    /// The key of a listing of `provider`'s names, which only some providers
+    /// read `exclude_paths` for.
     fn key(provider: &str, exclude_paths: &[String]) -> (String, Vec<String>) {
-        match provider {
-            "docker" => (provider.to_string(), exclude_paths.to_vec()),
-            _ => (provider.to_string(), vec![]),
-        }
+        let paths = match deps_upgrade::group::excludes_paths(provider) {
+            true => exclude_paths.to_vec(),
+            false => vec![],
+        };
+        (provider.to_string(), paths)
     }
 
     /// Why `provider`'s names could not be listed for a group with
@@ -601,10 +593,22 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
             && !group
                 .providers
                 .keys()
-                .any(|provider| matches!(provider.as_str(), "github-actions" | "docker"))
+                .any(|provider| deps_upgrade::group::excludes_packages(provider))
         {
             errors.push(format!(
-                "[upgrade_prs.groups.{name}] exclude_packages applies only to github-actions and docker, and this group takes neither"
+                "[upgrade_prs.groups.{name}] exclude_packages applies only to {}, and this group takes none of them",
+                deps_upgrade::group::excluding_packages()
+            ));
+        }
+        if !group.exclude_paths.is_empty()
+            && !group
+                .providers
+                .keys()
+                .any(|provider| deps_upgrade::group::excludes_paths(provider))
+        {
+            errors.push(format!(
+                "[upgrade_prs.groups.{name}] exclude_paths applies only to {}, which this group does not take",
+                deps_upgrade::group::excluding_paths()
             ));
         }
         // Packages must also come from one of these repositories.
@@ -1074,6 +1078,31 @@ pub(super) async fn run(
     result
 }
 
+/// The keys of a group that pick among the packages or files of some providers.
+const FILTERS: [&str; 3] = ["exclude_packages", "exclude_paths", "source_urls"];
+
+/// Clears those of `filters` that apply to no provider `group` still takes,
+/// which is a mistake only in a group the project wrote.
+fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
+    for key in filters {
+        let (applies, filter): (fn(&str) -> bool, _) = match key.as_str() {
+            "exclude_packages" => (
+                deps_upgrade::group::excludes_packages,
+                &mut group.exclude_packages,
+            ),
+            "exclude_paths" => (
+                deps_upgrade::group::excludes_paths,
+                &mut group.exclude_paths,
+            ),
+            "source_urls" => (|provider| provider == "cargo", &mut group.source_urls),
+            _ => continue,
+        };
+        if !group.providers.keys().any(|provider| applies(provider)) {
+            filter.clear();
+        }
+    }
+}
+
 /// Finishes `request` unless that is already `done`, by this run or one in the
 /// group's dir. A run in a group's dir has a `report` to write, and only says
 /// whether it published: the box is for the run that started it to untick.
@@ -1128,7 +1157,7 @@ async fn run_groups(
         declares_groups,
         shared,
         shared_verify,
-        shared_source_urls,
+        shared_filters,
         shared_providers,
         left_out,
         status_report,
@@ -1357,7 +1386,7 @@ async fn run_groups(
                     declares_groups,
                     shared: shared.clone(),
                     shared_verify: shared_verify.clone(),
-                    shared_source_urls: shared_source_urls.clone(),
+                    shared_filters: shared_filters.clone(),
                     shared_providers: shared_providers.clone(),
                     left_out: left_out.clone(),
                     status_report: None,
@@ -1589,7 +1618,7 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
             universe.providers.insert(provider.to_string(), None);
             continue;
         }
-        if provider == "docker" {
+        if deps_upgrade::group::excludes_paths(provider) {
             // Each `exclude_paths` gets a listing of its own, so a file a
             // group skips is not read for it.
             for paths in uses.iter().map(|group| &group.exclude_paths).unique() {
@@ -1834,6 +1863,14 @@ async fn plan_group(
             .map(|(_, name)| name.clone())
             .collect();
         let plan = deps_upgrade::group::plan(&req).await?;
+        // One that a registry did not show in the first plan would land here
+        // without the pull request of its own that the group asks for.
+        if let Some(package) = plan.packages.iter().find(|package| package.breaking) {
+            bail!(
+                "a breaking update of {} appeared while the group was planned; run it again",
+                package.name
+            );
+        }
         main.packages.extend(plan.packages);
         main.upgrades.extend(plan.upgrades)?;
         for (split, packages) in separate {

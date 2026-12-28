@@ -3,18 +3,52 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use async_trait::async_trait;
 use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
 
-use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
+use super::super::DepsUpgrade;
+use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
+use super::{files, workflow};
 use crate::args::ToolArg;
 use crate::cli::upgrade_pr::{SavedFiles, links, sidecar_dirs};
 use crate::config::Config;
 use crate::toolset::env_cache::CachedEnv;
 use crate::toolset::{Toolset, ToolsetBuilder};
+
+/// The GitHub Actions that workflows and composite actions use.
+pub(in super::super) struct Actions;
+
+#[async_trait(?Send)]
+impl Planner for Actions {
+    fn name(&self) -> &'static str {
+        "github-actions"
+    }
+
+    fn title(&self) -> &'static str {
+        "Update GitHub Actions"
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            bump: true,
+            release_age: true,
+            exclude_path: false,
+        }
+    }
+
+    fn used(&self, root: &Path) -> Result<bool> {
+        used(root)
+    }
+
+    // Only arbitre can read the names, so they come from a full preview.
+    async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+        plan(root, opts).await
+    }
+}
 
 const LOCK: &str = ".github/workflows/actions.lock";
 
@@ -95,7 +129,7 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
 
 /// Whether a workflow or composite action at `root` uses an action of another
 /// repository.
-pub(super) fn used(root: &Path) -> Result<bool> {
+fn used(root: &Path) -> Result<bool> {
     static USED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r##"(?m)^[ \t]*(?:- )?uses:[ \t]*['"]?[\w-]+/[\w./-]+@"##).unwrap()
     });
@@ -233,7 +267,7 @@ fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<
     Ok(())
 }
 
-pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let lock = root.join(LOCK);
     if lock.is_symlink() || (lock.try_exists()? && dunce::canonicalize(&lock)? != lock) {
         bail!("expected a regular actions.lock without symlinks");

@@ -60,10 +60,13 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
-| `mise/upgrade-docker`         | Images in Dockerfiles and workflows, by digest or numeric tag                                                      |
+| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                       |
 
 With these built-in groups:
 
+- A provider of your own that lists a lock file, such as `Cargo.lock`, in its
+  `files` updates it instead of the built-in group. `mise/upgrade-github-actions`
+  is still there, because it updates workflows as well as `actions.lock`.
 - Each breaking package update, such as a new major version, gets a pull
   request of its own so the remaining updates can merge without it.
 - Releases must be at least 7 days old, or as old as your

@@ -5573,6 +5573,22 @@
         }
       }
     },
+    "tool_command_names": {
+      "description": "command names, without a path: a list, or one string",
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[^/\\\\]*$"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[^/\\\\]*$"
+          }
+        }
+      ]
+    },
     "tool_conda": {
       "description": "a tool installed with the conda backend",
       "oneOf": [
@@ -6620,6 +6636,10 @@
         "skills": {
           "description": "false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`",
           "$ref": "#/$defs/tool_bool"
+        },
+        "exclude_bins": {
+          "description": "command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH",
+          "$ref": "#/$defs/tool_command_names"
         },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",

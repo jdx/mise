@@ -645,7 +645,9 @@ impl Config {
 
         if log::log_enabled!(log::Level::Trace) {
             trace!("config: {config:#?}");
-        } else if log::log_enabled!(log::Level::Debug) {
+        }
+        // A log file at trace must not take the short form away from a terminal at debug.
+        if env::term_log_level() < log::LevelFilter::Trace && log::log_enabled!(log::Level::Debug) {
             for p in config.config_files.keys() {
                 debug!("config: {}", display_path(p));
             }

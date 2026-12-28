@@ -18,6 +18,7 @@ use crate::config::project::{effective_requests, nearest_project_tool_requests, 
 use crate::env;
 use crate::file;
 use crate::runtime_symlinks::is_runtime_symlink;
+use crate::shims::LazyShimExclusions;
 use crate::toolset::install_state::state_short;
 use crate::toolset::{ToolRequestSet, ToolSource, ToolVersion, Toolset};
 use crate::ui::table::MiseTable;
@@ -267,6 +268,7 @@ impl Ls {
         sources_map: Option<&SourcesMap>,
         scheduled_removals: &BTreeMap<PathBuf, u64>,
     ) -> Result<()> {
+        let lazy_exclusions = LazyShimExclusions::default();
         if let Some(plugins) = &self.installed_tool {
             // only runtimes for 1 plugin
             let runtimes: Vec<RuntimeRow<'_>> = runtimes
@@ -278,6 +280,7 @@ impl Ls {
                 r.push(
                     json_tool_version_from(
                         config,
+                        &lazy_exclusions,
                         row,
                         sources_map,
                         self.all_sources,
@@ -300,6 +303,7 @@ impl Ls {
                 r.push(
                     json_tool_version_from(
                         config,
+                        &lazy_exclusions,
                         (ls, p, tv, source),
                         sources_map,
                         self.all_sources,
@@ -323,6 +327,7 @@ impl Ls {
         scheduled_removals: &BTreeMap<PathBuf, u64>,
     ) -> Result<()> {
         let mut rows = vec![];
+        let lazy_exclusions = LazyShimExclusions::default();
         // Installations of one version that differ in install options show which
         // directory each one is.
         let mut copies: HashMap<(String, String), usize> = HashMap::new();
@@ -342,9 +347,15 @@ impl Ls {
             rows.push(Row {
                 tool: p.clone(),
                 version: if self.all_sources {
-                    version_status_from_sources(config, (ls, p.as_ref(), &tv, has_sources)).await
+                    version_status_from_sources(
+                        config,
+                        &lazy_exclusions,
+                        (ls, p.as_ref(), &tv, has_sources),
+                    )
+                    .await
                 } else {
-                    version_status_from(config, (ls, p.as_ref(), &tv, &source)).await
+                    version_status_from(config, &lazy_exclusions, (ls, p.as_ref(), &tv, &source))
+                        .await
                 },
                 requested: if self.all_sources || source.is_unknown() {
                     None
@@ -748,6 +759,7 @@ fn collect_sources(ts: &Toolset) -> SourcesMap {
 
 async fn json_tool_version_from(
     config: &Arc<Config>,
+    lazy_exclusions: &LazyShimExclusions,
     row: RuntimeRow<'_>,
     sources_map: Option<&SourcesMap>,
     all_sources: bool,
@@ -758,9 +770,14 @@ async fn json_tool_version_from(
         .and_then(|map| map.get(&source_key(&tv)))
         .filter(|entries| !entries.is_empty());
     let vs: VersionStatus = if all_sources {
-        version_status_from_sources(config, (ls, p.as_ref(), &tv, sources.is_some())).await
+        version_status_from_sources(
+            config,
+            lazy_exclusions,
+            (ls, p.as_ref(), &tv, sources.is_some()),
+        )
+        .await
     } else {
-        version_status_from(config, (ls, p.as_ref(), &tv, &source)).await
+        version_status_from(config, lazy_exclusions, (ls, p.as_ref(), &tv, &source)).await
     };
     let install_path = tv.install_path();
     let prune_after = scheduled_removals
@@ -866,20 +883,23 @@ enum VersionStatus {
 
 async fn version_status_from(
     config: &Arc<Config>,
+    lazy_exclusions: &LazyShimExclusions,
     (ls, p, tv, source): (&Ls, &dyn Backend, &ToolVersion, &ToolSource),
 ) -> VersionStatus {
-    resolve_version_status(config, ls, p, tv, !source.is_unknown()).await
+    resolve_version_status(config, lazy_exclusions, ls, p, tv, !source.is_unknown()).await
 }
 
 async fn version_status_from_sources(
     config: &Arc<Config>,
+    lazy_exclusions: &LazyShimExclusions,
     (ls, p, tv, has_sources): (&Ls, &dyn Backend, &ToolVersion, bool),
 ) -> VersionStatus {
-    resolve_version_status(config, ls, p, tv, has_sources).await
+    resolve_version_status(config, lazy_exclusions, ls, p, tv, has_sources).await
 }
 
 async fn resolve_version_status(
     config: &Arc<Config>,
+    lazy_exclusions: &LazyShimExclusions,
     ls: &Ls,
     p: &dyn Backend,
     tv: &ToolVersion,
@@ -892,7 +912,11 @@ async fn resolve_version_status(
     } else if !p.is_version_installed(config, tv, true) {
         // A lazy declaration safe mode refuses, or with no command left to shim,
         // does not install on first use, so it is just missing.
-        if tv.request.installs_on_first_use() {
+        if tv
+            .request
+            .installs_on_first_use(config, lazy_exclusions)
+            .await
+        {
             VersionStatus::Lazy(tv.display_version().to_string())
         } else {
             VersionStatus::Missing(tv.display_version().to_string())
