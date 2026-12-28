@@ -398,7 +398,8 @@ SH
 chmod +x "$peek"/*
 project_with <<<"[upgrade_prs]
 extends = \"$url\""
-sed 's/^tiny = .*/&\npeek = "1.0.0"/' mise.toml >with-peek
+# The first line is [tools].
+printf '[tools]\npeek = "1.0.0"\n' | cat - <(tail -n +2 mise.toml) >with-peek
 mv with-peek mise.toml
 mise install peek
 for command in "mise upgrade --pr --dry-run --json" "mise generate github-action --upgrade-pr"; do
