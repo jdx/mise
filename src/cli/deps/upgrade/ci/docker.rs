@@ -318,6 +318,15 @@ fn known(host: &str) -> &str {
     }
 }
 
+/// The names of Docker Hub's registry. An image on `docker.io` is looked up
+/// without them, but a Helm chart's repository can give any of the three.
+fn docker_hub(host: &str) -> bool {
+    matches!(
+        host,
+        "docker.io" | "registry-1.docker.io" | "index.docker.io"
+    )
+}
+
 /// Google's registries, whose tag listings say when each image was uploaded.
 fn google(host: &str) -> bool {
     let host = host.strip_suffix(":443").unwrap_or(host);
@@ -396,9 +405,7 @@ impl<'a> Hosted<'a> {
         let date = match known(host) {
             "ghcr.io" => published(repo, digest).await,
             "quay.io" => quay_published(repo, tag, digest).await,
-            "docker.io" | "registry-1.docker.io" | "index.docker.io" => {
-                hub_published(repo, tag, digest).await
-            }
+            host if docker_hub(host) => hub_published(repo, tag, digest).await,
             _ if google(host) => self.tags.uploaded(digest),
             // Any registry could send such a date, but only known ones count.
             _ => None,
@@ -1235,6 +1242,15 @@ mod tests {
             ("ghcr.io", "ghcr.io:8443")
         );
         assert!(!google("evilgcr.io") && !google("gcr.io.example.com"));
+    }
+
+    #[test]
+    fn names_of_docker_hub() {
+        for host in ["docker.io", "registry-1.docker.io", "index.docker.io"] {
+            assert!(docker_hub(host), "{host}");
+        }
+        assert!(!docker_hub("registry.example.com"));
+        assert!(!docker_hub("docker.io.example.com"));
     }
 
     #[test]
