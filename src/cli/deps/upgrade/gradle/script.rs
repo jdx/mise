@@ -482,6 +482,14 @@ impl Script {
                 && !within(&["publishing", "PublishingExtension", "uploadArchives"])
             {
                 let (inner, end) = inside(&tokens, at);
+                // Another address can have other versions.
+                for token in inner {
+                    match token {
+                        Token::Word(word) => script.parts.extend([word.clone()]),
+                        Token::Text(text, ..) => script.count(text),
+                        Token::Mark(_) => {}
+                    }
+                }
                 let plugins = within(&["pluginManagement"]);
                 let first = script.repositories.len();
                 repositories(inner, &mut script.repositories);
@@ -899,7 +907,7 @@ fn repositories(tokens: &[Token], found: &mut Vec<Declared>) {
             "if" | "else" => repositories(body, found),
             "exclusiveContent" => {
                 let only = filters(body, "include");
-                let first = found.len();
+                let mut first = found.len();
                 for name in ["forRepository", "forRepositories"] {
                     if let Some((args, body)) = call(body, name) {
                         repositories(args, found);
@@ -908,7 +916,15 @@ fn repositories(tokens: &[Token], found: &mut Vec<Declared>) {
                             Token::Word(word) => variables.get(word.as_str()),
                             _ => None,
                         });
-                        found.extend(named.flatten().cloned());
+                        // It has that filter from here on, not only here.
+                        for repo in named.flatten() {
+                            let known = found[..first].iter().position(|known| known == repo);
+                            if let Some(at) = known {
+                                found.remove(at);
+                                first -= 1;
+                            }
+                            found.push(repo.clone());
+                        }
                     }
                 }
                 // One that mise does not see still has these packages alone.
@@ -1432,10 +1448,9 @@ apply from: 'https://c.example/more.gradle'
         );
         let only =
             "\nexclusiveContent {\n forRepositories(corp)\n filter { includeGroup(\"g\") }\n}";
-        assert_eq!(
-            read(&(short + only)),
-            [maven(false), central(), maven(true)]
-        );
+        assert_eq!(read(&(short + only)), [central(), maven(true)]);
+        let own = "repositories { maven(\"https://a.example/$v\") }";
+        assert!(Script::parse(own).parts.contains("v"));
         assert_eq!(read(only), [("maven".to_string(), None, true)]);
     }
 
