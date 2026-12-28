@@ -187,17 +187,17 @@ authority, export it and look at what you got:
 
 ```sh
 mkdir -p ~/.config
-security find-certificate -c "Example Corp CA" -p /Library/Keychains/System.keychain >~/.config/company-ca.pem
-openssl x509 -in ~/.config/company-ca.pem -noout -subject -enddate -fingerprint -sha256
+security find-certificate -c "Example Corp CA" -p /Library/Keychains/System.keychain >~/.config/company-only.pem
+openssl x509 -in ~/.config/company-only.pem -noout -subject -enddate -fingerprint -sha256
 ```
 
 `security` takes the first certificate whose name contains that text, even one
 that the keychain doesn't trust. Go on only if you know the certificate, trust
 it for every website, and its fingerprint is the one your company gave you. Then
-add the public authorities and name the file in `[env]`:
+make a file with it and the public authorities, and name that one in `[env]`:
 
 ```sh
-cat /etc/ssl/cert.pem >>~/.config/company-ca.pem
+cat /etc/ssl/cert.pem ~/.config/company-only.pem >~/.config/company-ca.pem
 ```
 
 ```toml
