@@ -338,6 +338,9 @@ impl Use {
         // change while the tools install.
         if !self.is_dry_run() {
             config_file::symlink_check_before_write(cf.get_path())?;
+            if matches!(cf.source(), ToolSource::MiseToml(_)) {
+                config_file::permission_check_before_write(cf.get_path())?;
+            }
         }
         let mut target_view = None;
         let unloaded_target = self.unloaded_target(&config, &cf).await?;
