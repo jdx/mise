@@ -1898,16 +1898,24 @@ fn rustup_proxy_dir_is_usable(bin_dir: &Path) -> bool {
 }
 
 /// Whether `program` is a proxy of the `rustup` beside it, which installs its proxies as links to
-/// itself. The proxies mise copies for an external rustup on Windows are no longer links.
+/// itself. For an external rustup on Windows mise copies both, so there the two are the same size.
 pub(crate) fn is_rustup_proxy(program: &Path, rustup: &Path) -> bool {
     same_file::is_same_file(program, rustup).unwrap_or(false)
-        || (program.starts_with(rust_proxies_root()) && rustup.is_file())
+        || (cfg!(windows)
+            && program.starts_with(rust_proxies_root())
+            && matches!(
+                (program.metadata(), rustup.metadata()),
+                (Ok(program), Ok(rustup)) if program.len() == rustup.len()
+            ))
 }
 
-/// Whether the toolchain `rustup` selects in this process's environment and directory has `bin`.
-pub(crate) fn rustup_has_bin(rustup: &Path, bin: &str) -> bool {
+/// Whether `toolchain`, or without one the toolchain `rustup` selects in this process's
+/// environment and directory, has `bin`.
+pub(crate) fn rustup_has_bin(rustup: &Path, toolchain: Option<&str>, bin: &str) -> bool {
     Command::new(rustup)
-        .args(["which", bin])
+        .arg("which")
+        .args(toolchain.into_iter().flat_map(|name| ["--toolchain", name]))
+        .arg(bin)
         .env("RUSTUP_AUTO_INSTALL", "0")
         .stdin(Stdio::null())
         .output()

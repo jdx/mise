@@ -10,12 +10,17 @@ export TEST_SHIMS="$MISE_DATA_DIR/shims" TEST_SYSTEM="$PWD/system"
 mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME" "$TEST_SYSTEM"
 touch "$RUSTUP_HOME/settings.toml"
 
-# Like rustup, one program that acts by the name it is run as.
+# Like rustup, one program that acts by the name it is run as. Only the toolchain
+# "with-ra" has the component, unless $RUSTUP_HOME/rust-analyzer gives it to all.
 cat >"$CARGO_HOME/bin/rustup" <<'PROXY'
 #!/usr/bin/env bash
 component="$RUSTUP_HOME/rust-analyzer"
+if [[ $* == *with-ra* ]]; then
+	component="$RUSTUP_HOME/with-ra"
+fi
 case "${0##*/}" in
 rustup)
+	echo "$*" >>"$RUSTUP_HOME/calls"
 	[[ $1 != which || -x $component ]]
 	exit
 	;;
@@ -75,6 +80,17 @@ BIN
 chmod +x "$RUSTUP_HOME/rust-analyzer"
 assert_contains "$TEST_SHIMS/rust-analyzer" "component "
 assert_contains "$TEST_SHIMS/rust-analyzer" "$TEST_SHIMS"
+
+# +toolchain selects which toolchain has to have it
+mv "$RUSTUP_HOME/rust-analyzer" "$RUSTUP_HOME/with-ra"
+assert_contains "$TEST_SHIMS/rust-analyzer +with-ra" "$TEST_SHIMS"
+assert_fail_contains "$TEST_SHIMS/rust-analyzer +other" "rust-analyzer is not installed"
+
+# rustup is not asked outside the sandbox the command is to run in
+rm "$RUSTUP_HOME/calls"
+assert_contains "mise exec --deny-env --allow-env='*' -- rust-analyzer +with-ra" "component "
+assert_not_contains "cat '$RUSTUP_HOME/calls' 2>/dev/null || true" "which rust-analyzer"
+mv "$RUSTUP_HOME/with-ra" "$RUSTUP_HOME/rust-analyzer"
 
 # An activated shell remembers what a command wrapper ran. That must not keep the
 # PATH that hides the shims once the toolchain gets the component.

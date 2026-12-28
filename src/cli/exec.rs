@@ -1085,9 +1085,9 @@ impl Drop for ScrubOnDrop<'_> {
 /// Takes mise's shim out of the `PATH` this process hands to `proxy` when the proxy would run it in
 /// place of a component its toolchain lacks.
 #[cfg(not(test))]
-fn hide_shim_from_rust_analyzer_proxy(proxy: &std::path::Path) {
+fn hide_shim_from_rust_analyzer_proxy(proxy: &std::path::Path, args: &[OsString], sandboxed: bool) {
     if let Some(path) = std::env::var_os(&*env::PATH_KEY)
-        && let Some(path) = crate::shims::rust_analyzer_proxy_path(proxy, &path)
+        && let Some(path) = crate::shims::rust_analyzer_proxy_path(proxy, args, sandboxed, &path)
     {
         env::set_var(&*env::PATH_KEY, path);
     }
@@ -1271,7 +1271,7 @@ where
     if crate::shims::is_rust_analyzer_proxy(program_path) {
         // A replay would not notice the component being added to the toolchain or removed.
         super::shim::replay::disarm("the rust-analyzer proxy depends on the toolchain");
-        hide_shim_from_rust_analyzer_proxy(program_path);
+        hide_shim_from_rust_analyzer_proxy(program_path, &args, sandbox.is_active());
     }
     env::remove_var(env::MISE_SHIM_PATH_ENV);
     // `exec()` runs no destructors, so the guard in `main` would never delete them. Before
@@ -1526,9 +1526,6 @@ where
     // A `.mise-bins` entry is a copy on Windows. Run the file it was copied from, so the program
     // finds the DLLs and data beside it.
     let program = crate::backend::mise_bins::source_of(&program).unwrap_or(program);
-    if crate::shims::is_rust_analyzer_proxy(&program) {
-        hide_shim_from_rust_analyzer_proxy(&program);
-    }
     env::remove_var(env::MISE_SHIM_PATH_ENV);
     if is_shim_dispatch {
         // A native shim that finds its own path here was picked instead of the tool.
@@ -1536,6 +1533,9 @@ where
     }
     // What came from mise's own command line is a lossy copy: the program gets the originals.
     let args = env::args_as_given(args.into_iter().map(Into::into).collect());
+    if crate::shims::is_rust_analyzer_proxy(&program) {
+        hide_shim_from_rust_analyzer_proxy(&program, &args, sandbox.is_active());
+    }
     let (program, requested, args) = match script_command(&program, lookup_path.as_deref(), &cwd)? {
         Some((interpreter, name, mut script_args)) => {
             script_args.extend(args);

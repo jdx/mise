@@ -1117,13 +1117,30 @@ fn rustup_beside(program: &Path) -> PathBuf {
 /// up. A proxy whose toolchain has the component keeps the shims, which rust-analyzer's own
 /// children may need.
 ///
-/// Asks rustup with this process's environment, so call it once that is the program's.
-pub fn rust_analyzer_proxy_path(proxy: &Path, path: &OsStr) -> Option<OsString> {
+/// Asks rustup with this process's environment, so call it once that is the program's. `args` are
+/// the proxy's, whose first may select a toolchain, as in `rust-analyzer +nightly`. A `sandboxed`
+/// proxy goes without the shims either way: asking would run rustup outside the sandbox.
+pub fn rust_analyzer_proxy_path(
+    proxy: &Path,
+    args: &[OsString],
+    sandboxed: bool,
+    path: &OsStr,
+) -> Option<OsString> {
     let shimless = path_without_shims_of(RUST_ANALYZER, path)?;
-    if crate::plugins::core::rust::rustup_has_bin(&rustup_beside(proxy), RUST_ANALYZER) {
+    let toolchain = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix('+'));
+    if !sandboxed
+        && crate::plugins::core::rust::rustup_has_bin(
+            &rustup_beside(proxy),
+            toolchain,
+            RUST_ANALYZER,
+        )
+    {
         return None;
     }
-    debug!("rust-analyzer is not in the active Rust toolchain, hiding mise's shim from rustup");
+    debug!("hiding mise's rust-analyzer shim from rustup");
     Some(shimless)
 }
 
