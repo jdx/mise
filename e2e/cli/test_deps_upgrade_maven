@@ -190,6 +190,12 @@ sed -i.bak 's|<project>|<project><parent><groupId>com.corp</groupId><artifactId>
 : >"$REQUESTS"
 assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: cannot ask the repository more"
 assert_not_contains "cat $REQUESTS" "/central/com/acme"
+# Maven Central does not hear of it for a version that repository lacks.
+sed -i.bak '/<artifactId>parent</s|<version>1.0<|<version>9.0<|' pom.xml
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "mise cannot read its parent com.corp:parent"
+assert_not_contains "cat $REQUESTS" "/central/"
+sed -i.bak 's|<version>9.0<|<version>1.0<|' pom.xml
 
 # And so can one from Maven Central.
 sed -i.bak 's|<groupId>com.corp</groupId><artifactId>parent|<groupId>com.acme</groupId><artifactId>named|' pom.xml
