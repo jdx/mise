@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, WrapErr, bail, eyre};
 use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
-use semver::{Version, VersionReq};
+use semver::{Prerelease, Version, VersionReq};
 
 use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe};
 use crate::audit::Release;
@@ -73,7 +73,17 @@ impl Range {
                 Version::new(major.saturating_add(1), 0, 0),
             ]
         });
-        starts.collect()
+        // A prerelease, and the first one after it.
+        let written = self.text.split([' ', ',', '|']);
+        let written = written.filter_map(|word| {
+            Version::parse(word.trim_start_matches(['<', '>', '=', '~', '^', 'v'])).ok()
+        });
+        let prereleases = written.filter(|v| !v.pre.is_empty()).flat_map(|version| {
+            let mut next = version.clone();
+            next.pre = Prerelease::new(&format!("{}.0", version.pre)).unwrap_or_default();
+            [version, next]
+        });
+        starts.chain(prereleases).collect()
     }
 
     /// Read from the text: npm's parser adds prereleases of its own to the
@@ -568,6 +578,27 @@ mod tests {
         for range in ["<1", "<=1.0.0", "=1.0.0", "0.9", "<1.0.1"] {
             assert!(!takes("cargo", range), "{range}");
             assert!(!takes("npm", range), "{range}");
+        }
+        // A range can name the prereleases it takes.
+        for (range, expected) in [
+            ("=1.0.2-beta.3", true),
+            (">1.0.2-beta.2, <1.0.2-beta.3", true),
+            ("=1.0.2-beta.1", false),
+            ("<1.0.2-beta.2", false),
+        ] {
+            for provider in ["cargo", "npm"] {
+                let range = match provider {
+                    "npm" => range.replace(',', ""),
+                    _ => range.to_string(),
+                };
+                let limits = limits(provider, &[], &[("a", &range)]).unwrap();
+                let fix = Release::parse("npm", "1.0.2-beta.2").unwrap();
+                assert_eq!(
+                    limits.allows_from("a", &fix),
+                    expected,
+                    "{provider} {range}"
+                );
+            }
         }
     }
 
