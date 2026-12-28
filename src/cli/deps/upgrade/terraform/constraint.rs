@@ -214,14 +214,6 @@ mod tests {
     }
 
     #[test]
-    fn writes_constraints_as_a_lock_file_does() {
-        let parts = parse("~> 3.0, >= 3.0, < 4.0, != 3.0.1, > 3.0, >= 3.0.0").unwrap();
-        // What Terraform and OpenTofu make of them.
-        let expected = "> 3.0.0, >= 3.0.0, ~> 3.0, != 3.0.1, < 4.0.0";
-        assert_eq!(normal(&parts), expected);
-    }
-
-    #[test]
     fn accepts_what_terraform_does() {
         let accepted = |constraint: &str, versions: &str| {
             let parts = parse(constraint).unwrap();
@@ -274,6 +266,11 @@ mod tests {
             "~> 2.0, 2.0.1, < 3.0.0"
         );
         assert_eq!(normal(">=1.0.0-rc1,!=1.0"), ">= 1.0.0-rc1, != 1.0.0");
+        // What Terraform and OpenTofu wrote for these.
+        assert_eq!(
+            normal("~> 3.0, >= 3.0, < 4.0, != 3.0.1, > 3.0, >= 3.0.0"),
+            "> 3.0.0, >= 3.0.0, ~> 3.0, != 3.0.1, < 4.0.0"
+        );
         let parts = |text: &str| parse(text).unwrap();
         assert_eq!(
             without(&parts("~> 2.0, >= 2.5.0"), &parts("~> 2")),
