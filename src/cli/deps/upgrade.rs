@@ -1214,7 +1214,7 @@ fn bumps(provider: &str) -> bool {
 /// Whether finding releases for `provider` can run code from them: its package
 /// manager builds one without a wheel to read what that requires.
 pub(in crate::cli) fn builds_releases(provider: &str) -> bool {
-    matches!(provider, "uv" | "poetry")
+    matches!(provider, "uv" | "poetry" | "pip")
 }
 
 /// Whether `provider`, a built-in package manager, can refresh its lockfile for
