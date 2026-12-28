@@ -289,6 +289,19 @@ supports:
 bat = { run = "bat --completion {shell}", shells = ["bash", "zsh", "fish"] }
 ```
 
+When the command reads an environment variable, set it in `env`. `{shell}` works
+in the values too:
+
+<!-- schema: skip -->
+
+```toml
+[completions]
+bun = { run = "bun completions", env = { SHELL = "{shell}" }, shells = ["bash", "zsh", "fish"] }
+```
+
+Use `env` as well to turn off an update check the tool would make while it
+prints the script.
+
 mise uses the entry as the default
 [`[completions]` declaration](/dev-tools/packslip-resources.html#registry-completions)
 for people who install the tool by its shorthand, and runs the command on their
