@@ -150,7 +150,8 @@ and the commit it was read at.
   exception is a top-level `automerge = false` or `automerge_breaking = false`
   in the repository: it also applies to the shared groups, unless the repository
   sets the key in the group again.
-- `enabled = false` leaves a group out. What it would take goes to a later group.
+- `enabled = false` leaves a group out, and `--group` with its name updates
+  nothing. What it would take goes to a later group.
 - A shared group can name things that only some repositories have. mise leaves
   out a shared group whose `dir` does not exist, and a provider the project has
   no files for (a manifest and a lockfile for a package manager). `cargo = ["*"]`
@@ -218,7 +219,8 @@ anything. It does not fall back to an earlier version or to the built-in groups.
   token that can read the file, the run fails and names the token it tried.
 - mise clones any other `git::https://…` or `git::ssh://…` URL with git, which
   uses the credentials you have set up for that host. mise sends no token to it.
-- `http://` URLs and URLs with a login in them are errors.
+- `http://` URLs, `https://` URLs with a username or password, and `ssh://` URLs
+  with a password are errors. An SSH username, as in `ssh://git@…`, is fine.
 
 ### Top-level `[upgrade_prs]` keys
 

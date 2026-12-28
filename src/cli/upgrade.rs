@@ -710,7 +710,16 @@ impl Upgrade {
         if self.pr {
             let declared = match self.upgrade_prs_json.take() {
                 Some(json) => Some(super::upgrade_groups::inherited(&json)?),
-                None => super::upgrade_groups::declared(&*Config::get().await?).await?,
+                None => {
+                    let config = Config::get().await?;
+                    match super::upgrade_groups::declared(&config).await {
+                        Ok(declared) => declared,
+                        Err(err) => {
+                            Box::pin(self.untick_rebase()).await;
+                            return Err(err);
+                        }
+                    }
+                }
             };
             // Without groups, a run that says what to upgrade opens one pull
             // request with that. A bare one gets mise's own groups.
@@ -765,6 +774,25 @@ impl Upgrade {
             request.finish(published.get()).await;
         }
         result
+    }
+
+    /// Unticks the box of the pull request to rebase when `[upgrade_prs]`
+    /// cannot be read, such as a shared file on a host that is down: ticking
+    /// it again is how to retry.
+    async fn untick_rebase(&self) {
+        let Some(number) = self.pr_rebase else {
+            return;
+        };
+        if Settings::get()
+            .ensure_experimental("mise upgrade --pr")
+            .is_err()
+        {
+            return;
+        }
+        match super::upgrade_pr::RebaseRequest::check(number).await {
+            Ok(request) => request.finish(false).await,
+            Err(err) => debug!("the rebase box of #{number} is left as it is: {err:#}"),
+        }
     }
 
     /// Runs the upgrade, or with --pr, publishes it without `[upgrade_prs]`,

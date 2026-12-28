@@ -163,6 +163,7 @@ groups.hex.enabled = false
 groups.sub.enabled = false
 TOML
 assert "mise upgrade --pr --dry-run --json" "[]"
+assert "mise upgrade --pr --dry-run --json --group tools" "[]"
 
 echo "=== a provider that a group's directory does not declare is left out there ==="
 share dirs.toml <<'TOML'

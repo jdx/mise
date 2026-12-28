@@ -1127,3 +1127,13 @@ git push -q "$REMOTE" HEAD:main
 mise upgrade --pr >/dev/null
 assert "cat ../check.out" "ran"
 assert "git -C \"$REMOTE\" show mise/upgrade-checked:mix.lock" "checked"
+
+# A shared file that cannot be read fails a rebase too, and unticks its box, so
+# that ticking it again retries.
+checked_pull=$(curl -fsS "$PULLS_URL?state=open&base=main" | jq '.[] | select(.head.ref == "mise/upgrade-checked").number')
+tick "$checked_pull"
+git -C ../shared mv groups.toml moved.toml
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qm "move the groups"
+assert_contains "python3 ../box.py $checked_pull show" '- [x] <!-- mise rebase -->'
+assert_fail_contains "mise upgrade --pr --pr-rebase $checked_pull 2>&1" "groups.toml"
+assert_contains "python3 ../box.py $checked_pull show" '- [ ] <!-- mise rebase -->'

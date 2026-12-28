@@ -79,8 +79,9 @@ pub(super) struct Declared {
     /// the group's own directory can declare, so the run there looks for them.
     #[serde(default)]
     shared_providers: BTreeMap<String, Vec<String>>,
-    /// The shared groups this project has nothing for. `--group` can still
-    /// name one, as the same command can run in every project.
+    /// The groups that are turned off, and the shared ones this project has
+    /// nothing for. `--group` can still name one, as the same command can run
+    /// in every project.
     #[serde(default)]
     left_out: BTreeSet<String>,
     /// Handed down by the run that started this one in a group's `dir`.
@@ -391,8 +392,16 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
         return Ok(None);
     };
     Box::pin(declared.extend()).await?;
-    let groups = &mut declared.config.groups;
-    groups.retain(|_, group| group.enabled != Some(false));
+    let Declared {
+        config, left_out, ..
+    } = &mut declared;
+    config.groups.retain(|name, group| {
+        let on = group.enabled != Some(false);
+        if !on {
+            left_out.insert(name.clone());
+        }
+        on
+    });
     Ok(Some(declared))
 }
 
