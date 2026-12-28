@@ -68,7 +68,10 @@ fn read_lock(root: &Path) -> Result<String> {
     let path = root.join(LOCK);
     // It could lead out of the project, which is not trusted yet.
     if path.symlink_metadata()?.is_symlink() {
-        bail!("{} is a symlink, which mise does not follow", path.display());
+        bail!(
+            "{} is a symlink, which mise does not follow",
+            path.display()
+        );
     }
     std::fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))
 }
@@ -94,7 +97,9 @@ fn selected(
     exclude: &[String],
 ) -> Result<Option<Vec<String>>> {
     if let Some(name) = only.iter().find(|name| !inputs.contains(*name)) {
-        bail!("{LOCK} has no input named {name} to update");
+        bail!(
+            "{LOCK} has no input named {name} to update; `mise nix lock` adds one that is new in {FLAKE}"
+        );
     }
     // Also when the lock has none, since flake.nix can have a first one now.
     if only.is_empty() && exclude.is_empty() {
@@ -127,22 +132,22 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     use super::planner::Change;
     use crate::backend::nix_flake::relock;
 
-    let inputs = root_inputs(&read_lock(root)?)?;
+    let lock = read_lock(root)?;
+    let inputs = root_inputs(&lock)?;
     let mut plan = Plan::default();
     let Some(names) = selected(&inputs, &opts.package, &opts.exclude_package)? else {
         return Ok(plan);
     };
     let config = crate::config::Config::get().await?;
     let relock = relock(config, names).await?;
+    // The names were selected from this lock.
+    if relock.before != lock {
+        bail!("{LOCK} changed while upgrading dependencies");
+    }
     // The new lock is for these declarations, which flake.nix can have in
     // another file of the project.
     let flake = dunce::canonicalize(root.join(FLAKE))?;
-    plan.edit(
-        root,
-        &flake,
-        relock.declared.clone(),
-        relock.declared,
-    );
+    plan.edit(root, &flake, relock.declared.clone(), relock.declared);
     plan.edit(root, Path::new(LOCK), relock.before, relock.after);
     for change in relock.changes {
         let pin = |at: Option<&crate::backend::nix_flake::LockedAt>| {
