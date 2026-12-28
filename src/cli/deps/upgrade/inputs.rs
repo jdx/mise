@@ -153,7 +153,13 @@ impl ProjectLock {
             }
             _ => {}
         }
+        // The bump starts from what it has.
+        if self.lockfile.exists() {
+            inputs.push(self.lockfile.clone());
+        }
         for file in inputs {
+            // A checkout needs the links on the way, too.
+            links(&file, &repo, &mut files)?;
             let real = dunce::canonicalize(&file)
                 .wrap_err_with(|| format!("reading {}", file.display()))?;
             let path = real.strip_prefix(&repo);
@@ -207,6 +213,27 @@ fn read(path: &Path) -> Result<toml::Table> {
         .wrap_err_with(|| format!("reading {}", path.display()))?
         .parse()
         .map_err(|_| eyre::eyre!("failed to parse {}", path.display()))
+}
+
+/// Adds the symlinks in `repo` that `path` leads through, from its root.
+fn links(path: &Path, repo: &Path, found: &mut BTreeSet<PathBuf>) -> Result<()> {
+    for part in path.ancestors() {
+        let (Some(name), Some(dir)) = (part.file_name(), part.parent()) else {
+            continue;
+        };
+        if !part.is_symlink() {
+            continue;
+        }
+        let dir = dunce::canonicalize(dir)?;
+        let link = dir.join(name);
+        // One outside, such as the way to the repository, is not the project's.
+        if let Ok(relative) = link.strip_prefix(repo)
+            && found.insert(relative.to_owned())
+        {
+            links(&dir.join(std::fs::read_link(&link)?), repo, found)?;
+        }
+    }
+    Ok(())
 }
 
 // Git must be able to recreate the name the resolver actually opens.
@@ -771,6 +798,32 @@ fn uv_local_source(path: PathBuf, files: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_links_that_lead_to_a_file_count() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("app/real")).unwrap();
+        std::fs::write(repo.join("app/real/pyproject.toml"), "").unwrap();
+        symlink("../second", repo.join("app/alias")).unwrap();
+        symlink("app/real", repo.join("second")).unwrap();
+        symlink(&repo, root.join("outside")).unwrap();
+        let found = |path: PathBuf| {
+            let mut found = BTreeSet::new();
+            links(&path, &repo, &mut found).unwrap();
+            found.into_iter().collect::<Vec<_>>()
+        };
+        let aliases = [PathBuf::from("app/alias"), "second".into()];
+        assert_eq!(found(repo.join("app/alias/pyproject.toml")), aliases);
+        assert_eq!(
+            found(root.join("outside/app/../app/alias/pyproject.toml")),
+            aliases
+        );
+        assert!(found(root.join("outside/app/real/pyproject.toml")).is_empty());
+    }
 
     #[test]
     fn a_gemfile_names_the_other_files_it_reads() {

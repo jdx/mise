@@ -187,6 +187,24 @@ assert_not_contains "jq -r '.[].packages[].name' <<<'$plan'" "pair-"
 assert_contains "jq -r '.[].packages[].name' <<<'$plan'" "django"
 assert_contains "cat stderr" "leaving pair-a as it is"
 rm stderr
+# What a checkout would not have stops it before uv runs.
+git rm -q --cached uv.lock
+git commit -qm "remove the lockfile"
+assert_fail_contains "mise upgrade --pr --dry-run --group python" "commit uv.lock before updating"
+git add uv.lock
+git commit -qm "add it again"
+mkdir real
+printf '[project]\nname = "linked"\nversion = "1.0"\n' >real/pyproject.toml
+git add real
+ln -s real alias
+sed -i.bak 's/^dependencies = \[$/&"linked",/; s/^\[tool.uv.sources\]$/&\nlinked = { path = "alias" }/' pyproject.toml
+rm pyproject.toml.bak
+mise x -- uv lock
+git commit -qam linked
+assert_fail_contains "mise upgrade --pr --dry-run --group python" "commit alias before updating"
+git add alias
+git commit -qm alias
+assert_contains "mise upgrade --pr --dry-run --group python" "django"
 
 # uv.toml takes the place of [tool.uv], also from a directory above, and can name
 # an index by a relative path. A workspace is raised from its root, members too.
