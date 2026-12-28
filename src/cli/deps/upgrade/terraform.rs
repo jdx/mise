@@ -95,6 +95,8 @@ fn paths(root: &Path) -> impl Iterator<Item = Result<(PathBuf, bool)>> + '_ {
 struct Module<'a> {
     path: &'a Path,
     addresses: BTreeSet<&'a Address>,
+    /// The registries that they are in, for each tool that reads the file.
+    hosts: BTreeSet<&'a str>,
     literal: &'a Literal,
 }
 
@@ -132,6 +134,19 @@ struct Project {
     default_host: &'static str,
 }
 
+/// The file in the project at `root` that the symlink at `path` leads to.
+fn target(root: &Path, path: &Path) -> Result<Option<PathBuf>> {
+    let real = dunce::canonicalize(root)?;
+    let target = dunce::canonicalize(root.join(path)).ok();
+    Ok(target.and_then(|path| Some(path.strip_prefix(&real).ok()?.to_owned())))
+}
+
+/// The lock file at `path` that is left out, or None when it cannot be read.
+fn kept(path: &Path) -> Option<Vec<Locked>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Locked::read_all(&text).ok()
+}
+
 impl Project {
     fn read(root: &Path, exclude: &[PathBuf]) -> Result<Self> {
         let mut project = Self {
@@ -159,8 +174,7 @@ impl Project {
             }
             if excluded {
                 if is_lock {
-                    let text = std::fs::read_to_string(root.join(&path)).ok();
-                    let locked = text.and_then(|text| Locked::read_all(&text).ok());
+                    let locked = kept(&root.join(&path));
                     project.kept.insert(path, locked);
                 }
                 continue;
@@ -186,6 +200,9 @@ impl Project {
                     project.locks.insert(path.clone(), File { text, says });
                 } else {
                     let says = Config::read(&text)?;
+                    if says.partial {
+                        project.unread.insert(parent(&path).to_owned());
+                    }
                     project.configs.insert(path.clone(), File { text, says });
                 }
                 Ok(())
@@ -193,12 +210,13 @@ impl Project {
             read().wrap_err_with(|| format!("reading {}", path.display()))?;
         }
         // A symlink counts where it is, as the file in the project it leads to.
-        let real = dunce::canonicalize(root)?;
         for path in links {
-            let target = dunce::canonicalize(root.join(&path)).ok();
-            let target = target.and_then(|path| Some(path.strip_prefix(&real).ok()?.to_owned()));
+            let target = target(root, &path)?;
             match target.filter(|path| project.configs.contains_key(path)) {
                 Some(target) => {
+                    if project.configs[&target].says.partial {
+                        project.unread.insert(parent(&path).to_owned());
+                    }
                     project.links.insert(path, target);
                 }
                 None => {
@@ -221,6 +239,11 @@ impl Project {
                     && !entry.file_type()?.is_dir()
                 {
                     project.unread.insert(dir.to_owned());
+                }
+                let is_lock = entry.file_name() == LOCK;
+                if is_lock && is_excluded(&path, exclude) && !project.kept.contains_key(&path) {
+                    let locked = kept(&root.join(&path));
+                    project.kept.insert(path, locked);
                 }
             }
         }
@@ -345,6 +368,12 @@ impl Project {
         }
         let files = self.configs.keys().chain(self.links.keys());
         let dirs: BTreeSet<&Path> = files.map(|path| parent(path)).collect();
+        // With only one of the tools here, all is for its registry.
+        let sure: BTreeSet<bool> = self.tools.values().flatten().copied().collect();
+        let own = |opentofu: bool| match sure.len() {
+            2 => REGISTRIES[usize::from(opentofu)],
+            _ => self.default_host,
+        };
         let mut providers = vec![];
         let mut modules: BTreeMap<(&Path, usize), Module<'_>> = BTreeMap::new();
         for dir in dirs {
@@ -359,9 +388,12 @@ impl Project {
                         let module = module.or_insert_with(|| Module {
                             path,
                             addresses: BTreeSet::new(),
+                            hosts: BTreeSet::new(),
                             literal,
                         });
                         module.addresses.insert(address);
+                        let host = address.host.as_deref();
+                        module.hosts.insert(host.unwrap_or(own(*opentofu)));
                     }
                 }
             }
@@ -608,6 +640,12 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let Updates {
         mut edits, changes, ..
     } = updates;
+    // The files that are read are compared before anything is written.
+    for (path, was) in &project.links {
+        if target(root, path)?.as_ref() != Some(was) {
+            bail!("{} changed during the update, try again", path.display());
+        }
+    }
     let mut plan = Plan::default();
     let texts = project
         .configs
@@ -637,10 +675,15 @@ struct Updates<'a> {
 
 impl Updates<'_> {
     fn search(&self, kind: Kind, address: &Address) -> Search<'_> {
+        self.search_in(self.project.default_host, kind, address)
+    }
+
+    /// `host` is the registry of an address without one.
+    fn search_in(&self, host: &str, kind: Kind, address: &Address) -> Search<'_> {
         let exempt = self.opts.age_exclude.contains(&address.name());
         Search {
             registry: &self.registry,
-            package: Package::new(kind, address, self.project.default_host),
+            package: Package::new(kind, address, host),
             cutoff: self.cutoff.filter(|_| !exempt),
         }
     }
@@ -828,6 +871,7 @@ impl Updates<'_> {
         for Module {
             path,
             addresses,
+            hosts,
             literal,
         } in &self.modules
         {
@@ -842,21 +886,23 @@ impl Updates<'_> {
             };
             let parts = constraint::parse(&literal.text)
                 .wrap_err_with(|| format!("reading {}", path.display()))?;
-            let search = self.search(Kind::Module, address);
+            let hosts = hosts.iter();
+            let searches = hosts.map(|host| self.search_in(host, Kind::Module, address));
+            let searches = searches.collect_vec();
             let base = constraint::base(&parts);
             let fits = |version: &Version| {
                 base.is_none_or(|base| version > base)
                     && !constraint::accepts(&parts, version)
                     && constraint::reaches(&parts, version)
             };
-            let (to, breaking, deferred, release) = match search.newest(base, fits).await? {
+            let (to, breaking, deferred, release) = match newest_in_all(&searches, fits).await? {
                 Found::Current => continue,
                 Found::Wait => (literal.text.clone(), false, true, None),
                 Found::Move(target) => (
                     constraint::raise(&literal.text, &target)?,
                     base.is_none_or(|base| constraint::is_breaking(base, &target)),
                     false,
-                    search.package.page(&target),
+                    search_page(self.project, Kind::Module, address, &target),
                 ),
             };
             if !deferred {
@@ -1091,6 +1137,55 @@ mod tests {
     }
 
     #[test]
+    fn a_module_is_in_the_registry_of_each_tool_that_uses_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let module = |rest: &str| {
+            format!(
+                "module \"m\" {{\n  source = {rest}\n}}\nterraform {{\n  required_providers {{\n    aws = \"5.1.0\"\n  }}\n}}\n"
+            )
+        };
+        write(root, "m/main.tf", &module("\"a/b/c\"\n  version = \"1.0\""))?;
+        for (dir, host, all) in [
+            ("a", REGISTRIES[1], &REGISTRIES[1..]),
+            ("b", REGISTRIES[0], &REGISTRIES[..]),
+        ] {
+            write(root, &format!("{dir}/main.tf"), &module("\"../m\""))?;
+            let lock = format!("provider \"{host}/hashicorp/aws\" {{\n  version = \"5.1.0\"\n}}\n");
+            write(root, &format!("{dir}/{LOCK}"), &lock)?;
+            let project = Project::read(root, &[])?;
+            let (_, modules) = project.asked();
+            assert_eq!(modules.len(), 1);
+            assert_eq!(
+                modules[0].hosts.iter().copied().sorted().collect_vec(),
+                all.iter().copied().sorted().collect_vec()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_read_is_not_a_missing_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let versions = |value: &str| {
+            format!("terraform {{\n  required_providers {{\n    aws = {value}\n  }}\n}}\n")
+        };
+        for (value, complete) in [
+            ("\"~> 5.0\"", true),
+            ("{ source = \"hashicorp/aws\" }", true),
+            ("\"~> 5.\\u0030\"", false),
+            ("{ version = \"~> 5.\\u0030\" }", false),
+        ] {
+            write(root, "main.tf", &versions(value))?;
+            let project = Project::read(root, &[])?;
+            let (_, all) = project.constraints(Path::new(""), Some(false));
+            assert_eq!(all, complete, "{value}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_shared_module_version_has_every_source() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
@@ -1099,6 +1194,9 @@ mod tests {
         write(root, "main.tofu", &call("source = \"d/e/f\""))?;
         write(root, "override.tf", &call("version = \"1.0\""))?;
         write(root, LOCK, "not a lock file")?;
+        // Git ignoring a lock file does not make its constraints go away.
+        write(root, ".gitignore", LOCK)?;
+        std::fs::create_dir(root.join(".git"))?;
         let project = Project::read(root, &[LOCK.into()])?;
         let (_, modules) = project.asked();
         assert_eq!(modules.len(), 1);

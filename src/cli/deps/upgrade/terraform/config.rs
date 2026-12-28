@@ -132,6 +132,8 @@ pub(super) struct Config {
     pub providers: Vec<Constraint>,
     /// The names of the providers it requires, with or without a version.
     pub requires: BTreeSet<String>,
+    /// Whether it says something about a provider that `providers` lacks.
+    pub partial: bool,
     pub calls: Vec<Call>,
 }
 
@@ -163,9 +165,13 @@ impl Config {
                 let mut source = name.clone();
                 // `aws = "~> 5.0"` is the older way to write it.
                 let mut version = Literal::new(text, &provider.value);
+                config.partial |= version.is_none() && !provider.value.is_object();
                 for (attribute, value) in provider.value.as_object().into_iter().flatten() {
                     let literal = Literal::new(text, value.expr());
-                    match (key(attribute), literal) {
+                    let attribute = key(attribute);
+                    config.partial |=
+                        literal.is_none() && matches!(attribute, Some("source" | "version"));
+                    match (attribute, literal) {
                         (Some("source"), Some(literal)) => source = literal.text,
                         (Some("version"), literal) => version = literal,
                         _ => {}
