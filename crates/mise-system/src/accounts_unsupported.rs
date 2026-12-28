@@ -50,6 +50,11 @@ impl AccountRequests {
     pub fn leave_users(&mut self, users: &[String]) {
         self.users.retain(|user| !users.contains(&user.name));
     }
+
+    /// The users whose lingering is turned off later: none here.
+    pub fn hold_linger_off(&mut self) -> Vec<String> {
+        vec![]
+    }
 }
 
 impl GroupRequest {

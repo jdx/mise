@@ -96,14 +96,17 @@ group = "deploy"
 linger = true
 ```
 
-mise runs `loginctl enable-linger` and waits for the user manager to start.
+mise runs `loginctl enable-linger` and waits for the user manager to start. If
+the user manager has stopped since, the next run starts it again.
 Accounts come first in a run, so [pull mode](/bootstrap/pull.html#user-units)
 applies the account's units in the same run that turns lingering on.
 `mise bootstrap plan` shows the user's current setting next to the declared one.
 
 `linger = false` runs `loginctl disable-linger`. If the user has no session,
-systemd then stops the user manager and every unit in it. Without `linger`,
-mise leaves the current setting alone.
+systemd then stops the user manager and every unit in it. A full
+`mise bootstrap` does this after it has applied units and services, so one
+commit can remove a user's units and turn lingering off. Without `linger`, mise
+leaves the current setting alone.
 
 `userdel` refuses to remove a user whose manager is running. To remove a user
 that lingers, first apply `linger = false`, then declare `state = "absent"`.

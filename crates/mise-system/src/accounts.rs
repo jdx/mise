@@ -119,6 +119,29 @@ impl AccountRequests {
     }
 }
 
+impl AccountRequests {
+    /// Leave lingering on for now for the users that turn it off, and return
+    /// their names. Without lingering, systemd stops the manager of a user who
+    /// is not logged in, and what comes after the accounts may still have to
+    /// change or remove that user's units.
+    pub fn hold_linger_off(&mut self) -> Vec<String> {
+        self.users
+            .iter_mut()
+            .filter(|user| {
+                user.linger == Some(false)
+                    && matches!(
+                        &user.inspection,
+                        UserInspection::Present { linger, .. } if *linger != Lingering::Off
+                    )
+            })
+            .map(|user| {
+                user.linger = None;
+                user.name.clone()
+            })
+            .collect()
+    }
+}
+
 /// The groups `user` is in now, as the system resolves them (`id -Gn`, which
 /// asks the name service, and on macOS the membership API, rather than
 /// reading member lists); empty for a user that does not exist, `None` when
@@ -154,6 +177,32 @@ enum GroupInspection {
     NotLocal,
 }
 
+/// Whether systemd keeps a user's manager running without a login session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lingering {
+    Off,
+    On,
+    /// Lingering is on, but the user manager stopped or failed. systemd
+    /// starts it again only at boot or when the user logs in.
+    Stopped,
+}
+
+impl Lingering {
+    fn converged(self, desired: bool) -> bool {
+        self == if desired { Self::On } else { Self::Off }
+    }
+}
+
+impl std::fmt::Display for Lingering {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "false",
+            Self::On => "true",
+            Self::Stopped => "true, but the user manager is not running",
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 enum UserInspection {
     Missing,
@@ -166,7 +215,7 @@ enum UserInspection {
         shell: PathBuf,
         comment: String,
         hidden: bool,
-        linger: bool,
+        linger: Lingering,
     },
     IdCollision {
         uid: u32,
@@ -907,7 +956,7 @@ impl UserRequest {
                         .as_ref()
                         .is_none_or(|desired| desired == comment)
                     && self.hidden.is_none_or(|desired| desired == *hidden)
-                    && self.linger.is_none_or(|desired| desired == *linger)
+                    && self.linger.is_none_or(|desired| linger.converged(desired))
                     && self
                         .subordinate_ids
                         .iter()
@@ -1149,8 +1198,9 @@ impl UserRequest {
                     UserInspection::Present { uid, .. } => Some(*uid),
                     _ => None,
                 },
-                linger: self.linger.filter(|desired| {
-                    !matches!(&self.inspection, UserInspection::Present { linger, .. } if linger == desired)
+                linger: self.linger.filter(|desired| match &self.inspection {
+                    UserInspection::Present { linger, .. } => !linger.converged(*desired),
+                    _ => true,
                 }),
             })),
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
@@ -1351,7 +1401,13 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
         shell: user.shell,
         comment: user.gecos.to_string_lossy().into_owned(),
         hidden,
-        linger: lingers_in(Path::new(LINGER_DIR), name),
+        linger: if !lingers_in(Path::new(LINGER_DIR), name) {
+            Lingering::Off
+        } else if user_manager_stopped(uid) {
+            Lingering::Stopped
+        } else {
+            Lingering::On
+        },
     })
 }
 
@@ -1360,6 +1416,16 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
 /// not logged in, and needs logind to be running.
 fn lingers_in(dir: &Path, name: &str) -> bool {
     dir.join(name).exists()
+}
+
+/// Whether systemd says that the manager of `uid` is not running. Any user may
+/// ask. Without an answer, as where systemd does not run, it is not known to
+/// have stopped.
+fn user_manager_stopped(uid: u32) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", &format!("user@{uid}.service")])
+        .output()
+        .is_ok_and(|output| matches!(output.stdout.trim_ascii(), b"inactive" | b"failed"))
 }
 
 #[cfg(target_os = "linux")]
@@ -2794,7 +2860,7 @@ mod tests {
             shell: PathBuf::from("/usr/bin/false"),
             comment: String::new(),
             hidden: false,
-            linger: false,
+            linger: Lingering::Off,
         }
     }
 
@@ -2951,6 +3017,32 @@ mod tests {
     }
 
     #[test]
+    fn turning_lingering_off_can_wait() {
+        let named = |name: &str, linger, inspection| UserRequest {
+            name: name.to_string(),
+            linger,
+            ..user(Platform::Linux, inspection)
+        };
+        let mut lingering = present_user(1500, &[]);
+        if let UserInspection::Present { linger, .. } = &mut lingering {
+            *linger = Lingering::On;
+        }
+        let mut requests = AccountRequests {
+            groups: vec![],
+            users: vec![
+                named("off", Some(false), lingering.clone()),
+                named("keeps", Some(true), lingering),
+                named("already", Some(false), present_user(1501, &[])),
+                named("new", Some(false), UserInspection::Missing),
+            ],
+        };
+        assert_eq!(requests.hold_linger_off(), ["off"]);
+        assert_eq!(requests.users[0].plan().action, ResourceAction::Noop);
+        assert_eq!(requests.users[1].linger, Some(true));
+        assert_eq!(requests.users[3].linger, Some(false));
+    }
+
+    #[test]
     fn linger_is_compared_and_changed_last() {
         let linger = |enable| AccountStep::Linger {
             user: "example".to_string(),
@@ -2973,6 +3065,21 @@ mod tests {
                 linger(true)
             ]
         );
+
+        // Lingering is on, but nothing starts the manager before the next boot.
+        if let UserInspection::Present { linger, .. } = &mut request.inspection {
+            *linger = Lingering::Stopped;
+        }
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Update);
+        assert!(plan.current.ends_with("is not running"), "{plan:?}");
+        let steps = request.action().unwrap().unwrap().linux_steps();
+        assert_eq!(steps.last(), Some(&linger(true)));
+        request.linger = Some(false);
+        assert_eq!(request.plan().action, ResourceAction::Update);
+        if let UserInspection::Present { linger, .. } = &mut request.inspection {
+            *linger = Lingering::Off;
+        }
 
         // A change to something else leaves lingering alone.
         request.linger = Some(false);

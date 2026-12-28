@@ -1039,13 +1039,19 @@ impl Bootstrap {
             system::host_settings::apply(host, self.dry_run)?;
         }
 
+        // turned off once the units and services of those users are applied
+        let mut linger_off = vec![];
         let allow_pending_accounts = if let Some(accounts) = managed_accounts {
             if accounts.groups.is_empty() && accounts.users.is_empty() {
                 debug!("bootstrap: no [bootstrap.groups] or [bootstrap.users] configured");
                 true
             } else {
                 info!("bootstrap: accounts");
-                system::accounts::apply(accounts, self.dry_run, self.yes)?
+                let mut accounts = accounts.clone();
+                if !self.dry_run {
+                    linger_off = accounts.hold_linger_off();
+                }
+                system::accounts::apply(&accounts, self.dry_run, self.yes)?
             }
         } else {
             debug!("bootstrap: accounts skipped");
@@ -1766,6 +1772,16 @@ impl Bootstrap {
             } else {
                 apply_user_services(&late, self.dry_run, self.yes, Some(&mut follow_up)).await?;
             }
+        }
+
+        if allow_pending_accounts && !linger_off.is_empty() {
+            info!("bootstrap: turning lingering off");
+            let mut accounts = system::accounts::requests_from_config(&config)?;
+            accounts.groups.clear();
+            accounts
+                .users
+                .retain(|user| linger_off.contains(&user.name));
+            system::accounts::apply(&accounts, self.dry_run, self.yes)?;
         }
 
         if skip.contains(&BootstrapPart::Task) {
