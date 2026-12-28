@@ -324,7 +324,7 @@ impl ProjectLock {
 
     /// Every package the manifests require from a registry, whatever its
     /// range: the ones a lockfile refresh can move.
-    pub(super) fn dependency_names(&self) -> Result<BTreeSet<String>> {
+    pub(in crate::cli) fn dependency_names(&self) -> Result<BTreeSet<String>> {
         Ok(self.requirements_matching(&[], false)?.names)
     }
 

@@ -218,6 +218,7 @@ packslip = { version = "1.13", default-features = false }
 path-absolutize = "4"
 petgraph = "0.8"
 phf = "0.14"
+pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.10"
 rattler = { version = "0.55", default-features = false }
 rattler_conda_types = { version = "0.58", default-features = false }

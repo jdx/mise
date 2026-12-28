@@ -331,6 +331,68 @@ them, the old and new versions:
   where the backend knows them. Packages from other registries or Git sources
   have no link.
 
+### Release notes {#release-notes}
+
+mise copies the release notes of the new versions into a comment on the pull
+request, one folded section for each tool or package. When one version replaces
+another, the section has the releases published between the two, newest first.
+Later runs edit the same comment.
+
+```md
+### Release notes
+
+▸ node 24.10.0 → 24.11.0 (nodejs/node)
+▸ serde, serde_derive 1.0.219 → 1.0.228 (serde-rs/serde)
+```
+
+The notes come from GitHub releases in public repositories:
+
+- Tools and actions whose release page is on GitHub, and packages in a lockfile
+  whose registry (crates.io, npm, PyPI, RubyGems) names a GitHub repository. For
+  Go, modules under `github.com`.
+- A section is not always the whole history. It has at most 20 releases and
+  leaves out prereleases, unless the new version is one. If mise cannot find the
+  old version's release, or several versions change at once, it has only the
+  releases of the new versions. A section says when the old version is not among
+  the repository's latest 100 releases, because some in between may be missing
+  then.
+- npm packages from another registry are not looked up, so their names are not
+  sent to the public one. mise reads the registry from `.npmrc`, `.yarnrc.yml`
+  (or the file `YARN_RC_FILENAME` names) for a `yarn.lock`, `bunfig.toml` for a
+  Bun lockfile, and the environment, including `[env]`. Go modules are
+  looked up only if `GOPROXY` is Go's default and neither `GOPRIVATE` nor
+  `GONOPROXY` matches them.
+- Images, changelog files, and releases on GitLab or other servers are not read.
+- mise looks up at most 50 updates for each pull request, the ones your project
+  names first. Notes that do not fit in the comment are shortened and link to
+  the rest.
+
+The notes are in a comment because GitHub can use a pull request's description
+as the message of a squash or merge commit, and never uses comments. Other
+projects write them, so mise disables `@` mentions, issue references and images,
+and sends links to GitHub through `redirect.github.com`, which adds no reference
+to the issues they point to.
+
+If mise cannot read some notes, for example because of a rate limit, the pull
+request opens without them. Notes that an earlier run found for the same
+versions stay in the comment, and the next run looks again. It does not while
+the branch has [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request)
+and nothing newer to update to, because mise then leaves the pull request as it
+is.
+
+For a pull request on GitHub Enterprise, notes from github.com are read with the
+token mise has for github.com. `GITHUB_TOKEN` and the other general variables
+count for both servers. To keep the Enterprise token off github.com, set it as
+[`MISE_GITHUB_ENTERPRISE_TOKEN`](/dev-tools/github-tokens.html#github-enterprise)
+instead.
+
+To turn release notes off:
+
+```toml [mise.toml]
+[upgrade_prs]
+release_notes = false
+```
+
 ### Updating and closing stale pull requests
 
 - A later run that finds an open pull request from the same branch to the same

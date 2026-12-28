@@ -7393,6 +7393,7 @@ dependencies = [
  "phf_codegen 0.14.0",
  "pretty_assertions",
  "proptest",
+ "pulldown-cmark",
  "rand 0.10.5",
  "rattler",
  "rattler_conda_types",
