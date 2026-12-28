@@ -197,12 +197,23 @@ profile exist. A script that sets only `SSL_CERT_FILE` for a program from nixpkg
 must set `NIX_SSL_CERT_FILE` too, since that one wins.
 
 These programs don't read the keychain. To use your company's own certificate
-authority, make a file with it and the public ones, and name it in `[env]`:
+authority, export it and look at what you got:
 
 ```sh
 mkdir -p ~/.config
-ca=$(security find-certificate -c "Example Corp CA" -p /Library/Keychains/System.keychain) &&
-  { cat ~/.local/share/mise/nix-certificates.pem; echo "$ca"; } >~/.config/company-ca.pem
+security find-certificate -c "Example Corp CA" -p /Library/Keychains/System.keychain >~/.config/company-only.pem
+openssl x509 -in ~/.config/company-only.pem -noout -subject -enddate -fingerprint -sha256
+```
+
+`security` takes the first certificate whose name contains that text, even one
+that the keychain doesn't trust. Go on only if you know the certificate, trust
+it for every website, and its fingerprint is the one your company gave you. Then
+make a file with it and the public authorities, and name that one in `[env]`:
+
+```sh
+public=~/.local/share/mise/nix-certificates.pem
+[ -f "$public" ] || public=/etc/ssl/cert.pem
+cat "$public" ~/.config/company-only.pem >~/.config/company-ca.pem
 ```
 
 ```toml
