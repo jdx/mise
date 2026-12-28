@@ -62,7 +62,7 @@ pub(super) struct Project {
     pub hidden_locks: Vec<PathBuf>,
     pub locks: Vec<PathBuf>,
     /// Every project file, also those that are not UTF-8.
-    projects: Vec<PathBuf>,
+    pub projects: Vec<PathBuf>,
     /// The excluded ones with a lock file somewhere else.
     excluded_far: Vec<PathBuf>,
     /// The excluded ones that set where packages come from.
@@ -537,6 +537,24 @@ impl Project {
                 }
             }
         }
+        // MSBuild reads these as well when Git ignores them.
+        let near = dirs.iter().flat_map(|dir| dir.ancestors());
+        for dir in near.collect::<BTreeSet<_>>() {
+            for path in IMPORTED.map(|name| dir.join(name)) {
+                if project.files.contains_key(&path) || !root.join(&path).is_file() {
+                    continue;
+                }
+                let (text, _) = xml::decoded(std::fs::read(root.join(&path))?);
+                let read = self::read(&text, &path);
+                let read = read.wrap_err_with(|| format!("reading {}", path.display()))?;
+                if read.own_sources && !project.sources.contains(&path) {
+                    project.sources.push(path.clone());
+                }
+                if read.far_lock && !project.far_locks.contains(&path) {
+                    project.far_locks.push(path);
+                }
+            }
+        }
         pins.retain(|pin| !excluded(&pin.path) && project.files.contains_key(&pin.path));
         project.pins = pins::merged(pins);
         project.dirs = dirs;
@@ -558,7 +576,11 @@ impl Project {
     pub(super) fn unseen(&self, edited: &Path, packages: &BTreeSet<String>) -> Option<&Path> {
         let mut far = self.excluded_far.iter().map(PathBuf::as_path);
         far.find(|path| {
-            let uses = |package: &String| self.dirs(package).contains(parent(path));
+            // An SDK counts for every project below the file that names it.
+            let uses = |package: &String| {
+                self.dirs(package).contains(parent(path))
+                    || self.sdks.contains(&package.to_ascii_lowercase())
+            };
             reaches(edited, path, &self.dirs) && packages.iter().any(uses)
         })
     }
@@ -878,6 +900,14 @@ mod tests {
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join(".gitignore"), "*.lock.json").unwrap();
         assert_eq!(links(&[]), [PathBuf::from("packages.lock.json")]);
+        // So are the settings that MSBuild reads.
+        std::fs::write(dir.path().join(".gitignore"), "*.props").unwrap();
+        let path = dir.path().join(IMPORTED[0]);
+        let text =
+            "<Project><PropertyGroup><RestoreSources>x</RestoreSources></PropertyGroup></Project>";
+        std::fs::write(path, text).unwrap();
+        let sources = Project::read(dir.path(), &[]).unwrap().sources;
+        assert_eq!(sources, [PathBuf::from(IMPORTED[0])]);
     }
 
     #[test]

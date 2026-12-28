@@ -189,6 +189,7 @@ pub(super) fn refresh(
     let dirs = project
         .files
         .keys()
+        .chain(&project.projects)
         .flat_map(|file| file.ancestors().skip(1));
     for dir in dirs.collect::<BTreeSet<_>>() {
         let Some(file) = config::file_in(&root.join(dir)) else {
