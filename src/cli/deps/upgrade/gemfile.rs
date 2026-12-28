@@ -49,8 +49,9 @@ fn read_gems(text: &str) -> (Vec<Gem>, Vec<(usize, String)>) {
     static OPTION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"^(?:\w+:(?:[^:]|$)|:\w+\s*=>|['"]\w+['"]\s*=>)"#).unwrap());
     static VERSION: LazyLock<Regex> = LazyLock::new(|| Regex::new(STRING).unwrap());
+    // One with a letter in it is a prerelease.
     static CLAUSE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^\s*(~>|!=|<=|>=|=|<|>|)\s*([0-9A-Za-z.-]+)\s*$").unwrap());
+        LazyLock::new(|| Regex::new(r"^\s*(~>|!=|<=|>=|=|<|>|)\s*([0-9][0-9.]*)\s*$").unwrap());
     let mut gems = vec![];
     let mut others = vec![];
     let mut start = 0;
@@ -169,8 +170,23 @@ impl ProjectLock {
                 && !self.limits.excludes(&gem.name)
                 && clauses::has_ceiling(&gem.clauses)
         };
-        let editable: BTreeSet<&str> = gems.iter().map(|gem| gem.name.as_str()).collect();
-        let gems = gems.iter().filter(wanted).collect_vec();
+        let at = |gem: &Gem| (gem.line, gem.name.clone());
+        let editable: BTreeSet<_> = gems.iter().map(at).collect();
+        let before = std::fs::read_to_string(&self.lockfile)?;
+        let packages = all_packages(&self.lockfile, &before)?;
+        let locks: BTreeSet<&str> = packages.iter().map(|(name, _)| name.as_str()).collect();
+        // Bundler updates only a gem it has, which one in a branch that Ruby does
+        // not take need not be.
+        let (gems, missing): (Vec<_>, Vec<_>) = gems
+            .iter()
+            .filter(wanted)
+            .partition(|gem| locks.contains(gem.name.as_str()));
+        for gem in missing {
+            info!(
+                "leaving {} as it is: Gemfile.lock does not have it",
+                gem.name
+            );
+        }
         let mut plan = bump::Plan::default();
         if gems.is_empty() {
             // Bundler has nothing to look for, so it does not say what it read.
@@ -181,7 +197,7 @@ impl ProjectLock {
             }
             return Ok(plan);
         }
-        let before = std::fs::read_to_string(&self.lockfile)?;
+        let asked: BTreeSet<_> = gems.iter().copied().map(at).collect();
         let (after, calls) = self.resolve_gems(&path, &gems, &before, env, remove)?;
         let texts = (before.clone(), after.clone());
         if selected.is_empty() {
@@ -191,7 +207,8 @@ impl ProjectLock {
                 }
                 match call.what.as_str() {
                     "relaxed" => {}
-                    "computed" if editable.contains(call.name.as_str()) => {}
+                    // Not one that mise had Bundler raise.
+                    "computed" if editable.difference(&asked).contains(&call.at()) => {}
                     "computed" => report_computed(&call.name, call.line),
                     file => info!(
                         "leaving {} as it is: mise edits only the Gemfile, and {file} requires it",
@@ -200,7 +217,7 @@ impl ProjectLock {
                 }
             }
         }
-        let before = all_packages(&self.lockfile, &before)?;
+        let before = packages;
         let after = all_packages(&self.lockfile, &after)?;
         let mut edits = vec![];
         for gem in gems {
@@ -335,6 +352,10 @@ struct Call {
 }
 
 impl Call {
+    fn at(&self) -> (usize, String) {
+        (self.line, self.name.clone())
+    }
+
     fn parse(line: &str) -> Option<Self> {
         let (line, rest) = line.split_once('\t')?;
         let (name, what) = rest.split_once('\t')?;
@@ -363,6 +384,7 @@ gem "frozen", "~> 1.0".freeze
 gem "list", ["~> 1.0"]
 gem "joined", "~> #{MAJOR}"
 gem "beta", "2.0.0.rc1"
+gem "post", "= 1.0.post1"
 gem "one", "1"; gem "two", "2"
 gem "split",
   "~> 1.0"
@@ -390,7 +412,7 @@ gem "data", "1.0"
                 "4 minitest >= 5.1,<5.20",
                 "5 bare ",
                 "6 pinned = 1.0",
-                "20 last 1.0",
+                "21 last 1.0",
             ]
         );
         assert_eq!(gems("gem 'a', '1.0'\r\n").len(), 1);
