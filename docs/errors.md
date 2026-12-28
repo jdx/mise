@@ -313,14 +313,15 @@ checksum recorded in `mise.lock`.
 
 [Strict lockfile mode](/dev-tools/lock-ci.html#strict-lockfile-mode) is on,
 through `--locked`, `MISE_LOCKED=1`, or the `locked` setting, and `mise.lock`
-does not cover this install:
+does not cover this install or command:
 
 - `is not in the lockfile` means the lockfile records no version for the tool.
 - `No lockfile URL found for <tool> on platform <platform>` means the tool's
   entry has no download URL for this platform.
 
-Run `mise lock`, as the `hint:` line under the message says, and commit the
-updated `mise.lock`. To add entries for other platforms, such as your CI
+Run the `mise lock` command that the `hint:` line under the message names, and
+commit the updated `mise.lock`. If the message says that the lockfile cannot be
+read, for example after a merge conflict, repair it first. To add entries for other platforms, such as your CI
 runners, see
 [Preparing platform entries](/dev-tools/lock-ci.html#preparing-platform-entries).
 

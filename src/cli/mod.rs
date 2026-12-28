@@ -1295,11 +1295,11 @@ impl Cli {
         if init_miserc(args).is_err() {
             return false;
         }
-        if !hook_env_module::should_exit_early_fast() {
-            return false;
+        if hook_env_module::should_exit_early_fast() {
+            finish_hook_env_fast_exit();
+            return true;
         }
-        finish_hook_env_fast_exit();
-        true
+        hook_env_module::replay::try_replay(args)
     }
 
     /// Runs the command a wrapper shim ran last time, before `main` starts the

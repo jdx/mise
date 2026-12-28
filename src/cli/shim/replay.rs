@@ -126,7 +126,7 @@ fn fingerprint(env: &EnvMap, keys: &[String]) -> String {
 fn session_file_signatures() -> String {
     use std::os::unix::fs::MetadataExt;
     hash_to_str(
-        &hook_env::session_files()
+        &hook_env::session_files(&hook_env::PREV_SESSION)
             .map(|path| {
                 let stat = path.metadata().ok().map(|stat| {
                     (

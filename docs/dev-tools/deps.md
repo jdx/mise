@@ -758,7 +758,7 @@ same project.
 
 To update project tools and packages together, use `mise upgrade --deps`.
 Add `--bump` to also update tool requests in `mise.toml`. To put the changes
-in [one GitHub pull request](/dev-tools/update-automation.html#single-pull-request)
+in [one pull request](/dev-tools/update-automation.html#single-pull-request)
 after the project's test task passes:
 
 ```sh
