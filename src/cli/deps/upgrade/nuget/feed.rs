@@ -121,7 +121,10 @@ fn follow(base: &Url, link: &str) -> Result<Url> {
     let url = base.join(link)?;
     ensure!(
         url.scheme() == "https" || url.scheme() == base.scheme(),
-        "expected an https address: {url}"
+        // The query can have a token.
+        "expected an https address: {}{}",
+        url.host_str().unwrap_or_default(),
+        url.path()
     );
     Ok(url)
 }
@@ -373,7 +376,8 @@ mod tests {
     #[test]
     fn links_stay_on_https() {
         let feed = Url::parse("https://a.example/v3/index.json").unwrap();
-        assert!(follow(&feed, "http://a.example/x").is_err());
+        let err = follow(&feed, "http://a.example/x?sig=secret").unwrap_err();
+        assert_eq!(err.to_string(), "expected an https address: a.example/x");
         assert!(follow(&feed, "https://b.example/x").is_ok());
         assert!(follow(&feed, "/x").is_ok());
     }

@@ -61,6 +61,13 @@ impl Lock {
         let mut moved = vec![];
         for (framework, packages) in &new.dependencies {
             let old = self.dependencies.get(framework);
+            let mut needs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (name, locked) in packages {
+                for need in locked.dependencies.keys() {
+                    let by = needs.entry(need.to_ascii_lowercase()).or_default();
+                    by.push(name.to_ascii_lowercase());
+                }
+            }
             for (package, locked) in packages {
                 let Some(version) = &locked.resolved else {
                     continue;
@@ -69,17 +76,12 @@ impl Lock {
                 if before == Some(version) {
                     continue;
                 }
-                let mut needed_by = BTreeSet::from([package.to_ascii_lowercase()]);
-                loop {
-                    let known = needed_by.len();
-                    for (name, locked) in packages {
-                        let mut needs = locked.dependencies.keys();
-                        if needs.any(|need| needed_by.contains(&need.to_ascii_lowercase())) {
-                            needed_by.insert(name.to_ascii_lowercase());
-                        }
-                    }
-                    if needed_by.len() == known {
-                        break;
+                let mut needed_by = BTreeSet::new();
+                let mut next = vec![package.to_ascii_lowercase()];
+                while let Some(name) = next.pop() {
+                    if !needed_by.contains(&name) {
+                        next.extend(needs.get(&name).into_iter().flatten().cloned());
+                        needed_by.insert(name);
                     }
                 }
                 moved.push(Moved {
