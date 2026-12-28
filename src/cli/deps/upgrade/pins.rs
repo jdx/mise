@@ -29,13 +29,6 @@ pub(super) struct Pin {
     pub packages: BTreeSet<String>,
 }
 
-impl Pin {
-    /// The package that stands for all of them.
-    pub(super) fn name(&self) -> &str {
-        self.packages.first().map_or("", String::as_str)
-    }
-}
-
 /// `pins` with the ones for the same place as one, in order.
 pub(super) fn merged(pins: impl IntoIterator<Item = Pin>) -> Vec<Pin> {
     let mut merged: BTreeMap<(PathBuf, usize), Pin> = BTreeMap::new();
@@ -180,6 +173,14 @@ impl Rules {
         })
     }
 
+    /// The package that stands for all of `pin`: one that was asked for, so that
+    /// asking for it by this name again brings no others along.
+    fn name<'a>(&self, pin: &'a Pin) -> &'a str {
+        let mut packages = pin.packages.iter();
+        let named = packages.find(|package| self.named.contains(&package.to_ascii_lowercase()));
+        named.or(pin.packages.first()).map_or("", String::as_str)
+    }
+
     /// One package that must stay keeps the others with its version.
     fn selects(&self, pin: &Pin) -> bool {
         let mut packages = pin.packages.iter();
@@ -279,6 +280,7 @@ pub(super) fn plan(
     files: &BTreeMap<PathBuf, String>,
     pins: &[Pin],
     choices: &[Choice],
+    rules: &Rules,
     registry: &dyn Registry,
 ) -> Plan {
     let mut plan = Plan::default();
@@ -290,7 +292,7 @@ pub(super) fn plan(
         };
         plan.changes.push(Change {
             path: pin.path.clone(),
-            name: pin.name().to_string(),
+            name: rules.name(pin).to_string(),
             from: pin.version.clone(),
             to: to.clone(),
             breaking: registry.breaking(&pin.version, to),
@@ -314,6 +316,25 @@ pub(super) fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_that_was_asked_for_names_the_update() {
+        let pin = Pin {
+            path: "a".into(),
+            span: 0..1,
+            version: "1".into(),
+            packages: ["A".into(), "B".into()].into(),
+        };
+        let rules = |named: &[&str]| Rules {
+            named: named.iter().map(|name| name.to_string()).collect(),
+            excluded: GlobSet::empty(),
+            exempt: GlobSet::empty(),
+            deadline: None,
+            bump: false,
+        };
+        assert_eq!(rules(&[]).name(&pin), "A");
+        assert_eq!(rules(&["b"]).name(&pin), "B");
+    }
 
     #[test]
     fn a_number_in_a_message_is_no_status() {

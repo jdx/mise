@@ -148,7 +148,20 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let sources = Sources::read(root, &project, &tools)?;
     let (files, pins) = (&project.files, &project.pins);
     let mut choices = rules.choices(pins, &sources).await?;
+    for (pin, choice) in pins.iter().zip(&choices) {
+        if matches!(choice, Choice::Move(_))
+            && let Some(path) = project.unseen(&pin.path, &pin.packages)
+        {
+            eyre::bail!(
+                "the lock file of {} has to change too, and it is not a packages.lock.json next to it",
+                path.display()
+            );
+        }
+    }
     let mut locks = BTreeMap::new();
+    // If one changes in the project from here on, the update is refused rather
+    // than that change lost.
+    let before = lock::read(root, &project)?;
     // A preview does not run the project's tools.
     if !opts.dry_run && !project.locks.is_empty() {
         let mut rounds = 0;
@@ -162,7 +175,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 locks.clear();
                 break;
             }
-            locks = lock::refresh(root, &project, &tools, &edits, &packages, opts)?;
+            locks = lock::refresh(root, &project, &before, &tools, &edits, &packages, opts)?;
             let moves = pins.iter().zip(&choices);
             let checked = moves.flat_map(|(pin, choice)| {
                 let Choice::Move(release) = choice else {
@@ -202,7 +215,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             path.display()
         );
     }
-    let mut plan = pins::plan(root, files, pins, &choices, &sources);
+    let mut plan = pins::plan(root, files, pins, &choices, &rules, &sources);
     for (path, (before, after)) in locks {
         plan.edit(root, &path, before, after);
     }

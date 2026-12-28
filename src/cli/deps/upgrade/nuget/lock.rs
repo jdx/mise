@@ -125,20 +125,26 @@ fn copy(root: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The lock files as they are and with `edits`, which change `packages`, or none
-/// if the edits do not concern them.
+/// The lock files of `project` as they are.
+pub(super) fn read(root: &Path, project: &Project) -> Result<BTreeMap<PathBuf, String>> {
+    let read = |path: &PathBuf| Ok((path.clone(), std::fs::read_to_string(root.join(path))?));
+    project.locks.iter().map(read).collect()
+}
+
+/// The lock files as they are in `before` and with `edits`, which change
+/// `packages`, or none if the edits do not concern them.
 pub(super) fn refresh(
     root: &Path,
     project: &Project,
+    before: &BTreeMap<PathBuf, String>,
     tools: &Tools,
     edits: &BTreeMap<PathBuf, String>,
     packages: &BTreeSet<String>,
     opts: &DepsUpgrade,
 ) -> Result<BTreeMap<PathBuf, (String, String)>> {
     let mut stale = vec![];
-    for path in &project.locks {
-        let text = std::fs::read_to_string(root.join(path))?;
-        let lock = Lock::parse(&text).wrap_err_with(|| format!("reading {}", path.display()))?;
+    for (path, text) in before {
+        let lock = Lock::parse(text).wrap_err_with(|| format!("reading {}", path.display()))?;
         // A project that is left out has a part in this only through what it shares.
         let shares = |edited: &PathBuf| {
             let name = edited.file_stem();
@@ -149,9 +155,12 @@ pub(super) fn refresh(
                         .to_ascii_lowercase()]))
                 })
         };
-        // An SDK is in no lock, and can add packages to any.
-        let is_touched = lock.has(packages)
-            || !packages.is_disjoint(&project.sdks) && !project.locked_by(path).is_empty();
+        // An SDK is in no lock, and can add packages to any. A project next to it
+        // can use a package under a condition that was not met.
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let is_used = !packages.is_disjoint(&project.sdks)
+            || packages.iter().any(|p| project.dirs(p).contains(dir));
+        let is_touched = lock.has(packages) || is_used && !project.locked_by(path).is_empty();
         if is_touched && (!super::is_excluded(path, opts) || edits.keys().any(shares)) {
             stale.push(path);
         }
@@ -190,11 +199,17 @@ pub(super) fn refresh(
             std::fs::copy(file, dest)?;
         }
     }
-    // As they are before the restore. If one changes in the project meanwhile,
-    // the update is refused rather than that change lost.
-    let locks = project.locks.iter();
-    let before = locks.map(|path| Ok((path, std::fs::read_to_string(copied.join(path))?)));
-    let before = before.collect::<Result<Vec<_>>>()?;
+    // One above the project counts as well.
+    let mut sdks = root.ancestors().map(|dir| dir.join("global.json"));
+    let sdk = copied.join("global.json");
+    if let Some(file) = sdks.find(|file| file.is_file())
+        && !sdk.exists()
+    {
+        std::fs::copy(file, sdk)?;
+    }
+    for (path, text) in before {
+        std::fs::write(copied.join(path), text)?;
+    }
     for (path, text) in edits {
         std::fs::write(copied.join(path), text)?;
     }
@@ -230,7 +245,7 @@ pub(super) fn refresh(
     let mut refreshed = BTreeMap::new();
     for (path, before) in before {
         let after = std::fs::read_to_string(copied.join(path))?;
-        refreshed.insert(path.clone(), (before, after));
+        refreshed.insert(path.clone(), (before.clone(), after));
     }
     Ok(refreshed)
 }

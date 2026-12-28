@@ -575,9 +575,10 @@ It reads:
 
 mise edits only the version, and it does not evaluate MSBuild. It follows a
 property such as `$(SerilogVersion)` when the repository defines it once. Packages
-that share one version are one update, named after the first of them, and move to
-the newest version they all have. Ranges, floating versions such as `1.*`, and
-versions made of several properties stay as they are.
+that share one version are one update, named after the first of them or the one you
+asked for, and move to the newest version they all have. `[1.2.3]` is an exact
+version too. Ranges, floating versions such as `1.*`, and versions made of several
+properties stay as they are.
 
 #### Package sources {#nuget-sources}
 
@@ -588,7 +589,8 @@ when every other source for it said that it has none. If one of those cannot be
 asked, mise warns and keeps the version, so another package with the same name on
 nuget.org is never offered.
 
-- Only the server of a source gets its login, over HTTPS.
+- Only the server of a source gets its login, over HTTPS unless it is on this
+  computer.
 - Sources need version 3 of the NuGet protocol. Encrypted passwords and packages
   in a local folder are not supported, and those packages stay as they are.
 - mise updates no NuGet packages in a project that sets `RestoreSources`,
@@ -606,7 +608,7 @@ skips this step, so it does not check the packages that others need.
 
 mise updates no NuGet packages if `NuGetLockFilePath` puts a lock file in another
 directory, or gives it a name other than `packages.lock.json` or
-`packages.<name>.lock.json`.
+`packages.<project>.lock.json`.
 
 With a release cutoff, mise also checks the packages an update brings along. It
 holds an update back if one of those is too new.

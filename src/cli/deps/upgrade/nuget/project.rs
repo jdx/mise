@@ -61,6 +61,10 @@ pub(super) struct Project {
     /// The lock files that are links.
     pub linked_locks: Vec<PathBuf>,
     pub locks: Vec<PathBuf>,
+    /// Every project file, also those that are not UTF-8.
+    projects: Vec<PathBuf>,
+    /// The excluded ones with a lock file somewhere else.
+    excluded_far: Vec<PathBuf>,
 }
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
@@ -80,18 +84,32 @@ pub(super) fn is_lock(path: &Path) -> bool {
     })
 }
 
-/// Whether `value`, of NuGetLockFilePath, is a lock file next to the project with
-/// a name that says so.
-fn is_near_lock(value: &str) -> bool {
+/// Whether `value`, of NuGetLockFilePath in the file at `path`, is a lock file next
+/// to the project with a name NuGet itself would give it.
+fn is_near_lock(value: &str, path: &Path) -> bool {
     let here = "$(MSBuildProjectDirectory)";
     let value = value.trim();
     let name = match value.get(..here.len()) {
         Some(start) if start.eq_ignore_ascii_case(here) => {
-            value[here.len()..].trim_start_matches(['/', '\\'])
+            let rest = &value[here.len()..];
+            // The property does not end in one.
+            if !rest.starts_with(['/', '\\']) {
+                return false;
+            }
+            rest.trim_start_matches(['/', '\\'])
         }
         _ => value,
     };
-    !name.contains(['/', '\\']) && is_lock(Path::new(name))
+    let named = |project: &str| name.eq_ignore_ascii_case(&format!("packages.{project}.lock.json"));
+    name.eq_ignore_ascii_case("packages.lock.json")
+        || named("$(MSBuildProjectName)")
+        || is_project(path) && named(&stem(path))
+}
+
+/// The name of a project in that of its lock file.
+fn stem(path: &Path) -> String {
+    let stem = path.file_stem().and_then(|stem| stem.to_str());
+    stem.unwrap_or_default().replace(' ', "_")
 }
 
 fn parent(path: &Path) -> &Path {
@@ -177,7 +195,8 @@ fn metadata(text: &str, node: Node, name: &str) -> Option<Value> {
     xml::text(text, child)
 }
 
-fn read(text: &str) -> Result<Read> {
+/// Reads `text`, of the file at `path`.
+fn read(text: &str, path: &Path) -> Result<Read> {
     let mut read = Read::default();
     let doc = xml::parse(text)?;
     for node in doc.descendants().filter(Node::is_element) {
@@ -219,7 +238,7 @@ fn read(text: &str) -> Result<Read> {
                 span: node.range(),
             });
             read.far_lock |=
-                name.eq_ignore_ascii_case("NuGetLockFilePath") && !is_near_lock(&value.text);
+                name.eq_ignore_ascii_case("NuGetLockFilePath") && !is_near_lock(&value.text, path);
             read.properties.push((name.to_ascii_lowercase(), value));
         } else if name == "Sdk" || name == "Import" {
             let id = attribute(node, if name == "Sdk" { "Name" } else { "Sdk" });
@@ -307,6 +326,8 @@ impl Project {
             far_locks: vec![],
             linked_locks: vec![],
             locks: vec![],
+            projects: vec![],
+            excluded_far: vec![],
         };
         // The spelling of an id that comes first is the one for all of them.
         let mut ids: BTreeMap<String, String> = BTreeMap::new();
@@ -338,10 +359,18 @@ impl Project {
                 continue;
             };
             let (text, _) = xml::decoded(std::fs::read(&path)?);
-            let read = read(&text).wrap_err_with(|| format!("reading {}", path.display()))?;
+            let read = read(&text, &path);
+            let read = read.wrap_err_with(|| format!("reading {}", path.display()))?;
             for (name, value) in read.properties {
                 let known = properties.entry(name).or_default();
                 known.push((path.clone(), value));
+            }
+            // mise edits no version in this file.
+            parts.extend(read.parts);
+            for (_, version) in read.items {
+                if let Some(Wanted::Property(name)) = version {
+                    parts.insert(name);
+                }
             }
             if read.far_lock {
                 project.far_locks.push(path.clone());
@@ -398,7 +427,7 @@ impl Project {
                 }
                 continue;
             }
-            let read = match read(&text) {
+            let read = match read(&text, &path) {
                 Ok(read) => read,
                 Err(err) => {
                     warn_once!("not updating {}: {err}", path.display());
@@ -407,6 +436,7 @@ impl Project {
             };
             if is_project(&path) {
                 dirs.insert(parent(&path).to_owned());
+                project.projects.push(path.clone());
             }
             // What an excluded project does with its own packages is up to it.
             if !(is_project(&path) && excluded(&path)) {
@@ -416,6 +446,8 @@ impl Project {
                 if read.far_lock {
                     project.far_locks.push(path.clone());
                 }
+            } else if read.far_lock {
+                project.excluded_far.push(path.clone());
             }
             for (name, value) in read.properties {
                 let known = properties.entry(name).or_default();
@@ -495,6 +527,16 @@ impl Project {
         used.cloned().unwrap_or_default()
     }
 
+    /// An excluded project that takes one of `packages` from the file at `edited`,
+    /// with a lock file that mise does not see.
+    pub(super) fn unseen(&self, edited: &Path, packages: &BTreeSet<String>) -> Option<&Path> {
+        let mut far = self.excluded_far.iter().map(PathBuf::as_path);
+        far.find(|path| {
+            let uses = |package: &String| self.dirs(package).contains(parent(path));
+            reaches(edited, path, &self.dirs) && packages.iter().any(uses)
+        })
+    }
+
     /// Whether an edit of `edited` can change what the project next to `path` has.
     pub(super) fn touches(&self, edited: &Path, path: &Path) -> bool {
         match has_extension(edited, &SHARED) {
@@ -505,8 +547,8 @@ impl Project {
 
     /// The projects that the lock file at `path` is for.
     pub(super) fn locked_by(&self, path: &Path) -> Vec<&Path> {
-        let files = self.files.keys().map(PathBuf::as_path);
-        let here = files.filter(|file| is_project(file) && parent(file) == parent(path));
+        let files = self.projects.iter().map(PathBuf::as_path);
+        let here = files.filter(|file| parent(file) == parent(path));
         let name = path.file_name().and_then(|name| name.to_str());
         // Projects that share a directory have one each, with their name.
         let own = name.and_then(|name| {
@@ -515,10 +557,8 @@ impl Project {
             Some(name.to_string())
         });
         here.filter(|file| {
-            let stem = file.file_stem().and_then(|stem| stem.to_str());
-            let stem = stem.unwrap_or_default();
-            own.as_ref()
-                .is_none_or(|own| stem.replace(' ', "_").eq_ignore_ascii_case(own))
+            let is_it = |own: &String| stem(file).eq_ignore_ascii_case(own);
+            own.as_ref().is_none_or(is_it)
         })
         .collect_vec()
     }
@@ -708,6 +748,8 @@ mod tests {
             ("packages.$(MSBuildProjectName).lock.json", true),
             (r"$(MSBuildProjectDirectory)\packages.lock.json", true),
             ("$(msbuildprojectdirectory)/packages.a.lock.json", true),
+            ("$(MSBuildProjectDirectory)packages.lock.json", false),
+            ("packages.b.lock.json", false),
             ("deps.json", false),
             ("locks/packages.lock.json", false),
             ("$(LockFile)", false),
@@ -715,8 +757,58 @@ mod tests {
             let text = format!(
                 "<Project><PropertyGroup><NuGetLockFilePath>{value}</NuGetLockFilePath></PropertyGroup></Project>"
             );
-            assert_eq!(read(&text).unwrap().far_lock, !near, "{value}");
+            let found = read(&text, Path::new("a.csproj")).unwrap().far_lock;
+            assert_eq!(found, !near, "{value}");
         }
+    }
+
+    #[test]
+    fn a_shared_version_can_be_in_a_lock_file_mise_does_not_see() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("<Project>{text}</Project>")).unwrap();
+        };
+        let version = |id: &str| format!(r#"<PackageVersion Include="{id}" Version="1.0.0" />"#);
+        write(
+            "Directory.Packages.props",
+            &format!("<ItemGroup>{}{}</ItemGroup>", version("A"), version("B")),
+        );
+        write(
+            "old/old.csproj",
+            r#"<PropertyGroup><NuGetLockFilePath>deps.json</NuGetLockFilePath></PropertyGroup><ItemGroup><PackageReference Include="A" /></ItemGroup>"#,
+        );
+        write(
+            "new/new.csproj",
+            r#"<ItemGroup><PackageReference Include="B" /></ItemGroup>"#,
+        );
+        let project = Project::read(dir.path(), &["old".into()]).unwrap();
+        assert!(project.far_locks.is_empty());
+        let unseen = |id: &str| {
+            let shared = Path::new("Directory.Packages.props");
+            project.unseen(shared, &[id.to_string()].into())
+        };
+        assert_eq!(unseen("A"), Some(Path::new("old/old.csproj")));
+        assert_eq!(unseen("C"), None);
+    }
+
+    #[test]
+    fn a_property_that_a_file_above_uses_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |version: &str| {
+            let above = format!(
+                r#"<Project><ItemGroup><PackageReference Include="A" Version="{version}" /></ItemGroup></Project>"#
+            );
+            std::fs::write(dir.path().join("Directory.Build.targets"), above).unwrap();
+            let root = dir.path().join("app");
+            std::fs::create_dir_all(&root).unwrap();
+            let text = r#"<Project><PropertyGroup><V>1.0.0</V></PropertyGroup><ItemGroup><PackageReference Include="B" Version="$(V)" /></ItemGroup></Project>"#;
+            std::fs::write(root.join("app.csproj"), text).unwrap();
+            Project::read(&root, &[]).unwrap().pins.len()
+        };
+        assert_eq!(with("2.0.0"), 1);
+        assert_eq!(with("$(V)"), 0);
     }
 
     #[cfg(unix)]
