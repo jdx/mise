@@ -289,19 +289,21 @@ impl ProjectLock {
         // How many exemptions of a package there are without its fixes.
         let least = |kept: &Exemptions, name: &str| kept.get(name).map_or(0, |known| known.len());
         // Mostly it is one of them. The others can need each other, or an older fix of it,
-        // which is what is tried next.
-        for name in names {
-            let known = &exemptions[name];
-            for len in (least(&kept, name)..known.len()).rev() {
-                let mut others = exemptions.clone();
-                match len {
-                    0 => others.remove(name),
-                    _ => others.insert(name.clone(), known[..len].to_vec()),
-                };
-                if attempt(&mut others)?.is_ok_and(|young| young.is_subset(&usual)) {
-                    let why = along.err().unwrap_or(TAKES_ANOTHER);
-                    return Ok(blame(std::slice::from_ref(name), why));
-                }
+        // which is what is tried next. That goes last, as it can keep out the one that fails.
+        let without = names.iter().map(|name| (name, least(&kept, name)));
+        let older = names.iter().flat_map(|name| {
+            let lens = least(&kept, name) + 1..exemptions[name].len();
+            lens.rev().map(move |len| (name, len))
+        });
+        for (name, len) in without.chain(older) {
+            let mut others = exemptions.clone();
+            match len {
+                0 => others.remove(name),
+                _ => others.insert(name.clone(), exemptions[name][..len].to_vec()),
+            };
+            if attempt(&mut others)?.is_ok_and(|young| young.is_subset(&usual)) {
+                let why = along.err().unwrap_or(TAKES_ANOTHER);
+                return Ok(blame(std::slice::from_ref(name), why));
             }
         }
         // Otherwise add them one by one. One that uv cannot take yet can need a later one.
@@ -1192,6 +1194,26 @@ mod tests {
             let good: &[&str] = if bad_c { &["a", "b"] } else { &["a", "b", "c"] };
             assert_eq!(read(), locked(good));
         }
+        // An older fix for a keeps out the one for b, which is what fails.
+        let mut two = Exemptions::from(fixes.clone());
+        two.remove("c");
+        two.get_mut("a")
+            .unwrap()
+            .push(exemption("1.0.2", "2026-01-13"));
+        let with_a = |version, date| {
+            let rest = ["b", "c"].map(|name| (name, "1.0.0", "2025-01-01"));
+            uv_lock(&[("a", version, date), rest[0], rest[1]])
+        };
+        run(&lock_c, &before, two, |args| {
+            let (older, newer) = (args.contains("a=2026-01-12"), args.contains("a=2026-01-13"));
+            match args.contains("-package=b=") {
+                true if !older => bail!("no solution"),
+                _ if newer => Ok(with_a("1.0.2", "2026-01-13")),
+                _ if older => Ok(with_a("1.0.1", "2026-01-12")),
+                _ => Ok(before.clone()),
+            }
+        });
+        assert_eq!(read(), with_a("1.0.2", "2026-01-13"));
         // The fix for b does not work alone either, as uv takes another young release of it.
         let other_b = uv_lock(&[
             ("a", "1.0.0", "2025-01-01"),
