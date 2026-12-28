@@ -35,6 +35,9 @@ struct Exemption {
     is_locked: bool,
 }
 
+/// Why a fix is not taken that uv could lock.
+const TAKES_ANOTHER: &str = "uv cannot take it without another release that is too young";
+
 /// For each package, what to try, the last one first.
 type Exemptions = BTreeMap<String, Vec<Exemption>>;
 
@@ -119,17 +122,27 @@ impl ProjectLock {
             if exemptions.is_empty() {
                 return result;
             }
-            let mut why = "uv cannot take it without another release that is too young".to_string();
-            let dropped: BTreeSet<_> = match result {
+            // What to try no more, and why.
+            let dropped: BTreeMap<String, String> = match result {
                 // A pin that no requirement takes, or a uv without the option.
                 Err(err) => {
                     // Or anything else. The other updates go on without the fix, and
                     // the next run tries it again.
-                    why = format!("uv failed with it: {err:#}");
+                    let why = format!("uv failed with it: {err:#}");
                     let rank = |e: &[Exemption]| e.last().map(|e| (e.is_locked, !e.pinned));
                     let first = exemptions.values().map(|e| rank(e)).min();
                     let names = exemptions.iter().filter(|(_, e)| Some(rank(e)) == first);
-                    names.map(|(name, _)| name.clone()).collect()
+                    let names: Vec<_> = names.map(|(name, _)| name.clone()).collect();
+                    let mut dropped = BTreeMap::new();
+                    if names.len() > 1 {
+                        dropped = self.blamed(&names, &exemptions, before, cutoff, |e| {
+                            execute(&exempted(cmd, e, &locked))
+                        })?;
+                    }
+                    if dropped.is_empty() {
+                        dropped.extend(names.into_iter().map(|name| (name, why.clone())));
+                    }
+                    dropped
                 }
                 Ok(()) => {
                     let after = std::fs::read_to_string(&self.lockfile)?;
@@ -142,22 +155,31 @@ impl ProjectLock {
                     let (own, other): (Vec<_>, Vec<_>) = young
                         .into_iter()
                         .partition(|name| exemptions.contains_key(name));
-                    let mut dropped = BTreeSet::new();
-                    if !other.is_empty() {
-                        let fixes = exemptions.iter();
-                        let fixes = fixes.filter(|(_, e)| e.last().is_some_and(|e| !e.is_locked));
-                        dropped.extend(fixes.map(|(name, _)| name.clone()));
-                        // No fix brought it, so uv takes it in any case.
-                        if dropped.is_empty() && own.is_empty() {
-                            return Ok(());
-                        }
-                    }
+                    let mut dropped = BTreeMap::new();
+                    let mut has_new_pin = false;
                     for name in own {
                         match exemptions.get_mut(&name).and_then(|e| e.last_mut()) {
-                            Some(e) if e.can_pin && !e.pinned => e.pinned = true,
-                            _ => {
-                                dropped.insert(name);
+                            Some(e) if e.can_pin && !e.pinned => {
+                                e.pinned = true;
+                                has_new_pin = true;
                             }
+                            _ => {
+                                dropped.insert(name, TAKES_ANOTHER.into());
+                            }
+                        }
+                    }
+                    // A pin can keep the others out too, so that goes first.
+                    if !has_new_pin && dropped.is_empty() && !other.is_empty() {
+                        let fixes = exemptions.iter();
+                        let fixes = fixes.filter(|(_, e)| e.last().is_some_and(|e| !e.is_locked));
+                        let fixes: Vec<_> = fixes.map(|(name, _)| name.clone()).collect();
+                        dropped = self.blamed(&fixes, &exemptions, before, cutoff, |e| {
+                            execute(&exempted(cmd, e, &locked))
+                        })?;
+                        // No fix brought it, so uv takes it in any case.
+                        if dropped.is_empty() {
+                            crate::file::write_atomic(&self.lockfile, after)?;
+                            return self.check_files();
                         }
                     }
                     if std::fs::read_to_string(&self.lockfile)? == after {
@@ -167,7 +189,7 @@ impl ProjectLock {
                 }
             };
             self.check_files()?;
-            for name in dropped {
+            for (name, why) in dropped {
                 let Some(rest) = exemptions.get_mut(&name) else {
                     continue;
                 };
@@ -187,6 +209,67 @@ impl ProjectLock {
                 }
             }
         }
+    }
+
+    /// Which of `names`, whose exemptions did not all work, are to blame, and why. Each
+    /// is added to the other exemptions on its own, and stays when uv takes it without
+    /// another young release, so that one does not hold back the rest. Leaves the
+    /// lockfile as it was `before`.
+    fn blamed(
+        &self,
+        names: &[String],
+        exemptions: &Exemptions,
+        before: &str,
+        cutoff: Timestamp,
+        run: impl Fn(&Exemptions) -> Result<()>,
+    ) -> Result<BTreeMap<String, String>> {
+        if let [name] = names {
+            return Ok([(name.clone(), TAKES_ANOTHER.into())].into());
+        }
+        // The young releases that come along with some exemptions, or why uv failed.
+        let attempt = |exemptions: &Exemptions| -> Result<Result<BTreeSet<String>, String>> {
+            let result = match run(exemptions) {
+                Ok(()) => {
+                    let after = std::fs::read_to_string(&self.lockfile)?;
+                    let mut young = self.too_young(before, &after, cutoff)?;
+                    young.retain(|name| !exemptions.contains_key(name));
+                    Ok(young)
+                }
+                Err(err) => Err(format!("uv failed with it: {err:#}")),
+            };
+            self.check_files()?;
+            if std::fs::read_to_string(&self.lockfile)? != before {
+                crate::file::write_atomic(&self.lockfile, before)?;
+            }
+            Ok(result)
+        };
+        if names.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut kept = exemptions.clone();
+        kept.retain(|name, _| !names.contains(name));
+        let along = match attempt(&kept)? {
+            Ok(along) => along,
+            // None of them is the reason, so nothing tells them apart.
+            Err(why) => {
+                return Ok(names
+                    .iter()
+                    .map(|name| (name.clone(), why.clone()))
+                    .collect());
+            }
+        };
+        let mut blamed = BTreeMap::new();
+        for name in names {
+            kept.insert(name.clone(), exemptions[name].clone());
+            let why = match attempt(&kept)? {
+                Ok(young) if young.is_subset(&along) => continue,
+                Ok(_) => TAKES_ANOTHER.into(),
+                Err(why) => why,
+            };
+            kept.remove(name);
+            blamed.insert(name.clone(), why);
+        }
+        Ok(blamed)
     }
 
     /// The versions that uv.lock holds although they were published after
@@ -885,6 +968,57 @@ mod tests {
             Ok(format!("{before}{young}"))
         });
         assert_eq!(runs, [both.as_str(), kept]);
+    }
+
+    #[test]
+    fn a_fix_that_uv_cannot_take_does_not_hold_back_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock(
+            dir.path(),
+            &[("a", "1.0.1"), ("b", "1.0.1"), ("c", "1.0.1")],
+        );
+        let locked = |fixed: &[&str]| {
+            let version = |name| match fixed.contains(&name) {
+                true => (name, "1.0.1", "2026-01-12"),
+                false => (name, "1.0.0", "2025-01-01"),
+            };
+            uv_lock(&["a", "b", "c"].map(version))
+        };
+        let before = locked(&[]);
+        let fixes = ["a", "b", "c"].map(|name| {
+            let fix = exemption("1.0.1", "2026-01-12");
+            (name.to_string(), vec![fix])
+        });
+        let young = "[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = { registry = \"https://example.com/simple\" }\n";
+        let read = || std::fs::read_to_string(&lock.lockfile).unwrap();
+        // uv fails with the fix for b, or takes another young release along.
+        for brings_another in [false, true] {
+            run(&lock, &before, fixes.clone().into(), |args| {
+                let has = |name: &&str| args.contains(&format!("-package={name}="));
+                let fixed = ["a", "b", "c"].into_iter().filter(has).collect_vec();
+                match fixed.contains(&"b") {
+                    true if brings_another => Ok(format!("{}{young}", locked(&fixed))),
+                    true => bail!("no solution"),
+                    false => Ok(locked(&fixed)),
+                }
+            });
+            assert_eq!(read(), locked(&["a", "c"]));
+        }
+        // One that comes along anyway is no reason to drop any.
+        let runs = run(&lock, &before, fixes.clone().into(), |args| {
+            let has = |name: &&str| args.contains(&format!("-package={name}="));
+            let fixed = ["a", "b", "c"].into_iter().filter(has).collect_vec();
+            Ok(format!("{}{young}", locked(&fixed)))
+        });
+        assert_eq!(read(), format!("{}{young}", locked(&["a", "b", "c"])));
+        assert_eq!(runs.len(), 5);
+        // When uv fails in any case, it runs once more without them, and says so.
+        let runs = run(&lock, &before, fixes.into(), |args| match args {
+            "" => Ok(before.clone()),
+            _ => bail!("offline"),
+        });
+        assert_eq!(runs.last().unwrap(), "");
+        assert_eq!(read(), before);
     }
 
     #[test]
