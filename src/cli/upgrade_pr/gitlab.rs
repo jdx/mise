@@ -41,6 +41,14 @@ pub(super) const TOKEN_VARS: &[&str] = &[
     "GITLAB_ACCESS_TOKEN",
 ];
 
+/// Fails when the environment should name the GitLab server and does not.
+pub(super) fn check_env_server() -> Result<()> {
+    if let Some((name, value)) = crate::gitlab::misnamed_env_server() {
+        bail!("{name} is `{value}`, which is not a host or an http(s) URL; see {DOCS}");
+    }
+    Ok(())
+}
+
 /// A GitLab project, as named by a git remote URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct GitlabRepo {
@@ -469,6 +477,7 @@ impl Forge for GitlabRepo {
                 "the {REMOTE} remote signs in with the token of the CI job, which {what} cannot use; run `git remote set-url {REMOTE} \"$CI_PROJECT_URL.git\"` first, see {DOCS}"
             );
         }
+        check_env_server()?;
         if self.token().is_some() {
             return Ok(());
         }

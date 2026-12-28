@@ -13,7 +13,7 @@ use serde::Deserialize;
 use crate::config::Settings;
 
 use super::github::GithubRepo;
-use super::gitlab::GitlabRepo;
+use super::gitlab::{self, GitlabRepo};
 use super::{
     BODY_MARKER, Target, closed, has_rebase_box, notes, rebase_box, rebase_ticked, untick_rebase,
 };
@@ -65,7 +65,13 @@ fn service(address: &Address) -> Result<Service> {
     if host == "gitlab.com" {
         return Ok(Service::GitLab);
     }
-    match Settings::get().upgrade.pr_forge.as_deref() {
+    let settings = Settings::get();
+    let chosen = settings.upgrade.pr_forge.as_deref();
+    if chosen.is_none() {
+        // It may have been meant to name this server.
+        gitlab::check_env_server()?;
+    }
+    match chosen {
         Some("github") => Ok(Service::GitHub),
         Some("gitlab") => Ok(Service::GitLab),
         Some(other) => bail!("upgrade.pr_forge is `{other}`, not `github` or `gitlab`"),

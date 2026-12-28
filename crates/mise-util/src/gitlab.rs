@@ -522,7 +522,7 @@ fn sent_in_the_clear(named: Option<&url::Url>, server: &url::Url) -> bool {
 
 /// Whether the token environment variables are for the GitLab server at `server`.
 pub fn env_tokens_are_for(server: &url::Url) -> bool {
-    tokens_are_for(env_server().as_ref(), server)
+    misnamed_env_server().is_none() && tokens_are_for(env_server().as_ref(), server)
 }
 
 fn tokens_are_for(named: Option<&url::Url>, server: &url::Url) -> bool {
@@ -535,11 +535,22 @@ fn tokens_are_for(named: Option<&url::Url>, server: &url::Url) -> bool {
 /// The GitLab server the environment names: `GITLAB_HOST`, as the glab CLI
 /// reads it, or in a GitLab CI job the server that runs it.
 pub fn env_server() -> Option<url::Url> {
+    env_server_name().and_then(|(_, server)| server_url(&server))
+}
+
+/// The variable that should name the server and does not, with its value. No
+/// server may be assumed then, not even gitlab.com.
+pub fn misnamed_env_server() -> Option<(&'static str, String)> {
+    env_server_name().filter(|(_, server)| server_url(server).is_none())
+}
+
+/// The variable that names the server, and its value.
+fn env_server_name() -> Option<(&'static str, String)> {
     if let Some(host) = env_host() {
-        return server_url(&host);
+        return Some(("GITLAB_HOST", host));
     }
     env_var("GITLAB_CI")?;
-    server_url(&env_var("CI_SERVER_URL")?)
+    Some(("CI_SERVER_URL", env_var("CI_SERVER_URL")?))
 }
 
 fn env_host() -> Option<String> {
