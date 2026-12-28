@@ -1121,6 +1121,8 @@ mod tests {
             security: None,
             limits: Default::default(),
             selected: vec![],
+            within_major: false,
+            majors: None,
             command: crate::deps::DepsCommand {
                 program: "aube".into(),
                 args: vec![],

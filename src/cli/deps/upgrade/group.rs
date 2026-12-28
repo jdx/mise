@@ -218,7 +218,7 @@ async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found
         }
         found.push(Found {
             provider: provider.to_string(),
-            bump: matches!(*provider, "cargo" | "npm"),
+            bump: matches!(*provider, "cargo" | "npm" | "go"),
             release_age: true,
         });
     }
@@ -856,8 +856,11 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         return plan_security(req, lock, only).await;
     }
     if req.bump {
+        if provider == "go" {
+            return plan_go_bump(lock, only, req).await;
+        }
         if !matches!(provider, "cargo" | "npm") {
-            bail!("bump needs the cargo or npm provider, not {provider}");
+            bail!("bump needs the cargo, npm or go provider, not {provider}");
         }
         return plan_bump(provider, lock, only, &req.held).await;
     }
@@ -1003,6 +1006,9 @@ async fn plan_security(
         _ => names.clone(),
     };
     refresh.select(specs)?;
+    // As in the group's regular update, a new major version is a breaking update of
+    // its own. Go modules have no requirement to raise otherwise.
+    refresh.within_major = provider == "go" && req.bump;
     let mut plan = ProviderPlan {
         packages: names.iter().map(|name| refreshed(provider, name)).collect(),
         upgrades: Upgrades {
@@ -1011,9 +1017,9 @@ async fn plan_security(
         },
         security: Some(security),
     };
-    if req.bump {
+    if req.bump && provider != "go" {
         if !matches!(provider, "cargo" | "npm") {
-            bail!("bump needs the cargo or npm provider, not {provider}");
+            bail!("bump needs the cargo, npm or go provider, not {provider}");
         }
         let bumpable = lock.requirement_names()?;
         let names = names.into_iter().filter(|name| bumpable.contains(name));
@@ -1072,7 +1078,8 @@ async fn raise(
         breaking: change.breaking,
         shown: None,
     }));
-    upgrades.planned.push(Planned::bump(lock, plan));
+    let planned = plan.planned_changes();
+    upgrades.planned.push(Planned::bump(lock, plan, planned));
     Ok(())
 }
 
@@ -1171,6 +1178,76 @@ async fn plan_bump(
     })
 }
 
+/// A Go group with `bump` moves modules to new major versions, and updates the
+/// others within theirs. As for cargo, `*` in the selection is every module but
+/// the `held` ones, which move in pull requests of their own.
+async fn plan_go_bump(
+    mut lock: ProjectLock,
+    only: Option<Vec<String>>,
+    req: &Request,
+) -> Result<ProviderPlan> {
+    let text = std::fs::read_to_string(&lock.manifest)
+        .wrap_err_with(|| format!("reading {}", lock.manifest.display()))?;
+    let required = go_modules(&text);
+    let whole_refresh = only
+        .as_ref()
+        .is_none_or(|names| names.iter().any(|n| n == "*"));
+    let named = only.as_ref().map(|names| {
+        let names = names.iter().filter(|name| required.contains(*name));
+        names.cloned().collect_vec()
+    });
+    let (env, remove) = planning_env().await?;
+    let majors = match &named {
+        Some(names) if names.is_empty() => Default::default(),
+        names => lock.plan_majors(names.as_deref().unwrap_or_default(), &env, &remove)?,
+    };
+    let changes = majors.changes();
+    let mut plan = ProviderPlan::default();
+    // A pull request of its own for a new major version has nothing else in it.
+    if req.breaking != Some(true) {
+        let moves = |name: &String| changes.iter().any(|change| change.name == *name);
+        let names = match (whole_refresh, named) {
+            (false, Some(names)) => names,
+            _ => required.into_iter().collect(),
+        };
+        let all = names.len();
+        let names = names
+            .into_iter()
+            .filter(|name| !moves(name) && !req.held.contains(name) && !lock.limits.excludes(name))
+            .collect_vec();
+        if !names.is_empty() {
+            let mut refresh = lock.clone();
+            refresh.within_major = true;
+            if !whole_refresh || names.len() < all {
+                refresh.select(names.clone())?;
+            }
+            plan.upgrades.locks.push(refresh);
+            if whole_refresh {
+                plan.packages.push(whole("go"));
+            } else {
+                plan.packages.extend(names.into_iter().map(|name| Package {
+                    name,
+                    ..whole("go")
+                }));
+            }
+        }
+    }
+    if !changes.is_empty() {
+        plan.packages
+            .extend(changes.into_iter().map(|change| Package {
+                path: Some(change.path.to_string_lossy().into_owned()),
+                name: change.name,
+                from: Some(change.from),
+                to: Some(change.to),
+                breaking: change.breaking,
+                ..whole("go")
+            }));
+        lock.selected.clear();
+        plan.upgrades.planned.push(Planned::majors(lock, majors));
+    }
+    Ok(plan)
+}
+
 /// A lockfile or provider updated as a whole.
 fn whole(provider: &str) -> Package {
     Package {
@@ -1215,7 +1292,7 @@ impl Upgrades {
                         existing_gitlinks,
                         &mut planned.links,
                     )),
-                    PlannedEdit::Bump(_) => None,
+                    PlannedEdit::Bump(_) | PlannedEdit::Majors(_) => None,
                 });
             match existing {
                 Some((existing_changes, existing, existing_gitlinks, existing_links)) => {

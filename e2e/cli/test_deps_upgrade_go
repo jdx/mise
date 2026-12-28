@@ -256,6 +256,10 @@ cp go.mod.before go.mod
 cp go.sum.before go.sum
 $upgrade --package example.com/flawed
 assert_contains "cat go.mod" "example.com/flawed v1.0.1"
+# So does mise's own group, which also takes new major versions, in a run for them only.
+cp go.mod.before go.mod
+cp go.sum.before go.sum
+assert "mise upgrade --pr --pr-security --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-go--security example.com/flawed,example.com/stuck"
 cd ..
 
 # Update groups wait as well, also mise's own.
