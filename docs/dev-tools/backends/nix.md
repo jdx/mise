@@ -126,10 +126,19 @@ Teammates and CI then install the exact locked outputs with
 One `nixpkgs` revision can give a package a different version on each platform, such as
 `openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. `mise lock` then locks the platforms
 that have the version of the entry. It warns about the others and leaves them out, so the
-tool does not install there from this lockfile. A platform that was already locked at that
-version stays locked while mise can still use the `nixpkgs` revision it came from. A new
-entry gets the version of the platform that runs `mise lock`. Later runs keep it, also on
-the other platform.
+tool does not install there from this lockfile. A new entry gets the version of the
+platform that runs `mise lock`. Later runs keep it, also on the other platform.
+
+A tool from the pinned `nixpkgs` keeps its locked build while its version stays the same,
+also after a newer mise release pins another `nixpkgs` revision. So one lockfile can name
+several revisions, and mise downloads each one it needs. A platform that is missing from an
+entry is added from the revision of that entry. With `MISE_NIX_INDEX=hosted`, an existing
+entry from `nixpkgs` keeps its build too, but a missing platform comes from the catalog.
+
+If your mise does not know a locked revision, `mise install` fails. `mise lock` warns and
+locks the tool as if it had no entry, and fails if the version is not available that way.
+To take a newer build of the same version, remove the tool's entry from `mise.lock` and
+run `mise lock` and `mise install`.
 
 The signed catalog can have a newer version than the pinned `nixpkgs`, so an upgrade can
 leave out Linux arm64 in the same way. An upgrade fails instead if it would leave out the
@@ -701,11 +710,11 @@ import Settings from '/components/settings.vue';
 In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 `MISE_NIX_PREFER`, and `MISE_NIX_SYSTEM_STORE`), mise reads these variables:
 
-| Variable           | Values / format                         | Effect                                                                                                                                                                                         |
-| ------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                           |
-| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                               |
-| `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first and lets unlocked lookups fall back to embedded `nixpkgs`. `hosted` uses only the catalog; `nixpkgs` evaluates embedded `nixpkgs` directly. |
+| Variable           | Values / format                         | Effect                                                                                                                                                                                      |
+| ------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                        |
+| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                            |
+| `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first, then embedded `nixpkgs`. `hosted` uses the catalog, or an entry locked from `nixpkgs`; `nixpkgs` evaluates embedded `nixpkgs` directly. |
 
 ## Troubleshooting {#troubleshooting}
 

@@ -118,6 +118,9 @@ for MISE_LOCKFILE_MODE in merge generate; do
   cp mise.lock hosted.lock
   # shellcheck disable=SC2086 # two versions
   nixpkgs $changed
+  cp mise.lock before.lock
+  assert_contains "mise lock $both 2>&1" "locking nix:sample@2.4 again, since mise cannot use its lockfile entry: mise.lock differs from the configured nixpkgs source"
+  cp before.lock mise.lock
   assert_contains "mise lock $both 2>&1" "nix:sample@2.4 is not available for $other_platform"
   if [[ $MISE_LOCKFILE_MODE == merge ]]; then
     assert "grep -c '^nix_record = ' mise.lock" "2"
