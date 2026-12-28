@@ -124,7 +124,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-list", "--count", f"refs/heads/{base}..refs/heads/{pull['head']}"],
                 capture_output=True, text=True,
             ).stdout.strip()
-            return self.send(200, dict(pull, commits=int(count or 0)))
+            head = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
+            return self.send(200, dict(pull, commits=int(count or 0), head=head))
         if self.path == "/index/de/mo/demo-lib":
             now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             dates = {"1.0.0": "2020-01-01T00:00:00Z", "1.0.1": now, "1.0.2": now}
