@@ -248,7 +248,12 @@ impl Registry {
             // A private package, which a saved login may be able to read. That
             // reads `ghcr.io` itself, so not where `url_replacements` can
             // name a mirror.
-            Err(err) if unavailable(&err) && !replaces_urls() && Repository::login_saved(host) => {
+            Err(err) if unavailable(&err) && Repository::login_saved(host) => {
+                if replaces_urls() {
+                    return Err(err.wrap_err(
+                        "the saved ghcr.io login is not used while url_replacements is set",
+                    ));
+                }
                 return Ok(Self::Oci(Repository::open(host, repo).await?));
             }
             response => response?,
