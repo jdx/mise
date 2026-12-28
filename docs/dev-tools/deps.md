@@ -622,7 +622,7 @@ A new major version, or a new minor version before 1.0, counts as breaking.
 
 `mise deps upgrade maven` updates the versions in the `pom.xml` files of the
 project and in `.mvn/extensions.xml`. Without `--bump` a package stays within its
-major version. Maven itself does not run and need not be installed.
+major version, and before 1.0 within its minor version. Maven itself does not run and need not be installed.
 
 ```sh
 mise deps upgrade maven --dry-run
