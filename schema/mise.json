@@ -13744,6 +13744,11 @@
           "description": "also turn on auto-merge for the pull request of each breaking update that breaking = \"separate\" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review",
           "default": false
         },
+        "release_notes": {
+          "type": "boolean",
+          "description": "comment the release notes of the new versions on each pull request, copied from the GitHub releases of the tools and packages it updates; set to false to leave them out",
+          "default": true
+        },
         "dashboard": {
           "type": "boolean",
           "description": "keep one issue in the repository that lists, for each group, its open pull requests, the releases waiting for minimum_release_age, the pull requests someone closed that are not opened again, and whether its last run failed; needs a token with write access to Issues",
