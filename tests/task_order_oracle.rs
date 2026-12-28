@@ -89,6 +89,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
+use std::ops::RangeInclusive;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -237,31 +238,35 @@ fn may_have_passed_before(
 }
 
 /// Whether the stop may have killed a run of `owner` that mise had started but
-/// whose shell had not logged its start yet, seen from the event at `at`.
+/// whose shell had not logged its start yet. `stop` covers the events mise can
+/// have noticed the first failure before.
 ///
-/// Such a run was ready before mise noticed the first failure: all it depends on
-/// or waits for had passed, or the stop would have come first. It ran beside the
-/// task that failed, so there were two jobs. And it was not cleanup, which the
-/// stop leaves running. An owner that did log a start is judged by the log: its
-/// cleanup waits for every run of it.
+/// At that moment, all the owner depends on or waits for had passed, and the
+/// owner held a job. So did the task that failed, which had logged its end, and
+/// each run in progress. The owner's run was not cleanup, which the stop leaves
+/// running. An owner that did log a start is judged by the log: its cleanup
+/// waits for every run of it.
 fn may_have_started_unlogged(
     h: &History,
     m: &Model,
     starts: &[Vec<usize>],
     ends: &[Vec<usize>],
     owner: usize,
-    at: usize,
+    mut stop: RangeInclusive<usize>,
 ) -> bool {
     let spec = &h.tasks[owner];
-    let waited_for = spec.wait_for.iter().filter(|&&w| m.reached[w]);
+    let before = |marks: &[Vec<usize>], at| marks.iter().flatten().filter(|&&i| i < at).count();
     m.reached_directly[owner]
         && starts[owner].is_empty()
-        && h.jobs > 1
-        && spec
-            .depends
-            .iter()
-            .chain(waited_for)
-            .all(|&d| may_have_passed_before(h, starts, ends, d, at))
+        && stop.any(|at| {
+            let in_progress = before(starts, at) - before(ends, at);
+            in_progress + 2 <= usize::from(h.jobs)
+                && spec
+                    .depends
+                    .iter()
+                    .chain(spec.wait_for.iter().filter(|&&w| m.reached[w]))
+                    .all(|&d| may_have_passed_before(h, starts, ends, d, at))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -383,16 +388,21 @@ fn check(h: &History, obs: &Observation) -> Result<(), Violation> {
         .min();
     for t in (0..n).filter(|&t| !m.reached_directly[t]) {
         for &s in &starts[t] {
-            let stopped = stopping && first_failure_end.is_some_and(|f| f < s);
+            // The events before which mise can have noticed the first failure.
+            let stop = first_failure_end
+                .filter(|&f| stopping && f < s)
+                .map(|f| f + 1..=s);
             let owned = (0..n).any(|owner| {
                 is_cleanup_of(h, t, owner)
                     && (starts[owner].iter().any(|&o| {
                         o < s
                             && match ends[owner].iter().find(|&&e| e > o) {
                                 Some(&e) => e < s,
-                                None => stopped,
+                                None => stop.is_some(),
                             }
-                    }) || stopped && may_have_started_unlogged(h, &m, &starts, &ends, owner, s))
+                    }) || stop.clone().is_some_and(|stop| {
+                        may_have_started_unlogged(h, &m, &starts, &ends, owner, stop)
+                    }))
             });
             if !owned {
                 return fail(
@@ -1315,6 +1325,30 @@ fn calibration_accepts_an_unlogged_owner_only_when_the_stop_can_have_killed_it()
     for killed in ["St0 St1 Et1 St0 Et0 St3 Et3", "St1 Et1 St0 Et0 St3 Et3"] {
         assert_eq!(rejected_by(&dependency_is_cleanup, killed, false), LAW4);
     }
+
+    // t3 becomes ready when t0 ends, but then t1, which fails, and t2 hold two
+    // jobs until the stop. t4 is t3's cleanup.
+    let mut busy = graph(
+        &[
+            (false, 0, NONE, NONE, NONE),
+            (true, 0, NONE, NONE, NONE),
+            (false, 0, NONE, NONE, NONE),
+            (false, 0, &[0], &[4], NONE),
+            (false, 0, NONE, NONE, NONE),
+            (false, 0, &[2, 3], NONE, NONE),
+        ],
+        &[1, 5],
+        false,
+    );
+    busy.jobs = 2;
+    assert_eq!(
+        rejected_by(&busy, "St0 St1 Et0 St2 Et1 St4 Et4", false),
+        LAW4
+    );
+    // t2 ended before mise noticed the failure, so t3 can have had its job.
+    accepts(&busy, "St0 St1 Et0 St2 Et1 Et2 St4 Et4");
+    busy.jobs = 3;
+    accepts(&busy, "St0 St1 Et0 St2 Et1 St4 Et4");
 
     // t1 is t0's cleanup, which the stop does not kill, so it logs its start.
     let chain = failing_owner_with_a_cleanup_chain();
