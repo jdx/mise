@@ -1187,3 +1187,17 @@ assert_contains "python3 ../box.py $low_pull show" "edited during the run"
 assert_contains "python3 ../box.py $low_pull show" '- [x] <!-- mise rebase -->'
 assert_contains "mise upgrade --pr --pr-rebase $low_pull" "pull/$low_pull"
 assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'
+# Once the directory no longer has what the group updates, or the group is turned
+# off, a rebase does nothing, as --group does, and unticks the box.
+echo '[env]' >sub/mise.toml
+git commit -qam "no provider in the directory"
+git push -q "$REMOTE" HEAD:main
+tick "$low_pull"
+assert_contains "mise upgrade --pr --pr-rebase $low_pull 2>&1" "mise/upgrade-low was not rebased"
+assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'
+echo 'groups.low.enabled = false' >>mise.toml
+git commit -qam "turn the group off"
+git push -q "$REMOTE" HEAD:main
+tick "$low_pull"
+assert_contains "mise upgrade --pr --pr-rebase $low_pull 2>&1" "mise/upgrade-low was not rebased"
+assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'

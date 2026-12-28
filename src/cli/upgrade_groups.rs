@@ -76,8 +76,9 @@ pub(super) struct Declared {
     /// task: a script's path would run something this project never offered.
     #[serde(default)]
     shared_verify: BTreeSet<String>,
-    /// By group, the providers the shared file names that only the config of
-    /// the group's own directory can declare, so the run there looks for them.
+    /// By group, the providers the shared file names for another directory,
+    /// whose config can declare them or take over their lockfile. The run there
+    /// looks for them again.
     #[serde(default)]
     shared_providers: BTreeMap<String, Vec<String>>,
     /// The groups that are turned off, and the shared ones this project has
@@ -190,11 +191,14 @@ impl Declared {
                 if own.writes(name, provider) {
                     continue;
                 }
-                // Only a run there reads the providers another directory declares.
-                if dir != root && !deps_upgrade::group::is_built_in(provider) {
+                // Only a run there reads the providers another directory declares,
+                // which can also own the lockfile of one of mise's.
+                if dir != root {
                     let there = self.shared_providers.entry(name.clone()).or_default();
                     there.push(provider.clone());
-                    continue;
+                    if !deps_upgrade::group::is_built_in(provider) {
+                        continue;
+                    }
                 }
                 if !found.contains_key(&dir) {
                     let here = deps_upgrade::group::found(&dir).await?;
@@ -240,7 +244,8 @@ impl Declared {
     }
 
     /// For the groups whose `dir` this run is in, drops the shared providers
-    /// that the config here does not declare, and the groups left with nothing.
+    /// that have nothing to update with the config here, and the groups left with
+    /// nothing.
     async fn leave_out_here(&mut self) -> Result<()> {
         if self.shared_providers.is_empty() {
             return Ok(());
@@ -265,6 +270,10 @@ impl Declared {
                 .collect_vec();
             for provider in &lacks {
                 group.providers.shift_remove(*provider);
+                // It names packages of that provider.
+                if *provider == "cargo" {
+                    group.source_urls.clear();
+                }
             }
             if !lacks.is_empty() && group.tools.is_empty() && group.providers.is_empty() {
                 info!(
@@ -1135,7 +1144,17 @@ async fn run_groups(
         info!("no [upgrade_prs] group has anything to update in this project");
     }
     let mut selected = match request {
-        Some(request) => vec![owning_group(&config, &request.branch)?],
+        // As with --group, one that is left out has nothing to update.
+        Some(request) => match left_out_group(&config, &left_out, &request.branch) {
+            Some(name) => {
+                warn!(
+                    "{} was not rebased: the {name} group is turned off or has nothing to update in this project. Close its pull request if you no longer want it",
+                    request.branch
+                );
+                vec![]
+            }
+            None => vec![owning_group(&config, &request.branch)?],
+        },
         None => select(config.groups.keys(), &left_out, &args.groups)?,
     };
     let mut conflicting = None;
@@ -1476,12 +1495,7 @@ fn owning_group(config: &UpgradePrsConfig, branch: &str) -> Result<String> {
     config
         .groups
         .keys()
-        .find(|name| {
-            let own = group_branch(config, name);
-            branch
-                .strip_prefix(&own)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
-        })
+        .find(|name| is_branch_of(config, name, branch))
         .cloned()
         .ok_or_else(|| {
             eyre!(
@@ -1489,6 +1503,27 @@ fn owning_group(config: &UpgradePrsConfig, branch: &str) -> Result<String> {
                 config.groups.keys().join(", ")
             )
         })
+}
+
+/// The group in `left_out` that `branch` belongs to, unless it is one of a group
+/// that is still here.
+fn left_out_group<'a>(
+    config: &UpgradePrsConfig,
+    left_out: &'a BTreeSet<String>,
+    branch: &str,
+) -> Option<&'a String> {
+    if owning_group(config, branch).is_ok() {
+        return None;
+    }
+    left_out
+        .iter()
+        .find(|name| is_branch_of(config, name, branch))
+}
+
+fn is_branch_of(config: &UpgradePrsConfig, name: &str, branch: &str) -> bool {
+    branch
+        .strip_prefix(&group_branch(config, name))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
 }
 
 /// What groups here can take, and every tool the config here resolves.
