@@ -539,6 +539,13 @@ mod tests {
             assert!(limits.allows("a", "6.1.0-beta.1"), "{provider}");
         }
         // But not for a range that names a prerelease of it.
+        let moves_to = |limits: &Limits, version: &str| {
+            let before = "[[package]]\nname='a'\nversion='5.0.0'\nsource='registry+x'\n";
+            let after = before.replace("5.0.0", version);
+            limits
+                .check(Path::new("Cargo.lock"), before, &after)
+                .is_ok()
+        };
         for (provider, range) in [
             ("cargo", ">=6.0.0-beta.3, <7"),
             ("npm", ">=6.0.0-beta.3 <7"),
@@ -554,16 +561,16 @@ mod tests {
             ] {
                 assert_eq!(limits.allows("a", version), allowed, "{provider} {version}");
             }
-            let before = "[[package]]\nname='a'\nversion='5.0.0'\nsource='registry+x'\n";
-            let after = before.replace("5.0.0", "6.0.0-beta.2");
-            let path = Path::new("Cargo.lock");
-            assert!(limits.check(path, before, &after).is_err(), "{provider}");
+            assert!(!moves_to(&limits, "6.0.0-beta.2"), "{provider}");
+            assert!(moves_to(&limits, "6.0.0-beta.3"), "{provider}");
         }
         for provider in ["cargo", "npm"] {
             let limits = limits(provider, &[], &[("a", "<6.0.0-beta.2")]).unwrap();
             assert!(limits.allows("a", "6.0.0-beta.1"), "{provider}");
             assert!(!limits.allows("a", "6.0.0-beta.2"), "{provider}");
             assert!(!limits.allows("a", "6.0.0"), "{provider}");
+            assert!(moves_to(&limits, "6.0.0-beta.1"), "{provider}");
+            assert!(!moves_to(&limits, "6.0.0-beta.2"), "{provider}");
         }
     }
 
