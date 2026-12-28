@@ -157,6 +157,9 @@ struct Project {
     pins: Vec<Pin>,
     wrappers: BTreeMap<PathBuf, Wrapper>,
     repositories: Vec<Declared>,
+    /// What gradle.properties files set.
+    properties: Vec<Variable>,
+    /// What scripts set.
     variables: Vec<Variable>,
     lock: Option<PathBuf>,
 }
@@ -408,10 +411,12 @@ impl Project {
                 && project.files.contains_key(&pin.path)
         });
         project.pins = pins::merged(pins);
-        project.variables = variables
-            .into_iter()
-            .map(|(_, variable)| variable)
-            .collect();
+        for (path, variable) in variables {
+            match is_script(&path) {
+                true => project.variables.push(variable),
+                false => project.properties.push(variable),
+            }
+        }
         Ok(project)
     }
 }
@@ -451,15 +456,31 @@ struct Repos {
 /// The value of the property `name`, which Gradle looks for in the environment,
 /// then in the user's gradle.properties, then in the project's.
 fn property(name: &str, tools: &Tools, own: &[Variable], shared: &[Variable]) -> Option<String> {
-    let find = |variables: &[Variable]| {
-        let mut named = variables.iter().filter(|variable| variable.name == name);
-        let first = named.next()?;
-        named.next().is_none().then(|| first.value.clone())
-    };
+    let find = |variables: &[Variable]| one(name, variables);
     tools
         .var(&format!("ORG_GRADLE_PROJECT_{name}"))
         .or_else(|| find(own))
         .or_else(|| find(shared))
+}
+
+/// The value of the variable `name`, when `variables` have one that is written out.
+fn one(name: &str, variables: &[Variable]) -> Option<String> {
+    let mut named = variables.iter().filter(|variable| variable.name == name);
+    let first = named.next()?;
+    (named.next().is_none() && !first.value.is_empty()).then(|| first.value.clone())
+}
+
+/// What `name` is in a text of a script, where `set` are the variables of the
+/// scripts. One of those can hide the `property` or not, so mise cannot tell when
+/// they differ.
+fn in_text(name: &str, set: &[Variable], property: Option<String>) -> Option<String> {
+    let mut set = set.iter().filter(|variable| variable.name == name);
+    let Some(first) = set.next() else {
+        return property;
+    };
+    let mut others = set.map(|variable| &variable.value).chain(&property);
+    let is_one = others.all(|other| *other == first.value) && !first.value.is_empty();
+    is_one.then(|| first.value.clone())
 }
 
 /// `text` with the variables in it, such as `$host` and `${host}`, written out.
@@ -488,7 +509,7 @@ impl Repos {
         let own = std::fs::read(home.join("gradle.properties")).unwrap_or_default();
         let (own, _) = xml::decoded(own);
         let own = script::properties(&own);
-        let value = |name: &str| property(name, tools, &own, &project.variables);
+        let mut set = project.variables.clone();
         let mut declared = project.repositories.clone();
         // Scripts of the user can add repositories to every project.
         let scripts = std::fs::read_dir(home.join("init.d")).into_iter().flatten();
@@ -505,11 +526,15 @@ impl Repos {
                 },
             };
             declared.extend(script.repositories);
+            set.extend(script.variables);
             if !script.applied.is_empty() {
                 let kind = format!("that {} may add", path.display());
                 declared.extend(unseen(kind, true));
             }
         }
+        let value = |name: &str| property(name, tools, &own, &project.properties);
+        let written = |name: &str| in_text(name, &set, value(name));
+        let value = |name: &str| value(name).or_else(|| one(name, &set));
         let mut repos = Self {
             libraries: vec![],
             plugins: vec![],
@@ -517,7 +542,7 @@ impl Repos {
         };
         for declared in declared {
             let url = |default: &str| match &declared.url {
-                Some(url) => expanded(url, &value).unwrap_or_else(|| url.clone()),
+                Some(url) => expanded(url, &written).unwrap_or_else(|| url.clone()),
                 None => default.to_string(),
             };
             let mut repo = match declared.kind.as_str() {
@@ -542,7 +567,7 @@ impl Repos {
                 }
             };
             let secret = |secret: &Secret| match secret {
-                Secret::Text(text, true) => expanded(text, &value),
+                Secret::Text(text, true) => expanded(text, &written),
                 Secret::Text(text, false) => Some(text.clone()),
                 Secret::Variable(name) => tools.var(name),
                 Secret::Property(name) => value(name),
@@ -1038,6 +1063,33 @@ dependencies { implementation("a:y:$a-jre") }"#;
     fn the_version_of_the_project_is_its_own() {
         let build = "version = \"1.0\"\ndependencies { implementation(\"a:x:$version\") }";
         assert!(pins(&read(&[("build.gradle.kts", build)])).is_empty());
+    }
+
+    #[test]
+    fn a_variable_of_a_script_is_not_a_property() {
+        let set = |values: &[&str]| {
+            let lines = values.iter().map(|value| format!("host={value}\n"));
+            script::properties(&lines.collect::<String>())
+        };
+        let host = |values: &[&str], property: Option<&str>| {
+            in_text("host", &set(values), property.map(str::to_string))
+        };
+        assert_eq!(host(&[], Some("a")).as_deref(), Some("a"));
+        assert_eq!(host(&["a"], None).as_deref(), Some("a"));
+        assert_eq!(host(&["a", "a"], Some("a")).as_deref(), Some("a"));
+        assert_eq!(host(&["a"], Some("b")), None);
+        assert_eq!(host(&["a", "b"], None), None);
+        // One that is worked out.
+        assert_eq!(host(&[""], None), None);
+        assert_eq!(host(&[""], Some("b")), None);
+        assert_eq!(one("host", &set(&[""])), None);
+        assert_eq!(one("host", &set(&["a"])).as_deref(), Some("a"));
+
+        let build = "def host = \"a\"\nrepositories { maven { url \"https://$host/m2\" } }";
+        let project = read(&[("build.gradle", build), ("gradle.properties", "host=b\n")]);
+        let values = |variables: &[Variable]| one("host", variables);
+        assert_eq!(values(&project.variables).as_deref(), Some("a"));
+        assert_eq!(values(&project.properties).as_deref(), Some("b"));
     }
 
     #[test]
