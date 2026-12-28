@@ -107,14 +107,29 @@ pub(super) fn hold(root: &Path, n: usize, identity: &str) -> Option<Hold> {
     is_filled(root, n, identity).then(|| slot.hold(lock))
 }
 
-/// Use a slot with these inputs, or fill a free one. `fill` relocates the
-/// inputs into an empty directory or verifies a populated one, as
-/// `DevShellPlan::capture_env_reused` does, and returns what the command
-/// needs. A populated slot that fails verification is filled again.
+/// How to provide a slot's inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fill {
+    /// Relocate them into an empty directory or verify a populated one, as
+    /// `DevShellPlan::capture_env_reused` does.
+    Reusable,
+    /// Relocate them into an empty directory without asking whether they can be
+    /// verified later, as `DevShellPlan::capture_env_relocated` does.
+    Unverified,
+}
+
+fn unsupported(err: &BuildError) -> bool {
+    matches!(err, BuildError::Io(err) if err.kind() == io::ErrorKind::Unsupported)
+}
+
+/// Use a slot with these inputs, or fill a free one. `fill` provides them and
+/// returns what the command needs. A populated slot that fails verification is
+/// filled again. Where no slot can be verified, such as in a terminal whose
+/// files macOS labels, each call fills one.
 pub(super) fn acquire<T>(
     root: &Path,
     identity: &str,
-    mut fill: impl FnMut(&Path) -> Result<T, BuildError>,
+    mut fill: impl FnMut(&Path, Fill) -> Result<T, BuildError>,
 ) -> eyre::Result<(Hold, T)> {
     let dir = root.join(SLOTS);
     super::super::runtime::private_dir(&root.join("runtime"))?;
@@ -137,13 +152,21 @@ pub(super) fn acquire<T>(
             if slot.id().as_deref() != Some(id.as_str()) {
                 continue;
             }
-            match fill(&slot.inputs) {
+            match fill(&slot.inputs, Fill::Reusable) {
                 Ok(value) => {
                     trim(&dir, n);
                     return Ok((slot.hold(lock), value));
                 }
+                // Nobody can tell whether they changed. Open terminals can use
+                // the ones that a record names, so those stay.
+                Err(err) if unsupported(&err) => {
+                    debug!("not using flake shell inputs {n:02} again: {err}");
+                    if !kept(&dir).contains(&n) {
+                        stale = Some(n);
+                    }
+                }
                 // An interrupted fill, or inputs that changed on disk.
-                Err(BuildError::Io(err)) if err.kind() != io::ErrorKind::Unsupported => {
+                Err(BuildError::Io(err)) => {
                     debug!("filling flake shell inputs again: {err}");
                     stale = Some(n);
                 }
@@ -165,7 +188,14 @@ pub(super) fn acquire<T>(
             // interrupted fill is never taken for these inputs.
             remove_if_present(&slot.id)?;
             reset(&slot.inputs)?;
-            let value = fill(&slot.inputs)?;
+            let value = match fill(&slot.inputs, Fill::Reusable) {
+                Err(err) if unsupported(&err) => {
+                    debug!("later commands cannot verify these flake shell inputs: {err}");
+                    reset(&slot.inputs)?;
+                    fill(&slot.inputs, Fill::Unverified)?
+                }
+                result => result?,
+            };
             write_id(&slot.id, &id)?;
             // Not atomic: another process may fill the slot in between.
             // Its identity then differs, and this run starts over.
@@ -354,8 +384,8 @@ mod tests {
 
     // Stand in for mise-pkg: fill empty inputs, and verify populated ones
     // against `closure`.
-    fn shell(closure: &'static str) -> impl FnMut(&Path) -> Result<PathBuf, BuildError> {
-        move |inputs| {
+    fn shell(closure: &'static str) -> impl FnMut(&Path, Fill) -> Result<PathBuf, BuildError> {
+        move |inputs, _| {
             let marker = inputs.join("closure");
             if inputs.read_dir()?.next().is_some() {
                 if fs::read_to_string(&marker)? != closure {
@@ -380,6 +410,47 @@ mod tests {
         assert_ne!(other, again);
         assert_eq!(fs::read_to_string(again.join("closure"))?, "a");
         assert_eq!(a.inputs(), again);
+        Ok(())
+    }
+
+    /// As in a terminal whose files macOS labels.
+    #[test]
+    fn a_shell_whose_inputs_can_not_be_verified_gets_new_ones() -> eyre::Result<()> {
+        let root = root();
+        let mut calls = Vec::new();
+        let mut open = || {
+            calls.clear();
+            let found = acquire(root.path(), "a", |inputs, how| {
+                let empty = inputs.read_dir()?.next().is_none();
+                calls.push((how, empty));
+                match how {
+                    Fill::Reusable => Err(io::Error::from(io::ErrorKind::Unsupported).into()),
+                    Fill::Unverified => Ok(fs::write(inputs.join("closure"), "a")?),
+                }
+            });
+            found.map(|(hold, ())| (hold, calls.clone()))
+        };
+        let new = [(Fill::Reusable, true), (Fill::Unverified, true)];
+        let (first, calls) = open()?;
+        assert_eq!(calls, new);
+        // One in use stays as it is.
+        let (second, calls) = open()?;
+        assert_eq!(calls[0], (Fill::Reusable, false));
+        assert_eq!(calls[1..], new);
+        assert_ne!(first.inputs(), second.inputs());
+        assert!(first.inputs().join("closure").is_file());
+        // An idle one is filled again.
+        let idle = second.inputs().to_owned();
+        drop(second);
+        let (third, calls) = open()?;
+        assert_eq!(calls[calls.len() - 2..], new);
+        assert_eq!(third.inputs(), idle);
+        // Any other error still counts.
+        drop((first, third));
+        let failed = acquire(root.path(), "b", |_, _| -> Result<(), _> {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
+        });
+        assert!(failed.is_err());
         Ok(())
     }
 
@@ -531,7 +602,7 @@ mod tests {
     #[test]
     fn an_interrupted_fill_is_never_used() -> eyre::Result<()> {
         let root = root();
-        let failed = acquire(root.path(), "a", |inputs: &Path| {
+        let failed = acquire(root.path(), "a", |inputs: &Path, _| {
             fs::write(inputs.join("partial"), "")?;
             Err::<(), _>(BuildError::Invalid("stopped".into()))
         });
