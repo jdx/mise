@@ -3225,10 +3225,6 @@ targets = ["wasm32-wasip1", " wasm32-wasip1 "]
         assert_eq!(runtime.bin_dir, homes.cargo_bindir());
     }
 
-    /// Without an override, rustup resolves (and runs) the toolchain of the
-    /// working directory's rust-toolchain.toml, which a project nobody trusted
-    /// can name.
-    #[cfg(unix)]
     #[test]
     fn a_program_of_the_size_of_rustup_is_not_its_proxy() {
         let dir = tempfile::tempdir().unwrap();
@@ -3247,6 +3243,10 @@ targets = ["wasm32-wasip1", " wasm32-wasip1 "]
         assert!(!is_rustup_proxy(&standalone, &rustup));
     }
 
+    /// Without an override, rustup resolves (and runs) the toolchain of the
+    /// working directory's rust-toolchain.toml, which a project nobody trusted
+    /// can name.
+    #[cfg(unix)]
     #[test]
     fn rustup_proxy_probe_never_uses_the_directory_toolchain() {
         let root = tempfile::tempdir().unwrap();
