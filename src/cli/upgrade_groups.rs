@@ -247,7 +247,7 @@ struct Claims {
 struct Universe {
     tools: Vec<String>,
     providers: BTreeMap<String, Option<BTreeSet<String>>>,
-    /// The docker images a group sees past its `exclude_paths`, by those
+    /// The packages a group sees past its `exclude_paths`, by those
     /// paths: a file one group skips is read only for the groups that do not.
     excluding: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
     /// The cargo requirements a bump can raise, and the packages a `plan`
@@ -255,7 +255,7 @@ struct Universe {
     /// it leaves the others to a group that refreshes them.
     bumpable: BTreeMap<String, BTreeSet<String>>,
     /// Providers whose names could not be listed, with why, by the
-    /// `exclude_paths` of the listing for docker. The groups that name one
+    /// `exclude_paths` of the listing if it reads them. The groups that name one
     /// fail, and the others still run.
     failed: BTreeMap<(String, Vec<String>), String>,
     /// Providers whose names for a group with `bump` could not be listed,
@@ -269,13 +269,14 @@ struct Universe {
 }
 
 impl Universe {
-    /// The key of a listing of `provider`'s names: only docker reads
-    /// `exclude_paths`.
+    /// The key of a listing of `provider`'s names, which only some providers
+    /// read `exclude_paths` for.
     fn key(provider: &str, exclude_paths: &[String]) -> (String, Vec<String>) {
-        match provider {
-            "docker" => (provider.to_string(), exclude_paths.to_vec()),
-            _ => (provider.to_string(), vec![]),
-        }
+        let paths = match deps_upgrade::group::excludes_paths(provider) {
+            true => exclude_paths.to_vec(),
+            false => vec![],
+        };
+        (provider.to_string(), paths)
     }
 
     /// Why `provider`'s names could not be listed for a group with
@@ -1211,7 +1212,7 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
             universe.providers.insert(provider.to_string(), None);
             continue;
         }
-        if provider == "docker" {
+        if deps_upgrade::group::excludes_paths(provider) {
             // Each `exclude_paths` gets a listing of its own, so a file a
             // group skips is not read for it.
             for paths in uses.iter().map(|group| &group.exclude_paths).unique() {
