@@ -223,6 +223,7 @@ tools = ["*"]
 cargo = ["*"]
 source_urls = ["https://example.test/*"]
 docker = ["*"]
+git-submodule = ["*"]
 exclude_paths = ["vendor"]
 exclude_packages = ["postgres"]
 minimum_release_age = "0s"

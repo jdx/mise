@@ -7939,7 +7939,12 @@
           "$ref": "#/$defs/deps_provider"
         },
         "git-submodule": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "cargo": {
           "type": "object",
@@ -13758,7 +13763,7 @@
           "description": "the groups, each opening its own pull request on the branch named after it",
           "additionalProperties": {
             "type": "object",
-            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
+            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, git-submodule, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
             "properties": {
               "enabled": {
                 "type": "boolean",
@@ -13814,7 +13819,7 @@
               },
               "age_exclude": {
                 "type": "array",
-                "description": "packages exempt from minimum_release_age: crates, GitHub Actions repositories or Docker images",
+                "description": "packages exempt from minimum_release_age: crates, GitHub Actions repositories, Docker images or git submodules",
                 "items": {
                   "type": "string"
                 }
@@ -13828,7 +13833,7 @@
               },
               "exclude_packages": {
                 "type": "array",
-                "description": "GitHub Actions and Docker images this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, or image:tag); they do not go to a later group, and an excluded action is left alone by every group in the same directory",
+                "description": "GitHub Actions, Docker images and git submodules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, or submodule); they do not go to a later group, and an excluded action is left alone by every group in the same directory",
                 "items": {
                   "type": "string"
                 }

@@ -39,6 +39,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "uv",
     "github-actions",
     "docker",
+    "git-submodule",
 ];
 
 /// Refresh the project's dependencies in a temporary copy of the listed files.
