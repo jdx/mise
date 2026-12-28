@@ -113,9 +113,13 @@ const OPTIONAL_CONNECT: Duration = Duration::from_secs(3);
 const OPTIONAL_READ: Duration = Duration::from_secs(10);
 
 fn optional_client() -> Result<reqwest::Client> {
+    optional_client_within(OPTIONAL_CONNECT)
+}
+
+fn optional_client_within(connect: Duration) -> Result<reqwest::Client> {
     Ok(mise_tls::build_client(|| {
         client_builder()
-            .connect_timeout(OPTIONAL_CONNECT.min(Settings::get().http_timeout()))
+            .connect_timeout(connect.min(Settings::get().http_timeout()))
             .read_timeout(OPTIONAL_READ)
             .dns_resolver(Arc::new(DetachedResolver))
     })?)
@@ -532,10 +536,13 @@ pub(super) mod tests {
         // It never answers, so the connection is never complete.
         let server = std::net::TcpListener::bind("127.0.0.1:0")?;
         let origin = format!("https://{}", server.local_addr()?);
-        let fetch = transport_with(&origin, optional_client);
+        let fetch = transport_with(&origin, || {
+            optional_client_within(Duration::from_millis(100))
+        });
         let started = std::time::Instant::now();
         assert!(tokio::task::block_in_place(|| fetch("nar/example").is_err()));
-        assert!(started.elapsed() < OPTIONAL_CONNECT + Duration::from_secs(2));
+        // Without retries and without the usual timeout.
+        assert!(started.elapsed() < Duration::from_secs(5));
         Ok(())
     }
 

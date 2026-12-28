@@ -1086,14 +1086,19 @@ pub const MACOS_CERTIFICATES: &str = "/private/etc/ssl/cert.pem";
 /// Its value once a `nix:` tool is installed there: the certificates of nixpkgs, which are
 /// newer. Always this path, so that a running shell finds the list that replaces it.
 pub static NIX_CERTIFICATES: Lazy<PathBuf> =
-    Lazy::new(|| MISE_DATA_DIR.join("nix-certificates.pem"));
+    Lazy::new(|| MISE_DATA_DIR.join(NIX_CERTIFICATES_NAME));
+const NIX_CERTIFICATES_NAME: &str = "nix-certificates.pem";
 /// With one of these, the user or the project chose certificates. OpenSSL uses
 /// [NIX_SSL_CERT_FILE] before the first and in addition to the second.
 pub const CERTIFICATES_CHOSEN_BY: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
 
-/// Whether [NIX_SSL_CERT_FILE] with this value comes from mise or jdix.
+/// Whether [NIX_SSL_CERT_FILE] with this value comes from mise or jdix. A mise around this one
+/// can have another data directory, so the name of the file decides.
 pub fn is_own_certificates(value: &OsStr) -> bool {
-    value == MACOS_CERTIFICATES || value == NIX_CERTIFICATES.as_os_str()
+    value == MACOS_CERTIFICATES
+        || Path::new(value)
+            .file_name()
+            .is_some_and(|name| name == NIX_CERTIFICATES_NAME)
 }
 
 /// Whether mise's own certificates would win over chosen ones in the environment `get`.
@@ -2936,7 +2941,12 @@ mod tests {
                     .map(|(_, value)| OsString::from(value))
             })
         };
-        for file in [MACOS_CERTIFICATES, NIX_CERTIFICATES.to_str().unwrap()] {
+        for file in [
+            MACOS_CERTIFICATES,
+            NIX_CERTIFICATES.to_str().unwrap(),
+            // Of a mise with another data directory.
+            "/other/nix-certificates.pem",
+        ] {
             let ours = (NIX_SSL_CERT_FILE, file);
             assert!(!overrules(&[ours]));
             assert!(overrules(&[ours, ("SSL_CERT_FILE", "/own.pem")]));

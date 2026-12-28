@@ -50,27 +50,28 @@ pub fn update() {
     if !certificates::only_system_file() {
         return;
     }
-    ONCE.call_once(|| {
-        let updated = crate::file::run_blocking(|| {
-            update_at(
+    // Around the wait too: other installs that wait must not keep the threads of the download.
+    crate::file::run_blocking(|| {
+        ONCE.call_once(|| {
+            let updated = update_at(
                 &NIX_CERTIFICATES,
                 &PIN,
                 &Client::default(),
                 Settings::get().offline(),
                 super::install::optional_transport(),
-            )
-        });
-        if let Err(error) = updated {
-            let instead = if NIX_CERTIFICATES.is_file() {
-                "the ones it got earlier".into()
-            } else {
-                format!("those of macOS in {SYSTEM}, which are older")
-            };
-            warn!(
-                "cannot get the certificate authorities of nixpkgs, so programs from nixpkgs use \
-                 {instead}. `mise install` tries again: {error:#}"
             );
-        }
+            if let Err(error) = updated {
+                let instead = if NIX_CERTIFICATES.is_file() {
+                    "the ones it got earlier".into()
+                } else {
+                    format!("those of macOS in {SYSTEM}, which are older")
+                };
+                warn!(
+                    "cannot get the certificate authorities of nixpkgs, so programs from nixpkgs use \
+                     {instead}. `mise install` tries again: {error:#}"
+                );
+            }
+        });
     });
 }
 

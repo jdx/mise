@@ -148,7 +148,7 @@ pub async fn prepare_layer(
     let started = std::time::SystemTime::now();
     let build_local = request.downloads;
     let approvals = GoApprovals::default();
-    let (layer, fetched) = evaluate_with_trees(
+    evaluate_with_trees(
         config,
         request,
         Target::DevShell,
@@ -192,6 +192,10 @@ pub async fn prepare_layer(
                     fetched.store(true, Ordering::Relaxed);
                     signed(key)
                 })?;
+            // Now, since a retry after a later failure fetches nothing any more.
+            if fetched.into_inner() {
+                certificates::update();
+            }
             let (hold, env) = slots::acquire(root.path(), &closure.drv_path, |inputs, fill| {
                 capture(&plan, root.path(), inputs, fill)
             })
@@ -245,7 +249,7 @@ pub async fn prepare_layer(
                 .wrap_err("recording the flake development shell")?;
             }
             let position = prepared::position(&dir, &selected);
-            let layer = FlakeLayer {
+            Ok(FlakeLayer {
                 env: Arc::new(FlakeEnv {
                     root: dir.clone(),
                     shell: closure.drv_path.clone(),
@@ -260,15 +264,10 @@ pub async fn prepare_layer(
                 dir,
                 hold,
                 _root: root,
-            };
-            Ok((layer, fetched.into_inner()))
+            })
         },
     )
-    .await?;
-    if fetched {
-        certificates::update();
-    }
-    Ok(layer)
+    .await
 }
 
 #[cfg(target_os = "linux")]
