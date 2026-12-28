@@ -1832,7 +1832,7 @@ where
             lock_changes,
             direct,
         };
-        notes.replace(Some(Box::pin(notes::prepare(commit, updates)).await));
+        notes.replace(Some(Box::pin(notes::prepare(repo, commit, updates)).await));
     }
     Ok(Some(pull))
 }

@@ -500,13 +500,19 @@ async fn releases_for(
     Ok((releases, listed))
 }
 
-/// Where cargo says the crates in `changes` are developed. It reads the
-/// project's updated lockfile.
-async fn crate_urls(changes: &[LockChange]) -> Option<BTreeMap<String, BTreeSet<String>>> {
-    let is_crate = |change: &LockChange| change.source() == Some(Source::CratesIo);
-    if !changes.iter().any(is_crate) {
-        return None;
-    }
+/// Whether a crate can be among the updates that are looked up. `items` can
+/// have some that are still to be left out, which do not count.
+fn needs_cargo(items: &[Item]) -> bool {
+    items
+        .iter()
+        .filter(|item| !matches!(item.origin, Origin::Untold(_)))
+        .take(MAX_ITEMS)
+        .any(|item| item.origin == Origin::Registry(Source::CratesIo))
+}
+
+/// Where cargo says the project's crates are developed. It reads the updated
+/// lockfile.
+async fn crate_urls() -> Option<BTreeMap<String, BTreeSet<String>>> {
     let urls = deps_upgrade::group::source_urls("cargo");
     match tokio::time::timeout(PATIENCE, urls).await {
         Ok(Ok(urls)) => return urls,
@@ -875,8 +881,18 @@ pub(super) struct Pending {
 /// Prepares the notes for the pull request at `head`. The rest waits for
 /// others, or runs what the project's `[env]` does, so it can come once the
 /// checkout is as it was.
-pub(super) async fn prepare(head: String, updates: Updates) -> Pending {
-    let cargo = crate_urls(&updates.lock_changes).await;
+pub(super) async fn prepare(own: &GithubRepo, head: String, updates: Updates) -> Pending {
+    let Updates {
+        tools,
+        changes,
+        lock_changes,
+        direct,
+    } = &updates;
+    let items = items(own, tools, changes, lock_changes, direct, &Named::new());
+    let cargo = match needs_cargo(&items) {
+        true => crate_urls().await,
+        false => None,
+    };
     Pending {
         head,
         updates,
@@ -1369,6 +1385,27 @@ mod tests {
         let found = items(&own, &[], &[], &go, &direct, &known.collect());
         let names = found.iter().map(|item| item.name.as_str()).collect_vec();
         assert_eq!(names, ["github.com/o/y"]);
+    }
+
+    #[test]
+    fn cargo_is_asked_only_for_crates_that_are_looked_up() {
+        let item = |origin: Origin| Item {
+            name: "a".into(),
+            from: strings(&["1.0"]),
+            to: strings(&["2.0"]),
+            origin,
+        };
+        let gem = || item(Origin::Registry(Source::RubyGems));
+        let untold = || item(Origin::Untold(Source::Npm));
+        let with_crate = |mut items: Vec<Item>| {
+            items.push(item(Origin::Registry(Source::CratesIo)));
+            needs_cargo(&items)
+        };
+        assert!(!needs_cargo(&[gem()]));
+        assert!(with_crate(vec![gem(); MAX_ITEMS - 1]));
+        assert!(!with_crate(vec![gem(); MAX_ITEMS]));
+        // These may be left out, which makes room for the crate.
+        assert!(with_crate(vec![untold(); MAX_ITEMS]));
     }
 
     #[tokio::test]
