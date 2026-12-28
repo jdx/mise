@@ -206,7 +206,7 @@ assert_empty "mise deps upgrade terraform --bump"
 # A constraint of a module that is elsewhere is in the lock alone, and holds.
 reset
 sed -i.bak 's/constraints = "/constraints = "< 5.3.0, /' deploy/.terraform.lock.hcl
-rm deploy/*.bak
+rm deploy/.terraform.lock.hcl.bak
 assert "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
 
 # When every module is in the project, it is what a file said earlier.
@@ -231,7 +231,7 @@ assert_not_contains "cat $REQUESTS" "/terraform/v1/providers"
 # A hash that is of no package is not replaced by a guess.
 reset
 sed -i.bak 's/"h1:.*"/"h1:AAAA"/' deploy/.terraform.lock.hcl
-rm deploy/*.bak
+rm deploy/.terraform.lock.hcl.bak
 assert_fail_contains "mise deps upgrade terraform" "terraform providers lock"
 assert_contains "cat deploy/.terraform.lock.hcl" "5.1.0"
 assert_fail_contains "mise deps upgrade terraform --package hashicorp/aws" "has a version of hashicorp/aws"
