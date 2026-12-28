@@ -17,16 +17,18 @@ Describe 'node' {
             # track only this project's.
             $env:MISE_STATE_DIR = Join-Path $TestDrive 'exclude-bins-state'
             $env:MISE_WINDOWS_SHIM_MODE = 'exe'
-            "[tools]`nnode = `"22.0.0`"" | Set-Content $config
-            mise trust $config | Out-Null
-            mise install | Out-Null
-            mise reshim --force | Out-Null
-            Test-Path (Join-Path $shims 'nodevars.exe') -PathType Leaf | Should -BeTrue
+            foreach ($name in 'nodevars', 'nodevars.bat') {
+                "[tools]`nnode = `"22.0.0`"" | Set-Content $config
+                mise trust $config | Out-Null
+                mise install | Out-Null
+                mise reshim --force | Out-Null
+                Test-Path (Join-Path $shims 'nodevars.exe') -PathType Leaf | Should -BeTrue
 
-            "[tools]`nnode = { version = `"22.0.0`", exclude_bins = [`"nodevars`"] }" | Set-Content $config
-            mise reshim | Out-Null
-            Test-Path (Join-Path $shims 'nodevars.exe') -PathType Leaf | Should -BeFalse
-            Test-Path (Join-Path $shims 'node.exe') -PathType Leaf | Should -BeTrue
+                "[tools]`nnode = { version = `"22.0.0`", exclude_bins = [`"$name`"] }" | Set-Content $config
+                mise reshim | Out-Null
+                Test-Path (Join-Path $shims 'nodevars.exe') -PathType Leaf | Should -BeFalse
+                Test-Path (Join-Path $shims 'node.exe') -PathType Leaf | Should -BeTrue
+            }
         }
         finally {
             Pop-Location

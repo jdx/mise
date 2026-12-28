@@ -326,28 +326,7 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
                 .any(|(_, request)| !request.options().exclude_bins().is_empty())
             {
                 let config = Config::get().await?;
-                let system = dirs::system_shims();
-                let scope = if file::storage_paths_eq(&dirs::shims(), &system) {
-                    ShimScope::Both
-                } else if shims_dir == system {
-                    ShimScope::System
-                } else {
-                    ShimScope::User
-                };
-                match Box::pin(ConfiguredTools::load(&config, &shims_dir, &mise_bin, scope)).await {
-                    Ok(configured) => configured.excluded,
-                    // The lazy tools need their shims all the same, so go by the configs
-                    // that are loaded.
-                    Err(err) => {
-                        debug!("reading exclude_bins of other configs: {err:#}");
-                        let none = TrackedConfigFiles {
-                            files: Default::default(),
-                            unread: Default::default(),
-                        };
-                        ConfiguredTools::from_files(&config, none, &shims_dir, &mise_bin, scope)?
-                            .excluded
-                    }
-                }
+                lazy_exclusions(&config, &shims_dir, &mise_bin).await?
             } else {
                 ExcludedToolBins::default()
             };
@@ -384,6 +363,34 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
         Err(err)
     } else {
         Ok(())
+    }
+}
+
+/// What the configs exclude from the bootstrap shims in `shims_dir`.
+async fn lazy_exclusions(
+    config: &Arc<Config>,
+    shims_dir: &Path,
+    mise_bin: &Path,
+) -> Result<ExcludedToolBins> {
+    let system = dirs::system_shims();
+    let scope = if file::storage_paths_eq(&dirs::shims(), &system) {
+        ShimScope::Both
+    } else if shims_dir == system {
+        ShimScope::System
+    } else {
+        ShimScope::User
+    };
+    match Box::pin(ConfiguredTools::load(config, shims_dir, mise_bin, scope)).await {
+        Ok(configured) => Ok(configured.excluded),
+        // The lazy tools need their shims all the same, so go by the configs that are loaded.
+        Err(err) => {
+            debug!("reading exclude_bins of other configs: {err:#}");
+            let none = TrackedConfigFiles {
+                files: Default::default(),
+                unread: Default::default(),
+            };
+            Ok(ConfiguredTools::from_files(config, none, shims_dir, mise_bin, scope)?.excluded)
+        }
     }
 }
 
@@ -2354,6 +2361,18 @@ impl ExcludedToolBins {
             .collect()
     }
 
+    /// The shims of an installed tool that provides `bins`. The option can name a command in
+    /// full: the shim of `nodevars.bat` is `nodevars.exe`.
+    fn installed_shims(&self, ba: &BackendArg, bins: &[String], mise_bin: &Path) -> Vec<String> {
+        bins.iter()
+            .flat_map(|bin| {
+                platform_shim_names(mise_bin, bin)
+                    .into_iter()
+                    .filter(move |name| !self.contains(ba, &[bin.as_str(), name.as_str()]))
+            })
+            .collect()
+    }
+
     /// Let no option exclude a name that `shims_dir` already has a shim for.
     fn keep_existing(&mut self, shims_dir: &Path, mise_bin: &Path) -> Result<()> {
         if !shims_dir.is_dir() {
@@ -2477,7 +2496,6 @@ async fn get_desired_shims(
     scope: ShimScope,
     strict_lazy_bins: bool,
 ) -> Result<HashSet<String>> {
-    let _mise_bin = mise_bin; // used on Windows only
     let mut shims = HashSet::new();
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     // `enable_tools`, `disable_tools`, `enable_backends` and `disable_backends` narrow what
@@ -2504,9 +2522,9 @@ async fn get_desired_shims(
                 Vec::new()
             });
         shims.extend(
-            bins.into_iter()
-                .flat_map(|b| platform_shim_names(_mise_bin, &b))
-                .filter(|name| !configured.excluded.contains(tv.ba(), &[name.as_str()])),
+            configured
+                .excluded
+                .installed_shims(tv.ba(), &bins, mise_bin),
         );
     }
     // A `path:` version is an external directory, so it has no install directory for the
@@ -2601,9 +2619,9 @@ async fn get_desired_shims(
                 Vec::new()
             });
         shims.extend(
-            bins.into_iter()
-                .flat_map(|b| platform_shim_names(_mise_bin, &b))
-                .filter(|name| !configured.excluded.contains(tv.ba(), &[name.as_str()])),
+            configured
+                .excluded
+                .installed_shims(tv.ba(), &bins, mise_bin),
         );
     }
     for request in toolset.list_current_requests() {
@@ -2673,30 +2691,38 @@ fn shim_name_key(name: &str) -> String {
     }
 }
 
-/// Whether `shims.exclude` and the tool's own `exclude_bins` (`tool_excluded`) leave a
-/// bootstrap shim for at least one of a lazy tool's `bins`. Matched on the names the shims
-/// are written under, as `ensure_lazy_shims` does: on Windows those can differ from the
-/// command names.
-pub(crate) fn lazy_bins_keep_a_shim(bins: &[String], tool_excluded: &BTreeSet<String>) -> bool {
+/// Whether `shims.exclude` and the `exclude_bins` of every config leave a bootstrap shim for
+/// at least one of the `bins` of a lazy `request`, as [`ensure_lazy_shims`] decides it.
+pub(crate) async fn lazy_bins_keep_a_shim(
+    config: &Arc<Config>,
+    request: &ToolRequest,
+    bins: &[String],
+) -> Result<bool> {
     let excluded = &Settings::get().shims.exclude;
-    if excluded.is_empty() && tool_excluded.is_empty() {
-        return !bins.is_empty();
+    let excludes_bins = !request.options().exclude_bins().is_empty();
+    if excluded.is_empty() && !excludes_bins {
+        return Ok(!bins.is_empty());
     }
-    // Locating the mise binary walks PATH; only Windows reads it, for its shim mode.
-    let mise_bin = if cfg!(windows) {
+    // Locating the mise binary walks PATH. Windows reads it for its shim mode.
+    let mise_bin = if cfg!(windows) || excludes_bins {
         mise_bin_for_shims()
     } else {
         PathBuf::new()
     };
-    bins.iter().any(|bin| {
-        let bin_excluded = shim_name_excluded(tool_excluded, bin);
-        platform_shim_names(&mise_bin, bin).iter().any(|name| {
-            // Another config can keep a shim this tool's own entry excludes.
-            !shim_name_excluded(excluded, name)
-                && (!(bin_excluded || shim_name_excluded(tool_excluded, name))
-                    || shim_farm_dirs().iter().any(|dir| dir.join(name).exists()))
-        })
-    })
+    let tool_excluded = if excludes_bins {
+        let shims_dir = if shim_scope_contains_request(ShimScope::System, request) {
+            dirs::system_shims()
+        } else {
+            dirs::shims()
+        };
+        lazy_exclusions(config, &shims_dir, &mise_bin).await?
+    } else {
+        ExcludedToolBins::default()
+    };
+    Ok(tool_excluded
+        .lazy_shims(request, bins, &mise_bin)
+        .iter()
+        .any(|name| !shim_name_excluded(excluded, name)))
 }
 
 /// Whether a list of excluded command names covers this shim name.
@@ -3467,6 +3493,20 @@ mod tests {
         let bins = ["python3.12".to_string(), "pip".to_string()];
         let shims = ExcludedToolBins::default().lazy_shims(&request, &bins, Path::new("mise"));
         assert_eq!(shims, platform_shim_names(Path::new("mise"), "pip"));
+    }
+
+    #[test]
+    fn an_installed_command_is_excluded_by_its_full_name() {
+        // Windows writes its shim as `nodevars.exe`
+        let dummy = BackendArg::from("dummy");
+        let bins = ["nodevars.bat".to_string(), "node".to_string()];
+        let mut excluded = ExcludedToolBins::default();
+        excluded.add_entry(
+            dummy.installs_path(),
+            &BTreeSet::from(["nodevars.bat".to_string()]),
+        );
+        let shims = excluded.installed_shims(&dummy, &bins, Path::new("mise"));
+        assert_eq!(shims, platform_shim_names(Path::new("mise"), "node"));
     }
 
     #[cfg(windows)]

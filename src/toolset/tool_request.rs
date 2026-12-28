@@ -552,8 +552,16 @@ impl ToolRequest {
     /// Whether running one of this lazy request's commands installs it: the
     /// declaration provides commands, and `shims.exclude` and `exclude_bins` leave
     /// at least one of them a bootstrap shim.
-    pub fn installs_on_first_use(&self) -> bool {
-        matches!(self.lazy_bins(), Ok(Some(bins)) if crate::shims::lazy_bins_keep_a_shim(&bins, &self.options().exclude_bins()))
+    pub async fn installs_on_first_use(&self, config: &Arc<Config>) -> bool {
+        let Ok(Some(bins)) = self.lazy_bins() else {
+            return false;
+        };
+        crate::shims::lazy_bins_keep_a_shim(config, self, &bins)
+            .await
+            .unwrap_or_else(|err| {
+                debug!("checking the bootstrap shims of {self}: {err:#}");
+                false
+            })
     }
 
     /// Whether the registry options this request carries were supplied by a

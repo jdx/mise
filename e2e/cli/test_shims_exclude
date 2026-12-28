@@ -134,6 +134,7 @@ assert_succeed "test -f '$shim_dir/dummy'"
 assert_contains "mise -C lazyproject ls dummy" "(lazy)"
 # and so does the bootstrap that runs outside reshim
 rm "$shim_dir/dummy"
+assert_contains "mise -C lazyproject ls dummy" "(lazy)"
 mise -C lazyproject env >/dev/null
 assert_succeed "test -f '$shim_dir/dummy'"
 

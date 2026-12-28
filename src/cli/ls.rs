@@ -892,7 +892,7 @@ async fn resolve_version_status(
     } else if !p.is_version_installed(config, tv, true) {
         // A lazy declaration safe mode refuses, or with no command left to shim,
         // does not install on first use, so it is just missing.
-        if tv.request.installs_on_first_use() {
+        if tv.request.installs_on_first_use(config).await {
             VersionStatus::Lazy(tv.display_version().to_string())
         } else {
             VersionStatus::Missing(tv.display_version().to_string())
