@@ -232,7 +232,8 @@ fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
     const MARK: &str = "mise-line-";
     let mut versions = vec![];
     let lines = text.lines().map(|line| {
-        let uses = USE.captures(line);
+        // One that goes on in the next line is not all there.
+        let uses = USE.captures(line).filter(|uses| !uses[3].contains('\\'));
         let Some((at, version)) = uses.and_then(|uses| Some((uses.get(3)?, version(&uses)?)))
         else {
             return line.to_string();
