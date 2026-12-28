@@ -23,11 +23,6 @@ pub(crate) fn add_modified_file(file: PathBuf) {
     set.insert(file);
 }
 
-/// The files [`add_modified_file`] recorded that no hook has run for yet.
-pub(crate) fn modified_files() -> BTreeSet<PathBuf> {
-    MODIFIED_FILES.lock().unwrap().clone().unwrap_or_default()
-}
-
 /// Whether git rewrote every one of `files`: each was last modified no later
 /// than git last moved HEAD to another commit in `root`'s checkout. A checkout,
 /// pull or rebase updates the working tree and then logs the HEAD move, while

@@ -1288,8 +1288,6 @@ impl Cli {
     /// cannot settle returns false, and `run` then goes through `run_inner` as
     /// usual.
     pub(crate) fn exit_early_for_unchanged_hook_env(args: &[String]) -> bool {
-        // Before anything reads a setting: the `cd` one takes effect as settings load.
-        hook_env_module::replay::record_start_dir();
         if args.get(1).map(String::as_str) != Some("hook-env") || *crate::env::MISE_TOOL_STUB {
             return false;
         }

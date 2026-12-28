@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -82,20 +81,6 @@ fn decrypt_data(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
         .decrypt(&nonce, ciphertext)
         .map_err(|e| eyre::eyre!("decryption failed: {}", e))?;
     Ok(plaintext)
-}
-
-/// When the oldest environment this process loaded from the cache was made, in seconds since the
-/// epoch.
-static OLDEST_LOADED: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// `at`, or the time an environment loaded from the cache was made if that is earlier. What is
-/// made from a cached environment is as old as it is.
-pub(crate) fn made_at(at: SystemTime) -> SystemTime {
-    let cached = OLDEST_LOADED.load(Ordering::Relaxed);
-    if cached == u64::MAX {
-        return at;
-    }
-    at.min(SystemTime::UNIX_EPOCH + Duration::from_secs(cached))
 }
 
 fn validate_watch_files(watch_files: &[PathBuf], expected_mtimes: &[u64]) -> Result<()> {
@@ -320,7 +305,7 @@ impl CachedEnv {
             .as_secs();
         let ttl = Settings::get().env_cache_ttl().as_secs();
         let age = now.saturating_sub(cached.created_at);
-        if age >= ttl {
+        if age > ttl {
             debug!("env_cache: cache expired (age: {}s, ttl: {}s)", age, ttl);
             let _ = file::remove_file(&cache_file);
             return Ok(None);
@@ -338,7 +323,6 @@ impl CachedEnv {
             return Ok(None);
         }
 
-        OLDEST_LOADED.fetch_min(cached.created_at, Ordering::Relaxed);
         trace!("env_cache: loaded cache for key {}", cache_key);
         Ok(Some(cached))
     }
@@ -476,7 +460,7 @@ impl CachedNonToolEnv {
             .as_secs();
         let ttl = Settings::get().env_cache_ttl().as_secs();
         let age = now.saturating_sub(cached.created_at);
-        if age >= ttl {
+        if age > ttl {
             debug!("env_cache: cache expired (age: {}s, ttl: {}s)", age, ttl);
             let _ = file::remove_file(&cache_file);
             return Ok(None);
@@ -494,7 +478,6 @@ impl CachedNonToolEnv {
             return Ok(None);
         }
 
-        OLDEST_LOADED.fetch_min(cached.created_at, Ordering::Relaxed);
         trace!("env_cache: loaded non-tool env cache for key {}", cache_key);
         Ok(Some(cached))
     }

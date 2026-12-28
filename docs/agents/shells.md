@@ -133,17 +133,21 @@ parent project's.
   `[[watch_files]]`, which are for a shell you type in.
 - `--session-dir` keeps the result in that directory. A new shell knows nothing
   of the command before it, so without this every command loads the config and
-  resolves the tools again. With it, `hook-env` prints the kept result until a
-  config file, an installed tool, the directory or an environment variable
-  changes, or [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has
-  passed. mise knows the script that `_.source` names, but not the files that
-  script or an `exec()` command reads. If they change often, set `env_cache_ttl`
-  to a shorter time in that project, or to `"0s"` to load it for every command.
+  resolves the tools again. With it, `hook-env` prints the kept result until the
+  directory, an environment variable or something an activated shell's prompt
+  would notice changes, such as an edited config or a new tool. It is also
+  dropped once [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has
+  passed. Like that prompt, mise misses a file replaced by one with an older
+  modification time, and changes to the files that a `_.source` script or an
+  `exec()` command reads. If those change often, set `env_cache_ttl` to a shorter
+  time in that project, or to `"0s"` to load it for every command. Changes to
+  `SHLVL`, `OLDPWD`, `TRACEPARENT` and `TRACESTATE` do not count.
 
 The directory holds your `[env]` values in files only you can read. mise does
 not keep an environment that has decrypted values, values marked
 `redact = true`, or a plugin that asks to run each time, so those projects load
-in full for every command. So does one with a config you have not trusted. A
+in full for every command. So does one with a config you have not trusted, and
+every project in a shell that direnv has set up. A
 secret written in plain text or printed by `exec()` is kept unless you mark it
 with [`redact = true`](/environments/secrets/#redaction). If you mark one later,
 delete the directory, which for the plugin is the path in `$CLAUDE_ENV_FILE` with

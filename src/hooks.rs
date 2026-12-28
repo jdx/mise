@@ -319,7 +319,7 @@ async fn all_hooks(config: &Arc<Config>) -> &'static Vec<(PathBuf, Option<PathBu
         .get_or_init(async || {
             let mut hooks = config.hooks().await.cloned().unwrap_or_default();
             let cur_configs = config.config_files.keys().cloned().collect::<IndexSet<_>>();
-            let prev_configs = hook_env::previous_configs();
+            let prev_configs = &hook_env::PREV_SESSION.loaded_configs;
             let old_configs = prev_configs.difference(&cur_configs);
             for p in old_configs {
                 if let Ok(cf) = config_file::parse(p).await
@@ -575,7 +575,7 @@ pub async fn run_enter_hooks_for_newly_loaded_configs(
     let newly_loaded_roots = config
         .config_files
         .iter()
-        .filter(|(path, _)| !hook_env::previous_configs().contains(*path))
+        .filter(|(path, _)| !hook_env::PREV_SESSION.loaded_configs.contains(*path))
         .filter_map(|(_, cf)| cf.project_root())
         .filter(|root| cwd.starts_with(root))
         .collect::<IndexSet<_>>();

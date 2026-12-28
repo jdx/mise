@@ -71,9 +71,6 @@ impl HookEnv {
             // Aliases, completions and hooks are not part of what is kept.
             bail!("--session-dir requires --env-only");
         }
-        if !self.env_only {
-            hook_env::start_whole_shell_run();
-        }
         let shell = require_shell(
             self.shell,
             &format!("Name the shell: `mise hook-env --shell {EXAMPLE_SHELL}`."),
@@ -127,9 +124,7 @@ impl HookEnv {
         if self.force {
             // Activation forces its first run, which skips should_exit_early, but that
             // run is still the shell's entry into the current directory.
-            if !self.env_only {
-                hook_env::schedule_dir_change_hooks();
-            }
+            hook_env::schedule_dir_change_hooks();
         } else if hook_env::should_exit_early(slow_path_watch_files, self.reason) {
             trace!("should_exit_early true");
             return Ok(());
@@ -240,8 +235,7 @@ impl HookEnv {
 
         // Get shell aliases from config
         let new_aliases: indexmap::IndexMap<String, String> = if self.env_only {
-            // The session says which aliases the shell has, and this run sets none.
-            PREV_SESSION.aliases.clone()
+            Default::default()
         } else {
             config
                 .shell_aliases
@@ -289,9 +283,7 @@ impl HookEnv {
             Some(watch) => watch.show(&flake.notices, PREV_SESSION.flake.as_ref()),
             None => flake.notices.iter().map(String::as_str).collect(),
         };
-        if self.env_only {
-            session.leave_setup_pending();
-        }
+        session.env_only = self.env_only;
         session.flake = flake.watch;
         session.flake_moved = in_original_path(flake_paths);
         patches.push(EnvDiffOperation::Add(
