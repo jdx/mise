@@ -33,16 +33,6 @@ impl Tools {
                 remove.insert(key);
             }
         }
-        // They would have a tool that asks Git about the project look elsewhere.
-        remove.extend(
-            [
-                "GIT_DIR",
-                "GIT_WORK_TREE",
-                "GIT_INDEX_FILE",
-                "GIT_COMMON_DIR",
-            ]
-            .map(String::from),
-        );
         Ok(Self {
             env,
             remove,
@@ -76,6 +66,8 @@ impl Tools {
         for key in &self.remove {
             cmd.env_remove(key);
         }
+        // Git would work on the repository that mise was started for.
+        crate::git::sanitize_git_command(&mut cmd);
         Some(cmd)
     }
 }

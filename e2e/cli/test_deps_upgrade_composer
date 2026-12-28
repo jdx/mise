@@ -29,6 +29,8 @@ INDEX = {
     "symfony/test": {"0.1.0": (900, {}), "0.1.1": (50, {}), "0.2.0": (40, {})},
     "acme/test": {"0.1.0": (900, {}), "0.1.1": (50, {}), "0.2.0": (40, {})},
 }
+# Git would use the repository of the caller for those of the packages.
+assert not {"GIT_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"} & set(os.environ)
 args = [a for a in sys.argv[1:] if not re.match(r"--no-(interaction|ansi|plugins|scripts)$", a)]
 with open(os.environ["CALLS"], "a") as log:
     log.write(" ".join(sys.argv[1:]) + "\n")
@@ -299,7 +301,7 @@ git init -q
 git add .
 # Composer sees the token of the caller, but not when mise opens a pull request.
 export GITHUB_TOKEN=shown
-$upgrade --dry-run
+GIT_DIR="$PWD/.git" GIT_INDEX_FILE="$PWD/.git/index" GIT_OBJECT_DIRECTORY="$PWD/.git/objects" $upgrade --dry-run
 assert_contains "cat $CALLS.token" "shown"
 rm "$CALLS.token"
 mise upgrade --pr --dry-run --group composer
