@@ -764,10 +764,11 @@ impl RebaseRequest {
         }
         let mut comments = repo.rebase_comment(number, pull.user.as_ref()).await?.own;
         comments.retain(|comment| comment.body.as_deref().is_some_and(rebase_ticked));
-        // An older mise put the box in the description, where a workflow from
-        // then still looks.
+        // An older mise put the box in the description on GitHub, where a
+        // workflow from then still looks.
         remove_by!("2027.6.0", "upgrade-pr-rebase-box-in-description");
-        if comments.is_empty() && !rebase_ticked(&body) {
+        let in_body = repo.github().is_some() && rebase_ticked(&body);
+        if comments.is_empty() && !in_body {
             return Err(refuse("does not have its rebase box ticked"));
         }
         let (branch, base) = (pull.branch, pull.base);
@@ -813,7 +814,12 @@ impl RebaseRequest {
             // Every box found ticked, so that none is left to ask again.
             let mut unticked = Ok(());
             for comment in &self.comments {
-                unticked = unticked.and(self.repo.untick_comment(self.number, comment).await);
+                unticked = unticked.and(
+                    self.repo
+                        .untick_comment(self.number, comment)
+                        .await
+                        .map(drop),
+                );
             }
             let description = self.repo.untick_rebase(self.number, &self.body).await;
             unticked.and(description)
@@ -1798,15 +1804,22 @@ where
         // One request is good for one push. A box that stayed ticked after it
         // would let a later run replace commits made since.
         if repo.github().is_none() {
-            for comment in &boxes {
-                repo.untick_comment(number, comment)
+            let label = repo.label(number);
+            let ticked = |comment: &&Comment| comment.body.as_deref().is_some_and(rebase_ticked);
+            let mut asked = false;
+            for comment in boxes.iter().filter(ticked) {
+                asked = repo
+                    .untick_comment(number, comment)
                     .await
                     .wrap_err_with(|| {
-                        format!(
-                            "could not untick the rebase box of {}, so it was not rebased",
-                            repo.label(number)
-                        )
+                        format!("could not untick the rebase box of {label}, so it was not rebased")
                     })?;
+                if !asked {
+                    break;
+                }
+            }
+            if !asked {
+                bail!("the rebase box of {label} changed during the run, so it was not rebased");
             }
         }
     }
