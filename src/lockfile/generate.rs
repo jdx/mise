@@ -267,11 +267,12 @@ fn resolution_key(ba: &crate::args::BackendArg, tv: &ToolVersion, platform: &Pla
         platform.to_key(),
         tv.request.is_global_config_tool(),
         // Two lockfiles can have a `nix:` tool from different nixpkgs revisions. Which of them
-        // a platform is locked from also depends on the platforms that have an entry.
+        // a platform is locked from also depends on the platforms that have an entry. An entry
+        // with another URL is not usable, or in safe mode is written with that URL.
         (ba.backend_type() == BackendType::Nix).then(|| {
             tv.lock_platforms
                 .iter()
-                .map(|(platform, info)| (platform, &info.nix_record, &info.checksum))
+                .map(|(platform, info)| (platform, &info.nix_record, &info.checksum, &info.url))
                 .collect_vec()
         }),
     )
@@ -3111,6 +3112,35 @@ mod tests {
         tv.lock_platforms
             .insert("macos-arm64".into(), PlatformInfo::default());
         assert_ne!(missing, resolution_key(&ba, &tv, &platform));
+    }
+
+    #[test]
+    fn a_nix_result_is_not_shared_when_the_entries_differ_only_in_url() {
+        let ba = BackendArg::new("nix:sample".into(), Some("nix:sample".into()));
+        let request =
+            ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument).unwrap();
+        let mut tv = ToolVersion::new(request, "1.0".into());
+        let platform = Platform::parse("macos-arm64").unwrap();
+        let mut key = |url: Option<&str>| {
+            tv.lock_platforms.insert(
+                "macos-arm64".into(),
+                PlatformInfo {
+                    url: url.map(str::to_string),
+                    checksum: Some("sha256:same".into()),
+                    nix_record: Some("nixpkgs-v1-sha256:same".into()),
+                    ..Default::default()
+                },
+            );
+            resolution_key(&ba, &tv, &platform)
+        };
+        let keys = [
+            None,
+            Some("https://example.com/a"),
+            Some("https://example.com/b"),
+        ]
+        .map(&mut key);
+        assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 3);
+        assert_eq!(keys[1], key(Some("https://example.com/a")));
     }
 
     #[tokio::test]
