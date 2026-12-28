@@ -126,9 +126,8 @@ pub(super) struct DepsUpgrade {
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, the files docker, kubernetes, helm, github-actions and
-    /// terraform
-    /// edit, flake.lock, or the commits git-submodule records) to the
-    /// `mise/deps-<provider>` branch, or `mise/deps` without a provider
+    /// terraform edit, flake.lock, or the commits git-submodule records) to
+    /// the `mise/deps-<provider>` branch, or `mise/deps` without a provider
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
