@@ -55,6 +55,47 @@ Each alias has its own version request and
 [GitHub asset filter](/dev-tools/backends/github.html#matching), which helps
 with repositories that release several tools independently.
 
+## Describe an alias {#metadata}
+
+Write the alias as a table to say what the [registry](/registry.html) says about its own
+tools:
+
+```toml [mise.toml]
+[tool_alias.deploy]
+backend = "github:acme/deploy"
+description = "Deploys acme services"
+url = "https://wiki.acme.example/deploy"
+os = ["linux", "macos/arm64"]
+
+[tools]
+deploy = "latest"
+```
+
+| Key           | Meaning                                                                                          |
+| ------------- | ------------------------------------------------------------------------------------------------ |
+| `description` | What the tool is. `mise tool` and `mise search` show it.                                         |
+| `url`         | Its homepage or repository, shown in the same places.                                            |
+| `os`          | Where the tool is available: an OS, an `os/arch` pair, or a list. mise skips the tool elsewhere. |
+
+Each key also works without a `backend`, where it replaces what the registry says about the
+tool. For example, the registry lists `fish` for Linux and macOS only; this makes mise try it
+on Android too:
+
+```toml [mise.toml]
+[tool_alias.fish]
+os = ["linux", "macos", "android"]
+```
+
+The registry's own `os` list does not apply to an alias that names a backend, such as
+`fish = "aqua:fish-shell/fish-shell"`, because it describes the backends in the registry
+entry. An alias for another registry tool, such as `myfish = "fish"`, has the limit of that
+tool. To limit one project's use of a tool rather than the alias, set
+[`os` on the tool](/dev-tools/tool-options.html#os-specific-tools).
+
+When several configs define the same alias, the closest one wins key by key, except that a
+config that sets `backend` does not take `description`, `url` or `os` from the others: they
+describe the tool that the other backend installs.
+
 ## Version aliases {#aliased-versions}
 
 A version alias gives a name to a version request. This keeps a team's Node.js
@@ -106,7 +147,7 @@ mise tool-alias unset node project-lts
 
 ## Templates {#templates}
 
-Alias values support [templates](/templates.html). For example, read the
+Version alias values support [templates](/templates.html). For example, read the
 release series from an environment variable, with a default:
 
 ```toml [mise.toml]

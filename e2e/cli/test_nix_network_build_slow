@@ -99,5 +99,10 @@ assert "$(cat ../built)/bin/npm-app" "built"
 assert "mise nix dev -- npm-app" "built"
 # The result is reused offline.
 assert "MISE_OFFLINE=1 mise nix build" "$(cat ../built)"
+# And without a network: nothing listens at that proxy.
+no_network="env -u NO_PROXY -u no_proxy -u https_proxy HTTPS_PROXY=http://127.0.0.1:1"
+assert "$no_network mise nix build" "$(cat ../built)"
+assert "$no_network mise nix dev -- npm-app" "built"
+assert "$no_network mise x --flake -- npm-app" "built"
 # With everything saved and built, trust is still needed.
 refused_without_trust

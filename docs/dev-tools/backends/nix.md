@@ -102,6 +102,8 @@ When you resolve a `nix:` tool, mise checks two sources in order:
 
 Run `mise ls-remote nix:jq` to list the versions available on your platform.
 Requesting a version that is not available fails and names what is available.
+nixpkgs keeps older releases of some tools in packages of their own. The error names
+such a package if it has the version of the same program, for example `nix:nodejs_22` for `nix:nodejs@22`.
 Set `MISE_NIX_INDEX=nixpkgs` to bypass the hosted catalog and evaluate the
 embedded `nixpkgs` directly; in that mode mise cannot replay a lockfile entry
 recorded from the hosted catalog.
@@ -542,6 +544,14 @@ fail-closed against its signature and hash. After one successful online run,
 the same command works offline with `MISE_OFFLINE=1` (repeat any approval flags
 you used online). Offline mode reuses cached evaluations, signed receipts, and
 earlier local builds, but cannot plan new builds that have not run online yet.
+
+Without `MISE_OFFLINE`, mise asks `cache.nixos.org` whether it has a signed copy
+of a package before it uses your own build of it. If the cache can't be reached
+or can't answer now, `mise nix build` and `mise nix run` verify and use the
+finished build with a warning. They don't start a new build then. A refused
+request, a wrong signature or certificate, or a damaged file is still an error,
+and `--no-build` never uses your own builds.
+
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
 as other mise downloads and verify each download against its pinned hash.
 

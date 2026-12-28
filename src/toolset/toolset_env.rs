@@ -1126,7 +1126,9 @@ impl Toolset {
         .await?;
         if log::log_enabled!(log::Level::Trace) {
             trace!("{env_results:#?}");
-        } else if !env_results.is_empty() {
+        }
+        // A log file at trace must not take the short form away from a terminal at debug.
+        if env::term_log_level() < log::LevelFilter::Trace && !env_results.is_empty() {
             debug!("{env_results:?}");
         }
         Ok(env_results)

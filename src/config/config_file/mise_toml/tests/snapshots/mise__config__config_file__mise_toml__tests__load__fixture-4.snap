@@ -8,5 +8,10 @@ expression: cf.alias
         versions: {
             "my_custom_node": "18",
         },
+        metadata: AliasMetadata {
+            description: None,
+            url: None,
+            os: None,
+        },
     },
 }

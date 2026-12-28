@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::config::{Alias, AliasMetadata};
 use crate::plugins::PluginType;
 use crate::toolset::ToolRequest;
 
@@ -18,8 +19,8 @@ use crate::toolset::ToolRequest;
 #[derive(Clone)]
 pub struct ProjectTools {
     root: PathBuf,
-    /// The backend of each `[tool_alias]`.
-    aliases: HashMap<String, String>,
+    /// Its `[tool_alias]`.
+    aliases: HashMap<String, Alias>,
     /// `[plugins]`, keyed as written.
     plugins: HashMap<String, String>,
     locked_backend: LockedBackend,
@@ -57,7 +58,7 @@ impl Drop for Restore {
 impl ProjectTools {
     pub(crate) fn new(
         root: PathBuf,
-        aliases: HashMap<String, String>,
+        aliases: HashMap<String, Alias>,
         plugins: HashMap<String, String>,
         locked_backend: LockedBackend,
     ) -> Self {
@@ -93,8 +94,14 @@ impl ProjectTools {
         (self.plugins.iter()).map(|(name, url)| (name.as_str(), url.as_str()))
     }
 
+    /// The backend that `[tool_alias]` gives `short`.
     pub(super) fn alias(&self, short: &str) -> Option<&str> {
-        self.aliases.get(short).map(String::as_str)
+        self.aliases.get(short)?.backend.as_deref()
+    }
+
+    /// What `[tool_alias]` says about `short`, besides its backend and versions.
+    pub(super) fn alias_metadata(&self, short: &str) -> Option<&AliasMetadata> {
+        self.aliases.get(short).map(|alias| &alias.metadata)
     }
 
     /// The backend that this project's lockfiles keep `short` on.
