@@ -2388,6 +2388,8 @@ pub fn print_diffs(config: &Config, requests: &[EditRequest]) -> Result<()> {
                 req.path.display_user(),
                 req.describe_op()
             ));
+        let current = config.redact(&current);
+        let output = config.redact(&output);
         let patch = opts.create_patch(&current, &output);
         miseprint!("{}", diffy::PatchFormatter::new().fmt_patch(&patch))?;
     }

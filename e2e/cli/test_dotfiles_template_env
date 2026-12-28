@@ -64,10 +64,25 @@ rm mise.local.toml
 
 # a redacted value is written, and hidden in the diff
 echo 'token: {{ env.TOKEN }}' >out.tera
-assert_contains "mise dot diff ~/out" "token: [redacted]"
-assert_not_contains "mise dot diff ~/out" "hunter2"
+cat >mise.local.toml <<'TOML'
+[dotfiles]
+"~/secret-rc/block" = { block = "export TOKEN={{ env.TOKEN }}", template = "tera" }
+"~/secret.toml/seed" = { source = "secret.tera", template = "tera", merge = true }
+TOML
+echo 'merged = "{{ env.TOKEN }}"' >secret.tera
+assert_contains "mise dot diff" "token: [redacted]"
+assert_contains "mise dot diff" "export TOKEN=[redacted]"
+assert_contains "mise dot diff" 'merged = "[redacted]"'
+assert_not_contains "mise dot diff 2>&1" "hunter2"
 assert_succeed "mise dot apply --yes"
 assert "cat ~/out" "token: hunter2hunter2"
+assert_contains "cat ~/secret-rc" "export TOKEN=hunter2hunter2"
+assert "cat ~/secret.toml" 'merged = "hunter2hunter2"'
+# the value a target already holds is hidden too
+echo 'merged = "other"' >secret.tera
+assert_contains "mise dot diff" 'merged = "other"'
+assert_not_contains "mise dot diff 2>&1" "hunter2"
+rm mise.local.toml
 
 # safe mode ignores a project's [env], also in the operator's own dotfiles
 mkdir -p "$MISE_CONFIG_DIR"
