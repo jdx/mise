@@ -115,7 +115,10 @@ impl Settings {
                 Some("true") => "blocked".into(),
                 _ => url,
             };
-            let of = value(mirror, "mirrorOf").unwrap_or_default();
+            // One that mise cannot read can be for any.
+            let named = xml::children(mirror, "mirrorOf").next().is_some();
+            let of = value(mirror, "mirrorOf");
+            let of = of.unwrap_or_else(|| if named { "*".into() } else { String::new() });
             let of = of.split(',').map(|id| id.trim().to_string()).collect();
             settings.mirrors.push(Mirror { id, url, of });
         }
@@ -178,7 +181,7 @@ impl Settings {
     /// The settings of the user and those of the Maven installation, or the ones
     /// `.mvn/maven.config` names instead.
     pub(super) fn read(root: &Path, tools: &Tools) -> Result<Self> {
-        let config = config(root)?;
+        let config = config(root, tools.var("MAVEN_ARGS"))?;
         let user = match named(&config, ["-s", "--settings"]) {
             Some(path) => Some(root.join(path)),
             None => Some(crate::dirs::HOME.join(".m2/settings.xml")).filter(|p| p.is_file()),
@@ -257,20 +260,22 @@ fn installed(tools: &Tools) -> Option<PathBuf> {
 }
 
 /// The text of the maven.config for the project at `root`. Maven looks for its
-/// directory above a module too.
-fn config(root: &Path) -> Result<String> {
+/// directory above a module too. What is in `MAVEN_ARGS` comes first, and counts over
+/// it.
+fn config(root: &Path, first: Option<String>) -> Result<String> {
+    let first = first.unwrap_or_default();
     let mut above = root.ancestors();
     let top = above.find(|dir| dir.join(".mvn").is_dir());
     match std::fs::read_to_string(top.unwrap_or(root).join(".mvn/maven.config")) {
-        Ok(config) => Ok(config),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(config) => Ok(format!("{first}\n{config}")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(first),
         Err(err) => Err(err).wrap_err("reading .mvn/maven.config"),
     }
 }
 
 /// The properties that a maven.config sets, over what the project says.
 pub(super) fn given(root: &Path) -> Result<BTreeMap<String, String>> {
-    Ok(defined(&config(root)?))
+    Ok(defined(&config(root, std::env::var("MAVEN_ARGS").ok())?))
 }
 
 fn defined(config: &str) -> BTreeMap<String, String> {
@@ -285,7 +290,8 @@ fn defined(config: &str) -> BTreeMap<String, String> {
         if let Some(text) = text {
             // One without a value is `true`.
             let (name, value) = text.split_once('=').unwrap_or((text, "true"));
-            given.insert(name.trim().to_string(), value.trim().to_string());
+            let known = given.entry(name.trim().to_string());
+            known.or_insert_with(|| value.trim().to_string());
         }
     }
     given

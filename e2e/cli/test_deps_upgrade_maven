@@ -326,6 +326,11 @@ XML
 : >"$REQUESTS"
 assert "cd b && $upgrade --bump --dry-run --json | jq -r '.[].to'" "1.1"
 assert_not_contains "cat $REQUESTS" "/central/"
+# So does what MAVEN_ARGS says.
+rm .mvn/maven.config
+: >"$REQUESTS"
+assert "cd b && MAVEN_ARGS='-s $PWD/.mvn/settings.xml' $upgrade --bump --dry-run --json | jq -r '.[].to'" "1.1"
+assert_not_contains "cat $REQUESTS" "/central/"
 
 # Entities are not read.
 mkdir ../entity
