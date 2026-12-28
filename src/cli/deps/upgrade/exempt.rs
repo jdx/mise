@@ -27,11 +27,12 @@ struct Exemption {
     version: String,
     /// When the last file of that version was published.
     published: Timestamp,
-    /// Whether uv is told to take no other version. That can conflict with a
-    /// requirement, so only when it took one that is too young.
+    /// Whether uv is told to take no other version, or to leave the package alone
+    /// when uv.lock has this one. That can conflict with a requirement, so only
+    /// when it took one that is too young.
     pinned: bool,
-    /// Whether uv may be told that. Not when uv.lock has a young version too, which
-    /// a pin to the fix of another one would move back.
+    /// Whether uv may be told that. Not for a fix when uv.lock also has a version
+    /// without an advisory, which a pin would remove.
     can_pin: bool,
     /// Whether uv.lock has the version already.
     is_locked: bool,
@@ -58,13 +59,18 @@ impl ProjectLock {
             debug!("could not read {}: {err:#}", self.lockfile.display());
             Default::default()
         });
+        let locked = all_packages(&self.lockfile, &before).unwrap_or_default();
         for (name, fixes) in &self.fixes.releases {
+            let mut versions = locked.iter().filter(|(n, _)| n == name);
+            let can_pin = versions.all(|package| self.fixes.affected.contains(package));
             // The newest fix last, to be tried first.
             for version in fixes {
                 let version = version.to_string();
                 match pypi_release(name, &version).await {
                     Ok((first, _)) if first <= cutoff => {}
-                    Ok((_, published)) => add_fix(&mut exemptions, name, version, published),
+                    Ok((_, published)) => {
+                        add_fix(&mut exemptions, name, version, published, can_pin)
+                    }
                     Err(err) => warn!(
                         "{name} {version} fixes an advisory, but waits for the release age, as mise cannot tell when it was published: {err:#}"
                     ),
@@ -84,8 +90,10 @@ impl ProjectLock {
         mut exemptions: Exemptions,
         execute: impl Fn(&DepsCommand) -> Result<()>,
     ) -> Result<()> {
+        let locked = all_packages(&self.lockfile, before).unwrap_or_default();
+        let locked = locked.into_iter().map(|(name, _)| name).collect();
         loop {
-            let result = execute(&exempted(cmd, &exemptions));
+            let result = execute(&exempted(cmd, &exemptions, &locked));
             if exemptions.is_empty() {
                 return result;
             }
@@ -368,7 +376,13 @@ fn gem_update(cmd: &DepsCommand, name: &str, level: &str, days: i64) -> DepsComm
 
 /// Adds a fix of `name` to what to try before anything else. A young version of
 /// it that uv.lock has stays possible.
-fn add_fix(exemptions: &mut Exemptions, name: &str, version: String, published: Timestamp) {
+fn add_fix(
+    exemptions: &mut Exemptions,
+    name: &str,
+    version: String,
+    published: Timestamp,
+    can_pin: bool,
+) {
     let known = exemptions.entry(name.to_string()).or_default();
     // Fixes come after it.
     let kept = known.first().filter(|first| first.is_locked);
@@ -376,15 +390,34 @@ fn add_fix(exemptions: &mut Exemptions, name: &str, version: String, published: 
         version,
         published: kept.map_or(published, |kept| kept.published.max(published)),
         pinned: false,
-        can_pin: kept.is_none(),
+        can_pin,
         is_locked: false,
     };
     known.push(fix);
 }
 
-/// `cmd`, an update with uv, with `exemptions` from its cutoff.
-fn exempted(cmd: &DepsCommand, exemptions: &Exemptions) -> DepsCommand {
+/// `cmd`, an update with uv, with `exemptions` from its cutoff. The lockfile has
+/// the packages `locked`.
+fn exempted(cmd: &DepsCommand, exemptions: &Exemptions, locked: &BTreeSet<String>) -> DepsCommand {
     let mut cmd = cmd.clone();
+    let is_held = |name: &str| {
+        let current = exemptions.get(name).and_then(|e| e.last());
+        current.is_some_and(|e| e.pinned && e.is_locked)
+    };
+    // uv leaves a package alone when it is told which others to upgrade. A pin
+    // would remove other versions of it, for other platforms.
+    if exemptions.keys().any(|name| is_held(name)) {
+        let all = cmd.args.iter().any(|arg| arg == "--upgrade");
+        cmd.args.retain(|arg| {
+            let named = arg.strip_prefix("--upgrade-package=");
+            arg != "--upgrade" && !named.is_some_and(is_held)
+        });
+        if all {
+            let others = locked.iter().filter(|name| !is_held(name));
+            let others = others.map(|name| format!("--upgrade-package={name}"));
+            cmd.args.extend(others);
+        }
+    }
     let current = exemptions.iter();
     for (name, exemption) in current.filter_map(|(name, e)| Some((name, e.last()?))) {
         let version = &exemption.version;
@@ -394,7 +427,7 @@ fn exempted(cmd: &DepsCommand, exemptions: &Exemptions) -> DepsCommand {
             .unwrap_or(exemption.published);
         cmd.args
             .push(format!("--exclude-newer-package={name}={until}"));
-        if exemption.pinned {
+        if exemption.pinned && !exemption.is_locked {
             cmd.args
                 .push(format!("--upgrade-package={name}=={version}"));
         }
@@ -520,7 +553,8 @@ mod tests {
         let execute = |cmd: &DepsCommand| {
             // Each starts from the same lockfile.
             assert_eq!(std::fs::read_to_string(&lock.lockfile)?, before);
-            let args = cmd.args[2..].join(" ");
+            let args = cmd.args[1..].join(" ").replace("--upgrade ", "");
+            let args = args.trim_end_matches("--upgrade").to_string();
             runs.borrow_mut().push(args.clone());
             Ok(std::fs::write(&lock.lockfile, resolve(&args)?)?)
         };
@@ -598,7 +632,7 @@ mod tests {
         let mut fixes = Exemptions::new();
         for (version, date) in [("1.0.1", "2026-01-11"), ("2.0.1", "2026-01-12")] {
             let published = exemption(version, date).published;
-            add_fix(&mut fixes, "a", version.into(), published);
+            add_fix(&mut fixes, "a", version.into(), published, true);
         }
         let runs = run(&lock, &before, fixes, |args| match args {
             args if args.contains("2.0.1") => bail!("no solution"),
@@ -613,10 +647,14 @@ mod tests {
     fn a_fix_does_not_move_a_young_locked_version_back() {
         let dir = tempfile::tempdir().unwrap();
         let lock = lock(dir.path(), &[("a", "1.0.1")]);
-        let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("a", "2.0.0", "2026-01-13")]);
+        let before = uv_lock(&[
+            ("a", "1.0.0", "2025-01-01"),
+            ("a", "2.0.0", "2026-01-13"),
+            ("b", "1.0.0", "2025-01-01"),
+        ]);
         let mut exemptions = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
         let published = exemption("1.0.1", "2026-01-12").published;
-        add_fix(&mut exemptions, "a", "1.0.1".into(), published);
+        add_fix(&mut exemptions, "a", "1.0.1".into(), published, false);
         let until = "--exclude-newer-package=a=2026-01-13T00:00:01Z";
         // Both fit before the later date.
         let both = uv_lock(&[("a", "1.0.1", "2026-01-12"), ("a", "2.0.0", "2026-01-13")]);
@@ -624,16 +662,16 @@ mod tests {
             run(&lock, &before, exemptions.clone(), |_| Ok(both.clone())),
             [until]
         );
-        // With another young release in the way, it does not pin the fix.
+        // With another young release in the way, it leaves the package alone.
         let runs = run(&lock, &before, exemptions, |args| {
-            match args.contains("==") {
+            match args.contains("--upgrade-package=b") {
                 true => Ok(before.clone()),
                 false => Ok(uv_lock(&[("a", "1.0.9", "2026-01-13")])),
             }
         });
         assert_eq!(
             runs,
-            [until, until, &format!("{until} --upgrade-package=a==2.0.0")]
+            [until, until, &format!("--upgrade-package=b {until}")]
         );
     }
 

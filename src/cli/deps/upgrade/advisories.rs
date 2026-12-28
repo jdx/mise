@@ -30,7 +30,9 @@ pub(super) struct Fixes {
     /// For npm, the locked versions of packages with an advisory that an older one
     /// cannot be better than, such as a fix that an earlier run took.
     kept: BTreeMap<String, BTreeSet<Release>>,
-    /// The versions with an advisory that an older one may not have.
+    /// The locked versions with an advisory.
+    pub affected: BTreeSet<(String, String)>,
+    /// The ones of those that an older version may be better than.
     pub worse: BTreeSet<(String, String)>,
 }
 
@@ -336,6 +338,10 @@ impl ProjectLock {
                             .all(|a| a.affects_all_until(package, &version))
                 })
         };
+        let affected = locked.iter().zip(&ids).filter(|(_, ids)| !ids.is_empty());
+        let affected = affected
+            .map(|((package, version), _)| (package.name.clone(), version.clone()))
+            .collect();
         let worse = locked.iter().zip(&ids);
         let worse = worse.filter(|((package, version), ids)| is_worse(package, version, ids));
         let worse: BTreeSet<_> = worse
@@ -365,6 +371,7 @@ impl ProjectLock {
         let mut candidates = candidates.collect_vec();
         let mut fixes = Fixes {
             kept,
+            affected,
             worse,
             ..Default::default()
         };
