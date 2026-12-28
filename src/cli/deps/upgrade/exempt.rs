@@ -60,8 +60,9 @@ impl ProjectLock {
             Default::default()
         });
         let locked = all_packages(&self.lockfile, &before).unwrap_or_default();
+        let public = public_packages(&self.lockfile, &before).unwrap_or_default();
         for (name, fixes) in &self.fixes.releases {
-            if !self.is_affected(&locked, name) {
+            if !self.is_affected(&public, name) {
                 continue;
             }
             // The newest fix last, to be tried first.
@@ -82,14 +83,14 @@ impl ProjectLock {
         self.run_uv(cmd, &before, cutoff, exemptions, execute)
     }
 
-    /// Whether what is `locked` still has a version of `name` with an advisory. What
-    /// ran since the lookup can have moved it, and then nothing needs the fix early.
-    fn is_affected(&self, locked: &BTreeSet<(String, String)>, name: &str) -> bool {
-        let of = |packages: &BTreeSet<(String, String)>| -> BTreeSet<_> {
-            let versions = packages.iter().filter(|(n, _)| n == name);
-            versions.filter_map(|(_, v)| self.release(v)).collect()
-        };
-        !of(locked).is_disjoint(&of(&self.fixes.affected))
+    /// Whether the `public` packages of the lockfile still have a version of `name`
+    /// with an advisory. What ran since the lookup can have moved it, and then nothing
+    /// needs the fix early.
+    fn is_affected(&self, public: &[(String, String, Source)], name: &str) -> bool {
+        let affected = self.fixes.affected.iter().filter(|(n, _)| n == name);
+        let affected: BTreeSet<_> = affected.filter_map(|(_, v)| self.release(v)).collect();
+        let mut locked = public.iter().filter(|(n, ..)| n == name);
+        locked.any(|(_, v, _)| self.release(v).is_some_and(|v| affected.contains(&v)))
     }
 
     /// Whether uv may be told to take no other version of `name` than `fix`, which
@@ -246,11 +247,11 @@ impl ProjectLock {
         };
         // Not the copy, which the update has moved already.
         let locked = std::fs::read_to_string(&self.lockfile)?;
-        let locked = all_packages(&self.lockfile, &locked)?;
+        let public = public_packages(&self.lockfile, &locked)?;
         for (name, fixes) in &self.fixes.releases {
             if self.limits.excludes(name)
                 || !(only.is_empty() || only.contains(name))
-                || !self.is_affected(&locked, name)
+                || !self.is_affected(&public, name)
             {
                 continue;
             }
@@ -725,11 +726,16 @@ mod tests {
         fixes.affected.insert(("a".into(), "1.0.0".into()));
         lock.fixes = fixes.into();
         let is_affected = |name: &str, version: &str| {
-            lock.is_affected(&[(name.to_string(), version.to_string())].into(), name)
+            let contents = uv_lock(&[(name, version, "2025-01-01")]);
+            lock.is_affected(&public_packages(&lock.lockfile, &contents).unwrap(), name)
         };
         assert!(is_affected("a", "1.0.0"));
         assert!(!is_affected("a", "1.0.1"));
         assert!(!is_affected("b", "1.0.0"));
+        // The same version from another index is not the one with the advisory.
+        let elsewhere = uv_lock(&[("a", "1.0.0", "2025-01-01")]).replace("pypi.org", "example.com");
+        let elsewhere = public_packages(&lock.lockfile, &elsewhere).unwrap();
+        assert!(!lock.is_affected(&elsewhere, "a"));
     }
 
     #[test]

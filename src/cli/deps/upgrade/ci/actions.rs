@@ -230,7 +230,10 @@ pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String
 fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
     /// A key whose value is the text in the lines below it, as in `run: |`.
     static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r##"^( *(?:- +)*)[\w"'.-]+ *:[ \t]+[|>][0-9+-]*[ \t]*(?:#.*)?$"##).unwrap()
+        Regex::new(
+            r##"^( *(?:- +)*)[\w"'.-]+ *:[ \t]+(?:[&!][^ \t]*[ \t]+)*[|>][0-9+-]*[ \t]*(?:#.*)?$"##,
+        )
+        .unwrap()
     });
     let file = yaml::from_str::<Option<yaml::Value>>(text)?.unwrap_or(yaml::Value::Null);
     let jobs = file.get("jobs").and_then(|jobs| jobs.as_mapping());
@@ -771,6 +774,8 @@ mod tests {
           uses: acme/scan/init@{commit} # v3.28.3
           EOF
         name: y
+      - run: &script !!str |
+          uses: acme/scan/init@{commit} # v3.28.3
       - uses: acme/last@v2
 "
         );
