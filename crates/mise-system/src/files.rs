@@ -3667,20 +3667,34 @@ fn check_rendered(req: &FileRequest, rendered: Option<&str>) -> Result<FileState
 }
 
 /// The permission bits apply must leave on a written target, when the entry
-/// promises any: an explicit `permissions`, or a template's source mode.
-/// Copies and inline content without `permissions` keep their historical
-/// behaviour and are not checked for permission drift.
+/// promises any: an explicit `permissions`, or the source's mode for a copy or
+/// a template. Inline content without `permissions` has no mode to match, so
+/// it is not checked for permission drift.
 #[cfg(unix)]
 fn desired_permissions(req: &FileRequest) -> Result<Option<u32>> {
     if req.permissions.is_some() {
         return Ok(req.permissions);
     }
-    if req.mode == FileMode::Template {
+    if matches!(req.mode, FileMode::Copy | FileMode::Template) {
         return Ok(Some(permission_bits(&req.source.metadata()?)));
     }
     if req.mode == FileMode::Fnox {
         return Ok(Some(FNOX_PERMISSIONS));
     }
+    Ok(None)
+}
+
+/// The permission bits of the copy at `target` and of its `source`, when they
+/// differ. Windows has no such bits, so nothing differs there.
+#[cfg(unix)]
+fn copy_mode_drift(source: &Path, target: &Path) -> Result<Option<(u32, u32)>> {
+    let current = permission_bits(&std::fs::symlink_metadata(target)?);
+    let desired = permission_bits(&source.metadata()?);
+    Ok((current != desired).then_some((current, desired)))
+}
+
+#[cfg(not(unix))]
+fn copy_mode_drift(_source: &Path, _target: &Path) -> Result<Option<(u32, u32)>> {
     Ok(None)
 }
 
@@ -4080,7 +4094,14 @@ fn check_copy_dir(req: &FileRequest) -> Result<FileState> {
         }
         // an unreadable target differs; `print_diff` reports it by name
         match check_content(&target, &file::read(&source)?) {
-            Ok(FileState::Applied) => {}
+            Ok(FileState::Applied) => {
+                if copy_mode_drift(&source, &target)?.is_some() {
+                    return Ok(FileState::Differs(format!(
+                        "permissions of {} differ",
+                        rel.display()
+                    )));
+                }
+            }
             Ok(_) => return Ok(FileState::Differs(format!("{} differs", rel.display()))),
             Err(err) if is_permission_denied(&err) => {
                 return Ok(FileState::Differs(format!(
@@ -9171,6 +9192,12 @@ fn print_dir_entry_diffs(config: &Config, req: &FileRequest) -> Result<()> {
                 _ => return Err(err.into()),
             }
         } else {
+            if let Some((current, desired)) = copy_mode_drift(&source, &target)? {
+                miseprintln!(
+                    "  permissions differ: {}: {current:04o} (current) -> {desired:04o} (desired)",
+                    target.display_user()
+                );
+            }
             match file::read(&target) {
                 Ok(current) if current != desired => {
                     print_file_diff(config, &target, Some(&source), &current, &desired)?
@@ -9899,6 +9926,16 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                         {
                             continue;
                         }
+                        // with the same content only the mode is set, which
+                        // also works on a target nobody may write to
+                        #[cfg(unix)]
+                        if check_copy(&source, &target).is_ok_and(|s| s == FileState::Applied)
+                            && let Some((_, desired)) = copy_mode_drift(&source, &target)?
+                        {
+                            chmod_no_follow(&target, desired)?;
+                            written.push(target);
+                            continue;
+                        }
                         overwrite_recorded(&source, &target, written)?;
                     } else {
                         match std::fs::symlink_metadata(&target) {
@@ -9941,10 +9978,10 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 move_aside_directory(&req.target, written)?;
                 replace_recorded(&req.target, written, || write_target(req, rendered))?;
                 save_copy_state(req);
-                // the copy took the source's permissions; an explicit
-                // `permissions` overrides them
+                // an explicit `permissions` overrides the source's, and macOS
+                // drops setuid and setgid bits when it clones the source
                 #[cfg(unix)]
-                if let Some(permissions) = req.permissions {
+                if let Some(permissions) = desired_permissions(req)? {
                     set_mode(&req.target, permissions)?;
                 }
             }
@@ -13491,6 +13528,57 @@ source = "oldrc""#,
                 .to_string();
             assert!(err.contains(expected), "{entry}: {err}");
         }
+    }
+
+    /// A copy takes its source's mode, so a source whose mode alone changed is
+    /// drift. In a directory copy only the mode is set: the target is not
+    /// rewritten, which a read-only one would refuse.
+    #[cfg(unix)]
+    #[test]
+    fn a_mode_only_change_of_a_copy_source_is_applied() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        };
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(source.join("bin"))?;
+        file::write(source.join("bin/hello"), "hi")?;
+        file::write(source.join("bin/other"), "other")?;
+        mode(&source.join("bin/hello"), 0o444)?;
+
+        let tree = link_req(&source, &dir.path().join("tree"), FileMode::Copy);
+        let single = link_req(
+            &source.join("bin/hello"),
+            &dir.path().join("single"),
+            FileMode::Copy,
+        );
+        for req in [&tree, &single] {
+            apply_one(req, None, &mut vec![])?;
+            assert_eq!(check_rendered(req, None)?, FileState::Applied);
+        }
+
+        mode(&source.join("bin/hello"), 0o755)?;
+        assert_eq!(
+            check_rendered(&tree, None)?,
+            FileState::Differs("permissions of bin/hello differ".into())
+        );
+        assert_eq!(
+            check_rendered(&single, None)?,
+            FileState::Differs("permissions differ".into())
+        );
+        let hello = tree.target.join("bin/hello");
+        let inode = std::fs::metadata(&hello)?.ino();
+        for (req, target) in [(&tree, &hello), (&single, &single.target)] {
+            let mut written = vec![];
+            apply_one(req, None, &mut written)?;
+            assert_eq!(&written, std::slice::from_ref(target));
+            assert_eq!(permission_bits(&std::fs::metadata(target)?), 0o755);
+            assert_eq!(file::read_to_string(target)?, "hi");
+            assert_eq!(check_rendered(req, None)?, FileState::Applied);
+        }
+        assert_eq!(std::fs::metadata(&hello)?.ino(), inode);
+        Ok(())
     }
 
     #[cfg(unix)]
