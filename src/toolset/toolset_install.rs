@@ -29,7 +29,7 @@ use crate::toolset::tool_source::ToolSource;
 use crate::toolset::tool_version::{ResolveOptions, ToolVersion};
 use crate::ui::install_progress::{InstallProgress, ToolProgress, install_progress};
 use crate::ui::multi_progress_report::MultiProgressReport;
-use crate::{backend, config, hooks, runtime_symlinks, shims};
+use crate::{backend, config, env, hooks, runtime_symlinks, shims};
 
 /// The options of `request` that can change where its commands are found, such as `bin_path`,
 /// `filter_bins` or a `platforms` table.
@@ -598,8 +598,9 @@ impl Toolset {
             }
         }
 
-        // Debug logging for successful installations
-        if log::log_enabled!(log::Level::Debug) {
+        // Debug logging for successful installations. This can run plugin scripts, so a log file
+        // at debug does not ask for it; only the terminal's level does.
+        if env::term_log_level() >= log::LevelFilter::Debug {
             for tv in installed.iter() {
                 let backend = tv.backend()?;
                 let bin_paths = backend
@@ -618,7 +619,8 @@ impl Toolset {
                     })
                     .unwrap_or_default();
                 if !env.is_empty() {
-                    debug!("[{tv}] exec_env: {env:?}");
+                    // Names only: a plugin's values can be secrets nobody registered.
+                    debug!("[{tv}] exec_env: {:?}", env.keys().collect_vec());
                 }
             }
         }

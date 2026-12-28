@@ -181,7 +181,9 @@ impl Config {
             );
             if log::log_enabled!(log::Level::Trace) {
                 trace!("{env_results:#?}");
-            } else if !env_results.is_empty() {
+            }
+            // A log file at trace must not take the short form away from a terminal at debug.
+            if env::term_log_level() < log::LevelFilter::Trace && !env_results.is_empty() {
                 debug!("{env_results:?}");
             }
             trace!("env_cache: using cached non-tool env results");
@@ -333,7 +335,9 @@ impl Config {
         }
         if log::log_enabled!(log::Level::Trace) {
             trace!("{env_results:#?}");
-        } else if !env_results.is_empty() {
+        }
+        // A log file at trace must not take the short form away from a terminal at debug.
+        if env::term_log_level() < log::LevelFilter::Trace && !env_results.is_empty() {
             debug!("{env_results:?}");
         }
         Ok(env_results)
@@ -385,7 +389,9 @@ pub(super) async fn load_vars(config: &Arc<Config>) -> Result<EnvResults> {
     time!("load_vars done");
     if log::log_enabled!(log::Level::Trace) {
         trace!("{vars_results:#?}");
-    } else if !vars_results.is_empty() {
+    }
+    // A log file at trace must not take the short form away from a terminal at debug.
+    if env::term_log_level() < log::LevelFilter::Trace && !vars_results.is_empty() {
         debug!("{vars_results:?}");
     }
     Ok(vars_results)

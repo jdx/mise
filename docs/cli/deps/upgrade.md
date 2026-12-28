@@ -11,8 +11,8 @@ description: "Refresh project dependencies using built-in or configured upgrade 
 
 Refresh project dependencies using built-in or configured upgrade providers
 
-Select docker explicitly to pin Docker Hub and GHCR images in
-Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
+Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
+Compose files and GitHub workflows. Add --bump for numeric Hub tags.
 Select github-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh-actions-lock.
 Select git-submodule explicitly to move submodules to newer commits of
@@ -45,7 +45,7 @@ make it unreadable by older clients such as npm 6.
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`--pr`** — Commit the update to a branch and open a GitHub pull request for it
 
-  Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the workflows and Dockerfiles docker and github-actions edit, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+  Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the workflows, Dockerfiles and Compose files docker and github-actions edit, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
 
   A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 

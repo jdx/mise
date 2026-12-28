@@ -435,6 +435,17 @@ pub(crate) enum Commands {
 }
 
 impl Commands {
+    /// The keys and values given on the command line for the command to write to a config file.
+    fn stored_values(&self) -> Vec<(&str, &str)> {
+        match self {
+            Self::Config(cmd) => cmd.stored_values(),
+            Self::Set(cmd) => cmd.stored_values(),
+            Self::Settings(cmd) => cmd.stored_values(),
+            Self::Tasks(cmd) => cmd.stored_values(),
+            _ => vec![],
+        }
+    }
+
     fn is_dry_run(&self) -> bool {
         match self {
             Self::Bootstrap(cmd) => cmd.is_dry_run(),
@@ -1538,7 +1549,12 @@ impl Cli {
             warn!("tool purgatory cleanup failed: {err:#}");
         }
 
-        debug!("ARGS: {}", display_args(args));
+        let stored = cli
+            .command
+            .as_ref()
+            .map(Commands::stored_values)
+            .unwrap_or_default();
+        debug!("ARGS: {}", display_args(args, &stored));
         trace!("MISE_BIN: {}", crate::env::MISE_BIN.display_user());
         if print_version {
             version::show_latest().await;
@@ -1823,13 +1839,54 @@ fn validate_cd_path(cd: &Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// The key and value of a `KEY VALUE` or `KEY=VALUE` command line.
+fn stored_value<'a>(key: &'a str, value: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+    match value {
+        Some(value) => Some((key, value)),
+        None => key.split_once('='),
+    }
+}
+
 /// `args` joined for the debug log. Each argument is redacted on its own:
 /// once joined, a space inside a URL's userinfo looks like an argument break,
 /// and registered secrets are matched in the argument as written, so one that
 /// is a whole URL is hidden whole.
-fn display_args(args: &[String]) -> String {
+///
+/// `stored` are the keys and values the command writes to a config file. A
+/// value can be a secret nobody registered, so it is hidden, in `KEY=VALUE` or
+/// as an argument after its key.
+fn display_args(args: &[String], stored: &[(&str, &str)]) -> String {
+    let before_value = |i: usize, arg: &'_ str| {
+        stored
+            .iter()
+            .filter(|(_, value)| !value.is_empty())
+            .filter_map(|(key, value)| {
+                let before = arg.strip_suffix(value)?.len();
+                let hide = match arg[..before].strip_suffix('=') {
+                    // `KEY=VALUE` or `--flag=KEY=VALUE`, and nothing else: cutting the end off
+                    // a URL would keep its credentials from being recognized.
+                    Some(name) => name.strip_suffix(key).is_some_and(|flag| {
+                        flag.is_empty()
+                            || flag
+                                .strip_suffix('=')
+                                .is_some_and(|flag| flag.starts_with("--") && !flag.contains('='))
+                    }),
+                    None => before == 0 && args[..i].iter().any(|arg| arg == key),
+                };
+                hide.then_some(before)
+            })
+            // One value can end another that has a `=` in it: hide the longest.
+            .min()
+    };
     args.iter()
-        .map(|arg| mise_util::redactions::redact_output_in_arg(arg))
+        .enumerate()
+        .map(|(i, arg)| match before_value(i, arg) {
+            Some(end) => format!(
+                "{}[redacted]",
+                mise_util::redactions::redact_output_in_arg(&arg[..end])
+            ),
+            None => mise_util::redactions::redact_output_in_arg(arg),
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1859,7 +1916,7 @@ mod tests {
         ]
         .map(str::to_string);
         assert_eq!(
-            display_args(&args),
+            display_args(&args, &[]),
             "mise x http:demo[url=https://[redacted]@host/x.tar.gz]@1 https://host:8080 me@example.com"
         );
     }
@@ -1874,7 +1931,96 @@ mod tests {
             *redactor = redactor.with_additional([url.to_string()]);
         }
         let args = ["mise", "x", url].map(str::to_string);
-        assert_eq!(display_args(&args), "mise x [redacted]");
+        assert_eq!(display_args(&args, &[]), "mise x [redacted]");
+    }
+
+    #[test]
+    fn display_args_hides_the_values_a_command_stores() {
+        for (args, expected) in [
+            (
+                &["mise", "set", "-g", "A=hunter2", "B=x=y", "C="][..],
+                "mise set -g A=[redacted] B=[redacted] C=",
+            ),
+            (
+                &["mise", "set", "A=tail", "B=private=tail"],
+                "mise set A=[redacted] B=[redacted]",
+            ),
+            (
+                &["mise", "set", "A==", "B=c2VjcmV0=="],
+                "mise set A=[redacted] B=[redacted]",
+            ),
+            (
+                &["mise", "set", "B=A=tail", "A=tail"],
+                "mise set B=[redacted] A=[redacted]",
+            ),
+            // a URL that ends like a stored value keeps its own redaction
+            (
+                &[
+                    "mise",
+                    "tasks",
+                    "add",
+                    "t",
+                    "--env-var",
+                    "MAIL=me@example.com",
+                    "--",
+                    "curl",
+                    "https://alice:pw=MAIL=me@example.com",
+                    "--url=https://alice:pw=MAIL=me@example.com",
+                ],
+                "mise tasks add t --env-var MAIL=[redacted] -- curl https://[redacted]@example.com --url=https://[redacted]@example.com",
+            ),
+            // an argument that only looks like the value stays
+            (&["mise", "set", "A=set"], "mise set A=[redacted]"),
+            (
+                &["mise", "config", "set", "env.A", "config"],
+                "mise config set env.A [redacted]",
+            ),
+            (&["mise", "set", "A"], "mise set A"),
+            (
+                &[
+                    "mise",
+                    "settings",
+                    "set",
+                    "task.cache.remote_token",
+                    "hunter2",
+                ],
+                "mise settings set task.cache.remote_token [redacted]",
+            ),
+            (
+                &["mise", "settings", "task.cache.remote_token=hunter2"],
+                "mise settings task.cache.remote_token=[redacted]",
+            ),
+            (
+                &["mise", "settings", "task.cache.remote_token", "hunter2"],
+                "mise settings task.cache.remote_token [redacted]",
+            ),
+            (
+                &["mise", "config", "set", "env.A", "hunter2"],
+                "mise config set env.A [redacted]",
+            ),
+            (
+                &[
+                    "mise",
+                    "tasks",
+                    "add",
+                    "t",
+                    "--env-var",
+                    "A=hunter2",
+                    "--",
+                    "ls",
+                ],
+                "mise tasks add t --env-var A=[redacted] -- ls",
+            ),
+            (
+                &["mise", "tasks", "set", "t", "--env-var=A=hunter2"],
+                "mise tasks set t --env-var=A=[redacted]",
+            ),
+        ] {
+            let cli = parse_cli(args).unwrap();
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            let stored = cli.command.as_ref().unwrap().stored_values();
+            assert_eq!(display_args(&args, &stored), expected);
+        }
     }
 
     #[test]
