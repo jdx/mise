@@ -223,7 +223,19 @@ release example.com/flawed v1.0.1 $new
 release example.com/flawed v1.0.2 $new
 release example.com/stuck v1.0.0 $old
 release example.com/stuck v1.0.1 $new 'require example.com/b v1.5.0'
-mkdir fixes && cd fixes || exit 1
+go=$(mise which go)
+mkdir -p fixes/bin && cd fixes || exit 1
+# With a proxy of its own, a project's modules count as private. This says that the
+# one in the directory is Go's default.
+cat >bin/go <<SH
+#!/bin/sh
+case "\$*" in
+"env -json GOPROXY"*) "$go" "\$@" | sed 's|"GOPROXY": "[^"]*"|"GOPROXY": "https://proxy.golang.org,direct"|' ;;
+*) exec "$go" "\$@" ;;
+esac
+SH
+chmod +x bin/go
+printf '[env]\n_.path = ["./bin"]\n' >mise.toml
 printf 'package app\n\nimport (\n\t_ "example.com/b"\n\t_ "example.com/flawed"\n\t_ "example.com/stuck"\n)\n' >app.go
 go_mod example.com/b v1.0.0 example.com/flawed v1.0.0 example.com/stuck v1.0.0 >go.mod
 mise x -- go mod tidy
@@ -231,7 +243,7 @@ cp go.mod go.mod.before
 cp go.sum go.sum.before
 # Nobody is asked about a private module.
 : >"$OSV_LOG"
-assert_succeed "GOPRIVATE=example.com $upgrade"
+assert_succeed "GOPRIVATE=example.com GONOPROXY=none $upgrade"
 assert_empty "cat $OSV_LOG"
 assert_empty "diff go.mod.before go.mod"
 $upgrade >output.txt 2>&1

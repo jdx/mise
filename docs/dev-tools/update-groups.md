@@ -493,14 +493,14 @@ Only the age is waived: a fix that needs `bump = true`, or that
 `exclude_packages` or `allowed_versions` leaves out, is still not taken.
 This covers:
 
-| Provider         | What is looked up                                                     | How a fix gets through                                                                                 |
-| ---------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `cargo`          | crates.io packages in `Cargo.lock`                                    | Only that release                                                                                      |
-| `npm`            | Public packages in the JavaScript lockfile                            | Only that release                                                                                      |
-| `uv`             | pypi.org packages in `uv.lock`                                        | A later `--exclude-newer-package` date for the package. Needs a uv version that has the option         |
-| `bundler`        | rubygems.org gems in `Gemfile.lock`                                   | A second `bundle lock --update` for the gem, with a shorter cooldown                                   |
-| `go`             | Modules in `go.mod` that `GOPRIVATE` and `GONOPROXY` do not cover     | Only that release, when what it requires is old enough                                                 |
-| `github-actions` | Actions named by a version tag, or by a commit with a version comment | A second arbitre run for the action, which takes only the tag with the full version, such as `v46.0.1` |
+| Provider         | What is looked up                                                                                    | How a fix gets through                                                                                 |
+| ---------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `cargo`          | crates.io packages in `Cargo.lock`                                                                   | Only that release                                                                                      |
+| `npm`            | Public packages in the JavaScript lockfile                                                           | Only that release                                                                                      |
+| `uv`             | pypi.org packages in `uv.lock`                                                                       | A later `--exclude-newer-package` date for the package. Needs a uv version that has the option         |
+| `bundler`        | rubygems.org gems in `Gemfile.lock`                                                                  | A second `bundle lock --update` for the gem, with a shorter cooldown                                   |
+| `go`             | Modules in `go.mod` that `GOPRIVATE` and `GONOPROXY` do not cover. None with a `GOPROXY` of your own | Only that release, when what it requires is old enough                                                 |
+| `github-actions` | Actions named by a version tag, or by a commit with a version comment                                | A second arbitre run for the action, which takes only the tag with the full version, such as `v46.0.1` |
 
 uv and Bundler cannot name a single release, so mise checks the lockfile they
 write. If they can only take the fix together with another release that is too

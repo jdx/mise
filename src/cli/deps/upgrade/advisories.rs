@@ -955,6 +955,7 @@ mod tests {
             }),
             cutoff: None,
             limits: Default::default(),
+            selected: vec![],
             command: crate::deps::DepsCommand {
                 program: "aube".into(),
                 args: vec![],
