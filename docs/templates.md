@@ -213,6 +213,9 @@ refuses `get_env()` and the `hash_file`, `file_size`, `last_modified` and
 ::: warning
 `exec()` runs every time its template renders, including under `--dry-run`.
 Use it only for commands without side effects.
+`mise run` renders the project's `[env]` once and its tasks share the values. A
+task with its own `env` or `tools` gets `[env]` rendered again if it starts after
+another task has finished, so it sees what that task changed.
 `mise bootstrap --dry-run` renders `[bootstrap.hooks]` commands with `exec()`
 disabled, so a hook command that calls `exec()` stops the preview with
 `exec() is disabled during dry run`. `[vars]` and `[env]` are still rendered
