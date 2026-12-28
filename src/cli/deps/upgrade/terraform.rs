@@ -923,6 +923,8 @@ impl Updates<'_> {
 
         for (path, locked, known, held, elsewhere, stale) in locks {
             let mut wanted = elsewhere;
+            let mut places = known.iter().map(place);
+            let is_raised = places.any(|(path, at)| raised.contains_key(&(path.to_owned(), at)));
             for (path, constraint) in known {
                 wanted.extend(parts(path, constraint, &raised)?);
             }
@@ -931,27 +933,35 @@ impl Updates<'_> {
                 constraint::accepts(&wanted, version) && constraint::accepts(&held, version)
             };
             let version = match search.newest(Some(&locked.version), fits).await? {
-                Found::Current if raised.is_empty() || fits(&locked.version) => continue,
-                Found::Current => bail!(
-                    "{} has no version that every constraint accepts in {}",
-                    locked.host,
-                    path.display()
-                ),
-                Found::Wait => {
-                    let version = locked.version.to_string();
-                    self.changes.push(Change {
-                        path: path.clone(),
-                        name: name.to_owned(),
-                        from: version.clone(),
-                        to: version,
-                        breaking: false,
-                        deferred: true,
-                        shown: None,
-                        release: None,
-                    });
+                Found::Move(version) => version,
+                found => {
+                    if !raised.is_empty() && !fits(&locked.version) {
+                        bail!(
+                            "{} has no version that every constraint accepts in {}",
+                            locked.host,
+                            path.display()
+                        );
+                    }
+                    // It stays, and still has the constraints from before.
+                    if is_raised {
+                        let edit = locked.constrain(constraint::normal(&wanted));
+                        self.edits.entry(path.clone()).or_default().extend(edit);
+                    }
+                    if matches!(found, Found::Wait) {
+                        let version = locked.version.to_string();
+                        self.changes.push(Change {
+                            path: path.clone(),
+                            name: name.to_owned(),
+                            from: version.clone(),
+                            to: version,
+                            breaking: false,
+                            deferred: true,
+                            shown: None,
+                            release: None,
+                        });
+                    }
                     continue;
                 }
-                Found::Move(version) => version,
             };
             let release = search.package.page(&version);
             // A preview has no use for hashes, which can take large downloads.

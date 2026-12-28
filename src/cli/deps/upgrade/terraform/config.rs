@@ -317,6 +317,16 @@ impl Locked {
             .collect()
     }
 
+    /// The edit that gives it `constraints`, when it has others.
+    pub(super) fn constrain(&self, constraints: String) -> Option<(Range<usize>, String)> {
+        let old = self.constraints.as_ref()?;
+        (old.text != constraints).then(|| match constraints.is_empty() {
+            // Terraform leaves it out when there are none.
+            true => (self.constraints_line.clone(), constraints),
+            false => (old.span.clone(), constraints),
+        })
+    }
+
     /// The edits that give it `version`, `constraints` and `hashes`.
     pub(super) fn edits(
         &self,
@@ -325,13 +335,7 @@ impl Locked {
         hashes: &[String],
     ) -> Vec<(Range<usize>, String)> {
         let mut edits = vec![(self.version_span.clone(), version.to_string())];
-        if let (Some(old), Some(new)) = (&self.constraints, constraints) {
-            // Terraform leaves it out when there are none.
-            edits.push(match new.is_empty() {
-                true => (self.constraints_line.clone(), new),
-                false => (old.span.clone(), new),
-            });
-        }
+        edits.extend(constraints.and_then(|new| self.constrain(new)));
         if let Some(span) = &self.hashes_span {
             let lines = hashes.iter().map(|hash| format!("    \"{hash}\",\n"));
             edits.push((span.clone(), format!("[\n{}  ]", lines.collect::<String>())));

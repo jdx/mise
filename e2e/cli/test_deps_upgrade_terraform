@@ -210,6 +210,13 @@ assert_contains "cat deploy/main.tf" 'version = "~> 6.2"'
 assert_contains "cat deploy/.terraform/modules/x/main.tf" '~> 1.0'
 assert_empty "mise deps upgrade terraform --bump"
 
+# A lock file that is already at the version gets the raised constraints too.
+reset
+lock registry.terraform.io 6.1.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "${new[@]:2}" >deploy/.terraform.lock.hcl
+assert_succeed "mise deps upgrade terraform --bump --package hashicorp/azurerm"
+lock registry.terraform.io "${new[@]}" >../expected
+assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
+
 # A lock file that is left out keeps its version, so its constraints stay.
 reset
 assert_empty "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm --exclude-path deploy/.terraform.lock.hcl"

@@ -757,10 +757,12 @@ Not updated:
 - packages in a registry that needs a login: mise does not use the tokens of
   `terraform login`. Leave those out with `--exclude-package`.
 
-The lock file also has the constraints of modules that are elsewhere, and mise stays
-inside those. It cannot see one that reads the same as a constraint in your files,
-so with `--bump` such a module can refuse the new version. The new version of a
-module can also need other providers, which mise does not look up.
+The lock file also has the constraints of modules that are elsewhere, such as in
+another repository or in a directory that Git ignores, and mise stays inside those.
+With `--bump`, such a module can refuse the new version: mise does not know its
+constraints without a lock file, and cannot tell one from a constraint in your
+files that reads the same. The new version of a module can also need other
+providers, which mise does not look up.
 Run `terraform init` in a [`verify`](/dev-tools/update-groups.html) task, or in the
 checks of the pull request, to find out.
 

@@ -146,8 +146,12 @@ pub(super) fn accepts(parts: &[Part], version: &Version) -> bool {
 /// Whether `parts` can be raised to accept `version`.
 pub(super) fn reaches(parts: &[Part], version: &Version) -> bool {
     let mut limits = parts.iter().filter(|part| !part.stays());
-    // Never lowered: each limit starts below the version.
-    let below = limits.all(|part| part.accepts(version) || part.version < *version);
+    // Never lowered: each limit starts below the version, or right at it when it
+    // leaves that one out.
+    let below = limits.all(|part| {
+        let starts_at = part.op == Op::Less && part.version == *version;
+        part.accepts(version) || part.version < *version || starts_at
+    });
     below
         && accepts(
             &parts.iter().filter(|p| p.stays()).cloned().collect_vec(),
@@ -249,11 +253,15 @@ mod tests {
         assert_eq!(raised("< 5.3.0", "6.2.3"), "< 6.3.0");
         assert_eq!(raised("< 5.3.1", "6.2.3"), "< 6.2.4");
         assert_eq!(raised("<= 5.9", "6.2.3"), "<= 6.2.3");
+        assert_eq!(raised(">= 5.0, < 6.0", "6.0.0"), ">= 5.0, < 7.0");
+        assert_eq!(raised("< 5.3.1", "5.3.1"), "< 5.3.2");
         assert_eq!(raised(" ~> 6.0 ", "6.2.3"), " ~> 6.0 ");
         let reaches = |text: &str, to: &str| reaches(&parse(text).unwrap(), &v(to));
         assert!(reaches("~> 5.0, != 6.2.2", "6.2.3"));
         assert!(!reaches("~> 5.0, != 6.2.3", "6.2.3"));
         assert!(!reaches("~> 7.0", "6.2.3"));
+        assert!(reaches(">= 5.0, < 6.0", "6.0.0"));
+        assert!(!reaches("< 7.0, != 6.0.0", "6.0.0"));
         assert!(!reaches(">= 7.0", "6.2.3"));
     }
 
