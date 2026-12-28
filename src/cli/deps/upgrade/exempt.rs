@@ -121,10 +121,13 @@ impl ProjectLock {
             if exemptions.is_empty() {
                 return result;
             }
+            let mut why = "uv cannot take it without another release that is too young".to_string();
             let dropped = match result {
                 // A pin that no requirement takes, or a uv without the option.
                 Err(err) => {
-                    debug!("uv failed with releases exempt from the release age: {err:#}");
+                    // Or anything else. The other updates go on without the fix, and
+                    // the next run tries it again.
+                    why = format!("uv failed with it: {err:#}");
                     let is_pinned = |e: &Vec<Exemption>| e.last().is_some_and(|e| e.pinned);
                     let pinned = exemptions.values().any(is_pinned);
                     let names = exemptions.iter().filter(|(_, e)| !pinned || is_pinned(e));
@@ -172,7 +175,7 @@ impl ProjectLock {
                     && self.is_fix(&name, &exemption.version)
                 {
                     warn!(
-                        "{name} {} fixes an advisory, but waits for the release age, as uv cannot take it without another release that is too young",
+                        "{name} {} fixes an advisory, but waits for the release age, as {why}",
                         exemption.version
                     );
                 }
