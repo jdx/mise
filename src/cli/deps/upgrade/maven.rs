@@ -494,6 +494,11 @@ async fn inherited(
         );
         let mut read = None;
         for repo in &repos {
+            // A private one can have the parent, and not this version of it.
+            if repo.is_public() && repo::has(&repos, &package).await != Some(false) {
+                debug!("not asking {} about {package}, which is private", repo.id);
+                return Ok(None);
+            }
             match repo.read(&file).await {
                 Ok(Some(text)) => {
                     read = Some(text);
