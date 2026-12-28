@@ -277,6 +277,49 @@ groups.only.hex = ["some-package"]
 TOML
 assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "unknown dependency upgrade provider"
 
+echo "=== an image that only a declared group moves keeps its shared group ==="
+share images.toml <<'TOML'
+[upgrade_prs.groups.images]
+docker = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.sub-images]
+dir = "sub"
+docker = ["*"]
+minimum_release_age = "0s"
+TOML
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/images}\""
+assert "mise upgrade --pr --dry-run --json" "[]"
+# A registry with one image.
+start_http_server --handler - <<'PY'
+import http.server
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200 if self.path == "/v2/app/manifests/latest" else 404)
+        self.send_header("Docker-Content-Digest", "sha256:" + "a" * 64)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_HEAD = do_GET
+PY
+# Neither a digest nor a numeric tag, so mise's own group leaves it alone. A
+# group that names docker pins it.
+echo "FROM 127.0.0.1:$HTTP_PORT/app:latest" | tee Dockerfile >sub/Dockerfile
+# The project's group reads both files.
+images="images . docker,docker false 0s
+sub-images sub docker false 0s"
+assert "plan" "$images"
+assert "cd sub && plan" "$images"
+project_with </dev/null
+assert_not_contains "plan" "docker"
+rm Dockerfile sub/Dockerfile
+
 echo "=== a branch is read on each run, and a commit stays what it was ==="
 project_with <<<"[upgrade_prs]
 extends = \"$url?ref=main\""

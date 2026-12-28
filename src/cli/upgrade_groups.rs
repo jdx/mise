@@ -172,7 +172,7 @@ impl Declared {
         // Asked before any group is left out: a file whose groups are all left
         // out here is not one without groups, which means mise's own.
         self.declares_groups = !self.config.groups.is_empty();
-        let mut found: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        let mut found: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let root = canonical(&self.root);
         let mut absent = vec![];
         for (name, group) in &mut self.config.groups {
@@ -214,8 +214,7 @@ impl Declared {
                     }
                 }
                 if !found.contains_key(&dir) {
-                    let here = deps_upgrade::group::found(&dir).await?;
-                    let here = here.into_iter().map(|found| found.provider).collect();
+                    let here = deps_upgrade::group::found_by_name(&dir).await?;
                     found.insert(dir.clone(), here);
                 }
                 if !found[&dir].contains(provider) {
@@ -265,8 +264,7 @@ impl Declared {
                 continue;
             }
             if found.is_none() {
-                let here = deps_upgrade::group::found(&cwd).await?;
-                found = Some(here.into_iter().map(|found| found.provider).collect());
+                found = Some(deps_upgrade::group::found_by_name(&cwd).await?);
             }
             let lacks = providers
                 .iter()
