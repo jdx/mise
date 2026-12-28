@@ -1256,6 +1256,12 @@ where
             program.to_string_lossy()
         ));
     }
+    if let Some(path) = std::env::var_os(&*env::PATH_KEY)
+        && let Some(path) =
+            crate::shims::rust_analyzer_proxy_path(std::path::Path::new(&program), &path)
+    {
+        env::set_var(&*env::PATH_KEY, path);
+    }
     env::remove_var(env::MISE_SHIM_PATH_ENV);
     // `exec()` runs no destructors, so the guard in `main` would never delete them. Before
     // the sandbox, which can take away mise's own write access to the cache.
@@ -1509,6 +1515,11 @@ where
     // A `.mise-bins` entry is a copy on Windows. Run the file it was copied from, so the program
     // finds the DLLs and data beside it.
     let program = crate::backend::mise_bins::source_of(&program).unwrap_or(program);
+    if let Some(path) = std::env::var_os(&*env::PATH_KEY)
+        && let Some(path) = crate::shims::rust_analyzer_proxy_path(&program, &path)
+    {
+        env::set_var(&*env::PATH_KEY, path);
+    }
     env::remove_var(env::MISE_SHIM_PATH_ENV);
     if is_shim_dispatch {
         // A native shim that finds its own path here was picked instead of the tool.

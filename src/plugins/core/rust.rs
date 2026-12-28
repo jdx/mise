@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::{collections::BTreeMap, collections::BTreeSet, ffi::OsString, sync::Arc};
 
 use crate::args::BackendArg;
@@ -1895,6 +1895,23 @@ fn rustup_proxy_dir_is_usable(bin_dir: &Path) -> bool {
                         || String::from_utf8_lossy(&output.stderr).contains(PROBE_TOOLCHAIN))
             })
     })
+}
+
+/// Whether `program` is a proxy of the `rustup` beside it, which installs its proxies as links to
+/// itself. The proxies mise copies for an external rustup on Windows are no longer links.
+pub(crate) fn is_rustup_proxy(program: &Path, rustup: &Path) -> bool {
+    same_file::is_same_file(program, rustup).unwrap_or(false)
+        || (program.starts_with(rust_proxies_root()) && rustup.is_file())
+}
+
+/// Whether the toolchain `rustup` selects in this process's environment and directory has `bin`.
+pub(crate) fn rustup_has_bin(rustup: &Path, bin: &str) -> bool {
+    Command::new(rustup)
+        .args(["which", bin])
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 fn rustup_is_initialized(homes: &RustHomes) -> bool {

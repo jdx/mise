@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# rustup's rust-analyzer proxy runs the next rust-analyzer on PATH when the
+# toolchain has none. mise's shim must not be that one: it leads back to the proxy.
+# https://github.com/jdx/mise/issues/17692
+
+export CARGO_HOME="$PWD/cargo" RUSTUP_HOME="$PWD/rustup"
+# the fake toolchain cannot be installed
+export MISE_AUTO_INSTALL=0
+export TEST_SHIMS="$MISE_DATA_DIR/shims" TEST_SYSTEM="$PWD/system"
+mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME" "$TEST_SYSTEM"
+touch "$RUSTUP_HOME/settings.toml"
+
+# Like rustup, one program that acts by the name it is run as.
+cat >"$CARGO_HOME/bin/rustup" <<'PROXY'
+#!/usr/bin/env bash
+component="$RUSTUP_HOME/rust-analyzer"
+case "${0##*/}" in
+rustup)
+	[[ $1 != which || -x $component ]]
+	exit
+	;;
+rust-analyzer)
+	if [[ -x $component ]]; then
+		exec "$component" "$@"
+	fi
+	export RUST_RECURSION_COUNT=$((${RUST_RECURSION_COUNT:-0} + 1))
+	if ((RUST_RECURSION_COUNT > 5)); then
+		echo "error: infinite recursion detected" >&2
+		exit 1
+	fi
+	IFS=: read -ra dirs <<<"$PATH"
+	for dir in "${dirs[@]}"; do
+		# the host's own rust-analyzer, if any, is not part of the test
+		[[ $dir == "$TEST_SHIMS" || $dir == "$TEST_SYSTEM" ]] || continue
+		bin="$dir/rust-analyzer"
+		if [[ -f $bin && ! $bin -ef $0 ]]; then
+			exec "$bin" "$@"
+		fi
+	done
+	echo "error: rust-analyzer is not installed" >&2
+	exit 1
+	;;
+esac
+PROXY
+chmod +x "$CARGO_HOME/bin/rustup"
+ln -s rustup "$CARGO_HOME/bin/rust-analyzer"
+cat >"$TEST_SYSTEM/rust-analyzer" <<'BIN'
+#!/usr/bin/env bash
+echo "system rust-analyzer $*"
+BIN
+chmod +x "$TEST_SYSTEM/rust-analyzer"
+
+mise link rust@1.80.0 "$CARGO_HOME/bin"
+cat >mise.toml <<'EOF_TOML'
+[tools]
+rust = "1.80.0"
+EOF_TOML
+mise reshim
+
+export PATH="$TEST_SHIMS:$PATH:$TEST_SYSTEM"
+assert "$TEST_SHIMS/rust-analyzer --version" "system rust-analyzer --version"
+assert "mise exec -- rust-analyzer --version" "system rust-analyzer --version"
+# an activated shell finds the proxy before the shim
+assert "PATH='$CARGO_HOME/bin:$PATH' rust-analyzer --version" "system rust-analyzer --version"
+
+# with no other rust-analyzer, rustup's own error is the answer
+rm "$TEST_SYSTEM/rust-analyzer"
+assert_fail_contains "$TEST_SHIMS/rust-analyzer" "rust-analyzer is not installed"
+
+# a toolchain that has the component runs it, with the shims still on PATH
+cat >"$RUSTUP_HOME/rust-analyzer" <<'BIN'
+#!/usr/bin/env bash
+echo "component $PATH"
+BIN
+chmod +x "$RUSTUP_HOME/rust-analyzer"
+assert_contains "$TEST_SHIMS/rust-analyzer" "component "
+assert_contains "$TEST_SHIMS/rust-analyzer" "$TEST_SHIMS"

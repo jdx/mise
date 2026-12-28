@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1089,6 +1090,48 @@ pub fn leads_to_shim(path: &Path) -> bool {
             .and_then(|name| name.to_str())
             .is_some_and(is_mise_dispatcher_name)
         || same_file::is_same_file(&resolved, &*env::MISE_BIN).unwrap_or(false)
+}
+
+/// The `PATH` to run `program` with when it is a rustup `rust-analyzer` proxy whose toolchain has
+/// no rust-analyzer: `path` without the directories where that name is one of mise's shims. None
+/// when `program` can run with `path` as it is.
+///
+/// Such a proxy runs the first other `rust-analyzer` on `PATH`. For mise's shim that is no
+/// fallback: the shim resolves to the same proxy, and the two start each other until rustup gives
+/// up. A proxy whose toolchain has the component keeps the shims, which rust-analyzer's own
+/// children may need.
+///
+/// Asks rustup with this process's environment, so call it once that is the program's.
+pub fn rust_analyzer_proxy_path(program: &Path, path: &OsStr) -> Option<OsString> {
+    let name = program.file_name()?;
+    if command_name_without_exe_suffix(name.to_str()?) != "rust-analyzer" {
+        return None;
+    }
+    let shimless = path_without_shims_of(name, path)?;
+    let rustup = program.with_file_name(format!("rustup{}", std::env::consts::EXE_SUFFIX));
+    if !crate::plugins::core::rust::is_rustup_proxy(program, &rustup)
+        || crate::plugins::core::rust::rustup_has_bin(&rustup, "rust-analyzer")
+    {
+        return None;
+    }
+    debug!("rust-analyzer is not in the active Rust toolchain, hiding mise's shim from rustup");
+    Some(shimless)
+}
+
+/// `path` without the directories where `name` is one of mise's shims, or None if it has none.
+fn path_without_shims_of(name: &OsStr, path: &OsStr) -> Option<OsString> {
+    let dirs = std::env::split_paths(path).collect_vec();
+    let kept = dirs
+        .iter()
+        .filter(|dir| {
+            let bin = dir.join(name);
+            !(bin.is_file() && leads_to_shim(&bin))
+        })
+        .collect_vec();
+    if kept.len() == dirs.len() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
 }
 
 /// Whether `path` is the native launcher of a `mise generate task-stubs` stub. The launcher is a
