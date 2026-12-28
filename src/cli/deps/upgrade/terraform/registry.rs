@@ -130,8 +130,7 @@ struct Download {
     shasums_url: String,
     shasums_signature_url: String,
     shasum: String,
-    #[serde(default)]
-    signing_keys: SigningKeys,
+    signing_keys: Option<SigningKeys>,
     /// OpenTofu's registry has the hashes of every platform's package.
     #[serde(default)]
     packages: BTreeMap<String, Hashed>,
@@ -145,10 +144,10 @@ struct Hashed {
     hashes: Vec<String>,
 }
 
-#[derive(Default, Deserialize)]
+/// OpenTofu's registry has null for a provider without keys.
+#[derive(Deserialize)]
 struct SigningKeys {
-    #[serde(default)]
-    gpg_public_keys: Vec<SigningKey>,
+    gpg_public_keys: Option<Vec<SigningKey>>,
 }
 
 #[derive(Deserialize)]
@@ -494,7 +493,9 @@ impl Download {
             "the registry sent {:?} as a checksum",
             self.shasum
         );
-        let keys = &self.signing_keys.gpg_public_keys;
+        let keys = self.signing_keys.as_ref();
+        let keys = keys.and_then(|keys| keys.gpg_public_keys.as_deref());
+        let keys = keys.unwrap_or_default();
         if keys.is_empty() {
             let all = self.packages.values().flat_map(|package| &package.hashes);
             let all = all.filter_map(|hash| hash.strip_prefix("zh:"));

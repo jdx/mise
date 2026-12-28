@@ -91,6 +91,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             }
             if opentofu:
                 hashes = lambda p: {"hashes": [f"zh:{zip_hash(path, version, p)}", unpacked_hash(path, version, p)]}
+                reply["signing_keys"] = {"gpg_public_keys": None}
                 reply["packages"] = {p: hashes(p) for p in PLATFORMS}
             return reply
         return None if opentofu else {"published_at": date(known[version])}
