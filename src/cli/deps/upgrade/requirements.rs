@@ -661,9 +661,7 @@ impl Project {
                 let dir = dir.parent().expect("a file");
                 let mut lines = project.files.get(path)?.lines.iter();
                 let what = lines.find_map(|line| match line {
-                    Line::Local(what) if local_constraints(what, root, dir).is_empty() => {
-                        Some(what)
-                    }
+                    Line::Local(what) if local_constraint(what, root, dir).is_none() => Some(what),
                     _ => None,
                 })?;
                 // A URL can have credentials.
@@ -1372,7 +1370,7 @@ impl Copy<'_> {
                 Line::Local(what) => {
                     debug!("leaving {what} out of the update of {}", path.display());
                     // No index is to be asked for it when another package needs it.
-                    for constraint in local_constraints(what, self.root, dir) {
+                    if let Some(constraint) = local_constraint(what, self.root, dir) {
                         self.constraints.push_str(&constraint);
                         self.constraints.push('\n');
                     }
@@ -1411,20 +1409,13 @@ impl Copy<'_> {
     }
 }
 
-/// `local_constraint` for each place `what` can be: pip takes a path from where it
-/// runs, which is most often `root`, and not from the file, which is in `dir`.
-/// Where both have the same package, it is the one for `root`.
-fn local_constraints(what: &str, root: &Path, dir: &Path) -> Vec<String> {
-    let dirs = [root, dir].into_iter();
-    let constraints = dirs.filter_map(|dir| local_constraint(what, dir));
-    let name = |constraint: &String| constraint.split(' ').next().map(str::to_string);
-    constraints.unique_by(name).collect()
-}
-
 /// A constraint that has pip look for `what`, a package that is not from an
 /// index, only where it is. pip does not go there unless another package needs
 /// it. None when nothing says what the package is called.
-fn local_constraint(what: &str, dir: &Path) -> Option<String> {
+///
+/// pip takes a path from where it runs, which is `root` here, and not from the
+/// file, which is in `dir`. A path that is only there is for running pip there.
+fn local_constraint(what: &str, root: &Path, dir: &Path) -> Option<String> {
     if let Some(requirement) = Requirement::parse(what).filter(|parsed| parsed.is_url) {
         // A constraint cannot have extras.
         let url = what.split_once('@')?.1.trim();
@@ -1434,8 +1425,8 @@ fn local_constraint(what: &str, dir: &Path) -> Option<String> {
     let mut eggs = fragment.split('&');
     let egg = eggs.find_map(|part| part.strip_prefix("egg="));
     let egg = egg.map(|egg| normalize(egg.split('[').next().unwrap_or(egg)));
-    let wheel = |place: &str| {
-        let name = place.rsplit('/').next()?.strip_suffix(".whl")?;
+    let wheel = |file: &str| {
+        let name = file.strip_suffix(".whl")?;
         Some(normalize(name.split('-').next()?))
     };
     if place.contains("://") {
@@ -1446,16 +1437,16 @@ fn local_constraint(what: &str, dir: &Path) -> Option<String> {
         } else {
             format!("#{rest}")
         };
-        let name = egg.or_else(|| wheel(place))?;
+        let name = egg.or_else(|| wheel(place.rsplit('/').next()?))?;
         return Some(format!("{name} @ {place}{fragment}"));
     }
     // A path can have extras after it.
     let path = place.split('[').next().unwrap_or(place).trim();
-    let place = dir.join(path);
-    if !place.exists() {
-        return None;
-    }
-    let name = egg.or_else(|| wheel(path)).or_else(|| local_name(&place))?;
+    let mut places = [root, dir].into_iter().map(|dir| dir.join(path));
+    let place = places.find(|place| place.exists())?;
+    let name = egg
+        .or_else(|| wheel(place.file_name()?.to_str()?))
+        .or_else(|| local_name(&place))?;
     let place = dunce::canonicalize(&place).unwrap_or(place);
     let url = url::Url::from_file_path(place).ok()?;
     Some(format!("{name} @ {url}"))
@@ -1676,8 +1667,9 @@ mod tests {
                 ("poetry/pyproject.toml", "[tool.poetry]\nname = 'e'\n"),
                 ("x_y-1.0-py3-none-any.whl", ""),
                 ("x_y-1.0.tar.gz", ""),
-                ("sub/lib/pyproject.toml", "[project]\nname = 'my-lib'\n"),
+                ("sub/lib/pyproject.toml", "[project]\nname = 'unrelated'\n"),
                 ("sub/old/pyproject.toml", "[project]\nname = 'old'\n"),
+                ("sub/other/pyproject.toml", "[project]\nname = 'other'\n"),
             ],
         );
         let url = |path: &str| url::Url::from_file_path(root.join(path)).unwrap();
@@ -1685,6 +1677,13 @@ mod tests {
         for (what, constraint) in [
             ("./lib[extra]", Some(format!("my-lib @ {lib}"))),
             ("./old", None),
+            // Only next to the file.
+            ("./other", Some(format!("other @ {}", url("sub/other")))),
+            #[cfg(windows)]
+            (
+                r".\x_y-1.0-py3-none-any.whl",
+                Some(format!("x-y @ {}", url("x_y-1.0-py3-none-any.whl"))),
+            ),
             ("./script", Some(format!("a-b @ {}", url("script")))),
             ("./cfg", Some(format!("c-d @ {}", url("cfg")))),
             ("./poetry", Some(format!("e @ {}", url("poetry")))),
@@ -1707,14 +1706,8 @@ mod tests {
                 Some("a-b @ git+https://example.com/a.git@main#subdirectory=c".into()),
             ),
         ] {
-            assert_eq!(local_constraint(what, &root), constraint, "{what}");
-        }
-        // pip runs in the project, or next to the file.
-        for (what, found) in [
-            ("./lib", vec![format!("my-lib @ {lib}")]),
-            ("./old", vec![format!("old @ {}", url("sub/old"))]),
-        ] {
-            assert_eq!(local_constraints(what, &root, &root.join("sub")), found);
+            let sub = root.join("sub");
+            assert_eq!(local_constraint(what, &root, &sub), constraint, "{what}");
         }
     }
 

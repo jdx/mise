@@ -626,8 +626,9 @@ mise deps upgrade pip --package django
 mise deps upgrade pip --exclude-package 'pytest*' --exclude-path docs
 ```
 
-It reads the files whose name contains `requirements` or `constraints` and ends in `.txt`
-or `.pip`, every `.txt` file in a directory called `requirements`, and the files
+It reads the files whose name has `requirements` or `constraints` in it and ends in
+`.txt` or `.pip`. A `-`, `_` or `.` has to separate that word from others, as in
+`dev-requirements.txt` or `requirements-3.txt`. It also reads every `.txt` file in a directory called `requirements`, and the files
 they include with `-r` and `-c`. Files that Git ignores are left out.
 
 - **Files you write yourself:** pip looks for releases that fit together, with a
