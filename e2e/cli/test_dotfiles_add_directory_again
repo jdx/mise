@@ -145,6 +145,13 @@ echo edited >"$APP/.d/.n"
 # links between two files of the directory, by their live names
 ln -s .rc "$APP/alias"
 ln -s ../.new "$APP/.d/up"
+# and through a link to a directory, in the live one and outside it
+mkdir -p "$HOME/outside"
+echo outside >"$HOME/outside/.rc"
+ln -s "$HOME/outside" "$APP/external"
+ln -s external/.rc "$APP/far"
+ln -s .d "$APP/near.d"
+ln -s near.d/.n "$APP/near"
 assert_succeed "mise dot add --yes --no-apply --group foo $APP"
 assert "readlink $DOT_TREE/alias" "dot-rc"
 assert "readlink $APP/alias" ".rc"
@@ -153,6 +160,10 @@ assert "readlink $DOT_TREE/alias" "dot-rc"
 assert "cat $APP/alias" "rc"
 assert "readlink $DOT_TREE/dot-d/up" "../dot-new"
 assert "cat $APP/.d/up" "new"
+assert "readlink $DOT_TREE/far" "external/.rc"
+assert "cat $APP/far" "outside"
+assert "readlink $DOT_TREE/near" "dot-d/dot-n"
+assert "cat $APP/near" "edited"
 assert_deployed "$APP/.rc" "$DOT_TREE/dot-rc" rc
 assert_deployed "$APP/.new" "$DOT_TREE/dot-new" new
 assert_deployed "$APP/.d/.n" "$DOT_TREE/dot-d/dot-n" edited
@@ -333,7 +344,26 @@ assert_succeed "mise dot add --yes --no-apply ~/one ~/two"
 assert "cat $HOME/shared/only.conf" "only"
 assert "cat $HOME/shared/other.conf" "other"
 rm "$HOME/one/only.conf" "$HOME/two/other.conf"
+echo old >"$HOME/shared/x.conf"
 echo second >"$HOME/two/x.conf"
+# a source that is a symlink: the second one would replace the link
+ln -s shared "$HOME/shared-link"
+sed -i.bak -e 's|~/shared|~/shared-link|' -e '/two/s|symlink-each|symlink|' mise.toml
+assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+assert "readlink $HOME/shared-link" "shared"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf" "second"
+assert "cat $HOME/shared/x.conf" "old"
+mv mise.toml.bak mise.toml
+# the second one as a copy, which would replace what the first one moved
+sed -i.bak '/two/s|symlink-each|copy|' mise.toml
+for args in "" "--no-apply"; do
+  assert_fail_contains "mise dot add --yes $args ~/one ~/two" "share the source"
+  assert "cat $HOME/one/x.conf" "first"
+  assert "cat $HOME/two/x.conf" "second"
+  assert "cat $HOME/shared/x.conf" "old"
+done
+mv mise.toml.bak mise.toml
 # the first directory can also be the one that creates the source
 rm -rf "$HOME/shared"
 assert_fail "mise dot add --yes ~/one ~/two"

@@ -100,12 +100,36 @@ fn stored_neighbor(
         return None;
     }
     let dir = dunce::canonicalize(link.parent()?).ok()?;
-    let first = without_parents(&dir.join(&text))?;
+    let mut first = without_parents(&dir.join(&text))?;
     std::fs::symlink_metadata(&first).ok()?;
+    // the names behind a link to a directory are only stored under other ones
+    // when it leads back into the live directory
+    let mut beyond = PathBuf::new();
+    while let Some(link) = first
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(live) && *dir != live)
+        .filter(|dir| file::is_symlink_or_junction(dir))
+        .last()
+        .map(Path::to_path_buf)
+    {
+        let rest = first.strip_prefix(&link).ok()?.to_path_buf();
+        let dir = dunce::canonicalize(&link).ok()?;
+        if !dir.starts_with(live) {
+            first = link;
+            beyond = rest;
+            break;
+        }
+        first = dir.join(rest);
+    }
     let rel = first.strip_prefix(live).ok()?;
-    let path = root.join(system::dotfile_groups::source_rel_for(
-        root, rel, dot_prefix,
-    ));
+    let path = root
+        .join(system::dotfile_groups::source_rel_for(
+            root, rel, dot_prefix,
+        ))
+        .join(beyond)
+        .components()
+        .collect::<PathBuf>();
     let normal = system::files::lexical_normalize;
     (normal(&stored.parent()?.join(text)) != normal(&path)).then_some(path)
 }
@@ -324,6 +348,15 @@ impl DirCapture {
         self.stale.is_empty() && self.dirs.is_empty() && self.files.is_empty()
     }
 
+    /// Whether this capture reads the contents of `path`, or of a directory that
+    /// holds it, through a link that leads out of the source.
+    pub(super) fn copies_from(&self, path: &Path) -> bool {
+        let canonical = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.files.iter().any(
+            |file| matches!(&file.form, StoredForm::Contents(from) if canonical.starts_with(from)),
+        )
+    }
+
     /// `stored` without a symlink on the way to it.
     fn physical(&self, stored: &Path) -> PathBuf {
         match stored.strip_prefix(&self.root) {
@@ -392,18 +425,23 @@ pub(super) struct Captured(HashMap<PathBuf, PathBuf>);
 
 impl Captured {
     /// Fail when capturing `live` replaces or removes an earlier capture. It
-    /// goes into `source` as a whole when there is no `capture`.
+    /// goes into `source` as a whole when there is no `capture`, and is taken
+    /// out of its place when it `moves`.
     pub(super) fn check(
         &self,
         live: &Path,
         source: &Path,
         capture: Option<&DirCapture>,
+        moves: bool,
     ) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }
         let replaced: Vec<(Option<&Path>, PathBuf)> = match capture {
-            None => vec![(Some(live), physical_entry(source))],
+            None => whole_paths(source)
+                .into_iter()
+                .map(|path| (Some(live), path))
+                .collect(),
             Some(capture) => {
                 let files = capture.files.iter().map(|file| (&file.live, &file.stored));
                 let dirs = capture.dirs.iter().map(|(live, stored)| (live, stored));
@@ -420,7 +458,9 @@ impl Captured {
             }
         };
         for (from, stored) in replaced {
-            if let Some(first) = self.other(from, &stored) {
+            if let Some(first) = self.other(from, &stored)
+                && (moves || !from.is_some_and(|from| same_contents(from, &stored)))
+            {
                 bail!(
                     "{} and {} share the source {}; add them one at a time",
                     first.display_user(),
@@ -453,16 +493,25 @@ impl Captured {
         }
         self.0
             .iter()
-            .find(|(path, _)| path.as_path() != stored && path.starts_with(stored))
+            .filter(|(path, _)| path.as_path() != stored)
+            .find(|(path, first)| {
+                path.strip_prefix(stored).is_ok_and(|rel| {
+                    // `live` can hold the same path, which then goes along
+                    !(live.is_some_and(|live| live.join(rel) == **first)
+                        && std::fs::symlink_metadata(first).is_ok())
+                })
+            })
             .map(|(_, first)| first.clone())
     }
 
     /// Remember what capturing `live` put into the source.
     pub(super) fn record(&mut self, live: &Path, source: &Path, capture: Option<&DirCapture>) {
         match capture {
-            None => {
-                self.0.insert(physical_entry(source), live.to_path_buf());
-            }
+            None => self.0.extend(
+                whole_paths(source)
+                    .into_iter()
+                    .map(|path| (path, live.to_path_buf())),
+            ),
             Some(capture) => self.0.extend(
                 capture
                     .files
@@ -471,6 +520,24 @@ impl Captured {
             ),
         }
     }
+}
+
+/// Whether two regular files hold the same.
+fn same_contents(a: &Path, b: &Path) -> bool {
+    let read = |path: &Path| {
+        let is_file = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
+        is_file.then(|| std::fs::read(path).ok()).flatten()
+    };
+    read(a).is_some_and(|contents| read(b) == Some(contents))
+}
+
+/// The paths a capture of a whole `source` is known by: its own, and where it
+/// leads when it is a symlink.
+fn whole_paths(source: &Path) -> HashSet<PathBuf> {
+    [physical_entry(source)]
+        .into_iter()
+        .chain(dunce::canonicalize(source).ok())
+        .collect()
 }
 
 /// `path` with the directory it is in resolved, but not `path` itself.
@@ -506,6 +573,15 @@ fn stale_paths(
     reached: &[PathBuf],
     excluded: impl Fn(&Path) -> bool,
 ) -> Result<Vec<PathBuf>> {
+    // directories that hold an excluded path, which has to stay
+    let mut holds_excluded = HashSet::new();
+    for entry in WalkDir::new(root).min_depth(1) {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(root)?;
+        if excluded(rel) {
+            holds_excluded.extend(rel.ancestors().skip(1).map(Path::to_path_buf));
+        }
+    }
     let mut stale = vec![];
     let mut walk = WalkDir::new(root).min_depth(1).into_iter();
     while let Some(entry) = walk.next() {
@@ -516,14 +592,8 @@ fn stale_paths(
             continue;
         }
         if !kept {
-            let holds_excluded = entry.file_type().is_dir()
-                && WalkDir::new(entry.path())
-                    .min_depth(1)
-                    .into_iter()
-                    .filter_map(|inner| inner.ok())
-                    .any(|inner| inner.path().strip_prefix(root).is_ok_and(&excluded));
             // the paths beside the excluded one are still stale
-            if holds_excluded {
+            if holds_excluded.contains(rel) {
                 continue;
             }
             stale.push(entry.path().to_path_buf());

@@ -599,8 +599,19 @@ impl DotfilesAdd {
                                 || item.group_capture
                                 || dir_capture.is_some()));
                     let moves = !self.no_apply && move_before_apply && !item.target.is_symlink();
-                    if moves || dir_capture.is_some() {
-                        captured.check(&item.target, &item.source, dir_capture.as_ref())?;
+                    captured.check(&item.target, &item.source, dir_capture.as_ref(), moves)?;
+                    // a link in the source can lead to a secret outside it
+                    if let Some(capture) = &dir_capture
+                        && let Some(req) = managed.iter().find(|req| {
+                            req.mode == FileMode::Fnox && capture.copies_from(&req.target)
+                        })
+                    {
+                        bail!(
+                            "{}: a link in it reaches {}, which {} stores in fnox; capturing it would copy the secret into the dotfiles root, so remove the link first",
+                            item.target_raw,
+                            req.target.display_user(),
+                            req.origin.config.display_user()
+                        );
                     }
                     if moves {
                         let pending = journal::begin_changes(
