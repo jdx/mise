@@ -102,6 +102,9 @@ EOT
 settle
 expect "a redacted value" full secret
 expect "a redacted value again" full secret
+# Agreeing to an encrypted cache of redacted values does not cover these plain files.
+expect "a redacted value the env cache may hold" full secret MISE_ENV_CACHE_REDACTED=1
+expect "and again" full secret MISE_ENV_CACHE_REDACTED=1
 assert "test -e sessions || echo none" "none"
 
 # An untrusted config is reported each time, not only by the first command.

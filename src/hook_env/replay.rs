@@ -196,6 +196,10 @@ fn not_replayable(inherited: &Inherited, session: &HookEnvSession) -> Option<&'s
     if !github.oauth_export_env.trim().is_empty() && !github.oauth_client_id.trim().is_empty() {
         return Some("it can hold a GitHub token");
     }
+    // `env_cache_redacted` makes these cacheable, but that cache is encrypted and this is not.
+    if crate::config::has_config_redactions() {
+        return Some("it has redacted values");
+    }
     // `--cd` or a setting moved this run to a directory the next one does not start in.
     if session.dir.as_ref() != Some(&inherited.cwd)
         || std::env::current_dir().ok().as_ref() != Some(&inherited.cwd)
