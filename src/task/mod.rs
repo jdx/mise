@@ -589,7 +589,7 @@ impl Task {
 
     /// True when the `task.skip` setting names this task. A parallel script is part of its task,
     /// not a configured task, so a skipped task that shares its generated name does not skip it.
-    pub(crate) fn skipped_by_setting(&self) -> bool {
+    pub fn skipped_by_setting(&self) -> bool {
         self.run_phase != TaskRunPhase::Script
             && config::Settings::get().task.skip.contains(&self.name)
     }

@@ -1914,7 +1914,7 @@ impl Run {
         {
             // Its own builder: the toolsets change once tools are installed.
             let builder = crate::task::task_context_builder::TaskContextBuilder::new();
-            for task in &resolved_tasks {
+            for task in resolved_tasks.iter().filter(|t| !t.skipped_by_setting()) {
                 let mut tools = self.tool.clone();
                 tools.extend(task.tool_args()?);
                 Box::pin(builder.toolset_to_run_task(&config, task, &tools)).await?;

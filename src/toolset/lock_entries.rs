@@ -124,7 +124,8 @@ fn lock_command(config: &Config, source: Option<&ToolSource>) -> String {
     if config.project_root.as_ref() == Some(&root) {
         "mise lock".to_string()
     } else {
-        let root = display_path(root);
+        // Not `display_path`: neither a quoted `~` nor `--cd` expands.
+        let root = root.to_string_lossy();
         format!("mise -C {} lock", shell_words::quote(&root))
     }
 }
