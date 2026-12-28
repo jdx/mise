@@ -226,6 +226,12 @@ impl ProjectLock {
         if let [name] = names {
             return Ok([(name.clone(), TAKES_ANOTHER.into())].into());
         }
+        let restore = || -> Result<()> {
+            if std::fs::read_to_string(&self.lockfile)? != before {
+                crate::file::write_atomic(&self.lockfile, before)?;
+            }
+            Ok(())
+        };
         // The young releases that come along with some exemptions, or why uv failed.
         let attempt = |exemptions: &Exemptions| -> Result<Result<BTreeSet<String>, String>> {
             let result = match run(exemptions) {
@@ -238,14 +244,14 @@ impl ProjectLock {
                 Err(err) => Err(format!("uv failed with it: {err:#}")),
             };
             self.check_files()?;
-            if std::fs::read_to_string(&self.lockfile)? != before {
-                crate::file::write_atomic(&self.lockfile, before)?;
-            }
+            restore()?;
             Ok(result)
         };
         if names.is_empty() {
             return Ok(Default::default());
         }
+        // What uv wrote with all of them.
+        restore()?;
         let mut kept = exemptions.clone();
         kept.retain(|name, _| !names.contains(name));
         let along = match attempt(&kept)? {
