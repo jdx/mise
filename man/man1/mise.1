@@ -1445,9 +1445,9 @@ mise tool\-alias set node project 20
 .SH "MISE TOOL-ALIAS UNSET"
 Remove a backend alias or a version alias from the global config
 
-With only TOOL, removes the tool's backend alias. With TOOL and ALIAS,
-removes that version alias. Edits the global config
-(~/.config/mise/config.toml by default).
+With only TOOL, removes the tool's whole entry: its backend, version aliases,
+description, url and os. With TOOL and ALIAS, removes that version alias.
+Edits the global config (~/.config/mise/config.toml by default).
 .PP
 \fBUsage:\fR mise tool\-alias unset [OPTIONS] <TOOL> [<ALIAS>]
 .PP
@@ -1463,7 +1463,7 @@ Print help
 The tool to remove the alias from
 .TP
 \fB<ALIAS>\fR
-The version alias to remove; omit it to remove the backend alias
+The version alias to remove; omit it to remove the whole entry
 \fBExamples:\fR
 .PP
 Remove ripgrep's backend alias

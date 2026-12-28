@@ -336,6 +336,7 @@ impl ToolRequest {
         } else {
             self
         };
+        let backend = backend.with_os_limit_of(request.ba());
         *request.ba_mut() = Arc::new(backend);
         request
     }
@@ -347,7 +348,8 @@ impl ToolRequest {
         let mut options = other.resolved_options().clone();
         options.copy_eligibility(self.resolved_options());
         *self.resolved_options_mut() = options;
-        *self.ba_mut() = Arc::clone(other.ba());
+        let backend = other.ba().with_os_limit_of(self.ba());
+        *self.ba_mut() = Arc::new(backend);
         self
     }
 

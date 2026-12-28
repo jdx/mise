@@ -836,7 +836,8 @@ fn same_install(a: &ToolRequest, b: &ToolRequest) -> bool {
     a.ba() == b.ba()
         && a.version() == b.version()
         && a.options() == b.options()
-        && (!other_project || a.ba().full() == b.ba().full())
+        && (!other_project
+            || (a.ba().full() == b.ba().full() && a.ba().os_limit() == b.ba().os_limit()))
 }
 
 const MONOREPO_LOCKFILE_WARN_AT: &str = "2026.12.0";

@@ -8,13 +8,13 @@ use crate::backend::backend_type::BackendType;
 use crate::backend::is_disabled_backend_type;
 use crate::backend::{cargo, conda, dotnet, gem, npm_registry};
 use crate::cache::CacheManagerBuilder;
-use crate::config::{AliasMetadata, Config, Settings, SettingsExt};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::plugins::PluginType;
 use crate::plugins::vfox_plugin::VfoxPlugin;
 use crate::registry::{REGISTRY, RegistryTool, tool_enabled};
 use crate::toolset::{install_state, tool_enabled_for_backend_in};
 use crate::{dirs, timeout};
-use mise_util::redactions::redact_url_credentials;
+use mise_util::redactions::{redact_output_in_arg, redact_url_credentials};
 
 const BACKEND_CATALOG_CONCURRENCY: usize = 8;
 /// Built-in backends whose package registry has a search API.
@@ -163,8 +163,8 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
     catalog.retain(|tool| config.aliased_backend(&tool.id).is_none());
     // An alias without a backend can still say more about a registry tool.
     for tool in &mut catalog {
-        if let Some(metadata) = config.alias_metadata(&tool.id) {
-            let (description, url) = alias_details(metadata);
+        if config.alias_metadata(&tool.id).is_some() {
+            let (description, url) = alias_details(&BackendArg::from(tool.id.as_str()));
             tool.description = description.or(tool.description.take());
             tool.url = url;
         }
@@ -193,7 +193,7 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
                 &disable_tools,
                 &ba,
             );
-            let (description, url) = alias_details(&alias.metadata);
+            let (description, url) = alias_details(&ba);
             (usable && enabled).then(|| ToolCatalogEntry {
                 id: short.clone(),
                 name: short.clone(),
@@ -212,11 +212,12 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
         .collect()
 }
 
-/// The description and URL a `[tool_alias]` sets, as they fit in a table row.
-fn alias_details(metadata: &AliasMetadata) -> (Option<String>, Option<String>) {
+/// The description and URL a `[tool_alias]` gives `ba`, as they fit in a table row.
+fn alias_details(ba: &BackendArg) -> (Option<String>, Option<String>) {
+    let metadata = ba.alias_metadata();
     let printable = |text: &Option<String>| {
         text.as_deref()
-            .map(|text| single_line(&redact_url_credentials(text)))
+            .map(|text| single_line(&redact_output_in_arg(text)))
             .filter(|text| !text.is_empty())
     };
     (printable(&metadata.description), printable(&metadata.url))

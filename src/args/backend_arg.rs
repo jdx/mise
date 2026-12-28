@@ -139,6 +139,8 @@ pub struct BackendArg {
     /// The project whose `[tool_alias]` and `[plugins]` say what `short` is, when that
     /// differs from the config of the directory mise runs in.
     project: Option<Arc<ProjectTools>>,
+    /// The limit of [`Self::os_limit`], where it is not the one of this backend.
+    kept_os_limit: Option<Option<Vec<String>>>,
     // TODO: make this not a hash key anymore to use this
     // backend: OnceCell<ABackend>,
 }
@@ -473,6 +475,7 @@ impl BackendArg {
             registry_version: None,
             install_short: None,
             tracked_registry_short: None,
+            kept_os_limit: None,
             project: None,
             // backend: Default::default(),
         }
@@ -1406,7 +1409,7 @@ impl BackendArg {
         if here.full() == there.full()
             && here.backend_type() == there.backend_type()
             && here.backend_alias_opts() == there.backend_alias_opts()
-            && here.alias_metadata().os == there.alias_metadata().os
+            && here.os_limit() == there.os_limit()
         {
             here
         } else {
@@ -1514,20 +1517,41 @@ impl BackendArg {
     }
 
     /// Whether this tool is available on `os` and `arch`, which need not be the current
-    /// platform's: what the `os` of its `[tool_alias]` says, else that of its registry entry.
+    /// platform's.
     pub(crate) fn is_os_supported_on(&self, os: &str, arch: &str) -> bool {
-        if let Some(selectors) = self.alias_metadata().os {
-            return selectors
+        self.os_limit().is_none_or(|selectors| {
+            selectors
                 .iter()
-                .any(|entry| crate::platform::os_selector_matches_target(entry, os, arch));
+                .any(|entry| crate::platform::os_selector_matches_target(entry, os, arch))
+        })
+    }
+
+    /// The only platforms this tool is available on: what the `os` of its `[tool_alias]` says,
+    /// else that of its registry entry. `None` when there is no limit.
+    pub(crate) fn os_limit(&self) -> Option<Vec<String>> {
+        if let Some(limit) = &self.kept_os_limit {
+            return limit.clone();
+        }
+        if let Some(selectors) = self.alias_metadata().os {
+            return Some(selectors);
         }
         if self.uses_plugin() {
-            return true;
+            return None;
         }
         self.registry_os_entry()
-            .is_none_or(|rt| rt.is_supported_os_on(os))
+            .filter(|rt| !rt.os.is_empty())
             // Checked last: most tools have no limit, and this reads the environment.
-            || self.has_env_backend_override()
+            .filter(|_| !self.has_env_backend_override())
+            .map(|rt| rt.os.iter().map(|os| os.to_string()).collect())
+    }
+
+    /// This tool with the limit of [`Self::os_limit`] that `other` has. A request that gets the
+    /// backend of another project still decides on which platforms it wants the tool.
+    pub(crate) fn with_os_limit_of(&self, other: &Self) -> Self {
+        Self {
+            kept_os_limit: Some(other.os_limit()),
+            ..self.clone()
+        }
     }
 
     /// The registry entry whose `os` list limits this tool. It says where the entry's own

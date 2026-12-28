@@ -81,6 +81,10 @@ assert "mise search --match-type equal jq" "jq  Reads the fleet's JSON. https://
 # What the registry says about its own oc is not about this one.
 assert "mise tool --url oc" "[none]"
 
+# A MISE_BACKENDS_<TOOL> override picks another tool than the one they describe.
+assert_not_contains "MISE_BACKENDS_JQ=aqua:sharkdp/bat mise search --match-type equal jq" "fleet"
+assert_not_contains "MISE_BACKENDS_DEPLOY=aqua:sharkdp/bat mise search --match-type equal deploy" "acme"
+
 # They stay with the backend they describe: a closer config that points the name
 # elsewhere does not inherit them, one that names no backend does.
 mkdir -p elsewhere same
@@ -107,3 +111,15 @@ assert_succeed "mise tool-alias set deploy aqua:sharkdp/bat"
 assert "cat $MISE_CONFIG_DIR/config.toml" '[tool_alias.deploy]
 backend = "aqua:sharkdp/bat"
 description = "Deploys"'
+
+# A registered secret is masked in both.
+cat >mise.toml <<'EOF'
+[env]
+DEPLOY_KEY = { value = "hunter2hunter2", redact = true }
+
+[tool_alias.deploy]
+backend = "aqua:sharkdp/bat"
+description = "Deploys with hunter2hunter2"
+EOF
+assert_not_contains "mise tool --description deploy" "hunter2"
+assert_not_contains "mise search --match-type equal deploy" "hunter2"
