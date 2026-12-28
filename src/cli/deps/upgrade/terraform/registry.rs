@@ -348,7 +348,12 @@ impl Registry {
         if !gone.is_empty() {
             warn!("{} {new} has no package for {gone}", package.path);
         }
-        let covered = covered.intersection(available).cloned().collect_vec();
+        // A lock for every platform there was is for the new ones too.
+        let all = platforms(old).is_some_and(|platforms| covered == *platforms);
+        let covered = match all {
+            true => available.iter().cloned().collect_vec(),
+            false => covered.intersection(available).cloned().collect_vec(),
+        };
         ensure!(
             unpacked.is_empty() || !covered.is_empty(),
             "it has no package for a platform the lock covers"

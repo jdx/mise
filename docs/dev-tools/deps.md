@@ -713,7 +713,8 @@ and so does `required_version`. Prereleases are left out.
 mise edits the files itself. You need neither Terraform nor OpenTofu, and it
 never runs `init`, `plan` or `apply` or reads your backend, state or credentials.
 
-The new hashes in the lock file are for the platforms it already covers. The
+The new hashes in the lock file are for the platforms it already covers. A lock
+that covers every platform of the old version covers every one of the new. The
 OpenTofu registry has those hashes. For the Terraform registry, mise checks the
 release's signature and downloads the provider for each of those platforms, which
 can take a while for a large provider locked for many. If a hash in the lock is
