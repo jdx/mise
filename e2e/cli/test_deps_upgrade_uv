@@ -312,3 +312,24 @@ assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==5.2.1
 assert_fail "test -e ran"
 mise deps upgrade uv --bump
 assert "locked django" "5.2.1"
+
+# An extra can take in another one of the same release of the project.
+mkdir "$HOME/own"
+cd "$HOME/own" || exit 1
+mise use uv@0.14.0
+cat >pyproject.toml <<TOML
+[project]
+name = "own"
+version = "1.2"
+requires-python = ">=3.12"
+[project.optional-dependencies]
+web = ["django==4.2"]
+all = ["own[web]==1.2"]
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+TOML
+mise x -- uv lock
+mise deps upgrade uv --bump
+assert "locked django" "6.1.2"
+assert_contains "cat pyproject.toml" 'all = ["own[web]==1.2"]'
