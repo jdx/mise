@@ -277,8 +277,8 @@ struct Universe {
     /// Providers whose names for a group with `bump` could not be listed,
     /// which fails only the groups with `bump`.
     bump_failed: BTreeMap<String, String>,
-    /// The packages npm's lockfile holds, which `providers` lists only the
-    /// required ones of. Read when a group excludes packages.
+    /// Every package the Cargo and npm lockfiles hold, where `providers` leaves
+    /// some out. Read when a group excludes packages.
     locked: BTreeMap<String, BTreeSet<String>>,
     /// Each package's source repository URL, by provider, for the providers a
     /// group with `source_urls` takes.
@@ -1376,11 +1376,12 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
                     .insert(Universe::key(provider, &[]), format!("{err:#}"));
             }
         }
-        if provider == "npm" && uses.iter().any(|group| !group.exclude_packages.is_empty()) {
-            match deps_upgrade::group::npm_locked_names().await {
-                Ok(names) => {
+        if uses.iter().any(|group| !group.exclude_packages.is_empty()) {
+            match deps_upgrade::group::every_locked_name(provider).await {
+                Ok(Some(names)) => {
                     universe.locked.insert(provider.to_string(), names);
                 }
+                Ok(None) => {}
                 Err(err) => {
                     universe
                         .failed
@@ -2366,6 +2367,15 @@ mod tests {
         let rest = group("npm = [\"*\"]\nbump = true");
         let claims = claim(&[("vue", &first), ("rest", &rest)], &universe);
         assert_eq!(claims[1].withheld["npm"], ["vue-core"]);
+        // So is a crate from git, which no group can name but an update of all
+        // crates moves.
+        let locked = BTreeSet::from(["serde", "from-git"].map(String::from));
+        universe.locked.insert("cargo".into(), locked);
+        let first = group("cargo = [\"from-*\"]\nexclude_packages = [\"from-git\"]");
+        let rest = group("cargo = [\"*\"]");
+        let claims = claim(&[("git", &first), ("rest", &rest)], &universe);
+        assert_eq!(claims[1].providers["cargo"], Selection::All);
+        assert_eq!(claims[1].withheld["cargo"], ["from-git"]);
         // One that leaves out all it matches takes nothing.
         let none = group(
             r#"
