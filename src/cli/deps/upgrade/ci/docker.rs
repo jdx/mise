@@ -396,7 +396,9 @@ impl<'a> Hosted<'a> {
         let date = match known(host) {
             "ghcr.io" => published(repo, digest).await,
             "quay.io" => quay_published(repo, tag, digest).await,
-            "registry-1.docker.io" | "index.docker.io" => hub_published(repo, tag, digest).await,
+            "docker.io" | "registry-1.docker.io" | "index.docker.io" => {
+                hub_published(repo, tag, digest).await
+            }
             _ if google(host) => self.tags.uploaded(digest),
             // Any registry could send such a date, but only known ones count.
             _ => None,

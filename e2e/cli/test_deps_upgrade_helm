@@ -30,9 +30,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if created:
                         lines.append(f'    created: "{created}"')
             body = "\n".join(lines) + "\n"
+        elif self.path.startswith("/hub/org/web/tags/"):
+            # When Docker Hub received each version of its chart.
+            date = NEW if self.path.endswith("/2.1.0") else OLD
+            body = json.dumps({"digest": "sha256:" + "a" * 64, "tag_last_pushed": date})
+        elif self.path.startswith("/v2/org/web/tags/list"):
+            body = json.dumps({"tags": ["1.0.0", "2.0.0", "2.1.0"]})
         elif self.path.startswith("/v2/oci/db/tags/list"):
             body = json.dumps({"tags": ["5.0.0", "5.1.0_build.1", "6.0.0", "sha256-abc.sig"]})
-        elif self.path == "/v2/" or self.path.startswith("/v2/oci/db/manifests/"):
+        elif self.path == "/v2/" or self.path.startswith(("/v2/oci/db/manifests/", "/v2/org/web/manifests/")):
             body = "{}"
         else:
             self.send_response(404)
@@ -172,6 +178,12 @@ assert "$upgrade --bump --minimum-release-age 7d --package undated --package gon
 sed -i.bak "s|$http/gone|http://me:hunter2@127.0.0.1:$HTTP_PORT/gone|" other/Chart.yaml
 assert_contains "$upgrade --bump --package gone 2>&1" "keeping gone 1.0.0: listing releases on 127.0.0.1:$HTTP_PORT"
 assert_not_contains "$upgrade --bump --package gone 2>&1" "hunter2"
+# Docker Hub says when it received a chart, under each of its names.
+hub="MISE_URL_REPLACEMENTS='{\"https://hub.docker.com/v2/repositories/\":\"http://127.0.0.1:$HTTP_PORT/hub/\",\"https://registry-1.docker.io/\":\"http://127.0.0.1:$HTTP_PORT/\"}'"
+for host in docker.io registry-1.docker.io; do
+  echo "dependencies: [{name: web, version: 1.0.0, repository: 'oci://$host/org'}]" >other/Chart.yaml
+  assert "$hub $upgrade --bump --minimum-release-age 7d --package web --dry-run --json | jq -c '.[] | [.to, .deferred]'" '["2.0.0",false]'
+done
 rm -r other
 
 # mise's own group splits off a new major version.
