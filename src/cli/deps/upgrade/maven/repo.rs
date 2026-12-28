@@ -210,6 +210,11 @@ impl Repo {
             // A version without a date waits. Not every server takes a HEAD.
             Err(err) if !self.is_public() || unavailable(&err) || status(&err) == Some(405) => {
                 debug!("asking {} for a date: {err:#}", self.id);
+                // Once for a package: every version of it can go the same way.
+                warn_once!(
+                    "the repository {} does not say when versions of {package} came out",
+                    self.id
+                );
                 return Ok(None);
             }
             Err(err) => return Err(err),
