@@ -292,15 +292,27 @@ fn newest_first<'a>(versions: impl IntoIterator<Item = &'a str>) -> Vec<String> 
 /// The versions to try in place of `selected`, which the project does not
 /// allow: what was locked, the newest of the allowed `releases` that is
 /// compatible with it, and the newest of them all, for a requirement that spans
-/// several compatible ranges. Cargo knows which of them the requirements take.
+/// several compatible ranges. Next to those, the newest prerelease of each
+/// release, for a requirement that asks for one. Cargo knows which of them the
+/// requirements take.
 fn allowed_instead<'a>(
     releases: impl Iterator<Item = &'a str>,
     selected: &str,
     locked: impl IntoIterator<Item = &'a str>,
 ) -> Vec<String> {
-    let releases: BTreeMap<_, _> = releases
+    let locked: Vec<_> = locked.into_iter().collect();
+    let oldest_locked = locked
+        .iter()
+        .filter_map(|v| semver::Version::parse(v).ok())
+        .min();
+    let (releases, prereleases): (BTreeMap<_, _>, BTreeMap<_, _>) = releases
         .filter_map(|v| Some((semver::Version::parse(v).ok()?, v)))
-        .filter(|(version, _)| version.pre.is_empty())
+        .partition(|(version, _)| version.pre.is_empty());
+    // In order, so the last one of a release is its newest.
+    let prereleases: BTreeMap<_, _> = prereleases
+        .into_iter()
+        .filter(|(version, _)| oldest_locked.as_ref().is_none_or(|old| version > old))
+        .map(|(version, v)| ((version.major, version.minor, version.patch), v))
         .collect();
     let compatible = |version: &semver::Version| {
         semver::VersionReq::parse(&format!("^{version}")).is_ok_and(|req| {
@@ -313,7 +325,12 @@ fn allowed_instead<'a>(
         .find(|(version, _)| compatible(version));
     let newest = releases.iter().next_back();
     let found = near.into_iter().chain(newest).map(|(_, version)| *version);
-    newest_first(locked.into_iter().chain(found))
+    newest_first(
+        locked
+            .into_iter()
+            .chain(found)
+            .chain(prereleases.into_values()),
+    )
 }
 
 fn replacements<'a>(
@@ -655,6 +672,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_capped_crate_can_go_back_to_a_prerelease() {
+        let instead = |releases: &[&'static str], selected, locked: &[&'static str]| {
+            allowed_instead(releases.iter().copied(), selected, locked.iter().copied())
+        };
+        // For `>=1.0.0-beta.1, <2` with a limit of `<1.0.0-beta.3`.
+        assert_eq!(
+            instead(
+                &["0.9.0", "1.0.0-beta.1", "1.0.0-beta.2"],
+                "1.0.0",
+                &["1.0.0-beta.1"]
+            ),
+            ["1.0.0-beta.2", "1.0.0-beta.1", "0.9.0"]
+        );
+        // One that Cargo refuses for `^1` does not hide the stable release.
+        assert_eq!(
+            instead(
+                &["1.4.0-rc.1", "1.5.0", "1.6.0-rc.1", "1.6.0-rc.2"],
+                "2.0.0",
+                &["1.4.0"]
+            ),
+            ["1.6.0-rc.2", "1.5.0", "1.4.0"]
+        );
     }
 
     #[test]
