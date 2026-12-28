@@ -61,6 +61,10 @@ impl Planner for Submodules {
             && !Module::read_all(root)?.is_empty())
     }
 
+    fn locks(&self, _root: &Path) -> Result<Vec<PathBuf>> {
+        Ok(vec![MODULES.into()])
+    }
+
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         let (root, opts) = (root.to_owned(), Options::new(opts)?);
         tokio::task::spawn_blocking(move || plan(&root, &opts)).await?
