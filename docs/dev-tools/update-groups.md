@@ -257,7 +257,7 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                   |
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                          |
 | `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider |
-| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers       |
+| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `go`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
 | `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                   |
 | `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                   |
 | `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                     |
@@ -324,6 +324,9 @@ and lists globs of package names:
   release needs it and also refreshes within existing requirements (`cargo`
   refreshes each crate the group takes; `npm` refreshes the lockfile when the
   group takes every npm package).
+- A `go` group with `bump = true` moves modules to
+  [new major versions](/dev-tools/deps.html#go-major-versions), which changes the
+  imports of the project, and updates its other modules within their major version.
 - A custom `plan` provider plans again after the group's tool upgrade when
   applying, commits what it applied then, and applies only the packages the
   group planned (respecting `breaking = "separate"`).
@@ -351,7 +354,8 @@ matches only when every one matches. `source_urls` applies only to `cargo`.
 #### Breaking updates
 
 With `breaking = "separate"`, each package update that its provider marks as
-breaking (such as a new major Cargo or npm requirement) opens its own pull
+breaking (such as a new major Cargo or npm requirement, or a new major version of a Go
+module) opens its own pull
 request on `<branch_prefix><group>--<provider>/<package>`. Names that git does
 not allow directly in a branch, such as `@types/node`, are sanitized with `-`
 and a short hash (`npm/types-node-<hash>`). Tools are never split because
