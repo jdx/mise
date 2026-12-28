@@ -1,6 +1,6 @@
 //! Asks package sources which versions there are, with the V3 protocol.
 //! <https://learn.microsoft.com/nuget/api/registration-base-url-resource>
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -218,10 +218,13 @@ fn has(path: &Path, package: &str) -> std::io::Result<bool> {
 /// Adds what another source has. A restore can take a version from either, so
 /// one that both have is as new as the newest of the two.
 fn combine(found: &mut Vec<Release>, more: Vec<Release>) {
+    let versions = found.iter().map(|known| Version::parse(&known.version));
+    let mut spots: BTreeMap<_, _> = versions.zip(0..).collect();
     for release in more {
-        let version = Version::parse(&release.version);
-        let same = |known: &&mut Release| Version::parse(&known.version) == version;
-        match found.iter_mut().find(same) {
+        let spot = *spots
+            .entry(Version::parse(&release.version))
+            .or_insert(found.len());
+        match found.get_mut(spot) {
             Some(known) => {
                 let dates = known.published.zip(release.published);
                 known.published = dates.map(|(a, b)| a.max(b));
@@ -327,6 +330,44 @@ mod tests {
         assert!(has(dir.path(), "Corp.Log").unwrap());
         assert!(!has(dir.path(), "Corp").unwrap());
         assert!(has(&dir.path().join("none"), "Corp").is_err());
+    }
+
+    #[test]
+    fn a_version_that_two_sources_have_is_as_new_as_the_newest() {
+        let release = |version: &str, published: Option<i64>, withdrawn| Release {
+            version: version.to_string(),
+            published: published.map(|at| jiff::Timestamp::from_second(at).unwrap()),
+            withdrawn,
+            page: None,
+        };
+        let mut found = vec![];
+        let first = [
+            ("1.0", Some(5), true),
+            ("2.0.0", Some(5), true),
+            ("3.0.0", Some(5), true),
+        ];
+        let more = [
+            ("1.0.0", Some(9), false),
+            ("4.0.0", Some(1), false),
+            ("3.0.0", None, true),
+        ];
+        for list in [first, more] {
+            combine(
+                &mut found,
+                list.map(|(v, at, off)| release(v, at, off)).into(),
+            );
+        }
+        let found = found.iter().map(|release| {
+            let at = release.published.map(|at| at.as_second());
+            (release.version.as_str(), at, release.withdrawn)
+        });
+        let expected = [
+            ("1.0", Some(9), false),
+            ("2.0.0", Some(5), true),
+            ("3.0.0", None, true),
+            ("4.0.0", Some(1), false),
+        ];
+        assert_eq!(found.collect::<Vec<_>>(), expected);
     }
 
     #[test]
