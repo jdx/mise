@@ -1383,11 +1383,12 @@ impl Copy<'_> {
                 }
                 Line::Include { .. } => {
                     if let Some((include, as_constraint)) = includes.next() {
-                        self.add(include, is_constraint || *as_constraint);
+                        // As in pip, only the option says what the file is for.
+                        self.add(include, *as_constraint);
                     }
                     continue;
                 }
-                Line::Option(option) => absolute(option, dir),
+                Line::Option(option) => absolute(option, self.root, dir),
                 Line::Local(what) => {
                     debug!("leaving {what} out of the update of {}", path.display());
                     // No index is to be asked for it when another package needs it.
@@ -1507,15 +1508,22 @@ fn local_name(place: &Path) -> Option<String> {
     Some(normalize(&name))
 }
 
-/// `option`, from a file in `dir`, as it reads from anywhere.
-fn absolute(option: &str, dir: &Path) -> String {
+/// `option`, from a file in `dir`, as it reads from anywhere. pip takes a path that
+/// is not there from where it runs, which is `root`.
+fn absolute(option: &str, root: &Path, dir: &Path) -> String {
     for name in ["--find-links", "-f"] {
         if let Some(value) = option.strip_prefix(name)
             && let value = value.trim_start_matches([' ', '\t', '=']).trim()
             && !value.contains("://")
             && !value.starts_with("file:")
         {
-            return format!("--find-links={}", dir.join(value).display());
+            let near = dir.join(value);
+            let place = if near.exists() {
+                near
+            } else {
+                root.join(value)
+            };
+            return format!("--find-links={}", place.display());
         }
     }
     option.to_string()
@@ -1811,6 +1819,35 @@ mod tests {
     }
 
     #[test]
+    fn a_constraints_file_can_include_requirements() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        write(
+            &root,
+            &[
+                ("requirements.txt", "-c constraints.txt\n"),
+                ("constraints.txt", "a==1\n-r base-requirements.txt\n"),
+                ("base-requirements.txt", "b==1\n"),
+            ],
+        );
+        let project = Project::read(&root, &[]).unwrap();
+        let mut copy = Copy {
+            project: &project,
+            root: &root,
+            raised: &BTreeSet::new(),
+            fixed: &BTreeMap::new(),
+            requirements: String::new(),
+            constraints: String::new(),
+            seen: BTreeSet::new(),
+        };
+        copy.add(Path::new("requirements.txt"), false);
+        assert_eq!(
+            (copy.requirements.as_str(), copy.constraints.as_str()),
+            ("b==1\n", "a==1\n")
+        );
+    }
+
+    #[test]
     fn files_that_include_each_other_are_updated_together() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
@@ -1818,6 +1855,7 @@ mod tests {
             &root,
             &[
                 ("pyproject.toml", "[project]\nname = 'app'\n"),
+                ("requirements/wheels/a.whl", ""),
                 (
                     "requirements/base.txt",
                     "a==1.0 --config-settings=x=y\nb>=2\n-f wheels\n-e .\n",
@@ -1870,6 +1908,9 @@ mod tests {
                 wheels.display()
             )
         );
+        let dir = root.join("requirements");
+        let links = |place: PathBuf| format!("--find-links={}", place.display());
+        assert_eq!(absolute("-f gone", &root, &dir), links(root.join("gone")));
         let app = url::Url::from_file_path(&root).unwrap();
         assert_eq!(copy.constraints, format!("app @ {app}\na>=1.0\nd==1.0\n"));
         assert!(project.check(&["e".into()]).is_ok());
