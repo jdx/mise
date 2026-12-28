@@ -710,11 +710,11 @@ import Settings from '/components/settings.vue';
 In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 `MISE_NIX_PREFER`, and `MISE_NIX_SYSTEM_STORE`), mise reads these variables:
 
-| Variable           | Values / format                         | Effect                                                                                                                                                                                         |
-| ------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                           |
-| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                               |
-| `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first, then embedded `nixpkgs`. `hosted` uses the catalog, or an entry locked from `nixpkgs`; `nixpkgs` evaluates embedded `nixpkgs` directly.    |
+| Variable           | Values / format                         | Effect                                                                                                                                                                                      |
+| ------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                        |
+| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                            |
+| `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first, then embedded `nixpkgs`. `hosted` uses the catalog, or an entry locked from `nixpkgs`; `nixpkgs` evaluates embedded `nixpkgs` directly. |
 
 ## Troubleshooting {#troubleshooting}
 
