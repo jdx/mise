@@ -232,10 +232,9 @@ impl OtherRegistries {
     fn load(root: &Path, env: &[(String, String)]) -> Self {
         let mut found = Self::default();
         for (name, value) in env {
-            if matches!(
-                name.as_str(),
-                "YARN_NPM_REGISTRY_SERVER" | "BUN_CONFIG_REGISTRY"
-            ) {
+            // In any case, as Windows and Yarn read them.
+            let is = |known: &str| name.eq_ignore_ascii_case(known);
+            if is("YARN_NPM_REGISTRY_SERVER") || is("BUN_CONFIG_REGISTRY") {
                 found.add(None, Some(value));
             }
         }
@@ -591,6 +590,7 @@ mod tests {
         for name in [
             "NPM_CONFIG_REGISTRY",
             "YARN_NPM_REGISTRY_SERVER",
+            "yarn_npm_registry_server",
             "BUN_CONFIG_REGISTRY",
         ] {
             let env = [(name, "https://npm.example/")];
