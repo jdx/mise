@@ -584,6 +584,7 @@ async fn choose<'a>(
         _ => None,
     };
     let deferred = !candidates.is_empty();
+    let mut young = vec![];
     for release in candidates {
         if let Some(cutoff) = deadline {
             let created = match &mut registry {
@@ -592,7 +593,10 @@ async fn choose<'a>(
             };
             match created {
                 Some(created) if created <= cutoff => {}
-                Some(_) => continue,
+                Some(_) => {
+                    young.push(release);
+                    continue;
+                }
                 None => return Ok(Choice::Defer),
             }
         }
@@ -601,6 +605,14 @@ async fn choose<'a>(
             true => Some(dep.version.clone()),
             false => moved(&dep.version, release),
         };
+        // Without a lock, Helm takes the newest release a requirement allows,
+        // which must not be one that is too new.
+        let written = requirement.as_deref().and_then(Requirement::parse);
+        if locked.is_none()
+            && written.is_some_and(|r| young.iter().any(|young| r.allows(&young.version)))
+        {
+            return Ok(Choice::Defer);
+        }
         return Ok(match requirement {
             Some(requirement) => Choice::Move(release, requirement),
             None => Choice::Keep,
@@ -842,6 +854,34 @@ generated: "2026-12-27T17:33:13.464545313-06:00"
         let mut changed = chart;
         changed.dependencies[1].version = "^8.0.0".into();
         assert!(check_lock(&changed, &lock).is_err());
+    }
+
+    #[tokio::test]
+    async fn without_a_lock_a_range_must_not_allow_a_young_release() {
+        let time = |text: &str| Some(text.parse::<Timestamp>().unwrap());
+        let releases: Vec<_> = [
+            ("2.0.0", "2020-01-01T00:00:00Z"),
+            ("2.1.0", "2030-01-01T00:00:00Z"),
+        ]
+        .into_iter()
+        .map(|(version, created)| Release::new(version, time(created)).unwrap())
+        .collect();
+        let source = Source::Index(String::new());
+        let deadline = time("2025-01-01T00:00:00Z");
+        for (requirement, locked, moves) in [
+            ("^1.0.0", None, false),
+            ("^1.0.0", Some("1.0.0"), true),
+            ("1.0.0", None, true),
+        ] {
+            let dep = dependency(requirement);
+            let choice = choose(&dep, locked, &source, &releases, true, deadline);
+            let choice = choice.await.unwrap();
+            assert_eq!(
+                matches!(choice, Choice::Move(..)),
+                moves,
+                "{requirement} {choice:?}"
+            );
+        }
     }
 
     #[test]
