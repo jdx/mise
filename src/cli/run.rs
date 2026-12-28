@@ -1905,6 +1905,22 @@ impl Run {
                 .or_insert_with(|| cf.clone());
         }
 
+        // A task that lacks a lock entry would otherwise fail after others ran.
+        if on_host.is_none()
+            && (Settings::get().locked
+                || combined_configs
+                    .keys()
+                    .any(|path| crate::config::tool_config_locked_in(&combined_configs, path)))
+        {
+            // Its own builder: the toolsets change once tools are installed.
+            let builder = crate::task::task_context_builder::TaskContextBuilder::new();
+            for task in &resolved_tasks {
+                let mut tools = self.tool.clone();
+                tools.extend(task.tool_args()?);
+                Box::pin(builder.toolset_to_run_task(&config, task, &tools)).await?;
+            }
+        }
+
         // Build and install toolset only after tasks resolve. A naked run that
         // does not match any task should fail without installing project tools.
         // Task startup should not fetch remote version metadata just to build

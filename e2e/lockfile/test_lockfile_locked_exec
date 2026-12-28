@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+
+# In locked mode a command does not start without a tool that has to come from
+# the lockfile. It would run another program of the same name on PATH.
+
+export MISE_LOCKFILE=1
+detect_platform
+mkdir -p decoys "$MISE_DATA_DIR/plugins"
+for name in dummy jq; do
+  printf '#!/bin/sh\necho "decoy %s"\n' "$name" >"decoys/$name"
+  chmod +x "decoys/$name"
+done
+export PATH="$PATH:$PWD/decoys"
+rm -rf "$MISE_DATA_DIR/plugins/tiny"
+ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny"
+
+mkdir project
+cd project
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "2.0.0"
+
+[tasks.first]
+run = "touch first-ran"
+[tasks.version]
+depends = ["first"]
+run = "dummy --version"
+TOML
+mise install
+mise lock
+mise reshim
+cp mise.lock good.lock
+good="This is Dummy 2.0.0! --version"
+shim="$MISE_DATA_DIR/shims/dummy"
+export MISE_LOCKED=1
+
+assert "mise x -- dummy --version" "$good"
+assert_contains "mise run version" "$good"
+assert "$shim --version" "$good"
+assert_succeed "mise env"
+
+refuses() {
+  local command
+  for command in "mise x -- dummy --version" "mise run version" "mise run --dry-run version" "$shim --version" "mise env"; do
+    rm -f first-ran
+    assert_fail_contains "$command 2>&1" "dummy@2.0.0 is not in the lockfile"
+    assert_fail_contains "$command 2>&1" "project/mise.lock"
+    assert_fail "$command >output 2>&1"
+    assert_not_contains "cat output" "decoy"
+    assert_fail "test -e first-ran"
+  done
+  assert_fail_contains "MISE_LOCKED=0 mise --locked x -- dummy --version 2>&1" "is not in the lockfile"
+}
+
+rm mise.lock
+refuses
+assert_contains "cat output" 'Run `mise lock` to add it'
+
+: >mise.lock
+refuses
+
+{
+  echo "<<<<<<< HEAD"
+  cat good.lock
+} >mise.lock
+refuses
+assert_contains "cat output" "cannot be read"
+assert_contains "cat output" "restore it from version control"
+
+if [[ $(id -u) != 0 && $(uname) != MINGW* ]]; then
+  cp good.lock mise.lock
+  chmod 000 mise.lock
+  refuses
+  assert_contains "cat output" "cannot be read"
+  chmod 644 mise.lock
+fi
+
+# A prompt keeps working, and the commands that only look say what is missing.
+: >mise.lock
+assert_succeed "mise hook-env -s bash --force"
+assert_contains "mise hook-env -s bash --force 2>&1" "dummy@2.0.0 is not in the lockfile"
+assert_succeed "mise activate bash"
+assert_contains "mise ls 2>&1" "dummy@2.0.0 is not in the lockfile"
+
+# The command that the error names works, also in locked mode.
+mise lock
+assert "mise x -- dummy --version" "$good"
+
+# Without locked mode nothing changes.
+: >mise.lock
+assert "MISE_LOCKED=0 mise x -- dummy --version" "$good"
+
+# tool_config.locked asks for the same.
+cat >>mise.toml <<'TOML'
+
+[tool_config]
+locked = true
+TOML
+: >mise.lock
+assert_fail_contains "MISE_LOCKED=0 mise x -- dummy --version 2>&1" "dummy@2.0.0 is not in the lockfile"
+assert_fail_contains "MISE_LOCKED=0 mise run version 2>&1" "dummy@2.0.0 is not in the lockfile"
+
+# A backend that records URLs.
+mkdir ../aqua
+cd ../aqua
+cat >mise.toml <<'TOML'
+[tools]
+"aqua:jqlang/jq" = "1.7.1"
+TOML
+: >mise.lock
+assert_fail_contains "mise x -- jq --version 2>&1" "aqua:jqlang/jq@1.7.1 is not in the lockfile"
+
+# Tools that the command does not need, or that do not apply here.
+mkdir ../others
+cd ../others
+cat >mise.toml <<'TOML'
+[tools]
+tiny = "1.0.0"
+dummy = "2.0.0"
+TOML
+sed '/tools.tiny/,$d' ../project/good.lock >mise.lock
+MISE_LOCKED=0 mise install tiny
+: >mise.lock
+grep -v '^lockfile_version' ../project/good.lock >>mise.lock
+assert_fail_contains "mise x -- dummy --version 2>&1" "tiny@1.0.0 is not in the lockfile"
+assert "$shim --version 2>warning" "$good"
+assert_contains "cat warning" "tiny@1.0.0 is not in the lockfile"
+assert "mise x dummy@2.0.0 -- dummy --version 2>warning" "$good"
+assert_contains "cat warning" "tiny@1.0.0 is not in the lockfile"
+: >mise.lock
+assert_fail_contains "mise x -- dummy --version 2>&1" "tiny@1.0.0, dummy@2.0.0 are not in the lockfile"
+assert_fail_contains "mise x tiny@1.0.0 -- dummy --version 2>&1" "If a config or task asks for this version"
+cat >mise.toml <<'TOML'
+[tools]
+tiny = { version = "1.0.0", os = ["none"] }
+dummy = "2.0.0"
+TOML
+cp ../project/good.lock mise.lock
+assert "mise x -- dummy --version 2>&1" "$good"
+cat >mise.toml <<'TOML'
+[tools]
+dummy = [{ version = "1.0.0", os = ["none"] }, "2.0.0"]
+TOML
+assert "mise x -- dummy --version 2>&1" "$good"
+
+# A scope that locked_scopes leaves out.
+cd ../project
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[settings]
+locked_scopes = ["project"]
+[tools]
+tiny = "1.0.0"
+TOML
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "2.0.0"
+[tasks.version]
+run = "dummy --version"
+TOML
+cp good.lock mise.lock
+assert "mise x -- dummy --version 2>&1" "$good"
+assert_contains "mise run version" "$good"
+assert "$shim --version 2>&1" "$good"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[tools]
+tiny = "1.0.0"
+TOML
+assert_fail_contains "mise x -- dummy --version 2>&1" 'Run `mise lock --global` to add it'
+mise lock --global
+assert "mise x -- dummy --version 2>&1" "$good"
+rm "$MISE_CONFIG_DIR/config.toml" "$MISE_CONFIG_DIR/mise.lock"
+
+# A monorepo project's lockfile: only the tasks that need the tool stop.
+mkdir -p ../monorepo/app
+cd ../monorepo
+cat >mise.toml <<'TOML'
+monorepo_root = true
+[monorepo]
+config_roots = ["app"]
+[tasks.version]
+run = "echo root-task"
+TOML
+cat >app/mise.toml <<'TOML'
+[tools]
+dummy = "2.0.0"
+[tasks.version]
+run = "dummy --version"
+[tasks.other]
+tools = { dummy = "1.0.0" }
+run = "dummy --version"
+TOML
+assert_contains "mise run version" "root-task"
+assert_fail_contains "mise run //app:version 2>&1" "dummy@2.0.0 is not in the lockfile"
+assert_fail "mise run version ::: //app:version >output 2>&1"
+assert_not_contains "cat output" "root-task"
+mise -C app lock
+assert_contains "mise run //app:version" "$good"
+assert_contains "mise run //app:other" "This is Dummy 1.0.0!"
+cd ../project
+
+# A misspelled tool without locked mode is still a warning.
+echo 'dummyy = "1"' | sed '1i [tools]' >"$MISE_CONFIG_DIR/config.toml"
+assert "MISE_LOCKED=0 mise x -- dummy --version 2>/dev/null" "$good"

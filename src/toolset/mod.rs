@@ -65,6 +65,7 @@ pub(crate) mod flake_layer;
 mod helpers;
 mod install_options;
 pub mod install_state;
+mod lock_entries;
 pub mod outdated_info;
 mod running;
 mod tool_deps;

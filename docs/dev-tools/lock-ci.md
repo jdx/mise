@@ -52,6 +52,26 @@ To make locked mode your personal default, set
 [`locked = true`](/configuration/settings.html#locked) in your global config.
 Locked mode reads the lockfile, so it fails when `lockfile = false`.
 
+### Running commands in locked mode {#locked-commands}
+
+In locked mode, `mise exec`, `mise run`, `mise env` and shims also need the
+lockfile. When it has no entry for a tool, or mise cannot read it, they stop
+with an error before anything starts. Without that, another program of the same
+name on `PATH` would run instead:
+
+```console
+$ MISE_LOCKED=1 mise exec -- jq --version
+mise ERROR jq@latest is not in the lockfile ~/app/mise.lock
+hint: Run `mise lock` to add it
+```
+
+`mise exec` and `mise env` check every tool of the current config, and
+`mise run` checks the tools of every task it is about to run. `mise exec TOOL`
+checks only the tools you name, and a shim only the tool it runs; they warn
+about the others. A tool that [`os`](/dev-tools/tool-options.html#os-specific-tools) excludes on
+this machine or that [`locked_scopes`](#locking-selected-scopes) exempts needs
+no entry. `mise activate` only warns, so your shell keeps working.
+
 ### Locking selected scopes
 
 By default, `--locked`, `MISE_LOCKED=1` and `locked = true` apply to tools from
