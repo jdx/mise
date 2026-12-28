@@ -2315,7 +2315,8 @@ description = "Require tool versions and download URLs to come from the lockfile
 docs = """
 Resolves tools only from lockfile entries, instead of looking versions and URLs
 up through the GitHub API or a registry. A tool with no matching entry is an
-error, both for installs and for lookups such as `mise which`, even when the
+error for installs, for lookups such as `mise which` and for
+[commands that mise runs](/dev-tools/lock-ci.html#locked-commands), even when the
 tool is already installed. Backends that lock download URLs must have one for
 the current platform, with a checksum (see
 [`locked_require_checksum`](#locked_require_checksum)), and recorded dependency graphs must be present and match

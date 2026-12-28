@@ -7,6 +7,7 @@ use crate::task::task_sources::TaskOutputsExt;
 use eyre::Result;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -410,15 +411,13 @@ pub(crate) async fn sources_are_fresh(
             file::create_dir_all(dir)?;
         }
         let existing_hash = source_existing_hash(task, &root, use_content_hash);
-        // A change of upstream projects can add files that are older than the outputs, and
-        // going back to an earlier set finds that set's baseline again. So compare the set
-        // with the one of the last successful run.
-        if task.tracks_upstream_sources() {
-            let path = upstream_set_path(task, &root);
-            if file::read_to_string(&path).ok() != Some(upstream_set(task)) {
-                debug!("upstream sources differ from {}", path.display());
-                return Ok(false);
-            }
+        // The baseline covers the files `^glob` entries selected, so a project that joins or
+        // leaves the upstream ones with a file they select no longer matches it. Without a
+        // baseline, files that joined can be older than the outputs, so timestamps alone
+        // must not make the task fresh.
+        if existing_hash.is_none() && task.tracks_upstream_sources() {
+            debug!("no stored source hash in {}", source_hash_path.display());
+            return Ok(false);
         }
         if existing_hash.as_deref().is_some_and(|h| h != source_hash) {
             debug!(
@@ -461,10 +460,7 @@ pub(crate) async fn sources_are_fresh(
             // empty file list. Same reason the mismatch branch does not write:
             // the task is about to run, and `save_checksum` records the baseline
             // once it succeeds.
-            if fresh {
-                file::write(&source_hash_path, &source_hash)?;
-            }
-            return Ok(fresh);
+            return Ok(fresh && refresh_baseline(task, &root, use_content_hash, &source_hash)?);
         }
         let sources = get_last_modified_from_metadatas(&source_metadatas);
         let outputs = get_last_modified(&root, &task.outputs.paths(task, &root))?;
@@ -479,13 +475,10 @@ pub(crate) async fn sources_are_fresh(
             }
             _ => false,
         };
-        if fresh {
-            // Write a snapshot of the current hash so future checks can detect
-            // source changes even when mtime would appear fresh (e.g. after a
-            // touch or a cache restore).
-            file::write(&source_hash_path, &source_hash)?;
-        }
-        Ok(fresh)
+        // Write a snapshot of the current hash so future checks can detect
+        // source changes even when mtime would appear fresh (e.g. after a
+        // touch or a cache restore).
+        Ok(fresh && refresh_baseline(task, &root, use_content_hash, &source_hash)?)
     };
     Ok(run().await.unwrap_or_else(|err| {
         warn!("sources_are_fresh: {err:?}");
@@ -499,15 +492,8 @@ pub(crate) async fn save_checksum(
     config: &Arc<Config>,
     dependency_snapshot: Option<&str>,
 ) -> Result<()> {
-    // Recorded even when a run has no sources left, so that the next set is compared with it.
-    if task.tracks_upstream_sources() {
-        let path = upstream_set_path(task, &task_cwd(task, config).await?);
-        if let Some(dir) = path.parent() {
-            file::create_dir_all(dir)?;
-        }
-        file::write(&path, upstream_set(task))?;
-    }
     if task.sources.is_empty() {
+        remove_superseded_baseline(task, config).await?;
         return Ok(());
     }
     let root = task_cwd(task, config).await?;
@@ -559,7 +545,10 @@ pub(crate) async fn save_checksum(
         if let Some(dir) = path.parent() {
             file::create_dir_all(dir)?;
         }
-        file::write(&path, &hash)?;
+        // Replaced whole: writing in place could leave the end of an overlapping run's longer
+        // list of upstream projects behind this one's hash.
+        let content_hash = Settings::get().task.source_freshness_hash_contents;
+        file::write_atomic_unsynced(&path, baseline_contents(task, content_hash, &hash))?;
     }
     // This run did all of the task's work.
     let _ = std::fs::remove_file(partial_run_path(task, &root));
@@ -619,46 +608,131 @@ pub(crate) async fn save_checksum(
 /// filename stem for any per-task state we write under `STATE/task-sources/`,
 /// so that changes to the task definition (sources, cmd, etc.), the config
 /// file it came from, or the working directory all invalidate state in
-/// lock-step.
+/// lock-step. `^glob` entries count as written: which projects are upstream is not part of
+/// the definition, and the files they add or take away show in the source hash.
 fn task_state_key(task: &Task, root: &Path) -> String {
     let mut hasher = DefaultHasher::new();
     task.hash(&mut hasher);
     task.config_sources().hash(&mut hasher);
     root.hash(&mut hasher);
     task.run.hash(&mut hasher);
-    task.sources.hash(&mut hasher);
+    task.declared_sources().hash(&mut hasher);
     task.outputs.patterns().hash(&mut hasher);
     format!("{:x}", hasher.finish())
 }
 
-/// The expanded `sources` of a task with `^glob` entries, as stored after a run.
-fn upstream_set(task: &Task) -> String {
-    task.sources.join("\n")
+/// What a baseline file holds: the source hash and, for a task with `^glob` entries, the
+/// freshness mode it is for and the expanded `sources` it was taken with. All of it is in one
+/// file, which the next complete run replaces whatever its mode or upstream projects, so no
+/// interrupted or overlapping run leaves behind a baseline for outputs that are gone.
+fn baseline_contents(task: &Task, content_hash: bool, source_hash: &str) -> String {
+    if task.tracks_upstream_sources() {
+        let mode = baseline_mode(content_hash);
+        format!("{mode} {source_hash}\n{}", task.sources.join("\n"))
+    } else {
+        source_hash.to_string()
+    }
 }
 
-/// Where [`upstream_set`] is stored. Unlike [`task_state_key`], the key leaves out
-/// `sources`, so one record follows the task across changes of the set.
-fn upstream_set_path(task: &Task, root: &Path) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    task.hash(&mut hasher);
-    task.config_sources().hash(&mut hasher);
-    root.hash(&mut hasher);
-    task.run.hash(&mut hasher);
-    task.outputs.patterns().hash(&mut hasher);
-    dirs::STATE
-        .join("task-sources")
-        .join(format!("{:x}-upstream", hasher.finish()))
+fn baseline_mode(content_hash: bool) -> &'static str {
+    if content_hash { "content" } else { "metadata" }
 }
 
-/// Get the path to store source hashes for a task
+/// The source hash in the contents of a baseline file, see [`baseline_contents`]. `None` for
+/// one that is for the other freshness mode.
+fn hash_in_baseline<'a>(task: &Task, content_hash: bool, baseline: &'a str) -> Option<&'a str> {
+    if !task.tracks_upstream_sources() {
+        return Some(baseline);
+    }
+    let (mode, source_hash) = baseline.split('\n').next()?.split_once(' ')?;
+    (mode == baseline_mode(content_hash)).then_some(source_hash)
+}
+
+/// Advances the baseline of a task whose check found nothing to do. Returns whether the task
+/// is still fresh: with `^glob` sources, a run with other upstream projects shares the
+/// baseline, and one that finished during the check replaced the outputs it looked at.
+fn refresh_baseline(
+    task: &Task,
+    root: &Path,
+    content_hash: bool,
+    source_hash: &str,
+) -> Result<bool> {
+    let path = sources_hash_path(task, root, content_hash);
+    if !task.tracks_upstream_sources() {
+        file::write(&path, source_hash)?;
+        return Ok(true);
+    }
+    let baseline = file::read_to_string(&path)?;
+    if hash_in_baseline(task, content_hash, &baseline) != Some(source_hash) {
+        debug!("another run replaced {}", path.display());
+        return Ok(false);
+    }
+    // Never written here, which could undo the baseline of a run finishing now. One taken with
+    // other upstream projects stays as it is, since its time tells what changed for those.
+    if baseline == baseline_contents(task, content_hash, source_hash) {
+        file::touch_file(&path)?;
+    }
+    Ok(true)
+}
+
+/// Removes the baseline of a task with `^glob` entries when it is for the other freshness mode,
+/// or when the last upstream project left and took every source with it. Once that mode or
+/// project is back it would match, although the outputs are from this run. Called before the
+/// outputs change, by a run or by a restore from the artifact cache, so that one which is then
+/// interrupted does not leave it behind.
+pub(crate) async fn remove_superseded_baseline(task: &Task, config: &Arc<Config>) -> Result<()> {
+    if !task.tracks_upstream_sources() {
+        return Ok(());
+    }
+    let root = task_cwd(task, config).await?;
+    let content_hash = Settings::get().task.source_freshness_hash_contents;
+    if task.sources.is_empty() || source_existing_hash(task, &root, content_hash).is_none() {
+        file::remove_file_if_exists(sources_hash_path(task, &root, content_hash))?;
+    }
+    Ok(())
+}
+
+/// Get the path to store source hashes for a task. Each freshness mode has its own, except
+/// for a task with `^glob` entries, see [`baseline_contents`].
 fn sources_hash_path(task: &Task, root: &Path, content_hash: bool) -> PathBuf {
-    let suffix = if content_hash { "-content" } else { "" };
+    let suffix = if task.tracks_upstream_sources() {
+        "-upstream"
+    } else if content_hash {
+        "-content"
+    } else {
+        ""
+    };
     dirs::STATE
         .join("task-sources")
         .join(format!("{}{suffix}", task_state_key(task, root)))
 }
 
-/// Path of the marker recording that this task's work is done. Its mtime is
+/// When this task's work was last done, for `task_source_files(only_changed=true)`.
+#[derive(Debug, Clone)]
+pub(crate) enum SourceBaseline {
+    /// The marker, whose mtime is read only if a template asks for it.
+    Marker(PathBuf),
+    /// The marker's mtime, read when the marker was checked. Another run can replace the
+    /// marker before a template asks.
+    Time(SystemTime),
+}
+
+impl SourceBaseline {
+    /// `None` means mise has never seen the task up to date here, so there is no
+    /// baseline to compare against and every source is outstanding work.
+    pub(crate) fn time(&self) -> Option<SystemTime> {
+        match self {
+            Self::Marker(path) => modified_time(path),
+            Self::Time(time) => Some(*time),
+        }
+    }
+}
+
+fn modified_time(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// The marker recording that this task's work is done. Its mtime is
 /// the baseline for "changed since mise last considered this task up to date":
 /// `save_checksum` writes it after a successful run, and `sources_are_fresh`
 /// writes it when a freshness check finds there is nothing to do. A *failed*
@@ -667,20 +741,44 @@ fn sources_hash_path(task: &Task, root: &Path, content_hash: bool) -> PathBuf {
 /// Callers outside this module cannot build the path themselves, because
 /// `task_state_key` hashes the working directory — it is only correct when
 /// the root comes from `task_cwd`.
-pub(crate) async fn source_baseline_path(task: &Task, config: &Arc<Config>) -> Result<PathBuf> {
+///
+/// `None` when the upstream projects of `^glob` sources differ from the ones the marker was
+/// written for: files of a project that joined can be older than the marker, which would
+/// report them as unchanged.
+pub(crate) async fn source_baseline(
+    task: &Task,
+    config: &Arc<Config>,
+) -> Result<Option<SourceBaseline>> {
     let root = task_cwd(task, config).await?;
-    Ok(sources_hash_path(
-        task,
-        &root,
-        Settings::get().task.source_freshness_hash_contents,
-    ))
+    let content_hash = Settings::get().task.source_freshness_hash_contents;
+    let path = sources_hash_path(task, &root, content_hash);
+    if !task.tracks_upstream_sources() {
+        return Ok(Some(SourceBaseline::Marker(path)));
+    }
+    let Some((time, baseline)) = read_with_time(&path) else {
+        return Ok(None);
+    };
+    let covers_these_projects = hash_in_baseline(task, content_hash, &baseline)
+        .is_some_and(|hash| baseline == baseline_contents(task, content_hash, hash));
+    Ok(covers_these_projects.then_some(SourceBaseline::Time(time)))
+}
+
+/// A file's modification time and contents, through one handle so that both are from the same
+/// file when another run replaces it meanwhile.
+fn read_with_time(path: &Path) -> Option<(SystemTime, String)> {
+    let mut file = fs::File::open(path).ok()?;
+    let time = file.metadata().and_then(|m| m.modified()).ok()?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).ok()?;
+    Some((time, contents))
 }
 
 /// Get the existing source hash for a task, if it exists
 fn source_existing_hash(task: &Task, root: &Path, content_hash: bool) -> Option<String> {
     let path = sources_hash_path(task, root, content_hash);
     if path.exists() {
-        Some(file::read_to_string(&path).unwrap_or_default())
+        let baseline = file::read_to_string(&path).unwrap_or_default();
+        hash_in_baseline(task, content_hash, &baseline).map(str::to_string)
     } else {
         None
     }
