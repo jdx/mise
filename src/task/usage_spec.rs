@@ -257,7 +257,7 @@ impl Task {
                 None => parser,
             }
         } else {
-            match task_source_checker::source_baseline_path(self, config).await {
+            match task_source_checker::source_baseline(self, config).await {
                 Ok(Some(baseline)) => parser.with_baseline(baseline),
                 Ok(None) => parser,
                 Err(err) => {

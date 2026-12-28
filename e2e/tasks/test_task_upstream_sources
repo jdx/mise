@@ -219,6 +219,23 @@ for first in 0 1; do
   echo "$without_config" >packages/app/package.json
   assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=$first mise run //packages/app:unmatched" "files:"
 done
+
+# The same holds when that run changes the outputs and then fails.
+cat <<'EOF' >packages/app/mise.toml
+[tasks.fails]
+run = "echo ran && touch out && test ! -f fail"
+sources = ["src/**", "^src/**"]
+outputs = ["out"]
+EOF
+echo "$without_config" >packages/app/package.json
+assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=0 mise run --force //packages/app:fails" "ran"
+assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=0 mise run //packages/app:fails 2>&1" "$skipped"
+echo "$with_config" >packages/app/package.json
+touch packages/app/fail
+assert_fail "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=1 mise run //packages/app:fails"
+rm packages/app/fail
+echo "$without_config" >packages/app/package.json
+assert_contains "MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=0 mise run //packages/app:fails" "ran"
 rm -r packages/config/src
 
 # With no upstream project left the task has no sources and runs. It runs again when the

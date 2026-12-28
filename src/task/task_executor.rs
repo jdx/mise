@@ -1240,6 +1240,11 @@ impl TaskExecutor {
             .await?;
         }
 
+        if !parallel_script && !self.dry_run {
+            Box::pin(crate::task::task_source_checker::remove_superseded_baselines(task, config))
+                .await?;
+        }
+
         let timer = std::time::Instant::now();
         let retries = self.retries(task, task_file.is_some());
         let mut attempt: u32 = 1;
