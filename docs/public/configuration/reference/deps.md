@@ -56,6 +56,7 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.cargo` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.github-actions` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.docker` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.terraform` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.<key>` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 
 ## Examples
@@ -234,6 +235,15 @@ sources = [".github/workflows/*.yml"]
 [deps.docker]
 run = "docker build -t local-app ."
 sources = ["Dockerfile"]
+```
+
+### `deps.terraform`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.terraform]
+run = "terraform init -backend=false"
+sources = ["*.tf", ".terraform.lock.hcl"]
 ```
 
 ### `deps.<key>`
