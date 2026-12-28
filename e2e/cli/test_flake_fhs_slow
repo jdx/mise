@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+
+# Programs that nixpkgs makes with `buildFHSEnv` in a flake's dev shell. They
+# start a Bubblewrap sandbox of their own, so this test reads the start script
+# instead of relying on a host that allows it.
+detect_platform
+[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+# Inputs relocate into the root, so it must be short.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project || exit
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+perl -0pi -e 's/packages = \[ pkgs.jq \];/packages = [ (pkgs.buildFHSEnv { name = "demo"; runScript = "true"; }) ];/' flake.nix
+git add .
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+
+script="mise x --flake -- sh -c 'readlink -f \"\$(command -v demo)\"'"
+adapted='grep -c -- "--bind-try /nix /nix"'
+
+# What mise with jdix 1.8.1 leaves: the script needs a store in /nix. Only
+# debug builds can make it.
+old=$(JDIX_TEST_OLD_FHS_START=1 bash -c "$script")
+if [[ $(bash -c "$adapted '$old'") == 0 ]]; then
+  export MISE_OFFLINE=1
+  new=$(bash -c "$script")
+  assert "$adapted '$new'" "1"
+  # Open terminals may still use the old one, and it happens once.
+  assert "$adapted '$old' || true" "0"
+  assert "$script" "$new"
+  unset MISE_OFFLINE
+else
+  echo "skipping: a release build does not make the script of an earlier version"
+  assert "$script" "$old"
+fi
+
+# It can't start inside the sandbox of mise nix dev, and mise says why.
+assert_fail_contains "mise nix dev -- demo" 'Run it with `mise exec --flake` instead'
+assert_not_contains "mise nix dev -- sh -c 'exit 1' 2>&1 || true" "buildFHSEnv"
