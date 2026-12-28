@@ -43,7 +43,7 @@ make it unreadable by older clients such as npm 6.
   Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
 - **`--bump`** — Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-  Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, also with --dry-run.
+  Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and uv can run the build code of a package that has no wheel, also with --dry-run.
 - **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
 - **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker, kubernetes, helm or terraform (repeatable)
 - **`--exclude-package <NAME>`** — Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)

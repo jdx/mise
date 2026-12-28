@@ -73,8 +73,11 @@ gem "local", path: "local"
 if false
   gem "first", "~> 1.0"
 end
+eval_gemfile "nested/Gemfile"
 RUBY
-mise x -- ruby -e 'print RUBY_VERSION' >.ruby-version
+mkdir nested
+echo 'ruby file: "version.txt"' >nested/Gemfile
+mise x -- ruby -e 'print RUBY_VERSION' | tee .ruby-version >nested/version.txt
 VERSION=2 mise x -- ruby index.rb third
 rm Gemfile.lock
 mise x -- bundle lock
@@ -101,6 +104,11 @@ assert_contains "cat Gemfile" 'gem "first", "~> 3.1" # keep this'
 assert_contains "cat Gemfile" '  gem "first", "~> 1.0"'
 assert_contains "cat Gemfile.lock" "first (3.1.4)"
 assert "mise deps upgrade bundler --bump --dry-run --json" "[]"
+# Also when Bundler has nothing to look for.
+cp Gemfile Gemfile.bumped
+sed -i.bak '/"first"/d; /second/d' Gemfile
+assert_contains "mise deps upgrade bundler --bump --dry-run 2>&1" "leaving third as it is"
+mv Gemfile.bumped Gemfile
 assert_contains "cat Gemfile.lock" "remote: local"
 
 # In groups, a breaking update gets a branch of its own.

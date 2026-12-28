@@ -31,10 +31,15 @@ define_singleton_method(:gem) do |name, *args|
   super(name, *args, options)
 end
 
-# Older releases of Bundler look for this file next to the outermost Gemfile.
+# Bundler looks for this file next to the Gemfile that names it, and in older
+# releases next to the outermost one, which here is this file.
 define_singleton_method(:ruby) do |*args|
   options = args.last.is_a?(Hash) ? args.pop : {}
-  options = options.merge(file: File.expand_path(options[:file], File.dirname(project))) if options[:file]
+  if options[:file]
+    own = File.dirname(caller_locations(1, 1).first.path)
+    files = [own, File.dirname(project)].map { |dir| File.expand_path(options[:file], dir) }
+    options = options.merge(file: files.find { |file| File.file?(file) } || files.last)
+  end
   super(*args, options)
 end
 

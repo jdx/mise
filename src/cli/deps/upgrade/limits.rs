@@ -82,7 +82,7 @@ impl Limits {
             for pattern in exclude {
                 // As uv.lock has the names.
                 let pattern = match provider {
-                    "uv" => python::normalize(pattern),
+                    "uv" => python::normalize_glob(pattern),
                     _ => pattern.clone(),
                 };
                 set.add(Glob::new(&pattern)?);
@@ -140,6 +140,17 @@ impl Limits {
     /// version of a package that these limits do not let in. A version that was
     /// there already is fine, and so is an excluded package that was not.
     pub(super) fn check(&self, path: &Path, before: &str, after: &str) -> Result<()> {
+        self.check_others(path, before, after, &BTreeSet::new())
+    }
+
+    /// The same, for every package but the ones in `own`.
+    pub(super) fn check_others(
+        &self,
+        path: &Path,
+        before: &str,
+        after: &str,
+        own: &BTreeSet<String>,
+    ) -> Result<()> {
         if self.is_empty() {
             return Ok(());
         }
@@ -148,6 +159,9 @@ impl Limits {
         let had: BTreeSet<_> = before.iter().map(|(name, _)| name).collect();
         for package in all_packages(path, after)?.difference(&before) {
             let (name, version) = package;
+            if own.contains(name) {
+                continue;
+            }
             if self.excludes(name) && had.contains(name) {
                 bail!("{}", excluded_moved(name, version));
             }

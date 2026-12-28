@@ -117,9 +117,60 @@ pub(super) fn target<'a>(versions: impl IntoIterator<Item = &'a str>) -> Option<
     }
 }
 
+/// The `target` of those of `versions` that are not older than `floor` allows.
+pub(super) fn target_from(floor: &str, versions: &[&str]) -> Option<Target> {
+    let is_older = |version: &str| {
+        let Ok(version) = Version::from_str(version) else {
+            return false;
+        };
+        // A specifier takes no prerelease that it does not name.
+        let version = match version.any_prerelease() {
+            true => version.only_release(),
+            false => version.without_local(),
+        };
+        Target::new(&version.to_string()).is_some_and(|version| !accepts(floor, &version))
+    };
+    let versions = versions.iter().copied();
+    target(versions.filter(|version| !is_older(version)))
+}
+
+/// A glob of package names, as a lockfile has the names.
+pub(super) fn normalize_glob(glob: &str) -> String {
+    static CLASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[!^]?\]?[^\]]*\]").unwrap());
+    let mut normalized = String::new();
+    let mut at = 0;
+    for class in CLASS.find_iter(glob) {
+        normalized += &normalize(&glob[at..class.start()]);
+        // Each character in it is one that a name can have there.
+        normalized += &class.as_str().to_lowercase();
+        at = class.end();
+    }
+    normalized + &normalize(&glob[at..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn releases_older_than_the_floor_do_not_count() {
+        let target = |versions: &[&str]| target_from(">=5", versions).map(|t| t.text);
+        assert_eq!(target(&["4.2", "6.1"]).as_deref(), Some("6.1"));
+        assert_eq!(target(&["4.2rc1", "6.1"]).as_deref(), Some("6.1"));
+        assert_eq!(target(&["6.0rc1", "6.1"]), None);
+        assert_eq!(target(&["4.2"]), None);
+    }
+
+    #[test]
+    fn globs_keep_their_classes() {
+        for (glob, normalized) in [
+            ("Acme_*", "acme-*"),
+            ("lib[0_9]*", "lib[0_9]*"),
+            ("[Dd]jango_[!_]x.y", "[dd]jango-[!_]x-y"),
+        ] {
+            assert_eq!(normalize_glob(glob), normalized);
+        }
+    }
 
     #[test]
     fn requirements_say_where_their_versions_are() {

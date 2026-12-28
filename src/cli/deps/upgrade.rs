@@ -94,7 +94,8 @@ pub(super) struct DepsUpgrade {
     /// Requires an explicit provider. Keeps bare Cargo requirements, and any in
     /// pyproject.toml and a Gemfile, that already accept the new release. Skips
     /// path, git and, except for Bundler, Terraform and uv, complex ranges.
-    /// Bundler runs the Gemfile to find the releases, also with --dry-run.
+    /// Bundler runs the Gemfile to find the releases, and uv can run the build
+    /// code of a package that has no wheel, also with --dry-run.
     #[usage(long)]
     bump: bool,
 
@@ -391,6 +392,7 @@ impl DepsUpgrade {
                     env.remove(&key);
                     remove.insert(key);
                 }
+                lock.check_pr_env(&env, &remove)?;
             }
             lock.workspace_command(&env, &remove)?;
             let plan = lock.plan(&self.package, &env, &remove).await?;
@@ -462,6 +464,28 @@ const AGE_EXCEPTION_VARS: [&str; 3] = [
 ];
 
 impl ProjectLock {
+    /// Refuses variables that have the package manager read other settings than
+    /// the ones in the repository, which an update in a pull request goes by.
+    fn check_pr_env(
+        &self,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> Result<()> {
+        let (name, file) = match self.provider {
+            "bundler" => ("BUNDLE_APP_CONFIG", "Gemfile.lock"),
+            "uv" => ("UV_CONFIG_FILE", "uv.lock"),
+            _ => return Ok(()),
+        };
+        let is_set = match env.get(name) {
+            Some(value) => !value.is_empty(),
+            None => !remove.contains(name) && std::env::var_os(name).is_some_and(|v| !v.is_empty()),
+        };
+        if is_set {
+            bail!("unset {name} before updating {file} in a pull request");
+        }
+        Ok(())
+    }
+
     /// Refresh only the parts that need to move to satisfy new requirements,
     /// as a bump does. Ordinary lockfile maintenance stays separate.
     fn refresh_for_bump(&mut self) {
@@ -1431,12 +1455,8 @@ pub(in crate::cli) async fn run_updates(
                 .or_else(|| std::env::var_os(name).filter(|_| !remove.contains(name)))
                 .filter(|s| !s.is_empty())
         };
-        if locks.iter().any(|l| l.provider == "bundler") && child_var("BUNDLE_APP_CONFIG").is_some()
-        {
-            bail!("unset BUNDLE_APP_CONFIG before updating Gemfile.lock in a pull request");
-        }
-        if locks.iter().any(|l| l.provider == "uv") && child_var("UV_CONFIG_FILE").is_some() {
-            bail!("unset UV_CONFIG_FILE before updating uv.lock in a pull request");
+        for lock in locks {
+            lock.check_pr_env(&env, &remove)?;
         }
         if let Some(cargo) = locks.iter().find(|l| l.provider == "cargo") {
             let root = cargo.manifest.parent().expect("absolute manifest path");

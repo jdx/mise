@@ -33,6 +33,11 @@ struct Gem {
 /// The gems in `text` that mise can edit. One that Ruby never gets to, as in a
 /// string of several lines, can be among them: Bundler says which it read.
 fn gems(text: &str) -> Vec<Gem> {
+    read_gems(text).0
+}
+
+/// The same, and the line and name of each other gem that has a requirement.
+fn read_gems(text: &str) -> (Vec<Gem>, Vec<(usize, String)>) {
     const STRING: &str = r#"(?:'[^'\\\t,]*'|"[^"\\#\t,]*")"#;
     static GEM: LazyLock<Regex> = LazyLock::new(|| {
         // What follows has to be another argument or the end of the call.
@@ -47,6 +52,7 @@ fn gems(text: &str) -> Vec<Gem> {
     static CLAUSE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\s*(~>|!=|<=|>=|=|<|>|)\s*([0-9A-Za-z.-]+)\s*$").unwrap());
     let mut gems = vec![];
+    let mut others = vec![];
     let mut start = 0;
     let mut in_comment = false;
     for (i, line) in text.split_inclusive('\n').enumerate() {
@@ -66,11 +72,13 @@ fn gems(text: &str) -> Vec<Gem> {
         let Some(captures) = GEM.captures(content) else {
             continue;
         };
+        let name = captures[1][1..captures[1].len() - 1].to_string();
         let requirements = captures.get(2).expect("the group can be empty");
         // `gem "rack", VERSION` has a requirement too, only not a plain one.
         let rest = content[requirements.end()..].trim_start();
         let next = rest.strip_prefix(',').map(str::trim_start);
         if requirements.is_empty() && next.is_some_and(|next| !OPTION.is_match(next)) {
+            others.push((i + 1, name));
             continue;
         }
         let mut versions = vec![];
@@ -91,16 +99,23 @@ fn gems(text: &str) -> Vec<Gem> {
         }
         let all_read = versions.len() == VERSION.find_iter(requirements.as_str()).count();
         if !all_read || !clauses::is_supported(&clauses) {
+            others.push((i + 1, name));
             continue;
         }
         gems.push(Gem {
             line: i + 1,
-            name: captures[1][1..captures[1].len() - 1].to_string(),
+            name,
             versions,
             clauses,
         });
     }
-    gems
+    (gems, others)
+}
+
+fn report_computed(name: &str, line: usize) {
+    info!(
+        "leaving {name} as it is: mise cannot edit its requirement on line {line} of the Gemfile"
+    );
 }
 
 /// The version of a gem in Gemfile.lock without the platform it is built for.
@@ -141,7 +156,7 @@ impl ProjectLock {
         let root = dunce::canonicalize(self.manifest.parent().expect("absolute manifest path"))?;
         let path = root.join("Gemfile");
         let text = std::fs::read_to_string(&path)?;
-        let gems = gems(&text);
+        let (gems, others) = read_gems(&text);
         for name in selected {
             if !gems.iter().any(|gem| gem.name == *name) {
                 bail!(
@@ -158,6 +173,12 @@ impl ProjectLock {
         let gems = gems.iter().filter(wanted).collect_vec();
         let mut plan = bump::Plan::default();
         if gems.is_empty() {
+            // Bundler has nothing to look for, so it does not say what it read.
+            for (line, name) in others {
+                if selected.is_empty() && !self.limits.excludes(&name) {
+                    report_computed(&name, line);
+                }
+            }
             return Ok(plan);
         }
         let before = std::fs::read_to_string(&self.lockfile)?;
@@ -171,10 +192,7 @@ impl ProjectLock {
                 match call.what.as_str() {
                     "relaxed" => {}
                     "computed" if editable.contains(call.name.as_str()) => {}
-                    "computed" => info!(
-                        "leaving {} as it is: mise cannot edit its requirement on line {} of the Gemfile",
-                        call.name, call.line
-                    ),
+                    "computed" => report_computed(&call.name, call.line),
                     file => info!(
                         "leaving {} as it is: mise edits only the Gemfile, and {file} requires it",
                         call.name

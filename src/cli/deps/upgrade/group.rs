@@ -747,6 +747,14 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
         return Ok(ProviderPlan { packages, upgrades });
     }
     let mut lock = upgrades.locks.remove(0);
+    // An excluded name can be written another way than the lockfile has it.
+    let mut only = only;
+    if let Some(names) = &mut only {
+        names.retain(|name| !lock.limits.excludes(name));
+        if names.is_empty() {
+            return Ok(ProviderPlan::default());
+        }
+    }
     if req.bump {
         if !super::bumps(provider) {
             bail!("bump needs the cargo, npm, bundler or uv provider, not {provider}");
@@ -884,6 +892,7 @@ async fn plan_bump(
     lock.refresh_for_bump();
     while only.as_ref().is_none_or(|names| !names.is_empty()) {
         let (env, remove) = planning_env().await?;
+        lock.check_pr_env(&env, &remove)?;
         lock.workspace_command(&env, &remove)?;
         let plan = lock
             .plan(only.as_deref().unwrap_or_default(), &env, &remove)

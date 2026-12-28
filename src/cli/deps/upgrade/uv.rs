@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
+use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
 use serde::Deserialize;
 use toml_edit::{Array, Document, DocumentMut, InlineTable, Item, Table, TableLike, Value};
@@ -32,14 +32,8 @@ impl Found {
     /// it takes now is for an environment that it is not for.
     fn target(&self, versions: &[&str]) -> Option<Target> {
         let floor = clauses::without_ceiling(&self.clauses).into_iter();
-        let floor = floor
-            .map(|(op, version)| format!("{op}{version}"))
-            .join(",");
-        let versions = versions.iter().copied();
-        python::target(versions.filter(|version| {
-            let version = python::target([*version]);
-            version.is_none_or(|version| python::accepts(&floor, &version))
-        }))
+        let floor = floor.map(|(op, version)| format!("{op}{version}"));
+        python::target_from(&{ floor }.join(","), versions)
     }
 }
 
@@ -51,7 +45,8 @@ struct Project {
     /// Packages from the project, a path, a URL or Git, which no index has.
     local: BTreeSet<String>,
     /// The ones of those that the copy cannot have: the project's own, and one
-    /// that its members take from different places.
+    /// that its members take from different places. The copy has a stand-in for
+    /// each, as the index they are not from is not to be asked for them.
     left_out: BTreeSet<String>,
     /// Where `[tool.uv.sources]` takes a package from.
     sources: BTreeMap<String, Item>,
@@ -216,8 +211,9 @@ impl Project {
         let sources = sources.and_then(Item::as_table_like);
         for (name, source) in sources.into_iter().flat_map(|sources| sources.iter()) {
             let name = normalize(name);
-            // A list can name extras and groups, which only the member has.
-            let is_index = is_index(source) && !(is_member && source.is_array());
+            // Extras and groups that only the member has.
+            let of_member = is_member && names_a_list(source);
+            let is_index = is_index(source) && !of_member;
             let mut source = normal_source(source);
             absolute_source(&mut source, path.parent().expect("absolute manifest path"));
             let same = |known: &Item| known.to_string() == source.to_string();
@@ -225,7 +221,7 @@ impl Project {
             if !is_index || !is_same {
                 self.local.insert(name.clone());
             }
-            if !is_same || is_workspace(&source) || is_member && source.is_array() {
+            if !is_same || is_workspace(&source) || of_member {
                 self.left_out.insert(name);
             } else {
                 self.sources.insert(name, source);
@@ -277,8 +273,9 @@ impl Project {
     /// The project's `pyproject.toml` for uv to look for releases with. The
     /// packages in `relaxed` have their requirement without a ceiling, and the
     /// others have it as it is, also those from a path, a URL or Git: what they
-    /// require limits the releases that fit.
-    fn relaxed(&self, relaxed: &BTreeSet<&str>, lock: &Lock) -> Result<String> {
+    /// require limits the releases that fit. The ones it cannot have are to be
+    /// in `stubs`.
+    fn relaxed(&self, relaxed: &BTreeSet<&str>, lock: &Lock, stubs: &Path) -> Result<String> {
         let (path, text) = &self.texts[0];
         let root = path.parent().expect("absolute manifest path");
         let doc: DocumentMut = text.parse()?;
@@ -318,6 +315,10 @@ impl Project {
         project["optional-dependencies"] = Item::Table(extras);
 
         let mut groups = rewrite_all(doc.get("dependency-groups"));
+        let mut prefix = "mise-member".to_string();
+        while (groups.iter()).any(|(name, _)| normalize(name).starts_with(&prefix)) {
+            prefix.push_str("-of");
+        }
         // The group the copy has for each list of a member.
         let mut moved = BTreeMap::new();
         for (i, (_, text)) in self.texts.iter().enumerate().skip(1) {
@@ -337,8 +338,8 @@ impl Project {
                 });
                 let list = list.flat_map(|text| self.relax(text, relaxed, None));
                 let group = match &kind {
-                    None => format!("mise-member-{i}"),
-                    Some((kind, name)) => format!("mise-member-{i}-{kind}-{name}"),
+                    None => format!("{prefix}-{i}"),
+                    Some((kind, name)) => format!("{prefix}-{i}-{kind}-{name}"),
                 };
                 if let Some(own) = own {
                     moved.insert((own.to_string(), kind), group.clone());
@@ -364,6 +365,19 @@ impl Project {
         let sources = sources.filter(|(name, _)| !self.left_out.contains(*name));
         let sources = sources.map(|(name, source)| (name.as_str(), source.clone()));
         uv["sources"] = Item::Table(sources.collect());
+        let overrides = uv.get("override-dependencies").and_then(Item::as_array);
+        let mut overrides = overrides.cloned().unwrap_or_default();
+        overrides.retain(|text| {
+            let requirement = text.as_str().and_then(Requirement::parse);
+            requirement.is_none_or(|requirement| !self.left_out.contains(&requirement.name))
+        });
+        let own = own_name.map(normalize);
+        for name in &self.left_out {
+            if Some(name) != own.as_ref() {
+                overrides.push(format!("{name} @ {}", stand_in(stubs, name)?));
+            }
+        }
+        uv["override-dependencies"] = toml_edit::value(overrides);
         if let Some(conflicts) = uv.get_mut("conflicts").and_then(Item::as_array_mut) {
             // The copy has no other package, but a group for each of its lists.
             let own_name = own_name.map(normalize);
@@ -450,6 +464,25 @@ fn normal_source(source: &Item) -> Item {
     source
 }
 
+/// Whether `source` is one or more that are only for an extra or a group.
+fn names_a_list(source: &Item) -> bool {
+    let of_list =
+        |source: &dyn TableLike| ["extra", "group"].iter().any(|k| source.contains_key(k));
+    let mut sources = source.as_array().into_iter().flatten();
+    source.as_table_like().is_some_and(of_list)
+        || sources.any(|source| {
+            source
+                .as_inline_table()
+                .is_some_and(|source| of_list(source))
+        })
+}
+
+/// Where a package that the copy cannot have is, for uv to find there.
+fn stand_in(stubs: &Path, name: &str) -> Result<url::Url> {
+    let dir = stubs.join(name);
+    url::Url::from_directory_path(&dir).map_err(|()| eyre!("no URL for {}", dir.display()))
+}
+
 /// Whether `source` is another member of the project's workspace, whose own
 /// requirements the copy has.
 fn is_workspace(source: &Item) -> bool {
@@ -464,7 +497,10 @@ fn absolute_source(source: &mut Item, dir: &Path) {
         if let Some(path) = source.get_mut("path")
             && let Some(relative) = path.as_str()
         {
-            *path = dir.join(relative).to_string_lossy().into_owned().into();
+            let absolute = dir.join(relative);
+            // Two members can lead to the same directory in different ways.
+            let absolute = dunce::canonicalize(&absolute).unwrap_or(absolute);
+            *path = absolute.to_string_lossy().into_owned().into();
         }
     };
     match source.as_value_mut() {
@@ -654,7 +690,10 @@ impl ProjectLock {
             plan.edit(path, text, edits);
         }
         if !plan.changes.is_empty() {
-            self.limits.check(&self.lockfile, &text, &resolved)?;
+            // The project itself has another version in the copy.
+            let own = &project.left_out;
+            self.limits
+                .check_others(&self.lockfile, &text, &resolved, own)?;
         }
         Ok(plan)
     }
@@ -674,7 +713,14 @@ impl ProjectLock {
         // The manifest can have the credentials of an index.
         let temp = super::private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
-        std::fs::write(dir.join("pyproject.toml"), project.relaxed(relaxed, lock)?)?;
+        let stubs = dir.join("stand-ins");
+        for name in &project.left_out {
+            crate::file::create_dir_all(stubs.join(name))?;
+            let text = format!("[project]\nname = \"{name}\"\nversion = \"0\"\n");
+            std::fs::write(stubs.join(name).join("pyproject.toml"), text)?;
+        }
+        let copy = project.relaxed(relaxed, lock, &stubs)?;
+        std::fs::write(dir.join("pyproject.toml"), copy)?;
         // The versions uv keeps for the packages that are not to move.
         std::fs::write(dir.join("uv.lock"), lockfile)?;
         for name in [".python-version", ".python-versions"] {
@@ -761,6 +807,11 @@ mod tests {
         }
     }
 
+    fn relaxed_copy(project: &Project, relaxed: &BTreeSet<&str>, lock: &Lock) -> String {
+        let stubs = std::env::temp_dir();
+        project.relaxed(relaxed, lock, &stubs).unwrap()
+    }
+
     const MANIFEST: &str = r#"
 [build-system]
 requires = ["hatchling<2"]
@@ -828,7 +879,7 @@ sibling = { path = "../sibling" }
         let project = Project::read(&project(&root, MANIFEST)).unwrap();
         let relaxed = ["django", "torch", "pytest"].into();
         let lock = Lock::parse("requires-python = '>=3.11'").unwrap();
-        let copy: toml::Table = project.relaxed(&relaxed, &lock).unwrap().parse().unwrap();
+        let copy: toml::Table = relaxed_copy(&project, &relaxed, &lock).parse().unwrap();
         let strings = |value: &toml::Value| {
             let list = value.as_array().unwrap().iter();
             list.map(|v| v.as_str().unwrap_or("(group)").to_string())
@@ -884,8 +935,8 @@ sibling = { path = "../sibling" }
              [{ package = 'gone' }, { extra = 'x' }]]\n\
              [tool.uv.workspace]\nmembers = ['api']\n";
         let project = Project::read(&project(dir.path(), manifest)).unwrap();
-        let copy = project.relaxed(&BTreeSet::new(), &Lock::parse("").unwrap());
-        let copy: toml::Table = copy.unwrap().parse().unwrap();
+        let copy = relaxed_copy(&project, &BTreeSet::new(), &Lock::parse("").unwrap());
+        let copy: toml::Table = copy.parse().unwrap();
         let groups = copy["dependency-groups"].as_table().unwrap();
         assert_eq!(
             groups["mise-member-1-extra-all"].as_array().unwrap(),
@@ -924,15 +975,29 @@ sibling = { path = "../sibling" }
         )
         .unwrap();
         let manifest = "[project]\nname = 'demo'\ndependencies = ['httpx<1', 'api']\n\
+             [dependency-groups]\nmise-member-1 = ['rich']\n\
+             [tool.uv]\noverride-dependencies = ['api>=1', 'idna<4']\n\
              [tool.uv.workspace]\nmembers = ['packages/*']\n";
         let project = Project::read(&project(dir.path(), manifest)).unwrap();
-        assert_eq!(project.found.len(), 2);
+        assert_eq!(project.found.len(), 3);
         let lock = Lock::parse("").unwrap();
-        let copy = project.relaxed(&["httpx"].into(), &lock).unwrap();
+        let copy = relaxed_copy(&project, &["httpx"].into(), &lock);
         let copy: toml::Table = copy.parse().unwrap();
         let own = copy["project"]["dependencies"].as_array().unwrap();
         assert_eq!(own.as_slice(), ["httpx".into()]);
-        let member = &copy["dependency-groups"]["mise-member-1"];
+        let groups = &copy["dependency-groups"];
+        assert_eq!(
+            groups["mise-member-1"].as_array().unwrap().as_slice(),
+            ["rich".into()]
+        );
+        // No index is asked for the member, whatever requires it.
+        let overrides = copy["tool"]["uv"]["override-dependencies"].as_array();
+        let stub = stand_in(&std::env::temp_dir(), "api").unwrap();
+        assert_eq!(
+            overrides.unwrap().as_slice(),
+            ["idna<4".into(), format!("api @ {stub}").into()]
+        );
+        let member = &groups["mise-member-of-1"];
         assert_eq!(
             member.as_array().unwrap().as_slice(),
             ["httpx>=0.27".into()]

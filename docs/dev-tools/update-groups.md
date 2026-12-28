@@ -363,6 +363,10 @@ Bundler and uv find releases that work together. A breaking update that only
 works next to another breaking one therefore gets no pull request with
 `"separate"`; a group with `breaking = "together"` takes both.
 
+Only an update that has to raise a requirement is split off. A release that the
+requirement already allows arrives with the lockfile refresh of the group, even
+when it is a new major version.
+
 Each run also inspects open pull requests on the group's `--` branches that the
 current plan no longer includes (because the update landed, stopped being
 breaking, moved to another group, or `breaking` changed):

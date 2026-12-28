@@ -84,6 +84,8 @@ assert "cmp pyproject.toml original.toml && cmp uv.lock original.lock"
 assert_contains "cat ../log" "private internal"
 assert_not_contains "cat ../log" "public internal"
 assert_contains "mise deps upgrade uv --bump --dry-run 2>&1" "leaving the requirement of numpy as it is"
+# The name of the project itself can be among the excluded ones.
+assert_contains "mise deps upgrade uv --bump --exclude-package 'app*' --dry-run" "pytest ~=7.0 -> ~=9.2"
 
 # Only the requirements change, and only their packages move.
 mise deps upgrade uv --bump --package Django --package packaging --minimum-release-age 7d
@@ -222,6 +224,26 @@ sed -i.bak 's/^package = false$/&\nconflicts = [[{ package = "member", extra = "
 mise x -- uv lock
 assert "locked numpy" "1.26 2.3"
 assert_contains "mise deps upgrade uv --bump --dry-run" "helper ~=1.0 -> ~=2.0"
+# A directory that two of them name in different ways limits a bump, and no index
+# is asked for a member that a package there requires.
+mkdir ../tool
+cat >../tool/pyproject.toml <<'TOML'
+[project]
+name = "tool"
+version = "1.0"
+dependencies = ["member", "django<6"]
+TOML
+sed 's/"member"\]/"member", "tool"]/; s/^member = .*/&\ntool = { path = "..\/tool" }/' plain.toml >pyproject.toml
+sed 's/"helper~=1.0"/&, "tool"/' member.toml >packages/member/pyproject.toml
+cat >>packages/member/pyproject.toml <<'TOML'
+[tool.uv.sources]
+tool = { path = "../../../tool" }
+TOML
+mise x -- uv lock
+: >../../log
+assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==5.2.1"
+assert_contains "cat ../../log" "public django"
+assert_not_contains "cat ../../log" "member"
 mv plain.toml pyproject.toml
 mv member.toml packages/member/pyproject.toml
 mise x -- uv lock
