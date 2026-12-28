@@ -185,7 +185,7 @@ impl ProjectLock {
     /// move back.
     fn locked_after(&self, contents: &str, cutoff: Timestamp) -> Result<Exemptions> {
         let mut exemptions = Exemptions::new();
-        for ((name, version), (first, published)) in uv_dates(contents)? {
+        for ((name, version), (first, published)) in uv_dates(contents)?.0 {
             if first <= cutoff || self.fixes.is_worse(&name, &version) {
                 continue;
             }
@@ -207,7 +207,8 @@ impl ProjectLock {
 
     /// The packages with a version in uv.lock that is neither old enough, nor a
     /// fix, nor was there `before`. An advisory is about the release on PyPI, so one
-    /// from another index is not known to have the fix.
+    /// from another index is not known to have the fix. One without a date is not
+    /// known to be old enough.
     fn too_young(&self, before: &str, after: &str, cutoff: Timestamp) -> Result<BTreeSet<String>> {
         let before = all_packages(&self.lockfile, before)?;
         let public = public_packages(&self.lockfile, after)?;
@@ -216,12 +217,11 @@ impl ProjectLock {
             self.is_fix(name, version)
                 && public.any(|(n, v, source)| (n, v) == (name, version) && *source == Source::PyPi)
         };
-        let young = uv_dates(after)?
-            .into_iter()
-            .filter(|(package, (first, _))| {
-                *first > cutoff && !before.contains(package) && !is_fix(package)
-            });
-        Ok(young.map(|((name, _), _)| name).collect())
+        let (dates, undated) = uv_dates(after)?;
+        let young = dates.into_iter().filter(|(_, (first, _))| *first > cutoff);
+        let young = young.map(|(package, _)| package).chain(undated);
+        let young = young.filter(|package| !before.contains(package) && !is_fix(package));
+        Ok(young.map(|(name, _)| name).collect())
     }
 
     /// Moves the gems with a fix that `cmd`, an ordinary Bundler update, left at
@@ -491,9 +491,9 @@ async fn pypi_release(name: &str, version: &str) -> Result<(Timestamp, Timestamp
     }
 }
 
-/// The versions in uv.lock with the dates of their files. An index need not give
-/// any.
-fn uv_dates(contents: &str) -> Result<Published> {
+/// The versions in uv.lock with the dates of their files, and the ones from an index
+/// that gave no date.
+fn uv_dates(contents: &str) -> Result<(Published, BTreeSet<(String, String)>)> {
     #[derive(Deserialize)]
     struct Lock {
         #[serde(default)]
@@ -503,6 +503,8 @@ fn uv_dates(contents: &str) -> Result<Published> {
     struct Package {
         name: String,
         version: Option<String>,
+        #[serde(default)]
+        source: BTreeMap<String, toml::Value>,
         sdist: Option<File>,
         #[serde(default)]
         wheels: Vec<File>,
@@ -513,13 +515,25 @@ fn uv_dates(contents: &str) -> Result<Published> {
         upload_time: Option<String>,
     }
     let lock: Lock = toml::from_str(contents)?;
-    let packages = lock.package.into_iter().filter_map(|package| {
+    let mut published = Published::new();
+    let mut undated = BTreeSet::new();
+    for package in lock.package {
+        let Some(version) = package.version else {
+            continue;
+        };
         let files = package.sdist.iter().chain(&package.wheels);
         let dates = files.filter_map(|file| file.upload_time.as_ref()?.parse().ok());
-        let dates = dates.minmax().into_option()?;
-        Some(((package.name, package.version?), dates))
-    });
-    Ok(packages.collect())
+        match dates.minmax().into_option() {
+            Some(dates) => {
+                published.insert((package.name, version), dates);
+            }
+            None if package.source.contains_key("registry") => {
+                undated.insert((package.name, version));
+            }
+            None => {}
+        }
+    }
+    Ok((published, undated))
 }
 
 #[cfg(test)]
@@ -634,6 +648,24 @@ mod tests {
         });
         assert_eq!(runs, [until, &pinned, ""]);
         assert_eq!(read(), before);
+
+        // Another package comes along without a date, so it may be too young. One that
+        // is not from an index has no age.
+        let along = format!("{fixed}[[package]]\nname = \"b\"\nversion = \"1.0.0\"\n");
+        for (source, expected) in [
+            ("registry = \"https://example.com/simple\"", vec![until, ""]),
+            ("git = \"https://example.com/b\"", vec![until]),
+        ] {
+            let along = format!("{along}source = {{ {source} }}\n");
+            let runs = run(&lock, &before, fixes(), |args| {
+                Ok(if args.is_empty() {
+                    before.clone()
+                } else {
+                    along.clone()
+                })
+            });
+            assert_eq!(runs, expected);
+        }
 
         // Another index has the version, which need not be the release with the fix.
         let elsewhere = fixed.replace("https://pypi.org/simple", "https://example.com/simple");
