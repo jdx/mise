@@ -11,6 +11,7 @@ use eyre::{Result, WrapErr, bail};
 use super::{BootstrapFollowUp, BootstrapPart, bootstrap_part_name};
 use crate::hash;
 use crate::system::bootstrap_user::{self, BootstrapUser};
+use crate::system::restart_gate;
 
 /// The exit code of a part that finished but left settings a person has to
 /// fix, such as a sandboxed app's preferences. It has already printed them;
@@ -520,6 +521,9 @@ fn run_part_status(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) 
         .args(flags.args())
         .envs(crate::env::mise_env_for_child())
         .stdin(Stdio::piped());
+    if restart_gate::forced() {
+        command.env(restart_gate::FORCE_ENV, "1");
+    }
     let mut child = command.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             eyre::eyre!(

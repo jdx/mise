@@ -214,6 +214,10 @@ mise bootstrap linux systemd-units status
 mise bootstrap services status
 ```
 
+If you installed with `--env`, set the same environments first, such as
+`export MISE_ENV=production`. These commands also read the account's own global
+config, which a pull run leaves out.
+
 ## Keep mise up to date {#self-update}
 
 The service runs the pinned mise executable, and nothing changes it unless

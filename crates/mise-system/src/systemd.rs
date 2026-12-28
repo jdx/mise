@@ -319,7 +319,7 @@ pub(crate) fn unavailable_reason_for(
         Some("`systemctl` not found".to_string())
     } else if !user
         .runtime_dir()
-        .is_some_and(|dir| user_manager_socket_available(&dir))
+        .is_some_and(|dir| user_manager_listens(&dir))
     {
         let name = &user.name;
         Some(format!(
@@ -962,6 +962,20 @@ fn user_manager_available() -> bool {
 
 fn user_manager_socket_available(runtime_dir: &Path) -> bool {
     runtime_dir.join("systemd/private").exists() || runtime_dir.join("bus").exists()
+}
+
+/// Whether something accepts connections on a socket of the user manager. One
+/// that did not exit cleanly leaves its socket behind.
+#[cfg(unix)]
+fn user_manager_listens(runtime_dir: &Path) -> bool {
+    ["systemd/private", "bus"]
+        .iter()
+        .any(|socket| std::os::unix::net::UnixStream::connect(runtime_dir.join(socket)).is_ok())
+}
+
+#[cfg(not(unix))]
+fn user_manager_listens(_runtime_dir: &Path) -> bool {
+    false
 }
 
 fn sudo_invoking_user() -> Option<String> {
@@ -1613,6 +1627,21 @@ mod tests {
         ] {
             assert!(!unit_file_state_is_enabled(state), "{state}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_left_behind_is_no_user_manager() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!user_manager_listens(dir.path()));
+        std::fs::create_dir(dir.path().join("systemd")).unwrap();
+        drop(UnixListener::bind(dir.path().join("systemd/private")).unwrap());
+        assert!(dir.path().join("systemd/private").exists());
+        assert!(!user_manager_listens(dir.path()));
+        let _bus = UnixListener::bind(dir.path().join("bus")).unwrap();
+        assert!(user_manager_listens(dir.path()));
     }
 
     #[test]
