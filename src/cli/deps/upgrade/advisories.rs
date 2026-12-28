@@ -670,28 +670,30 @@ impl ActionAdvisories {
         fixed
     }
 
-    /// For each repository of actions, the release that fixes an advisory for a
-    /// version in `used`, and that version.
+    /// For each repository of actions, as `used` spells it, the release that fixes an
+    /// advisory for a version in `used`, and that version.
     pub(super) fn fixes(
         &self,
         used: &BTreeSet<(String, String)>,
     ) -> BTreeSet<(String, String, String)> {
-        let mut versions: BTreeMap<OsvPackage, Vec<(String, Vec<Advisory>)>> = BTreeMap::new();
+        // GitHub ignores the case of a repository's name.
+        type Used = Vec<(OsvPackage, String, Vec<Advisory>)>;
+        let mut repos: BTreeMap<String, Used> = BTreeMap::new();
         for (name, version) in used {
             let package = action_package(name);
             let affecting = self.affecting(&package, version);
-            versions
-                .entry(package)
+            repos
+                .entry(package.name.to_ascii_lowercase())
                 .or_default()
-                .push((version.clone(), affecting));
+                .push((package, version.clone(), affecting));
         }
         let mut fixes = BTreeSet::new();
-        for (package, versions) in versions {
-            let locked = versions.iter().filter_map(|(version, held)| {
+        for versions in repos.into_values() {
+            let locked = versions.iter().filter_map(|(_, version, held)| {
                 Some((Release::parse(ACTIONS, version)?, held.clone()))
             });
             let locked: Vec<Held> = locked.collect();
-            for (version, held) in &versions {
+            for (package, version, held) in &versions {
                 let mut candidate = Candidate::new(
                     package.clone(),
                     version.clone(),
@@ -701,7 +703,7 @@ impl ActionAdvisories {
                 for _ in 0..MAX_ROUNDS {
                     let Some(tried) = candidate.take() else { break };
                     let fix = tried.fix.to_string();
-                    match tried.check(self.affecting(&package, &fix).iter()) {
+                    match tried.check(self.affecting(package, &fix).iter()) {
                         Checked::Safe => {
                             fixes.insert((package.name.clone(), version.clone(), fix));
                         }
@@ -898,6 +900,8 @@ mod tests {
             advisory("B", "acme/scan", "3.26.11", Some("3.28.3")),
             advisory("C", "acme/bad", "0", Some("2")),
             advisory("D", "acme/bad", "2.0.0", None),
+            advisory("E", "acme/two", "0", Some("1.5.0")),
+            advisory("F", "acme/two", "1.0.0", None),
         ]);
         let fix = |name: &str, version: &str| {
             let used = BTreeSet::from([(name.to_string(), version.to_string())]);
@@ -917,6 +921,13 @@ mod tests {
         assert_eq!(fix("acme/files", "main"), "");
         // The fix has an advisory of its own.
         assert_eq!(fix("acme/bad", "v1.0.0"), "");
+        // So it has for an older version in use, however that one spells the name.
+        assert_eq!(fix("acme/two", "v1.1.0"), "acme/two@1.5.0");
+        for older in ["acme/two", "Acme/Two"] {
+            let used = [("acme/two", "v1.1.0"), (older, "v0.9.0")];
+            let used = used.map(|(n, v)| (n.to_string(), v.to_string()));
+            assert!(known.fixes(&used.into()).is_empty(), "{older}");
+        }
         // An update fixes an advisory only when no other use still has it.
         let fixed = |used: &[(&str, &str)]| {
             let used = used.iter().map(|(n, v)| (n.to_string(), v.to_string()));
