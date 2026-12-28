@@ -2080,10 +2080,24 @@ impl Client {
     ) -> Result<()> {
         let url = url.into_url()?;
         let headers = host_auth_headers(&url)?;
+        self.download_file_with_headers_limited(url, path, &headers, max_bytes, pr)
+            .await
+    }
+
+    /// [`Client::download_file_limited`] with `headers` and no credentials that
+    /// [`host_auth_headers`] adds by host alone, for a URL a third party chose.
+    pub async fn download_file_with_headers_limited(
+        &self,
+        url: Url,
+        path: &Path,
+        headers: &HeaderMap,
+        max_bytes: u64,
+        pr: Option<&dyn SingleReport>,
+    ) -> Result<()> {
         self.download_file_with_pin_limited(
             url.clone(),
             path,
-            &headers,
+            headers,
             None,
             pr,
             DownloadOptions {

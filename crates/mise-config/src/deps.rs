@@ -42,6 +42,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "kubernetes",
     "git-submodule",
     "nix",
+    "terraform",
 ];
 
 /// Refresh the project's dependencies in a temporary copy of the listed files.

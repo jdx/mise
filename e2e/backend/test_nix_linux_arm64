@@ -81,3 +81,42 @@ fi
 # A version that no platform has is still an error.
 request split 9.9
 assert_fail_contains "mise lock $platforms" "nix:split@9.9 is not available: pinned nixpkgs provides"
+
+# The locked version was on every platform, and the new one is not on Linux arm64.
+new_nixpkgs="MISE_NIXPKGS_NAR=$MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH=$MISE_NIXPKGS_NAR_HASH"
+MISE_NIXPKGS_NAR="$PWD/old.nar"
+MISE_NIXPKGS_NAR_HASH="$(python3 - "$PWD/arm64.nar" "$MISE_NIXPKGS_NAR" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+nar = Path(sys.argv[1]).read_bytes()
+for version in (b'"1.0"', b'"1.1"'):
+    assert nar.count(version) == 1
+    nar = nar.replace(version, b'"0.9"')
+Path(sys.argv[2]).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+)"
+request split 0.9
+assert_succeed "mise lock $platforms"
+assert "grep -c '^nix_record = ' mise.lock" "4"
+cp mise.lock old.lock
+refused="failed to resolve nix:split@1.0 for linux-arm64; refusing to replace locked version(s) 0.9"
+for mode in generate merge; do
+  request split 1.0
+  cp old.lock mise.lock
+  if [[ $MISE_PLATFORM == linux-arm64* ]]; then
+    # mise does not leave out the platform it runs on.
+    assert_fail_contains "MISE_LOCKFILE_MODE=$mode $new_nixpkgs mise lock" "$refused"
+    assert_succeed "cmp old.lock mise.lock"
+    continue
+  fi
+  # A platform that the user named is not left out either.
+  assert_fail_contains "MISE_LOCKFILE_MODE=$mode $new_nixpkgs mise lock $platforms" "$refused"
+  assert_fail_contains "MISE_LOCKFILE_MODE=$mode MISE_LOCKFILE_PLATFORMS=linux-arm64 $new_nixpkgs mise lock" "$refused"
+  assert_succeed "cmp old.lock mise.lock"
+  assert_contains "MISE_LOCKFILE_MODE=$mode $new_nixpkgs mise lock 2>&1" "nix:split@1.0 is not available for linux-arm64: pinned nixpkgs provides nix:split@1.1 there"
+  assert "grep '^version = ' mise.lock" 'version = "1.0"'
+  assert "grep -c '^nix_record = ' mise.lock" "2"
+  assert "grep -cE '^ +\"linux-arm64(-musl)?\",$' mise.lock" "2"
+done

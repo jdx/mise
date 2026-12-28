@@ -1134,6 +1134,9 @@ pub struct Retained<'a> {
     /// a dependency graph is resolved against. `None` is the config of the
     /// directory mise runs in, as `mise lock` resolves.
     pub config: Option<&'a Arc<Config>>,
+    /// The lockfile is updated after an install or a config change, not by `mise lock`.
+    /// Output that is not redrawn then has one line in total, not one per target.
+    pub after_install: bool,
 }
 
 static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
@@ -1147,6 +1150,7 @@ impl Retained<'static> {
             task_file_skipped: false,
             lockfile_version: None,
             config: None,
+            after_install: false,
         }
     }
 
@@ -1158,6 +1162,7 @@ impl Retained<'static> {
             task_file_skipped: false,
             lockfile_version: None,
             config: None,
+            after_install: false,
         }
     }
 }
@@ -1395,6 +1400,9 @@ pub async fn generate(
         finished: false,
     };
     report.set_length(targets.len() as u64);
+    let report_targets = !retained.after_install
+        || MultiProgressReport::get().use_tty_install_output()
+        || Settings::get().verbose;
     let semaphore = Arc::new(Semaphore::new(crate::jobs::normalize(jobs)));
     let mut tasks = JoinSet::new();
     let mut resolved = Vec::new();
@@ -1575,12 +1583,14 @@ pub async fn generate(
             };
         completed += 1;
         report.set_position(completed);
-        report.set_message(format!(
-            "{}@{} {}",
-            resolution.0,
-            resolution.1,
-            resolution.3.to_key()
-        ));
+        if report_targets {
+            report.set_message(format!(
+                "{}@{} {}",
+                resolution.0,
+                resolution.1,
+                resolution.3.to_key()
+            ));
+        }
         resolved.push((ordinal, request, resolution));
     }
     resolved.sort_by_key(|(ordinal, _, _)| *ordinal);
@@ -1929,7 +1939,7 @@ pub async fn generate(
         &aube_config,
         &mut candidate,
         &aube_tools,
-        Some(report.as_ref()),
+        report_targets.then_some(report.as_ref()),
         false,
     ))
     .await?;
@@ -3403,6 +3413,7 @@ mod tests {
                 task_file_skipped: false,
                 lockfile_version: None,
                 config: None,
+                after_install: false,
             },
             PlatformSelection::Default,
             1,
@@ -4955,6 +4966,7 @@ mod tests {
                     task_file_skipped: false,
                     lockfile_version: None,
                     config: None,
+                    after_install: false,
                 },
                 selection,
                 1,

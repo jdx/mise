@@ -4,6 +4,20 @@ local function shell_quote(value)
     return "'" .. value:gsub("'", "'\\''") .. "'"
 end
 
+-- Runs Python rather than looking for it on PATH: Windows has a `python` that
+-- only opens the Microsoft Store and exits with an error.
+local function has_python()
+    local ret
+    if RUNTIME.osType == "windows" then
+        ret = os.execute("python --version >nul 2>nul")
+    else
+        ret = os.execute(
+            '"${EMSDK_PYTHON:-python3}" --version >/dev/null 2>&1 || python --version >/dev/null 2>&1'
+        )
+    end
+    return ret == true or ret == 0
+end
+
 function PLUGIN:PostInstall(ctx)
     local sdkInfo = ctx.sdkInfo and ctx.sdkInfo[PLUGIN.name] or ctx
     local mainPath = sdkInfo.path
@@ -45,7 +59,13 @@ function PLUGIN:PostInstall(ctx)
     end
 
     if ret ~= true and ret ~= 0 then
-        error("Failed to install emscripten version " .. install_version)
+        local message = "Failed to install emscripten version " .. install_version
+        if not has_python() then
+            message = message
+                .. ": emsdk needs Python, and no working Python was found on PATH."
+                .. " Install Python, or add it to the project with `mise use python`, then try again"
+        end
+        error(message)
     end
 
     if RUNTIME.osType == "windows" then
