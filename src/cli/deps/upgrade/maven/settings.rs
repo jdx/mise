@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use eyre::{Result, WrapErr, ensure, eyre};
 use roxmltree::Node;
 
 use super::super::tools::{Tools, is_there};
