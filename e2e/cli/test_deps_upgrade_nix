@@ -77,7 +77,7 @@ assert "mise deps upgrade nix" ""
 # mise's own groups have one for it, which does not wait for a release age.
 cp ../saved.lock flake.lock
 git add .
-plan="mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'"
+plan="mise upgrade --pr --group nix --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'"
 assert "$plan" "mise/upgrade-nix dep,other"
 assert "MISE_MINIMUM_RELEASE_AGE=3d $plan" "mise/upgrade-nix dep,other"
 
@@ -89,6 +89,7 @@ exclude_packages = ["other"]
 minimum_release_age = "0s"
 TOML
 git add .
+plan="${plan/group nix/group inputs}"
 assert "$plan" "mise/upgrade-inputs dep"
 sed -i.bak '/^exclude/d; s/"\*"/"oth*"/' mise.toml
 assert "$plan" "mise/upgrade-inputs other"
