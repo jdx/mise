@@ -179,6 +179,7 @@ use crate::plugins::PluginType;
 use crate::watch_files::WatchFile;
 use crate::wildcard::wildcard_match;
 pub use command_wrapper::{CommandWrapper, CommandWrapperOptions};
+use mise_util::env::env_key_eq;
 
 pub(crate) type AliasMap = IndexMap<String, Alias>;
 pub type ConfigMap = IndexMap<PathBuf, Arc<dyn ConfigFile>>;
@@ -1512,7 +1513,7 @@ impl Config {
         env: &EnvMap,
         exclusions: &BTreeSet<String>,
     ) {
-        self.add_matching_redactions(redactions, env, exclusions, env_name_matches);
+        self.add_matching_redactions(redactions, env, exclusions, env_name_matches, env_key_eq);
     }
 
     /// [`Self::add_redactions_excluding`] for `[vars]`, whose names are exact on every platform.
@@ -1522,7 +1523,7 @@ impl Config {
         vars: &EnvMap,
         exclusions: &BTreeSet<String>,
     ) {
-        self.add_matching_redactions(redactions, vars, exclusions, wildcard_match);
+        self.add_matching_redactions(redactions, vars, exclusions, wildcard_match, |a, b| a == b);
     }
 
     fn add_matching_redactions(
@@ -1531,6 +1532,7 @@ impl Config {
         env: &EnvMap,
         exclusions: &BTreeSet<String>,
         matches: fn(&str, &str) -> bool,
+        same_name: fn(&str, &str) -> bool,
     ) {
         let mut r = _REDACTOR.lock().unwrap();
         // Redactions are intentionally append-only. An exclusion prevents this key from
@@ -1540,7 +1542,9 @@ impl Config {
             .into_iter()
             .flat_map(|pattern| {
                 env.iter()
-                    .filter(|(k, _)| !exclusions.contains(*k) && matches(k, &pattern))
+                    .filter(|(k, _)| {
+                        !exclusions.iter().any(|name| same_name(name, k)) && matches(k, &pattern)
+                    })
                     .flat_map(|(_, v)| secret_patterns(v))
                     .collect::<Vec<_>>()
             })
@@ -1565,8 +1569,22 @@ impl Config {
 /// Whether the redaction `pattern` selects the environment variable `name`. Like the names
 /// themselves, a pattern ignores case on Windows.
 pub fn env_name_matches(name: &str, pattern: &str) -> bool {
-    wildcard_match(name, pattern)
-        || (cfg!(windows) && wildcard_match(&name.to_uppercase(), &pattern.to_uppercase()))
+    if !cfg!(windows) || !pattern.contains(['*', '?']) {
+        return wildcard_match(name, pattern) || env_key_eq(name, pattern);
+    }
+    // Windows compares names one character at a time, so `ß` is not `SS`.
+    let fold = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                let mut upper = c.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(upper), None) => upper,
+                    _ => c,
+                }
+            })
+            .collect()
+    };
+    wildcard_match(&fold(name), &fold(pattern))
 }
 
 fn configs_at_root<'a>(dir: &Path, config_files: &'a ConfigMap) -> Vec<&'a Arc<dyn ConfigFile>> {

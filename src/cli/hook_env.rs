@@ -199,7 +199,10 @@ impl HookEnv {
             _ => true,
         });
         let kept = kept_override_patches(&old_patches, &env::PRISTINE_ENV, &diff_patches, |key| {
-            mise_env.contains_key(key) || caller_env_keys.contains(key)
+            mise_env.contains_key(key)
+                || caller_env_keys
+                    .iter()
+                    .any(|name| mise_util::env::env_key_eq(name, key))
         });
         let mut patches = diff_patches;
         patches.extend(kept);

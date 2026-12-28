@@ -260,12 +260,7 @@ impl Config {
                                 mise_util::env::vars_without_inherited_secrets(),
                             );
                             for (k, v) in items {
-                                crate::config::env_directive::assign(
-                                    &mut env_results.env,
-                                    k,
-                                    v,
-                                    env_file.clone(),
-                                );
+                                env_results.assign_env(k, v, env_file.clone());
                             }
                             if let Some(err) = err {
                                 warn!(

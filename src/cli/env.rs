@@ -12,6 +12,7 @@ use crate::github::oauth::{EXPORT_MARKER_ENV, is_export_marker};
 use crate::shell::{ShellType, get_shell};
 use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
 use indexmap::IndexSet;
+use mise_util::env::env_key_eq;
 
 /// Print the environment for the current configuration
 ///
@@ -165,7 +166,7 @@ impl Env {
                 // A tools-aware assignment overrides a config-level exclusion, as a task
                 // assignment does in the task context builder.
                 for key in tools_env_results.env.keys() {
-                    exclusions.remove(key);
+                    crate::config::env_directive::remove_name(&mut exclusions, key);
                 }
                 exclusions.extend(tools_env_results.redaction_exclusions.iter().cloned());
             }
@@ -395,7 +396,7 @@ struct RedactedKeys {
 
 impl RedactedKeys {
     fn matches(&self, key: &str) -> bool {
-        !self.exclusions.contains(key)
+        !self.exclusions.iter().any(|name| env_key_eq(name, key))
             && self
                 .patterns
                 .iter()
