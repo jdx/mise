@@ -525,6 +525,21 @@ fn existing_install_is_handed_over_with_the_appdir_in_its_receipt() -> Result<()
     assert_eq!(dir(&cask, &["/Applications/Foo.app", custom_app])?, None);
     assert_eq!(dir(&cask, &[])?, None);
 
+    // The API's shape for the same cask, with the default location beside it.
+    cask.artifacts = vec![serde_json::json!({
+        "app": ["Foo.app"], "target": "/Applications/Foo.app"
+    })];
+    assert_eq!(dir(&cask, &[custom_app])?, some(custom));
+    assert_eq!(
+        dir(&cask, &["/Applications/Foo.app"])?,
+        some("/Applications")
+    );
+    assert_eq!(
+        dir(&cask, &["/Applications/Mine/Foo.app"])?,
+        some("/Applications/Mine")
+    );
+    assert_eq!(dir(&cask, &["/Users/me/Applications/Old.app"])?, None);
+
     // An appdir may be the prefix's own Applications directory.
     let prefix_apps = tmp.path().canonicalize()?.join("Applications");
     let prefix_app = prefix_apps.join("Foo.app");
@@ -547,6 +562,12 @@ fn existing_install_is_handed_over_with_the_appdir_in_its_receipt() -> Result<()
     let default_app = "/Applications/Sub/Foo.app";
     assert_eq!(dir(&cask, &[default_app])?, some("/Applications"));
     assert_eq!(dir(&cask, &["/Users/me/Applications/Sub/Foo.app"])?, None);
+
+    // Any parent of this target reproduces it, so the appdir stays unknown.
+    cask.artifacts = vec![serde_json::json!({
+        "app": ["Foo.app", {"target": "/Users/me/Elsewhere/Sub/Foo.app"}]
+    })];
+    assert_eq!(dir(&cask, &["/Users/me/Elsewhere/Sub/Foo.app"])?, None);
 
     // Nothing was placed in an appdir, so the current one is recorded.
     cask.artifacts = vec![serde_json::json!({"font": ["Foo.ttf"]})];

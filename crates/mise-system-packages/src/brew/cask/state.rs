@@ -274,16 +274,40 @@ fn hardcodes_default_app_dir(cask: &Cask) -> bool {
 /// keep the apps there.
 pub(super) fn installed_app_dir(cask: &Cask, receipt: &CaskReceipt) -> Option<PathBuf> {
     let artifacts = cask_artifacts(cask).ok()?;
-    // Only a relative target sits directly in the appdir. An absolute one may be
-    // in a subdirectory, and an input method is never in the appdir.
-    let relative = artifacts.apps.iter().position(|app| {
-        app.target_name()
-            .is_ok_and(|name| !name.contains('/') && !name.starts_with(INPUT_METHOD_TARGET_PREFIX))
+    let names = artifacts
+        .apps
+        .iter()
+        .map(|app| app.target_name())
+        .collect::<Result<Vec<_>>>()
+        .ok()?;
+    // Removing an app's path below the appdir from its receipt path leaves the
+    // appdir. The API spells a plain `app "Foo.app"` as `/Applications/Foo.app`.
+    let below_appdir = names.iter().enumerate().find_map(|(index, name)| {
+        let below = match Path::new(name).strip_prefix(DEFAULT_APP_DIR) {
+            Ok(below) => below,
+            Err(_) if !name.contains('/') => Path::new(name),
+            Err(_) => return None,
+        };
+        Some((index, below))
     });
-    let appdir = match relative {
-        Some(index) => receipt.apps.get(index)?.parent()?.to_path_buf(),
-        None if hardcodes_default_app_dir(cask) => PathBuf::from(DEFAULT_APP_DIR),
-        None => cask_target_app_dir(cask).ok()?,
+    let appdir = match below_appdir {
+        Some((index, below)) => {
+            let path = receipt.apps.get(index)?;
+            if !path.ends_with(below) {
+                return None;
+            }
+            path.ancestors()
+                .nth(below.components().count())?
+                .to_path_buf()
+        }
+        // These do not depend on the appdir, so the current one is as good as any.
+        None if names.iter().all(|name| {
+            name.starts_with(INPUT_METHOD_TARGET_PREFIX) || name.starts_with("$HOMEBREW_PREFIX/")
+        }) =>
+        {
+            cask_target_app_dir(cask).ok()?
+        }
+        None => return None,
     };
     let mut installed = cask.clone();
     installed.appdir = Some(appdir.clone());
