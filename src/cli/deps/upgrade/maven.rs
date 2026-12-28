@@ -126,8 +126,10 @@ impl Project {
         }
         let mut pins = vec![];
         let mut used_by: BTreeMap<Taken, BTreeSet<_>> = BTreeMap::new();
-        // The versions that modules of the project have.
+        // The versions that have to stay, such as those of the project's modules.
         let mut own = BTreeSet::new();
+        // The properties that count in a way mise cannot follow, by user.
+        let mut loose = vec![];
         let mut heirs: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
         for path in project.poms.keys() {
             for (above, _) in project.chain(path) {
@@ -135,6 +137,7 @@ impl Project {
             }
         }
         for (path, pom) in &project.poms {
+            loose.extend(pom.parts.iter().map(|name| (path.clone(), name.clone())));
             // With what a child sets the property to, for a dependency it inherits.
             let uses = pom.uses.iter().flat_map(|used| {
                 let sets = |heir: &&&Path| match &used.version {
@@ -153,6 +156,9 @@ impl Project {
                     Wanted::Property(name) => project.property(path, name),
                 };
                 let Some((at, value)) = place else {
+                    if let Wanted::Property(name) = &used.version {
+                        loose.push((path.to_owned(), name.clone()));
+                    }
                     continue;
                 };
                 if is_own {
@@ -171,6 +177,12 @@ impl Project {
                 });
             }
         }
+        let spots = |user: &Path, name: &str| {
+            let heirs = heirs.get(user).into_iter().flatten();
+            let spots = heirs.flat_map(|heir| project.spots(heir, name));
+            spots.collect_vec()
+        };
+        own.extend(pins::behind(loose, &spots));
         pins.retain(|pin| {
             let mut excluded = exclude.iter();
             !excluded.any(|p| pin.path.starts_with(p.strip_prefix(".").unwrap_or(p)))
@@ -216,13 +228,29 @@ impl Project {
         chain
     }
 
+    /// Every place that can set the property `name` for the file at `path`, with the
+    /// properties it names.
+    fn spots(&self, path: &Path, name: &str) -> Vec<pins::Setting> {
+        let mut spots = vec![];
+        for (path, pom) in self.chain(path) {
+            let Some(values) = pom.properties.get(name) else {
+                continue;
+            };
+            spots.extend(values.iter().map(|value| {
+                let spot = (path.to_owned(), value.span.start);
+                (spot, pom::properties_in(&value.text))
+            }));
+            // Without the profile, it is what a parent says.
+            if !pom.profiled.contains(name) {
+                break;
+            }
+        }
+        spots
+    }
+
     /// The version in the property `name` as the file at `path` has it, when one
     /// place says so.
     fn property<'a>(&'a self, path: &'a Path, name: &str) -> Option<(&'a Path, Value)> {
-        // It would change a version that mise does not check.
-        if self.poms.values().any(|pom| pom.parts.contains(name)) {
-            return None;
-        }
         let mut chain = self.chain(path).into_iter();
         let (path, pom, values) =
             chain.find_map(|(path, pom)| Some((path, pom, pom.properties.get(name)?)))?;
@@ -679,7 +707,7 @@ mod tests {
                 ("app/pom.xml", pom("app", &format!("{PARENT}{child}{uses}"))),
                 (
                     "lib/pom.xml",
-                    pom("lib", &format!("<version>1.0</version>{more}")),
+                    pom("lib", &format!("{PARENT}<version>1.0</version>{more}")),
                 ),
             ])
         };
@@ -694,6 +722,58 @@ mod tests {
             ]),
             []
         );
+    }
+
+    #[test]
+    fn a_property_counts_for_what_can_see_it() {
+        let app = |more: &str| {
+            let text = format!(
+                "<properties><v>1.0</v><w>${{v}}-jre</w></properties><dependencies><dependency><groupId>a</groupId><artifactId>x</artifactId><version>${{v}}</version></dependency>{more}</dependencies>"
+            );
+            let other = "<properties><v>2.0</v></properties>".to_string();
+            pins(&[
+                ("app/pom.xml", pom("app", &text)),
+                (
+                    "other/pom.xml",
+                    pom("other", &(other + &dependency("b:y", "${v}-jre"))),
+                ),
+            ])
+            .len()
+        };
+        let uses = |group: &str, version: &str| {
+            format!(
+                "<dependency><groupId>{group}</groupId><artifactId>y</artifactId><version>{version}</version></dependency>"
+            )
+        };
+        // Another project has a property of that name for itself.
+        assert_eq!(app(""), 1);
+        assert_eq!(app(&uses("b", "3.0")), 2);
+        // One can lead to another, and be for a package that is not known.
+        assert_eq!(app(&uses("b", "${w}")), 0);
+        assert_eq!(app(&uses("${g}", "${v}")), 0);
+        let own = "<version>${v}</version><properties><v>1.0</v></properties>";
+        let own = pom("app", &format!("{own}{}", dependency("a:x", "${v}")));
+        assert_eq!(pins(&[("pom.xml", own)]), []);
+        // A child has another value in a profile, and this one without it.
+        let profile = "<profiles><profile><properties><v>2.0</v></properties></profile></profiles>";
+        let found = pins(&[
+            (
+                "pom.xml",
+                pom("parent", "<properties><v>1.0</v></properties>"),
+            ),
+            (
+                "one/pom.xml",
+                pom("one", &format!("{PARENT}{}", dependency("a:x", "${v}"))),
+            ),
+            (
+                "two/pom.xml",
+                pom(
+                    "two",
+                    &format!("{PARENT}{profile}{}", dependency("a:y", "${v}")),
+                ),
+            ),
+        ]);
+        assert_eq!(found, []);
     }
 
     #[test]

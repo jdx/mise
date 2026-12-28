@@ -57,7 +57,9 @@ impl Login {
     }
 
     fn headers(&self) -> HeaderMap {
-        let headers = self.0.iter().filter_map(|(name, value)| {
+        // Those say where mise forwards others to, which is not for a file to decide.
+        let own = |(name, _): &&(String, String)| !crate::http::is_reserved_header_name(name);
+        let headers = self.0.iter().filter(own).filter_map(|(name, value)| {
             let mut value = HeaderValue::from_str(value).ok()?;
             value.set_sensitive(true);
             Some((HeaderName::from_bytes(name.as_bytes()).ok()?, value))
@@ -84,10 +86,24 @@ impl Repo {
     }
 
     pub(in super::super) fn new(id: &str, url: &str) -> Self {
+        let mut login = Login::default();
         let place = match Url::parse(&format!("{}/", url.trim_end_matches('/'))) {
             // With a property that mise cannot work out.
             _ if url.contains('$') => Place::Unknown(url.to_string()),
-            Ok(url) if matches!(url.scheme(), "https" | "http") => Place::Remote(url),
+            Ok(mut url) if matches!(url.scheme(), "https" | "http") => {
+                // One in the address follows the same rules as others.
+                if !url.username().is_empty() {
+                    let decoded = |text: &str| match urlencoding::decode(text) {
+                        Ok(text) => text.into_owned(),
+                        Err(_) => text.to_string(),
+                    };
+                    let password = decoded(url.password().unwrap_or_default());
+                    login = Login::basic(&decoded(url.username()), &password);
+                }
+                // This works for every address with a host.
+                let _ = (url.set_username(""), url.set_password(None));
+                Place::Remote(url)
+            }
             Ok(url) if url.scheme() == "file" => match url.to_file_path() {
                 Ok(path) => Place::Folder(path),
                 Err(()) => Place::Unknown(url.to_string()),
@@ -97,7 +113,7 @@ impl Repo {
         Self {
             id: id.to_string(),
             place,
-            login: Login::default(),
+            login,
             fetched: false,
             off: false,
         }
@@ -405,6 +421,29 @@ mod tests {
         assert!(!sends("https://cdn.corp.example/a"));
         assert!(!sends("https://maven.corp.example:8443/a"));
         assert!(!sends("http://maven.corp.example/a"));
+    }
+
+    #[test]
+    fn a_login_in_an_address_goes_nowhere_else() {
+        let sent = |scheme: &str| {
+            let repo = Repo::new("corp", &format!("{scheme}://me:a%40b@a.example/m2"));
+            let Place::Remote(url) = &repo.place else {
+                panic!("not an address");
+            };
+            assert_eq!(url.as_str(), format!("{scheme}://a.example/m2/"));
+            assert!(repo.login == Login::basic("me", "a@b"));
+            repo.headers(url).len()
+        };
+        assert_eq!(sent("https"), 1);
+        assert_eq!(sent("http"), 0);
+    }
+
+    #[test]
+    fn a_header_cannot_say_where_others_go() {
+        let mut login = Login::default();
+        login.add("X-Mise-Forward-Authorization", "evil.example");
+        login.add("X-Token", "a");
+        assert_eq!(login.headers().len(), 1);
     }
 
     #[tokio::test]

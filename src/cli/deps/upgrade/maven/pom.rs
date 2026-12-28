@@ -82,7 +82,8 @@ pub(super) struct Pom {
     pub properties: BTreeMap<String, Vec<Value>>,
     /// The properties that a profile sets.
     pub profiled: BTreeSet<String>,
-    /// The properties that are a part of a version.
+    /// The properties in versions that mise does not update: of the project itself,
+    /// of a package whose name is not written out, or with more in them.
     pub parts: BTreeSet<String>,
     pub uses: Vec<Use>,
     pub repositories: Repositories,
@@ -113,7 +114,7 @@ pub(super) fn wanted(value: Value) -> Option<Wanted> {
 }
 
 /// The names of the properties in `text`.
-fn properties_in(text: &str) -> Vec<String> {
+pub(super) fn properties_in(text: &str) -> Vec<String> {
     let names = text.split("${").skip(1);
     let names = names.filter_map(|rest| rest.split_once('}'));
     names.map(|(name, _)| name.to_string()).collect()
@@ -174,6 +175,8 @@ impl Pom {
         pom.package = package(root, Some(&own_group));
         let version = text(root, "version").or_else(|| text(child(root, "parent")?, "version"));
         pom.version = version.map(str::to_string);
+        let version = text(root, "version").unwrap_or_default();
+        pom.parts.extend(properties_in(version));
         if let Some(node) = child(root, "parent") {
             let path = child(node, "relativePath").map(|path| path.text().unwrap_or_default());
             let path = path.unwrap_or("../pom.xml").trim();
@@ -251,16 +254,13 @@ impl Pom {
                 .iter()
                 .flat_map(|version| properties_in(&version.text));
             let names: Vec<_> = names.collect();
-            let version = version.and_then(wanted);
-            if version.is_none() {
-                pom.parts.extend(names);
-            }
-            if let (Some(package), Some(version)) = (package(node, group), version) {
-                pom.uses.push(Use {
+            match (package(node, group), version.and_then(wanted)) {
+                (Some(package), Some(version)) => pom.uses.push(Use {
                     kind,
                     package,
                     version,
-                });
+                }),
+                _ => pom.parts.extend(names),
             }
         }
         let expanded = |url: &str| {
