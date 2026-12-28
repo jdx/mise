@@ -250,35 +250,48 @@ fn ruby_files(path: &Path, root: Option<&Path>) -> Result<Vec<PathBuf>> {
     use regex::{Captures, Regex};
     use std::sync::LazyLock;
     static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beval_gemfile\b").unwrap());
-    // Strings and comments. One with Ruby in it is neither, so that stays in sight.
+    // Strings without Ruby in them, and comments.
     static INERT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"'((?:[^'\\]|\\.)*)'|"((?:[^"\\#]|\\.|#[^{"])*)"|#(?:[^{].*)?$"#).unwrap()
+        Regex::new(r#"'((?:[^'\\]|\\.)*)'|"((?:[^"\\#]|\\.|#[^{"])*)"|#.*$"#).unwrap()
     });
+    // What can start a literal that only Ruby can tell from code. A quote in that,
+    // or Ruby in a string, makes it unclear what else on the line is a string.
+    static UNCLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["'`/%?]"#).unwrap());
+    static MAYBE_RUBY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bruby[\s({].*(?:\bfile\b|,\s*$)").unwrap());
     // The arguments can go on over several lines. Strings are numbers here.
     static RUBY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?m)(?:^|[^\w:.@$])ruby[\s(]+(?:[^()\n,]*,\s*)*(?:file:|:file\s*=>)\s*(?:'(\d+)')?",
+            r"(?m)(?:^|[^\w:.@$])ruby[\s({]+(?:[^;\n,]*,\s*)*(?:file:|:file\s*=>)\s*(?:<(\d+)>[ \t]*(?:[,;)}]|$|if\b|unless\b|end\b))?",
         )
         .unwrap()
     });
     let mut strings = vec![];
     let mut code = String::new();
     for line in std::fs::read_to_string(path)?.lines() {
-        let line = INERT.replace_all(line, |found: &Captures| {
+        let read = INERT.replace_all(line, |found: &Captures| {
             let Some(string) = found.get(1).or_else(|| found.get(2)) else {
                 return String::new();
             };
             strings.push(string.as_str().to_string());
-            format!("'{}'", strings.len() - 1)
+            format!("<{}>", strings.len() - 1)
         });
-        let mut includes = INCLUDE.find_iter(line.trim());
+        let unclear = UNCLEAR.is_match(&read);
+        let mut includes = INCLUDE.find_iter(if unclear { line.trim() } else { read.trim() });
         if includes.any(|found| found.start() > 0) {
             bail!(
                 "expected eval_gemfile at the start of a line in {}",
                 path.display()
             );
         }
-        code.push_str(&line);
+        if unclear && MAYBE_RUBY.is_match(line) {
+            bail!(
+                "could not tell which file ruby reads from this line in {}: {}",
+                path.display(),
+                line.trim()
+            );
+        }
+        code.push_str(&read);
         code.push('\n');
     }
     let mut files = vec![];
@@ -704,6 +717,7 @@ mod tests {
             "ruby(\n  file: \"version.txt\" # not '3.4'\n)",
             "ruby '3.4.1',\n  engine: 'ruby',\n  file: 'version.txt'",
             "if true; ruby file: 'version.txt'; end",
+            "ruby(engine('ruby'), file: 'version.txt') if true",
         ] {
             assert_eq!(
                 read(text).unwrap(),
@@ -722,12 +736,20 @@ mod tests {
             "puts 'ruby file: name'",
             r#"puts "an \"eval_gemfile\" #1""#,
             "gem 'ruby', file: name",
+            "#{eval_gemfile 'x'}",
+            "gem 'a' if /'/ =~ name",
+            r##"ruby "~> #{File.read('.ruby-version')}""##,
         ] {
             assert!(read(text).unwrap().is_empty(), "{text}");
         }
         for text in [
             "if true; eval_gemfile 'x'; end",
             r##"puts "#{eval_gemfile 'x'}""##,
+            "puts(/'/); eval_gemfile 'x'",
+            "puts ?'; eval_gemfile 'x'",
+            "puts(/'/); ruby file: 'version.txt'",
+            r##"ruby "3.#{minor}", file: 'version.txt'"##,
+            "ruby file: 'version' + '.txt'",
             "ruby file: name",
             "ruby(\n  file: File.join('a', 'b')\n)",
         ] {
