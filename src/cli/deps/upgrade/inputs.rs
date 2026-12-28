@@ -225,9 +225,23 @@ static INERT: LazyLock<Regex> = LazyLock::new(|| {
 // or Ruby in a string, makes it unclear what else on the line is a string.
 static UNCLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["'`/%?]"#).unwrap());
 
-// The lines of a Ruby file without its block comments and what follows the code. As
-// soon as a string could go on over several lines, these can be part of one, and
-// then all lines count.
+// Literals that end on their line, and comments.
+static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"'(?:[^'\\]|\\.)*'|"(?:#\{[^{}]*\}|[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`"#,
+        r"|%[a-zA-Z]?(?:\[[^\[\]]*\]|\([^()]*\)|\{[^{}]*\}|<[^<>]*>|\|[^|]*\||![^!]*!)",
+        r"|/[^\s/\\](?:[^/\\]|\\.)*/|#.*$",
+    ))
+    .unwrap()
+});
+static HEREDOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<<[~-]?['\w]").unwrap());
+// What starts a literal, where those that end on the line are gone.
+static OPEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"["'`]|%[a-zA-Z]?[\[({<|!]|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap());
+
+// The lines of a Ruby file without its block comments and what follows the code.
+// After a literal that goes on over several lines, these can be part of it, and then
+// all lines count.
 fn ruby_lines(text: &str) -> Vec<&str> {
     let mut lines = vec![];
     let (mut in_comment, mut in_string) = (false, false);
@@ -243,8 +257,8 @@ fn ruby_lines(text: &str) -> Vec<&str> {
             in_comment = true;
             continue;
         }
-        let code = INERT.replace_all(line, "");
-        in_string |= code.contains("<<") || UNCLEAR.is_match(&code);
+        let code = CLOSED.replace_all(line, "''");
+        in_string |= HEREDOC.is_match(&code) || OPEN.is_match(&code.replace("''", ""));
         lines.push(line);
     }
     lines
@@ -829,6 +843,14 @@ mod tests {
             "gem 'ruby', file: name",
             "=begin\nruby file: name\nputs; eval_gemfile 'x'\n=end",
             "gem 'rake'\n__END__\nruby file: name",
+            r##"source "https://#{ENV.fetch("HOST")}/a"
+gems = []
+gems << (name.empty? ? %w[a b] : 4 / 2) if name =~ /'/
+=begin
+ruby file: name
+=end
+__END__
+ruby file: name"##,
             "#{eval_gemfile 'x'}",
             "gem 'a' if /'/ =~ name",
             r##"ruby "~> #{File.read('.ruby-version')}""##,
@@ -849,6 +871,8 @@ mod tests {
             "a = <<~TEXT\n=begin\nTEXT\nruby file: name",
             "a = <<TEXT\n__END__\nTEXT\nif true; eval_gemfile 'x'; end",
             "a = \"\n__END__\n\"\nruby file: name",
+            "a = %w[\n__END__\n]\nruby file: name",
+            "a = <<'A'\n__END__\nA\nruby file: name",
             "ruby(\n  file: File.join('a', 'b')\n)",
         ] {
             assert!(read(text).is_err(), "{text}");
