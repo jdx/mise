@@ -17,7 +17,8 @@ use serde::Serialize;
 
 use super::submodules::{self, Gitlinks};
 use super::{
-    DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, helm, nuget, terraform,
+    DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, helm, nuget,
+    terraform,
 };
 
 /// Every planner, in the order mise's own groups run them.
