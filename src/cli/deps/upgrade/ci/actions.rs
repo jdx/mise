@@ -486,7 +486,7 @@ pub(in super::super) struct Vulnerable {
 }
 
 /// The actions in the workflows at `root` whose version has an advisory, and whether
-/// every workflow could be read.
+/// that is known of every one.
 pub(in super::super) async fn vulnerable(root: &Path) -> Result<(Vec<Vulnerable>, bool)> {
     let mut used = BTreeSet::new();
     let mut is_complete = true;
@@ -520,6 +520,9 @@ pub(in super::super) async fn vulnerable(root: &Path) -> Result<(Vec<Vulnerable>
         let mut fixes = fixes.iter().filter(|(r, v, _)| r == repo && v == version);
         fixes.next().map(|(.., fix)| fix.clone())
     };
+    is_complete &= !used
+        .iter()
+        .any(|(name, version)| known.is_unknown(name, version));
     let used = used.into_iter();
     let vulnerable = used.filter(|(name, version)| known.is_affected(name, version));
     let vulnerable = vulnerable.map(|(name, version)| Vulnerable {

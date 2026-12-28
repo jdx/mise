@@ -396,17 +396,6 @@ impl ProjectLock {
         Ok(ids.iter().all(Vec::is_empty))
     }
 
-    /// Whether `contents`, an earlier version of the lockfile, has `name` at the
-    /// versions the lockfile has now.
-    pub(super) fn has_same_versions(&self, name: &str, contents: &str) -> Result<bool> {
-        let path = self.listing();
-        let versions = |contents: &str| -> Result<BTreeSet<_>> {
-            let packages = all_packages(path, contents)?.into_iter();
-            Ok(packages.filter(|(package, _)| package == name).collect())
-        };
-        Ok(versions(contents)? == versions(&std::fs::read_to_string(path)?)?)
-    }
-
     /// The versions of `name` in `contents` that are not known to be fixes. None
     /// when one is known to have an advisory, or it cannot be read.
     pub(super) fn others_in(&self, name: &str, contents: &str) -> Option<BTreeSet<String>> {
@@ -792,6 +781,13 @@ impl ActionAdvisories {
         self.0.iter().filter(affects).cloned().collect()
     }
 
+    /// Whether it cannot be told if an action at `version`, such as a commit without a
+    /// comment, has one of the advisories there are for it.
+    pub(super) fn is_unknown(&self, name: &str, version: &str) -> bool {
+        let package = action_package(name);
+        Release::parse(ACTIONS, version).is_none() && self.0.iter().any(|a| a.is_about(&package))
+    }
+
     /// Whether `version` of the action `name` has an advisory.
     pub(super) fn is_affected(&self, name: &str, version: &str) -> bool {
         !self.affecting(&action_package(name), version).is_empty()
@@ -1080,6 +1076,10 @@ mod tests {
         // GitHub ignores the case of a name, and advisories are for repositories.
         assert_eq!(fix("Acme/Scan/init", "v3.27.0"), "Acme/Scan@3.28.3");
         assert_eq!(fix("acme/files", "main"), "");
+        assert!(known.is_unknown("Acme/files", "main"));
+        assert!(!known.is_unknown("acme/files", "v45"));
+        // There is nothing to know about one without advisories.
+        assert!(!known.is_unknown("acme/other", "main"));
         // The fix has an advisory of its own.
         assert_eq!(fix("acme/bad", "v1.0.0"), "");
         // An update fixes an advisory only when no other use still has it.

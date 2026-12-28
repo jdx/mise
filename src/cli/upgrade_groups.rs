@@ -2083,7 +2083,8 @@ async fn without_carried(
     }
     let group = group_branch(ctx.config, name);
     let wanted = |branch: &str| is_branch_of(ctx.config, name, branch);
-    let pulls = match super::upgrade_pr::OpenPulls::read(ctx.args.base.as_deref(), wanted).await {
+    let (base, authors) = (ctx.args.base.as_deref(), &ctx.config.fixup_authors);
+    let pulls = match super::upgrade_pr::OpenPulls::read(base, authors, wanted).await {
         Ok(pulls) => pulls,
         // Better the same update twice than a fix nobody sees.
         Err(err) => {
@@ -2101,16 +2102,13 @@ async fn without_carried(
             if !is_security && carrier.is_some() {
                 continue;
             }
-            // Merging a regular one fixes what it changed, not what the base got since.
-            let is_ours = match is_security {
-                true => Ok(true),
-                false => found.starts_from(package, |path| pull.file_before(path)),
+            // One for advisories is redone from the base. A regular one stays as it is,
+            // so what counts is what merging it leaves.
+            let read = |path: &Path| match is_security {
+                true => pull.file(path),
+                false => pull.merged(path),
             };
-            let is_fixed = match is_ours {
-                Ok(true) => found.is_fixed_in(package, |path| pull.file(path)).await,
-                other => other,
-            };
-            match is_fixed {
+            match found.is_fixed_in(package, read).await {
                 Ok(true) if is_security => {
                     carrier = None;
                     break;

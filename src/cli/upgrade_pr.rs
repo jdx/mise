@@ -864,20 +864,31 @@ pub(super) async fn conflicting(
 /// Open pull requests of mise, to read files as they have them.
 pub(super) struct OpenPulls {
     git: GitRepo,
-    /// The number, branch and commit of each.
-    pulls: Vec<(u64, String, String)>,
+    pulls: Vec<PullTip>,
+}
+
+struct PullTip {
+    number: u64,
+    branch: String,
+    commit: String,
+    /// The commit its changes started from, when that can be told.
+    start: Option<String>,
 }
 
 /// One of [`OpenPulls`].
 pub(super) struct OpenPull<'a> {
     git: &'a GitRepo,
-    pull: &'a (u64, String, String),
+    pull: &'a PullTip,
 }
 
 impl OpenPulls {
     /// The ones on the branches that `wanted` accepts, to `base`, or without one to
-    /// the current branch.
-    pub(super) async fn read(base: Option<&str>, wanted: impl Fn(&str) -> bool) -> Result<Self> {
+    /// the current branch. `authors` are whose commits can be fixups.
+    pub(super) async fn read(
+        base: Option<&str>,
+        authors: &[String],
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
         let (git, repo, base) = remote_repo(base, "--pr-security")?;
         git.check_push_urls(&*repo)?;
         let mut pulls = vec![];
@@ -886,8 +897,20 @@ impl OpenPulls {
                 continue;
             }
             if let Some(tip) = git.remote_tip(&*repo, &branch)? {
-                let tip = git.fetch_tip(&*repo, &branch, &tip)?;
-                pulls.push((number, branch, tip));
+                let commit = git.fetch_tip(&*repo, &branch, &tip)?;
+                let start = match git.git(&["merge-base", "HEAD", &commit]) {
+                    Ok(start) => Some(start),
+                    // A shallow checkout can lack it, but not mise's commit.
+                    Err(_) => git
+                        .own_commit(&*repo, &branch, &commit, authors)?
+                        .map(|own| format!("{}^", own.commit)),
+                };
+                pulls.push(PullTip {
+                    number,
+                    branch,
+                    commit,
+                    start,
+                });
             }
         }
         Ok(Self { git, pulls })
@@ -901,24 +924,37 @@ impl OpenPulls {
 
 impl OpenPull<'_> {
     pub(super) fn number(&self) -> u64 {
-        self.pull.0
+        self.pull.number
     }
 
     pub(super) fn branch(&self) -> &str {
-        &self.pull.1
+        &self.pull.branch
     }
 
     /// The file at `path` in the checkout, as the pull request has it.
     pub(super) fn file(&self, path: &Path) -> Option<String> {
-        self.file_at(&self.pull.2, path)
+        self.file_at(&self.pull.commit, path)
     }
 
-    /// The file at `path` in the checkout, as it was where the pull request started.
-    pub(super) fn file_before(&self, path: &Path) -> Option<String> {
-        let tip = &self.pull.2;
-        // A shallow checkout only has the parent.
-        let start = self.git.git(&["merge-base", "HEAD", tip]);
-        self.file_at(&start.unwrap_or_else(|_| format!("{tip}^")), path)
+    /// The file at `path` in the checkout, as merging the pull request would leave it.
+    /// None when it conflicts with the checkout.
+    pub(super) fn merged(&self, path: &Path) -> Option<String> {
+        let start = self.file_at(self.pull.start.as_ref()?, path)?;
+        let ours = self.file_at("HEAD", path)?;
+        let theirs = self.file(path)?;
+        if ours == start || ours == theirs {
+            return Some(theirs);
+        }
+        let dir = tempfile::tempdir().ok()?;
+        let mut cmd = self.git.cmd();
+        cmd.args(["merge-file", "-p"]);
+        for (name, text) in [("ours", ours), ("start", start), ("theirs", theirs)] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text + "\n").ok()?;
+            cmd.arg(file);
+        }
+        // It fails when there are conflicts.
+        self.git.read(cmd, None).ok()
     }
 
     fn file_at(&self, commit: &str, path: &Path) -> Option<String> {

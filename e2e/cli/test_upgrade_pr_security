@@ -299,13 +299,28 @@ git push -q "$REMOTE" HEAD:main
 assert_succeed "$security --group gems"
 assert "locked mise/upgrade-gems--security Gemfile.lock fresh" "    fresh (1.1.0)"
 
+# One counts when merging it brings the fix to what the base has now, also for a
+# shallow checkout and with a fixup on top of mise's commit.
+printf '\n[[package]]\nname = "other"\nversion = "3.0.0"\nsource = { registry = "https://pypi.org/simple" }\n' >>uv.lock
+git commit -qam "add a package"
+git push -q "$REMOTE" HEAD:main
+git clone -q "$REMOTE" -b mise/upgrade-python ../fixup
+git -C ../fixup -c user.name=Test -c user.email=test@example.com commit -q --allow-empty -m "fix it" -m "Mise-Upgrade-Fixup: mise/upgrade-python"
+git -C ../fixup push -q origin HEAD
+git clone -q --depth 1 -b main "$server/acme/app.git" ../shallow
+cd ../shallow || exit 1
+mise trust -q
+$security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert_contains "cat ../out" "pull request #1 already moves demo to a version without the advisory"
+cd ../project || exit 1
+
 # The release in the regular pull request got an advisory of its own since, so that
 # no longer counts as the fix.
 touch "$API_LOG.later"
 UV_TAKES=1.0.2 $security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_not_contains "cat ../out" "already moves demo"
-assert "locked mise/upgrade-python--security uv.lock version" 'version = "1.0.2"'
-assert "locked mise/upgrade-python uv.lock version" 'version = "1.0.1"'
+assert "locked mise/upgrade-python--security uv.lock '^version = .1'" 'version = "1.0.2"'
+assert "locked mise/upgrade-python uv.lock '^version = .1'" 'version = "1.0.1"'
 
 # A release that allowed_versions leaves out is not taken, and the run says so.
 mkdir ../capped

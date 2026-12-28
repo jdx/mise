@@ -762,6 +762,11 @@ impl Advisory {
         events().all(is_known) && has_start && is_affected(last) && events().all(goes_on)
     }
 
+    /// Whether it affects some version of `package`.
+    pub fn is_about(&self, package: &OsvPackage) -> bool {
+        self.vuln.affected(package).next().is_some()
+    }
+
     /// Whether it affects any version of `package` from `first` to `last`.
     pub fn affects_any(&self, package: &OsvPackage, first: &Release, last: &Release) -> bool {
         let affected = || self.vuln.affected(package);
