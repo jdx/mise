@@ -200,6 +200,9 @@ pub(super) struct Change {
     pub name: String,
     pub from: String,
     pub to: String,
+    /// The path of a Go module's new major version, where it has another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_name: Option<String>,
     pub breaking: bool,
 }
 
@@ -207,10 +210,14 @@ impl std::fmt::Display for Change {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}: {} {} -> {}",
+            "{}: {} {} -> {}{}",
             self.path.display(),
             self.name,
             self.from,
+            self.to_name
+                .as_ref()
+                .map(|name| format!("{name} "))
+                .unwrap_or_default(),
             self.to
         )
     }
@@ -491,6 +498,7 @@ impl ProjectLock {
                         name: dep.name,
                         from: dep.current,
                         to,
+                        to_name: None,
                         breaking,
                     });
                 }
