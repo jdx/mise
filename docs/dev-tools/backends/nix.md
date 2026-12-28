@@ -128,6 +128,12 @@ version stays locked while mise can still use the `nixpkgs` revision it came fro
 entry gets the version of the platform that runs `mise lock`. Later runs keep it, also on
 the other platform.
 
+The signed catalog can have a newer version than the pinned `nixpkgs`, so an upgrade can
+leave out Linux arm64 in the same way. An upgrade fails instead if it would leave out the
+platform that mise runs on, or one that you named with `--platform` or
+[`lockfile_platforms`](/configuration/settings.html#lockfile_platforms), and the old
+version was locked there.
+
 ### Prefer nix for registry tools {#prefer-nix}
 
 <span id="prefer-nix-for-registry-tools"></span>
