@@ -56,6 +56,8 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.cargo` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.github-actions` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.docker` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.kubernetes` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.helm` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.nix` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.terraform` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.<key>` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
@@ -236,6 +238,25 @@ sources = [".github/workflows/*.yml"]
 [deps.docker]
 run = "docker build -t local-app ."
 sources = ["Dockerfile"]
+```
+
+### `deps.kubernetes`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.kubernetes]
+run = "kubectl apply -k k8s"
+sources = ["k8s/**/*.yaml", "k8s/**/*.yml"]
+```
+
+### `deps.helm`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.helm]
+run = "helm dependency build chart"
+sources = ["chart/Chart.lock"]
+outputs = ["chart/charts/*.tgz"]
 ```
 
 ### `deps.nix`

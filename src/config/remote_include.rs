@@ -305,18 +305,8 @@ impl GitHubFile {
         }
         let git = RemoteSource::parse_git_https(reference)?;
         let commit = git.git_ref.filter(|commit| commit.len() == 40)?;
-        let repo = git
-            .url
-            .strip_prefix("https://github.com/")?
-            .strip_suffix(".git")?;
-        let (owner, name) = repo.split_once('/')?;
-        let is_name = |s: &str| {
-            !matches!(s, "" | "." | "..")
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        };
-        (is_name(owner) && is_name(name)).then(|| Self {
-            repo: repo.to_string(),
+        Some(Self {
+            repo: github_repo(&git.url)?.to_string(),
             commit,
             path: git.path,
         })
@@ -352,6 +342,20 @@ impl GitHubFile {
             Ok(body)
         })
     }
+}
+
+/// `owner/repo` of a github.com repository's HTTPS clone URL.
+pub(super) fn github_repo(url: &str) -> Option<&str> {
+    let repo = url
+        .strip_prefix("https://github.com/")?
+        .strip_suffix(".git")?;
+    let (owner, name) = repo.split_once('/')?;
+    let is_name = |s: &str| {
+        !matches!(s, "" | "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (is_name(owner) && is_name(name)).then_some(repo)
 }
 
 fn check_fragment(body: &str, parent: &Path, reference: &str) -> Result<()> {

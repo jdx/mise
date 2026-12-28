@@ -63,7 +63,8 @@ Custom `github-actions` and `docker` groups pin actions to commit SHAs with
 version comments and Docker images to digests, just as
 `mise deps upgrade github-actions` and `mise deps upgrade docker` do. A `docker`
 group reads [Dockerfiles, Compose files and workflows](/dev-tools/deps.html#docker-images);
-use `exclude_paths` to leave out files it should not change. The
+use `exclude_paths` to leave out files it should not change. Images in Kubernetes
+manifests need a [`kubernetes`](/dev-tools/deps.html#kubernetes) group. The
 `actions` group uses [arbitre](/dev-tools/deps.html#github-actions), and
 relocks `.github/workflows/actions.lock` with `gh-actions-lock` when the
 repository tracks one. mise installs the latest release of both when the project
@@ -87,10 +88,154 @@ version, regenerate and commit it:
 mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 ```
 
+### Share groups across repositories {#extends}
+
+To keep one set of rules for many repositories, put them in a file of their own,
+here `upgrade-prs.toml` in the repository `myorg/shared`:
+
+```toml [upgrade-prs.toml]
+[upgrade_prs]
+minimum_release_age = "7d"
+automerge = true
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.docs]
+dir = "docs"
+npm = ["*"]
+bump = true
+breaking = "separate"
+```
+
+Then name it with `extends` in the `mise.toml` of each repository:
+
+```toml [mise.toml]
+[settings]
+experimental = true
+
+[upgrade_prs]
+extends = "git::https://github.com/myorg/shared.git//upgrade-prs.toml"
+
+# Changes one key of the shared group and keeps the rest.
+[upgrade_prs.groups.tools]
+exclude_tools = ["terraform"]
+
+# A group of this repository, matched before the shared ones.
+[upgrade_prs.groups.terraform]
+tools = ["terraform"]
+automerge = false
+
+# Leaves out a shared group.
+[upgrade_prs.groups.docs]
+enabled = false
+```
+
+Check the result with `mise upgrade --pr --dry-run --json`. Each pull request
+has the group's `settings` after everything is merged, and `shared` has the file
+and the commit it was read at.
+
+#### How the two files merge
+
+- A top-level key in the repository replaces the shared one.
+- Groups that only the repository has come first, in the order written. The
+  shared groups follow in their own order. Matching goes by that order, so a
+  repository's group takes its packages before a shared catch-all does.
+- A group both files have stays in its shared place. Each key the repository
+  sets replaces the shared one. Lists and `allowed_versions` are replaced, not
+  added to.
+- A key in a group beats a top-level key, in whichever file each is. The
+  exception is a top-level `automerge = false` or `automerge_breaking = false`
+  in the repository: it also applies to the shared groups, unless the repository
+  sets the key in the group again.
+- `enabled = false` leaves a group out, and `--group` with its name updates
+  nothing. What it would take goes to a later group.
+- A shared group can name things that only some repositories have. mise leaves
+  out a shared group whose `dir` does not exist, and a provider the project has
+  no files for (a manifest and a lockfile for a package manager). `cargo = ["*"]`
+  in the shared file is then no error in a repository without Rust, and
+  `--group cargo` updates nothing there. A `dir` or
+  provider that the repository's own file sets still has to exist.
+- A repository's group that takes nothing and has no shared group to change is an
+  error, also with `enabled = false`. A shared group with a new name then does
+  not run where a repository turned it off under the old one.
+- A shared file without groups sets its keys for mise's built-in groups.
+
+#### What a shared file can do
+
+The file holds one `[upgrade_prs]` table. Any other key, such as `[tools]`,
+`[env]`, `[hooks]` or `[tasks]`, is an error, and so is an `extends` of its own.
+`verify` can only name a task, which the repository has to define itself. If it
+names a task from your global config, or the path of a script such as
+`./scripts/check.sh`, the group fails and opens no pull request. The
+`commit_message` template cannot run commands or read the environment.
+
+It does decide what merges without review, how long releases wait, and with
+`fixup_authors` whose commits on a pull request mise may replace. Set a key in
+the repository to keep that decision there. Whoever can
+change the file can change that in every repository that extends it, so protect
+its branch as you protect theirs.
+
+#### Follow a branch or pin a commit
+
+| `extends` ends in  | mise reads                                                       |
+| ------------------ | ---------------------------------------------------------------- |
+| `.toml`            | The newest commit of the default branch, on each run             |
+| `.toml?ref=<name>` | The newest commit of that branch, or the tag, on each run        |
+| `.toml?ref=<sha>`  | That commit. mise does not open pull requests to move it for you |
+
+Follow a branch when the same people maintain both repositories: one change
+then reaches all of them. Pin a full commit SHA when someone else maintains the
+file. [Paranoid mode](/paranoid.html#remote-includes) (the `config` category)
+accepts only a commit SHA. [Safe mode](/security.html#safe-mode) accepts only a
+`git::https://github.com/…` URL with one.
+
+Some changes to a shared file need a step in each repository that extends it, as
+the same change to a repository's own `[upgrade_prs]` does:
+
+- **A new `branch_prefix`**: generate the workflow again. It holds the prefix it
+  was generated with, and ignores the rebase checkbox of pull requests on other
+  branches.
+- **`dashboard` turned on**: generate the workflow again, so that it may write
+  issues, or give your own token that access.
+- **A group that is removed, renamed or turned off**: close its open pull
+  requests. mise no longer updates or closes them, and one with auto-merge on
+  still merges when its checks pass. A repository that changes or turns off a
+  removed or renamed group has to follow, and its runs fail until it does.
+- **`automerge` turned off**: turn auto-merge off on the pull requests that
+  already have it. mise does not, because someone may have turned it on by hand.
+
+mise reads the file only for `mise upgrade --pr` and
+`mise generate github-action --upgrade-pr`, and only in a
+[trusted](/cli/trust.html) project. `mise deps upgrade --pr` takes
+`release_notes` only from the repository's own file. mise keeps no copy. If the file cannot be read
+or is not valid, or mise is offline, the command fails before it updates
+anything. It does not fall back to an earlier version or to the built-in groups.
+
+#### Private repositories
+
+- A `git::https://github.com/…` file is read over GitHub's API with
+  [the GitHub token mise uses](/dev-tools/github-tokens.html). In the generated
+  workflow that is the token that opens the pull requests. For a private shared
+  repository, give that token read access to its contents too. The workflow's
+  own `GITHUB_TOKEN` reads only its own repository and public ones. Without a
+  token that can read the file, the run fails and names the token it tried.
+- mise clones any other `git::https://…` or `git::ssh://…` URL with git, which
+  uses the credentials you have set up for that host. mise sends no token to it.
+- `http://` URLs, `https://` URLs with a username or password, and `ssh://` URLs
+  with a password are errors. An SSH username, as in `ssh://git@…`, is fine.
+
 ### Top-level `[upgrade_prs]` keys
 
 | Key                   | Type     | Default                                         | What it does                                                                                                                            |
 | --------------------- | -------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `extends`             | string   |                                                 | A [shared file](#extends) to take groups and settings from: a `git::` URL of a `.toml` file, with an optional `?ref=`                   |
 | `minimum_release_age` | string   |                                                 | Minimum release age (such as `"7d"`) or cutoff date for every group that does not set its own                                           |
 | `branch_prefix`       | string   | `"mise/upgrade-"`                               | Prefix for every group's branch name; the group name follows it                                                                         |
 | `commit_message`      | string   | <code v-pre>"chore(deps): {{ summary }}"</code> | [Tera](/templates.html) template for each group's commit subject and PR title                                                           |
@@ -106,25 +251,26 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 Each `[upgrade_prs.groups.<name>]` table accepts these keys. A group name may
 contain letters and digits with a single `.`, `_`, or `-` between them.
 
-| Key                   | What it does                                                                                                                                                                                                         |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                             |
-| `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                    |
-| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider |
-| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `docker`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers       |
-| `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                             |
-| `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                             |
-| `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                               |
-| `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                  |
-| `age_exclude`         | Crates, npm packages, GitHub Actions repositories, Docker images, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                   |
-| `exclude_paths`       | Project-relative files or directories the `docker` and `terraform` providers skip                                                                                                                                    |
-| `exclude_packages`    | Packages, actions, images, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                           |
-| `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                         |
-| `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                     |
-| `verify`              | Task to run after upgrading (as `--pr-verify`, without GitHub token variables); the group opens no pull request if it fails                                                                                          |
-| `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                                |
-| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                                      |
-| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                                      |
+| Key                   | What it does                                                                                                                                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `enabled`             | `false` leaves the group out, such as one from a [shared file](#extends); what it would take goes to a later group                                                                                                                         |
+| `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                   |
+| `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                          |
+| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider |
+| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers       |
+| `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                   |
+| `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                   |
+| `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                     |
+| `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                        |
+| `age_exclude`         | Crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                            |
+| `exclude_paths`       | Project-relative files or directories the `docker`, `kubernetes`, `helm`, and `terraform` providers skip                                                                                                                                   |
+| `exclude_packages`    | Packages, actions, images, Helm charts, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                                    |
+| `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                                               |
+| `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                                           |
+| `verify`              | Task to run after upgrading (as `--pr-verify`, without GitHub token variables); the group opens no pull request if it fails                                                                                                                |
+| `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                                                      |
+| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                                                            |
+| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                                                            |
 
 ### How groups match tools and packages
 
@@ -149,7 +295,8 @@ Groups are matched in the order they appear in `mise.toml`:
   directories, each skill moves in one pull request only.
 - The closest project config file with an `[upgrade_prs]` table is used,
   including for a group's `dir`, even when that subdirectory has a table of its
-  own. Global config cannot declare groups.
+  own. Global config cannot declare groups. With [`extends`](#extends), the
+  shared groups match after the ones that file adds.
 - If a group fails, mise reports the error, runs the remaining groups, and
   exits non-zero at the end.
 
@@ -160,16 +307,16 @@ and lists globs of package names:
 
 - `cargo` and `npm` match manifest requirements (`cargo` packages also include
   crates present only in `Cargo.lock`). `go` matches modules required by
-  `go.mod`, `bundler` matches gems in `Gemfile.lock`, `docker` matches image
-  names, `git-submodule` matches the names in `.gitmodules`, `nix` matches the inputs in `flake.nix`, `terraform` matches providers and modules, such as `hashicorp/*`, and `github-actions` and custom `plan` providers match packages with
+  `go.mod`, `bundler` matches gems in `Gemfile.lock`, `docker` and
+  `kubernetes` match image names, `helm` matches chart names, `git-submodule` matches the names in `.gitmodules`, `nix` matches the inputs in `flake.nix`, `terraform` matches providers and modules, such as `hashicorp/*`, and `github-actions` and custom `plan` providers match packages with
   an available update.
 - `uv` and custom providers with a `run` command update their files as a whole,
   so a group must take them with `["*"]` and cannot combine them with
   `bump = true`.
 - Without `bump`, the first group taking all of a provider's packages refreshes
   the lockfile as `mise deps upgrade` does. A partial subset updates only those
-  packages for `cargo`, `bundler`, `go`, `github-actions`, `docker`,
-  `git-submodule`, `nix`, `terraform`, and `plan` providers; `npm` refreshes its lockfile whole and requires `bump = true` for
+  packages for `cargo`, `bundler`, `go`, `github-actions`, `docker`, `kubernetes`,
+  `helm`, `git-submodule`, `nix`, `terraform`, and `plan` providers; `npm` refreshes its lockfile whole and requires `bump = true` for
   a subset.
 - A `terraform` group without `bump` takes only the providers in lock files. Modules
   and other providers go to a later group with `bump = true`.
@@ -251,9 +398,9 @@ directory takes the package either.
 
 - For `cargo`, `npm`, `go`, `bundler`, and custom `plan` providers, each entry is
   a glob of package names.
-- For `github-actions`, `docker`, `git-submodule`, `nix`, and `terraform`, each
-  entry is the exact name of an action, reusable workflow, image (`name` or
-  `name:tag`), submodule, flake input, provider, or module.
+- For `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`,
+  and `terraform`, each entry is the exact name of an action, reusable workflow,
+  image (`name` or `name:tag`), chart, submodule, flake input, provider, or module.
 - `uv` and custom `run` providers update everything they lock, so a group that
   takes one of them cannot set it.
 
@@ -304,7 +451,7 @@ configured age (such as `"7d"`) or predate an absolute cutoff date:
 In [safe mode](/security.html#safe-mode), a project-configured
 `minimum_release_age` shorter than the operator's setting is ignored with a
 warning. Use `age_exclude` on a group to exempt specific crates, npm packages,
-GitHub Actions repositories, or Docker images from the cooldown.
+GitHub Actions repositories, Docker images, or Helm charts from the cooldown.
 
 Some package managers have constraints on release-age filtering:
 
@@ -324,9 +471,11 @@ Some package managers have constraints on release-age filtering:
   `minimum_release_age = "0s"` on Cargo groups instead.
 - `bundler` requires a Bundler version that supports `bundle lock --cooldown`
   (rounded up to whole days).
-- `docker` checks when the registry received an image, which
+- `docker` and `kubernetes` check when the registry received an image, which
   [not every registry says](/dev-tools/deps.html#image-registries). If a date
   cannot be verified, the update is deferred; `age_exclude` lets that image move.
+- `helm` uses the date the chart's repository gives a release, and for an OCI
+  registry [the date it received the chart](/dev-tools/deps.html#helm), if any.
 - `git-submodule` goes by the dates in commits and annotated tags, which their
   authors set.
 - `terraform` uses the dates from the Terraform and OpenTofu registries. Other

@@ -1,20 +1,22 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::args::{BackendArg, ToolArg};
+use crate::args::{BackendArg, ProjectTools, ToolArg};
 use crate::backend::Backend;
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::ConfigFile;
 use crate::config::{
-    Config, ConfigMap, Settings, SettingsExt, TrackedConfigFiles, load_command_wrappers,
+    AliasMap, Config, ConfigMap, Settings, SettingsExt, TrackedConfigFiles, load_command_wrappers,
 };
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path, is_generated_shell_shim};
 use crate::lock_file::LockFile;
 use crate::toolset::{
-    ToolRequest, ToolRequestSet, ToolSource, ToolVersion, ToolVersionList, Toolset,
+    ToolRequest, ToolRequestSet, ToolSource, ToolVersion, ToolVersionList, ToolVersionOptions,
+    Toolset,
 };
 use crate::{backend, dirs, env, fake_asdf, file};
 use color_eyre::eyre::{Result, bail, eyre};
@@ -2011,30 +2013,7 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
             })?;
             Ok(())
         }
-        "file" => {
-            let shim = shim.trim_end_matches(".cmd");
-            // write a shim file without extension for use in Git Bash/Cygwin
-            file::write(symlink_path.with_extension(""), bash_shim_script(shim)).wrap_err_with(
-                || {
-                    eyre!(
-                        "Failed to create symlink from {} to {}",
-                        display_path(mise_bin),
-                        display_path(symlink_path)
-                    )
-                },
-            )?;
-            file::write(
-                symlink_path.with_extension("cmd"),
-                windows_file_shim_body(shim),
-            )
-            .wrap_err_with(|| {
-                eyre!(
-                    "Failed to create symlink from {} to {}",
-                    display_path(mise_bin),
-                    display_path(symlink_path)
-                )
-            })
-        }
+        "file" => add_file_shim(symlink_path, shim),
         "hardlink" => fs::hard_link(mise_bin, symlink_path).wrap_err_with(|| {
             eyre!(
                 "Failed to create hardlink from {} to {}",
@@ -2056,6 +2035,19 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
             mise_settings::setting_choices("windows_shim_mode").join(", ")
         ),
     }
+}
+
+/// Write one of the two scripts of a shim: `shim` is `<name>.cmd`, or `<name>` for Git
+/// Bash/Cygwin. The other one is a file of its own (see [`shim_file_names`]). Any other dot is
+/// part of the name.
+#[cfg(windows)]
+fn add_file_shim(symlink_path: &Path, shim: &str) -> Result<()> {
+    let body = match shim.strip_suffix(".cmd") {
+        Some(name) => windows_file_shim_body(name),
+        None => bash_shim_script(shim),
+    };
+    file::write(symlink_path, body)
+        .wrap_err_with(|| eyre!("Failed to write shim {}", display_path(symlink_path)))
 }
 
 #[cfg(unix)]
@@ -2430,6 +2422,11 @@ fn installed_as(request: &ToolRequest) -> BackendArg {
 struct ConfiguredTools {
     files: Vec<(PathBuf, Arc<dyn ConfigFile>, ToolRequestSet)>,
     excluded: ExcludedToolBins,
+    /// The lazy tools of all these configs, each as its own project resolves it.
+    lazy: Vec<ToolRequest>,
+    /// Shims already in the directory that a lazy tool may need whose declaration this
+    /// process cannot resolve. They are kept, never created.
+    kept_lazy: HashSet<String>,
 }
 
 impl ConfiguredTools {
@@ -2465,23 +2462,47 @@ impl ConfiguredTools {
                 .filter(|(path, _)| !config.config_files.contains_key(*path)),
         );
         let mut files = vec![];
+        let mut lazy = vec![];
+        let mut unresolved = vec![];
+        let global_aliases = global_aliases(config);
         let mut excluded = ExcludedToolBins::default();
         let has_say = |path: &Path| scope != ShimScope::System || is_system_config(path);
         for (path, cf) in config_files {
             // A tool whose version uses a template (such as `{{ vars.x }}`) may need the
             // project's own context; keep the tools that do not, so their shims survive.
             // The tools left out exclude nothing, as their options are not known.
-            let (set, unknown) = match cf.to_tool_request_set() {
+            let mut read = || match cf.to_tool_request_set() {
                 Ok(set) => (set, vec![]),
-                Err(_) => match cf.to_tool_request_set_skipping_templated() {
-                    Ok(set) => (set, cf.templated_tool_backends()),
-                    Err(err) => {
-                        debug!("ignoring tools of {}: {err:#}", display_path(path));
-                        (ToolRequestSet::default(), cf.tool_backends())
+                Err(_) => {
+                    unresolved.push(path);
+                    match cf.to_tool_request_set_skipping_templated() {
+                        Ok(set) => (set, cf.templated_tool_backends()),
+                        Err(err) => {
+                            debug!("ignoring tools of {}: {err:#}", display_path(path));
+                            (ToolRequestSet::default(), cf.tool_backends())
+                        }
                     }
-                },
+                }
+            };
+            // This project's aliases say nothing about the tools of another one. A request
+            // takes in the options of its alias when it is built.
+            let other = (!config.config_files.contains_key(path)).then(|| {
+                let aliases = with_global_aliases(cf.aliases_without_versions(), &global_aliases);
+                other_project_tools(path, aliases)
+            });
+            let (set, unknown) = match &other {
+                Some(project) => project.scope(read),
+                None => read(),
             };
             for request in set.tools.values().flatten() {
+                let request = match &other {
+                    Some(project) => Cow::Owned(request.clone().in_project(project)),
+                    None => Cow::Borrowed(request),
+                };
+                let request = request.as_ref();
+                if request.options().lazy == Some(true) && request.is_os_supported() {
+                    lazy.push(request.clone());
+                }
                 // Safe mode leaves out a project's `path:` tools, and their options with them.
                 if has_say(path) && request.is_os_supported() && !request.ignored_in_safe_mode() {
                     excluded.add_entry(
@@ -2510,8 +2531,212 @@ impl ConfiguredTools {
             );
             excluded.keep_existing(shims_dir, mise_bin)?;
         }
-        Ok(Self { files, excluded })
+        unresolved.extend(
+            unread
+                .keys()
+                .filter(|path| !config.config_files.contains_key(*path)),
+        );
+        unresolved.retain(|path| {
+            let in_scope = match scope {
+                ShimScope::Both => true,
+                ShimScope::System => is_system_config(path),
+                ShimScope::User => !is_system_config(path),
+            };
+            // Safe mode gives the lazy tools of project config no shims.
+            in_scope && (!Settings::safe_mode() || crate::config::is_global_config(path))
+        });
+        let kept_lazy = existing_lazy_shims(&unresolved, &global_aliases, shims_dir, mise_bin)?;
+        Ok(Self {
+            files,
+            excluded,
+            lazy,
+            kept_lazy,
+        })
     }
+}
+
+/// Add what `lower`, of a config with less precedence, says about each tool.
+fn fill_aliases(aliases: &mut AliasMap, lower: AliasMap) {
+    for (short, alias) in lower {
+        aliases
+            .entry(short)
+            .or_default()
+            .fill_backend(alias.backend, alias.metadata);
+    }
+}
+
+/// The aliases of global config, which apply to every project.
+fn global_aliases(config: &Config) -> AliasMap {
+    let mut aliases = AliasMap::new();
+    // The closest config comes first.
+    for (path, cf) in &config.config_files {
+        if crate::config::is_global_config(path) {
+            fill_aliases(&mut aliases, cf.aliases_without_versions());
+        }
+    }
+    aliases
+}
+
+/// The aliases that apply in a project whose config has `aliases` of its own.
+fn with_global_aliases(mut aliases: AliasMap, global_aliases: &AliasMap) -> AliasMap {
+    fill_aliases(&mut aliases, global_aliases.clone());
+    aliases
+}
+
+/// How the project of the config at `path` resolves its tool names, given the `aliases` that
+/// apply there.
+fn other_project_tools(path: &Path, aliases: AliasMap) -> Arc<ProjectTools> {
+    Arc::new(ProjectTools::new(
+        path.to_path_buf(),
+        aliases.into_iter().collect(),
+        Default::default(),
+        Arc::new(|_, _| None),
+    ))
+}
+
+/// The shims `shims_dir` already has that a lazy tool of one of `configs` may need.
+fn existing_lazy_shims(
+    configs: &[&PathBuf],
+    global_aliases: &AliasMap,
+    shims_dir: &Path,
+    mise_bin: &Path,
+) -> Result<HashSet<String>> {
+    let mut kept = HashSet::new();
+    if configs.is_empty() || !shims_dir.is_dir() {
+        return Ok(kept);
+    }
+    let mut wanted = Some(HashSet::new());
+    for path in configs {
+        match (written_lazy_bins(path, global_aliases), &mut wanted) {
+            (Some(bins), Some(wanted)) => {
+                wanted.extend(
+                    bins.iter()
+                        .flat_map(|bin| platform_shim_names(mise_bin, bin))
+                        .map(|name| shim_name_key(&name)),
+                );
+            }
+            _ => {
+                debug!(
+                    "keeping every existing shim: the lazy tools of {} are unknown",
+                    display_path(path)
+                );
+                wanted = None;
+                break;
+            }
+        }
+    }
+    let scripts = shims_are_scripts(mise_bin);
+    for name in list_shims_in(shims_dir)? {
+        let key = shim_name_key(&name);
+        let path = shims_dir.join(&name);
+        if wanted.as_ref().is_none_or(|wanted| wanted.contains(&key))
+            // The directory can be shared with files that are not mise's.
+            && is_mise_shim(&path, mise_bin).unwrap_or(false)
+            // `plugin_launchers` decides on these.
+            && !is_plugin_launcher(&path)
+        {
+            kept.extend(kept_shim_names(&name, is_script_shim(&path), scripts));
+        }
+    }
+    Ok(kept)
+}
+
+/// The commands of the lazy tools written in a config that this process does not trust or
+/// cannot resolve, or `None` when the text does not tell. Nothing in it is rendered or run.
+fn written_lazy_bins(path: &Path, global_aliases: &AliasMap) -> Option<BTreeSet<String>> {
+    // This format cannot declare a lazy tool. Any other name can be a mise.toml: another
+    // process may have chosen it with `MISE_OVERRIDE_CONFIG_FILENAMES`.
+    if path.file_name().is_some_and(|name| {
+        name == ".tool-versions" || name == env::MISE_DEFAULT_TOOL_VERSIONS_FILENAME.as_str()
+    }) {
+        return Some(BTreeSet::new());
+    }
+    let text = file::read_config_to_string(path).ok()?;
+    // Paranoid mode does not go by a config that is not trusted. The check is on the text
+    // parsed below, as the file can change at any time.
+    if Settings::get().paranoid.config()
+        && !crate::config::is_global_config(path)
+        && !crate::config::config_file::is_path_trusted_for_content(path, &text)
+    {
+        return None;
+    }
+    let written: toml::Table = toml::from_str(&text).ok()?;
+    let mut aliases = AliasMap::new();
+    for key in ["alias", "tool_alias"] {
+        let Some(entries) = written.get(key) else {
+            continue;
+        };
+        for (short, entry) in entries.as_table()? {
+            let mut entry = entry.clone();
+            // The versions are not needed, and reading their old spelling warns.
+            if let Some(table) = entry.as_table_mut() {
+                table.retain(|key, _| matches!(key, "backend" | "os"));
+            }
+            aliases.insert(short.clone(), entry.try_into().ok()?);
+        }
+    }
+    let aliases = with_global_aliases(aliases, global_aliases);
+    other_project_tools(path, aliases.clone()).scope(|| lazy_bins_in_toml(&written, &aliases))
+}
+
+/// Whether `tool` sets a lazy option in brackets, as in `dummy[lazy=true]`.
+fn has_inline_lazy_option(tool: &str) -> bool {
+    crate::args::split_bracketed_opts(tool).is_some_and(|(_, opts)| opts.contains("lazy"))
+}
+
+/// The commands of the lazy tools in the text of a config, in whose project `aliases` apply.
+/// The [`ProjectTools::scope`] of that project has to be current.
+fn lazy_bins_in_toml(config: &toml::Table, aliases: &AliasMap) -> Option<BTreeSet<String>> {
+    // An included fragment can declare tools of its own.
+    if config.contains_key("include") {
+        return None;
+    }
+    let is_template = |text: &String| text.contains("{{") || text.contains("{%");
+    let mut bins = BTreeSet::new();
+    let Some(tools) = config.get("tools") else {
+        return Some(bins);
+    };
+    for (tool, value) in tools.as_table()? {
+        // Not left to `BackendArg`, which parses the options in brackets and warns about them.
+        let name = crate::args::split_bracketed_opts(tool).map_or(tool.as_str(), |(name, _)| name);
+        // An alias can make its tool lazy too. It goes by the short name: `nodejs` and
+        // `node[exclude_bins=x]` are both `node`.
+        let alias = aliases
+            .get(mise_config::tools::unalias_backend(name).as_ref())
+            .and_then(|alias| alias.backend.as_deref());
+        if has_inline_lazy_option(tool) || alias.is_some_and(has_inline_lazy_option) {
+            return None;
+        }
+        let ba = BackendArg::from(name);
+        let entries = match value {
+            toml::Value::Array(entries) => entries.as_slice(),
+            entry => std::slice::from_ref(entry),
+        };
+        for entry in entries.iter().filter_map(|entry| entry.as_table()) {
+            let mut options = ToolVersionOptions::default();
+            for key in ["lazy", "lazy_bins", "os"] {
+                if let Some(value) = entry.get(key) {
+                    options.insert_option(key.to_string(), value.clone()).ok()?;
+                }
+            }
+            let on_this_os = ba.is_os_supported()
+                && options.os.as_ref().is_none_or(|os| {
+                    os.iter()
+                        .any(|os| is_template(os) || crate::platform::os_selector_matches(os))
+                });
+            if options.lazy != Some(true) || !on_this_os {
+                continue;
+            }
+            // As in `ToolRequest::lazy_bins`, an empty list means the registry's.
+            if !options.lazy_bins.is_empty() {
+                bins.extend(options.lazy_bins.clone());
+            } else if let Some(tool) = ba.registry_tool() {
+                bins.extend(tool.bins.iter().map(|bin| bin.to_string()));
+            }
+        }
+    }
+    // A templated name is only known to the config's own project.
+    (!bins.iter().any(is_template)).then_some(bins)
 }
 
 async fn get_desired_shims(
@@ -2663,6 +2888,28 @@ async fn get_desired_shims(
             Err(err) => warn!("Skipping invalid lazy shim declaration: {err:#}"),
         }
     }
+    // The directory serves every project, so a lazy tool that only another tracked config
+    // declares, or that this project's config overrides, keeps its bootstrap shims too. A
+    // mistake in such a declaration is not this toolset's to report.
+    let scripts = shims_are_scripts(mise_bin);
+    for request in &configured.lazy {
+        if !shim_scope_contains_request(scope, request) {
+            continue;
+        }
+        match request.lazy_bins() {
+            Ok(Some(bins)) => {
+                let names = configured.excluded.lazy_shims(request, &bins, mise_bin);
+                shims.extend(
+                    names
+                        .into_iter()
+                        .filter(|name| can_name_a_shim(name, scripts)),
+                );
+            }
+            Ok(None) => {}
+            Err(err) => debug!("skipping lazy shim declaration: {err:#}"),
+        }
+    }
+    shims.extend(configured.kept_lazy.iter().cloned());
     // A task's own lazy tools are not in the config a nested `mise install` reloads,
     // so keep their bootstrap shims instead of pruning them as extra.
     for request in task_tool_args_from_env()?
@@ -2754,28 +3001,85 @@ pub(crate) fn shim_name_excluded(excluded: &BTreeSet<String>, name: &str) -> boo
     excluded.iter().any(|e| shim_name_key(e) == key)
 }
 
-fn platform_shim_names(_mise_bin: &Path, bin: &str) -> Vec<String> {
+fn platform_shim_names(mise_bin: &Path, bin: &str) -> Vec<String> {
+    // Loading settings rejects any other mode, and add_shim errors on one.
+    let scripts = shims_are_scripts(mise_bin);
     if cfg!(windows) {
-        #[cfg(windows)]
-        let shim_mode = effective_shim_mode(_mise_bin);
-        #[cfg(not(windows))]
-        let shim_mode = String::new();
+        let stem = Path::new(bin).with_extension("");
+        shim_file_names(&stem.to_string_lossy(), scripts)
+    } else {
+        shim_file_names(bin, scripts)
+    }
+}
+
+/// Whether each shim is a script with the command's name in it.
+#[cfg(windows)]
+fn shims_are_scripts(mise_bin: &Path) -> bool {
+    effective_shim_mode(mise_bin) == "file"
+}
+
+#[cfg(not(windows))]
+fn shims_are_scripts(_mise_bin: &Path) -> bool {
+    false
+}
+
+/// Whether to write a shim with this name for another project. One that no file can have would
+/// fail the write of every shim, and a hidden one may be mise's own `.mode`. The `scripts` hold
+/// the name unquoted, so there it may only have characters that mean nothing to Bash and cmd.
+fn can_name_a_shim(name: &str, scripts: bool) -> bool {
+    name.len() <= 255
+        && !name.contains('\0')
+        && !is_hidden_shim_name(name.as_ref())
+        && Path::new(name).file_name() == Some(name.as_ref())
+        && (!cfg!(windows)
+            || crate::install_tree::ensure_windows_name(name.as_ref(), Path::new(name)).is_ok())
+        && (!scripts
+            || !name.starts_with('-')
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_.+@".contains(c)))
+}
+
+/// Whether the shim at `path` is a script of the Windows "file" mode. The Git Bash one of a
+/// command called `tool.exe` has the name of the native shim of `tool`, so its text decides.
+fn is_script_shim(path: &Path) -> bool {
+    cfg!(windows)
+        && (path.extension().is_none_or(|ext| ext != "exe")
+            || read_file_prefix(path).is_ok_and(|text| text.starts_with(b"#!")))
+}
+
+/// The files to keep for the existing shim `file` of another project.
+fn kept_shim_names(file: &str, is_script: bool, scripts: bool) -> Vec<String> {
+    // One of the current Windows shim mode stays as it is. Its name does not tell which command
+    // it is for: `tool.cmd` belongs to `tool`, or is the Git Bash script of `tool.cmd`.
+    if is_script == scripts {
+        return vec![file.to_string()];
+    }
+    // Another mode named it differently. Any other dot is part of the name.
+    let suffix = if is_script { ".cmd" } else { ".exe" };
+    shim_file_names(file.strip_suffix(suffix).unwrap_or(file), scripts)
+        .into_iter()
+        .filter(|name| can_name_a_shim(name, scripts))
+        .collect()
+}
+
+/// The files of the shim called `name`, which has no executable suffix. A dot in it is part
+/// of the name.
+fn shim_file_names(name: &str, scripts: bool) -> Vec<String> {
+    if cfg!(windows) {
         // Windows resolves ASCII case variants to the same file. Match lazy
         // declarations (JQ.EXE) to installed tool names (jq.exe) before diffing,
         // so installing through a hardlink never replaces the executing shim.
-        let p = PathBuf::from(bin.to_ascii_lowercase());
-        // Loading settings rejects any other mode, and add_shim errors on one.
-        match shim_mode.as_ref() {
-            "file" => vec![
-                p.with_extension("").to_string_lossy().to_string(),
-                p.with_extension("cmd").to_string_lossy().to_string(),
-            ],
-            _ => vec![p.with_extension("exe").to_string_lossy().to_string()],
+        let name = name.to_ascii_lowercase();
+        if scripts {
+            vec![name.clone(), format!("{name}.cmd")]
+        } else {
+            vec![format!("{name}.exe")]
         }
     } else if cfg!(macos) {
-        vec![bin.to_lowercase()]
+        vec![name.to_lowercase()]
     } else {
-        vec![bin.to_string()]
+        vec![name.to_string()]
     }
 }
 
@@ -3566,6 +3870,173 @@ mod tests {
         assert!(
             excluded.excludes(&request, &["b"]),
             "it has no shim to keep"
+        );
+    }
+
+    #[test]
+    fn lazy_bins_are_read_from_unresolved_toml() {
+        let bins = |text| {
+            let config = toml::from_str(text).unwrap();
+            lazy_bins_in_toml(&config, &AliasMap::new())
+                .map(|bins| bins.into_iter().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            bins(
+                r#"
+                [tools]
+                a = { version = "{{ vars.v }}", lazy = true, lazy_bins = ["a1", "a2"] }
+                b = [{ version = "1", lazy = true, lazy_bins = "b" }, "2"]
+                c = { version = "1", lazy = false, lazy_bins = ["c"] }
+                tiny = { version = "1", lazy = true, lazy_bins = [] }
+                e = { version = "1", lazy = true, lazy_bins = ["e"], os = ["plan9"] }
+                f = { version = "1", lazy = true, lazy_bins = ["f"], os = ["{{ x }}"] }
+                d = "1"
+                "#
+            )
+            .unwrap(),
+            ["a1", "a2", "b", "f", "rtx-tiny"]
+        );
+        assert_eq!(bins("[env]\nA = '1'\n"), Some(vec![]));
+        for unknown in [
+            "include = ['x']\n",
+            "[tools]\n'a[lazy=true]' = '1'\n",
+            "[tools]\na = { version = '1', lazy = true, lazy_bins = ['{{ x }}'] }\n",
+            "[tools]\na = { version = '1', lazy = '{{ x }}', lazy_bins = ['a'] }\n",
+            "[tools]\na = { version = '1', lazy = true, lazy_bins = 7 }\n",
+        ] {
+            assert_eq!(bins(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn names_another_project_cannot_have_are_told_apart() {
+        for name in ["a", "tool.part", "g++", "python3.12", "a_b-c@2", "é"] {
+            assert!(can_name_a_shim(name, false), "{name}");
+            assert!(can_name_a_shim(name, true), "{name}");
+        }
+        let long = "a".repeat(256);
+        for name in ["", ".", "..", ".mode", "a/b", "a\0b", &long] {
+            assert!(!can_name_a_shim(name, false), "{name:?}");
+        }
+        for name in ["a:b", "a\tb", "nul.exe", "COM1.cmd", "con", "a.", "a "] {
+            assert_eq!(can_name_a_shim(name, false), !cfg!(windows), "{name:?}");
+        }
+        // Fine as the name of a file, but not in a script.
+        for name in [
+            "a&b", "a b", "$(a)", "`a`", "a;b", "%a%", "a!b", "a^b", "'a'", "-a",
+        ] {
+            assert!(can_name_a_shim(name, false), "{name:?}");
+            assert!(!can_name_a_shim(name, true), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn written_lazy_bins_go_by_content_except_for_tool_versions() {
+        let global = AliasMap::new();
+        let dir = tempfile::tempdir().unwrap();
+        let bins = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            written_lazy_bins(&path, &global)
+        };
+        assert_eq!(bins("project.conf", "include = ['x']\n"), None);
+        assert_eq!(bins("mise.toml", "[tools\n"), None);
+        assert_eq!(
+            bins(".tool-versions", "dummy 1.0.0\n"),
+            Some(BTreeSet::new())
+        );
+        let lazy = "[tools]\na = { version = '1', lazy = true, lazy_bins = ['a'] }\n";
+        assert_eq!(bins("mise.toml", lazy), Some(["a".to_string()].into()));
+        // The config's own aliases apply.
+        let limited = format!("{lazy}[tool_alias.a]\nos = ['plan9']\n");
+        assert_eq!(bins("mise.toml", &limited), Some(BTreeSet::new()));
+        let lazy_alias = "[tools]\na = '1'\n[tool_alias]\na = 'asdf:a[lazy=true]'\n";
+        assert_eq!(bins("mise.toml", lazy_alias), None);
+        // Whatever way the tool's name is written.
+        for (tool, short) in [("'a[exclude_bins=b]'", "a"), ("nodejs", "node")] {
+            let text =
+                format!("[tools]\n{tool} = '1'\n[tool_alias]\n{short} = 'asdf:a[lazy=true]'\n");
+            assert_eq!(bins("mise.toml", &text), None, "{tool}");
+        }
+        // So do global ones, where the config sets none, and only for the tools it has.
+        let global = AliasMap::from([(
+            "a".to_string(),
+            crate::config::Alias {
+                backend: Some("asdf:a[lazy=true]".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let path = dir.path().join("mise.toml");
+        fs::write(&path, "[tools]\na = '1'\n").unwrap();
+        assert_eq!(written_lazy_bins(&path, &global), None);
+        fs::write(&path, "[tools]\nb = '1'\n").unwrap();
+        assert_eq!(written_lazy_bins(&path, &global), Some(BTreeSet::new()));
+        // Not a regular file.
+        assert_eq!(written_lazy_bins(dir.path(), &global), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_shim_goes_on_running_the_same_command() {
+        // `files` are the shims of a command: one native, or a pair of scripts.
+        let kept = |files: &[&str], scripts: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            files
+                .iter()
+                .flat_map(|file| {
+                    let path = dir.path().join(file);
+                    if files.len() == 1 {
+                        fs::write(&path, "MZ").unwrap();
+                        // Says nothing about the shim next to it.
+                        fs::write(dir.path().join(format!("{file}.cmd")), "").unwrap();
+                    } else {
+                        add_file_shim(&path, file).unwrap();
+                    }
+                    kept_shim_names(file, is_script_shim(&path), scripts)
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let names = |files: &[&str]| files.iter().map(|file| file.to_string()).collect();
+        for name in ["tool", "tool.part", "tool.cmd", "tool.exe"] {
+            let exe = format!("{name}.exe");
+            let cmd = format!("{name}.cmd");
+            let files: BTreeSet<_> = names(&[name, &cmd]);
+            // Of the current mode, so kept as it is on every reshim.
+            assert_eq!(kept(&[name, &cmd], true), files);
+            assert_eq!(kept(&[&exe], false), names(&[&exe]));
+            // Of another mode.
+            assert_eq!(kept(&[&exe], true), files);
+        }
+        for name in ["tool", "tool.part", "tool.exe"] {
+            let exe = format!("{name}.exe");
+            assert_eq!(kept(&[name, &format!("{name}.cmd")], false), names(&[&exe]));
+        }
+        // No new script gets a name that Bash or cmd would act on.
+        assert_eq!(kept(&["a&b", "a&b.cmd"], true), names(&["a&b", "a&b.cmd"]));
+        assert!(kept(&["a&b.exe"], true).is_empty());
+        for file in platform_shim_names(Path::new("mise.exe"), "Python3.12") {
+            assert_eq!(shim_name_key(&file), "python3");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_shim_keeps_the_dots_in_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for shim in ["tool.part", "tool.part.cmd"] {
+            add_file_shim(&dir.path().join(shim), shim).unwrap();
+        }
+        let script = fs::read_to_string(dir.path().join("tool.part.cmd")).unwrap();
+        assert_eq!(script, windows_file_shim_body("tool.part"));
+        let script = fs::read_to_string(dir.path().join("tool.part")).unwrap();
+        assert_eq!(script, bash_shim_script("tool.part"));
+        let names: BTreeSet<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["tool.part", "tool.part.cmd"].map(String::from).into()
         );
     }
 

@@ -7,6 +7,7 @@ mod custom;
 mod flakes;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
+mod helm;
 mod inputs;
 pub(in crate::cli) mod limits;
 pub(in crate::cli) mod planner;
@@ -43,6 +44,9 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 ///
 /// Select docker explicitly to pin the container images in Dockerfiles,
 /// Compose files and GitHub workflows. Add --bump for numeric tags.
+/// Select kubernetes explicitly to do the same in Kubernetes manifests, which
+/// docker leaves alone, and to update the tags and digests in Kustomize files.
+/// Select helm explicitly to update the charts in Chart.yaml and Chart.lock.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
 /// Select git-submodule explicitly to move submodules to newer commits of
@@ -93,14 +97,15 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with docker or terraform (repeatable)
+    /// Skip this project-relative file or directory with docker, kubernetes, helm or terraform (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Leave a package, GitHub Action, Docker image, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
+    /// Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
     ///
     /// A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an
-    /// exact name for github-actions, docker, git-submodule, nix and terraform.
+    /// exact name for github-actions, docker, kubernetes, helm, git-submodule, nix
+    /// and terraform.
     /// An update that would still move the package, because another one needs a
     /// newer release of it, fails and leaves the lockfile alone. uv and custom
     /// `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
@@ -120,7 +125,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, npm package, GitHub Actions repository, Docker image, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+    /// Exempt a crate, npm package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -138,10 +143,9 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, the workflows, Dockerfiles and Compose files docker and
-    /// github-actions edit, flake.lock, the files terraform edits, or the commits
-    /// git-submodule records) to the `mise/deps-<provider>` branch, or
-    /// `mise/deps` without a provider
+    /// --bump edits, the files docker, kubernetes, helm, github-actions and
+    /// terraform edit, flake.lock, or the commits git-submodule records) to
+    /// the `mise/deps-<provider>` branch, or `mise/deps` without a provider
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
@@ -242,6 +246,7 @@ impl DepsUpgrade {
             branch: Some(branch),
             base: pr.base,
             verify: pr.verify,
+            verify_task_only: false,
             title: Some(
                 pr.title
                     .unwrap_or_else(|| default_pr_title(provider.as_deref())),

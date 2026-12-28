@@ -12,7 +12,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 - [`tool_config`](https://mise.jdx.dev/configuration/reference/tool_config.md): policy for tools declared by this config root (1 key). Guide: [Tool policy](https://mise.jdx.dev/configuration.html#tool-config)
 - [`plugins`](https://mise.jdx.dev/configuration/reference/plugins.md): plugins to use (1 key). Guide: [Plugins](https://mise.jdx.dev/configuration.html#plugins)
 - [`wrappers`](https://mise.jdx.dev/configuration/reference/wrappers.md): commands that intercept a binary name before delegating to the active toolset (5 keys). Guide: [Command wrappers](https://mise.jdx.dev/dev-tools/shims.html#command-wrappers)
-- [`upgrade_prs`](https://mise.jdx.dev/configuration/reference/upgrade_prs.md): groups that split `mise upgrade --pr` into one pull request each (28 keys). Guide: [Update pull requests](https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups)
+- [`upgrade_prs`](https://mise.jdx.dev/configuration/reference/upgrade_prs.md): groups that split `mise upgrade --pr` into one pull request each (30 keys). Guide: [Update pull requests](https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups)
 
 ## Environment
 
@@ -45,7 +45,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Project services
 
-- [`deps`](https://mise.jdx.dev/configuration/reference/deps.md): configure deps providers (50 keys). Guide: [Project dependencies](https://mise.jdx.dev/dev-tools/deps.html)
+- [`deps`](https://mise.jdx.dev/configuration/reference/deps.md): configure deps providers (52 keys). Guide: [Project dependencies](https://mise.jdx.dev/dev-tools/deps.html)
 - [`oci`](https://mise.jdx.dev/configuration/reference/oci.md): configuration for `mise oci build` (16 keys). Guide: [OCI images](https://mise.jdx.dev/dev-tools/mise-oci.html)
 - [`daemons`](https://mise.jdx.dev/configuration/reference/daemons.md): Project daemons: custom pitchfork commands or managed presets. (39 keys). Guide: [Daemons](https://mise.jdx.dev/daemons.html)
 - [`daemon_groups`](https://mise.jdx.dev/configuration/reference/daemon_groups.md): Named groups of project daemons. Members are daemon names or other group names declared in the same project. (2 keys). Guide: [Daemon groups](https://mise.jdx.dev/daemons.html#groups)
