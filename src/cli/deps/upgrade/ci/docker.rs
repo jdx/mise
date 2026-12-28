@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use jiff::Timestamp;
-use mise_oci::tags::{MANIFESTS, Repository, Tags, next_page};
+use mise_oci::tags::{MANIFESTS, MAX_PAGES, Repository, Tags, next_page};
 use mise_util::yaml::Value;
 use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -133,7 +133,7 @@ fn newer(name: &str, current: &str, candidate: &str) -> bool {
     prefix == other
         && old.len() == new.len()
         && new > old
-        && !(name == "library/ubuntu" && lts(&old) && !lts(&new))
+        && !(name.rsplit('/').next() == Some("ubuntu") && lts(&old) && !lts(&new))
 }
 
 fn eligible(tag: &Tag, deadline: Option<Timestamp>) -> bool {
@@ -238,11 +238,18 @@ impl Registry {
         if host != "ghcr.io" {
             return Ok(Self::Oci(Repository::open(host, repo).await?));
         }
-        let response: Token = HTTP
+        let response: Result<Token> = HTTP
             .json(format!(
                 "https://ghcr.io/token?scope=repository:{repo}:pull&service=ghcr.io"
             ))
-            .await?;
+            .await;
+        let response = match response {
+            // A private package, which a saved login may be able to read.
+            Err(err) if unavailable(&err) && Repository::login_saved(host) => {
+                return Ok(Self::Oci(Repository::open(host, repo).await?));
+            }
+            response => response?,
+        };
         let mut headers = HeaderMap::new();
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", response.token))?;
         authorization.set_sensitive(true);
@@ -267,14 +274,17 @@ impl Registry {
         match self {
             Self::Ghcr(headers) => {
                 let mut all = Tags::default();
-                let mut query = Some("n=1000".to_string());
-                while let Some(page) = query.take() {
-                    let url = format!("https://ghcr.io/v2/{repo}/tags/list?{page}");
+                let mut query = "n=1000".to_string();
+                for _ in 0..MAX_PAGES {
+                    let url = format!("https://ghcr.io/v2/{repo}/tags/list?{query}");
                     let (tags, links) = HTTP.json_headers_with_headers(url, headers).await?;
                     all.extend(tags);
-                    query = next_page(&links).filter(|next| *next != page);
+                    match next_page(&links) {
+                        Some(next) if next != query => query = next,
+                        _ => return Ok(all),
+                    }
                 }
-                Ok(all)
+                bail!("ghcr.io/{repo} has more than {MAX_PAGES} pages of tags")
             }
             Self::Oci(repository) => repository.tags().await,
         }
@@ -401,7 +411,14 @@ async fn oci(
     candidates.sort_by_key(|name| std::cmp::Reverse(series(name).map(|(_, parts)| parts)));
     candidates.push(tag);
     for name in candidates {
-        let digest = registry.digest(name).await?;
+        let digest = match registry.digest(name).await {
+            // A listed tag can be gone, or its image never finished.
+            Err(err) if name != tag && unavailable(&err) => {
+                debug!("passing over {host}/{repo}:{name}: {err:#}");
+                continue;
+            }
+            digest => digest?,
+        };
         // A young tag already pinned to this digest requires no change.
         let unchanged = name == tag && pinned == Some(digest.as_str());
         let Some(cutoff) = deadline.filter(|_| !unchanged) else {
@@ -634,14 +651,34 @@ fn compose_images(text: &str) -> Result<Vec<Image<'_>>> {
         let Some(services) = doc.get("services") else {
             continue;
         };
+        let anchors = yaml_edit::AnchorRegistry::from_document(&doc);
         for name in &pulled {
-            let node = services.get(*name).and_then(|service| service.get("image"));
+            let node = services.get(*name);
+            let node = node.and_then(|service| service_image(service, &anchors));
             results.extend(node.and_then(|node| scalar_image(text, &node)));
         }
     }
     results.retain(|image| !own.contains(&image.reference.key()));
     results.sort_by_key(Image::start);
+    // Services can share one by an anchor.
+    results.dedup_by_key(|i| i.start());
     Ok(results)
+}
+
+/// Where the image of a Compose `service` is written: there, or where an alias
+/// or a merge key takes it from.
+fn service_image(
+    service: yaml_edit::YamlNode,
+    anchors: &yaml_edit::AnchorRegistry,
+) -> Option<yaml_edit::YamlNode> {
+    let service = match service.as_alias() {
+        Some(alias) => anchors.resolve_alias(alias).ok()?,
+        None => service,
+    };
+    let service = service.as_mapping()?.clone();
+    yaml_edit::MergedMapping::new(service, anchors)
+        .ok()?
+        .get("image")
 }
 
 /// A Compose service with those it extends in the same file, nearest first.
@@ -1149,6 +1186,21 @@ mod tests {
     }
 
     #[test]
+    fn compose_images_written_outside_a_service() {
+        let input = "x-image: &img postgres:16\nx-app: &app\n  image: 'redis:7.2' # shared\n  restart: always\nx-unused: {image: node:20}\nservices:\n  db: {image: *img}\n  a: {<<: *app}\n  b:\n    <<: [*app]\n    command: run\n  c: *app\n  d: {<<: *app, image: nginx:1}\n";
+        let images = compose_images(input).unwrap();
+        let spans = images.iter().map(|i| &input[i.span.clone()]);
+        assert_eq!(
+            spans.collect::<Vec<_>>(),
+            ["postgres:16", "redis:7.2", "nginx:1"]
+        );
+        // One that a service builds is left alone there too.
+        let input =
+            "x-app: &app {image: 'redis:7.2'}\nservices:\n  a: *app\n  b: {<<: *app, build: .}\n";
+        assert!(compose_images(input).unwrap().is_empty());
+    }
+
+    #[test]
     fn files_that_name_images() {
         for (path, kind) in [
             ("Dockerfile", Some(Kind::Dockerfile)),
@@ -1222,6 +1274,7 @@ mod tests {
         assert!(newer("library/alpine", "3.9", "3.10"));
         assert!(!newer("library/alpine", "3.9", "3.10.1"));
         assert!(!newer("library/ubuntu", "24.04", "25.04"));
+        assert!(!newer("team/ubuntu", "24.04", "24.10"));
         assert!(newer("library/ubuntu", "24.04", "26.04"));
         assert!(newer("library/ubuntu", "noble-20260101", "noble-20260201"));
         assert!(!newer("library/ubuntu", "noble-20260101", "next-20260201"));
