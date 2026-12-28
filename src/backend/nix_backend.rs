@@ -276,7 +276,8 @@ impl Backend for NixBackend {
                 None
             }
             Some(Ok(())) => own,
-            None if tv.lock_platforms.contains_key(&platform) => None,
+            // An explicit choice of the index is not overridden by another platform's entry.
+            None if tv.lock_platforms.contains_key(&platform) || catalog::only_hosted() => None,
             None => (tv.lock_platforms.keys())
                 .filter_map(|key| Some((key, locked_from_nixpkgs(&tv.lock_platforms, key)?)))
                 .find(|(key, info)| usable(key, info).is_ok())

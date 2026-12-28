@@ -133,6 +133,12 @@ pub(super) fn check_entry(name: &str, platform: &str, info: Option<&PlatformInfo
     }
 }
 
+/// Whether the user chose the hosted index, so that nothing else is looked up unless its own
+/// lock entry says so.
+pub(super) fn only_hosted() -> bool {
+    matches!(Source::configured(), Ok(Source::Hosted))
+}
+
 /// What an entry from nixpkgs says, to write it again without evaluating it. Only what
 /// [Output::lock] writes: locking downloads any other artifact without a strong checksum, and
 /// in safe mode nobody has reviewed the URLs of the entry.
