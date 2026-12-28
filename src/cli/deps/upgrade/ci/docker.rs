@@ -20,7 +20,8 @@ use super::super::DepsUpgrade;
 use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
 use super::kubernetes;
 use super::{files, workflow};
-use crate::http::{HTTP, apply_url_replacements};
+use crate::config::Settings;
+use crate::http::HTTP;
 
 /// The Docker Hub and GHCR images in Dockerfiles and workflows.
 pub(in super::super) struct Docker;
@@ -244,9 +245,10 @@ impl Registry {
             ))
             .await;
         let response = match response {
-            // A private package, which a saved login may be able to read. A
-            // mirror of `url_replacements` does not get that login.
-            Err(err) if unavailable(&err) && !mirrored(repo) && Repository::login_saved(host) => {
+            // A private package, which a saved login may be able to read. That
+            // reads `ghcr.io` itself, so not where `url_replacements` can
+            // name a mirror.
+            Err(err) if unavailable(&err) && !replaces_urls() && Repository::login_saved(host) => {
                 return Ok(Self::Oci(Repository::open(host, repo).await?));
             }
             response => response?,
@@ -292,21 +294,12 @@ impl Registry {
     }
 }
 
-/// Whether `url_replacements` sends requests for `repo` on `ghcr.io` elsewhere.
-fn mirrored(repo: &str) -> bool {
-    let token = format!("token?scope=repository:{repo}:pull&service=ghcr.io");
-    let paths = [
-        token,
-        format!("v2/{repo}/tags/list"),
-        format!("v2/{repo}/manifests/latest"),
-    ];
-    paths.iter().any(|path| {
-        url::Url::parse(&format!("https://ghcr.io/{path}")).is_ok_and(|url| {
-            let mut replaced = url.clone();
-            apply_url_replacements(&mut replaced);
-            replaced != url
-        })
-    })
+fn replaces_urls() -> bool {
+    let settings = Settings::get();
+    settings
+        .url_replacements
+        .as_ref()
+        .is_some_and(|urls| !urls.is_empty())
 }
 
 /// Google's registries, whose tag listings say when each image was uploaded.
