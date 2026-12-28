@@ -2,7 +2,7 @@
 //! `mise nix update` does. jdix resolves them in this process: no `nix` is
 //! run, no output of the flake is evaluated, and nothing is built.
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use eyre::{Result, WrapErr, bail};
@@ -40,6 +40,10 @@ impl Planner for Flake {
 
     fn used(&self, root: &Path) -> Result<bool> {
         Ok(cfg!(nix_store) && root.join(FLAKE).is_file() && root.join(LOCK).is_file())
+    }
+
+    fn locks(&self, _root: &Path) -> Result<Vec<PathBuf>> {
+        Ok(vec![LOCK.into()])
     }
 
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {

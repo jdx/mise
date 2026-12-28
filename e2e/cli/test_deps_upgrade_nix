@@ -99,6 +99,16 @@ plan="mise upgrade --pr --group nix --dry-run --json | jq -r '.[] | .branch + \"
 assert "$plan" "mise/upgrade-nix dep,other"
 assert "MISE_MINIMUM_RELEASE_AGE=3d $plan" "mise/upgrade-nix dep,other"
 
+# Unless a provider of the project's updates the same file.
+cat >mise.toml <<'TOML'
+[deps.flake.upgrade]
+files = ["flake.lock"]
+run = "true"
+TOML
+git add .
+assert_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-flake"
+assert_not_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-nix"
+
 # A group of the project's own takes inputs by name.
 cat >mise.toml <<'TOML'
 [upgrade_prs.groups.inputs]

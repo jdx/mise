@@ -8,8 +8,8 @@ use eyre::Result;
 ///
 /// To open a pull request with the update, use `mise deps upgrade nix --pr`.
 /// mise.lock is separate: update its tools with `mise upgrade`. Requires a
-/// trusted project on Linux or macOS, and a network connection for remote
-/// inputs.
+/// trusted project, a mise built with the `nix` feature on Linux or macOS, and
+/// a network connection for remote inputs.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
