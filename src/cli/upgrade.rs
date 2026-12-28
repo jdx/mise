@@ -862,7 +862,7 @@ impl Upgrade {
                 updates: vec![],
                 unplanned: false,
                 group: None,
-                rebase: request.map(|request| request.number),
+                rebase: request.map(|request| request.asked()),
                 only,
                 fixup_authors: vec![],
                 published: published.clone(),

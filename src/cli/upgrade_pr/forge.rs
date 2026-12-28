@@ -319,7 +319,7 @@ pub(super) trait Forge: std::fmt::Debug {
     async fn edit_issue(&self, number: u64, body: &str) -> Result<()>;
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(super) struct User {
     pub login: String,
     #[serde(rename = "type", default)]
@@ -329,7 +329,7 @@ pub(super) struct User {
     pub id: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Comment {
     pub id: u64,
     pub body: Option<String>,

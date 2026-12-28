@@ -447,7 +447,7 @@ pub fn server_key(server: &url::Url) -> Option<String> {
 /// Whether `name`, a key of a file of tokens, is `server`, or with `any_port` a
 /// server on the same host.
 pub fn names_server(name: &str, server: &url::Url, any_port: bool) -> bool {
-    url::Url::parse(&format!("https://{name}"))
+    url::Url::parse(&format!("{}://{name}", server.scheme()))
         .is_ok_and(|named| is_same_server(&named, server, any_port))
 }
 
@@ -1136,6 +1136,8 @@ logins:
             assert_eq!(super::names_server(name, &server, false), same, "{name}");
             assert_eq!(super::names_server(name, &server, true), on_host, "{name}");
         }
+        let server = url::Url::parse("http://git.example.com:443").unwrap();
+        assert!(super::names_server("git.example.com:443", &server, false));
     }
 
     #[test]
