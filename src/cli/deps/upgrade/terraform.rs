@@ -89,11 +89,11 @@ fn paths(root: &Path) -> impl Iterator<Item = Result<(PathBuf, bool)>> + '_ {
     })
 }
 
-/// A version constraint on a module, and the file it is in.
-#[derive(Clone, Copy)]
+/// A version constraint on a module, and the file it is in. An override file can
+/// give one to calls that take the module from different places.
 struct Module<'a> {
     path: &'a Path,
-    address: &'a Address,
+    addresses: BTreeSet<&'a Address>,
     literal: &'a Literal,
 }
 
@@ -123,8 +123,8 @@ struct Project {
     /// an excluded one, or a symlink to something that is not in `configs`.
     unread: BTreeSet<PathBuf>,
     /// The lock files that are left out. They still say which versions some of
-    /// the constraints have to accept.
-    kept: BTreeMap<PathBuf, Vec<Locked>>,
+    /// the constraints have to accept. None for one that cannot be read.
+    kept: BTreeMap<PathBuf, Option<Vec<Locked>>>,
     /// Whether each of `locks` is OpenTofu's, or None when it can be either's.
     tools: BTreeMap<PathBuf, Option<bool>>,
     /// The registry an address without a host means.
@@ -157,11 +157,9 @@ impl Project {
                 seen.insert(path.clone());
             }
             if excluded {
-                if is_lock
-                    && !is_link
-                    && let Ok(text) = std::fs::read_to_string(root.join(&path))
-                    && let Ok(locked) = Locked::read_all(&text)
-                {
+                if is_lock {
+                    let text = std::fs::read_to_string(root.join(&path)).ok();
+                    let locked = text.and_then(|text| Locked::read_all(&text).ok());
                     project.kept.insert(path, locked);
                 }
                 continue;
@@ -328,43 +326,56 @@ impl Project {
     /// Every constraint on a provider and on a module that one of the project's
     /// tools uses. Another file can override one, or take the place of its own.
     fn asked(&self) -> (Vec<(&Path, &Constraint)>, Vec<Module<'_>>) {
+        let either = [false, true];
         let known: Option<BTreeSet<bool>> = self.tools.values().copied().collect();
-        let mut tools = known.unwrap_or_default();
-        if tools.is_empty() {
-            tools.extend([false, true]);
+        let known = known.filter(|known| !known.is_empty());
+        let known = known.unwrap_or_else(|| either.into());
+        // A directory is for the tools of the lock files whose modules lead to it.
+        let mut tools: BTreeMap<PathBuf, BTreeSet<bool>> = BTreeMap::new();
+        for (path, tool) in &self.tools {
+            for opentofu in either
+                .into_iter()
+                .filter(|t| tool.is_none_or(|tool| tool == *t))
+            {
+                for (dir, _) in self.reached(parent(path), opentofu).0 {
+                    tools.entry(dir).or_default().insert(opentofu);
+                }
+            }
         }
         let files = self.configs.keys().chain(self.links.keys());
         let dirs: BTreeSet<&Path> = files.map(|path| parent(path)).collect();
-        let (mut providers, mut modules) = (vec![], vec![]);
-        for (dir, opentofu) in dirs.into_iter().cartesian_product(Vec::from_iter(tools)) {
-            let settled = self.settled(dir, opentofu);
-            providers.extend(settled.providers);
-            modules.extend(settled.calls.iter().filter_map(|call| {
-                let (Some(Source::Registry(address)), Some((path, literal))) =
-                    (call.source, call.version)
-                else {
-                    return None;
-                };
-                Some(Module {
-                    path,
-                    address,
-                    literal,
-                })
-            }));
+        let mut providers = vec![];
+        let mut modules: BTreeMap<(&Path, usize), Module<'_>> = BTreeMap::new();
+        for dir in dirs {
+            for opentofu in tools.get(dir).unwrap_or(&known) {
+                let settled = self.settled(dir, *opentofu);
+                providers.extend(settled.providers);
+                for call in settled.calls {
+                    if let (Some(Source::Registry(address)), Some((path, literal))) =
+                        (call.source, call.version)
+                    {
+                        let module = modules.entry((path, literal.span.start));
+                        let module = module.or_insert_with(|| Module {
+                            path,
+                            addresses: BTreeSet::new(),
+                            literal,
+                        });
+                        module.addresses.insert(address);
+                    }
+                }
+            }
         }
         // A file can count in several directories, and for both tools.
         providers.sort_by_key(place);
         providers.dedup_by_key(|provider| place(provider));
-        modules.sort_by_key(|module| (module.path, module.literal.span.start));
-        modules.dedup_by_key(|module| (module.path, module.literal.span.start));
-        (providers, modules)
+        (providers, modules.into_values().collect())
     }
 
     fn names(&self) -> BTreeSet<String> {
         let (providers, modules) = self.asked();
         let locked = self.locks.values().flat_map(|file| &file.says);
         let addresses = providers.iter().map(|(_, constraint)| &constraint.address);
-        let addresses = addresses.chain(modules.iter().map(|module| module.address));
+        let addresses = addresses.chain(modules.iter().flat_map(|m| m.addresses.iter().copied()));
         let addresses = addresses.chain(locked.map(|locked| &locked.address));
         addresses.map(Address::name).collect()
     }
@@ -385,6 +396,14 @@ impl Project {
             let found = found.into_iter().unique_by(place).collect();
             return (found, complete && also && same);
         };
+        let (dirs, complete) = self.reached(dir, opentofu);
+        let found = dirs.into_iter().flat_map(|(_, here)| here.providers);
+        (found.collect(), complete)
+    }
+
+    /// The directory `dir` and the ones of the local modules it calls, with what
+    /// their files say. Also whether that is everything it uses.
+    fn reached(&self, dir: &Path, opentofu: bool) -> (Vec<(PathBuf, Settled<'_>)>, bool) {
         let (mut found, mut seen) = (vec![], BTreeSet::new());
         let mut complete = true;
         let mut left = vec![dir.to_owned()];
@@ -394,8 +413,7 @@ impl Project {
             }
             let here = self.settled(&dir, opentofu);
             complete &= here.any && !self.unread.contains(&dir);
-            found.extend(here.providers);
-            for call in here.calls {
+            for call in &here.calls {
                 let below = match call.source {
                     Some(Source::Local(call)) => config::below(&dir, call),
                     _ => None,
@@ -405,6 +423,7 @@ impl Project {
                     None => complete = false,
                 }
             }
+            found.push((dir, here));
         }
         (found, complete)
     }
@@ -636,9 +655,11 @@ impl Updates<'_> {
                 // The two public registries can each have it in one lock, with
                 // constraints of its own.
                 if all.iter().filter(|other| is_it(&other.address)).count() > 1 {
-                    let own =
-                        tool.map_or(project.default_host, |tool| REGISTRIES[usize::from(tool)]);
-                    known.retain(|(_, c)| c.address.host.as_deref().unwrap_or(own) == locked.host);
+                    // Without a registry it is on the tool's, or on either.
+                    known.retain(|(_, c)| match &c.address.host {
+                        Some(host) => *host == locked.host,
+                        None => tool.is_none_or(|t| REGISTRIES[usize::from(t)] == locked.host),
+                    });
                 }
                 let here = known
                     .iter()
@@ -671,7 +692,10 @@ impl Updates<'_> {
             // Raising what a lock file that stays is for would leave its version
             // outside the constraint.
             let kept = project.kept.iter();
-            let kept = kept.filter(|(_, locked)| locked.iter().any(|l| is_it(&l.address)));
+            let kept = kept.filter(|(_, locked)| {
+                let locked = locked.as_ref();
+                locked.is_none_or(|locked| locked.iter().any(|l| is_it(&l.address)))
+            });
             let kept = kept.flat_map(|(path, _)| project.constraints(parent(path), None).0);
             let kept: BTreeSet<_> = kept.map(|constraint| place(&constraint)).collect();
             for (asked, parts) in asked.iter().zip(&all) {
@@ -786,37 +810,55 @@ impl Updates<'_> {
         if !self.opts.bump {
             return Ok(());
         }
-        let modules = self.modules.iter().copied();
-        let modules = modules.filter(|module| module.address.name() == name);
         for Module {
             path,
-            address,
+            addresses,
             literal,
-        } in modules.collect_vec()
+        } in &self.modules
         {
+            let excluded = &self.opts.exclude_package;
+            let done = self.edits.get(*path);
+            let Some(address) = addresses.iter().find(|address| address.name() == name) else {
+                continue;
+            };
+            // All that share it move together, or not at all.
+            if addresses
+                .iter()
+                .any(|address| excluded.contains(&address.name()))
+                || done.is_some_and(|edits| edits.iter().any(|(span, _)| *span == literal.span))
+            {
+                continue;
+            }
             let parts = constraint::parse(&literal.text)
                 .wrap_err_with(|| format!("reading {}", path.display()))?;
-            let search = self.search(Kind::Module, address);
-            let fits = |version: &Version| {
-                !constraint::accepts(&parts, version) && constraint::reaches(&parts, version)
-            };
+            let searches = addresses.iter();
+            let searches = searches.map(|address| self.search(Kind::Module, address));
+            let searches = searches
+                .unique_by(|search| search.package.clone())
+                .collect_vec();
             let base = constraint::base(&parts);
-            let (to, breaking, deferred, release) = match search.newest(base, fits).await? {
+            let fits = |version: &Version| {
+                base.is_none_or(|base| version > base)
+                    && !constraint::accepts(&parts, version)
+                    && constraint::reaches(&parts, version)
+            };
+            let found = newest_in_all(&searches, fits).await?;
+            let (to, breaking, deferred, release) = match found {
                 Found::Current => continue,
                 Found::Wait => (literal.text.clone(), false, true, None),
                 Found::Move(target) => (
                     constraint::raise(&literal.text, &target)?,
                     base.is_none_or(|base| constraint::is_breaking(base, &target)),
                     false,
-                    search.package.page(&target),
+                    search_page(self.project, Kind::Module, address, &target),
                 ),
             };
             if !deferred {
-                let edits = self.edits.entry(path.to_owned()).or_default();
+                let edits = self.edits.entry(path.to_path_buf()).or_default();
                 edits.push((literal.span.clone(), to.clone()));
             }
             self.changes.push(Change {
-                path: path.to_owned(),
+                path: path.to_path_buf(),
                 name: name.to_owned(),
                 from: literal.text.clone(),
                 to,
@@ -990,7 +1032,7 @@ mod tests {
                         format!(
                             "{} {} {}",
                             m.path.display(),
-                            m.address.name(),
+                            m.addresses.iter().map(|a| a.name()).join("|"),
                             m.literal.text
                         )
                     })
@@ -1008,6 +1050,56 @@ mod tests {
             write(root, LOCK, &lock)?;
             assert_eq!(asked()?, (providers.into(), module.into()));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_directory_is_for_the_tools_that_lead_to_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let versions = |version: &str| {
+            format!("terraform {{\n  required_providers {{\n    aws = \"{version}\"\n  }}\n}}\n")
+        };
+        for (dir, host) in [
+            ("a", "registry.terraform.io"),
+            ("b", "registry.opentofu.org"),
+        ] {
+            let lock = format!("provider \"{host}/hashicorp/aws\" {{\n  version = \"5.1.0\"\n}}\n");
+            write(root, &format!("{dir}/{LOCK}"), &lock)?;
+        }
+        write(root, "a/main.tf", &versions("1.0"))?;
+        let call = "module \"m\" {\n  source = \"../m\"\n}\n";
+        write(root, "b/main.tf", &versions(">= 99.0"))?;
+        write(root, "b/main.tofu", &(versions("2.0") + call))?;
+        write(root, "m/main.tf", &versions(">= 98.0"))?;
+        write(root, "m/main.tofu", &versions("3.0"))?;
+        let texts = || -> Result<String> {
+            let project = Project::read(root, &[])?;
+            let (providers, _) = project.asked();
+            Ok(providers.iter().map(|(_, c)| &c.literal.text).join(" "))
+        };
+        assert_eq!(texts()?, "1.0 2.0 3.0");
+        write(root, "a/calls.tf", call)?;
+        assert_eq!(texts()?, "1.0 2.0 >= 98.0 3.0");
+        Ok(())
+    }
+
+    #[test]
+    fn a_shared_module_version_has_every_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let call = |line: &str| format!("module \"m\" {{\n  {line}\n}}\n");
+        write(root, "main.tf", &call("source = \"a/b/c\""))?;
+        write(root, "main.tofu", &call("source = \"d/e/f\""))?;
+        write(root, "override.tf", &call("version = \"1.0\""))?;
+        write(root, LOCK, "not a lock file")?;
+        let project = Project::read(root, &[LOCK.into()])?;
+        let (_, modules) = project.asked();
+        assert_eq!(modules.len(), 1);
+        let names = modules[0].addresses.iter().map(|address| address.name());
+        assert_eq!(names.collect_vec(), ["a/b/c", "d/e/f"]);
+        // Which providers an excluded lock file has can stay unknown.
+        assert!(project.kept[Path::new(LOCK)].is_none());
         Ok(())
     }
 

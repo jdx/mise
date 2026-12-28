@@ -213,6 +213,8 @@ assert_empty "mise deps upgrade terraform --bump"
 # A lock file that is left out keeps its version, so its constraints stay.
 reset
 assert_empty "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm --exclude-path deploy/.terraform.lock.hcl"
+echo broken >deploy/.terraform.lock.hcl
+assert_empty "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm --exclude-path deploy/.terraform.lock.hcl"
 
 # One lock can have a provider from both registries, each with its constraints.
 cat >deploy/main.tf <<'HCL'
