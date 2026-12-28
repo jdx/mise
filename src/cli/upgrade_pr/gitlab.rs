@@ -120,7 +120,8 @@ impl From<MergeRequest> for PullRequest {
             user: request.author.map(Into::into),
             html_url: request.web_url,
             body: request.description,
-            closed: request.state == "closed",
+            // Merged ones too, and `locked` ones, which are being merged.
+            closed: request.state != "opened",
             id: None,
             merges_automatically: request.merge_when_pipeline_succeeds,
         }
@@ -498,6 +499,10 @@ impl Forge for GitlabRepo {
                 "{what} needs a GitLab token for {0}, and nothing says that {name} is for that server; set GITLAB_HOST={0} if it is, see {DOCS}",
                 self.address.server
             ),
+            _ if server.port().is_some() => bail!(
+                "{what} needs a GitLab token for {}, stored for its host and port; see {DOCS}",
+                self.address.server
+            ),
             _ => bail!(
                 "{what} needs a GitLab token for {}; see {DOCS}",
                 self.address.server
@@ -842,6 +847,28 @@ mod tests {
 
     fn repo(remote: &str) -> GitlabRepo {
         GitlabRepo::read(remote, None).unwrap()
+    }
+
+    #[test]
+    fn only_an_opened_merge_request_can_be_closed() {
+        for (state, closed) in [
+            ("opened", false),
+            ("closed", true),
+            ("merged", true),
+            ("locked", true),
+        ] {
+            let request: MergeRequest = serde_json::from_value(serde_json::json!({
+                "iid": 1,
+                "web_url": "https://gitlab.com/g/p/-/merge_requests/1",
+                "state": state,
+                "source_branch": "mise/upgrade-tools",
+                "target_branch": "main",
+                "source_project_id": 1,
+                "target_project_id": 1,
+            }))
+            .unwrap();
+            assert_eq!(PullRequest::from(request).closed, closed, "{state}");
+        }
     }
 
     #[test]

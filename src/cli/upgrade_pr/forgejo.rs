@@ -38,8 +38,9 @@ pub(super) fn check_job_token() -> Result<()> {
         && source == crate::github::TokenSource::EnvVar("GITHUB_TOKEN")
         && !is_github_token(&token)
     {
-        let server = crate::forgejo::actions_server()
-            .map_or("this server".into(), |url| url.origin().ascii_serialization());
+        let server = crate::forgejo::actions_server().map_or("this server".into(), |url| {
+            url.origin().ascii_serialization()
+        });
         bail!(
             "GITHUB_TOKEN holds this job's token for {server}, not a GitHub one, and mise would send it to github.com; run `unset GITHUB_TOKEN` before mise, and set MISE_GITHUB_TOKEN if you have a GitHub token, see {DOCS}"
         );
@@ -519,6 +520,10 @@ impl Forge for ForgejoRepo {
         match set {
             Some(name) if !crate::forgejo::env_tokens_are_for(&server) => bail!(
                 "{what} needs a Forgejo token for {0}, and nothing says that {name} is for that server; set FORGEJO_SERVER_URL={0} if it is, see {DOCS}",
+                self.address.server
+            ),
+            _ if server.port().is_some() => bail!(
+                "{what} needs a Forgejo or Gitea token for {}, stored for its host and port; see {DOCS}",
                 self.address.server
             ),
             _ => bail!(

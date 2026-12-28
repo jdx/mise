@@ -331,6 +331,14 @@ assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_SERVER_URL=https://1
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo GITEA_ACTIONS=true GITHUB_SERVER_URL=https://forgejo.example mise upgrade --pr --group hex" "nothing says that FORGEJO_TOKEN is for that server"
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=bitbucket mise upgrade --pr --group hex" 'upgrade.pr_forge is `bitbucket`'
 assert_not_contains "cat $API_LOG $API_LOG.git" "test-token"
+# A token stored for a host is not for a service on another port of it.
+printf '[tokens."127.0.0.1"]\ntoken = "other-service"\n' >"$MISE_CONFIG_DIR/forgejo_tokens.toml"
+assert_fail_contains "FORGEJO_TOKEN= MISE_FORGEJO_TOKEN= mise upgrade --pr --group hex" "stored for its host and port"
+assert_not_contains "cat $API_LOG $API_LOG.git" "other-service"
+printf '[tokens."127.0.0.1:%s"]\ntoken = "test-token"\n' "$HTTP_PORT" >"$MISE_CONFIG_DIR/forgejo_tokens.toml"
+assert_succeed "FORGEJO_TOKEN= MISE_FORGEJO_TOKEN= mise upgrade --pr --pr-conflicts"
+assert_contains "cat $API_LOG" "test-token"
+rm "$MISE_CONFIG_DIR/forgejo_tokens.toml"
 # Nor does a server on another computer get a token over plain http.
 git remote set-url origin http://forgejo.example/team/app.git
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_SERVER_URL=forgejo.example mise upgrade --pr --group hex" "http://forgejo.example has no https"

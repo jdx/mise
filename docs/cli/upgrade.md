@@ -167,13 +167,13 @@ Upgrade claude within the global config's request, leaving project config alone
 mise upgrade --global claude
 ```
 
-Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
+Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
 
 ```
 mise upgrade --pr
 ```
 
-Open a GitHub pull request that upgrades every tool and relocks mise.lock
+Open a pull request that upgrades every tool and relocks mise.lock
 
 ```
 mise upgrade --bump --pr

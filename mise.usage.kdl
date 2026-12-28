@@ -10634,8 +10634,8 @@ Upgrades every configured tool when omitted.
     example "mise upgrade --interactive" help="Choose tools from a menu"
     example "mise upgrade --vulnerable" help="Upgrade only tools with a known vulnerability (see `mise audit`)"
     example "mise upgrade --global claude" help="Upgrade claude within the global config's request, leaving project config alone"
-    example "mise upgrade --pr" help="Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"
-    example "mise upgrade --bump --pr" help="Open a GitHub pull request that upgrades every tool and relocks mise.lock"
+    example "mise upgrade --pr" help="Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"
+    example "mise upgrade --bump --pr" help="Open a pull request that upgrades every tool and relocks mise.lock"
 }
 cmd usage hide=#true help="Generate a usage CLI spec" effect=read {
     long_help #"""
