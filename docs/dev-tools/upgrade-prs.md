@@ -52,19 +52,18 @@ and cross major versions. To keep a request such as `node = "24"`,
 [start with a restricted group](/dev-tools/update-migration.html#pilot).
 Otherwise, mise considers the following groups when their inputs exist.
 
-| Pull request                  | What it updates                                                                                                    |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools |
-| `mise/upgrade-cargo`, `-npm`  | Dependencies, including new major versions, when a manifest and lockfile exist in the project directory            |
-| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, within their major version                                                  |
-| `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
-| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
-| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
-| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                       |
-| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                      |
-| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch             |
-| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                  |
-| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions       |
+| Pull request                  | What it updates                                                                                                                               |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools                            |
+| `mise/upgrade-<manager>`      | Dependencies of `cargo`, `npm`, `bundler` and `uv`, including new major versions, when a manifest and lockfile exist in the project directory |
+| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, within their major version                                                                             |
+| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                                          |
+| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                                                    |
+| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                                                  |
+| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                                                 |
+| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch                                        |
+| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                                             |
+| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions                                  |
 
 With these built-in groups:
 
@@ -81,6 +80,8 @@ With these built-in groups:
   follow the branch `flake.nix` names. Cargo before 1.97 cannot hold back
   releases either: it takes the newest release with a warning unless you set
   `minimum_release_age` explicitly, which it then reports as an error.
+- Planning the `bundler` group runs the project's `Gemfile`, which is Ruby code,
+  also in a preview.
 - Images in Kubernetes manifests are left alone; [add a `kubernetes`
   group](/dev-tools/deps.html#kubernetes) for them.
 - An action or Docker image that names a tag moves to the new tag, and one that

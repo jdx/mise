@@ -2758,13 +2758,6 @@ mod tests {
         for (toml, why) in [
             (
                 r#"
-                uv = ["*"]
-                exclude_packages = ["requests"]
-                "#,
-                "cannot leave packages out",
-            ),
-            (
-                r#"
                 npm = ["*"]
                 docker = ["*"]
                 allowed_versions = { node = "<25" }

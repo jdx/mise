@@ -13,7 +13,7 @@ use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
 use semver::{Version, VersionReq};
 
-use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe};
+use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe, python, uv};
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
 /// The packages an update leaves as they are, and the releases it may take of
@@ -76,14 +76,16 @@ impl Limits {
         exclude: &[String],
         allowed: &IndexMap<String, String>,
     ) -> Result<Self> {
-        if !exclude.is_empty() && provider == "uv" {
-            bail!("the uv provider updates uv.lock as a whole, so it cannot leave packages out");
-        }
         let mut limits = Self::default();
         if !exclude.is_empty() {
             let mut set = GlobSetBuilder::new();
             for pattern in exclude {
-                set.add(Glob::new(pattern)?);
+                // As uv.lock has the names.
+                let pattern = match provider {
+                    "uv" => python::normalize(pattern),
+                    _ => pattern.clone(),
+                };
+                set.add(Glob::new(&pattern)?);
             }
             limits.excluded = Some(set.build()?);
         }
@@ -245,6 +247,11 @@ impl ProjectLock {
                 let text = read(&self.lockfile)?;
                 (all_packages(&self.lockfile, &text)?, text)
             }
+            "uv" => {
+                let text = read(&self.lockfile)?;
+                let names = uv::locked_names(&text)?.into_iter();
+                (names.map(|name| (name, String::new())).collect(), text)
+            }
             "go" => {
                 let text = read(&self.manifest)?;
                 (all_packages(&self.manifest, &text)?, text)
@@ -269,6 +276,23 @@ impl ProjectLock {
         };
         self.select(specs)?;
         Ok(true)
+    }
+
+    /// Runs `execute`, which updates the lockfile, and puts that back when the
+    /// update fails or breaks a limit.
+    pub(super) fn update_within_limits(&self, execute: impl FnOnce() -> Result<()>) -> Result<()> {
+        let before = std::fs::read_to_string(&self.lockfile)?;
+        let result = execute().and_then(|()| {
+            let after = std::fs::read_to_string(&self.lockfile)?;
+            self.limits.check(&self.lockfile, &before, &after)
+        });
+        if result.is_err() {
+            self.check_files()?;
+            if std::fs::read_to_string(&self.lockfile).ok().as_ref() != Some(&before) {
+                crate::file::write_atomic(&self.lockfile, &before)?;
+            }
+        }
+        result
     }
 
     /// Runs `cmd`, embedded aube, within the limits, and puts the lockfile back
@@ -576,7 +600,11 @@ mod tests {
 
     #[test]
     fn providers_that_cannot_keep_a_limit_refuse_it() {
-        assert!(limits("uv", &["requests"], &[]).is_err());
+        assert!(
+            limits("uv", &["Flask_*"], &[])
+                .unwrap()
+                .excludes("flask-login")
+        );
         for provider in ["go", "bundler", "docker", "hex"] {
             assert!(limits(provider, &["a"], &[]).is_ok());
             assert!(limits(provider, &[], &[("a", "<2")]).is_err(), "{provider}");

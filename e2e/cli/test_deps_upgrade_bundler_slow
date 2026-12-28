@@ -43,3 +43,76 @@ VERSION=3 mise x -- ruby index.rb first second
 mise deps upgrade bundler --exclude-package first
 assert_contains "cat Gemfile.lock" "first (2)"
 assert_contains "cat Gemfile.lock" "second (3)"
+
+# --bump raises the requirements in the Gemfile that are plain strings, and only
+# where a release is past them. Bundler finds the releases in the Gemfile's own
+# source, which reads files next to it, and nothing else in the file changes.
+mkdir -p local
+cat >local/local.gemspec <<'RUBY'
+Gem::Specification.new do |s|
+  s.name = "local"
+  s.version = "1"
+  s.summary = "local"
+  s.authors = ["fixture"]
+  s.files = []
+end
+RUBY
+echo 'first' >gems.txt
+cat >Gemfile <<'RUBY'
+source "file://#{__dir__}/repo"
+raise "read from elsewhere" unless File.read(File.join(__dir__, "gems.txt")) == "first\n"
+ruby file: ".ruby-version"
+
+gem "first", "~> 2.0" # keep this
+group :test do
+  gem 'second', '>= 2', '<3', require: false
+end
+version = "~> 2.0"
+gem "third", version
+gem "local", path: "local"
+if false
+  gem "first", "~> 1.0"
+end
+RUBY
+mise x -- ruby -e 'print RUBY_VERSION' >.ruby-version
+VERSION=2 mise x -- ruby index.rb third
+rm Gemfile.lock
+mise x -- bundle lock
+VERSION=3.1.4 mise x -- ruby index.rb first second third
+cp Gemfile Gemfile.before
+cp Gemfile.lock Gemfile.lock.before
+assert_json "mise deps upgrade bundler --bump --dry-run --json" '[
+  {"path":"Gemfile","name":"first","from":"~> 2.0","to":"~> 3.1","breaking":true},
+  {"path":"Gemfile","name":"second","from":">= 2, <3","to":">= 3, <4","breaking":true}
+]'
+assert "cmp Gemfile Gemfile.before && cmp Gemfile.lock Gemfile.lock.before"
+assert_contains "mise deps upgrade bundler --bump --dry-run 2>&1" "leaving third as it is: mise cannot edit its requirement on line 10 of the Gemfile"
+assert_fail_contains "mise deps upgrade bundler --bump --package third" "no supported requirement for third"
+
+mise deps upgrade bundler --bump --package second
+assert "diff Gemfile.before Gemfile || true" "7c7
+<   gem 'second', '>= 2', '<3', require: false
+---
+>   gem 'second', '>= 3', '<4', require: false"
+assert_contains "cat Gemfile.lock" "second (3.1.4)"
+assert_not_contains "cat Gemfile.lock" "first (3.1.4)"
+mise deps upgrade bundler --bump --exclude-package 'sec*'
+assert_contains "cat Gemfile" 'gem "first", "~> 3.1" # keep this'
+assert_contains "cat Gemfile" '  gem "first", "~> 1.0"'
+assert_contains "cat Gemfile.lock" "first (3.1.4)"
+assert "mise deps upgrade bundler --bump --dry-run --json" "[]"
+assert_contains "cat Gemfile.lock" "remote: local"
+
+# In groups, a breaking update gets a branch of its own.
+cp Gemfile.before Gemfile
+cp Gemfile.lock.before Gemfile.lock
+git init -q
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.gems]
+bundler = ["*"]
+bump = true
+breaking = "separate"
+TOML
+assert_contains "mise upgrade --pr --dry-run --json --group gems | jq -r '.[].branch'" "mise/upgrade-gems--bundler/second"

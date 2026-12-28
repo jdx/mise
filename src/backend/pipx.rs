@@ -1518,7 +1518,7 @@ fn is_pypi_index(registry_url: &str) -> bool {
 }
 
 /// PEP 503 name normalization, for comparing package names.
-pub(crate) fn normalize_package_name(name: &str) -> String {
+pub fn normalize_package_name(name: &str) -> String {
     let mut normalized = String::with_capacity(name.len());
     for c in name.chars() {
         if matches!(c, '-' | '_' | '.') {

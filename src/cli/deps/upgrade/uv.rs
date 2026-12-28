@@ -1,0 +1,771 @@
+//! Raises the requirements in a uv project's `pyproject.toml` files.
+//!
+//! uv finds the newer releases itself, from a copy of the project in which the
+//! requirements do not stop at a version. It applies the project's indexes,
+//! their credentials and its release age to that as it does to the project, so
+//! mise never has to ask an index for a package, or know which one has it.
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use eyre::{Result, WrapErr, bail};
+use itertools::Itertools;
+use serde::Deserialize;
+use toml_edit::{Array, Document, DocumentMut, InlineTable, Item, Table, TableLike, Value};
+
+use super::clauses::{self, Clause, Target};
+use super::python::{self, Requirement, normalize};
+use super::{ProjectLock, bump};
+
+/// One requirement in a manifest that mise can read.
+struct Found {
+    path: PathBuf,
+    name: String,
+    clauses: Vec<Clause>,
+    /// Where the manifest has all of `clauses`.
+    specifier: Range<usize>,
+    has_marker: bool,
+}
+
+/// The requirements of a uv project, as its manifests have them.
+struct Project {
+    /// Each manifest by canonical path, the project's own one first.
+    texts: Vec<(PathBuf, String)>,
+    found: Vec<Found>,
+    /// Packages from the project, a path, a URL or Git, which no index has.
+    local: BTreeSet<String>,
+    /// The index `[tool.uv.sources]` takes a package from.
+    sources: BTreeMap<String, Item>,
+    /// Packages mise cannot raise, with why.
+    skipped: BTreeMap<String, &'static str>,
+}
+
+/// What uv.lock says about itself.
+#[derive(Deserialize)]
+struct Lock {
+    #[serde(rename = "requires-python")]
+    requires_python: Option<String>,
+    #[serde(default)]
+    package: Vec<Locked>,
+}
+
+#[derive(Deserialize)]
+struct Locked {
+    name: String,
+    version: Option<String>,
+    #[serde(default)]
+    source: BTreeMap<String, toml::Value>,
+}
+
+impl Lock {
+    fn parse(text: &str) -> Result<Self> {
+        toml::from_str(text).wrap_err("reading uv.lock")
+    }
+
+    fn versions(&self, name: &str) -> Vec<&str> {
+        let packages = self.package.iter().filter(|package| package.name == name);
+        packages.filter_map(|p| p.version.as_deref()).collect()
+    }
+}
+
+/// The packages the uv.lock in `text` holds, but for the project's own.
+pub(super) fn locked_names(text: &str) -> Result<BTreeSet<String>> {
+    let packages = Lock::parse(text)?.package.into_iter();
+    let is_own = |package: &Locked| {
+        let mut own = ["editable", "virtual", "directory"].iter();
+        own.any(|kind| package.source.contains_key(*kind))
+    };
+    let others = packages.filter(|package| !is_own(package));
+    Ok(others.map(|package| package.name).collect())
+}
+
+/// The tables and arrays of a manifest that hold requirements.
+fn requirement_lists(root: &dyn TableLike) -> Vec<&Array> {
+    fn table(item: Option<&Item>) -> Option<&dyn TableLike> {
+        item.and_then(Item::as_table_like)
+    }
+    let project = table(root.get("project"));
+    let uv = table(root.get("tool")).and_then(|tool| table(tool.get("uv")));
+    let mut lists = vec![
+        project.and_then(|project| project.get("dependencies")),
+        uv.and_then(|uv| uv.get("dev-dependencies")),
+    ];
+    for groups in [
+        project.and_then(|project| table(project.get("optional-dependencies"))),
+        table(root.get("dependency-groups")),
+    ] {
+        let groups = groups.into_iter().flat_map(|groups| groups.iter());
+        lists.extend(groups.map(|(_, list)| Some(list)));
+    }
+    let lists = lists.into_iter().flatten();
+    lists.filter_map(Item::as_array).collect()
+}
+
+/// `item` as the index a source names, or None for a source that is not one.
+fn is_index(item: &Item) -> bool {
+    let is_index = |source: &dyn TableLike| source.contains_key("index");
+    match (item.as_table_like(), item.as_array()) {
+        (Some(source), _) => is_index(source),
+        (_, Some(sources)) => {
+            let mut sources = sources.iter().map(Value::as_inline_table);
+            sources.all(|source| source.is_some_and(|source| is_index(source)))
+        }
+        _ => false,
+    }
+}
+
+impl Project {
+    fn read(lock: &ProjectLock) -> Result<Self> {
+        let root = dunce::canonicalize(lock.manifest.parent().expect("absolute manifest path"))?;
+        let own = root.join("pyproject.toml");
+        let members = crate::task::workspace::uv::try_member_manifests(&root)?;
+        let paths = std::iter::once(own.clone()).chain(members);
+        let mut paths = bump::checked_manifests(&root, paths)?;
+        paths.remove(&own);
+        let mut project = Self {
+            texts: vec![],
+            found: vec![],
+            local: BTreeSet::new(),
+            sources: BTreeMap::new(),
+            skipped: BTreeMap::new(),
+        };
+        for path in std::iter::once(own).chain(paths) {
+            let text = std::fs::read_to_string(&path)?;
+            project
+                .add(&path, &text)
+                .wrap_err_with(|| format!("reading {}", path.display()))?;
+            project.texts.push((path, text));
+        }
+        // uv can lock one version for each of these, which one release cannot
+        // stand for.
+        let conflicts = project.conflicts()?;
+        let by_name = project.found.iter().into_group_map_by(|found| &found.name);
+        let several = by_name.into_iter().filter(|(_, found)| {
+            found.len() > 1 && (conflicts || found.iter().any(|found| found.has_marker))
+        });
+        let several: Vec<_> = several.map(|(name, _)| name.clone()).collect();
+        for name in several {
+            let why = "it has several requirements for different environments";
+            project.skipped.insert(name, why);
+        }
+        let Self {
+            found,
+            local,
+            skipped,
+            ..
+        } = &mut project;
+        found.retain(|found| !local.contains(&found.name) && !skipped.contains_key(&found.name));
+        skipped.retain(|name, _| !local.contains(name));
+        Ok(project)
+    }
+
+    fn add(&mut self, path: &Path, text: &str) -> Result<()> {
+        let is_member = !self.texts.is_empty();
+        let doc = Document::parse(text)?;
+        let root = doc.as_table();
+        if let Some(name) = root.get("project").and_then(|project| project.get("name")) {
+            self.local.extend(name.as_str().map(normalize));
+        }
+        let sources = uv_table(root).and_then(|uv| uv.get("sources"));
+        let sources = sources.and_then(Item::as_table_like);
+        for (name, source) in sources.into_iter().flat_map(|sources| sources.iter()) {
+            let name = normalize(name);
+            // A list can name extras and groups, which only the member has.
+            let is_index = is_index(source) && !(is_member && source.is_array());
+            let source = normal_source(source);
+            let same = |known: &Item| known.to_string() == source.to_string();
+            if is_index && self.sources.get(&name).is_none_or(same) {
+                self.sources.insert(name, source);
+            } else {
+                self.local.insert(name);
+            }
+        }
+        for list in requirement_lists(root) {
+            for value in list {
+                let Some(requirement) = value.as_str() else {
+                    continue; // A group that includes another.
+                };
+                let Some(parsed) = Requirement::parse(requirement) else {
+                    continue;
+                };
+                if parsed.is_url {
+                    self.local.insert(parsed.name);
+                    continue;
+                }
+                let clauses = parsed.clauses(requirement);
+                let clauses = clauses.filter(|clauses| clauses::is_supported(clauses));
+                let start = value
+                    .span()
+                    .and_then(|span| literal(text, span, requirement));
+                let (Some(mut clauses), Some(start)) = (clauses, start) else {
+                    let why = "mise cannot raise the way its requirement is written";
+                    self.skipped.insert(parsed.name, why);
+                    continue;
+                };
+                for clause in &mut clauses {
+                    clause.span = clause.span.start + start..clause.span.end + start;
+                }
+                self.found.push(Found {
+                    path: path.to_owned(),
+                    name: parsed.name,
+                    clauses,
+                    specifier: parsed.specifier.start + start..parsed.specifier.end + start,
+                    has_marker: parsed.has_marker,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn conflicts(&self) -> Result<bool> {
+        let doc = Document::parse(self.texts[0].1.as_str())?;
+        let conflicts = uv_table(doc.as_table()).and_then(|uv| uv.get("conflicts"));
+        Ok(conflicts.is_some())
+    }
+
+    /// The project's `pyproject.toml` for uv to look for releases with. The
+    /// packages in `relaxed` have their requirement without a ceiling, and the
+    /// others have it as it is. What is not in an index is left out, since a
+    /// path would lead elsewhere from there.
+    fn relaxed(&self, relaxed: &BTreeSet<&str>, lock: &Lock) -> Result<String> {
+        let (path, text) = &self.texts[0];
+        let root = path.parent().expect("absolute manifest path");
+        let doc: DocumentMut = text.parse()?;
+        let own = doc.get("project").and_then(Item::as_table_like);
+        let own_name = own.and_then(|own| own.get("name")).and_then(Item::as_str);
+        let rewrite = |list: &Array| -> Array {
+            let mut rewritten = Array::new();
+            for value in list {
+                match value.as_str() {
+                    None => rewritten.push(value.clone()),
+                    Some(text) => rewritten.extend(self.relax(text, relaxed, own_name)),
+                }
+            }
+            rewritten
+        };
+        let rewrite_all = |tables: Option<&Item>| -> Table {
+            let tables = tables.and_then(Item::as_table_like);
+            let lists = tables.into_iter().flat_map(|tables| tables.iter());
+            let lists = lists.filter_map(|(name, list)| Some((name, list.as_array()?)));
+            lists
+                .map(|(name, list)| (name, toml_edit::value(rewrite(list))))
+                .collect()
+        };
+        let mut project = Table::new();
+        project["name"] = toml_edit::value(own_name.unwrap_or("mise-upgrade"));
+        project["version"] = toml_edit::value("0");
+        // The lock has the one that suits every member of a workspace.
+        let requires = own.and_then(|own| own.get("requires-python"));
+        let requires = requires.and_then(Item::as_str);
+        if let Some(requires) = lock.requires_python.as_deref().or(requires) {
+            project["requires-python"] = toml_edit::value(requires);
+        }
+        let dependencies = own.and_then(|own| own.get("dependencies"));
+        let dependencies = dependencies.and_then(Item::as_array);
+        project["dependencies"] = toml_edit::value(dependencies.map(rewrite).unwrap_or_default());
+        let extras = rewrite_all(own.and_then(|own| own.get("optional-dependencies")));
+        project["optional-dependencies"] = Item::Table(extras);
+
+        let mut groups = rewrite_all(doc.get("dependency-groups"));
+        for (i, (_, text)) in self.texts.iter().enumerate().skip(1) {
+            let member = Document::parse(text.as_str())?;
+            let lists = requirement_lists(member.as_table()).into_iter();
+            // A group a member includes is a list of its own here already.
+            let lists = lists.flat_map(|list| list.iter().filter_map(Value::as_str));
+            let lists = lists.flat_map(|text| self.relax(text, relaxed, None));
+            groups[&format!("mise-member-{i}")] = toml_edit::value(Array::from_iter(lists));
+        }
+
+        let mut uv = match uv_table(doc.as_table()) {
+            Some(own) => own.iter().map(|(k, v)| (k, v.clone())).collect(),
+            None => inherited_settings(root)?,
+        };
+        uv.remove("managed");
+        uv["package"] = toml_edit::value(false);
+        // A directory above the copy cannot take it for a member then.
+        let mut workspace = InlineTable::new();
+        workspace.insert("members", Array::new().into());
+        uv["workspace"] = toml_edit::value(workspace);
+        if let Some(dev) = uv.get("dev-dependencies").and_then(Item::as_array) {
+            uv["dev-dependencies"] = toml_edit::value(rewrite(dev));
+        }
+        let sources = self.sources.iter();
+        let sources = sources.filter(|(name, _)| !self.local.contains(*name));
+        let sources = sources.map(|(name, source)| (name.as_str(), source.clone()));
+        uv["sources"] = Item::Table(sources.collect());
+        if let Some(conflicts) = uv.get_mut("conflicts").and_then(Item::as_array_mut) {
+            // The copy has no other package.
+            let names_package = |set: &Value| {
+                let items = set.as_array().into_iter().flatten();
+                let mut items = items.filter_map(Value::as_inline_table);
+                items.any(|item| item.contains_key("package"))
+            };
+            conflicts.retain(|set| !names_package(set));
+        }
+        absolute_paths(&mut uv, root);
+        let mut tool = Table::new();
+        tool.set_implicit(true);
+        tool["uv"] = Item::Table(uv);
+        let mut copy = DocumentMut::new();
+        copy["project"] = Item::Table(project);
+        copy["dependency-groups"] = Item::Table(groups);
+        copy["tool"] = Item::Table(tool);
+        Ok(copy.to_string())
+    }
+
+    /// `text`, a requirement, as the copy has it, if it does.
+    fn relax(&self, text: &str, relaxed: &BTreeSet<&str>, own: Option<&str>) -> Option<String> {
+        let Some(requirement) = Requirement::parse(text) else {
+            return Some(text.to_string());
+        };
+        let name = requirement.name.as_str();
+        // An extra can take in another extra of the project.
+        let is_own = own.is_some_and(|own| normalize(own) == name);
+        if !is_own && (requirement.is_url || self.local.contains(name)) {
+            return None;
+        }
+        if !relaxed.contains(name) {
+            return Some(text.to_string());
+        }
+        let clauses = requirement.clauses(text)?;
+        let left = clauses::without_ceiling(&clauses).into_iter();
+        let left = left.map(|(op, version)| format!("{op}{version}")).join(",");
+        let mut text = text.to_string();
+        text.replace_range(requirement.specifier, &left);
+        Some(text)
+    }
+}
+
+fn uv_table(root: &dyn TableLike) -> Option<&dyn TableLike> {
+    root.get("tool")?.get("uv")?.as_table_like()
+}
+
+/// `source` without the way it is laid out, to compare it and to write it.
+fn normal_source(source: &Item) -> Item {
+    let mut source = source.clone();
+    source.make_value();
+    if let Some(value) = source.as_value_mut() {
+        value.decor_mut().clear();
+    }
+    source
+}
+
+/// How far into the file the text of a string starts, if it is written there as
+/// it reads.
+fn literal(text: &str, span: Range<usize>, value: &str) -> Option<usize> {
+    let start = span.start + 1;
+    (text.get(start..start + value.len()) == Some(value) && span.len() == value.len() + 2)
+        .then_some(start)
+}
+
+/// The settings uv has for a project whose own `pyproject.toml` has none, from
+/// the nearest directory above that does. Those that are about that project's
+/// own packages are not for this one.
+fn inherited_settings(root: &Path) -> Result<Table> {
+    for dir in root.ancestors() {
+        // It takes the place of the file below, and is copied as it is.
+        if dir.join("uv.toml").is_file() {
+            break;
+        }
+        let path = dir.join("pyproject.toml");
+        if dir == root || !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        // It can have credentials, so no error shows what is in it.
+        let Ok(doc) = text.parse::<DocumentMut>() else {
+            bail!("failed to parse {}", path.display());
+        };
+        if let Some(uv) = uv_table(doc.as_table()) {
+            let settings = [
+                "allow-insecure-host",
+                "exclude-newer",
+                "exclude-newer-package",
+                "extra-index-url",
+                "find-links",
+                "fork-strategy",
+                "index",
+                "index-strategy",
+                "index-url",
+                "keyring-provider",
+                "no-binary",
+                "no-binary-package",
+                "no-build",
+                "no-build-package",
+                "no-index",
+                "prerelease",
+                "python-downloads",
+                "python-preference",
+                "resolution",
+                "system-certs",
+                "native-tls",
+            ];
+            let mut settings: Table = settings
+                .iter()
+                .filter_map(|key| Some((*key, uv.get(key)?.clone())))
+                .collect();
+            absolute_paths(&mut settings, dir);
+            return Ok(settings);
+        }
+    }
+    Ok(Table::new())
+}
+
+/// Has the settings in `uv` that can name a directory do so from anywhere. uv
+/// reads them from `root`.
+fn absolute_paths(uv: &mut Table, root: &Path) {
+    let absolute = |value: &mut Value| {
+        let Some(url) = value.as_str() else { return };
+        let path = Path::new(url);
+        if !url.contains("://") && !url.starts_with("file:") && path.is_relative() {
+            *value = root.join(path).to_string_lossy().into_owned().into();
+        }
+    };
+    for key in ["index-url", "extra-index-url", "find-links"] {
+        match uv.get_mut(key).and_then(Item::as_value_mut) {
+            Some(Value::Array(urls)) => urls.iter_mut().for_each(absolute),
+            Some(url) => absolute(url),
+            None => {}
+        }
+    }
+    match uv.get_mut("index") {
+        Some(Item::ArrayOfTables(indexes)) => {
+            let indexes = indexes.iter_mut();
+            let urls = indexes.filter_map(|index| index.get_mut("url")?.as_value_mut());
+            urls.for_each(absolute);
+        }
+        Some(Item::Value(Value::Array(indexes))) => {
+            let indexes = indexes.iter_mut().filter_map(Value::as_inline_table_mut);
+            indexes
+                .filter_map(|index| index.get_mut("url"))
+                .for_each(absolute);
+        }
+        _ => {}
+    }
+}
+
+impl ProjectLock {
+    /// The packages a bump of a uv project could raise.
+    pub(super) fn uv_requirement_names(&self) -> Result<BTreeSet<String>> {
+        let found = Project::read(self)?.found.into_iter();
+        Ok(found.map(|found| found.name).collect())
+    }
+
+    /// Plans raising the requirements of `selected`, or of every package.
+    pub(super) fn plan_uv(
+        &self,
+        selected: &[String],
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> Result<bump::Plan> {
+        let project = Project::read(self)?;
+        for name in selected {
+            if let Some(why) = project.skipped.get(name) {
+                bail!("cannot raise the requirement of {name}: {why}");
+            }
+            if !project.found.iter().any(|found| found.name == *name) {
+                bail!("no supported requirement for {name}");
+            }
+        }
+        if selected.is_empty() {
+            for (name, why) in &project.skipped {
+                info!("leaving the requirement of {name} as it is: {why}");
+            }
+        }
+        let wanted = |found: &&Found| {
+            (selected.is_empty() || selected.contains(&found.name))
+                && !self.limits.excludes(&found.name)
+        };
+        let ceilings = project.found.iter().filter(wanted);
+        let ceilings = ceilings.filter(|found| clauses::has_ceiling(&found.clauses));
+        let relaxed: BTreeSet<&str> = ceilings.map(|found| found.name.as_str()).collect();
+        let mut plan = bump::Plan::default();
+        if relaxed.is_empty() {
+            return Ok(plan);
+        }
+        let text = std::fs::read_to_string(&self.lockfile)?;
+        let before = Lock::parse(&text)?;
+        let after = self.resolve_uv(&project, &relaxed, &text, &before, env, remove)?;
+        let targets: BTreeMap<&str, Target> = relaxed
+            .iter()
+            .filter_map(|name| Some((*name, python::target(after.versions(name))?)))
+            .collect();
+        let root = project.texts[0].0.parent().expect("absolute manifest path");
+        for (path, text) in &project.texts {
+            let mut edits = vec![];
+            for found in project.found.iter().filter(|found| found.path == *path) {
+                let specifier = &text[found.specifier.clone()];
+                let Some(target) = targets.get(found.name.as_str()) else {
+                    continue;
+                };
+                if python::accepts(specifier, target) {
+                    continue;
+                }
+                let mut raised = clauses::raise(&found.clauses, target)
+                    .map(|versions| found.clauses.iter().zip(versions).collect_vec())
+                    .unwrap_or_default();
+                raised.retain(|(clause, version)| clause.version != *version);
+                let to = bump::edited(text, &found.specifier, &raised);
+                if !python::accepts(&to, target) {
+                    info!(
+                        "leaving {} {specifier} as it is: mise cannot raise it to {}",
+                        found.name, target.text
+                    );
+                    continue;
+                }
+                let locked = python::target(before.versions(&found.name));
+                plan.changes.push(bump::Change {
+                    path: path.strip_prefix(root)?.into(),
+                    name: found.name.clone(),
+                    from: specifier.to_string(),
+                    to,
+                    breaking: locked.is_none_or(|old| clauses::is_breaking(&old.text, target)),
+                });
+                edits.extend(raised.into_iter().map(|(c, v)| (c.span.clone(), v)));
+            }
+            plan.edit(path, text, edits);
+        }
+        Ok(plan)
+    }
+
+    /// The lock uv makes of a copy of `project` where the packages in `relaxed`
+    /// have no ceiling.
+    fn resolve_uv(
+        &self,
+        project: &Project,
+        relaxed: &BTreeSet<&str>,
+        lockfile: &str,
+        lock: &Lock,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+    ) -> Result<Lock> {
+        let root = project.texts[0].0.parent().expect("absolute manifest path");
+        // The manifest can have the credentials of an index.
+        let temp = super::private_tempdir()?;
+        let dir = dunce::canonicalize(temp.path())?;
+        std::fs::write(dir.join("pyproject.toml"), project.relaxed(relaxed, lock)?)?;
+        // The versions uv keeps for the packages that are not to move.
+        std::fs::write(dir.join("uv.lock"), lockfile)?;
+        for name in [".python-version", ".python-versions"] {
+            if root.join(name).is_file() {
+                std::fs::copy(root.join(name), dir.join(name))?;
+            }
+        }
+        if let Some(settings) = settings_file(root) {
+            let text = std::fs::read_to_string(&settings)?;
+            let Ok(mut doc) = text.parse::<DocumentMut>() else {
+                bail!("failed to parse {}", settings.display());
+            };
+            let from = settings.parent().expect("a file in a directory");
+            absolute_paths(doc.as_table_mut(), from);
+            std::fs::write(dir.join("uv.toml"), doc.to_string())?;
+        }
+        let mut cmd = self.command.clone();
+        // It still runs in the project, so that a path in the environment leads
+        // where it does for the project.
+        cmd.env
+            .insert("UV_PROJECT".into(), dir.to_string_lossy().into_owned());
+        cmd.args.truncate(1);
+        let upgrades = relaxed.iter();
+        cmd.args
+            .extend(upgrades.map(|name| format!("--upgrade-package={name}")));
+        self.configure_age(&mut cmd);
+        let args = cmd.args.iter().map(String::as_str).collect_vec();
+        debug!(
+            "looking for newer releases of {}",
+            relaxed.iter().join(", ")
+        );
+        let output = super::probe(&cmd, env, remove, root, &args)?;
+        if !output.status.success() {
+            bail!(
+                "uv could not resolve newer releases of {}: {}",
+                relaxed.iter().join(", "),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Lock::parse(&std::fs::read_to_string(dir.join("uv.lock"))?)
+    }
+}
+
+/// The `uv.toml` that uv reads for the project at `root`, if one takes the place
+/// of a `pyproject.toml`.
+fn settings_file(root: &Path) -> Option<PathBuf> {
+    for dir in root.ancestors() {
+        let settings = dir.join("uv.toml");
+        if settings.is_file() {
+            return Some(settings);
+        }
+        let text = std::fs::read_to_string(dir.join("pyproject.toml")).unwrap_or_default();
+        let doc = Document::parse(text);
+        if doc.is_ok_and(|doc| uv_table(doc.as_table()).is_some()) {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(dir: &Path, manifest: &str) -> ProjectLock {
+        std::fs::write(dir.join("pyproject.toml"), manifest).unwrap();
+        std::fs::write(dir.join("uv.lock"), "version = 1\n").unwrap();
+        ProjectLock {
+            provider: "uv",
+            manifest: dir.join("pyproject.toml"),
+            lockfile: dir.join("uv.lock"),
+            age_exclude: BTreeSet::new(),
+            fixes: Default::default(),
+            limits: Default::default(),
+            cutoff: None,
+            command: crate::deps::DepsCommand {
+                inline: false,
+                program: "uv".into(),
+                args: vec!["lock".into(), "--upgrade".into()],
+                env: Default::default(),
+                cwd: None,
+                description: String::new(),
+            },
+        }
+    }
+
+    const MANIFEST: &str = r#"
+[build-system]
+requires = ["hatchling<2"]
+
+[project]
+name = "Demo"
+dynamic = ["version"]
+dependencies = [
+  "Django[argon2]>=4.2,<5",  # keep
+  'packaging==23.0',
+  "internal==1.0",
+  "sibling>=1",
+  "direct @ https://example.com/direct.whl",
+  "numpy<2 ; python_version < '3.12'",
+  "numpy>=2 ; python_version >= '3.12'",
+  "odd===1",
+]
+[project.optional-dependencies]
+all = ["demo[extra]"]
+extra = ["torch==2.4.*"]
+
+[dependency-groups]
+dev = [{ include-group = "test" }, "ruff"]
+test = ["pytest~=7.0"]
+
+[tool.uv]
+index-url = "simple"
+[[tool.uv.index]]
+name = "corp"
+url = "https://corp.example.com/simple"
+explicit = true
+[tool.uv.sources]
+internal = { index = "corp" }
+sibling = { path = "../sibling" }
+"#;
+
+    #[test]
+    fn reads_what_an_index_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::read(&project(dir.path(), MANIFEST)).unwrap();
+        let text = &project.texts[0].1;
+        let found = project.found.iter();
+        let found = found.map(|f| (f.name.as_str(), &text[f.specifier.clone()]));
+        assert_eq!(
+            found.collect_vec(),
+            [
+                ("django", ">=4.2,<5"),
+                ("packaging", "==23.0"),
+                ("internal", "==1.0"),
+                ("torch", "==2.4.*"),
+                ("ruff", ""),
+                ("pytest", "~=7.0"),
+            ]
+        );
+        let skipped = project.skipped.keys().map(String::as_str);
+        assert_eq!(skipped.collect_vec(), ["numpy", "odd"]);
+        let local = project.local.iter().map(String::as_str);
+        assert_eq!(local.collect_vec(), ["demo", "direct", "sibling"]);
+    }
+
+    #[test]
+    fn the_copy_keeps_the_indexes_and_leaves_out_local_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let project = Project::read(&project(&root, MANIFEST)).unwrap();
+        let relaxed = ["django", "torch", "pytest"].into();
+        let lock = Lock::parse("requires-python = '>=3.11'").unwrap();
+        let copy: toml::Table = project.relaxed(&relaxed, &lock).unwrap().parse().unwrap();
+        let strings = |value: &toml::Value| {
+            let list = value.as_array().unwrap().iter();
+            list.map(|v| v.as_str().unwrap_or("(group)").to_string())
+                .collect_vec()
+        };
+        let own = &copy["project"];
+        assert_eq!(own["requires-python"].as_str(), Some(">=3.11"));
+        assert_eq!(
+            strings(&own["dependencies"]),
+            [
+                "Django[argon2]>=4.2",
+                "packaging==23.0",
+                "internal==1.0",
+                "numpy<2 ; python_version < '3.12'",
+                "numpy>=2 ; python_version >= '3.12'",
+                "odd===1",
+            ]
+        );
+        let extras = &own["optional-dependencies"];
+        assert_eq!(strings(&extras["all"]), ["demo[extra]"]);
+        assert_eq!(strings(&extras["extra"]), ["torch>=2.4"]);
+        let groups = &copy["dependency-groups"];
+        assert_eq!(strings(&groups["dev"]), ["(group)", "ruff"]);
+        assert_eq!(strings(&groups["test"]), ["pytest>=7.0"]);
+        let uv = &copy["tool"]["uv"];
+        assert_eq!(
+            uv["index-url"].as_str(),
+            Some(&*root.join("simple").to_string_lossy())
+        );
+        assert_eq!(uv["index"][0]["name"].as_str(), Some("corp"));
+        let sources = uv["sources"].as_table().unwrap();
+        assert_eq!(sources.keys().collect_vec(), ["internal"]);
+        assert!(!copy.contains_key("build-system"));
+    }
+
+    #[test]
+    fn the_members_of_a_workspace_are_read_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages/api");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("pyproject.toml"),
+            "[project]\nname = 'api'\ndependencies = ['httpx~=0.27', 'demo']\n\
+             [tool.uv.sources]\ndemo = { workspace = true }\n",
+        )
+        .unwrap();
+        let manifest = "[project]\nname = 'demo'\ndependencies = ['httpx<1', 'api']\n\
+             [tool.uv.workspace]\nmembers = ['packages/*']\n";
+        let project = Project::read(&project(dir.path(), manifest)).unwrap();
+        assert_eq!(project.found.len(), 2);
+        let lock = Lock::parse("").unwrap();
+        let copy = project.relaxed(&["httpx"].into(), &lock).unwrap();
+        let copy: toml::Table = copy.parse().unwrap();
+        let own = copy["project"]["dependencies"].as_array().unwrap();
+        assert_eq!(own.as_slice(), ["httpx".into()]);
+        let member = &copy["dependency-groups"]["mise-member-1"];
+        assert_eq!(
+            member.as_array().unwrap().as_slice(),
+            ["httpx>=0.27".into()]
+        );
+    }
+
+    #[test]
+    fn the_project_is_not_one_of_its_locked_packages() {
+        let names = locked_names(
+            "[[package]]\nname = 'demo'\nversion = '1'\nsource = { virtual = '.' }\n\
+             [[package]]\nname = 'django'\nversion = '4.2'\nsource = { registry = 'https://pypi.org/simple' }\n",
+        );
+        assert_eq!(names.unwrap(), ["django".to_string()].into());
+    }
+}

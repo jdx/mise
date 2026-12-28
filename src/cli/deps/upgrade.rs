@@ -3,16 +3,20 @@ mod age;
 mod bump;
 mod cargo_lock;
 mod ci;
+mod clauses;
 mod custom;
 mod flakes;
+mod gemfile;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod helm;
 mod inputs;
 pub(in crate::cli) mod limits;
 pub(in crate::cli) mod planner;
+mod python;
 pub(in crate::cli) mod submodules;
 mod terraform;
+mod uv;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -87,13 +91,14 @@ pub(super) struct DepsUpgrade {
 
     /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
     ///
-    /// Requires an explicit provider. Keeps bare Cargo requirements that
-    /// already accept the new release. Skips path, git and, except for
-    /// Terraform, complex ranges.
+    /// Requires an explicit provider. Keeps bare Cargo requirements, and any in
+    /// pyproject.toml and a Gemfile, that already accept the new release. Skips
+    /// path, git and, except for Bundler, Terraform and uv, complex ranges.
+    /// Bundler runs the Gemfile to find the releases, also with --dry-run.
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -103,11 +108,11 @@ pub(super) struct DepsUpgrade {
 
     /// Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
     ///
-    /// A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an
+    /// A glob for Cargo, npm, Go, Bundler, uv and planners, such as `aws-*`, and an
     /// exact name for github-actions, docker, kubernetes, helm, git-submodule, nix
     /// and terraform.
     /// An update that would still move the package, because another one needs a
-    /// newer release of it, fails and leaves the lockfile alone. uv and custom
+    /// newer release of it, fails and leaves the lockfile alone. Custom
     /// `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
@@ -303,6 +308,11 @@ impl DepsUpgrade {
                 ..Default::default()
             }));
         }
+        if self.provider.as_deref() == Some("uv") {
+            for name in &mut self.package {
+                *name = python::normalize(name);
+            }
+        }
         let limits = match self.provider.as_deref() {
             Some(provider) => Limits::new(provider, &self.exclude_package, &allowed)?,
             None if !self.exclude_package.is_empty() => {
@@ -364,8 +374,8 @@ impl DepsUpgrade {
             return Ok(self.pr.then(Upgrades::default));
         }
         if self.bump {
-            if !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
-                bail!("--bump requires the cargo or npm provider")
+            if !self.provider.as_deref().is_some_and(bumps) {
+                bail!("--bump requires the cargo, npm, bundler or uv provider")
             }
             let lock = &mut locks[0];
             lock.refresh_for_bump();
@@ -398,15 +408,16 @@ impl DepsUpgrade {
                 // A pull request run still looks for its stale pull request.
                 return Ok(self.pr.then(Upgrades::default));
             }
-            let lock = upgrades.locks.remove(0);
+            let mut lock = upgrades.locks.remove(0);
+            lock.refresh_bumped(&plan)?;
             return Ok(Some(Upgrades {
                 planned: vec![Planned::bump(lock, plan)],
                 ..Default::default()
             }));
         }
         if !self.package.is_empty() {
-            if !matches!(self.provider.as_deref(), Some("cargo" | "bundler" | "go")) {
-                bail!("--package requires cargo, bundler, go or --bump");
+            if !self.provider.as_deref().is_some_and(refreshes_by_name) {
+                bail!("--package requires cargo, bundler, go, uv or --bump");
             }
             locks[0].select(self.package)?;
         } else if !limits.is_empty() && !locks[0].leave_out_excluded()? {
@@ -455,20 +466,58 @@ impl ProjectLock {
     /// as a bump does. Ordinary lockfile maintenance stays separate.
     fn refresh_for_bump(&mut self) {
         let cmd = &mut self.command;
-        if self.provider == "cargo" {
-            cmd.args.push("--workspace".into());
-            cmd.description.push_str(" --workspace");
-        } else {
-            install_instead_of_update(cmd);
+        match self.provider {
+            "cargo" => {
+                cmd.args.push("--workspace".into());
+                cmd.description.push_str(" --workspace");
+            }
+            "npm" => install_instead_of_update(cmd),
+            // These are told which packages the bump raised.
+            _ => {}
         }
     }
 
-    /// Updates only `packages`, for cargo, bundler or go.
+    /// Has a manager that keeps a locked version while it can take the packages
+    /// `plan` raised to their new releases, and leave the others.
+    fn refresh_bumped(&mut self, plan: &bump::Plan) -> Result<()> {
+        if !matches!(self.provider, "bundler" | "uv") {
+            return Ok(());
+        }
+        let names: BTreeSet<_> = plan.changes.iter().map(|c| c.name.clone()).collect();
+        self.select(names.into_iter().collect())?;
+        // Bundler also updates what the named gems share with others.
+        let conservative = "--conservative";
+        if self.provider == "bundler" && !self.command.args.iter().any(|a| a == conservative) {
+            self.command.args.push(conservative.into());
+            describe(&mut self.command.description, " --conservative");
+        }
+        Ok(())
+    }
+
+    /// Updates only `packages`, for a provider that `refreshes_by_name`.
     fn select(&mut self, packages: Vec<String>) -> Result<()> {
         let cmd = &mut self.command;
         if self.provider == "go" {
             cmd.args.truncate(1);
             cmd.description = "go get".to_owned();
+        }
+        if self.provider == "uv" {
+            let mut flags = vec![];
+            for package in packages {
+                if package.is_empty()
+                    || package.starts_with('-')
+                    || !package
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    bail!("invalid Python package name {package:?}");
+                }
+                flags.push(format!("--upgrade-package={package}"));
+            }
+            cmd.description = cmd.description.replace("--upgrade", &flags.join(" "));
+            cmd.args.truncate(1);
+            cmd.args.extend(flags);
+            return Ok(());
         }
         // Bundler also updates what the named gems share with others.
         let conservative = self.provider == "bundler" && !self.limits.is_empty();
@@ -486,7 +535,7 @@ impl ProjectLock {
                 {
                     bail!("invalid Go module path {package:?}");
                 }
-                cmd.description.push_str(&format!(" {package}@upgrade"));
+                describe(&mut cmd.description, &format!(" {package}@upgrade"));
                 cmd.args.push(format!("{package}@upgrade"));
                 continue;
             }
@@ -499,7 +548,7 @@ impl ProjectLock {
                 {
                     bail!("invalid gem name {package:?}");
                 }
-                cmd.description.push_str(&format!(" {package}"));
+                describe(&mut cmd.description, &format!(" {package}"));
                 cmd.args.push(package);
                 continue;
             }
@@ -507,11 +556,11 @@ impl ProjectLock {
                 bail!("invalid Cargo package spec {package:?}");
             }
             cmd.args.push(format!("--package={package}"));
-            cmd.description.push_str(&format!(" -p {package}"));
+            describe(&mut cmd.description, &format!(" -p {package}"));
         }
         if conservative {
             cmd.args.push("--conservative".into());
-            cmd.description.push_str(" --conservative");
+            describe(&mut cmd.description, " --conservative");
         }
         Ok(())
     }
@@ -1071,6 +1120,17 @@ const NPM_LOCKS: &[&str] = &[
     "package-lock.json",
 ];
 
+/// Whether `provider`, a built-in package manager, can raise requirements.
+fn bumps(provider: &str) -> bool {
+    matches!(provider, "cargo" | "npm" | "bundler" | "uv")
+}
+
+/// Whether `provider`, a built-in package manager, can refresh its lockfile for
+/// some packages only.
+fn refreshes_by_name(provider: &str) -> bool {
+    matches!(provider, "cargo" | "bundler" | "go" | "uv")
+}
+
 /// The built-in package managers: each one's manifest and lockfiles.
 const BUILT_IN: &[(&str, &str, &[&str])] = &[
     ("cargo", "Cargo.toml", &["Cargo.lock"]),
@@ -1450,6 +1510,8 @@ pub(in crate::cli) async fn run_updates(
             }
         } else if lock.provider == "npm" && !lock.limits.is_empty() {
             lock.update_npm(cmd, &env, &remove, execute).await?;
+        } else if lock.provider == "uv" && !lock.limits.is_empty() {
+            lock.update_within_limits(|| execute(&cmd))?;
         } else {
             execute(&cmd)?;
         }
@@ -1461,6 +1523,12 @@ pub(in crate::cli) async fn run_updates(
 fn cargo_spec_name(spec: &str) -> &str {
     let package = spec.rsplit_once('#').map_or(spec, |(_, package)| package);
     package.split_once('@').map_or(package, |(name, _)| name)
+}
+
+/// Adds arguments to a command's description, ahead of the note on its cutoff.
+fn describe(description: &mut String, args: &str) {
+    let end = (description.find(" (release cutoff")).unwrap_or(description.len());
+    description.insert_str(end, args);
 }
 
 /// Whether `spec` is a Cargo package spec mise passes to `cargo update`:

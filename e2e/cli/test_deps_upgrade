@@ -71,7 +71,7 @@ assert "cat Cargo.lock" "cargo"
 assert_contains "cat aube-lock.yaml" "lockfileVersion"
 
 assert_contains "mise deps upgrade cargo --package phf --package phf_codegen --dry-run" "cargo update -p phf -p phf_codegen"
-assert_fail "mise deps upgrade uv --bump"
+assert_fail "mise deps upgrade go --bump"
 assert_fail "mise deps upgrade --bump"
 assert_fail "mise deps upgrade npm --package foo"
 assert_fail "mise deps upgrade cargo --bump --json"
