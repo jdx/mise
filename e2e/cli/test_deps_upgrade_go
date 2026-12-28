@@ -125,13 +125,22 @@ cp go.sum go.sum.before
 for name in newer wrap; do
   one="GOTOOLCHAIN=auto $upgrade --package example.com/$name 2>&1"
   assert_contains "$one" "holding back example.com/$name: the release date of Go 1.99.0 is unknown"
-  assert_contains "GOTOOLCHAIN=local ${one#* }" "holding back example.com/$name: it needs Go 1.99.0"
+  for setting in local path; do
+    assert_contains "GOTOOLCHAIN=$setting ${one#* }" "holding back example.com/$name: it needs Go 1.99.0"
+  done
 done
 release golang.org/toolchain v0.0.1-go1.99.0.linux-amd64 $new
 assert_contains "GOTOOLCHAIN=auto $upgrade 2>&1" "holding back example.com/newer, example.com/wrap: Go 1.99.0 is from $new"
 assert_empty "diff go.mod.before go.mod"
 # Once it is old enough, Go gets to run it. The proxy does not have it.
 assert_fail_contains "GOTOOLCHAIN=auto ${upgrade/2024/2025} 2>&1" "download go1.99.0"
+assert_empty "diff go.mod.before go.mod"
+# With this setting, Go uses a release that is installed, and mise lets it.
+mkdir bin
+printf '#!/bin/sh\necho ran >>"%s/ran"\nexit 1\n' "$PWD" >bin/go1.99.0
+chmod +x bin/go1.99.0
+assert_fail "PATH=$PWD/bin:$PATH GOTOOLCHAIN=path $upgrade"
+assert_contains "cat ran" "ran"
 assert_empty "diff go.mod.before go.mod"
 assert_empty "diff go.sum.before go.sum"
 cd ..

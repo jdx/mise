@@ -21,6 +21,7 @@ use jiff::Timestamp;
 use semver::Version;
 use serde::Deserialize;
 
+use super::group::go_unquote;
 use super::limits::excluded_moved;
 use super::{DepsCommand, ProjectLock, bump, private_tempdir, probe};
 
@@ -160,15 +161,19 @@ impl Go<'_> {
         let mut lines = output.lines();
         let version = lines.next().unwrap_or_default();
         let version = version.split_whitespace().next().unwrap_or_default();
+        let setting = lines.next().unwrap_or_default().trim();
         self.toolchain = Some(Toolchain {
             running: version.strip_prefix("go").and_then(go_release),
-            setting: lines.next().unwrap_or_default().trim().to_string(),
+            setting: setting.to_string(),
         });
         let name = match version.starts_with("go") {
             true => version,
             false => "local",
         };
-        self.cmd.env.insert("GOTOOLCHAIN".into(), name.into());
+        // With `path`, `go` only uses releases that are installed already.
+        if !setting.ends_with("path") {
+            self.cmd.env.insert("GOTOOLCHAIN".into(), name.into());
+        }
         Ok(())
     }
 
@@ -557,20 +562,21 @@ impl ProjectLock {
             let release = go_release(version);
             release.filter(|(number, _)| *number > running.0)
         };
-        // Go's message names one at a time, but also those that go.mod does not
-        // require yet.
-        let mut asks = go
-            .selected()?
-            .into_iter()
-            .filter_map(|module| Some((module.node(), is_newer(&module.go_version)?)))
-            .collect_vec();
-        if asks.is_empty()
-            && let Some(err) = steps.iter().find_map(|args| go.run(args).err())
-        {
-            let found = go_requirements(&err.to_string());
-            let found = found.into_iter();
-            asks.extend(found.filter_map(|(node, version)| Some((node, is_newer(&version)?))));
+        let Some(err) = steps.iter().find_map(|args| go.run(args).err()) else {
+            return Ok(NewerGo::No);
+        };
+        // Go names one at a time, which go.mod does not have to require yet. The
+        // others would fail next.
+        let mut asks = go_requirements(&err.to_string());
+        if asks.is_empty() {
+            return Ok(NewerGo::No);
         }
+        let selected = go.selected()?.into_iter();
+        asks.extend(selected.map(|module| (module.node(), module.go_version)));
+        let asks = asks
+            .into_iter()
+            .filter_map(|(node, version)| Some((node, is_newer(&version)?)))
+            .collect::<BTreeMap<_, _>>();
         let mut reasons: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut refused = vec![];
         for (node, (_, release)) in &asks {
@@ -588,7 +594,7 @@ impl ProjectLock {
         if !refused.is_empty() {
             return Ok(NewerGo::Refused(refused));
         }
-        let newest = asks.into_iter().map(|(_, release)| release).max();
+        let newest = asks.into_values().max();
         Ok(newest.map_or(NewerGo::No, NewerGo::Allowed))
     }
 
@@ -685,14 +691,15 @@ fn requirements(text: &str) -> Vec<String> {
         let line = line.split("//").next().unwrap_or_default().trim();
         let line = line.strip_prefix("require ").unwrap_or(line);
         let (path, version) = line.split_whitespace().collect_tuple()?;
-        go_version(version)?;
+        let (path, version) = (go_unquote(path)?, go_unquote(version)?);
+        go_version(&version)?;
         Some(format!("{path}@{version}"))
     });
     lines.collect()
 }
 
 /// The numbers of a Go release, and its name.
-type GoRelease = ((u32, u32, u32), String);
+type GoRelease = ((u32, u32, i32), String);
 
 /// The numbers of a Go release such as `1.24.1` or `1.25rc1`, and its name. A
 /// `go` line can name only a language version, whose first release ends in `.0`.
@@ -701,9 +708,16 @@ fn go_release(version: &str) -> Option<GoRelease> {
     let (major, rest) = version.split_once('.')?;
     let (minor, rest) = rest.split_at(digits(rest));
     let numbers = (major.parse().ok()?, minor.parse().ok()?);
-    let patch = match rest.strip_prefix('.') {
-        Some(patch) => patch[..digits(patch)].parse().ok()?,
-        None => 0,
+    let number = |text: &str| text[..digits(text)].parse::<i32>().ok();
+    // The betas and release candidates come before the first release.
+    let patch = match rest {
+        "" => 0,
+        _ => rest
+            .strip_prefix('.')
+            .map(number)
+            .or_else(|| Some(number(rest.strip_prefix("rc")?).map(|n| n - 1000)))
+            .or_else(|| Some(number(rest.strip_prefix("beta")?).map(|n| n - 2000)))
+            .unwrap_or(Some(0))?,
     };
     let release = match rest.is_empty() {
         true => format!("{version}.0"),
@@ -802,7 +816,7 @@ mod tests {
 
     #[test]
     fn requirements_are_read_in_both_forms() {
-        let text = "module example.com/a\n\ngo 1.21\n\nrequire example.com/b v1.0.0 // indirect\nrequire (\n\texample.com/c v0.0.0-20200101000000-abcdefabcdef\n\texample.com/d v2.0.0+incompatible\n)\nexclude example.com/e v1.0.0\nreplace example.com/f => ../f\n";
+        let text = "module example.com/a\n\ngo 1.21\n\nrequire \"example.com/b\" v1.0.0 // indirect\nrequire (\n\texample.com/c v0.0.0-20200101000000-abcdefabcdef\n\texample.com/d v2.0.0+incompatible\n)\nexclude example.com/e v1.0.0\nreplace example.com/f => ../f\n";
         assert_eq!(
             requirements(text),
             [
@@ -819,8 +833,20 @@ mod tests {
         assert_eq!(release("1.24.10"), ((1, 24, 10), "1.24.10".into()));
         // A language version is not a release itself.
         assert_eq!(release("1.24"), ((1, 24, 0), "1.24.0".into()));
-        assert_eq!(release("1.25rc1"), ((1, 25, 0), "1.25rc1".into()));
-        assert!(release("1.24.10").0 > release("1.24.9").0);
+        assert_eq!(release("1.25rc1"), ((1, 25, -999), "1.25rc1".into()));
+        let ordered = [
+            "1.24.9",
+            "1.24.10",
+            "1.25beta2",
+            "1.25rc1",
+            "1.25rc2",
+            "1.25.0",
+        ];
+        assert!(
+            ordered
+                .map(|version| release(version).0)
+                .is_sorted_by(|a, b| a < b)
+        );
         assert!(go_release("default").is_none());
         let is_complete = |go: &str| {
             let go = go.into();
