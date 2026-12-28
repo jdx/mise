@@ -304,10 +304,9 @@ impl GitHubFile {
             return None;
         }
         let git = RemoteSource::parse_git_https(reference)?;
-        let commit = git.git_ref.filter(|commit| commit.len() == 40)?;
         Some(Self {
             repo: github_repo(&git.url)?.to_string(),
-            commit,
+            commit: git.git_ref?,
             path: git.path,
         })
     }
@@ -596,22 +595,25 @@ mod tests {
     #[test]
     fn safe_mode_fetches_a_pinned_github_file_only() {
         let parse = |url: &str| GitHubFile::parse(url);
-        assert_eq!(
-            parse(&format!(
-                "git::https://github.com/org/repo.git//base/mise.toml?ref={SHA}"
-            )),
-            Some(GitHubFile {
-                repo: "org/repo".into(),
-                commit: SHA.into(),
-                path: "base/mise.toml".into(),
-            })
-        );
+        // a repository names its commits with SHA-1 or with SHA-256
+        for commit in [SHA, DIGEST] {
+            assert_eq!(
+                parse(&format!(
+                    "git::https://github.com/org/repo.git//base/mise.toml?ref={commit}"
+                )),
+                Some(GitHubFile {
+                    repo: "org/repo".into(),
+                    commit: commit.into(),
+                    path: "base/mise.toml".into(),
+                })
+            );
+        }
         for reference in [
             "git::https://github.com/org/repo.git//mise.toml".to_string(),
             "git::https://github.com/org/repo.git//mise.toml?ref=main".to_string(),
             "git::https://github.com/org/repo.git//mise.toml?ref=0123abc".to_string(),
-            // no git object on github.com has a sha256 name
-            format!("git::https://github.com/org/repo.git//mise.toml?ref={DIGEST}"),
+            // the length of neither
+            format!("git::https://github.com/org/repo.git//mise.toml?ref={SHA}01234567"),
             format!("git::https://github.com/org/repo.git//tasks?ref={SHA}"),
             format!("git::ssh://git@github.com/org/repo.git//mise.toml?ref={SHA}"),
             format!("git::http://github.com/org/repo.git//mise.toml?ref={SHA}"),

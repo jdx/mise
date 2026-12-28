@@ -7,7 +7,7 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use eyre::{Result, WrapErr};
 
 use super::ci::actions::tool_paths;
-use super::github_token_vars;
+use super::publishing_token_vars;
 use crate::config::Config;
 use crate::toolset::ToolsetBuilder;
 
@@ -27,7 +27,7 @@ impl Tools {
         let mut env: BTreeMap<_, _> = env.into_iter().collect();
         let mut remove: BTreeSet<_> = remove.into_iter().collect();
         if pr {
-            for key in github_token_vars() {
+            for key in publishing_token_vars() {
                 env.remove(&key);
                 remove.insert(key);
             }

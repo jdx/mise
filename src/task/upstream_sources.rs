@@ -43,6 +43,15 @@ impl Task {
         })
     }
 
+    /// `sources` with `^glob` entries as written rather than expanded, so they stay the same
+    /// when the workspace graph changes.
+    pub(crate) fn declared_sources(&self) -> &[String] {
+        match &self.upstream_sources {
+            Some(upstream) if self.tracks_upstream_sources() => &upstream.unexpanded,
+            _ => &self.sources,
+        }
+    }
+
     /// The directories of every project upstream of this task's projects.
     pub(crate) fn upstream_project_dirs(
         &self,
