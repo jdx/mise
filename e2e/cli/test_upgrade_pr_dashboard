@@ -499,6 +499,66 @@ assert "locked partial" '"1.1.0"'
 assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.lock" "$other"
 assert_not_contains "row $new held" "Waiting for a build"
 
+# An asset filter that matches nothing is a mistake to report, not a build to wait
+# for, also in the lockfile mode whose lookup for the lockfile ignores it.
+echo "$host" >"$API_LOG.lost"
+sed "/acme\/partial/s| }|, matching = \"$host\" }|" held/mise.toml >held/mise.toml.new
+mv held/mise.toml.new held/mise.toml
+(cd held && mise lock)
+git commit -qam "filter the assets"
+git push -q "$REMOTE" HEAD:main
+if out=$(MISE_LOCKFILE_MODE=merge mise upgrade --pr --group held 2>&1); then
+  fail "a filter that matches nothing passed: $out"
+fi
+[[ $out == *"filtered by matching=\"$host\""* && $out != *"found no build"* ]] || fail "wrong error: $out"
+
+# An aqua package whose release lacks the asset for this platform waits as well.
+mkdir recipe registry
+cat >registry/registry.yaml <<'YAML'
+packages:
+  - type: github_release
+    repo_owner: acme
+    repo_name: partial
+    asset: tool-{{.OS}}-{{.Arch}}
+    format: raw
+    files:
+      - name: tool
+    replacements:
+      darwin: macos
+      amd64: x64
+YAML
+cat >recipe/mise.toml <<EOF
+[tools]
+"aqua:acme/partial" = "1.0.0"
+"github:acme/tool" = { version = "1.0.0", api_url = "http://127.0.0.1:$HTTP_PORT/api/v3" }
+EOF
+cat >>mise.toml <<'EOF'
+
+[upgrade_prs.groups.recipe]
+dir = "recipe"
+tools = ["*"]
+bump = true
+EOF
+recipe() {
+  MISE_AQUA_BAKED_REGISTRY=0 MISE_AQUA_REGISTRY_URL="file://$PWD/registry" \
+    MISE_URL_REPLACEMENTS="{\"https://api.github.com\":\"http://127.0.0.1:$HTTP_PORT/api/v3\"}" "$@"
+}
+mise trust -q recipe
+recipe mise -C recipe install
+recipe mise -C recipe lock
+assert_contains "cat recipe/mise.lock" "tool-$host"
+git add -A
+git commit -qm "a tool from a recipe"
+git push -q "$REMOTE" HEAD:main
+for mode in merge generate; do
+  out=$(MISE_LOCKFILE_MODE=$mode recipe mise upgrade --pr --group recipe 2>&1) || fail "the group failed: $out"
+  [[ $out == *"upgrade group recipe leaves aqua:acme/partial as it is: mise found no build of 1.1.0 for $host, which the lockfile has"* ]] ||
+    fail "no warning: $out"
+  assert_contains "git -C $REMOTE show mise/upgrade-recipe:recipe/mise.toml" '"aqua:acme/partial" = "1.0.0"'
+  assert_contains "git -C $REMOTE show mise/upgrade-recipe:recipe/mise.toml" '"github:acme/tool" = { version = "1.1.0"'
+done
+rm "$API_LOG.lost"
+
 # It is off unless the project asks for it.
 sed 's/^dashboard = true$//' mise.toml >mise.toml.new
 mv mise.toml.new mise.toml

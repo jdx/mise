@@ -3512,6 +3512,7 @@ impl AquaBackend {
         let asset_strs = pkg.asset_strs(v, os().as_ref(), arch().as_ref())?;
         self.github_release_asset_for_target(pkg, v, asset_strs, &target)
             .await
+            .map_err(no_host_build)
     }
 
     /// Resolve a GitHub release asset to `(canonical_url, transport_url)`.
@@ -3592,12 +3593,9 @@ impl AquaBackend {
 
         // Prioritize order of asset_strs
         let asset = select_github_release_asset(&gh_release.assets, &asset_strs, libc_preference)
-            .wrap_err_with(|| {
-            format!(
-                "no asset found: {}\nAvailable assets:\n{}",
-                asset_strs.iter().join(", "),
-                gh_release.assets.iter().map(|a| &a.name).join("\n")
-            )
+            .ok_or_else(|| NoReleaseAsset {
+            expected: asset_strs.iter().join(", "),
+            available: gh_release.assets.iter().map(|a| &a.name).join("\n"),
         })?;
         ensure_download_url_names_asset(asset)?;
 
@@ -6542,6 +6540,24 @@ fn is_aqua_linux_libc_replacement(replacement: &str) -> bool {
         replacement,
         "unknown-linux-gnu" | "unknown-linux-musl" | "linux-gnu" | "linux-musl"
     )
+}
+
+/// A release that was read and has none of the assets looked for.
+#[derive(Debug, thiserror::Error)]
+#[error("no asset found: {expected}\nAvailable assets:\n{available}")]
+struct NoReleaseAsset {
+    expected: String,
+    available: String,
+}
+
+/// Report a release without the package's own asset for this host as one that has
+/// no build for it. Not for the other files of a release, such as its checksums.
+fn no_host_build(err: eyre::Report) -> eyre::Report {
+    if err.is::<NoReleaseAsset>() {
+        crate::errors::Error::UnsupportedTarget(err.to_string()).into()
+    } else {
+        err
+    }
 }
 
 /// A release asset matched by its name whose download URL names another file.
