@@ -30,7 +30,7 @@ pub(super) struct Fixes {
     pub releases: BTreeMap<String, BTreeSet<Release>>,
     /// For npm, the locked versions of packages with an advisory that an older one
     /// cannot be better than, such as a fix that an earlier run took.
-    kept: BTreeMap<String, BTreeSet<Release>>,
+    pub(super) kept: BTreeMap<String, BTreeSet<Release>>,
     /// The locked versions with an advisory.
     pub affected: BTreeSet<(String, String)>,
     /// The ones of those that an older version may be better than.
