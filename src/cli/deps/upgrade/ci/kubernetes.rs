@@ -1,8 +1,8 @@
 //! Where Kubernetes manifests and Kustomize files name images.
 use eyre::Result;
-use yaml_edit::{Document, YamlFile, YamlNode};
+use yaml_edit::{AnchorRegistry, Document, YamlFile, YamlNode};
 
-use super::docker::{Image, scalar_image, scalar_span, split_image};
+use super::docker::{Image, merged, scalar_image, scalar_span, split_image};
 
 /// The lists of a pod that hold containers.
 const CONTAINERS: [&str; 3] = ["containers", "ephemeralContainers", "initContainers"];
@@ -22,19 +22,28 @@ pub(super) fn manifest_images(text: &str) -> Result<Vec<Image<'_>>> {
             continue;
         }
         if let Some(object) = doc.as_mapping() {
-            visit(text, &YamlNode::Mapping(object), &mut images);
+            let anchors = AnchorRegistry::from_document(&doc);
+            visit(text, &YamlNode::Mapping(object), &anchors, &mut images);
         }
     }
     images.sort_by_key(Image::start);
+    // Containers can share one by an anchor.
+    images.dedup_by_key(|image| image.start());
     Ok(images)
 }
 
 /// Finds the containers anywhere in `node`: a Deployment, a CronJob, a List
 /// and a custom resource with a pod template each have them at another depth.
-fn visit<'a>(text: &'a str, node: &YamlNode, images: &mut Vec<Image<'a>>) {
+/// What an alias or a merge key supplies is found where it is written.
+fn visit<'a>(
+    text: &'a str,
+    node: &YamlNode,
+    anchors: &AnchorRegistry,
+    images: &mut Vec<Image<'a>>,
+) {
     if let Some(items) = node.as_sequence() {
         for item in items.values() {
-            visit(text, &item, images);
+            visit(text, &item, anchors, images);
         }
     }
     let Some(mapping) = node.as_mapping() else {
@@ -48,14 +57,20 @@ fn visit<'a>(text: &'a str, node: &YamlNode, images: &mut Vec<Image<'a>>) {
     }
     for (key, value) in mapping.keys().zip(mapping.values()) {
         let name = key.as_scalar().map(|key| key.as_string());
-        if name.is_some_and(|name| CONTAINERS.contains(&name.as_str()))
-            && let Some(containers) = value.as_sequence()
-        {
-            let named = containers.values().filter_map(|c| c.get("image"));
-            images.extend(named.filter_map(|image| scalar_image(text, &image)));
-        } else {
-            visit(text, &value, images);
+        if name.is_some_and(|name| CONTAINERS.contains(&name.as_str())) {
+            let list = match value.as_alias() {
+                Some(alias) => anchors.resolve_alias(alias).ok(),
+                None => Some(value.clone()),
+            };
+            if let Some(containers) = list.as_ref().and_then(|list| list.as_sequence()) {
+                let named = containers
+                    .values()
+                    .filter_map(|c| merged(c, anchors)?.get("image"));
+                images.extend(named.filter_map(|image| scalar_image(text, &image)));
+                continue;
+            }
         }
+        visit(text, &value, anchors, images);
     }
 }
 
@@ -161,6 +176,29 @@ data:
                 "alpine:3.20",
                 "redis:7.2"
             ]
+        );
+    }
+
+    #[test]
+    fn images_written_outside_a_container() {
+        let input = r#"apiVersion: example.com/v1
+kind: App
+spec:
+  defaults: &base {image: 'redis:7.2', tty: true}
+  tag: &img postgres:16
+  list: &list [{image: alpine:3.20}]
+  unused: {image: ignored:1}
+  containers:
+    - <<: *base
+    - {<<: *base, name: again}
+    - *base
+    - {<<: *base, image: busybox:1.36}
+    - image: *img
+  initContainers: *list
+"#;
+        assert_eq!(
+            manifest(input),
+            ["redis:7.2", "postgres:16", "alpine:3.20", "busybox:1.36"]
         );
     }
 
