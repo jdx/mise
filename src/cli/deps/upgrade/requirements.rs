@@ -1195,11 +1195,7 @@ impl Project {
             if run.limits.excludes(&name) {
                 bail!("{}", excluded_moved(&name, &to));
             }
-            let target = |versions: &[String]| python::target(versions.iter().map(String::as_str));
-            let breaking = match (target(before), target(&versions)) {
-                (Some(before), Some(after)) => clauses::is_breaking(&before.text, &after),
-                _ => true,
-            };
+            let breaking = is_breaking(before, &versions);
             if !run.takes(&name) {
                 info!(
                     "{}: {name} moves to {to} with the packages that need it",
@@ -1236,6 +1232,27 @@ impl Project {
         }
         Ok(())
     }
+}
+
+/// Whether an environment can get a breaking release when the pins of a package go
+/// from the versions in `before` to those in `after`. There can be one for each of
+/// several environments, and nothing says which became which.
+fn is_breaking(before: &[String], after: &[String]) -> bool {
+    let target = |version: &String| python::target([version.as_str()]);
+    let fits = |old: &String, new: &String| {
+        old == new
+            || match (target(old), target(new)) {
+                (Some(old), Some(new)) => !clauses::is_breaking(&old.text, &new),
+                _ => false,
+            }
+    };
+    let kept = before
+        .iter()
+        .all(|old| after.iter().any(|new| fits(old, new)));
+    let known = after
+        .iter()
+        .all(|new| before.iter().any(|old| fits(old, new)));
+    !(kept && known)
 }
 
 /// The comment in which pip-compile says which Python it ran on.
@@ -1650,6 +1667,25 @@ mod tests {
         ] {
             let err = parse(command).unwrap_err().to_string();
             assert!(err.contains(why), "{command}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_breaking_release_for_one_environment_counts() {
+        for (before, after, breaking) in [
+            (&["1.26.0"][..], &["1.26.4"][..], false),
+            (&["1.26.0"], &["2.0.0"], true),
+            (&["1.26.0", "2.1"], &["1.26.4", "2.2"], false),
+            (&["1.26.0", "2.1"], &["1.26.0", "3.0"], true),
+            // The only one left is new to an environment, or a new one has its own.
+            (&["1.26.0", "2.1"], &["2.1"], true),
+            (&["2.1"], &["1.26.0", "2.1"], true),
+            (&["1.0rc1", "2.1"], &["1.0rc1", "2.2"], false),
+            (&["1.0rc1"], &["1.0"], true),
+        ] {
+            let owned = |versions: &[&str]| versions.iter().map(|v| v.to_string()).collect_vec();
+            let found = is_breaking(&owned(before), &owned(after));
+            assert_eq!(found, breaking, "{before:?} {after:?}");
         }
     }
 
