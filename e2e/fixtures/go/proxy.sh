@@ -7,11 +7,12 @@ PROXY="$HOME/proxy"
 export GOPROXY="file://$PROXY" GOSUMDB=off GOFLAGS=-modcacherw GOTOOLCHAIN=local
 
 # release PATH VERSION TIME [REQUIRES [SUBDIR...]]
+# GO_LINE is the Go release the module asks for.
 release() {
   local path=$1 version=$2 date=$3 requires=${4:-}
   shift 3
   [ $# -eq 0 ] || shift
-  printf 'go 1.21\n%s\n' "$requires" | "$HOME/mkproxy" "$PROXY" "$path" "$version" "$date" "$@"
+  printf 'go %s\n%s\n' "${GO_LINE:-1.21}" "$requires" | "$HOME/mkproxy" "$PROXY" "$path" "$version" "$date" "$@"
 }
 
 # go_mod MODULE VERSION...

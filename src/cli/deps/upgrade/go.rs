@@ -7,6 +7,10 @@
 //! downloads. mise picks the versions. Go's minimal version selection can then
 //! raise others that a picked release requires, so the result is checked as a
 //! whole, and a release that needs one the project does not allow is held back.
+//!
+//! A module can also ask for a newer Go, which `go` by itself downloads and runs
+//! at once. While mise resolves, `go` stays at the release that runs, and mise
+//! has it use another only after checking that release's date.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -36,6 +40,9 @@ struct Module {
     version: String,
     time: String,
     main: bool,
+    /// The Go release its go.mod asks for, and where a copy of that file is.
+    go_version: String,
+    go_mod: String,
     update: Option<Box<Module>>,
     replace: Option<Box<Module>>,
     versions: Vec<String>,
@@ -49,6 +56,10 @@ struct ModuleError {
 }
 
 impl Module {
+    fn node(&self) -> String {
+        format!("{}@{}", self.path, self.version)
+    }
+
     /// What is built for this module, which a `replace` can change.
     fn built(&self) -> &Module {
         self.replace.as_deref().unwrap_or(self)
@@ -72,7 +83,6 @@ impl Module {
 #[serde(rename_all = "PascalCase", default)]
 struct GoMod {
     go: String,
-    toolchain: String,
     require: Option<Vec<Module>>,
 }
 
@@ -106,21 +116,74 @@ struct Refused {
     reason: String,
 }
 
+/// The Go release that runs, and whether `go` may use another.
+struct Toolchain {
+    /// None when it is not a release, such as one built from a branch.
+    running: Option<GoRelease>,
+    /// The project's `GOTOOLCHAIN`.
+    setting: String,
+}
+
+impl Toolchain {
+    /// Whether `go` would download the release a module asks for.
+    fn switches(&self) -> bool {
+        self.setting == "auto" || self.setting.ends_with("+auto")
+    }
+}
+
+/// What a failure of Go says about the release that runs.
+enum NewerGo {
+    /// It is new enough, so something else is wrong.
+    No,
+    Refused(Vec<Refused>),
+    /// The modules need this one, which the project may take.
+    Allowed(GoRelease),
+}
+
 /// Runs the project's `go` on copies of its module files.
 struct Go<'a> {
     lock: &'a ProjectLock,
-    cmd: &'a DepsCommand,
+    cmd: DepsCommand,
     env: &'a BTreeMap<String, String>,
     remove: &'a BTreeSet<String>,
     /// By the path of each file in the project: its contents and its copy.
     files: BTreeMap<PathBuf, (String, PathBuf)>,
     modfile: PathBuf,
+    /// Set when `go` may not switch to another release by itself.
+    toolchain: Option<Toolchain>,
 }
 
 impl Go<'_> {
+    /// Keeps `go` at the release that runs in the project.
+    fn pin(&mut self) -> Result<()> {
+        let output = self.run(&["env", "GOVERSION", "GOTOOLCHAIN"])?;
+        let mut lines = output.lines();
+        let version = lines.next().unwrap_or_default();
+        let version = version.split_whitespace().next().unwrap_or_default();
+        self.toolchain = Some(Toolchain {
+            running: version.strip_prefix("go").and_then(go_release),
+            setting: lines.next().unwrap_or_default().trim().to_string(),
+        });
+        let name = match version.starts_with("go") {
+            true => version,
+            false => "local",
+        };
+        self.cmd.env.insert("GOTOOLCHAIN".into(), name.into());
+        Ok(())
+    }
+
+    /// Has `go` be this release from now on.
+    fn switch(&mut self, release: GoRelease) {
+        let name = format!("go{}", release.1);
+        self.cmd.env.insert("GOTOOLCHAIN".into(), name);
+        if let Some(toolchain) = &mut self.toolchain {
+            toolchain.running = Some(release);
+        }
+    }
+
     fn run(&self, args: &[&str]) -> Result<String> {
         let root = self.lock.manifest.parent().expect("absolute manifest path");
-        let output = probe(self.cmd, self.env, self.remove, root, args)?;
+        let output = probe(&self.cmd, self.env, self.remove, root, args)?;
         if !output.status.success() {
             bail!(
                 "go {} failed: {}",
@@ -192,11 +255,31 @@ impl Go<'_> {
         Ok(modules)
     }
 
-    /// The Go release that runs.
-    fn running(&self) -> Result<String> {
-        let version = self.run(&["env", "GOVERSION"])?;
-        let version = version.split_whitespace().next().unwrap_or_default();
-        Ok(version.trim_start_matches("go").to_string())
+    /// The modules that provide a package to the project.
+    fn providers(&self) -> Result<BTreeSet<String>> {
+        let modfile = self.modfile_arg();
+        let format = "{{with .Module}}{{if not .Main}}{{.Path}}{{end}}{{end}}";
+        let args = ["list", "-mod=mod", &modfile, "-e", "-deps", "-test", "-f"];
+        let output = self.run(&[&args[..], &[format, "./..."]].concat())?;
+        let paths = output.lines().filter(|line| !line.is_empty());
+        Ok(paths.map(String::from).collect())
+    }
+
+    /// What each selected module requires, as `go mod graph` prints it. That
+    /// stops at a module that asks for a newer Go.
+    fn graph(&self) -> Result<String> {
+        if let Ok(graph) = self.run(&["mod", "graph", &self.modfile_arg()]) {
+            return Ok(graph);
+        }
+        let mut graph = String::new();
+        for module in self.selected()? {
+            if let Ok(text) = std::fs::read_to_string(&module.go_mod) {
+                for required in requirements(&text) {
+                    graph.push_str(&format!("{} {required}\n", module.node()));
+                }
+            }
+        }
+        Ok(graph)
     }
 }
 
@@ -218,16 +301,17 @@ impl ProjectLock {
     ) -> Result<()> {
         let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
-        let files = self.copies(&dir)?;
-        let tidy = self.is_tidy(cmd, env, remove, &files)?;
-        let go = Go {
+        let mut go = Go {
             lock: self,
-            cmd,
+            cmd: cmd.clone(),
             env,
             remove,
-            files,
+            files: self.copies(&dir)?,
             modfile: dir.join("go.mod"),
+            toolchain: None,
         };
+        go.pin()?;
+        let tidy = self.is_tidy(&go.cmd, env, remove, &go.files)?;
         let before_mod = go.read_mod()?;
         let before = go.selected()?;
         let mut targets = self.go_targets(&go, &before_mod)?;
@@ -239,16 +323,29 @@ impl ProjectLock {
             go.reset()?;
             go.require(&targets)?;
             let modfile = go.modfile_arg();
-            let mut run = cmd.clone();
-            run.args = ["get", &modfile, "-t", "./..."].map(String::from).into();
-            run.description = "go get -t ./...".into();
-            execute(&run)?;
+            let mut steps = vec![vec!["get", &modfile, "-t", "./..."]];
             if tidy {
-                run.args = ["mod", "tidy", &modfile].map(String::from).into();
-                run.description = "go mod tidy".into();
-                execute(&run)?;
+                steps.push(vec!["mod", "tidy", &modfile]);
             }
-            let refused = self.refused(&go, &before_mod, &before)?;
+            let run = |args: &Vec<&str>| {
+                let mut run = go.cmd.clone();
+                run.args = args.iter().map(|arg| arg.to_string()).collect();
+                let mut shown = args.iter().filter(|arg| **arg != modfile);
+                run.description = format!("go {}", shown.join(" "));
+                execute(&run)
+            };
+            let refused = match steps.iter().try_for_each(run) {
+                Ok(()) => self.refused(&go, &before)?,
+                Err(err) => match self.newer_go(&go, &steps)? {
+                    NewerGo::No => return Err(err),
+                    NewerGo::Refused(refused) => refused,
+                    NewerGo::Allowed(release) => {
+                        info!("Go {} is needed, and old enough", release.1);
+                        go.switch(release);
+                        continue;
+                    }
+                },
+            };
             if refused.is_empty() {
                 break;
             }
@@ -278,10 +375,13 @@ impl ProjectLock {
 
     /// The newest release each module can go to.
     fn go_targets(&self, go: &Go, go_mod: &GoMod) -> Result<Targets> {
-        let names = match self.selected.is_empty() {
+        let mut names: BTreeSet<String> = match self.selected.is_empty() {
             true => go_mod.required().into_iter().map(String::from).collect(),
-            false => self.selected.clone(),
+            false => self.selected.iter().cloned().collect(),
         };
+        if self.selected.is_empty() && !go_mod.is_complete() {
+            names.extend(go.providers()?);
+        }
         let names = names
             .into_iter()
             .filter(|name| !self.limits.excludes(name))
@@ -404,7 +504,7 @@ impl ProjectLock {
     }
 
     /// What the update selects that the project does not allow.
-    fn refused(&self, go: &Go, before_mod: &GoMod, before: &[Module]) -> Result<Vec<Refused>> {
+    fn refused(&self, go: &Go, before: &[Module]) -> Result<Vec<Refused>> {
         let had: BTreeSet<_> = before.iter().map(Module::id).collect();
         let names: BTreeSet<_> = before.iter().map(|module| module.path.as_str()).collect();
         let after_mod = go.read_mod()?;
@@ -437,56 +537,86 @@ impl ProjectLock {
                 }
             };
             refused.push(Refused {
-                node: format!("{name}@{version}"),
+                node: module.node(),
                 reason,
             });
         }
-        refused.extend(self.refused_go(go, before_mod, &after_mod)?);
         Ok(refused)
     }
 
-    /// A Go release that the update has go.mod ask for, if it is too young. The
-    /// `go` command would download and run it.
-    fn refused_go(&self, go: &Go, before: &GoMod, after: &GoMod) -> Result<Option<Refused>> {
-        let toolchain = after.toolchain.trim_start_matches("go");
-        let asked = [
-            (after.go != before.go).then_some(after.go.as_str()),
-            (after.toolchain != before.toolchain).then_some(toolchain),
-        ];
-        let running = go_release(&go.running()?);
-        for asked in asked.into_iter().flatten() {
-            let Some((version, release)) = go_release(asked) else {
-                continue;
-            };
-            // The project already runs one at least as new.
-            if running
-                .as_ref()
-                .is_some_and(|(running, _)| *running >= version)
-            {
-                continue;
-            }
-            // Every release has this one, and all of them the same date.
-            let query = format!("golang.org/toolchain@v0.0.1-go{release}.linux-amd64");
-            let found = go.list(&[], &[query])?;
-            let date = found.first().and_then(Module::date);
-            if self.old_enough("go", date) {
-                continue;
-            }
-            return Ok(Some(Refused {
-                node: format!("go@{}", after.go),
-                reason: match date {
-                    Some(date) => too_young(&format!("Go {release}"), date),
-                    None => format!("the release date of Go {release} is unknown"),
-                },
-            }));
+    /// Whether `steps` failed because modules ask for a newer Go than the one
+    /// that runs, and whether the project may take that release.
+    fn newer_go(&self, go: &Go, steps: &[Vec<&str>]) -> Result<NewerGo> {
+        let Some(toolchain) = &go.toolchain else {
+            return Ok(NewerGo::No);
+        };
+        let Some(running) = &toolchain.running else {
+            return Ok(NewerGo::No);
+        };
+        let is_newer = |version: &str| {
+            let release = go_release(version);
+            release.filter(|(number, _)| *number > running.0)
+        };
+        // Go's message names one at a time, but also those that go.mod does not
+        // require yet.
+        let mut asks = go
+            .selected()?
+            .into_iter()
+            .filter_map(|module| Some((module.node(), is_newer(&module.go_version)?)))
+            .collect_vec();
+        if asks.is_empty()
+            && let Some(err) = steps.iter().find_map(|args| go.run(args).err())
+        {
+            let found = go_requirements(&err.to_string());
+            let found = found.into_iter();
+            asks.extend(found.filter_map(|(node, version)| Some((node, is_newer(&version)?))));
         }
-        Ok(None)
+        let mut reasons: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut refused = vec![];
+        for (node, (_, release)) in &asks {
+            if !reasons.contains_key(release) {
+                let reason = self.refused_go(go, toolchain, release)?;
+                reasons.insert(release.clone(), reason);
+            }
+            if let Some(reason) = &reasons[release] {
+                refused.push(Refused {
+                    node: node.clone(),
+                    reason: reason.clone(),
+                });
+            }
+        }
+        if !refused.is_empty() {
+            return Ok(NewerGo::Refused(refused));
+        }
+        let newest = asks.into_iter().map(|(_, release)| release).max();
+        Ok(newest.map_or(NewerGo::No, NewerGo::Allowed))
+    }
+
+    /// Why the project cannot take this Go release, if so.
+    fn refused_go(&self, go: &Go, toolchain: &Toolchain, release: &str) -> Result<Option<String>> {
+        if !toolchain.switches() {
+            let setting = &toolchain.setting;
+            return Ok(Some(format!(
+                "it needs Go {release}, which GOTOOLCHAIN={setting} does not download"
+            )));
+        }
+        // Every release has this one, and all of them the same date.
+        let query = format!("golang.org/toolchain@v0.0.1-go{release}.linux-amd64");
+        let found = go.list(&[], &[query])?;
+        let date = found.first().and_then(Module::date);
+        if self.old_enough("go", date) {
+            return Ok(None);
+        }
+        Ok(Some(match date {
+            Some(date) => too_young(&format!("Go {release}"), date),
+            None => format!("the release date of Go {release} is unknown"),
+        }))
     }
 
     /// Has the targets that need a refused version go to an older release, or
     /// stay as they are.
     fn hold_back(&self, go: &Go, targets: &mut Targets, refused: Vec<Refused>) -> Result<()> {
-        let graph = go.run(&["mod", "graph", &go.modfile_arg()])?;
+        let graph = go.graph()?;
         let mut names = BTreeSet::new();
         for Refused { node, reason } in refused {
             let culprits = requirers(&graph, &node, targets);
@@ -540,9 +670,33 @@ fn between(versions: &[String], from: &str, to: &str) -> Vec<String> {
         .collect()
 }
 
+/// The modules in Go's `error` that ask for a newer release than the one that
+/// runs, and the release each asks for.
+fn go_requirements(error: &str) -> Vec<(String, String)> {
+    xx::regex!(r"(\S+@\S+) requires go >= (\S+) \(running go")
+        .captures_iter(error)
+        .map(|found| (found[1].to_string(), found[2].to_string()))
+        .collect()
+}
+
+/// What the go.mod `text` requires, each as `path@version`.
+fn requirements(text: &str) -> Vec<String> {
+    let lines = text.lines().filter_map(|line| {
+        let line = line.split("//").next().unwrap_or_default().trim();
+        let line = line.strip_prefix("require ").unwrap_or(line);
+        let (path, version) = line.split_whitespace().collect_tuple()?;
+        go_version(version)?;
+        Some(format!("{path}@{version}"))
+    });
+    lines.collect()
+}
+
+/// The numbers of a Go release, and its name.
+type GoRelease = ((u32, u32, u32), String);
+
 /// The numbers of a Go release such as `1.24.1` or `1.25rc1`, and its name. A
 /// `go` line can name only a language version, whose first release ends in `.0`.
-fn go_release(version: &str) -> Option<((u32, u32, u32), String)> {
+fn go_release(version: &str) -> Option<GoRelease> {
     let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
     let (major, rest) = version.split_once('.')?;
     let (minor, rest) = rest.split_at(digits(rest));
@@ -633,6 +787,30 @@ mod tests {
         // A commit has no releases before it.
         let commit = "v0.0.0-20240123185404-0123456789ab";
         assert!(between(&[], "v0.0.0-20200123185404-0123456789ab", commit).is_empty());
+    }
+
+    #[test]
+    fn gos_message_names_the_module_that_needs_a_newer_one() {
+        assert_eq!(
+            go_requirements(
+                "go get failed: go: example.com/a@v1.1.0: module example.com/a@v1.1.0 requires go >= 1.99.0 (running go 1.27.5; GOTOOLCHAIN=go1.27.5)"
+            ),
+            [("example.com/a@v1.1.0".to_string(), "1.99.0".to_string())]
+        );
+        assert!(go_requirements("go: example.com/a@v1.1.0: checksum mismatch").is_empty());
+    }
+
+    #[test]
+    fn requirements_are_read_in_both_forms() {
+        let text = "module example.com/a\n\ngo 1.21\n\nrequire example.com/b v1.0.0 // indirect\nrequire (\n\texample.com/c v0.0.0-20200101000000-abcdefabcdef\n\texample.com/d v2.0.0+incompatible\n)\nexclude example.com/e v1.0.0\nreplace example.com/f => ../f\n";
+        assert_eq!(
+            requirements(text),
+            [
+                "example.com/b@v1.0.0",
+                "example.com/c@v0.0.0-20200101000000-abcdefabcdef",
+                "example.com/d@v2.0.0+incompatible",
+            ]
+        );
     }
 
     #[test]

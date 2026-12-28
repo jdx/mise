@@ -1,6 +1,6 @@
 // Adds a module version to the proxy: mkproxy DIR PATH VERSION TIME [SUBDIR...]
 // Each SUBDIR is a package besides the one at the root. What go.mod requires
-// comes on standard input. A TIME of "none" gives the version no date. With
+// comes on standard input, and the package at the root imports those modules. A TIME of "none" gives the version no date. With
 // NO_GO_MOD set, the module itself has no go.mod.
 package main
 
@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func check(err error) {
@@ -48,7 +49,13 @@ func main() {
 	if os.Getenv("NO_GO_MOD") == "" {
 		add("go.mod", mod)
 	}
-	add("lib.go", "package lib\n\nconst Version = \""+version+"\"\n")
+	imports := ""
+	for _, line := range strings.Split(string(rest), "\n") {
+		if fields := strings.Fields(line); len(fields) == 3 && fields[0] == "require" {
+			imports += fmt.Sprintf("import _ %q\n", fields[1])
+		}
+	}
+	add("lib.go", "package lib\n\n"+imports+"\nconst Version = \""+version+"\"\n")
 	for _, sub := range os.Args[5:] {
 		add(sub+"/sub.go", "package sub\n")
 	}

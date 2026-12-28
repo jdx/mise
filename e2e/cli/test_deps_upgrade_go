@@ -45,10 +45,10 @@ reset() {
 
 assert "$upgrade --dry-run" "go get -u -t ./... (release cutoff 2024-01-01T00:00:00Z)"
 assert_empty "diff go.mod.before go.mod"
-output="$($upgrade 2>&1)"
-assert_contains "echo '$output'" "example.com/a v1.3.0 (2024-06-01T00:00:00Z)"
-assert_contains "echo '$output'" "example.com/undated v1.1.0 (no date)"
-assert_contains "echo '$output'" "holding back example.com/a: example.com/b v1.5.0 is from 2024-06-01T00:00:00Z"
+$upgrade >output.txt 2>&1
+assert_contains "cat output.txt" "example.com/a v1.3.0 (2024-06-01T00:00:00Z)"
+assert_contains "cat output.txt" "example.com/undated v1.1.0 (no date)"
+assert_contains "cat output.txt" "holding back example.com/a: example.com/b v1.5.0 is from 2024-06-01T00:00:00Z"
 assert "grep example.com/ go.mod | tail -4" "	example.com/a v1.1.0
 	example.com/b v1.0.0
 	example.com/plain v1.1.0
@@ -109,6 +109,46 @@ assert_contains "cat go.mod" "example.com/a v1.1.0"
 assert_fail_contains "$upgrade --package example.com/plain 2>&1" "looking up the versions of example.com/plain"
 unset GOPRIVATE
 reset
+
+# A release can ask for a newer Go, which `go` would download and run right away.
+# mise checks the date of that release first.
+release example.com/newer v1.0.0 $old
+GO_LINE=1.99.0 release example.com/newer v1.1.0 $mid
+release example.com/wrap v1.0.0 $old 'require example.com/newer v1.0.0'
+release example.com/wrap v1.1.0 $mid 'require example.com/newer v1.1.0'
+mkdir newer && cd newer || exit 1
+printf 'package app\n\nimport _ "example.com/wrap"\n' >app.go
+go_mod example.com/wrap v1.0.0 >go.mod
+mise x -- go mod tidy
+cp go.mod go.mod.before
+cp go.sum go.sum.before
+for name in newer wrap; do
+  one="GOTOOLCHAIN=auto $upgrade --package example.com/$name 2>&1"
+  assert_contains "$one" "holding back example.com/$name: the release date of Go 1.99.0 is unknown"
+  assert_contains "GOTOOLCHAIN=local ${one#* }" "holding back example.com/$name: it needs Go 1.99.0"
+done
+release golang.org/toolchain v0.0.1-go1.99.0.linux-amd64 $new
+assert_contains "GOTOOLCHAIN=auto $upgrade 2>&1" "holding back example.com/newer, example.com/wrap: Go 1.99.0 is from $new"
+assert_empty "diff go.mod.before go.mod"
+# Once it is old enough, Go gets to run it. The proxy does not have it.
+assert_fail_contains "GOTOOLCHAIN=auto ${upgrade/2024/2025} 2>&1" "download go1.99.0"
+assert_empty "diff go.mod.before go.mod"
+assert_empty "diff go.sum.before go.sum"
+cd ..
+
+# Before Go 1.17, go.mod does not name the modules that only others require.
+GO_LINE=1.16 release example.com/under v1.0.0 $old
+GO_LINE=1.16 release example.com/under v1.1.0 $mid
+GO_LINE=1.16 release example.com/under v1.2.0 $new
+GO_LINE=1.16 release example.com/top v1.0.0 $old 'require example.com/under v1.0.0'
+mkdir older && cd older || exit 1
+printf 'package app\n\nimport _ "example.com/top"\n' >app.go
+printf 'module example.com/app\n\ngo 1.16\n\nrequire example.com/top v1.0.0\n' >go.mod
+mise x -- go mod tidy
+assert_not_contains "cat go.mod" "example.com/under"
+$upgrade
+assert_contains "cat go.mod" "example.com/under v1.1.0 // indirect"
+cd ..
 
 # Update groups wait as well, also mise's own.
 assert_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-go"

@@ -501,8 +501,10 @@ mise not old enough to take yet: golang.org/x/net v0.48.0 (2026-12-24T17:02:11Z)
 
 - Go raises other modules to the versions a release requires. mise checks all
   versions that end up in `go.mod`. When one is too young, the release that needs
-  it goes to an older one, or stays as it is. A newer Go release that `go.mod`
-  would ask for has to be old enough too.
+  it goes to an older one, or stays as it is.
+- A release can also ask for a newer Go, which `go` would download and run. mise
+  keeps `go` at the release your project uses until it has checked that the newer
+  one is old enough too.
 - A release without a date counts as too young. So does one whose date Go
   cannot look up.
 - The dates are those `go list -m -json` shows. For most modules that is the date
