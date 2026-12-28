@@ -737,7 +737,10 @@ impl Toolset {
         if let Some(cached) = &cached {
             // A hit skips the directives that registered these, so mask them again.
             config.add_redactions_excluding(
-                cached.redactions.iter().cloned(),
+                config
+                    .redaction_keys()
+                    .into_iter()
+                    .chain(cached.redactions.iter().cloned()),
                 &cached.env,
                 &cached.redaction_exclusions,
             );
@@ -1190,26 +1193,36 @@ impl Toolset {
             layer.apply_variables(&mut env, &mut env_results.env_remove)?;
         }
 
-        // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)
-        if !env_results.redactions.is_empty() {
-            // `env` has only what mise sets, and a `default` or `required` may have left the
-            // value to the caller.
-            let mut values = env_results.redactable_env(&tera_env);
-            values.extend(env.clone());
-            config.add_redactions_excluding(
-                env_results.redactions.iter().cloned(),
-                &values,
-                &env_results.redaction_exclusions,
-            );
-        }
-
         // Like the removals above: a tools-aware directive for a key replaces what the
-        // earlier pass said about redacting it.
+        // earlier pass said about not redacting it.
         let mut exclusions = non_tool_env.redaction_exclusions.clone();
         for key in env_results.env.keys().chain(&env_results.redactions) {
             remove_name(&mut exclusions, key);
         }
         env_results.redaction_exclusions.extend(exclusions);
+
+        // Apply redactions from tools-only env vars (e.g. redact=true + tools=true). The
+        // earlier pass registered the value it had for each of its own names, which a
+        // tools-aware directive may have replaced with another secret.
+        env_results
+            .redactions
+            .extend(non_tool_env.redactions.iter().cloned());
+        let redact_keys: Vec<String> = config
+            .redaction_keys()
+            .into_iter()
+            .chain(env_results.redactions.iter().cloned())
+            .collect();
+        if !redact_keys.is_empty() {
+            // `env` has only what mise sets, and a `default` or `required` may have left the
+            // value to the caller.
+            let mut values = env_results.redactable_env(&tera_env);
+            values.extend(env.clone());
+            config.add_redactions_excluding(
+                redact_keys,
+                &values,
+                &env_results.redaction_exclusions,
+            );
+        }
 
         Ok((env, env_results))
     }

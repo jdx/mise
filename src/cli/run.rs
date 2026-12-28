@@ -2052,6 +2052,10 @@ impl Run {
                 // Boxed: this future is close to the stack limit.
                 Box::pin(engine.warn_if_skip_if_lacks_tools(&config, &ts)).await;
             }
+            // A `skip_if` is a command too, whether or not it skipped its step.
+            if asked_skip_if.load(Ordering::Relaxed) {
+                self.context_builder.note_env_change();
+            }
             for step in result?.steps {
                 match step {
                     DepsStepResult::WouldRun(id, reason) => {

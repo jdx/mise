@@ -125,3 +125,39 @@ mise env >/dev/null
 echo third >rev
 assert_contains "mise run one" "one REV=third"
 assert_contains "mise run after-change" "after-change REV=changed NAME=after-changed SELF=+"
+unset MISE_ENV_CACHE __MISE_ENV_CACHE_KEY
+
+# The order of entries is the same as in any other command: `tools = true` ones after the plain
+# ones, wherever they are, and MISE_ENV_FILE over both.
+cat <<'TOML' >mise.toml
+[[env]]
+ORDER = { value = "tools", tools = true }
+DOTENV = "config"
+
+[[env]]
+ORDER = "plain"
+
+[tasks.order]
+run = 'echo "$ORDER $DOTENV"'
+TOML
+echo DOTENV=dotenv >.env
+export MISE_ENV_FILE=.env
+assert "mise run order" "tools dotenv"
+assert "mise x -- sh -c 'echo \"\$ORDER \$DOTENV\"'" "tools dotenv"
+
+# a `[deps]` check that changed what [env] reads, although its step did not have to run
+cat <<'TOML' >mise.toml
+[env]
+REV = "{{ exec(command='cat rev') }}"
+
+[deps.generated]
+auto = true
+skip_if = "echo checked >rev"
+run = "exit 1"
+
+[tasks.own]
+env = { NAME = "own-{{ env.REV }}" }
+run = 'echo "$NAME"'
+TOML
+echo first >rev
+assert "MISE_EXPERIMENTAL=1 mise run own" "own-checked"
