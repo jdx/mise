@@ -11,31 +11,104 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, bail};
 use walkdir::WalkDir;
 
-use super::add::{MovedTarget, move_target, remove_path};
+use super::add::{MovedTarget, move_target, remove_path, stage_target};
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
 use crate::system::files::{FileMode, FileRequest};
 
 /// What to capture from a live directory into its existing source directory.
-/// Source files that nothing here replaces stay as they are.
 pub(super) struct DirCapture {
     /// the source directory, with any symlink to it resolved
     pub(super) root: PathBuf,
     /// live links that already lead to their own source path
     pub(super) linked: Vec<PathBuf>,
-    /// directories the source lacks, parents first
-    dirs: Vec<CapturedPath>,
-    files: Vec<CapturedPath>,
+    /// source paths that are gone from the live directory
+    stale: Vec<PathBuf>,
+    /// directories the source lacks, parents first, as (live, stored)
+    dirs: Vec<(PathBuf, PathBuf)>,
+    files: Vec<CapturedFile>,
 }
 
-struct CapturedPath {
+struct CapturedFile {
     live: PathBuf,
     stored: PathBuf,
-    /// for a live link to another path of the source that this capture
-    /// replaces: that path, relative to `root`. Its old contents are stored
-    /// instead of the link, which nothing else would hold
-    contents_of: Option<PathBuf>,
+    form: StoredForm,
+}
+
+/// What the source gets for a live path.
+enum StoredForm {
+    /// the path as it is
+    Same,
+    /// a relative link to this path of the source, for a relative link whose own
+    /// text only leads there from the live directory
+    Link(PathBuf),
+    /// the old contents of a link into the source that leads through something
+    /// this capture replaces: the path in a copy of the source from before the
+    /// capture, or an absolute path when they are outside the source
+    Contents(PathBuf),
+}
+
+/// A live link that leads into the source, but not to its own place there.
+struct SourceLink {
+    /// where its text leads, before following any other link
+    first: PathBuf,
+    /// where it ends
+    dest: PathBuf,
+    /// every path of the source it goes through or ends at, relative to it
+    through: Vec<PathBuf>,
+}
+
+impl SourceLink {
+    fn read(link: &Path, live: &Path, root: &Path) -> Option<Self> {
+        let text = std::fs::read_link(link).ok()?;
+        let dir = dunce::canonicalize(link.parent()?).ok()?;
+        let first = system::files::lexical_normalize(&dir.join(text));
+        // it is captured along with the path it names
+        if first.starts_with(live) {
+            return None;
+        }
+        let dest = dunce::canonicalize(link).ok()?;
+        let through = links_followed(&first)
+            .iter()
+            .chain([&dest])
+            .filter_map(|path| Some(path.strip_prefix(root).ok()?.to_path_buf()))
+            .collect::<Vec<_>>();
+        (!through.is_empty()).then_some(Self {
+            first,
+            dest,
+            through,
+        })
+    }
+}
+
+/// The physical paths of the links followed on the way along `path`.
+fn links_followed(path: &Path) -> Vec<PathBuf> {
+    let parts = |path: &Path| {
+        path.components()
+            .rev()
+            .map(|part| part.as_os_str().to_os_string())
+            .collect::<Vec<_>>()
+    };
+    let mut links = vec![];
+    let mut at = PathBuf::new();
+    let mut left = parts(path);
+    while let Some(part) = left.pop() {
+        if part == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&part);
+        // the caller resolved the path, so a loop cannot get here
+        match std::fs::read_link(&next) {
+            Ok(text) => {
+                links.push(next);
+                left.extend(parts(&text));
+            }
+            Err(_) => at = next,
+        }
+    }
+    links
 }
 
 impl DirCapture {
@@ -43,6 +116,11 @@ impl DirCapture {
     /// source of `req` or a directory in it. `None` when `live` can take the
     /// place of `source` as a whole: `source` is not a directory yet, or
     /// nothing in `live` leads into it and `mode` keeps the two identical.
+    ///
+    /// `symlink-each` links the files the source holds and leaves the rest of
+    /// the directory alone, so a live directory without a source file (an
+    /// excluded one, say) does not mean the file was deleted. In other modes
+    /// it does.
     pub(super) fn plan(
         req: Option<&FileRequest>,
         mode: FileMode,
@@ -63,18 +141,26 @@ impl DirCapture {
             Some(req) => source.strip_prefix(&req.source)?,
             None => Path::new(""),
         };
-        // symlink-each links the files the source holds and leaves the rest of
-        // the directory alone, so a live directory without a source file (an
-        // excluded one, say) does not mean the file was deleted
+        let canonical_live = dunce::canonicalize(live)?;
+        // a directory that becomes one link takes every file with it
+        let excluded = |rel: &Path| {
+            mode != FileMode::Symlink
+                && req
+                    .is_some_and(|req| system::files::is_excluded(&beneath.join(rel), &req.exclude))
+        };
         let mut applies = mode == FileMode::SymlinkEach;
         let mut capture = Self {
             root,
             linked: vec![],
+            stale: vec![],
             dirs: vec![],
             files: vec![],
         };
         let mut names = HashSet::new();
         let mut replaced = HashSet::new();
+        let mut source_links = vec![];
+        // source paths that live links lead to, which stay with all they hold
+        let mut reached = vec![];
         let mut walk = WalkDir::new(live)
             .min_depth(1)
             .sort_by_file_name()
@@ -88,8 +174,7 @@ impl DirCapture {
                 req.is_some_and(|req| req.dot_prefix),
             );
             let is_dir = entry.file_type().is_dir();
-            if req.is_some_and(|req| system::files::is_excluded(&beneath.join(&rel), &req.exclude))
-            {
+            if excluded(&rel) {
                 if is_dir {
                     walk.skip_current_dir();
                 }
@@ -103,8 +188,14 @@ impl DirCapture {
                     stored.display_user()
                 );
             }
+            // a socket or a pipe holds nothing to capture. It only goes along
+            // when the whole directory moves
+            let holds_content =
+                is_dir || entry.file_type().is_file() || file::is_symlink_or_junction(&live_path);
+            if !holds_content && mode != FileMode::Symlink {
+                continue;
+            }
             let existing = std::fs::symlink_metadata(&stored).ok();
-            let mut contents_of = None;
             if is_dir {
                 if existing.as_ref().is_some_and(|meta| meta.is_dir()) {
                     continue;
@@ -119,31 +210,31 @@ impl DirCapture {
             } else if system::files::link_points_to(&stored, &live_path) {
                 applies = true;
                 capture.linked.push(live_path);
+                reached.push(rel);
                 continue;
-            } else if file::is_symlink_or_junction(&live_path) {
-                contents_of = dunce::canonicalize(&live_path)
-                    .ok()
-                    .and_then(|dest| Some(dest.strip_prefix(&canonical_root).ok()?.to_path_buf()));
-                applies |= contents_of.is_some();
+            } else if file::is_symlink_or_junction(&live_path)
+                && let Some(link) = SourceLink::read(&live_path, &canonical_live, &canonical_root)
+            {
+                applies = true;
+                reached.extend(link.through.iter().cloned());
+                source_links.push((capture.files.len(), link));
             }
             if existing.is_some() {
                 replaced.insert(rel);
             }
-            let captured = CapturedPath {
-                live: live_path,
-                stored,
-                contents_of,
-            };
             if is_dir {
-                capture.dirs.push(captured);
+                capture.dirs.push((live_path, stored));
             } else {
-                capture.files.push(captured);
+                capture.files.push(CapturedFile {
+                    live: live_path,
+                    stored,
+                    form: StoredForm::Same,
+                });
             }
         }
         if !applies {
             return Ok(None);
         }
-        let canonical_live = dunce::canonicalize(live)?;
         if canonical_root.starts_with(&canonical_live) {
             bail!(
                 "{} contains its own source {}; add the files in it one at a time",
@@ -151,63 +242,124 @@ impl DirCapture {
                 source.display_user()
             );
         }
-        for path in &mut capture.files {
-            // what the link leads to stays in the source, so the link does too
-            if path
-                .contents_of
-                .as_ref()
-                .is_some_and(|rel| !rel.ancestors().any(|dir| replaced.contains(dir)))
+        for (index, link) in source_links {
+            let file = &mut capture.files[index];
+            if link
+                .through
+                .iter()
+                .any(|path| path.ancestors().any(|dir| replaced.contains(dir)))
             {
-                path.contents_of = None;
+                file.form = StoredForm::Contents(match link.dest.strip_prefix(&canonical_root) {
+                    Ok(rel) => rel.to_path_buf(),
+                    Err(_) => link.dest,
+                });
+            } else if std::fs::read_link(&file.live)?.is_relative() {
+                file.form = StoredForm::Link(link.first);
             }
+        }
+        if mode != FileMode::SymlinkEach {
+            capture.stale = stale_paths(&capture.root, &names, &reached, excluded)?;
         }
         Ok(Some(capture))
     }
 
-    /// Whether the source already holds everything in the live directory.
+    /// Whether the source already matches the live directory.
     pub(super) fn is_empty(&self) -> bool {
-        self.dirs.is_empty() && self.files.is_empty()
+        self.stale.is_empty() && self.dirs.is_empty() && self.files.is_empty()
     }
 
     /// Move what is captured into the source. `backup` is a copy of the source
     /// from before the capture.
     pub(super) fn move_live(&self, backup: &Path, moved: &mut Vec<MovedTarget>) -> Result<()> {
-        self.store(|path| {
-            let contents = path.contents_of.as_ref().map(|rel| backup.join(rel));
-            move_target(&path.live, &path.stored, contents.as_deref(), moved)
+        self.store(|file| {
+            remove_path(&file.stored)?;
+            if matches!(file.form, StoredForm::Same) {
+                return move_target(&file.live, &file.stored, moved);
+            }
+            moved.push(stage_target(&file.live, &file.stored)?);
+            file.write_form(backup)
         })
     }
 
     /// Copy what is captured into the source, leaving the live directory as it
     /// is. `backup` is a copy of the source from before the capture.
     pub(super) fn copy_live(&self, backup: &Path) -> Result<()> {
-        self.store(|path| {
-            if let Some(rel) = &path.contents_of {
-                system::files::copy_path(&backup.join(rel), &path.stored)
-            } else if file::is_symlink_or_junction(&path.live) {
-                file::SavedLink::read(&path.live)?.write(&path.stored)
-            } else if path.live.is_file() {
-                system::files::copy_path(&path.live, &path.stored)
+        self.store(|file| {
+            let is_link = file::is_symlink_or_junction(&file.live);
+            // a socket or a pipe
+            if !is_link && !file.live.is_file() {
+                return Ok(());
+            }
+            remove_path(&file.stored)?;
+            if !matches!(file.form, StoredForm::Same) {
+                file.write_form(backup)
+            } else if is_link {
+                file::SavedLink::read(&file.live)?.write(&file.stored)
             } else {
-                // a socket or a pipe holds nothing to copy
-                Ok(())
+                system::files::copy_path(&file.live, &file.stored)
             }
         })
     }
 
-    fn store(&self, mut store_file: impl FnMut(&CapturedPath) -> Result<()>) -> Result<()> {
-        for dir in &self.dirs {
-            remove_path(&dir.stored)?;
-            file::create_dir_all(&dir.stored)?;
+    fn store(&self, mut store_file: impl FnMut(&CapturedFile) -> Result<()>) -> Result<()> {
+        for path in &self.stale {
+            remove_path(path)?;
         }
-        for path in &self.files {
-            remove_path(&path.stored)?;
-            store_file(path)?;
+        for (_, stored) in &self.dirs {
+            remove_path(stored)?;
+            file::create_dir_all(stored)?;
+        }
+        for file in &self.files {
+            store_file(file)?;
         }
         // last, so that a read-only directory can be filled first
-        for dir in self.dirs.iter().rev() {
-            std::fs::set_permissions(&dir.stored, std::fs::metadata(&dir.live)?.permissions())?;
+        for (live, stored) in self.dirs.iter().rev() {
+            std::fs::set_permissions(stored, std::fs::metadata(live)?.permissions())?;
         }
         Ok(())
     }
+}
+
+impl CapturedFile {
+    /// Write a form that is not the live path itself.
+    fn write_form(&self, backup: &Path) -> Result<()> {
+        match &self.form {
+            StoredForm::Same => Ok(()),
+            StoredForm::Link(path) => file::restore_symlink(
+                &system::files::relative_link_path(path, &self.stored),
+                &self.stored,
+            ),
+            // `join` keeps an absolute path as it is
+            StoredForm::Contents(path) => {
+                system::files::copy_path(&backup.join(path), &self.stored)
+            }
+        }
+    }
+}
+
+/// The outermost paths in the source `root` that the live directory no longer
+/// has: neither one of its `names`, nor `reached` by a link in it.
+fn stale_paths(
+    root: &Path,
+    names: &HashSet<PathBuf>,
+    reached: &[PathBuf],
+    excluded: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>> {
+    let mut stale = vec![];
+    let mut walk = WalkDir::new(root).min_depth(1).into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(root)?;
+        let kept = excluded(rel) || reached.iter().any(|path| rel.starts_with(path));
+        if !kept && (names.contains(rel) || reached.iter().any(|path| path.starts_with(rel))) {
+            continue;
+        }
+        if !kept {
+            stale.push(entry.path().to_path_buf());
+        }
+        if entry.file_type().is_dir() {
+            walk.skip_current_dir();
+        }
+    }
+    Ok(stale)
 }

@@ -89,6 +89,26 @@ assert_deployed "$APP/a.bak" "$TREE/a.bak" one
 assert_deployed "$APP/x.conf" "$TREE/x.conf" y
 assert_deployed "$APP/y.conf" "$TREE/y.conf" x
 
+# the same when the source file it led to is a symlink itself
+reset_group
+mkdir -p "$TREE" "$HOME/elsewhere"
+echo outside >"$HOME/elsewhere/real.conf"
+echo inside >"$TREE/real.conf"
+ln -s "$HOME/elsewhere/real.conf" "$TREE/out.conf"
+ln -s real.conf "$TREE/in.conf"
+assert_succeed "mise dot apply --yes"
+mv "$APP/out.conf" "$APP/out.bak"
+mv "$APP/in.conf" "$APP/in.bak"
+echo new-out >"$APP/out.conf"
+echo new-in >"$APP/in.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/out.conf" "$TREE/out.conf" new-out
+assert_deployed "$APP/in.conf" "$TREE/in.conf" new-in
+assert_deployed "$APP/out.bak" "$TREE/out.bak" outside
+assert_deployed "$APP/in.bak" "$TREE/in.bak" inside
+assert_deployed "$APP/real.conf" "$TREE/real.conf" inside
+assert "cat $HOME/elsewhere/real.conf" "outside"
+
 # --- a file and its directory in one command ---
 reset_group
 echo one >"$APP/a.conf"
@@ -151,7 +171,17 @@ assert_succeed "mise dot add --yes --group foo $APP"
 assert "readlink $APP/a.conf" "../../.dotfiles/foo/.config/app/a.conf"
 echo two >"$APP/b.conf"
 assert_succeed "mise dot add --yes --group foo $APP"
+# a renamed link still leads to its file, from the source too
+mkdir "$APP/sub"
+mv "$APP/b.conf" "$APP/sub/renamed.conf"
+ln -sfn ../../../.dotfiles/foo/.config/app/b.conf "$APP/sub/renamed.conf"
+ln -s a.conf "$APP/alias.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
 unset MISE_DOTFILES_RELATIVE_SYMLINKS
+assert "readlink $TREE/sub/renamed.conf" "../b.conf"
+assert "cat $APP/sub/renamed.conf" "two"
+assert "readlink $TREE/alias.conf" "a.conf"
+assert "cat $APP/alias.conf" "one"
 assert "readlink $APP/a.conf" "../../.dotfiles/foo/.config/app/a.conf"
 assert_deployed "$APP/a.conf" "$TREE/a.conf" one
 assert_deployed "$APP/b.conf" "$TREE/b.conf" two
@@ -193,6 +223,52 @@ assert "cat $TREE/a.conf" "one"
 assert "cat $TREE/b.conf" "two"
 assert "cat $APP/a.conf" "one"
 
+# a copy records what was deleted from it, and keeps what is excluded or linked
+cat <<EOF >"$HOME/.config/mise/config.toml"
+[dotfiles]
+"~/.config/app" = { mode = "copy", exclude = ["README.md"] }
+EOF
+mkdir "$TREE/gone.d"
+echo gone >"$TREE/gone.conf"
+echo gone >"$TREE/gone.d/x.conf"
+echo readme >"$TREE/README.md"
+rm "$APP/a.conf"
+ln -s "$TREE/a.conf" "$APP/a.conf"
+assert_succeed "mise dot add --yes $APP"
+assert_fail "test -e $TREE/gone.conf"
+assert_fail "test -e $TREE/gone.d"
+assert "cat $TREE/README.md" "readme"
+assert "cat $TREE/a.conf" "one"
+assert "cat $TREE/b.conf" "two"
+
+# one link for the whole directory takes a live file that was excluded along
+reset_group
+echo "" >mise.toml
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --mode symlink-each $APP"
+cat <<EOF >"$HOME/.config/mise/config.toml"
+[dotfiles]
+"~/.config/app" = { mode = "symlink", exclude = ["README.md"] }
+EOF
+echo mine >"$APP/README.md"
+assert_succeed "mise dot add --yes $APP"
+assert "readlink $APP" "$TREE"
+assert "cat $APP/README.md" "mine"
+assert "cat $APP/a.conf" "one"
+
+# --- a pipe has nothing to copy, so the source file stays ---
+TREE="$HOME/.dotfiles/foo/.config/app"
+reset_group
+echo one >"$APP/a.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+rm "$APP/a.conf"
+mkfifo "$APP/a.conf"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert "cat $TREE/a.conf" "one"
+assert_fail "mise dot add --yes --group foo $APP"
+assert_succeed "test -p $APP/a.conf"
+assert "cat $TREE/a.conf" "one"
+
 # --- a failed add puts both sides back ---
 if [ "$(id -u)" != 0 ]; then
   TREE="$HOME/.dotfiles/foo/.config/app"
@@ -205,6 +281,10 @@ if [ "$(id -u)" != 0 ]; then
   mv "$APP/moved.conf" "$APP/moved.bak"
   echo new >"$APP/moved.conf"
   echo two >"$APP/b.conf"
+  # apply links these before it fails
+  echo first >"$TREE/a-first.conf"
+  mkdir "$TREE/a-first.d"
+  echo first >"$TREE/a-first.d/x.conf"
   # apply cannot link this one
   echo blocked >"$TREE/ro/z.conf"
   chmod 500 "$APP/ro"
@@ -221,4 +301,7 @@ if [ "$(id -u)" != 0 ]; then
   assert "cat $APP/b.conf" "two"
   assert_fail "test -e $TREE/b.conf"
   assert_fail "test -e $TREE/moved.bak"
+  assert_fail "test -L $APP/a-first.conf"
+  assert_fail "test -e $APP/a-first.d"
+  assert "cat $TREE/a-first.conf" "first"
 fi

@@ -603,6 +603,13 @@ impl DotfilesAdd {
                             &item.target_raw,
                             [item.target.clone(), source.clone()],
                         )?;
+                        if item.mode == FileMode::SymlinkEach {
+                            // apply links the rest of the source too, and
+                            // keeps what it wrote when it fails
+                            for path in missing_targets(&item.managed_request(&config_path))? {
+                                target_backups.push((path, PathBackup::Missing));
+                            }
+                        }
                         if let Some(capture) = &dir_capture {
                             capture.move_live(&source_backup, &mut moved_targets)?;
                             if item.mode == FileMode::Symlink {
@@ -620,7 +627,7 @@ impl DotfilesAdd {
                             }
                         } else {
                             remove_path(&item.source)?;
-                            move_target(&item.target, &item.source, None, &mut moved_targets)?;
+                            move_target(&item.target, &item.source, &mut moved_targets)?;
                         }
                         journal::commit_changes(pending);
                         if dir_capture.as_ref().is_some_and(DirCapture::is_empty) {
@@ -799,20 +806,14 @@ impl DotfilesAdd {
 }
 
 /// Move a live path into the source, recording it in `moved` so that a failed
-/// add can put it back. With `contents`, the source gets a copy of that path
-/// instead, for a live link whose text would lead nowhere from there.
+/// add can put it back.
 pub(super) fn move_target(
     target: &std::path::Path,
     source: &std::path::Path,
-    contents: Option<&std::path::Path>,
     moved: &mut Vec<MovedTarget>,
 ) -> Result<()> {
     if let Some(parent) = source.parent() {
         file::create_dir_all(parent)?;
-    }
-    if let Some(contents) = contents {
-        moved.push(stage_target(target, source)?);
-        return system::files::copy_path(contents, source);
     }
     match file::try_rename(target, source) {
         Ok(()) => moved.push(MovedTarget {
@@ -846,7 +847,10 @@ pub(super) fn move_target(
 /// Take `target` out of its place, keeping the original on its own filesystem
 /// until the entire transaction succeeds. This makes rollback an atomic rename
 /// instead of another potentially failing recursive removal.
-fn stage_target(target: &std::path::Path, source: &std::path::Path) -> Result<MovedTarget> {
+pub(super) fn stage_target(
+    target: &std::path::Path,
+    source: &std::path::Path,
+) -> Result<MovedTarget> {
     let parent = target.parent().ok_or_else(|| {
         eyre::eyre!(
             "cannot stage target without a parent: {}",
@@ -862,6 +866,23 @@ fn stage_target(target: &std::path::Path, source: &std::path::Path) -> Result<Mo
         source: source.to_path_buf(),
         recovery: Some(recovery),
     })
+}
+
+/// The outermost paths that deploying the source directory of `req` creates.
+fn missing_targets(req: &FileRequest) -> Result<HashSet<PathBuf>> {
+    if !req.source.is_dir() {
+        return Ok(HashSet::new());
+    }
+    Ok(system::files::directory_source_files(req)?
+        .iter()
+        .filter_map(|(_, target)| {
+            target
+                .ancestors()
+                .take_while(|path| std::fs::symlink_metadata(path).is_err())
+                .last()
+                .map(|path| path.to_path_buf())
+        })
+        .collect())
 }
 
 /// Whether a live copy-mode file no longer matches its source.

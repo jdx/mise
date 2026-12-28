@@ -10562,7 +10562,7 @@ fn link_path(
 /// the link's directory is itself reached through a symlink). Otherwise the
 /// path runs between the canonical locations, and if even that cannot be
 /// worked out the link stays absolute.
-fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
+pub fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
     let Some(parent) = target.parent() else {
         return source.to_path_buf();
     };
