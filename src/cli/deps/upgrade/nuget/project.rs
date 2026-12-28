@@ -67,6 +67,8 @@ pub(super) struct Project {
     pub far_locks: Vec<PathBuf>,
     /// The lock files that are links, or that Git ignores.
     pub hidden_locks: Vec<PathBuf>,
+    /// The files that MSBuild imports and the search for files leaves out.
+    pub ignored: Vec<PathBuf>,
     pub locks: Vec<PathBuf>,
     /// Every project file, also those that are not UTF-8.
     pub projects: Vec<PathBuf>,
@@ -290,13 +292,15 @@ fn read(text: &str, path: &Path) -> Result<Read> {
             for sdk in sdks.text.split(';') {
                 if let Some((id, version)) = sdk.split_once('/') {
                     let at = start + id.len() + 1;
-                    let version = Wanted::read(Value {
+                    let wanted = Wanted::read(Value {
                         text: version.to_string(),
                         span: at..at + version.len(),
                     });
-                    if let Some(version) = version {
+                    if let Some(version) = wanted {
                         read.sdks.push(id.trim().to_string());
                         read.items.push((id.trim().to_string(), Some(version)));
+                    } else {
+                        read.parts.extend(properties_in(version));
                     }
                 }
                 start += sdk.len() + 1;
@@ -360,6 +364,7 @@ impl Project {
             sources: vec![],
             far_locks: vec![],
             hidden_locks: vec![],
+            ignored: vec![],
             locks: vec![],
             projects: vec![],
             excluded_far: vec![],
@@ -389,37 +394,8 @@ impl Project {
                 .iter()
                 .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
         };
-        // MSBuild looks for these above the project too.
-        for name in IMPORTED {
-            let mut above = root.ancestors().skip(1).map(|dir| dir.join(name));
-            let Some(path) = above.find(|path| path.is_file()) else {
-                continue;
-            };
-            let (text, _) = xml::decoded(std::fs::read(&path)?);
-            let read = read(&text, &path);
-            let read = read.wrap_err_with(|| format!("reading {}", path.display()))?;
-            for (name, value) in read.properties {
-                let known = properties.entry(name).or_default();
-                known.push((path.clone(), value));
-            }
-            // mise edits no version in this file.
-            let used = read
-                .items
-                .into_iter()
-                .filter_map(|(_, version)| match version {
-                    Some(Wanted::Property(name)) => Some(name),
-                    _ => None,
-                });
-            let used = used.chain(read.parts);
-            loose.extend(used.map(|name| (path.clone(), name)));
-            if read.far_lock {
-                project.far_locks.push(path.clone());
-            }
-            if read.own_sources {
-                project.sources.push(path);
-            }
-        }
-        for path in included(root, &[])? {
+        let paths = included(root, &[])?;
+        for path in paths.iter().cloned() {
             let name = path.file_name().and_then(|name| name.to_str());
             let name = name.unwrap_or_default().to_ascii_lowercase();
             let json = match name.as_str() {
@@ -516,6 +492,39 @@ impl Project {
                 project.files.insert(path, text);
             }
         }
+        // MSBuild looks for these above the project too, and reads them when Git
+        // ignores them. mise edits no version there.
+        let mut imports = vec![];
+        for name in IMPORTED {
+            let mut above = root.ancestors().skip(1).map(|dir| dir.join(name));
+            imports.extend(above.find(|path| path.is_file()));
+            let near = dirs.iter().flat_map(|dir| dir.ancestors());
+            let near: BTreeSet<_> = near.map(|dir| dir.join(name)).collect();
+            let missed = |path: &PathBuf| !paths.contains(path) && root.join(path).is_file();
+            project.ignored.extend(near.into_iter().filter(missed));
+        }
+        for path in imports.iter().chain(&project.ignored) {
+            let (text, _) = xml::decoded(std::fs::read(root.join(path))?);
+            let read = read(&text, path);
+            let read = read.wrap_err_with(|| format!("reading {}", path.display()))?;
+            for (name, value) in read.properties {
+                let known = properties.entry(name).or_default();
+                known.push((path.clone(), value));
+            }
+            let items = read.items.into_iter();
+            let used = items.filter_map(|(_, version)| match version {
+                Some(Wanted::Property(name)) => Some(name),
+                _ => None,
+            });
+            let used = used.chain(read.parts);
+            loose.extend(used.map(|name| (path.clone(), name)));
+            if read.far_lock {
+                project.far_locks.push(path.clone());
+            }
+            if read.own_sources {
+                project.sources.push(path.clone());
+            }
+        }
         // What a project defines is for itself alone. A shared file can be for
         // projects that define another value.
         let defined = |user: &Path, property: &str| {
@@ -576,24 +585,6 @@ impl Project {
                 }
             }
         }
-        // MSBuild reads these as well when Git ignores them.
-        let near = dirs.iter().flat_map(|dir| dir.ancestors());
-        for dir in near.collect::<BTreeSet<_>>() {
-            for path in IMPORTED.map(|name| dir.join(name)) {
-                if project.files.contains_key(&path) || !root.join(&path).is_file() {
-                    continue;
-                }
-                let (text, _) = xml::decoded(std::fs::read(root.join(&path))?);
-                let read = self::read(&text, &path);
-                let read = read.wrap_err_with(|| format!("reading {}", path.display()))?;
-                if read.own_sources && !project.sources.contains(&path) {
-                    project.sources.push(path.clone());
-                }
-                if read.far_lock && !project.far_locks.contains(&path) {
-                    project.far_locks.push(path);
-                }
-            }
-        }
         pins.retain(|pin| !excluded(&pin.path) && project.files.contains_key(&pin.path));
         project.pins = pins::merged(pins);
         project.dirs = dirs;
@@ -619,6 +610,7 @@ impl Project {
             let uses = |package: &String| {
                 self.dirs(package).contains(parent(path))
                     || self.sdks.contains(&package.to_ascii_lowercase())
+                        && self.touches(edited, path)
             };
             reaches(edited, path, &self.dirs) && packages.iter().any(uses)
         })
@@ -929,6 +921,11 @@ mod tests {
             r#"<PackageReference Include="B"><Version>$(V)<!-- x --></Version></PackageReference>"#
                 .to_string(),
         ];
+        let sdk = format!(
+            r#"<Project Sdk="A.Sdk/$(V)-rc"><PropertyGroup>{v}</PropertyGroup><ItemGroup>{}</ItemGroup></Project>"#,
+            item("A", "$(V)")
+        );
+        assert_eq!(found(&[("c.csproj", &sdk)]), []);
         for more in more {
             let c = project_with(v, &(item("A", "$(V)") + &more));
             assert_eq!(found(&[("c.csproj", &c)]), [], "{more}");
@@ -972,6 +969,10 @@ mod tests {
         std::fs::write(path, text).unwrap();
         let sources = Project::read(dir.path(), &[]).unwrap().sources;
         assert_eq!(sources, [PathBuf::from(IMPORTED[0])]);
+        // One that Git has and nobody can read is only a warning.
+        std::fs::remove_file(dir.path().join(".gitignore")).unwrap();
+        std::fs::write(dir.path().join(IMPORTED[0]), "<Project>").unwrap();
+        assert!(Project::read(dir.path(), &[]).unwrap().ignored.is_empty());
     }
 
     #[test]

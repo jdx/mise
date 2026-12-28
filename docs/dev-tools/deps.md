@@ -604,7 +604,8 @@ If an update changes what a `packages.lock.json` holds, mise runs
 `dotnet restore --force-evaluate` in a copy of the project and takes the new lock
 files from there. This needs the .NET SDK, evaluates the project's MSBuild files,
 and downloads packages. Of the files Git ignores, the copy has
-only `nuget.config` and the closest `global.json`. `--dry-run`
+only `nuget.config`, the closest `global.json`, and the `Directory.Build.props`,
+`Directory.Build.targets` and `Directory.Packages.props` that apply. `--dry-run`
 skips this step, so it does not check the packages that others need.
 
 mise updates no NuGet packages if `NuGetLockFilePath` puts a lock file in another

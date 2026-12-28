@@ -200,6 +200,12 @@ pub(super) fn refresh(
             std::fs::copy(file, dest)?;
         }
     }
+    for path in &project.ignored {
+        let dest = copied.join(path);
+        if !dest.exists() {
+            std::fs::copy(root.join(path), dest)?;
+        }
+    }
     // One above the project counts as well.
     let mut sdks = root.ancestors().map(|dir| dir.join("global.json"));
     let sdk = copied.join("global.json");
