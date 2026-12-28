@@ -177,8 +177,8 @@ impl Pom {
         pom.package = package(root, Some(&own_group));
         let version = text(root, "version").or_else(|| text(child(root, "parent")?, "version"));
         pom.version = version.map(str::to_string);
-        let version = text(root, "version").unwrap_or_default();
-        pom.parts.extend(properties_in(version));
+        let version = child(root, "version").map(xml::inner).unwrap_or_default();
+        pom.parts.extend(properties_in(&version));
         if let Some(node) = child(root, "parent") {
             let path = child(node, "relativePath").map(|path| path.text().unwrap_or_default());
             let path = path.unwrap_or("../pom.xml").trim();
@@ -251,11 +251,9 @@ impl Pom {
                 continue;
             }
             let group = (name == "plugin").then_some("org.apache.maven.plugins");
-            let version = child(node, "version").and_then(|version| xml::text(source, version));
-            let names = version
-                .iter()
-                .flat_map(|version| properties_in(&version.text));
-            let names: Vec<_> = names.collect();
+            let version = child(node, "version");
+            let names = version.map(|version| properties_in(&xml::inner(version)));
+            let version = version.and_then(|version| xml::text(source, version));
             match (package(node, group), version.and_then(wanted)) {
                 (Some(package), Some(version)) => pom.uses.push(Use {
                     kind,
@@ -263,7 +261,7 @@ impl Pom {
                     version,
                     inherited: name != "parent" && text(node, "inherited") != Some("false"),
                 }),
-                _ => pom.parts.extend(names),
+                _ => pom.parts.extend(names.into_iter().flatten()),
             }
         }
         let expanded = |url: &str| {

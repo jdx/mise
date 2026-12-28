@@ -186,6 +186,10 @@ impl Project {
                 && !own.contains(&(pin.path.clone(), pin.span.start))
         });
         project.pins = pins::merged(pins);
+        // Nothing is asked about what stays.
+        let spots = project.pins.iter();
+        let spots: BTreeSet<_> = spots.map(|pin| (&pin.path, pin.span.start)).collect();
+        used_by.retain(|(path, start, _), _| spots.contains(&(path, *start)));
         project.used = used_by;
         Ok(project)
     }
@@ -754,6 +758,7 @@ mod tests {
         // One can lead to another, and be for a package that is not known.
         assert_eq!(app(&uses("b", "${w}")), 0);
         assert_eq!(app(&uses("${g}", "${v}")), 0);
+        assert_eq!(app(&uses("b", "${v}<!-- x -->")), 0);
         let own = "<version>${v}</version><properties><v>1.0</v></properties>";
         let own = pom("app", &format!("{own}{}", dependency("a:x", "${v}")));
         assert_eq!(pins(&[("pom.xml", own)]), []);
