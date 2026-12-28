@@ -13,9 +13,8 @@ use mise_ui::multi_progress_report::print_above_progress;
 
 #[derive(Debug)]
 struct Logger {
-    level: Mutex<LevelFilter>,
-    term_level: Mutex<LevelFilter>,
-    file_level: LevelFilter,
+    /// `MISE_LOG_FILE_LEVEL`. Unset, the file follows the terminal's level.
+    file_level: Option<LevelFilter>,
     log_file: Option<Mutex<File>>,
 }
 
@@ -51,7 +50,7 @@ fn is_noisy_dep_target(target: &str) -> bool {
 
 impl log::Log for Logger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() <= *self.level.lock().unwrap()
+        metadata.level() <= self.max_level(env::term_log_level())
     }
 
     fn log(&self, record: &Record) {
@@ -65,8 +64,9 @@ impl log::Log for Logger {
             return;
         }
 
-        let term_level = *self.term_level.lock().unwrap();
-        let will_log_file = record.level() <= self.file_level && self.log_file.is_some();
+        let term_level = env::term_log_level();
+        let file_level = self.file_level(term_level);
+        let will_log_file = record.level() <= file_level;
         let will_log_term = record.level() <= term_level;
 
         if !will_log_file && !will_log_term {
@@ -84,7 +84,7 @@ impl log::Log for Logger {
 
         if will_log_file && let Some(log_file) = &self.log_file {
             let mut log_file = log_file.lock().unwrap();
-            let out = self.render(record, self.file_level, &args);
+            let out = self.render(record, file_level, &args);
             if !out.is_empty() {
                 let _ = writeln!(log_file, "{}", console::strip_ansi_codes(&out));
             }
@@ -103,11 +103,9 @@ impl log::Log for Logger {
 }
 
 impl Logger {
-    fn init(term_level: LevelFilter, file_level: LevelFilter) -> Self {
+    fn init(file_level: Option<LevelFilter>) -> Self {
         let mut logger = Logger {
-            level: Mutex::new(std::cmp::max(term_level, file_level)),
             file_level,
-            term_level: Mutex::new(term_level),
             log_file: None,
         };
 
@@ -122,6 +120,26 @@ impl Logger {
         }
 
         logger
+    }
+
+    /// The level the log file records, which is `Off` when no file is open.
+    fn file_level(&self, term_level: LevelFilter) -> LevelFilter {
+        match self.log_file {
+            Some(_) => self.file_level.unwrap_or(term_level),
+            None => LevelFilter::Off,
+        }
+    }
+
+    /// The most verbose level any output wants.
+    fn max_level(&self, term_level: LevelFilter) -> LevelFilter {
+        std::cmp::max(term_level, self.file_level(term_level))
+    }
+
+    /// Puts a terminal level in force. The `log` macros drop records above the global maximum
+    /// before the logger sees them, so that has to cover the log file as well.
+    fn set_term_level(&self, term_level: LevelFilter) {
+        env::set_term_log_level(term_level);
+        log::set_max_level(self.max_level(term_level));
     }
 
     fn render(&self, record: &Record, level: LevelFilter, args: &str) -> String {
@@ -198,9 +216,7 @@ pub fn init() {
             Err(_) => Settings::cli_log_level(),
         };
         if let Some(term_level) = term_level {
-            *logger.term_level.lock().unwrap() = term_level;
-            *logger.level.lock().unwrap() = std::cmp::max(term_level, logger.file_level);
-            log::set_max_level(term_level);
+            logger.set_term_level(term_level);
         }
     } else {
         // First init: nothing is in force yet, so the default is all there is. A logger at `info`
@@ -209,12 +225,11 @@ pub fn init() {
             Ok(settings) => settings.log_level(),
             Err(_) => Settings::cli_log_level().unwrap_or(LevelFilter::Info),
         };
-        let file_level = env::MISE_LOG_FILE_LEVEL.unwrap_or(term_level);
-        let logger = LOGGER.get_or_init(|| Logger::init(term_level, file_level));
+        let logger = LOGGER.get_or_init(|| Logger::init(*env::MISE_LOG_FILE_LEVEL));
         if let Err(err) = log::set_logger(logger) {
             safe_eprintln!("mise: could not initialize logger: {err}");
         }
-        log::set_max_level(term_level);
+        logger.set_term_level(term_level);
     }
     Settings::flush_pending_warnings();
 }

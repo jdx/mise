@@ -57,7 +57,7 @@ pub(super) struct TasksSet {
     target: TargetArgs,
 
     #[usage(flatten)]
-    fields: TaskFields,
+    pub(super) fields: TaskFields,
 }
 
 impl TasksSet {

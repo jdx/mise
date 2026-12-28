@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+
+# `mise install --monorepo` applies to each project the OS limit that its own
+# `[tool_alias]` gives a tool, also where the projects agree on the backend.
+
+# shellcheck source=e2e/fixtures/monorepo_kit.sh
+source "${TEST_ROOT}/fixtures/monorepo_kit.sh"
+
+if [[ "$(uname)" == Darwin ]]; then
+  other=windows
+  tool=systemctl-tui
+  backend=$(mise registry "$tool")
+else
+  other=macos
+  tool=apollo-ios
+  backend=$(mise registry "$tool")
+fi
+
+echo "=== a project lifts the limit of the root's alias ==="
+cat >mise.toml <<EOF
+monorepo_root = true
+
+[monorepo]
+config_roots = ["packages/*"]
+
+[tool_alias.kit]
+backend = "one:kit"
+os = "$other"
+EOF
+printf '[tools]\nkit = "1.0.0"\n\n[tool_alias.kit]\nos = ["linux", "macos"]\n' >packages/b/mise.toml
+for dir in . packages/a packages/b; do
+  reset_installs
+  assert_succeed "cd $dir && mise install --monorepo"
+  assert "cd packages/b && MISE_OFFLINE=1 mise x -- kit" "one 1.0.0"
+  assert_contains "cd $dir && mise install --monorepo 2>&1" "all tools are installed"
+done
+
+echo "=== limits that both allow this platform share one install ==="
+cp ../root.toml mise.toml
+printf '[tools]\nkit = "1.0.0"\n\n[tool_alias.kit]\nos = "unix"\n' >packages/a/mise.toml
+assert "mise install --monorepo --force --dry-run 2>&1 | grep -c 'kit@1.0.0'" "1"
+reset_installs
+assert_succeed "mise install --monorepo"
+assert_kits "one 1.0.0" "one 1.0.0"
+
+echo "=== an alias for the backend the registry uses lifts the registry's limit ==="
+printf '[tools]\n%s = "1.0.0"\n' "$tool" >packages/a/mise.toml
+printf '[tools]\n%s = "1.0.0"\n\n[tool_alias]\n%s = "%s"\n' "$tool" "$tool" "${backend%% *}" >packages/b/mise.toml
+assert_contains "mise install --monorepo --dry-run 2>&1" "$tool@1.0.0"
+rm packages/b/mise.toml
+assert_not_contains "mise install --monorepo --dry-run 2>&1" "$tool@1.0.0"

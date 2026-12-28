@@ -136,6 +136,19 @@ impl Commands {
 }
 
 impl Settings {
+    /// The key and value given on the command line.
+    pub(crate) fn stored_values(&self) -> Vec<(&str, &str)> {
+        let (key, value) = match &self.command {
+            Some(Commands::Add(cmd)) => (Some(&cmd.setting), &cmd.value),
+            Some(Commands::Set(cmd)) => (Some(&cmd.setting), &cmd.value),
+            Some(_) => return vec![],
+            None => (self.ls.setting.as_ref(), &self.value),
+        };
+        key.and_then(|key| super::stored_value(key, value.as_deref()))
+            .into_iter()
+            .collect()
+    }
+
     /// Whether this sets or unsets a setting whose bad value fails settings loading: a pypi
     /// alias conflict, or an unknown choice for a strict setting. Neither may prevent editing
     /// the file that contains it, so these run without loading settings.

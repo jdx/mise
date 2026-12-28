@@ -393,6 +393,15 @@ test-log = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }
+# A server with a wrong certificate, as in mise-tls.
+rcgen = { version = "0.14", default-features = false, features = [
+  "aws_lc_rs",
+  "pem",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+  "aws_lc_rs",
+  "std",
+] }
 
 [target.'cfg(windows)'.dev-dependencies]
 junction = "2"

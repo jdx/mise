@@ -13,6 +13,8 @@ use crate::args::ToolArg;
 use crate::cli::flake_args::{self, FlakeArgs, FlakeLayer};
 #[cfg(test)]
 use crate::cmd;
+#[cfg(all(windows, not(test)))]
+use crate::config::SettingsExt;
 use crate::config::{Config, Settings};
 use crate::deps::{DepsEngine, DepsOptions};
 use crate::env;
@@ -1405,6 +1407,7 @@ where
     let program = program.to_executable();
     // Reorder PATH for program resolution: mise-added paths first, then
     // original system paths (minus shims). See Unix version for full rationale.
+    let mut mise_dirs = vec![];
     let lookup_path = env.get(&*env::PATH_KEY).map(|path_val| {
         let normalize = |p: &std::path::Path| {
             crate::file::replace_path(p)
@@ -1451,35 +1454,39 @@ where
             })
             .cloned()
             .collect();
-        std::env::join_paths(
-            wrappers
-                .iter()
-                .chain(mise_added.iter())
-                .chain(original.iter()),
-        )
-        .unwrap()
+        mise_dirs = wrappers.into_iter().chain(mise_added).collect();
+        std::env::join_paths(mise_dirs.iter().chain(original.iter())).unwrap()
     });
     // Capture the requested program name before `which_in_all` consumes it, so
     // a resolution failure while dispatching a shim can name the tool.
     let program_name = program.to_string_lossy().into_owned();
     let is_shim_dispatch = env::MISE_SHIM_PATH.read().unwrap().is_some();
-    let resolved = match which::which_in_all(&program, lookup_path, cwd) {
-        Ok(mut candidates) => {
+    let find_in = |path: Option<&std::ffi::OsStr>| {
+        which::which_in_all(&program, path, &cwd).map(|mut candidates| {
             candidates.find(|candidate| !crate::file::is_active_mise_shim(candidate))
-        }
-        Err(which::Error::CannotFindBinaryPath) if is_shim_dispatch => {
-            scrub_env(scrub_on_failure);
-            return Err(crate::shims::err_shim_not_found(&program_name).await);
-        }
-        Err(which::Error::CannotFindBinaryPath) => {
-            // `err_cannot_find_binary_path` builds a toolset and can spawn processes
-            scrub_env(scrub_on_failure);
-            return Err(err_cannot_find_binary_path(&program_name).await);
-        }
-        Err(err) => {
-            scrub_env(scrub_on_failure);
-            return Err(err.into());
-        }
+        })
+    };
+    // Every shim but a symlink or hardlink asks for its tool by bare name, and a tool may provide
+    // it as a `.ps1`, which `PATHEXT` leaves out. Going directory by directory keeps a program
+    // later on `PATH` from running in its place. Only the directories mise adds are searched for
+    // scripts: in the user's own, a `.ps1` is no command outside PowerShell.
+    let in_mise_dirs = mise_dirs.into_iter().find_map(|dir| {
+        let path = std::env::join_paths([&dir]).ok()?;
+        find_in(Some(&path))
+            .ok()
+            .flatten()
+            .or_else(|| mise_util::shells::find_script(std::path::Path::new(&program), &dir))
+    });
+    let resolved = match in_mise_dirs {
+        Some(program) => Some(program),
+        None => match find_in(lookup_path.as_deref()) {
+            Ok(program) => program,
+            Err(which::Error::CannotFindBinaryPath) => None,
+            Err(err) => {
+                scrub_env(scrub_on_failure);
+                return Err(err.into());
+            }
+        },
     };
     // The program as the caller named it. It is never longer on a command line the caller
     // started mise with than it was there, which the resolved path below can be.
@@ -1494,6 +1501,7 @@ where
             return Err(crate::shims::err_shim_not_found(&program_name).await);
         }
         None => {
+            // `err_cannot_find_binary_path` builds a toolset and can spawn processes
             scrub_env(scrub_on_failure);
             return Err(err_cannot_find_binary_path(&program_name).await);
         }
@@ -1508,6 +1516,13 @@ where
     }
     // What came from mise's own command line is a lossy copy: the program gets the originals.
     let args = env::args_as_given(args.into_iter().map(Into::into).collect());
+    let (program, requested, args) = match script_command(&program, lookup_path.as_deref(), &cwd)? {
+        Some((interpreter, name, mut script_args)) => {
+            script_args.extend(args);
+            (interpreter, name, script_args)
+        }
+        None => (program, requested, args),
+    };
 
     // The child can run for as long as it likes, and mise is only waiting for it now.
     crate::http::release_invocation_downloads();
@@ -1610,6 +1625,52 @@ where
         Some(code) => Err(crate::request_exit(code)),
         None => Err(eyre!("command failed: terminated by signal")),
     }
+}
+
+/// How to start `script` when the OS cannot start it itself, as with a `.ps1` or `.vbs`: the
+/// interpreter's path, the name it was looked up by, and its arguments up to and including the
+/// script. `None` for a program the OS starts.
+///
+/// `powershell`, which is part of Windows, stands in for a `pwsh` that is not installed. With no
+/// interpreter at all this fails, as launching a bare name would leave the search to Windows,
+/// which looks in places this lookup does not.
+#[cfg(all(windows, not(test)))]
+fn script_command(
+    script: &std::path::Path,
+    lookup_path: Option<&std::ffi::OsStr>,
+    cwd: &std::path::Path,
+) -> Result<Option<(std::path::PathBuf, OsString, Vec<OsString>)>> {
+    let Some(mut shell) = mise_util::shells::shell_from_extension(script) else {
+        return Ok(None);
+    };
+    Settings::get().maybe_no_profile(&mut shell);
+    let args = shell
+        .split_off(1)
+        .into_iter()
+        .map(OsString::from)
+        .chain(std::iter::once(script.as_os_str().to_owned()))
+        .collect();
+    if shell[0] == "pwsh" {
+        shell.push("powershell".to_string());
+    }
+    let inherited_path = std::env::var_os(&*env::PATH_KEY);
+    let path = lookup_path.or(inherited_path.as_deref());
+    let find = |name: &str| {
+        which::which_in_all(name, path, cwd)
+            .ok()?
+            .find(|candidate| !crate::file::is_active_mise_shim(candidate))
+    };
+    let (interpreter, name) = shell
+        .iter()
+        .find_map(|name| Some((find(name)?, name)))
+        .ok_or_else(|| {
+            eyre!(
+                "cannot run {}: {} not found on PATH",
+                crate::file::display_path(script),
+                shell.join(" or ")
+            )
+        })?;
+    Ok(Some((interpreter, name.into(), args)))
 }
 
 #[cfg(all(windows, not(test)))]

@@ -190,7 +190,9 @@ platform.
 | `ParseLegacyFile`      | `hooks/parse_legacy_file.lua`      | no       | to read a version file listed in `legacyFilenames`                |
 
 A hook fails by raising an error with `error()`. mise stops and shows the
-message, except where a hook's section below says otherwise.
+message, except where a hook's section below says otherwise. Use
+[`error(message, 0)`](/plugin-lua-modules.html#errors) for a problem the user can
+fix: it leaves out the Lua stack trace.
 
 ### Available {#available-hook}
 
