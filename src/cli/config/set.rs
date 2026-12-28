@@ -160,6 +160,7 @@ impl ConfigSet {
         if !file.exists() && !may_create {
             bail!("config file not found: {}", display_path(&file));
         }
+        let _lock = crate::config::config_file::lock_for_edit(&file)?;
         let raw = match crate::file::read_config_to_string_if_exists(&file)? {
             Some(raw) => raw,
             None if may_create => String::new(),

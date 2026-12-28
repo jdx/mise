@@ -38,7 +38,7 @@ use mise_config::bootstrap::BootstrapTomlConfig;
 use mise_config::dotfiles::DotfilesTomlConfig;
 
 use super::min_version::MinVersionSpec;
-use super::{ensure_tool_request_count, is_path_version};
+use super::{ToolDeclaration, ensure_tool_request_count, is_path_version};
 
 mod deferred;
 mod deserialize;
@@ -435,6 +435,18 @@ impl ConfigFile for MiseToml {
             }
         }
         backends
+    }
+
+    fn tool_declaration(&self, ba: &BackendArg) -> Option<ToolDeclaration> {
+        let tools = self.tools.lock().unwrap();
+        let (name, list) = tools.get_key_value(ba)?;
+        let versions = list.0.iter();
+        Some(ToolDeclaration {
+            name_options: name.opts.clone(),
+            versions: versions
+                .map(|tool| (tool.request.clone(), tool.options.clone()))
+                .collect(),
+        })
     }
 
     fn tool_backends(&self) -> Vec<String> {
