@@ -409,8 +409,9 @@ fn machine_files() -> Result<Vec<PathBuf>> {
 
 /// The files of the user, the one that has the last say first. NuGet writes the
 /// first of them itself, with nuget.org in it.
-fn user_files() -> Result<Vec<PathBuf>> {
-    let home = &*crate::dirs::HOME;
+fn user_files(env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<PathBuf>> {
+    let home = env("DOTNET_CLI_HOME").filter(|home| !home.is_empty());
+    let home = home.map_or_else(|| crate::dirs::HOME.to_path_buf(), PathBuf::from);
     let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
     let (main, more) = match roaming.filter(|_| cfg!(windows)) {
         Some(roaming) => (roaming.join("NuGet"), roaming.join("NuGet/config")),
@@ -423,7 +424,7 @@ fn user_files() -> Result<Vec<PathBuf>> {
 
 /// The settings for the projects in `dir`, which is absolute.
 pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
-    let user = user_files()?;
+    let user = user_files(env)?;
     let mut merged = Merged::default();
     if user.first().is_none_or(|file| !file.is_file()) {
         merged.sources.push((
@@ -494,6 +495,14 @@ mod tests {
         };
         assert_eq!(sent("https"), 1);
         assert_eq!(sent("http"), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_home_of_dotnet_has_the_files_of_the_user() {
+        let env = |name: &str| (name == "DOTNET_CLI_HOME").then(|| "/dotnet".to_string());
+        let files = user_files(&env).unwrap();
+        assert_eq!(files, [PathBuf::from("/dotnet/.nuget/NuGet/NuGet.Config")]);
     }
 
     #[test]
