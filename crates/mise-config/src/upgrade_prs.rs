@@ -39,6 +39,9 @@ pub struct UpgradePrsConfig {
     /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
     #[serde(default)]
     pub automerge_breaking: bool,
+    /// comment the release notes of the new versions on each pull request, copied from the GitHub releases of the tools and packages it updates; set to false to leave them out
+    #[schemars(extend("default" = true))]
+    pub release_notes: Option<bool>,
     /// keep one issue in the repository that lists, for each group, its open pull requests, the releases waiting for minimum_release_age, the pull requests someone closed that are not opened again, and whether its last run failed; needs a token with write access to Issues
     #[serde(default)]
     pub dashboard: bool,
@@ -65,6 +68,11 @@ impl UpgradePrsConfig {
             .unwrap_or(DEFAULT_COMMIT_MESSAGE)
     }
 
+    /// Whether pull requests get a comment with release notes.
+    pub fn release_notes(&self) -> bool {
+        self.release_notes.unwrap_or(true)
+    }
+
     /// Whether `group`'s pull request merges once its required checks pass.
     pub fn automerge(&self, group: &UpgradePrGroup) -> bool {
         group.automerge.unwrap_or(self.automerge)
@@ -77,7 +85,7 @@ impl UpgradePrsConfig {
     }
 }
 
-/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, nix, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
+/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, git-submodule, nix, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
 // No deny_unknown_fields: the provider keys are the flattened map.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct UpgradePrGroup {
@@ -100,13 +108,13 @@ pub struct UpgradePrGroup {
     pub dir: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age
     pub minimum_release_age: Option<String>,
-    /// packages exempt from minimum_release_age: crates, GitHub Actions repositories or Docker images
+    /// packages exempt from minimum_release_age: crates, GitHub Actions repositories, Docker images or git submodules
     #[serde(default)]
     pub age_exclude: Vec<String>,
     /// project-relative files or directories the docker provider skips
     #[serde(default)]
     pub exclude_paths: Vec<String>,
-    /// GitHub Actions, Docker images and Nix flake inputs this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, or input); they do not go to a later group, and an excluded action is left alone by every group in the same directory
+    /// GitHub Actions, Docker images, git submodules and Nix flake inputs this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, submodule, or input); they do not go to a later group, and an excluded action is left alone by every group in the same directory
     #[serde(default)]
     pub exclude_packages: Vec<String>,
     /// globs of the source repository URLs this group's packages come from, such as "https://github.com/jdx/*"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`

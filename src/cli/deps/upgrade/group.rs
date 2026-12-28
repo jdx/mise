@@ -253,7 +253,9 @@ pub(in crate::cli) async fn source_urls(
     // The update itself refuses a manifest that is not its workspace's root,
     // whose metadata would describe another workspace.
     let update = lock.workspace_command(&env, &remove)?;
-    let mut cmd = std::process::Command::new(&update.program);
+    let mut cmd = tokio::process::Command::new(&update.program);
+    // A caller that stops waiting must not leave cargo running.
+    cmd.kill_on_drop(true);
     for key in &remove {
         cmd.env_remove(key);
     }
@@ -271,7 +273,9 @@ pub(in crate::cli) async fn source_urls(
             "--manifest-path",
         ])
         .arg(&lock.manifest)
+        .stdin(std::process::Stdio::null())
         .output()
+        .await
         .wrap_err("running cargo metadata")?;
     if !output.status.success() {
         bail!(
@@ -528,7 +532,7 @@ fn locked_gems(lockfile: &str) -> BTreeSet<String> {
 
 /// The environment a provider's own commands plan in: the project's tools and
 /// [env], without the token that publishes the pull request.
-pub(super) async fn planning_env() -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+pub(in crate::cli) async fn planning_env() -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
     let config = Config::get().await?;
     let ts = ToolsetBuilder::new().build(&config).await?;
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
@@ -838,7 +842,7 @@ impl Upgrades {
         self.locks.extend(other.locks);
         self.custom.extend(other.custom);
         for Planned { changes, edit } in other.planned {
-            let PlannedEdit::Files(files) = edit else {
+            let PlannedEdit::Files(files, gitlinks) = edit else {
                 self.planned.push(Planned { changes, edit });
                 continue;
             };
@@ -846,15 +850,18 @@ impl Upgrades {
                 .planned
                 .iter_mut()
                 .find_map(|planned| match &mut planned.edit {
-                    PlannedEdit::Files(existing) => Some((&mut planned.changes, existing)),
+                    PlannedEdit::Files(existing, links) => {
+                        Some((&mut planned.changes, existing, links))
+                    }
                     PlannedEdit::Bump(_) => None,
                 });
             match existing {
-                Some((existing_changes, existing)) => {
+                Some((existing_changes, existing, links)) => {
                     merge_files(existing, files)?;
+                    links.extend(gitlinks);
                     existing_changes.extend(changes);
                 }
-                None => self.planned.push(Planned::files(changes, files)),
+                None => self.planned.push(Planned::files(changes, files, gitlinks)),
             }
         }
         Ok(())

@@ -9,6 +9,7 @@ pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod inputs;
 pub(in crate::cli) mod planner;
+pub(in crate::cli) mod submodules;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -40,6 +41,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Compose files and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
+/// Select git-submodule explicitly to move submodules to newer commits of
+/// their branch, or from one version tag to the next.
 /// Select nix explicitly to update the inputs in flake.lock, without Nix.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
@@ -71,14 +74,14 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
-    /// Raise requirements, advance Docker tags or allow major GitHub Actions updates
+    /// Raise requirements, advance Docker tags or allow major GitHub Actions and submodule updates
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
     /// already accept the new release. Skips path, git and complex ranges.
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, Nix inputs, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, submodules, Nix inputs, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -86,7 +89,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Skip a named GitHub Action, Docker image or Nix flake input (repeatable)
+    /// Skip a named GitHub Action, Docker image, git submodule or Nix flake input (repeatable)
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
@@ -95,7 +98,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
+    /// Exempt a crate, GitHub Actions repository, Docker image or git submodule from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -114,13 +117,13 @@ pub(super) struct DepsUpgrade {
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, the workflows, Dockerfiles and Compose files docker and
-    /// github-actions edit, or flake.lock) to the `mise/deps-<provider>`
-    /// branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to
-    /// the `origin` remote, and opens or updates a pull request against the
-    /// current branch (`--pr-base`). A change to any other tracked file stops
-    /// the pull request, and new files it does not own are left out. The tools
-    /// it runs do not see GitHub token variables. The checkout is left as it
-    /// was.
+    /// github-actions edit, flake.lock, or the commits git-submodule records)
+    /// to the `mise/deps-<provider>` branch, or `mise/deps` without a provider
+    /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
+    /// a pull request against the current branch (`--pr-base`). A change to any
+    /// other tracked file stops the pull request, and new files it does not own
+    /// are left out. The tools it runs do not see GitHub token variables. The
+    /// checkout is left as it was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
     /// that changes nothing closes the pull request mise opened once every
@@ -235,6 +238,7 @@ impl DepsUpgrade {
             fixup_authors: vec![],
             published: Default::default(),
             automerge: false,
+            release_notes: None,
         };
         crate::cli::upgrade_pr::run(opts, async { Ok(()) })
             .await
@@ -884,8 +888,9 @@ enum PlannedEdit {
     /// New manifest requirements, then a lockfile refresh to match them.
     Bump(Box<(ProjectLock, bump::Plan)>),
     /// Whole files, keyed by absolute path, as (before, after). Unchanged
-    /// entries are inputs that must still read as they did when planned.
-    Files(BTreeMap<PathBuf, (String, String)>),
+    /// entries are inputs that must still read as they did when planned. With
+    /// them, the commits to record for submodules.
+    Files(BTreeMap<PathBuf, (String, String)>, submodules::Gitlinks),
 }
 
 impl Planned {
@@ -896,10 +901,23 @@ impl Planned {
         }
     }
 
-    fn files(changes: Vec<PlannedChange>, files: BTreeMap<PathBuf, (String, String)>) -> Self {
+    fn files(
+        changes: Vec<PlannedChange>,
+        files: BTreeMap<PathBuf, (String, String)>,
+        gitlinks: submodules::Gitlinks,
+    ) -> Self {
         Self {
             changes,
-            edit: PlannedEdit::Files(files),
+            edit: PlannedEdit::Files(files, gitlinks),
+        }
+    }
+
+    /// The commits this update records for submodules, by path from the root
+    /// of the repository.
+    pub(in crate::cli) fn gitlinks(&self) -> Option<&submodules::Gitlinks> {
+        match &self.edit {
+            PlannedEdit::Bump(_) => None,
+            PlannedEdit::Files(_, gitlinks) => Some(gitlinks),
         }
     }
 
@@ -907,7 +925,7 @@ impl Planned {
     pub(in crate::cli) fn edited(&self) -> Vec<&PathBuf> {
         let files = match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.files(),
-            PlannedEdit::Files(files) => files,
+            PlannedEdit::Files(files, _) => files,
         };
         files
             .iter()
@@ -920,7 +938,7 @@ impl Planned {
     pub(in crate::cli) fn inputs(&self) -> Vec<&PathBuf> {
         match &self.edit {
             PlannedEdit::Bump(_) => vec![],
-            PlannedEdit::Files(files) => files
+            PlannedEdit::Files(files, _) => files
                 .iter()
                 .filter(|(_, (before, after))| before == after)
                 .map(|(path, _)| path)
@@ -932,7 +950,7 @@ impl Planned {
     pub(in crate::cli) fn lock(&self) -> Option<&ProjectLock> {
         match &self.edit {
             PlannedEdit::Bump(bump) => Some(&bump.0),
-            PlannedEdit::Files(_) => None,
+            PlannedEdit::Files(..) => None,
         }
     }
 
@@ -942,8 +960,11 @@ impl Planned {
     ) -> Result<Option<(PathBuf, String)>> {
         match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.apply(&bump.0, pr).await,
-            PlannedEdit::Files(files) => {
+            PlannedEdit::Files(files, gitlinks) => {
                 bump::commit(files)?;
+                if let Some((root, _)) = pr {
+                    submodules::stage(root, gitlinks)?;
+                }
                 Ok(None)
             }
         }

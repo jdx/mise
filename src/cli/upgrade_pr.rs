@@ -37,6 +37,7 @@ mod closed;
 pub(super) mod dashboard;
 pub(super) mod links;
 pub(super) mod lock_changes;
+mod notes;
 
 impl PrOptions {
     /// Use the same repository-relative paths as git status, even when
@@ -103,6 +104,17 @@ impl PrOptions {
         let locks = &files.locks;
         files.manifests.retain(|path| !locks.contains(path));
         Ok(files)
+    }
+
+    /// The commits the update records for submodules, by path from the root of
+    /// the repository.
+    fn gitlinks(&self) -> deps_upgrade::submodules::Gitlinks {
+        let planned = self.upgrades.planned.iter();
+        let links = planned.filter_map(|planned| planned.gitlinks());
+        links
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     /// Whether the description gets a rebase box: `mise upgrade --pr` runs,
@@ -206,6 +218,9 @@ pub(super) struct PrOptions {
     pub published: std::rc::Rc<std::cell::Cell<bool>>,
     /// Turn on GitHub auto-merge for the pull request once it is published.
     pub automerge: bool,
+    /// Whether to comment the release notes on the pull request. None goes by
+    /// the project's `[upgrade_prs]`.
+    pub release_notes: Option<bool>,
 }
 
 /// One tool whose resolved versions the upgrade changed.
@@ -595,7 +610,10 @@ where
     } else {
         git.config_files()?
     };
+    let gitlinks = opts.gitlinks();
     let start = Start {
+        checkouts: deps_upgrade::submodules::Checkouts::read(&git.root, &gitlinks)?,
+        gitlinks,
         git_configs: SavedFiles::read(git_configs, [])?,
         head,
         // Config, lockfiles and sidecars outside the commit, such as a parent
@@ -618,13 +636,14 @@ where
     let left_alone = std::cell::Cell::new(false);
     let turned_down = std::cell::Cell::new(None);
     let named = std::cell::RefCell::new(vec![]);
+    let notes = std::cell::RefCell::new(None);
     let result = publish(
         &opts,
         &git,
         &repo,
         &target,
         &start,
-        (&left_alone, &turned_down, &named),
+        (&left_alone, &turned_down, &named, &notes),
         run,
     )
     .await;
@@ -646,6 +665,11 @@ where
         .into_iter()
         .rev()
         .filter(|_| restore_git)
+        // `start.checkouts` puts back the ones the update moved.
+        .filter(|(root, _)| {
+            let path = root.strip_prefix(&git.root);
+            !path.is_ok_and(|path| start.gitlinks.contains_key(path))
+        })
         .map(|(root, head)| {
             if !root.join(".git").exists() || canonical(&root) != root {
                 bail!("submodule checkout changed: {}", root.display());
@@ -661,14 +685,22 @@ where
     let failures = failures
         .into_iter()
         .chain(restore_git.then(|| git.restore(&status_before)))
+        // Its index has the submodules' commits from before again.
+        .chain(restore_git.then(|| start.checkouts.restore()))
         .chain(head_result.is_ok().then(|| start.saved.restore()))
         .chain(head_result.is_ok().then(|| start.untracked.restore()))
         .chain([config_result, head_result])
         .filter_map(Result::err)
         .map(|err| format!("{err:#}"))
+        .chain(start.checkouts.left_moved().filter(|_| !restore_git))
         .collect_vec();
     if let Ok(Some(pr)) = &result {
         miseprintln!("{}", pr.html_url);
+        // Only now, so that a run stopped while it waits for others leaves the
+        // checkout as it was.
+        if let Some(pending) = notes.take() {
+            Box::pin(notes::publish(&repo, pr, &git.root, pending)).await;
+        }
     }
     if !failures.is_empty() {
         let restoring = format!(
@@ -913,6 +945,11 @@ struct Start {
     /// The lockfiles' sidecar directories before the upgrade.
     sidecar_dirs: Vec<PathBuf>,
     untracked: UntrackedFiles,
+    /// The submodules the update moves.
+    gitlinks: deps_upgrade::submodules::Gitlinks,
+    /// Their checkouts, which a verification task gets as the pull request
+    /// has them.
+    checkouts: deps_upgrade::submodules::Checkouts,
 }
 
 impl Start {
@@ -1045,6 +1082,16 @@ fn file_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     }
 }
 
+/// What [`publish`] finds besides the pull request: whether it left the branch
+/// alone, the closed pull request that turned the update down, the updates it
+/// published, and the release notes left to look up.
+type Found<'a> = (
+    &'a std::cell::Cell<bool>,
+    &'a std::cell::Cell<Option<u64>>,
+    &'a std::cell::RefCell<Vec<String>>,
+    &'a std::cell::RefCell<Option<notes::Pending>>,
+);
+
 /// Runs the upgrade, commits what it changed, and opens or updates the pull
 /// request. Returns no pull request when the upgrade changed nothing.
 async fn publish<F>(
@@ -1053,11 +1100,7 @@ async fn publish<F>(
     repo: &GithubRepo,
     target: &Target,
     start: &Start,
-    (left_alone, turned_down, named): (
-        &std::cell::Cell<bool>,
-        &std::cell::Cell<Option<u64>>,
-        &std::cell::RefCell<Vec<String>>,
-    ),
+    (left_alone, turned_down, named, notes): Found<'_>,
     run: F,
 ) -> Result<Option<PullRequest>>
 where
@@ -1206,6 +1249,9 @@ where
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
         verified_cargo = update?;
+        if opts.verify.is_some() {
+            start.checkouts.update_to_verify()?;
+        }
         if !created.is_empty() {
             bail!(
                 "dependency resolution created {}, so no pull request was opened",
@@ -1263,10 +1309,16 @@ where
         Ok(git
             .changed_paths()?
             .into_keys()
-            .filter(|path| candidates.contains(&git.root.join(path)))
+            .filter(|path| {
+                start.gitlinks.contains_key(path) || candidates.contains(&git.root.join(path))
+            })
             // Without a tool upgrade, a new config or lockfile the update
             // created is not one of its files and stays out.
-            .filter(|path| opts.tools || start.project.locks.contains(path))
+            .filter(|path| {
+                opts.tools
+                    || start.project.locks.contains(path)
+                    || start.gitlinks.contains_key(path)
+            })
             .collect())
     };
     // Without a tool upgrade, nothing but the update's own files belongs in
@@ -1283,7 +1335,7 @@ where
             .filter(|(_, untracked)| !untracked)
             .map(|(path, _)| path);
         for file in changed {
-            if !start.project.locks.contains(&file) {
+            if !start.project.locks.contains(&file) && !start.gitlinks.contains_key(&file) {
                 bail!(
                     "{} changed {when}, so no pull request was opened",
                     file.display()
@@ -1439,6 +1491,9 @@ where
         );
         return Ok(None);
     }
+    let release_notes = opts
+        .release_notes
+        .unwrap_or_else(|| super::upgrade_groups::release_notes(&config));
     let mut tools = tool_changes(before, &after);
     for change in &mut tools {
         change.release_urls = release_urls(&config, &after, change).await;
@@ -1544,7 +1599,7 @@ where
     git.check_head(&start.head)?;
     let commit = git.commit_paths(
         &start.head.commit,
-        &files,
+        (&files, &start.gitlinks),
         &message,
         &target.branch,
         !opts.upgrades.is_empty() && opts.verify.is_some(),
@@ -1642,6 +1697,10 @@ where
             );
         }
         check_owned("during verification")?;
+        start
+            .checkouts
+            .check_verified()
+            .wrap_err("no pull request was opened")?;
         let now = changed_files()?;
         let rewritten = now
             .iter()
@@ -1813,6 +1872,23 @@ where
     }
     if opts.automerge {
         auto_merge(repo, &pull, &commit).await;
+    }
+    if release_notes && pull.is_mise() {
+        let direct = opts
+            .upgrades
+            .locks
+            .iter()
+            .chain(opts.upgrades.planned.iter().filter_map(|p| p.lock()))
+            .filter_map(|lock| lock.dependency_names().ok())
+            .flatten()
+            .collect();
+        let updates = notes::Updates {
+            tools,
+            changes,
+            lock_changes,
+            direct,
+        };
+        notes.replace(Some(Box::pin(notes::prepare(repo, commit, updates)).await));
     }
     Ok(Some(pull))
 }
@@ -2665,10 +2741,12 @@ impl Comment {
     }
 }
 
+/// The comments on a pull request that hold something mise writes, such as a
+/// rebase box.
 #[derive(Default)]
-struct RebaseComments {
-    /// The boxes the pull request's author commented. Runs that overlapped
-    /// may each have commented one.
+struct MiseComments {
+    /// The ones by the pull request's author. Runs that overlapped may each
+    /// have commented one.
     own: Vec<Comment>,
     /// Whether someone else the repository let in commented one.
     other: bool,
@@ -2705,6 +2783,16 @@ impl PullRequest {
             .as_deref()
             .is_some_and(|b| b.contains(BODY_MARKER))
     }
+}
+
+/// The releases among GraphQL's `nodes` that are published.
+fn published(nodes: impl IntoIterator<Item = serde_json::Value>) -> Vec<notes::Release> {
+    nodes
+        .into_iter()
+        .filter_map(|release| serde_json::from_value::<notes::Release>(release).ok())
+        .filter(|release| !release.is_draft && release.published_at.is_some())
+        .unique_by(|release| release.tag_name.clone())
+        .collect()
 }
 
 /// A commit as GitHub lists it for a pull request.
@@ -3474,8 +3562,19 @@ impl GithubRepo {
     /// The comments of pull request `number` that hold a rebase box. Only one
     /// by `author`, who opened the pull request, counts: anyone can comment,
     /// and only they and those with write access can tick theirs.
-    async fn rebase_comment(&self, number: u64, author: Option<&User>) -> Result<RebaseComments> {
-        let mut found = RebaseComments::default();
+    async fn rebase_comment(&self, number: u64, author: Option<&User>) -> Result<MiseComments> {
+        self.comments_with(number, author, has_rebase_box).await
+    }
+
+    /// The comments of pull request `number` whose text `wanted` accepts,
+    /// told apart by whether `author` wrote them.
+    async fn comments_with(
+        &self,
+        number: u64,
+        author: Option<&User>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<MiseComments> {
+        let mut found = MiseComments::default();
         for page in 1.. {
             let mut url = self.url(&format!("issues/{number}/comments"))?;
             url.query_pairs_mut()
@@ -3484,7 +3583,7 @@ impl GithubRepo {
             let comments: Vec<Comment> = self.request(Method::GET, url, None).await?;
             let last = comments.len() < 100;
             for comment in comments {
-                if !comment.body.as_deref().is_some_and(has_rebase_box) {
+                if !comment.body.as_deref().is_some_and(&wanted) {
                     continue;
                 }
                 if author.is_some() && comment.user.as_ref() == author {
@@ -3552,6 +3651,104 @@ impl GithubRepo {
                 pull.number
             );
         }
+    }
+
+    /// Writes the comment on `pull` that holds the release notes, or edits it.
+    /// `body` makes its text from the one it has. Without notes (`empty`) only
+    /// a comment that is there already changes.
+    async fn put_notes(
+        &self,
+        pull: &PullRequest,
+        body: impl Fn(&str) -> String,
+        empty: bool,
+    ) -> Result<()> {
+        let found = self
+            .comments_with(pull.number, pull.user.as_ref(), |body| {
+                body.starts_with(notes::MARKER)
+            })
+            .await?;
+        if let Some(comment) = found.own.first() {
+            let now = comment.body.as_deref().unwrap_or_default();
+            let body = body(now);
+            // GitHub can send a comment back without its last line break.
+            return match now.replace("\r\n", "\n").trim_end() == body.trim_end() {
+                true => Ok(()),
+                false => self.edit_comment(comment.id, &body).await,
+            };
+        }
+        // As with the rebase box, a token that is not the author's would add
+        // another comment on each run.
+        if empty || (found.other && !self.comments_as(pull.user.as_ref()).await?) {
+            return Ok(());
+        }
+        self.comment(pull.number, &body("")).await
+    }
+
+    /// The commit pull request `number` is at.
+    async fn head(&self, number: u64) -> Result<String> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: serde_json::Value = self.request(Method::GET, url, None).await?;
+        let sha = pull["head"]["sha"].as_str();
+        Ok(sha
+            .ok_or_else(|| eyre!("GitHub did not say what commit it is at"))?
+            .to_string())
+    }
+
+    /// The latest 100 published releases of this repository, and whether there
+    /// may be more.
+    async fn releases(&self) -> Result<(Vec<notes::Release>, bool)> {
+        const LATEST: usize = 100;
+        let fields = format!(
+            "releases(first: {LATEST}, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ ...notes }} }}"
+        );
+        let mut found = self.query_releases("", &fields, json!({})).await?;
+        let nodes = match found["releases"]["nodes"].take() {
+            serde_json::Value::Array(nodes) => nodes,
+            _ => vec![],
+        };
+        let more = nodes.len() == LATEST;
+        Ok((published(nodes), more))
+    }
+
+    /// The published releases of this repository with one of `tags`.
+    async fn tagged_releases(&self, tags: &[String]) -> Result<Vec<notes::Release>> {
+        let mut variables = json!({});
+        let (mut parameters, mut fields) = (String::new(), String::new());
+        for (i, tag) in tags.iter().enumerate() {
+            variables[format!("t{i}")] = tag.as_str().into();
+            let _ = write!(parameters, ", $t{i}: String!");
+            let _ = write!(fields, "t{i}: release(tagName: $t{i}) {{ ...notes }} ");
+        }
+        let mut found = self.query_releases(&parameters, &fields, variables).await?;
+        let nodes = (0..tags.len()).map(|i| found[format!("t{i}")].take());
+        Ok(published(nodes))
+    }
+
+    /// Asks for `fields` of this repository, in one GraphQL request: that has a
+    /// rate limit apart from REST's, which updating needs. Null for a
+    /// repository that is not public: whoever can read the pull request may not
+    /// be allowed to read its releases.
+    async fn query_releases(
+        &self,
+        parameters: &str,
+        fields: &str,
+        mut variables: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        variables["owner"] = self.owner.as_str().into();
+        variables["name"] = self.name.as_str().into();
+        let query = format!(
+            "query($owner: String!, $name: String!{parameters}) {{ repository(owner: $owner, name: $name) {{ visibility {fields} }} }} fragment notes on Release {{ tagName isDraft isPrerelease publishedAt url description }}"
+        );
+        let mut data = self.graphql(&query, variables).await?;
+        let repository = data["repository"].take();
+        if repository["visibility"] != "PUBLIC" {
+            debug!(
+                "{}/{} is not public, so its release notes are left out",
+                self.owner, self.name
+            );
+            return Ok(serde_json::Value::Null);
+        }
+        Ok(repository)
     }
 
     /// Whether this run's token comments as `user`. A token of GitHub Actions
@@ -3927,12 +4124,13 @@ impl GitRepo {
         Ok(paths)
     }
 
-    /// Commits `files` as they are in the working tree on top of HEAD, without
+    /// Commits `files` as they are in the working tree, and the submodules
+    /// among them at the commits `gitlinks` has, on top of HEAD, without
     /// moving HEAD, touching the index or running hooks, and returns the commit.
     fn commit_paths(
         &self,
         head: &str,
-        files: &[PathBuf],
+        (files, gitlinks): (&[PathBuf], &deps_upgrade::submodules::Gitlinks),
         message: &str,
         branch: &str,
         verify_tree: bool,
@@ -3947,9 +4145,18 @@ impl GitRepo {
         self.read(with_index(&["read-tree", head]), None)?;
         // The paths are file names, not patterns: `[` or `*` in one must not
         // stage another file.
-        let mut add = with_index(&["--literal-pathspecs", "add", "--all", "--"]);
-        add.args(files);
-        self.read(add, None)?;
+        let (links, files): (Vec<_>, Vec<_>) =
+            files.iter().partition(|file| gitlinks.contains_key(*file));
+        if !files.is_empty() {
+            let mut add = with_index(&["--literal-pathspecs", "add", "--all", "--"]);
+            add.args(files);
+            self.read(add, None)?;
+        }
+        if !links.is_empty() {
+            // Not from the working tree, where they may not be checked out.
+            let links = links.iter().map(|path| (*path, &gitlinks[*path].1));
+            deps_upgrade::submodules::set_index(&mut with_index(&[]), links)?;
+        }
         if verify_tree {
             // Compare against the private index, populated from the original
             // tree plus only the PR paths. The checkout index may suppress
