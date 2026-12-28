@@ -143,11 +143,12 @@ answers 503
 works
 # A network that drops the packets, or on macOS a proxy that never answers.
 HTTPS_PROXY="http://127.0.0.1:$(cat ../proxy/silent-port)"
-# macOS has no timeout command.
-start=${EPOCHREALTIME/./}
+# macOS has no timeout command, and its Bash 3.2 no clock below a second.
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }
+start=$(now_ms)
 MISE_HTTP_TIMEOUT=1s assert "perl -e 'alarm shift; exec @ARGV' 20 mise nix build 2>../said" "$built"
 # It waited for the second, and was not refused at once.
-((${EPOCHREALTIME/./} - start >= 1000000)) || fail "it did not wait"
+(($(now_ms) - start >= 1000)) || fail "it did not wait"
 [[ $(<../said) == *": operation timed out"* || $(<../said) == *": deadline has elapsed"* ]] ||
   fail "it was no timeout: $(<../said)"
 # The cache still doesn't have it: nothing to say.
