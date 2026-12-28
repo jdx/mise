@@ -18,7 +18,8 @@ use crate::env::PATH_KEY;
 use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvDiffPatches, EnvMap};
 use crate::hash::hash_to_str;
 use crate::shell::{Shell, ShellType, get_shell};
-use crate::{dirs, env, tool_update};
+use crate::toolset::env_cache::made_at;
+use crate::{env, tool_update};
 use eyre::Result;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -52,6 +53,15 @@ struct Inherited {
 }
 
 static INHERITED: OnceLock<Inherited> = OnceLock::new();
+
+/// The directory the process started in, before `--cd` or a setting moves it.
+static STARTED_IN: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn record_start_dir() {
+    if let Ok(cwd) = std::env::current_dir() {
+        let _ = STARTED_IN.set(cwd);
+    }
+}
 
 /// Set once the command line is parsed and is a `hook-env` that sets up aliases and hooks too.
 static WHOLE_SHELL: AtomicBool = AtomicBool::new(false);
@@ -239,7 +249,7 @@ impl Request {
 }
 
 /// Says that this run is a `hook-env` without `--env-only`.
-pub fn set_up_whole_shell() {
+pub(super) fn set_up_whole_shell() {
     WHOLE_SHELL.store(true, Ordering::Relaxed);
 }
 
@@ -276,8 +286,9 @@ fn env_fingerprints(vars: impl Iterator<Item = (String, String)>) -> (String, St
     )
 }
 
+/// The file in `dir` for a shell in `cwd`, which a relative `dir` is relative to.
 fn entry_path(dir: &Path, cwd: &Path, shell: &str) -> PathBuf {
-    dir.join(hash_to_str(&(cwd, shell)))
+    cwd.join(dir).join(hash_to_str(&(cwd, shell)))
 }
 
 /// Answers `hook-env --env-only --session-dir` with what it printed last time, when nothing
@@ -297,7 +308,7 @@ pub fn try_replay(args: &[String]) -> bool {
         return false;
     };
     let shell_name = shell.to_string();
-    let Some(cwd) = dirs::CWD.clone() else {
+    let Some(cwd) = STARTED_IN.get().cloned() else {
         return false;
     };
     let inherited = INHERITED.get_or_init(|| {
@@ -351,6 +362,9 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
         return;
     };
     let shell = shell.to_string();
+    // Before the check for a recent change, so that one after this is not taken for the file the
+    // output was made from.
+    let files = session.file_signatures();
     if let Some(reason) = not_replayable(inherited, &session) {
         return discard(dir, &shell, reason);
     }
@@ -369,9 +383,9 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
         env: inherited.env.clone(),
         volatile: names_volatile_env(&session).then(|| inherited.volatile.clone()),
         configs: inherited.configs.clone(),
-        expires: super::mtime_to_millis(inherited.at)
+        expires: super::mtime_to_millis(made_at(inherited.at))
             .saturating_add(Settings::get().env_cache_ttl().as_millis()),
-        files: session.file_signatures(),
+        files,
         session,
         patches,
     };
@@ -385,13 +399,13 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
 /// value that has been marked `redact = true` since.
 pub fn discard(dir: &Path, shell: &str, reason: &str) {
     debug!("hook-env: not keeping the environment: {reason}");
-    if let Some(inherited) = INHERITED.get() {
-        let _ = std::fs::remove_file(entry_path(dir, &inherited.cwd, shell));
+    if let Some(cwd) = STARTED_IN.get() {
+        let _ = std::fs::remove_file(entry_path(dir, cwd, shell));
     }
 }
 
-/// Whether a file the session was built from mentions one of [`VOLATILE_ENV`], or cannot be
-/// searched for one. A template that dumps the whole environment, or a program that reads a
+/// Whether a file the session was built from mentions one of [`VOLATILE_ENV`], can build a
+/// variable's name in a template, or cannot be searched for one. A template that dumps the whole environment, or a program that reads a
 /// variable unasked, is not noticed.
 fn names_volatile_env(session: &HookEnvSession) -> bool {
     session
@@ -409,7 +423,10 @@ fn may_name_volatile_env(path: &Path) -> bool {
         return true;
     };
     let content = String::from_utf8_lossy(&content);
-    VOLATILE_ENV.iter().any(|key| content.contains(key))
+    VOLATILE_ENV
+        .iter()
+        .chain(&["get_env", "env["])
+        .any(|name| content.contains(name))
 }
 
 /// Why a later run would not print what this one did, although the session looks the same.
@@ -559,6 +576,10 @@ mod tests {
         for (content, expected) in [
             ("[env]\nA = '1'".to_string(), false),
             ("[env]\nA = '{{ env.TRACEPARENT }}'".to_string(), true),
+            (
+                "[env]\nA = \"{{ get_env(name='TRACE' ~ 'PARENT') }}\"".to_string(),
+                true,
+            ),
             ("#".repeat(1024 * 1024 + 1), true),
         ] {
             std::fs::write(&path, content).unwrap();

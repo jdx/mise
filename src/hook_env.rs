@@ -414,6 +414,15 @@ fn shell_setup_pending() -> bool {
     PREV_SESSION.env_only && !replay::env_only_requested()
 }
 
+/// Starts a `hook-env` that sets up aliases and hooks too, with what `--env-only` runs before it
+/// left to do.
+pub fn start_whole_shell_run() {
+    replay::set_up_whole_shell();
+    for file in &PREV_SESSION.pending_files {
+        watch_files::add_modified_file(file.clone());
+    }
+}
+
 /// The configs the shell was last set up for, which this run compares its own with to find the
 /// hooks to run.
 pub(crate) fn previous_configs() -> &'static IndexSet<PathBuf> {
@@ -567,6 +576,10 @@ pub struct HookEnvSession {
     /// With `env_only`, the configs of that run, whose hooks the shell ran.
     #[serde(default, with = "session_paths")]
     entered_configs: IndexSet<PathBuf>,
+    /// With `env_only`, the files that changed since that run, whose `[[watch_files]]` tasks the
+    /// next normal run has to run.
+    #[serde(default, with = "session_paths")]
+    pending_files: BTreeSet<PathBuf>,
     /// Whether the full run that wrote this session found `hook_env.chpwd_only`
     /// off and `hook_env.cache_ttl` unset, which lets the fast path skip
     /// loading settings. False in sessions from older mise versions.
@@ -617,6 +630,9 @@ impl HookEnvSession {
         };
         self.entered.clone_from(dir);
         self.entered_configs.clone_from(configs);
+        self.pending_files = watch_files::modified_files();
+        self.pending_files
+            .extend(PREV_SESSION.pending_files.iter().cloned());
     }
 
     /// When the newest of the session's files last changed, in milliseconds since the epoch.
@@ -1134,6 +1150,7 @@ pub async fn build_session(
         env_only: false,
         entered: None,
         entered_configs: IndexSet::new(),
+        pending_files: BTreeSet::new(),
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
     })
 }

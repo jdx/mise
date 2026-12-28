@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+
+# `hook-env --env-only` sets up tools and [env] alone. What it leaves out, a normal
+# `hook-env` in the same shell still has to do.
+mkdir project
+cat >project/mise.toml <<'EOT'
+env.PROBE = "one"
+shell_alias.probe_alias = "echo alias"
+EOT
+
+# A shell that had only tools and [env] set up still gets its aliases from a normal run.
+both='eval "$(mise hook-env -s bash --env-only)"; eval "$(mise hook-env -s bash)"; alias probe_alias; mise hook-env -s bash | wc -c | tr -d " "'
+assert "cd project && bash -c '$both'" "alias probe_alias='echo alias'
+0"
+
+# The same goes for a shell that had them set up for another project.
+mkdir other
+echo 'shell_alias.other_alias = "echo other"' >other/mise.toml
+both='eval "$(mise hook-env -s bash)"; cd ../other; eval "$(mise hook-env -s bash --env-only)"; eval "$(mise hook-env -s bash)"; alias; mise hook-env -s bash | wc -c | tr -d " "'
+assert "cd project && bash -c '$both'" "alias other_alias='echo other'
+0"
+
+# Hooks run for the change since the last normal run, which env-only runs are not.
+mkdir left entered
+echo "hooks.leave = 'echo left >>../events'" >left/mise.toml
+echo "hooks.enter = 'echo entered >>../events'" >entered/mise.toml
+cat >hooks.sh <<'EOT'
+eval "$(mise hook-env -s bash)"
+eval "$(mise hook-env -s bash --env-only)"
+cd ../entered
+eval "$(mise hook-env -s bash --env-only)"
+eval "$(mise hook-env -s bash)"
+eval "$(mise hook-env -s bash)"
+EOT
+assert "cd left && bash ../hooks.sh"
+assert "cat events" "left
+entered"
+# The same goes for a config that is added without leaving the directory.
+cat >added.sh <<'EOT'
+eval "$(mise hook-env -s bash)"
+echo "hooks.enter = 'echo added >>../events'" >mise.toml
+eval "$(mise hook-env -s bash --env-only)"
+eval "$(mise hook-env -s bash)"
+EOT
+mkdir added
+assert "cd added && bash ../added.sh"
+assert "tail -n1 events" "added"
+
+# A global option before the command changes nothing.
+rm events
+sed -i.bak 's/mise hook-env -s bash)/mise --quiet hook-env -s bash)/' hooks.sh
+assert "cd left && bash ../hooks.sh"
+assert "cat events" "left
+entered"
+
+# A file that changed before an env-only run still gets its task from the next normal run.
+mkdir watched
+cat >watched/mise.toml <<'EOT'
+[[watch_files]]
+patterns = ["input"]
+run = "echo watched >>../events"
+EOT
+touch watched/input
+cat >watched.sh <<'EOT'
+eval "$(mise hook-env -s bash)"
+sleep 1.1
+echo changed >input
+eval "$(mise hook-env -s bash --env-only)"
+eval "$(mise hook-env -s bash)"
+eval "$(mise hook-env -s bash)"
+EOT
+rm events
+assert "cd watched && bash ../watched.sh"
+assert "cat events" "watched"

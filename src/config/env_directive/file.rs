@@ -279,8 +279,9 @@ impl EnvResults {
                 "toml" => Self::toml(config, exec_env, &p, parse_template, &mut sops_used).await?,
                 _ => Self::dotenv(&p, &acc, expand).await?,
             };
-            // Decrypted values must not be written to the env cache.
-            if sops_used {
+            // Decrypted values must not be written to the env cache, nor values from a file that
+            // is gone already.
+            if sops_used || (!loaded.is_empty() && !p.exists()) {
                 ctx.results.has_uncacheable = true;
             }
             // Structured files are literal by default. With `expand = true`, run

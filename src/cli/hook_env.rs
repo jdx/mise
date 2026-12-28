@@ -72,7 +72,7 @@ impl HookEnv {
             bail!("--session-dir requires --env-only");
         }
         if !self.env_only {
-            hook_env::replay::set_up_whole_shell();
+            hook_env::start_whole_shell_run();
         }
         let shell = require_shell(
             self.shell,

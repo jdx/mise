@@ -53,6 +53,10 @@ impl EnvResults {
                 ctx.exec_env.clone(),
                 &env_diff_opts,
             )?;
+            if !p.exists() {
+                // It removed itself, so the next load does not run it.
+                ctx.results.has_uncacheable = true;
+            }
             for p in env_diff.to_patches() {
                 match p {
                     EnvDiffOperation::Add(k, v) | EnvDiffOperation::Change(k, v) => {

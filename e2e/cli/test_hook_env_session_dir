@@ -184,61 +184,39 @@ restored='eval "$(mise hook-env -s bash --env-only --session-dir "$0")"; echo "$
 assert "cd project && CALLER=caller-value bash -c '$restored' '$sessions'" "project
 caller-value"
 
-# A shell that had only tools and [env] set up still gets its aliases from a normal run.
-both='eval "$(mise hook-env -s bash --env-only)"; eval "$(mise hook-env -s bash)"; alias probe_alias; mise hook-env -s bash | wc -c | tr -d " "'
-assert "cd project && bash -c '$both'" "alias probe_alias='echo alias'
-0"
-
-# The same goes for a shell that had them set up for another project.
-mkdir other
-echo 'shell_alias.other_alias = "echo other"' >other/mise.toml
-both='eval "$(mise hook-env -s bash)"; cd ../other; eval "$(mise hook-env -s bash --env-only)"; eval "$(mise hook-env -s bash)"; alias; mise hook-env -s bash | wc -c | tr -d " "'
-assert "cd project && bash -c '$both'" "alias other_alias='echo other'
-0"
-
-# Hooks run for the change since the last normal run, which env-only runs are not.
-mkdir left entered
-echo "hooks.leave = 'echo left >>../events'" >left/mise.toml
-echo "hooks.enter = 'echo entered >>../events'" >entered/mise.toml
-cat >hooks.sh <<'EOT'
-eval "$(mise hook-env -s bash)"
-eval "$(mise hook-env -s bash --env-only)"
-cd ../entered
-eval "$(mise hook-env -s bash --env-only)"
-eval "$(mise hook-env -s bash)"
-eval "$(mise hook-env -s bash)"
-EOT
-assert "cd left && bash ../hooks.sh"
-assert "cat events" "left
-entered"
-# The same goes for a config that is added without leaving the directory.
-cat >added.sh <<'EOT'
-eval "$(mise hook-env -s bash)"
-echo "hooks.enter = 'echo added >>../events'" >mise.toml
-eval "$(mise hook-env -s bash --env-only)"
-eval "$(mise hook-env -s bash)"
-EOT
-mkdir added
-assert "cd added && bash ../added.sh"
-assert "tail -n1 events" "added"
-
-# A global option before the command changes nothing.
-rm events
-sed -i.bak 's/mise hook-env -s bash)/mise --quiet hook-env -s bash)/' hooks.sh
-assert "cd left && bash ../hooks.sh"
-assert "cat events" "left
-entered"
-
-# A value marked as a secret after it was kept is removed.
+# A value marked as a secret after it was kept is removed, also with a global option before the
+# command, and from a relative directory when a setting moves mise elsewhere.
 mkdir marked
-echo 'env.MARKED = "marked-secret"' >marked/mise.toml
+for how in "mise" "mise --quiet" "MISE_CD=/ mise"; do
+  echo 'env.MARKED = "marked-secret"' >marked/mise.toml
+  settle
+  assert "cd marked && mise hook-env -s bash --env-only --session-dir ../kept >/dev/null"
+  assert_contains "python3 -c '$decode' kept" "marked-secret"
+  echo 'env.MARKED = { value = "marked-secret", redact = true }' >marked/mise.toml
+  assert "cd marked && $how hook-env -s bash --env-only --session-dir ../kept >/dev/null"
+  assert "ls kept | wc -l | tr -d ' '" "0"
+done
+
+# A script that removes itself has nothing to say to the next shell.
+cat >project/mise.local.toml <<'EOT'
+env._.source = "once.sh"
+EOT
+echo 'export ONCE=1; rm once.sh' >project/once.sh
 settle
-keep="cd marked && mise hook-env -s bash --env-only --session-dir '$sessions' >/dev/null"
-assert "$keep"
-assert_contains "python3 -c '$decode' '$sessions'" "marked-secret"
-echo 'env.MARKED = { value = "marked-secret", redact = true }' >marked/mise.toml
-assert "$keep"
-assert_not_contains "python3 -c '$decode' '$sessions'" "marked-secret"
+once='eval "$(mise hook-env -s bash --env-only --session-dir "$0")"; echo "once=$ONCE"'
+assert "cd project && bash -c '$once' '$sessions'" "once=1"
+assert "cd project && bash -c '$once' '$sessions'" "once="
+
+# What is made from the environment cache expires with it.
+rm project/mise.local.toml
+cached=(MISE_ENV_CACHE=1 MISE_ENV_CACHE_TTL=4s __MISE_ENV_CACHE_KEY="$(head -c 32 /dev/zero | base64)")
+settle
+expect "nothing cached" full old "${cached[@]}"
+sleep 2
+rm -r sessions
+probe "${cached[@]}" >/dev/null
+sleep 2.5
+expect "an expired environment cache" full old "${cached[@]}"
 
 # What direnv holds is not written either.
 encode='import base64,json,os,zlib
@@ -260,7 +238,7 @@ assert_contains "$detect" "PROBE"
 assert "wc -c <'$log' | tr -d ' '" "0"
 
 # A damaged entry is replaced.
-rm project/mise.local.toml
+rm -r sessions
 expect "an entry to damage" full old
 for entry in sessions/*; do echo broken >"$entry"; done
 expect "a damaged entry" full old

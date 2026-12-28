@@ -146,8 +146,9 @@ not keep an environment that has decrypted values, values marked
 in full for every command. So does one with a config you have not trusted. A
 secret written in plain text or printed by `exec()` is kept unless you mark it
 with [`redact = true`](/environments/secrets/#redaction). If you mark one later,
-delete the directory: mise removes the old result only where the next command
-runs. An older mise without these flags needs plain `mise hook-env -s bash`.
+delete the directory, which for the plugin is the path in `$CLAUDE_ENV_FILE` with
+`.mise` added: mise removes the old result only where the next command runs. An
+older mise without these flags needs plain `mise hook-env -s bash`.
 
 The line must be able to find `mise`. The installer can leave `~/.local/bin` off
 the `PATH` of a shell that does not run `mise activate`, which includes the
