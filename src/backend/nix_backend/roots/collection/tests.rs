@@ -15,6 +15,8 @@ struct Fixture {
     client: Client,
     object: Object,
     payload: PathBuf,
+    /// The metadata of what [Self::add] installed.
+    infos: std::cell::RefCell<BTreeMap<String, String>>,
 }
 
 impl Fixture {
@@ -46,6 +48,7 @@ impl Fixture {
             client,
             object,
             payload,
+            infos: Default::default(),
         })
     }
 
@@ -601,14 +604,16 @@ impl Fixture {
         let (_, logical, info, nar) =
             crate::backend::nix_backend::install::tests::signed_with(&path, references)?;
         // Those referred to are installed already, so only asked for by name.
-        let infos: BTreeMap<_, _> = references
-            .iter()
-            .map(|path| Ok((jdix_lib::narinfo_path(path).unwrap(), signed_at(path)?.2)))
-            .collect::<Result<_>>()?;
+        let mut infos = self.infos.borrow_mut();
+        let object = self.object.store_path.as_str();
+        infos.insert(
+            jdix_lib::narinfo_path(object).unwrap(),
+            signed_at(object)?.2,
+        );
+        infos.insert(jdix_lib::narinfo_path(&path).unwrap(), info);
         drop(self.registry.install(&self.client, logical, |key| {
             Ok(match infos.get(key) {
                 Some(info) => info.as_bytes(),
-                None if key.ends_with(".narinfo") => info.as_bytes(),
                 None => nar.as_slice(),
             })
         })?);
@@ -661,6 +666,7 @@ fn a_damaged_package_is_kept_and_the_rest_is_removed() -> Result<()> {
         let text = warning(store, &f.client, &found)?;
         assert!(text.contains(&repair), "{text}");
         assert!(text.contains("SHA-256 mismatch"), "{text}");
+        assert!(!text.contains("newer mise installed"), "{text}");
         assert_eq!(
             text.matches(&format!("{}: ", f.payload.display())).count(),
             1
@@ -731,7 +737,57 @@ fn a_store_that_cannot_repair_does_not_suggest_it() -> Result<()> {
     let store = &stores.managed[0];
     let text = warning(store, &f.client, &store.preview(&f.client, 1)?)?;
     assert!(!text.contains("store repair"), "{text}");
-    assert!(text.contains("Remove it by hand only if"), "{text}");
+    assert!(text.contains("leave it"), "{text}");
+    drop(stores);
+    // Nor for a package that another one needs.
+    let f = Fixture::new()?;
+    f.add('1', &[&f.object.store_path])?;
+    damage(&f.payload)?;
+    let stores = f.lock()?;
+    let store = &stores.managed[0];
+    let text = warning(store, &f.client, &store.preview(&f.client, 1)?)?;
+    assert!(!text.contains("store repair"), "{text}");
+    assert!(text.contains("still needs it"), "{text}");
+    assert!(text.contains("can't set it aside"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_package_that_stays_itself_is_not_one_to_wait_for() -> Result<()> {
+    let f = Fixture::new()?;
+    f.registry.enable_links()?;
+    let (middle, _) = f.add('1', &[&f.object.store_path])?;
+    let (top, top_tree) = f.add('2', &[&middle])?;
+    damage(&f.payload)?;
+    damage(&top_tree)?;
+    let stores = f.lock()?;
+    let store = &stores.managed[0];
+    let found = store.preview(&f.client, 1)?;
+    assert_eq!((found.objects, found.kept.len()), (0, 2));
+    let text = warning(store, &f.client, &found)?;
+    // `middle` stays because `top` needs it, so only `top` can go now.
+    let name = |path: &str| path["/nix/store/".len()..].to_string();
+    let expected = format!("{} still needs it and stays as well", name(&top));
+    assert!(text.contains(&expected), "{text}");
+    assert_eq!(text.matches("mise nix store repair").count(), 1, "{text}");
+    assert!(
+        text.contains(&format!("store repair {}`", top_tree.display())),
+        "{text}"
+    );
+    assert!(!text.contains("a later cleanup removes it"), "{text}");
+    drop(stores);
+    // One that can go away is named before one that can't.
+    let f = Fixture::new()?;
+    f.registry.enable_links()?;
+    let (_, stays) = f.add('1', &[&f.object.store_path])?;
+    let (user, _) = f.add('2', &[&f.object.store_path])?;
+    damage(&stays)?;
+    damage(&f.payload)?;
+    let stores = f.lock()?;
+    let store = &stores.managed[0];
+    let text = warning(store, &f.client, &store.preview(&f.client, 1)?)?;
+    let expected = format!("{} still needs it. If no tool uses that", name(&user));
+    assert!(text.contains(&expected), "{text}");
     Ok(())
 }
 
@@ -771,7 +827,10 @@ fn a_package_only_a_newer_version_can_check_is_kept() -> Result<()> {
     assert!(!f.payload.exists() && tree.join("link").is_symlink());
     let text = warning(store, &f.client, &found)?;
     assert!(text.contains("symlink"), "{text}");
-    assert!(text.contains("update this mise"), "{text}");
+    // It may be fine, so nothing says to take it away without a condition.
+    let update = "    if a newer mise installed it, update this mise and leave the package. If not";
+    assert!(text.contains(update), "{text}");
+    assert!(!text.contains("\n    this older store"), "{text}");
     // Lets the fixture remove it.
     fs::set_permissions(&tree, fs::Permissions::from_mode(0o755))?;
     Ok(())
