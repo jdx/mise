@@ -169,12 +169,26 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
         .collect())
 }
 
-/// Whether both versions of the lockfile at `path` hold the same packages at the
-/// same versions. go.mod also states requirements, such as the Go version, that
-/// [`changes`] does not list, so a change to it never counts as the same.
-pub(super) fn same_versions(path: &Path, before: &str, after: &str) -> bool {
-    file_name(path) != "go.mod"
-        && changes(path, before, after).is_ok_and(|changes| changes.is_empty())
+/// Whether two versions of the Cargo.lock at `path` differ only in the
+/// dependencies its packages list. Everything else counts, including what
+/// [`changes`] leaves out, such as the version of the project's own crates. No
+/// other lockfile is compared, so a change to one never counts as only that.
+pub(super) fn only_relists_dependencies(path: &Path, before: &str, after: &str) -> bool {
+    let without_dependencies = |contents: &str| -> Result<toml::Table> {
+        let mut lock: toml::Table = toml::from_str(contents)?;
+        let packages = lock.get_mut("package").and_then(|p| p.as_array_mut());
+        for package in packages.into_iter().flatten() {
+            if let Some(package) = package.as_table_mut() {
+                package.remove("dependencies");
+            }
+        }
+        Ok(lock)
+    };
+    file_name(path) == "Cargo.lock"
+        && matches!(
+            (without_dependencies(before), without_dependencies(after)),
+            (Ok(before), Ok(after)) if before == after
+        )
 }
 
 /// `version` of a package that came from Git at `commit`: it can move to
@@ -512,25 +526,31 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_dependency_list_moves_no_versions() {
-        let lock = |version: &str, dependencies: &str| {
+    fn only_a_changed_dependency_list_is_relisting() {
+        let lock = |own: &str, version: &str, dependencies: &str| {
             format!(
-                "version = 4\n\n[[package]]\nname = \"ahash\"\nversion = \"{version}\"\n\
+                "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"{own}\"\n\n\
+                 [[package]]\nname = \"ahash\"\nversion = \"{version}\"\n\
                  source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
                  dependencies = [{dependencies}]\n"
             )
         };
         let path = Path::new("Cargo.lock");
-        let before = lock("0.8.17", r#""getrandom 0.4.4""#);
-        let listed = lock("0.8.17", r#""getrandom 0.3.4", "getrandom 0.4.4""#);
-        assert!(same_versions(path, &before, &listed));
-        assert!(!same_versions(path, &before, &lock("0.8.18", "")));
-        assert!(!same_versions(path, &before, "not a lockfile"));
-        assert!(!same_versions(
-            Path::new("go.mod"),
-            "module demo\n\ngo 1.25\n",
-            "module demo\n\ngo 1.26\n"
-        ));
+        let before = lock("0.1.0", "0.8.17", r#""getrandom 0.4.4""#);
+        let relisted = lock("0.1.0", "0.8.17", r#""getrandom 0.3.4", "getrandom 0.4.4""#);
+        assert!(only_relists_dependencies(path, &before, &relisted));
+        for after in [
+            lock("0.1.0", "0.8.18", ""),
+            // The project's own crate, which has no source.
+            lock("0.2.0", "0.8.17", ""),
+            before.replace("registry+", "sparse+"),
+            before.replace("version = 4", "version = 5"),
+            "not a lockfile".to_string(),
+        ] {
+            assert!(!only_relists_dependencies(path, &before, &after), "{after}");
+        }
+        let gems = Path::new("Gemfile.lock");
+        assert!(!only_relists_dependencies(gems, &before, &relisted));
     }
 
     #[test]

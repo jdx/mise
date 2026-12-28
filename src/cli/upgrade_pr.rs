@@ -1519,7 +1519,7 @@ where
     if opts.rebase.is_none()
         && open.is_none()
         && tools.is_empty()
-        && moves_no_versions(git, &start.head.commit, &files, &start.project.locks)
+        && only_relists_dependencies(git, &start.head.commit, &files, &start.project.locks)
     {
         info!(
             "the update moved no versions in {}, only how it lists them, so there is no pull request to open",
@@ -2580,10 +2580,9 @@ fn lockfile_changes(
         .collect()
 }
 
-/// Whether all that changed since `base` is lockfiles that hold the same
-/// versions as before, as when Cargo adds or drops an optional dependency's
-/// name. One that is new or cannot be read counts as moving some.
-fn moves_no_versions(
+/// Whether all that changed since `base` is the dependencies that packages list
+/// in a Cargo.lock, as when Cargo adds or drops an optional one's name.
+fn only_relists_dependencies(
     git: &GitRepo,
     base: &str,
     files: &[PathBuf],
@@ -2591,9 +2590,9 @@ fn moves_no_versions(
 ) -> bool {
     let changed = changed_lockfiles(git, base, files, locks);
     changed.len() == files.len()
-        && changed
-            .iter()
-            .all(|(file, before, after)| lock_changes::same_versions(file, before, after))
+        && changed.iter().all(|(file, before, after)| {
+            lock_changes::only_relists_dependencies(file, before, after)
+        })
 }
 
 /// Each lockfile mise can read that changed since `base`, as it was and as it
