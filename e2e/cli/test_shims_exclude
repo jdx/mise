@@ -139,9 +139,12 @@ assert_succeed "test -f '$shim_dir/dummy'"
 
 # even when the list of known configs cannot be read
 rm "$shim_dir/dummy"
-chmod 000 "$MISE_STATE_DIR/tracked-configs"
+# a file in its place fails for root too, which permissions would not
+mv "$MISE_STATE_DIR/tracked-configs" "$MISE_STATE_DIR/tracked-configs.bak"
+touch "$MISE_STATE_DIR/tracked-configs"
 mise -C lazyproject env >/dev/null
-chmod 755 "$MISE_STATE_DIR/tracked-configs"
+rm "$MISE_STATE_DIR/tracked-configs"
+mv "$MISE_STATE_DIR/tracked-configs.bak" "$MISE_STATE_DIR/tracked-configs"
 assert_succeed "test -f '$shim_dir/dummy'"
 
 # a project this process cannot read may need the command, so its shim stays
