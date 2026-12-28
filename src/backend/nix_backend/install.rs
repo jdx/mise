@@ -60,6 +60,7 @@ pub(super) fn client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .no_gzip()
         .no_zstd()
+        .connect_timeout(Settings::get().http_timeout())
         .timeout(Settings::get().http_download_timeout())
 }
 
