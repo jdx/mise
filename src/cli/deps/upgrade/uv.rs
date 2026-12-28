@@ -782,6 +782,7 @@ impl ProjectLock {
                     name: found.name.clone(),
                     from: specifier.to_string(),
                     to,
+                    to_name: None,
                     breaking: locked.is_none_or(|old| clauses::is_breaking(&old.text, target)),
                 });
                 edits.extend(raised.into_iter().map(|(c, v)| (c.span.clone(), v)));
@@ -907,6 +908,8 @@ mod tests {
             fixes: Default::default(),
             limits: Default::default(),
             selected: vec![],
+            within_major: false,
+            majors: None,
             cutoff: None,
             command: crate::deps::DepsCommand {
                 inline: false,

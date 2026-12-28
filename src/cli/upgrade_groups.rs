@@ -2105,7 +2105,7 @@ fn package_title(package: &Package) -> String {
     match (&package.to, package.provider.as_str()) {
         // A requirement reads well in a title; what another provider moves to
         // may be a digest.
-        (Some(to), "cargo" | "npm") => format!("Update {} to {to}", package.name),
+        (Some(to), "cargo" | "npm" | "go") => format!("Update {} to {to}", package.name),
         _ => format!("Update {}", package.name),
     }
 }

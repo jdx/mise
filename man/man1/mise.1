@@ -11552,7 +11552,7 @@ Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against 
 \fB\-\-bump\fR
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and uv can run the build code of a package that has no wheel, also with \-\-dry\-run.
+Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and uv can run the build code of a package that has no wheel, also with \-\-dry\-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
 Select packages for Bundler, Cargo, Go, uv, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)

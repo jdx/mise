@@ -13,7 +13,7 @@
 //! has it use another only after checking that release's date.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
@@ -21,6 +21,7 @@ use jiff::Timestamp;
 use semver::Version;
 use serde::Deserialize;
 
+use super::go_majors::{Major, MajorPlan};
 use super::group::go_unquote;
 use super::limits::excluded_moved;
 use super::{DepsCommand, ProjectLock, bump, private_tempdir, probe};
@@ -31,13 +32,13 @@ const MAX_ARGS: usize = 100;
 /// How many of a module's releases are dated at a time, from the newest.
 const DATED_AT_ONCE: usize = 5;
 /// How often a module is tried at an older release before it stays as it is.
-const MAX_STEPS: usize = 5;
+pub(super) const MAX_STEPS: usize = 5;
 
 /// A module as `go list -m -json` prints it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
-struct Module {
-    path: String,
+pub(super) struct Module {
+    pub path: String,
     version: String,
     time: String,
     main: bool,
@@ -46,7 +47,7 @@ struct Module {
     go_mod: String,
     update: Option<Box<Module>>,
     replace: Option<Box<Module>>,
-    versions: Vec<String>,
+    pub versions: Vec<String>,
     error: Option<ModuleError>,
 }
 
@@ -71,6 +72,10 @@ impl Module {
         (built.path.clone(), built.version.clone())
     }
 
+    pub(super) fn error(&self) -> Option<&str> {
+        self.error.as_ref().map(|error| error.err.trim())
+    }
+
     /// The date the module proxy or repository gives the release. Go prints
     /// the year 1 for one without a date, which would pass for a very old one.
     fn date(&self) -> Option<Timestamp> {
@@ -82,16 +87,52 @@ impl Module {
 /// A go.mod as `go mod edit -json` prints it.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
-struct GoMod {
+pub(super) struct GoMod {
     go: String,
     toolchain: String,
     require: Option<Vec<Module>>,
+    replace: Option<Vec<Replace>>,
+    tool: Option<Vec<Module>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct Replace {
+    old: Module,
 }
 
 impl GoMod {
-    fn required(&self) -> BTreeSet<&str> {
+    pub(super) fn required(&self) -> BTreeSet<&str> {
+        self.versions().into_keys().collect()
+    }
+
+    /// The version go.mod requires of each module.
+    pub(super) fn versions(&self) -> BTreeMap<&str, &str> {
         let modules = self.require.iter().flatten();
-        modules.map(|module| module.path.as_str()).collect()
+        modules
+            .map(|module| (module.path.as_str(), module.version.as_str()))
+            .collect()
+    }
+
+    /// The modules go.mod replaces, in any version.
+    fn replaced(&self) -> BTreeSet<&str> {
+        let replaced = self.replace.iter().flatten();
+        replaced.map(|replace| replace.old.path.as_str()).collect()
+    }
+
+    /// Why go.mod itself keeps a module from moving.
+    pub(super) fn replaces(&self, major: &Major) -> Option<String> {
+        let replaced = self.replaced();
+        let name = [&major.old, &major.new]
+            .into_iter()
+            .find(|name| replaced.contains(name.as_str()))?;
+        Some(format!("go.mod replaces {name}"))
+    }
+
+    /// The packages in `tool` lines.
+    pub(super) fn tools(&self) -> Vec<String> {
+        let tools = self.tool.iter().flatten();
+        tools.map(|tool| tool.path.clone()).collect()
     }
 
     /// Whether go.mod names every module that provides a package to the
@@ -103,17 +144,28 @@ impl GoMod {
 
 /// A module update: the version it is at, and the one it goes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Target {
-    from: String,
-    to: String,
+pub(super) struct Target {
+    /// None for a new major version, which is another module.
+    from: Option<String>,
+    pub to: String,
     steps: usize,
 }
 
-type Targets = BTreeMap<String, Target>;
+impl Target {
+    pub(super) fn major(to: &str) -> Self {
+        Self {
+            from: None,
+            to: to.to_string(),
+            steps: 0,
+        }
+    }
+}
+
+pub(super) type Targets = BTreeMap<String, Target>;
 
 /// Why the project cannot take a version Go selected, and the version's name in
 /// `go mod graph`.
-struct Refused {
+pub(super) struct Refused {
     node: String,
     reason: String,
 }
@@ -134,7 +186,7 @@ impl Toolchain {
 }
 
 /// What a failure of Go says about the release that runs.
-enum NewerGo {
+pub(super) enum NewerGo {
     /// It is new enough, so something else is wrong.
     No,
     Refused(Vec<Refused>),
@@ -142,20 +194,80 @@ enum NewerGo {
     Allowed(GoRelease),
 }
 
+/// What the project has before an update.
+pub(super) struct State {
+    go_mod: GoMod,
+    modules: Vec<Module>,
+}
+
+fn run_go(
+    cmd: &DepsCommand,
+    env: &BTreeMap<String, String>,
+    remove: &BTreeSet<String>,
+    root: &Path,
+    args: &[&str],
+) -> Result<String> {
+    let output = probe(cmd, env, remove, root, args)?;
+    if !output.status.success() {
+        bail!(
+            "go {} failed: {}",
+            args.iter().take(2).join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
 /// Runs the project's `go` on copies of its module files.
-struct Go<'a> {
-    lock: &'a ProjectLock,
+pub(super) struct Go<'a> {
     cmd: DepsCommand,
     env: &'a BTreeMap<String, String>,
     remove: &'a BTreeSet<String>,
     /// By the path of each file in the project: its contents and its copy.
     files: BTreeMap<PathBuf, (String, PathBuf)>,
     modfile: PathBuf,
+    /// The module's directory, without links.
+    pub root: PathBuf,
+    /// Where the copies are.
+    dir: PathBuf,
     /// Set when `go` may not switch to another release by itself.
     toolchain: Option<Toolchain>,
 }
 
-impl Go<'_> {
+impl<'a> Go<'a> {
+    /// Copies the module files of `lock` to `dir`.
+    pub(super) fn new(
+        lock: &ProjectLock,
+        cmd: &DepsCommand,
+        env: &'a BTreeMap<String, String>,
+        remove: &'a BTreeSet<String>,
+        dir: &Path,
+    ) -> Result<Self> {
+        let dir = dunce::canonicalize(dir)?;
+        let root = lock.manifest.parent().expect("absolute manifest path");
+        let root = dunce::canonicalize(root)?;
+        let mut cmd = cmd.clone();
+        // Go names files by the directory a shell says it is in, and has to
+        // find those in an overlay by the same names.
+        let pwd = root.to_string_lossy().into_owned();
+        cmd.env.insert("PWD".into(), pwd);
+        cmd.cwd = Some(root.clone());
+        let mut go = Self {
+            files: lock.copies(&dir)?,
+            modfile: dir.join("go.mod"),
+            cmd,
+            env,
+            remove,
+            root,
+            dir,
+            toolchain: None,
+        };
+        if lock.cutoff.is_some() {
+            go.pin()?;
+        }
+        Ok(go)
+    }
+
     /// Keeps `go` at the release that runs in the project.
     fn pin(&mut self) -> Result<()> {
         let output = self.run(&["env", "GOVERSION", "GOTOOLCHAIN"])?;
@@ -179,7 +291,7 @@ impl Go<'_> {
     }
 
     /// Has `go` be this release from now on.
-    fn switch(&mut self, release: GoRelease) {
+    pub(super) fn switch(&mut self, release: GoRelease) {
         let name = format!("go{}", release.1);
         self.cmd.env.insert("GOTOOLCHAIN".into(), name);
         if let Some(toolchain) = &mut self.toolchain {
@@ -187,17 +299,22 @@ impl Go<'_> {
         }
     }
 
-    fn run(&self, args: &[&str]) -> Result<String> {
-        let root = self.lock.manifest.parent().expect("absolute manifest path");
-        let output = probe(&self.cmd, self.env, self.remove, root, args)?;
-        if !output.status.success() {
-            bail!(
-                "go {} failed: {}",
-                args.iter().take(2).join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
+    pub(super) fn run(&self, args: &[&str]) -> Result<String> {
+        run_go(&self.cmd, self.env, self.remove, &self.root, args)
+    }
+
+    /// Whether `go mod tidy` has nothing to change in the project.
+    pub(super) fn is_tidy(&self, lock: &ProjectLock) -> Result<bool> {
+        lock.is_tidy(&self.cmd, self.env, self.remove, &self.files)
+    }
+
+    /// Runs commands without showing what they print.
+    pub(super) fn quiet(&self) -> impl Fn(&DepsCommand) -> Result<()> + use<'a> {
+        let (env, remove, root) = (self.env, self.remove, self.root.clone());
+        move |cmd| {
+            let args = cmd.args.iter().map(String::as_str).collect_vec();
+            run_go(cmd, env, remove, &root, &args).map(drop)
         }
-        Ok(String::from_utf8(output.stdout)?)
     }
 
     fn modfile_arg(&self) -> String {
@@ -205,7 +322,7 @@ impl Go<'_> {
     }
 
     /// `go list -m -json` of `modules`, which can be queries, with `flags`.
-    fn list(&self, flags: &[&str], modules: &[String]) -> Result<Vec<Module>> {
+    pub(super) fn list(&self, flags: &[&str], modules: &[String]) -> Result<Vec<Module>> {
         let modfile = self.modfile_arg();
         let mut found = vec![];
         for modules in modules.chunks(MAX_ARGS) {
@@ -224,14 +341,42 @@ impl Go<'_> {
         Ok(found)
     }
 
-    fn read_mod(&self) -> Result<GoMod> {
+    /// The module each of `packages` is from. None where go.mod has none for it.
+    pub(super) fn packages(&self, packages: &[String]) -> Result<BTreeMap<String, Option<String>>> {
+        let modfile = self.modfile_arg();
+        let mut found: BTreeMap<_, _> = packages.iter().map(|p| (p.clone(), None)).collect();
+        for packages in packages.chunks(MAX_ARGS) {
+            // With -e and -find, a package counts whatever its files are built for.
+            let mut args = vec!["list", "-mod=mod", &modfile, "-e", "-find", "-f"];
+            args.extend(["{{.ImportPath}} {{with .Module}}{{.Path}}{{end}}", "--"]);
+            args.extend(packages.iter().map(String::as_str));
+            for line in self.run(&args)?.lines() {
+                if let Some((path, module)) = line.split_once(' ')
+                    && !module.is_empty()
+                {
+                    found.insert(path.to_string(), Some(module.to_string()));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// What the copy of go.mod has and selects.
+    pub(super) fn state(&self) -> Result<State> {
+        Ok(State {
+            go_mod: self.read_mod()?,
+            modules: self.selected()?,
+        })
+    }
+
+    pub(super) fn read_mod(&self) -> Result<GoMod> {
         let path = self.modfile.to_string_lossy();
         let output = self.run(&["mod", "edit", "-json", &path])?;
         serde_json::from_str(&output).wrap_err("reading go mod edit -json")
     }
 
     /// Puts the copies back to what the project has.
-    fn reset(&self) -> Result<()> {
+    pub(super) fn reset(&self) -> Result<()> {
         for (original, copy) in self.files.values() {
             std::fs::write(copy, original)?;
         }
@@ -239,12 +384,17 @@ impl Go<'_> {
     }
 
     /// Has the copy of go.mod require each target's version.
-    fn require(&self, targets: &Targets) -> Result<()> {
-        let path = self.modfile.to_string_lossy();
+    pub(super) fn require(&self, targets: &Targets) -> Result<()> {
         let edits = targets
             .iter()
             .map(|(name, target)| format!("-require={name}@{}", target.to))
             .collect_vec();
+        self.edit(&edits)
+    }
+
+    /// Edits the copy of go.mod with these flags of `go mod edit`.
+    fn edit(&self, edits: &[String]) -> Result<()> {
+        let path = self.modfile.to_string_lossy();
         for edits in edits.chunks(MAX_ARGS) {
             let mut args = vec!["mod", "edit"];
             args.extend(edits.iter().map(String::as_str));
@@ -252,6 +402,21 @@ impl Go<'_> {
             self.run(&args)?;
         }
         Ok(())
+    }
+
+    /// Has Go read `sources` as they are after their edits. Returns the flag
+    /// that does.
+    fn overlay(&self, sources: &BTreeMap<PathBuf, (String, String)>) -> Result<String> {
+        let mut replace = BTreeMap::new();
+        for (index, (path, (_, after))) in sources.iter().enumerate() {
+            let copy = self.dir.join(format!("{index}.go"));
+            std::fs::write(&copy, after)?;
+            replace.insert(path, copy);
+        }
+        let overlay = self.dir.join("overlay.json");
+        let json = serde_json::json!({ "Replace": replace });
+        std::fs::write(&overlay, json.to_string())?;
+        Ok(format!("-overlay={}", overlay.display()))
     }
 
     /// The modules Go selects for the copy of go.mod.
@@ -290,10 +455,11 @@ impl Go<'_> {
 }
 
 impl ProjectLock {
-    /// Whether mise picks the versions Go updates to, which only a release age
-    /// asks for.
+    /// Whether mise picks the versions Go updates to. Without a release age or
+    /// major versions to keep apart, `go get -u` does.
     pub(super) fn resolves_go(&self) -> bool {
-        self.provider == "go" && self.cutoff.is_some()
+        self.provider == "go"
+            && (self.cutoff.is_some() || self.within_major || self.majors.is_some())
     }
 
     /// Updates go.mod and go.sum to releases that are old enough, on copies.
@@ -306,58 +472,44 @@ impl ProjectLock {
         execute: impl Fn(&DepsCommand) -> Result<()>,
     ) -> Result<()> {
         let temp = private_tempdir()?;
-        let dir = dunce::canonicalize(temp.path())?;
-        let mut go = Go {
-            lock: self,
-            cmd: cmd.clone(),
-            env,
-            remove,
-            files: self.copies(&dir)?,
-            modfile: dir.join("go.mod"),
-            toolchain: None,
+        let mut go = Go::new(self, cmd, env, remove, temp.path())?;
+        let tidy = go.is_tidy(self)?;
+        let before = go.state()?;
+        let none = MajorPlan::default();
+        let majors = self.majors.as_deref();
+        let mut targets = match majors {
+            // The files can have changed since the plan was made.
+            Some(majors) => {
+                let mut moves = majors.majors.iter();
+                if let Some(reason) = moves.find_map(|m| before.go_mod.replaces(m)) {
+                    bail!("the new major version cannot be taken: {reason}");
+                }
+                majors.check_uses(&go.root, &before.go_mod)?;
+                majors.targets()
+            }
+            None => self.go_targets(&go, &before.go_mod)?,
         };
-        go.pin()?;
-        let tidy = self.is_tidy(&go.cmd, env, remove, &go.files)?;
-        let before_mod = go.read_mod()?;
-        let before = go.selected()?;
-        let mut targets = self.go_targets(&go, &before_mod)?;
         loop {
             if targets.is_empty() {
                 info!("no Go module has an update to take");
                 return Ok(());
             }
-            go.reset()?;
-            go.require(&targets)?;
-            let modfile = go.modfile_arg();
-            let mut steps = vec![vec!["get", &modfile, "-t", "./..."]];
-            if tidy {
-                steps.push(vec!["mod", "tidy", &modfile]);
-            }
-            let run = |args: &Vec<&str>| {
-                let mut run = go.cmd.clone();
-                run.args = args.iter().map(|arg| arg.to_string()).collect();
-                let mut shown = args.iter().filter(|arg| **arg != modfile);
-                run.description = format!("go {}", shown.join(" "));
-                execute(&run)
-            };
-            let refused = match steps.iter().try_for_each(run) {
-                Ok(()) => self.refused(&go, &before_mod, &before)?,
-                Err(err) => match self.newer_go(&go, &steps)? {
-                    NewerGo::No => return Err(err),
-                    NewerGo::Refused(refused) => refused,
-                    NewerGo::Allowed(release) => {
-                        info!("Go {} is needed, and old enough", release.1);
-                        go.switch(release);
-                        continue;
-                    }
-                },
-            };
+            let plan = majors.unwrap_or(&none);
+            let refused = self.resolve_go(&mut go, &targets, plan, tidy, &before, &execute)?;
             if refused.is_empty() {
                 break;
             }
+            // Planned with what the project had then. The next run plans anew.
+            if majors.is_some() {
+                let mut reasons = refused.iter().map(|refused| &refused.reason);
+                bail!(
+                    "the new major version cannot be taken: {}",
+                    reasons.join("; ")
+                );
+            }
             self.hold_back(&go, &mut targets, refused)?;
         }
-        let mut edits = BTreeMap::new();
+        let mut edits = majors.unwrap_or(&none).sources.clone();
         for (path, (original, copy)) in &go.files {
             if !copy.symlink_metadata()?.is_file() {
                 bail!("expected a regular file at {}", copy.display());
@@ -369,6 +521,110 @@ impl ProjectLock {
             edits.insert(path.clone(), (original.clone(), updated));
         }
         bump::commit(&edits)
+    }
+
+    /// Has Go work out go.mod and go.sum for `targets`, on the copies. Returns
+    /// what it selects that the project does not allow.
+    pub(super) fn resolve_go(
+        &self,
+        go: &mut Go,
+        targets: &Targets,
+        majors: &MajorPlan,
+        tidy: bool,
+        before: &State,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<Vec<Refused>> {
+        loop {
+            go.reset()?;
+            go.require(targets)?;
+            let tools = majors.tools.iter();
+            let tools = tools
+                .flat_map(|(old, new)| [format!("-droptool={old}"), format!("-tool={new}")])
+                .collect_vec();
+            go.edit(&tools)?;
+            let mut flags = vec![go.modfile_arg()];
+            if !majors.sources.is_empty() {
+                flags.push(go.overlay(&majors.sources)?);
+            }
+            let flags = flags.iter().map(String::as_str).collect_vec();
+            let mut steps = vec![[&["get"][..], &flags[..], &["-t", "./..."]].concat()];
+            if tidy {
+                steps.push([&["mod", "tidy"][..], &flags[..]].concat());
+            }
+            let run = |args: &Vec<&str>| {
+                let mut run = go.cmd.clone();
+                run.args = args.iter().map(|arg| arg.to_string()).collect();
+                let mut shown = args.iter().filter(|arg| !flags.contains(*arg));
+                run.description = format!("go {}", shown.join(" "));
+                execute(&run)
+            };
+            let Err(err) = steps.iter().try_for_each(run) else {
+                return self.refused(go, before, majors);
+            };
+            match self.newer_go(go, &steps)? {
+                NewerGo::No => return Err(err),
+                NewerGo::Refused(refused) => return Ok(refused),
+                NewerGo::Allowed(release) => {
+                    info!("Go {} is needed, and old enough", release.1);
+                    go.switch(release);
+                }
+            }
+        }
+    }
+
+    /// The newest of each list of releases, newest first and by module path,
+    /// that is old enough. The name of a list can be exempt too.
+    pub(super) fn newest_old_enough(
+        &self,
+        go: &Go,
+        mut lists: BTreeMap<String, Vec<(String, String)>>,
+    ) -> Result<BTreeMap<String, (String, String)>> {
+        let mut found = BTreeMap::new();
+        lists.retain(|name, releases| {
+            let any = |path: &str| self.old_enough(name, None) || self.old_enough(path, None);
+            match releases.iter().position(|(path, _)| any(path)) {
+                Some(0) => {
+                    found.insert(name.clone(), releases.swap_remove(0));
+                    false
+                }
+                _ => true,
+            }
+        });
+        while !lists.is_empty() {
+            let mut asked = BTreeMap::new();
+            lists.retain(|name, releases| {
+                let batch = releases.len().min(DATED_AT_ONCE);
+                for (order, release) in releases.drain(..batch).enumerate() {
+                    asked.insert(release, (order, name.clone()));
+                }
+                batch > 0
+            });
+            let mut dated: BTreeMap<String, (usize, (String, String))> = BTreeMap::new();
+            let queries = asked
+                .keys()
+                .map(|(path, version)| format!("{path}@{version}"));
+            for module in go.list(&[], &queries.collect_vec())? {
+                if let Some(error) = module.error() {
+                    warn!("{} {} waits: {error}", module.path, module.version);
+                    continue;
+                }
+                let date = module.date();
+                let release = (module.path, module.version);
+                if let Some((order, name)) = asked.get(&release)
+                    && (self.old_enough(name, date) || self.old_enough(&release.0, date))
+                    && dated.get(name).is_none_or(|(first, _)| order < first)
+                {
+                    dated.insert(name.clone(), (*order, release));
+                }
+            }
+            lists.retain(|name, _| !dated.contains_key(name));
+            found.extend(
+                dated
+                    .into_iter()
+                    .map(|(name, (_, release))| (name, release)),
+            );
+        }
+        Ok(found)
     }
 
     /// Whether the project takes a release of `name` with this `date`.
@@ -412,12 +668,17 @@ impl ProjectLock {
                 current.push(module.path);
                 continue;
             };
+            // `go get -u` goes on to the next major version of a module that has
+            // no go.mod.
+            let crosses = self.within_major && is_crossing(&module.version, &update.version);
             let target = Target {
-                from: module.version.clone(),
+                from: Some(module.version.clone()),
                 to: update.version.clone(),
                 steps: 0,
             };
-            if !self.old_enough(&module.path, update.date()) {
+            if crosses {
+                young.push(module.path.clone());
+            } else if !self.old_enough(&module.path, update.date()) {
                 young.push(module.path.clone());
                 held.push(match update.date() {
                     Some(date) => format!("{} {} ({date})", module.path, update.version),
@@ -457,7 +718,7 @@ impl ProjectLock {
         if names.is_empty() {
             return Ok(());
         }
-        let mut older: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut older = BTreeMap::new();
         for module in go.list(&["-versions"], names)? {
             if let Some(error) = &module.error {
                 bail!(
@@ -467,40 +728,19 @@ impl ProjectLock {
                 );
             }
             if let Some(target) = targets.get(&module.path) {
-                let versions = between(&module.versions, &target.from, &target.to);
-                older.insert(module.path, versions);
+                let from = target.from.as_deref();
+                let versions = between(&module.versions, from, &target.to).into_iter();
+                let versions = versions.filter(|version| {
+                    !self.within_major || from.is_none_or(|from| !is_crossing(from, version))
+                });
+                let versions = versions.map(|version| (module.path.clone(), version));
+                older.insert(module.path.clone(), versions.collect_vec());
             }
         }
-        let mut found = BTreeMap::new();
-        while !older.is_empty() {
-            let mut queries = vec![];
-            older.retain(|name, versions| {
-                let batch = versions.len().min(DATED_AT_ONCE);
-                let batch = versions.drain(..batch).collect_vec();
-                queries.extend(batch.iter().map(|version| format!("{name}@{version}")));
-                !batch.is_empty()
-            });
-            // In the order asked for, so the first is the newest.
-            for module in go.list(&[], &queries)? {
-                if let Some(error) = &module.error {
-                    warn!(
-                        "{} {} waits: {}",
-                        module.path,
-                        module.version,
-                        error.err.trim()
-                    );
-                    continue;
-                }
-                if !found.contains_key(&module.path) && self.old_enough(&module.path, module.date())
-                {
-                    older.remove(&module.path);
-                    found.insert(module.path, module.version);
-                }
-            }
-        }
+        let mut found = self.newest_old_enough(go, older)?;
         for name in names {
             match (found.remove(name), targets.get_mut(name)) {
-                (Some(version), Some(target)) => target.to = version,
+                (Some((_, version)), Some(target)) => target.to = version,
                 _ => {
                     targets.remove(name);
                 }
@@ -510,16 +750,25 @@ impl ProjectLock {
     }
 
     /// What the update selects that the project does not allow.
-    fn refused(&self, go: &Go, before_mod: &GoMod, before: &[Module]) -> Result<Vec<Refused>> {
-        let selected: BTreeSet<_> = before.iter().map(Module::id).collect();
+    fn refused(&self, go: &Go, before: &State, majors: &MajorPlan) -> Result<Vec<Refused>> {
+        let selected: BTreeSet<_> = before.modules.iter().map(Module::id).collect();
         // One that only took part in choosing versions was not in use yet.
-        let used = before_mod.required();
-        let had: BTreeSet<_> = before
-            .iter()
-            .filter(|module| !before_mod.is_complete() || used.contains(module.path.as_str()))
+        let used = before.go_mod.required();
+        let all = !before.go_mod.is_complete();
+        let had = before.modules.iter();
+        let had: BTreeSet<_> = had
+            .filter(|module| all || used.contains(module.path.as_str()))
             .map(Module::id)
             .collect();
-        let names: BTreeSet<_> = before.iter().map(|module| module.path.as_str()).collect();
+        let versions = before.modules.iter();
+        let versions: BTreeMap<_, _> = versions
+            .map(|module| (module.path.as_str(), module.version.as_str()))
+            .collect();
+        // One exempt by its old path is exempt by its new one.
+        let exempt = |name: &str| {
+            let mut majors = majors.majors.iter();
+            majors.any(|major| major.new == name && self.old_enough(&major.old, None))
+        };
         let after_mod = go.read_mod()?;
         let required = after_mod.required();
         let mut refused = vec![];
@@ -536,11 +785,16 @@ impl ProjectLock {
             }
             let (name, version) = (&module.path, &module.version);
             let reason = if self.limits.excludes(name)
-                && names.contains(name.as_str())
+                && versions.contains_key(name.as_str())
                 && !selected.contains(&module.id())
             {
                 excluded_moved(name, version)
-            } else if self.old_enough(name, built.date()) {
+            } else if self.within_major
+                && let Some(from) = versions.get(name.as_str())
+                && is_crossing(from, version)
+            {
+                format!("{name} {version} is a new major version")
+            } else if exempt(name) || self.old_enough(name, built.date()) {
                 continue;
             } else {
                 match (built.date(), &module.error) {
@@ -560,8 +814,8 @@ impl ProjectLock {
         // Everyone who builds the project gets the Go release go.mod asks for.
         let toolchain = after_mod.toolchain.trim_start_matches("go");
         let asked = [
-            (after_mod.go != before_mod.go).then_some(after_mod.go.as_str()),
-            (after_mod.toolchain != before_mod.toolchain).then_some(toolchain),
+            (after_mod.go != before.go_mod.go).then_some(after_mod.go.as_str()),
+            (after_mod.toolchain != before.go_mod.toolchain).then_some(toolchain),
         ];
         for (number, release) in asked.into_iter().flatten().filter_map(go_release) {
             // No Go downloads one from before 1.21.
@@ -583,6 +837,18 @@ impl ProjectLock {
     /// Whether `steps` failed because modules ask for a newer Go than the one
     /// that runs, and whether the project may take that release.
     fn newer_go(&self, go: &Go, steps: &[Vec<&str>]) -> Result<NewerGo> {
+        if go.toolchain.is_none() {
+            return Ok(NewerGo::No);
+        }
+        let Some(err) = steps.iter().find_map(|args| go.run(args).err()) else {
+            return Ok(NewerGo::No);
+        };
+        self.asked_go(go, &err)
+    }
+
+    /// Whether `err`, which is Go's, is about a newer release, and the project
+    /// allows that one.
+    pub(super) fn asked_go(&self, go: &Go, err: &eyre::Report) -> Result<NewerGo> {
         let Some(toolchain) = &go.toolchain else {
             return Ok(NewerGo::No);
         };
@@ -592,9 +858,6 @@ impl ProjectLock {
         let is_newer = |version: &str| {
             let release = go_release(version);
             release.filter(|(number, _)| *number > running.0)
-        };
-        let Some(err) = steps.iter().find_map(|args| go.run(args).err()) else {
-            return Ok(NewerGo::No);
         };
         // Go names one at a time, which go.mod does not have to require yet. The
         // others would fail next.
@@ -651,9 +914,13 @@ impl ProjectLock {
         })
     }
 
-    /// Has the targets that need a refused version go to an older release, or
-    /// stay as they are.
-    fn hold_back(&self, go: &Go, targets: &mut Targets, refused: Vec<Refused>) -> Result<()> {
+    /// The targets that need a refused version.
+    pub(super) fn culprits(
+        &self,
+        go: &Go,
+        targets: &Targets,
+        refused: Vec<Refused>,
+    ) -> Result<BTreeSet<String>> {
         let graph = go.graph()?;
         let mut names = BTreeSet::new();
         for Refused { node, reason } in refused {
@@ -664,6 +931,13 @@ impl ProjectLock {
             info!("holding back {}: {reason}", culprits.iter().join(", "));
             names.extend(culprits);
         }
+        Ok(names)
+    }
+
+    /// Has the targets that need a refused version go to an older release, or
+    /// stay as they are.
+    fn hold_back(&self, go: &Go, targets: &mut Targets, refused: Vec<Refused>) -> Result<()> {
+        let mut names = self.culprits(go, targets, refused)?;
         // One that keeps needing something newer is not worth more rounds.
         names.retain(|name| {
             let Some(target) = targets.get_mut(name) else {
@@ -693,21 +967,32 @@ fn too_young(release: &str, date: Timestamp) -> String {
 }
 
 /// A module version, by which Go orders them.
-fn go_version(version: &str) -> Option<Version> {
+pub(super) fn go_version(version: &str) -> Option<Version> {
     Version::parse(version.strip_prefix('v')?).ok()
+}
+
+/// Whether a module that goes `from` one version `to` another, and keeps its
+/// path, gets a new major version. Its path says so otherwise. Go takes v0 and
+/// v1 for one line.
+pub(super) fn is_crossing(from: &str, to: &str) -> bool {
+    let major = |version| go_version(version).map(|version| version.major.max(1));
+    major(to) > major(from)
 }
 
 /// The releases after `from` and before `to`, newest first. A prerelease only
 /// counts when `to` is one, which Go picks for a module without releases.
-fn between(versions: &[String], from: &str, to: &str) -> Vec<String> {
-    let (Some(from), Some(to)) = (go_version(from), go_version(to)) else {
+fn between(versions: &[String], from: Option<&str>, to: &str) -> Vec<String> {
+    let from = from.map(go_version);
+    let (Some(to), false) = (go_version(to), matches!(from, Some(None))) else {
         return vec![];
     };
+    let from = from.flatten();
     versions
         .iter()
         .filter_map(|text| Some((go_version(text)?, text)))
         .filter(|(version, _)| {
-            version.cmp_precedence(&from).is_gt()
+            from.as_ref()
+                .is_none_or(|from| version.cmp_precedence(from).is_gt())
                 && version.cmp_precedence(&to).is_lt()
                 && (version.pre.is_empty() || !to.pre.is_empty())
         })
@@ -816,7 +1101,7 @@ mod tests {
 
     fn targets(names: &[(&str, &str)]) -> Targets {
         let target = |to: &str| Target {
-            from: "v1.0.0".into(),
+            from: Some("v1.0.0".into()),
             to: to.into(),
             steps: 0,
         };
@@ -847,19 +1132,31 @@ mod tests {
         ]
         .map(String::from);
         assert_eq!(
-            between(&versions, "v1.0.0", "v1.11.0"),
+            between(&versions, Some("v1.0.0"), "v1.11.0"),
             ["v1.10.0", "v1.9.0"]
         );
         assert_eq!(
-            between(&versions, "v1.9.0", "v2.0.0+incompatible"),
+            between(&versions, Some("v1.9.0"), "v2.0.0+incompatible"),
             ["v1.11.0", "v1.10.0"]
         );
         // Go picks a prerelease only for a module that has nothing else.
         let versions = ["v0.1.0-a", "v0.1.0-b", "v0.1.0-c"].map(String::from);
-        assert_eq!(between(&versions, "v0.1.0-a", "v0.1.0-c"), ["v0.1.0-b"]);
+        assert_eq!(
+            between(&versions, Some("v0.1.0-a"), "v0.1.0-c"),
+            ["v0.1.0-b"]
+        );
         // A commit has no releases before it.
         let commit = "v0.0.0-20240123185404-0123456789ab";
-        assert!(between(&[], "v0.0.0-20200123185404-0123456789ab", commit).is_empty());
+        assert!(between(&[], Some("v0.0.0-20200123185404-0123456789ab"), commit).is_empty());
+    }
+
+    #[test]
+    fn a_path_can_go_through_major_versions() {
+        assert!(is_crossing("v1.5.0", "v2.0.0+incompatible"));
+        assert!(is_crossing("v2.9.0+incompatible", "v3.0.0+incompatible"));
+        assert!(!is_crossing("v2.0.0+incompatible", "v2.1.0+incompatible"));
+        // Go promises nothing about v0, and does not give v1 another path.
+        assert!(!is_crossing("v0.9.0", "v1.0.0"));
     }
 
     #[test]

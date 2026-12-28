@@ -251,26 +251,26 @@ anything. It does not fall back to an earlier version or to the built-in groups.
 Each `[upgrade_prs.groups.<name>]` table accepts these keys. A group name may
 contain letters and digits with a single `.`, `_`, or `-` between them.
 
-| Key                   | What it does                                                                                                                                                                                                                                          |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`             | `false` leaves the group out, such as one from a [shared file](#extends); what it would take goes to a later group                                                                                                                                    |
-| `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                              |
-| `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                     |
-| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider            |
-| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `bundler`, `uv`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
-| `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                              |
-| `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                              |
-| `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                |
-| `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                                   |
-| `age_exclude`         | Crates, npm packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                           |
-| `exclude_paths`       | Project-relative files or directories the `docker`, `kubernetes`, `helm`, and `terraform` providers skip                                                                                                                                              |
-| `exclude_packages`    | Packages, actions, images, Helm charts, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                                               |
-| `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                                                          |
-| `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                                                      |
-| `verify`              | Task to run after upgrading (as `--pr-verify`, without GitHub token variables); the group opens no pull request if it fails                                                                                                                           |
-| `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                                                                 |
-| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                                                                       |
-| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                                                                       |
+| Key                   | What it does                                                                                                                                                                                                                                                |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`             | `false` leaves the group out, such as one from a [shared file](#extends); what it would take goes to a later group                                                                                                                                          |
+| `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                    |
+| `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                           |
+| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider                  |
+| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `go`, `bundler`, `uv`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
+| `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                                    |
+| `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                                    |
+| `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                      |
+| `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                                         |
+| `age_exclude`         | Crates, npm packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                                 |
+| `exclude_paths`       | Project-relative files or directories the `docker`, `kubernetes`, `helm`, and `terraform` providers skip                                                                                                                                                    |
+| `exclude_packages`    | Packages, actions, images, Helm charts, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                                                     |
+| `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                                                                |
+| `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                                                            |
+| `verify`              | Task to run after upgrading (as `--pr-verify`, without GitHub token variables); the group opens no pull request if it fails                                                                                                                                 |
+| `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                                                                       |
+| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                                                                             |
+| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                                                                             |
 
 ### How groups match tools and packages
 
@@ -325,6 +325,9 @@ and lists globs of package names:
   where a newer release needs it and also refreshes within existing requirements
   (`npm` refreshes the lockfile when the group takes every npm package, and the
   others refresh each package the group takes).
+- A `go` group with `bump = true` moves modules to
+  [new major versions](/dev-tools/deps.html#go-major-versions), which changes the
+  imports of the project, and updates its other modules within their major version.
 - A custom `plan` provider plans again after the group's tool upgrade when
   applying, commits what it applied then, and applies only the packages the
   group planned (respecting `breaking = "separate"`).
@@ -352,7 +355,8 @@ matches only when every one matches. `source_urls` applies only to `cargo`.
 #### Breaking updates
 
 With `breaking = "separate"`, each package update that its provider marks as
-breaking (such as a new major Cargo or npm requirement) opens its own pull
+breaking (such as a new major Cargo or npm requirement, or a new major version of a Go
+module) opens its own pull
 request on `<branch_prefix><group>--<provider>/<package>`. Names that git does
 not allow directly in a branch, such as `@types/node`, are sanitized with `-`
 and a short hash (`npm/types-node-<hash>`). Tools are never split because
