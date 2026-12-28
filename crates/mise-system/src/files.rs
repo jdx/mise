@@ -3685,10 +3685,15 @@ fn desired_permissions(req: &FileRequest) -> Result<Option<u32>> {
 }
 
 /// The permission bits of the copy at `target` and of its `source`, when they
-/// differ. Windows has no such bits, so nothing differs there.
+/// differ. Only a regular file is a copy: a FIFO or a device in its place
+/// keeps its own mode. Windows has no such bits, so nothing differs there.
 #[cfg(unix)]
 fn copy_mode_drift(source: &Path, target: &Path) -> Result<Option<(u32, u32)>> {
-    let current = permission_bits(&std::fs::symlink_metadata(target)?);
+    let metadata = std::fs::symlink_metadata(target)?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let current = permission_bits(&metadata);
     let desired = permission_bits(&source.metadata()?);
     Ok((current != desired).then_some((current, desired)))
 }
@@ -9953,7 +9958,6 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                             Ok(_) => {
                                 file::copy(&source, &target)?;
                                 written.push(target.clone());
-                                restore_copied_mode(&source, &target)?;
                             }
                             Err(err) => return Err(err.into()),
                         }
@@ -9982,11 +9986,14 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 move_aside_directory(&req.target, written)?;
                 replace_recorded(&req.target, written, || write_target(req, rendered))?;
                 save_copy_state(req);
-                // an explicit `permissions` overrides the source's, which the
-                // copy may not have kept whole (see `restore_copied_mode`)
+                // the copy took the source's permissions; an explicit
+                // `permissions` overrides them
                 #[cfg(unix)]
-                if let Some(permissions) = desired_permissions(req)? {
+                if let Some(permissions) = req.permissions {
                     set_mode(&req.target, permissions)?;
+                }
+                if req.permissions.is_none() {
+                    restore_copied_mode(&req.source, &req.target)?;
                 }
             }
         }
@@ -13624,6 +13631,33 @@ source = "oldrc""#,
             assert_eq!(permission_bits(&std::fs::metadata(target)?), 0o4755);
             assert_eq!(check_rendered(req, None)?, FileState::Applied);
         }
+        Ok(())
+    }
+
+    /// A FIFO where a directory copy puts a file is written through, not
+    /// replaced, so it keeps its own mode.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_leaves_the_mode_of_a_fifo_in_its_place() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(&source)?;
+        file::write(source.join("pipe"), "content")?;
+        set_mode(&source.join("pipe"), 0o755)?;
+        let tree = link_req(&source, &dir.path().join("tree"), FileMode::Copy);
+        let fifo = tree.target.join("pipe");
+        file::create_dir_all(&tree.target)?;
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR)?;
+        set_mode(&fifo, 0o600)?;
+
+        let reader = std::thread::spawn({
+            let fifo = fifo.clone();
+            move || std::fs::read(fifo)
+        });
+        apply_one(&tree, None, &mut vec![])?;
+        assert_eq!(reader.join().unwrap()?, b"content");
+        restore_copied_mode(&source.join("pipe"), &fifo)?;
+        assert_eq!(permission_bits(&std::fs::symlink_metadata(&fifo)?), 0o600);
         Ok(())
     }
 
