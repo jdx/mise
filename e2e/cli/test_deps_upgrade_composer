@@ -235,7 +235,7 @@ reset
 jq --arg now "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" '(.packages[] | select(.name == "acme/util")).time = $now' composer.lock >lock.new
 mv lock.new composer.lock
 assert_contains "$upgrade --bump --minimum-release-age 7d --dry-run 2>&1" "keeping acme/log ^1.0: other packages do not allow a newer one"
-assert "$upgrade --bump --minimum-release-age 7d --dry-run --json 2>/dev/null | jq -r '.[] | select(.name == \"acme/util\").deferred'" ""
+assert_empty "$upgrade --bump --minimum-release-age 7d --dry-run --json 2>/dev/null | jq -r '.[] | select(.name == \"acme/util\").deferred'"
 
 # A package without a date that comes with another new one holds back what brings
 # them, and nothing else.

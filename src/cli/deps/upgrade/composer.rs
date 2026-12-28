@@ -380,46 +380,77 @@ impl Project {
 
     /// What `extra.symfony.require` says, for a project whose packages Symfony's
     /// Composer plugin holds to it. mise runs no plugins.
-    fn symfony(&self) -> Option<(String, Single)> {
+    fn symfony(&self) -> Option<Symfony> {
         let doc: Value = serde_json::from_str(&self.manifest).unwrap_or_default();
         let limit = doc["extra"]["symfony"]["require"].as_str()?;
-        let single = Single::parse(limit)?;
+        let mut numbers = limit.split(|c: char| !c.is_ascii_digit());
         let has_plugin = self.locked.contains_key("symfony/flex");
-        has_plugin.then(|| (limit.to_string(), single))
+        has_plugin.then(|| Symfony {
+            limit: limit.to_string(),
+            single: Single::parse(limit),
+            major: numbers.find_map(|n| n.parse().ok()).unwrap_or_default(),
+        })
     }
 
-    /// The constraints that keep the packages of Symfony to that version.
-    fn with_symfony(&self) -> Vec<String> {
-        let Some((limit, single)) = self.symfony() else {
+    /// The constraints that keep the packages of Symfony to that version in an
+    /// update of `names`.
+    fn with_symfony(&self, names: &BTreeSet<String>) -> Vec<String> {
+        let Some(symfony) = self.symfony() else {
             return vec![];
         };
-        // Symfony has packages with version numbers of their own, which it
-        // does not hold back. The others are at the version it names.
+        // One that stays at a version it does not allow would fail the update.
         let held = self.locked.iter().filter(|(name, locked)| {
-            is_symfony(name)
-                && version(&locked.version).is_some_and(|version| single.allows(&version))
+            let allowed = symfony.allows(&locked.version);
+            symfony.holds(name, &locked.version) && (allowed || names.contains(*name))
         });
-        held.map(|(name, _)| format!("{name}:{limit}")).collect()
+        held.map(|(name, _)| symfony.with(name)).collect()
     }
 
-    /// The constraints for packages of Symfony that `resolved` adds in a version
-    /// above that one. The numbers of those with their own are far below.
+    /// The constraints for packages of Symfony that `resolved` adds or moves to a
+    /// version that is not allowed.
     fn with_new_symfony(&self, resolved: &BTreeMap<String, Locked>) -> Vec<String> {
-        let Some((limit, single)) = self.symfony() else {
+        let Some(symfony) = self.symfony().filter(|symfony| symfony.major >= 5) else {
             return vec![];
         };
-        let numbers = limit.split(|c: char| !c.is_ascii_digit());
-        let major = numbers.filter_map(|n| n.parse::<u64>().ok()).next();
-        let Some(major) = major.filter(|major| *major >= 5) else {
-            return vec![];
-        };
-        let added = resolved.iter().filter(|(name, locked)| {
-            is_symfony(name)
-                && !self.locked.contains_key(*name)
-                && version(&locked.version)
-                    .is_some_and(|v| v.numbers[0] >= major && !single.allows(&v))
+        let new = resolved.iter().filter(|(name, locked)| {
+            let old = self.locked.get(*name);
+            old.is_none_or(|old| !old.is_same(locked))
+                && symfony.holds(name, &locked.version)
+                && !symfony.allows(&locked.version)
         });
-        added.map(|(name, _)| format!("{name}:{limit}")).collect()
+        new.map(|(name, _)| symfony.with(name)).collect()
+    }
+}
+
+/// The version that the packages of Symfony are held to.
+struct Symfony {
+    limit: String,
+    /// None for a limit in several parts, which only Composer can read.
+    single: Option<Single>,
+    /// The first number in it.
+    major: u64,
+}
+
+impl Symfony {
+    fn allows(&self, text: &str) -> bool {
+        let single = self.single.as_ref().zip(version(text));
+        single.is_some_and(|(single, version)| single.allows(&version))
+    }
+
+    /// Whether the package is one it is for. Symfony has others with numbers of
+    /// their own, which are far below those of the versions it has now.
+    fn holds(&self, name: &str, text: &str) -> bool {
+        let Some(version) = version(text).filter(|_| is_symfony(name)) else {
+            return false;
+        };
+        match self.major >= 5 {
+            true => version.numbers[0] >= 5,
+            false => self.allows(text),
+        }
+    }
+
+    fn with(&self, name: &str) -> String {
+        format!("{name}:{}", self.limit)
     }
 }
 
@@ -627,7 +658,7 @@ impl Update<'_> {
         held: &BTreeSet<String>,
         others: bool,
     ) -> Result<Resolved> {
-        let mut with = vec![];
+        let mut with = self.project.with_symfony(names);
         loop {
             let resolved = self.attempt_with(raises, names, held, others, &with)?;
             let mut more = self.project.with_new_symfony(&resolved.locked);
@@ -660,7 +691,6 @@ impl Update<'_> {
         let mut cmd = self.command(&manifest)?;
         cmd.args(["update", "--no-install", "--no-progress", "--no-audit"]);
         let mut with = with.to_vec();
-        with.extend(self.project.with_symfony());
         if others {
             cmd.args(["--with-all-dependencies", "--minimal-changes"]);
             let kept = self.project.locked.iter();
@@ -1229,7 +1259,7 @@ mod tests {
             let locked: Locked = serde_json::from_str(&text).unwrap();
             (name.to_string(), locked)
         };
-        let project = Project {
+        let mut project = Project {
             manifest: r#"{"extra": {"symfony": {"require": "7.3.*"}}}"#.into(),
             lock: String::new(),
             required: vec![],
@@ -1240,7 +1270,8 @@ mod tests {
                 package("acme/log", "7.3.0"),
             ]),
         };
-        assert_eq!(project.with_symfony(), ["symfony/console:7.3.*"]);
+        let none = BTreeSet::new();
+        assert_eq!(project.with_symfony(&none), ["symfony/console:7.3.*"]);
         let resolved = BTreeMap::from([
             package("symfony/console", "v7.3.2"),
             package("symfony/string", "v7.4.0"),
@@ -1251,6 +1282,23 @@ mod tests {
         assert_eq!(
             project.with_new_symfony(&resolved),
             ["symfony/string:7.3.*"]
+        );
+        // One that is still below it moves to it, when it moves.
+        project
+            .locked
+            .extend([package("symfony/console", "v7.2.0")]);
+        assert!(project.with_symfony(&none).is_empty());
+        assert_eq!(
+            project.with_symfony(&project.names()),
+            ["symfony/console:7.3.*"]
+        );
+        let moved = BTreeMap::from([package("symfony/console", "v7.4.0")]);
+        assert_eq!(project.with_new_symfony(&moved), ["symfony/console:7.3.*"]);
+        // Composer reads a limit that mise does not.
+        project.manifest = project.manifest.replace("7.3.*", "^6.4 || ^7.0");
+        assert_eq!(
+            project.with_symfony(&project.names()),
+            ["symfony/console:^6.4 || ^7.0"]
         );
     }
 
