@@ -656,6 +656,8 @@ the first one that is not zero.
   in `requires-python`. It never raises packages from Git, a URL or a path, `===`,
   requirements that name a prerelease or local version, and a package with
   several requirements for different environments.
+  A requirement with a marker can stay as it is when uv locks an older release
+  for the environments that the marker leaves out.
 - With Poetry, it covers `project.dependencies`, `optional-dependencies` and
   `dependency-groups`, as well as the `dependencies` of `tool.poetry` and its
   groups. The same requirements stay as they are as with uv, and so do those with
