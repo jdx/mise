@@ -42,7 +42,14 @@ pub(super) const IMPORTED: [&str; 3] = [
 ];
 
 /// The version of what the project itself publishes.
-const OWN: [&str; 3] = ["version", "versionprefix", "packageversion"];
+const OWN: [&str; 6] = [
+    "version",
+    "versionprefix",
+    "packageversion",
+    "assemblyversion",
+    "fileversion",
+    "informationalversion",
+];
 
 pub(super) struct Project {
     pub files: BTreeMap<PathBuf, String>,
@@ -197,6 +204,18 @@ fn metadata(text: &str, node: Node, name: &str) -> Option<Value> {
     xml::text(text, child)
 }
 
+/// The properties in the metadata `name` of `node`, however it is written.
+fn counted(node: Node, name: &str) -> Vec<String> {
+    let mut children = node.children().filter(Node::is_element);
+    let child = children.find(|child| child.tag_name().name().eq_ignore_ascii_case(name));
+    let text = match (attribute(node, name), child) {
+        (Some(found), _) => found.value().to_string(),
+        (None, Some(child)) => xml::inner(child),
+        (None, None) => String::new(),
+    };
+    properties_in(&text)
+}
+
 /// Reads `text`, of the file at `path`.
 fn read(text: &str, path: &Path) -> Result<Read> {
     let mut read = Read::default();
@@ -212,20 +231,25 @@ fn read(text: &str, path: &Path) -> Result<Read> {
             let ids = attribute(node, "Include").or_else(|| attribute(node, "Update"));
             let Some(ids) = ids else { continue };
             let ids = ids.value().split(';').map(str::trim);
-            // Not names that come from a property, item or wildcard.
-            let ids = ids.filter(|id| !id.is_empty() && !id.contains(['$', '@', '%', '*', '(']));
+            let ids = ids.filter(|id| !id.is_empty());
+            // The names that come from a property, item or wildcard are not known.
+            let (unknown, ids): (Vec<_>, Vec<_>) =
+                ids.partition(|id| id.contains(['$', '@', '%', '*', '(']));
+            for metadata_name in ["Version", "VersionOverride"] {
+                let value = metadata(text, node, metadata_name).and_then(Wanted::read);
+                if value.is_none() || !unknown.is_empty() {
+                    read.parts.extend(counted(node, metadata_name));
+                }
+            }
             for id in ids {
                 let mut any = false;
                 for metadata_name in ["Version", "VersionOverride"] {
                     let Some(value) = metadata(text, node, metadata_name) else {
                         continue;
                     };
-                    let names = properties_in(&value.text);
                     if let Some(version) = Wanted::read(value) {
                         any = true;
                         read.items.push((id.to_string(), Some(version)));
-                    } else {
-                        read.parts.extend(names);
                     }
                 }
                 if !any {
@@ -235,10 +259,17 @@ fn read(text: &str, path: &Path) -> Result<Read> {
         } else if in_group("PropertyGroup") {
             read.own_sources |= SOURCES.iter().any(|own| own.eq_ignore_ascii_case(name));
             // One that is not literal still counts, as another definition.
-            let value = xml::text(text, node).unwrap_or(Value {
-                text: String::new(),
-                span: node.range(),
+            let value = xml::text(text, node).unwrap_or_else(|| {
+                read.parts.extend(properties_in(&xml::inner(node)));
+                Value {
+                    text: String::new(),
+                    span: node.range(),
+                }
             });
+            // A package is not to change those.
+            if OWN.iter().any(|own| own.eq_ignore_ascii_case(name)) {
+                read.parts.insert(name.to_ascii_lowercase());
+            }
             read.far_lock |=
                 name.eq_ignore_ascii_case("NuGetLockFilePath") && !is_near_lock(&value.text, path);
             read.properties.push((name.to_ascii_lowercase(), value));
@@ -248,6 +279,8 @@ fn read(text: &str, path: &Path) -> Result<Read> {
             if let (Some(id), Some(version)) = (id, version) {
                 read.sdks.push(id.value().to_string());
                 read.items.push((id.value().to_string(), Some(version)));
+            } else {
+                read.parts.extend(counted(node, "Version"));
             }
         }
         if name == "Project"
@@ -520,6 +553,12 @@ impl Project {
             let used = project.used.entry(name.to_ascii_lowercase()).or_default();
             if !has_extension(&path, &SHARED) || dirs.is_empty() {
                 used.insert(parent(&path).to_owned());
+                // Every project below a global.json can use its SDKs.
+                let is_global = path.file_name();
+                if is_global.is_some_and(|name| name.eq_ignore_ascii_case("global.json")) {
+                    let below = dirs.iter().filter(|dir| dir.starts_with(parent(&path)));
+                    used.extend(below.cloned());
+                }
                 continue;
             }
             let reached = dirs
@@ -883,6 +922,31 @@ mod tests {
         assert_eq!(found(&[("c.csproj", &c)]), []);
         let c = project_with(&format!("{v}<W>2.0.0</W><X>$(V)-rc</X>"), &both);
         assert_eq!(found(&[("c.csproj", &c)]).len(), 2);
+        // They count for a package that is not known, for one that mise cannot
+        // edit, and for the project itself.
+        let more = [
+            item("$(Other)", "$(V)"),
+            r#"<PackageReference Include="B"><Version>$(V)<!-- x --></Version></PackageReference>"#
+                .to_string(),
+        ];
+        for more in more {
+            let c = project_with(v, &(item("A", "$(V)") + &more));
+            assert_eq!(found(&[("c.csproj", &c)]), [], "{more}");
+        }
+        let c = project_with(&format!("{v}<Version>$(V)</Version>"), &item("A", "$(V)"));
+        assert_eq!(found(&[("c.csproj", &c)]), []);
+    }
+
+    #[test]
+    fn an_sdk_counts_for_every_project_below() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/app")).unwrap();
+        let json = r#"{"msbuild-sdks": {"Corp.Sdk": "1.0.0"}}"#;
+        std::fs::write(dir.path().join("global.json"), json).unwrap();
+        std::fs::write(dir.path().join("src/app/a.csproj"), "<Project />").unwrap();
+        let project = Project::read(dir.path(), &[]).unwrap();
+        let used = &project.used["corp.sdk"];
+        assert!(used.contains(Path::new("")) && used.contains(Path::new("src/app")));
     }
 
     #[cfg(unix)]

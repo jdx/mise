@@ -138,6 +138,12 @@ impl Settings {
     }
 }
 
+/// Whether `node` is called `name`. NuGet ignores case for these, and not in the
+/// names of the sections.
+fn is(node: Node, name: &str) -> bool {
+    node.is_element() && node.tag_name().name().eq_ignore_ascii_case(name)
+}
+
 /// Settings before the files that are closer have had their say. The keys are
 /// lowercase names.
 #[derive(Default)]
@@ -163,26 +169,29 @@ impl Merged {
         let text = std::fs::read_to_string(path)?;
         let doc = xml::parse(&text)?;
         let root = doc.root_element();
-        let attribute = |node: Node, name: &str| {
+        let written = |node: Node, name: &str| {
             let mut attributes = node.attributes();
             let found = attributes.find(|a| a.name().eq_ignore_ascii_case(name))?;
-            expand(found.value().trim(), env)
+            Some(found.value().trim().to_string())
         };
+        let attribute = |node: Node, name: &str| expand(&written(node, name)?, env);
+        // NuGet takes a name with a variable that is not set as it is.
+        let key = |node: Node| attribute(node, "key").or_else(|| written(node, "key"));
         let entries = |section: &'static str| {
             xml::children(root, section)
                 .flat_map(|section| section.children())
                 .filter(Node::is_element)
         };
         for node in entries("packageSources") {
-            if node.tag_name().name() == "clear" {
+            if is(node, "clear") {
                 self.sources.clear();
                 continue;
             }
             // NuGet knows no other element here, and takes no source away.
-            if node.tag_name().name() != "add" {
+            if !is(node, "add") {
                 continue;
             }
-            let Some(name) = attribute(node, "key") else {
+            let Some(name) = key(node) else {
                 continue;
             };
             // One with a variable that is not set is still a source.
@@ -204,11 +213,11 @@ impl Merged {
             }
         }
         for node in entries("disabledPackageSources") {
-            if node.tag_name().name() == "clear" {
+            if is(node, "clear") {
                 self.disabled.clear();
                 continue;
             }
-            let Some(name) = attribute(node, "key") else {
+            let Some(name) = key(node) else {
                 continue;
             };
             let key = name.to_ascii_lowercase();
@@ -218,12 +227,12 @@ impl Merged {
             };
         }
         for node in entries("packageSourceCredentials") {
-            if node.tag_name().name() == "clear" {
+            if is(node, "clear") {
                 self.logins.clear();
                 continue;
             }
             let value = |name: &str| {
-                let mut items = xml::children(node, "add");
+                let mut items = node.children().filter(|child| is(*child, "add"));
                 let item = items.find(|item| {
                     attribute(*item, "key").is_some_and(|key| key.eq_ignore_ascii_case(name))
                 })?;
@@ -238,14 +247,14 @@ impl Merged {
             }
         }
         for node in entries("packageSourceMapping") {
-            if node.tag_name().name() == "clear" {
+            if is(node, "clear") {
                 self.mapping.clear();
                 continue;
             }
-            let Some(name) = attribute(node, "key") else {
+            let Some(name) = key(node) else {
                 continue;
             };
-            let patterns = xml::children(node, "package");
+            let patterns = node.children().filter(|child| is(*child, "package"));
             let patterns = patterns.filter_map(|package| attribute(package, "pattern"));
             self.mapping
                 .insert(name.to_ascii_lowercase(), patterns.collect());
@@ -405,7 +414,7 @@ fn user_files() -> Result<Vec<PathBuf>> {
     let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
     let (main, more) = match roaming.filter(|_| cfg!(windows)) {
         Some(roaming) => (roaming.join("NuGet"), roaming.join("NuGet/config")),
-        None => (home.join(".nuget/NuGet"), home.join(".nuget/config")),
+        None => (home.join(".nuget/NuGet"), home.join(".nuget/NuGet/config")),
     };
     let mut files = vec![main.join("NuGet.Config")];
     files.extend(files_in(&more)?);
@@ -437,6 +446,8 @@ pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<S
 
 #[cfg(test)]
 mod tests {
+    use itertools::Itertools;
+
     use super::*;
 
     fn merged(files: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Settings {
@@ -448,6 +459,24 @@ mod tests {
             merged.add(&path, env).unwrap();
         }
         merged.settled(env)
+    }
+
+    #[test]
+    fn names_are_read_the_way_nuget_reads_them() {
+        let settings = merged(
+            &[
+                r#"<packageSources><add key="old" value="https://old.example/" /></packageSources>"#,
+                r#"<packageSources><Clear /><Add key="%NOPE%" value="https://a.example/" /></packageSources>
+<packageSourceMapping><packageSource key="%NOPE%"><Package pattern="Corp.*" /></packageSource></packageSourceMapping>"#,
+            ],
+            &|_| None,
+        );
+        let names = |package: &str| {
+            let sources = settings.sources_for(package).into_iter();
+            sources.map(|source| source.name.clone()).collect_vec()
+        };
+        assert_eq!(names("Corp.A"), ["%NOPE%"]);
+        assert!(names("Other").is_empty());
     }
 
     #[test]

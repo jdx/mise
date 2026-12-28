@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use eyre::{OptionExt, Result, WrapErr, ensure};
+use eyre::{OptionExt, Result, WrapErr, ensure, eyre};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -99,10 +99,16 @@ async fn json<T: DeserializeOwned>(source: &Source, url: &Url) -> Result<Option<
     match reply {
         Ok(text) => {
             let reply = serde_json::from_str(text.trim_start_matches('\u{feff}'));
-            Ok(Some(reply.wrap_err_with(|| format!("reading {url}"))?))
+            Ok(Some(
+                reply.wrap_err_with(|| format!("reading {}", url.path()))?,
+            ))
         }
         Err(err) if status(&err) == Some(404) => Ok(None),
-        Err(err) => Err(err),
+        // An address can have a token in its query.
+        Err(err) => Err(match url.query().filter(|query| !query.is_empty()) {
+            Some(query) => eyre!("{}", format!("{err:#}").replace(query, "..")),
+            None => err,
+        }),
     }
 }
 

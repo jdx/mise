@@ -65,6 +65,12 @@ pub(super) fn text(source: &str, node: Node) -> Option<Value> {
     literal(source, child.range(), child.text()?)
 }
 
+/// Everything written in `node`, also what `text` cannot place in the file.
+pub(super) fn inner(node: Node) -> String {
+    let text = node.descendants().filter(Node::is_text);
+    text.filter_map(|text| text.text()).collect()
+}
+
 /// The elements in `node` called `name`, in any namespace.
 pub(super) fn children<'a, 'i: 'a>(
     node: Node<'a, 'i>,
