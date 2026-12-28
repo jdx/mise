@@ -242,10 +242,22 @@ pub(super) struct Locked {
     pub version: Version,
     version_span: Range<usize>,
     pub constraints: Option<Literal>,
-    /// The line or lines that `constraints` is on.
+    /// The attribute `constraints`, with its line when nothing else is on it.
     constraints_line: Range<usize>,
     pub hashes: Vec<String>,
     hashes_span: Option<Range<usize>>,
+}
+
+/// `span`, or the line it is on when that has nothing else, such as a comment.
+fn whole_line(text: &str, span: Range<usize>) -> Range<usize> {
+    let start = text[..span.start].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[span.end..].find('\n');
+    let end = end.map_or(text.len(), |at| span.end + at + 1);
+    let alone = [&text[start..span.start], &text[span.end..end]];
+    match alone.iter().all(|text| text.trim().is_empty()) {
+        true => start..end,
+        false => span,
+    }
 }
 
 impl Locked {
@@ -266,10 +278,11 @@ impl Locked {
                     let version = string("version")?;
                     let constraints = string("constraints").filter(|c| !c.text.trim().is_empty());
                     let line = constraints.as_ref().map_or(0..0, |constraints| {
-                        let Range { start, end } = constraints.span;
-                        let start = text[..start].rfind('\n').map_or(0, |at| at + 1);
-                        let end = text[end..].find('\n').map_or(text.len(), |at| end + at + 1);
-                        start..end
+                        let attribute = block.body.get_attribute("constraints");
+                        let key = attribute.and_then(|attribute| attribute.key.span());
+                        let start = key.map_or(constraints.span.start, |key| key.start);
+                        // After the closing quote.
+                        whole_line(text, start..constraints.span.end + 1)
                     });
                     let hashes = block.body.get_attribute("hashes");
                     let list = match hashes {
@@ -453,6 +466,17 @@ provider "registry.terraform.io/coder/envbuilder" {
         );
         let expected = lock.replace("  constraints = \"~> 2.0, >= 2.5.0\"\n", "");
         assert_eq!(apply(lock, edits), expected);
+        // A comment stays whole.
+        let commented = lock.replace(">= 2.5.0\"", ">= 2.5.0\" /* one\n  two */");
+        let locked = Locked::read_all(&commented).unwrap();
+        let edits = locked[0].edits(
+            &Version::new(2, 11, 0),
+            Some(String::new()),
+            &locked[0].hashes,
+        );
+        let edited = apply(&commented, edits);
+        assert!(edited.contains("\n   /* one\n  two */\n"), "{edited}");
+        assert_eq!(Locked::read_all(&edited).unwrap()[0].constraints, None);
         let empty = lock.replace("~> 2.0, >= 2.5.0", "");
         assert_eq!(Locked::read_all(&empty).unwrap()[0].constraints, None);
         assert!(Locked::read_all("provider \"x/y\" {\n version = \"1.0.0\"\n}\n").is_err());

@@ -122,8 +122,9 @@ struct Project {
     locks: BTreeMap<PathBuf, File<Vec<Locked>>>,
     /// Symlinks to one of `configs`, with which one.
     links: BTreeMap<PathBuf, PathBuf>,
-    /// The directories with configuration that is not read: a `*.tf.json` file,
-    /// an excluded one, or a symlink to something that is not in `configs`.
+    /// The files with configuration that is not read, or not all of it: a
+    /// `*.tf.json` file, an excluded one, or a symlink to something that is not
+    /// in `configs`.
     unread: BTreeSet<PathBuf>,
     /// The lock files that are left out. They still say which versions some of
     /// the constraints have to accept. None for one that cannot be read.
@@ -171,7 +172,7 @@ impl Project {
             let name = path.file_name().and_then(|name| name.to_str());
             let is_lock = name == Some(LOCK);
             if is_json(&path) || excluded && is_config(&path) {
-                project.unread.insert(parent(&path).to_owned());
+                project.unread.insert(path.clone());
             }
             if is_json(&path) || is_config(&path) {
                 seen.insert(path.clone());
@@ -205,7 +206,7 @@ impl Project {
                 } else {
                     let says = Config::read(&text)?;
                     if says.partial {
-                        project.unread.insert(parent(&path).to_owned());
+                        project.unread.insert(path.clone());
                     }
                     project.configs.insert(path.clone(), File { text, says });
                 }
@@ -219,12 +220,12 @@ impl Project {
             match target.filter(|path| project.configs.contains_key(path)) {
                 Some(target) => {
                     if project.configs[&target].says.partial {
-                        project.unread.insert(parent(&path).to_owned());
+                        project.unread.insert(path.clone());
                     }
                     project.links.insert(path, target);
                 }
                 None => {
-                    project.unread.insert(parent(&path).to_owned());
+                    project.unread.insert(path);
                 }
             }
         }
@@ -242,7 +243,7 @@ impl Project {
                     && !seen.contains(&path)
                     && !entry.file_type()?.is_dir()
                 {
-                    project.unread.insert(dir.to_owned());
+                    project.unread.insert(path.clone());
                 }
                 let is_lock = entry.file_name() == LOCK;
                 let known = project.locks.contains_key(&path) || project.kept.contains_key(&path);
@@ -295,20 +296,39 @@ impl Project {
         }
     }
 
+    /// Whether Terraform, or OpenTofu, loads the configuration file at `path`.
+    fn loads(&self, path: &Path, opentofu: bool) -> bool {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let name = name.unwrap_or_default();
+        let (stem, json) = match name.strip_suffix(".json") {
+            Some(stem) => (stem, ".json"),
+            None => (name, ""),
+        };
+        let Some(stem) = stem.strip_suffix(".tf") else {
+            return opentofu;
+        };
+        // OpenTofu takes `x.tofu` instead of `x.tf`.
+        let other = path.with_file_name(format!("{stem}.tofu{json}"));
+        let exists = self.configs.contains_key(&other)
+            || self.links.contains_key(&other)
+            || self.unread.contains(&other);
+        !opentofu || !exists
+    }
+
+    /// Whether Terraform, or OpenTofu, loads a file from `dir` that mise has not
+    /// read all of.
+    fn is_unread(&self, dir: &Path, opentofu: bool) -> bool {
+        let mut files = self.unread.iter().filter(|path| parent(path) == dir);
+        files.any(|path| self.loads(path, opentofu))
+    }
+
     /// The configuration that Terraform, or OpenTofu, loads from `dir`, with the
     /// file each is in: first the files that override nothing, then the ones
     /// that do, in the order they apply.
     fn loaded(&self, dir: &Path, opentofu: bool) -> Vec<(bool, &Path, &Config)> {
         let files = self.configs.keys().map(|path| (path, path));
         let files = files.chain(&self.links);
-        let files = files.filter(|(name, _)| parent(name) == dir).collect_vec();
-        let names: BTreeSet<&Path> = files.iter().map(|(name, _)| name.as_path()).collect();
-        let is_loaded = |name: &Path| match name.extension().is_some_and(|e| e == "tofu") {
-            true => opentofu,
-            // OpenTofu takes `x.tofu` instead of `x.tf`.
-            false => !opentofu || !names.contains(name.with_extension("tofu").as_path()),
-        };
-        let files = files.iter().filter(|(name, _)| is_loaded(name));
+        let files = files.filter(|(name, _)| parent(name) == dir && self.loads(name, opentofu));
         let files = files.map(|(name, path)| {
             let stem = name.file_stem().and_then(|stem| stem.to_str());
             let overrides =
@@ -323,7 +343,10 @@ impl Project {
 
     /// What the files in `dir` say to Terraform, or OpenTofu.
     fn settled(&self, dir: &Path, opentofu: bool) -> Settled<'_> {
-        let mut settled = Settled::default();
+        let mut settled = Settled {
+            any: self.is_unread(dir, opentofu),
+            ..Default::default()
+        };
         for (overrides, path, config) in self.loaded(dir, opentofu) {
             settled.any = true;
             if overrides {
@@ -451,10 +474,13 @@ impl Project {
     /// Whether `constraints` lacks one that a file in the project can have,
     /// because it is left out or cannot be read.
     fn is_partial(&self, dir: &Path, tool: Option<bool>) -> bool {
-        let tools = tool.map_or(vec![false, true], |tool| vec![tool]);
-        let dirs = tools.into_iter().flat_map(|tool| self.reached(dir, tool).0);
-        dirs.map(|(dir, _)| dir)
-            .any(|dir| self.unread.contains(&dir))
+        let mut tools = tool
+            .map_or(vec![false, true], |tool| vec![tool])
+            .into_iter();
+        tools.any(|tool| {
+            let mut dirs = self.reached(dir, tool).0.into_iter();
+            dirs.any(|(dir, _)| self.is_unread(&dir, tool))
+        })
     }
 
     /// The directory `dir` and the ones of the local modules it calls, with what
@@ -468,7 +494,7 @@ impl Project {
                 continue;
             }
             let here = self.settled(&dir, opentofu);
-            complete &= here.any && !self.unread.contains(&dir);
+            complete &= here.any && !self.is_unread(&dir, opentofu);
             for call in &here.calls {
                 let below = match call.source {
                     Some(Source::Local(call)) => config::below(&dir, call),
@@ -1307,6 +1333,35 @@ mod tests {
         // OpenTofu has a provider without a host from another registry.
         write(root, "main.tofu", &versions("hashicorp/aws", "~> 5.0"))?;
         assert_eq!(read()?, (Some(false), ">= 5.0".into(), true));
+        Ok(())
+    }
+
+    #[test]
+    fn only_files_that_a_tool_loads_leave_something_unknown() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let partial = |exclude: &[PathBuf]| -> Result<[bool; 2]> {
+            let project = Project::read(root, exclude)?;
+            Ok([false, true].map(|tool| project.is_partial(Path::new(""), Some(tool))))
+        };
+        write(
+            root,
+            "main.tf",
+            "provider \"aws\" {\n  version = \"1.0\"\n}\n",
+        )?;
+        assert_eq!(partial(&[])?, [true, true]);
+        // OpenTofu has this one instead, also when mise leaves it out.
+        write(root, "main.tofu", "")?;
+        assert_eq!(partial(&[])?, [true, false]);
+        write(root, "main.tf", "")?;
+        assert_eq!(partial(&["main.tofu".into()])?, [false, true]);
+        let project = Project::read(root, &["main.tofu".into()])?;
+        assert!(project.loaded(Path::new(""), true).is_empty());
+        std::fs::remove_file(root.join("main.tofu"))?;
+        write(root, "more.tofu.json", "{}")?;
+        assert_eq!(partial(&[])?, [false, true]);
+        write(root, "more.tf.json", "{}")?;
+        assert_eq!(partial(&[])?, [true, true]);
         Ok(())
     }
 
