@@ -1133,6 +1133,32 @@ fn test_copy_dir_all_keeps_each_kind_of_windows_link() {
 
 #[cfg(windows)]
 #[test]
+fn test_saved_link_with_text_keeps_the_type_of_a_dangling_link() {
+    use std::os::windows::fs::FileTypeExt;
+
+    let root = tempfile::tempdir().unwrap();
+    if !can_symlink(root.path()) {
+        return;
+    }
+    let link = root.path().join("link");
+    std::os::windows::fs::symlink_dir("missing", &link).unwrap();
+    let copy = root.path().join("copy");
+    SavedLink::read(&link)
+        .unwrap()
+        .with_text(PathBuf::from("later"))
+        .write(&copy)
+        .unwrap();
+    assert_eq!(fs::read_link(&copy).unwrap(), PathBuf::from("later"));
+    assert!(
+        fs::symlink_metadata(&copy)
+            .unwrap()
+            .file_type()
+            .is_symlink_dir()
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn test_retype_symlink_follows_a_target_written_after_the_link() {
     use std::os::windows::fs::FileTypeExt;
 

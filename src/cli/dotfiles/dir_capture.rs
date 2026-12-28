@@ -25,6 +25,8 @@ pub(super) struct DirCapture {
     canonical_root: PathBuf,
     /// live links that already lead to their own source path
     pub(super) linked: Vec<PathBuf>,
+    /// the source paths of `linked`
+    kept: Vec<PathBuf>,
     /// source paths that are gone from the live directory
     stale: Vec<PathBuf>,
     /// directories the source lacks, parents first, as (live, stored)
@@ -43,8 +45,9 @@ enum StoredForm {
     /// the path as it is
     Same,
     /// a relative link to this path of the source, for a relative link whose own
-    /// text only leads to the same content from the live directory
-    Link(PathBuf),
+    /// text only leads to the same content from the live directory. The live link
+    /// says of which type it is on Windows
+    Link(PathBuf, file::SavedLink),
     /// the old contents of a link into the source that leads through something
     /// this capture replaces: the path in a copy of the source from before the
     /// capture, or an absolute path when they are outside the source
@@ -219,6 +222,7 @@ impl DirCapture {
             root,
             canonical_root: canonical_root.clone(),
             linked: vec![],
+            kept: vec![],
             stale: vec![],
             dirs: vec![],
             files: vec![],
@@ -274,6 +278,7 @@ impl DirCapture {
             } else if system::files::link_points_to(&stored, &live_path) {
                 applies = true;
                 capture.linked.push(live_path);
+                capture.kept.push(stored);
                 reached.push(rel);
                 continue;
             } else if file::is_symlink_or_junction(&live_path)
@@ -289,14 +294,17 @@ impl DirCapture {
             if is_dir {
                 capture.dirs.push((live_path, stored));
             } else {
-                let form = stored_neighbor(
+                let neighbor = stored_neighbor(
                     &live_path,
                     &canonical_live,
                     &stored,
                     &capture.root,
                     req.is_some_and(|req| req.dot_prefix),
-                )
-                .map_or(StoredForm::Same, StoredForm::Link);
+                );
+                let form = match neighbor {
+                    Some(path) => StoredForm::Link(path, file::SavedLink::read(&live_path)?),
+                    None => StoredForm::Same,
+                };
                 capture.files.push(CapturedFile {
                     live: live_path,
                     stored,
@@ -333,7 +341,7 @@ impl DirCapture {
                     Err(_) => link.dest,
                 });
             } else if std::fs::read_link(&file.live)?.is_relative() {
-                file.form = StoredForm::Link(link.first);
+                file.form = StoredForm::Link(link.first, file::SavedLink::read(&file.live)?);
             }
         }
         if mode != FileMode::SymlinkEach {
@@ -401,12 +409,32 @@ impl DirCapture {
         for path in &self.stale {
             remove_path(path)?;
         }
-        for (_, stored) in &self.dirs {
+        // the filesystem of the source can take two live names for one
+        let mut taken: HashSet<_> = self
+            .kept
+            .iter()
+            .filter_map(|path| spelled_id(path))
+            .collect();
+        let refuse_taken = |taken: &HashSet<_>, live: &Path, stored: &Path| -> Result<()> {
+            if spelled_id(stored).is_some_and(|id| taken.contains(&id)) {
+                bail!(
+                    "{} and another path beside it are both stored as {}, where the filesystem ignores case",
+                    live.display_user(),
+                    stored.display_user()
+                );
+            }
+            Ok(())
+        };
+        for (live, stored) in &self.dirs {
+            refuse_taken(&taken, live, stored)?;
             remove_path(stored)?;
             file::create_dir_all(stored)?;
+            taken.extend(spelled_id(stored));
         }
         for file in &self.files {
+            refuse_taken(&taken, &file.live, &file.stored)?;
             store_file(file)?;
+            taken.extend(spelled_id(&file.stored));
         }
         self.retype_links()?;
         // last, so that a read-only directory can be filled first
@@ -422,7 +450,7 @@ impl DirCapture {
         let links: Vec<_> = self
             .files
             .iter()
-            .filter(|file| matches!(file.form, StoredForm::Link(_)))
+            .filter(|file| matches!(file.form, StoredForm::Link(..)))
             .map(|file| &file.stored)
             .collect();
         for _ in &links {
@@ -461,6 +489,12 @@ fn entry_id(path: &Path) -> Option<EntryId> {
         let _ = meta;
         Some(path.to_string_lossy().to_lowercase())
     }
+}
+
+/// The identity of the entry at `path` with its name in lower case, which hard
+/// links to one file do not share.
+fn spelled_id(path: &Path) -> Option<(EntryId, String)> {
+    Some((entry_id(path)?, path.to_string_lossy().to_lowercase()))
 }
 
 /// The source paths that one `add` has captured so far, each with the live path
@@ -620,10 +654,9 @@ impl CapturedFile {
     fn write_form(&self, backup: &Path) -> Result<()> {
         match &self.form {
             StoredForm::Same => Ok(()),
-            StoredForm::Link(path) => file::restore_symlink(
-                &system::files::relative_link_path(path, &self.stored),
-                &self.stored,
-            ),
+            StoredForm::Link(path, live) => live
+                .with_text(system::files::relative_link_path(path, &self.stored))
+                .write(&self.stored),
             // `join` keeps an absolute path as it is
             StoredForm::Contents(path) => {
                 system::files::copy_path(&backup.join(path), &self.stored)
@@ -698,6 +731,49 @@ mod tests {
         assert!(check("missing.conf").is_ok());
         // the whole directory would go with it
         assert!(captured.check(&two, &source, None, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn two_live_names_cannot_take_one_source_entry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        file::create_dir_all(&source)?;
+        let capture = |names: &[&str], kept: &[&str]| DirCapture {
+            root: source.clone(),
+            canonical_root: source.clone(),
+            linked: vec![],
+            kept: kept.iter().map(|name| source.join(name)).collect(),
+            stale: vec![],
+            dirs: vec![],
+            files: names
+                .iter()
+                .map(|name| CapturedFile {
+                    live: root.path().join("live").join(name),
+                    stored: source.join(name),
+                    form: StoredForm::Same,
+                })
+                .collect(),
+        };
+        let store = |capture: &DirCapture| {
+            capture.store(|captured| {
+                remove_path(&captured.stored)?;
+                file::write(&captured.stored, "stored")?;
+                // the other spelling, where the filesystem does not ignore case
+                let other = source.join("X.conf");
+                if captured.stored.ends_with("x.conf") && !other.exists() {
+                    std::fs::hard_link(&captured.stored, other)?;
+                }
+                Ok(())
+            })
+        };
+        assert!(store(&capture(&["x.conf", "X.conf"], &[])).is_err());
+        // a file that a live link keeps in the source
+        assert!(store(&capture(&["X.conf"], &["x.conf"])).is_err());
+        // another name of the same file is an entry of its own
+        std::fs::hard_link(source.join("x.conf"), source.join("y.conf"))?;
+        store(&capture(&["y.conf"], &["x.conf"]))?;
+        assert!(source.join("x.conf").exists());
         Ok(())
     }
 }
