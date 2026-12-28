@@ -48,6 +48,42 @@ assert_fail_contains "mise install" "hash mismatch"
 [[ ! -e $slot/bin ]] || fail "it was installed"
 nixpkgs 1.0
 
+# The proxy for other downloads carries the modules too. mise says if it can't, but not
+# with which password.
+forget() {
+  chmod -R u+w "$nix_tmp"
+  rm -rf "$nix_tmp" "$MISE_DATA_DIR/nix-local-pins"
+  mkdir -m 700 "$nix_tmp"
+}
+mkdir proxy
+echo proxy.golang.org >proxy/refused
+python3 "$ROOT/e2e/fixtures/connect_proxy.py" proxy &
+proxy=$!
+trap 'kill $proxy; chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+wait_for_file proxy/port "the proxy" 20 "$proxy"
+unset http_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+port=$(cat proxy/port)
+export https_proxy="http://me:hunter2@127.0.0.1:$port"
+output=$(mise install 2>&1) && fail "it did not need the proxy"
+assert_contains "cat <<<'${output//\'/}'" \
+  "cant reach proxy.golang.org through the proxy http://127.0.0.1:$port: the proxy did not connect to it"
+assert_not_contains "cat <<<'${output//\'/}'" "hunter2"
+[[ ! -e $slot/bin ]] || fail "it was installed"
+assert_contains "cat proxy/requests" "proxy.golang.org me"
+# Not for a host in no_proxy, and with the names in upper case.
+: >proxy/requests
+unset https_proxy
+assert_succeed "HTTPS_PROXY=http://127.0.0.1:$port NO_PROXY=proxy.golang.org mise install"
+assert_not_contains "cat proxy/requests" "proxy.golang.org"
+assert_succeed "mise uninstall nix:gotool@1"
+forget
+: >proxy/refused
+assert_succeed "HTTPS_PROXY=http://127.0.0.1:$port mise install"
+assert_contains "cat proxy/requests" "proxy.golang.org -"
+assert "grep -r hunter2 mise.lock '$MISE_DATA_DIR' '$nix_tmp' || echo none" "none"
+assert_succeed "mise uninstall nix:gotool@1"
+forget
+
 # A pattern for other modules changes nothing.
 assert_contains "GOPRIVATE=example.org/* mise install 2>&1" \
   "getting 1 Go module from proxy.golang.org, which learns its name"
