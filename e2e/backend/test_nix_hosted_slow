@@ -70,6 +70,21 @@ for mode in generate merge; do
   assert_succeed "MISE_LOCKFILE_MODE=$mode mise lock"
   assert_succeed "cmp evaluated.lock mise.lock"
 done
+# That holds if the index is chosen too: an install uses the locked build then as well.
+assert_succeed "MISE_NIX_INDEX=hosted mise lock"
+assert_succeed "cmp evaluated.lock mise.lock"
+# An install refuses a nixpkgs revision that mise does not know. Locking replaces it.
+sed "s/^checksum = .*/checksum = \"sha256:$(printf %064d 0)\"/
+  s#/archive/[0-9a-f]*#/archive/$(printf %040d 0)#" evaluated.lock >unknown.lock
+cp unknown.lock mise.lock
+for args in "" --locked; do
+  assert_fail_contains "mise install --dry-run $args" "unrecognized nixpkgs pin in mise.lock"
+done
+assert_contains "mise lock $platforms 2>&1" "locking nix:jq@$version again, since mise cannot use its lockfile entry: unrecognized nixpkgs pin in mise.lock"
+assert "grep -c '^nix_record = \"v1-' mise.lock" "2"
+cp unknown.lock mise.lock
+assert_succeed "MISE_NIX_INDEX=nixpkgs mise lock $platforms"
+assert_succeed "cmp evaluated.lock mise.lock"
 # A platform without an entry comes from the same nixpkgs, unless the index is chosen.
 assert_succeed "MISE_NIX_INDEX=nixpkgs mise lock --platform linux-arm64"
 sed -i.bak '/platforms.linux-x64"/,/^$/d' mise.lock && rm mise.lock.bak
