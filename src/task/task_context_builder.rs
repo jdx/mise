@@ -1260,7 +1260,7 @@ impl TaskContextBuilder {
                 for (k, (v, _)) in &vars_results.vars {
                     vars.insert(k.clone(), v.clone());
                 }
-                config.add_redactions_excluding(
+                config.add_var_redactions_excluding(
                     vars_results.redactions.iter().cloned(),
                     &vars.clone().into_iter().collect(),
                     &vars_results.redaction_exclusions,
@@ -1332,7 +1332,7 @@ impl TaskContextBuilder {
     ) {
         // Apply environment variables
         for (k, (v, _)) in &results.env {
-            env.insert(k.clone(), v.clone());
+            crate::config::env_directive::extend_env(env, [(k.clone(), v.clone())]);
             crate::config::env_directive::cancel_removal(env_remove, k);
         }
 

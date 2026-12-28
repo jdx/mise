@@ -171,7 +171,7 @@ impl Task {
             .iter()
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect();
-        config.add_redactions_excluding(
+        config.add_var_redactions_excluding(
             vars_results.redactions.iter().cloned(),
             &vars.clone().into_iter().collect(),
             &vars_results.redaction_exclusions,
@@ -252,12 +252,14 @@ impl Task {
                 (env, results)
             }
         };
-        for (k, (v, _)) in results.env {
-            env.insert(k, v);
-        }
+        crate::config::env_directive::extend_env(
+            &mut env,
+            results.env.iter().map(|(k, (v, _))| (k.clone(), v.clone())),
+        );
         for key in &results.env_remove {
             env.remove(key);
         }
+        results.add_caller_spellings(&mut env);
         if !results.env_paths.is_empty() {
             let mut path_env = PathEnv::from_iter(env::split_paths(
                 &env.get(&*env::PATH_KEY).cloned().unwrap_or_default(),
@@ -335,7 +337,7 @@ impl Task {
             .and_then(|v| serde::Deserialize::deserialize(v.clone()).ok())
             .unwrap_or_default();
         redaction_vars.extend(vars.clone());
-        config.add_redactions_excluding(
+        config.add_var_redactions_excluding(
             results.redactions.iter().cloned(),
             &redaction_vars,
             &results.redaction_exclusions,
@@ -440,7 +442,7 @@ impl Task {
             mise_keys.insert(key);
         }
         // Apply the resolved environment variables
-        env.extend(task_env.clone());
+        crate::config::env_directive::extend_env(&mut env, task_env.clone());
 
         // Remove environment variables that were explicitly unset
         for key in &env_results.env_remove {

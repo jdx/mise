@@ -99,12 +99,14 @@ impl MiseToml {
             {
                 envs.insert_child_vars(&mut env_vars);
             }
-            env_vars.extend(
+            crate::config::env_directive::extend_env(
+                &mut env_vars,
                 env_results
                     .env
                     .iter()
                     .map(|(k, (v, _))| (k.clone(), v.clone())),
             );
+            env_results.add_caller_spellings(&mut env_vars);
             context.insert("env", &env_vars);
         }
         self.insert_resolved_vars(&mut context);

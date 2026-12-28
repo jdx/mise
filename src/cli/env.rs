@@ -6,11 +6,11 @@ use std::{
 
 use crate::args::ToolArg;
 use crate::config::Config;
+use crate::config::env_name_matches;
 use crate::env_diff::EnvMap;
 use crate::github::oauth::{EXPORT_MARKER_ENV, is_export_marker};
 use crate::shell::{ShellType, get_shell};
 use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
-use crate::wildcard::wildcard_match;
 use indexmap::IndexSet;
 
 /// Print the environment for the current configuration
@@ -399,7 +399,7 @@ impl RedactedKeys {
             && self
                 .patterns
                 .iter()
-                .any(|pattern| wildcard_match(key, pattern))
+                .any(|pattern| env_name_matches(key, pattern))
     }
 
     /// Reduces `env` to the selected variables. A GitHub OAuth token mise exported keeps the

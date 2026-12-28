@@ -794,16 +794,50 @@ fn env_spellings(env: &IndexMap<String, (String, Option<PathBuf>)>, key: &str) -
     std::iter::once(key.to_string()).chain(others).collect()
 }
 
-/// The value `env` holds for the variable `key`, whatever its spelling. A value a directive
-/// assigned replaces an inherited one, also where the two are spelled differently.
-fn env_value<'a>(
-    env: &'a IndexMap<String, (String, Option<PathBuf>)>,
-    key: &str,
-) -> Option<&'a String> {
-    env.iter()
-        .filter(|(name, _)| env_key_eq(name, key))
-        .max_by_key(|(_, (_, source))| source.is_some())
-        .map(|(_, (value, _))| value)
+/// Assign `key` in a map of values with their sources, and give every other spelling of it in
+/// the map the same value. On Windows those are the same variable, so a template or a later
+/// directive that uses another spelling must not see the value this one replaces.
+pub(crate) fn assign<S>(
+    env: &mut IndexMap<String, (String, S)>,
+    key: String,
+    value: String,
+    source: S,
+) {
+    if cfg!(windows) {
+        for (name, (old, _)) in env.iter_mut() {
+            if env_key_eq(name, &key) {
+                old.clone_from(&value);
+            }
+        }
+    }
+    env.insert(key, (value, source));
+}
+
+/// `env.extend(vars)` that, like [`assign`], also updates the other spellings `env` holds.
+pub(crate) fn extend_env(env: &mut EnvMap, vars: impl IntoIterator<Item = (String, String)>) {
+    for (key, value) in vars {
+        if cfg!(windows) {
+            for (name, old) in env.iter_mut() {
+                if env_key_eq(name, &key) {
+                    old.clone_from(&value);
+                }
+            }
+        }
+        env.insert(key, value);
+    }
+}
+
+/// Add the spellings `env` uses for the variables to unset. A cached list has those of the
+/// environment it was made in.
+pub(crate) fn add_removal_spellings(env_remove: &mut BTreeSet<String>, env: &EnvMap) {
+    if cfg!(windows) {
+        let names: Vec<_> = env
+            .keys()
+            .filter(|name| env_remove.iter().any(|key| env_key_eq(name, key)))
+            .cloned()
+            .collect();
+        env_remove.extend(names);
+    }
 }
 
 /// Take `key` out of the variables to unset, whatever its spelling there, because it has been
@@ -840,11 +874,29 @@ impl EnvResults {
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect();
         for k in &self.caller_env_keys {
-            if let Some(v) = caller_env.get(k) {
+            if let Some((_, v)) = caller_env.iter().find(|(name, _)| env_key_eq(name, k)) {
                 out.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
         out
+    }
+
+    /// Let templates read a caller's variable under the name the config gives it. On Windows
+    /// `Temp = { default = "x" }` leaves an inherited `TEMP` alone, and `{{ env.Temp }}` has to
+    /// find it. `env` is the complete environment, where the second name changes nothing: it
+    /// is the same variable with the same value.
+    pub(crate) fn add_caller_spellings(&self, env: &mut EnvMap) {
+        if !cfg!(windows) {
+            return;
+        }
+        for key in &self.caller_env_keys {
+            if !env.contains_key(key)
+                && let Some((_, value)) = env.iter().find(|(name, _)| env_key_eq(name, key))
+            {
+                let value = value.clone();
+                env.insert(key.clone(), value);
+            }
+        }
     }
 
     pub(crate) async fn resolve(
@@ -1027,7 +1079,7 @@ impl EnvResults {
                         if redact.unwrap_or(false) {
                             r.redactions.push(k.clone());
                         }
-                        env.insert(k, (v, Some(source.clone())));
+                        assign(&mut env, k, v, Some(source.clone()));
                     }
                 }
                 EnvDirective::Default(k, v, opts) => {
@@ -1055,13 +1107,15 @@ impl EnvResults {
                             r.vars.insert(k, (v.clone(), source.clone()));
                             continue;
                         }
-                    } else if let Some(v) = env_value(&env, &k).filter(|v| !v.is_empty()) {
+                    } else if let Some((_, (v, _))) = env
+                        .iter()
+                        .find(|(name, (v, _))| env_key_eq(name, &k) && !v.is_empty())
+                    {
                         let v = v.clone();
-                        let names = env_spellings(&env, &k);
                         if redact.unwrap_or(false) {
-                            r.redactions.extend(names.iter().cloned());
+                            r.redactions.push(k.clone());
                         }
-                        r.caller_env_keys.extend(names);
+                        r.caller_env_keys.extend(env_spellings(&env, &k));
                         // Templates look names up exactly, so `{{ env.Temp }}` needs the name
                         // written here. With no source it is not assigned to the environment.
                         env.entry(k).or_insert((v, None));
@@ -1102,7 +1156,7 @@ impl EnvResults {
                         if redact.unwrap_or(false) {
                             r.redactions.push(k.clone());
                         }
-                        env.insert(k, (v, Some(source.clone())));
+                        assign(&mut env, k, v, Some(source.clone()));
                     }
                 }
                 EnvDirective::Rm(k, _opts) => {
@@ -1144,12 +1198,12 @@ impl EnvResults {
                         if redact.is_some() {
                             r.track_redaction_override(&name, redact);
                         }
-                        if redact == Some(true) {
-                            r.redactions.push(name.clone());
-                        }
                         // Required directives only validate; they never assign. Record the key so
                         // redaction can resolve it against the caller environment.
                         r.caller_env_keys.insert(name);
+                    }
+                    if redact == Some(true) {
+                        r.redactions.push(k.clone());
                     }
                     // Var required directives also surface process environment values so
                     // `{{vars.KEY}}` can render.
@@ -1233,7 +1287,7 @@ impl EnvResults {
                                 r.redactions.push(k.clone());
                             }
                         }
-                        env.insert(k.clone(), (decrypted_v, Some(source.clone())));
+                        assign(&mut env, k.clone(), decrypted_v, Some(source.clone()));
                     }
                 }
                 EnvDirective::Path(input_str, opts) => {
@@ -1288,7 +1342,8 @@ impl EnvResults {
                                 if redact.unwrap_or(false) {
                                     r.redactions.push(k.clone());
                                 }
-                                env.insert(k, (v, Some(f.clone())));
+                                cancel_removal(&mut r.env_remove, &k);
+                                assign(&mut env, k, v, Some(f.clone()));
                             }
                         }
                     }
@@ -1319,7 +1374,8 @@ impl EnvResults {
                                 if redact.unwrap_or(false) {
                                     r.redactions.push(k.clone());
                                 }
-                                env.insert(k, (v, Some(f.clone())));
+                                cancel_removal(&mut r.env_remove, &k);
+                                assign(&mut env, k, v, Some(f.clone()));
                             }
                         }
                     }
@@ -1429,7 +1485,8 @@ impl EnvResults {
                             None => true,
                         };
                         if added_or_changed {
-                            env.insert(k.clone(), (v.clone(), Some(src.clone())));
+                            cancel_removal(&mut r.env_remove, k);
+                            assign(&mut env, k.clone(), v.clone(), Some(src.clone()));
                         }
                     }
                 }
@@ -1443,6 +1500,12 @@ impl EnvResults {
         for (k, (v, source)) in env {
             if let Some(source) = source {
                 r.env.insert(k, (v, source));
+            } else if cfg!(windows)
+                && !resolve_opts.vars
+                && r.redaction_exclusions.iter().any(|e| env_key_eq(e, &k))
+            {
+                // An inherited spelling now holds the value that `redact = false` exempts.
+                r.redaction_exclusions.insert(k);
             }
         }
         // trace!("resolve: paths: {:#?}", &paths);
@@ -3045,13 +3108,11 @@ mod tests {
         if cfg!(windows) {
             assert!(!results.env.contains_key("Temp"));
             assert_eq!(results.env["COPY"].0, "shell");
-            // The inherited value is redacted under the name the environment gives it.
-            assert!(results.redactions.contains(&"TEMP".to_string()));
+            assert!(results.redactions.contains(&"Temp".to_string()));
             assert!(results.caller_env_keys.contains("TEMP"));
         } else {
             assert_eq!(results.env["Temp"].0, "fallback");
             assert_eq!(results.env["COPY"].0, "fallback");
-            assert!(!results.redactions.contains(&"TEMP".to_string()));
         }
     }
 
@@ -3086,12 +3147,10 @@ mod tests {
         )
         .await;
         if cfg!(windows) {
-            assert!(
-                inherited
-                    .unwrap()
-                    .redactions
-                    .contains(&"API_TOKEN".to_string())
-            );
+            let inherited = inherited.unwrap();
+            assert!(inherited.caller_env_keys.contains("API_TOKEN"));
+            let caller = EnvMap::from_iter([("API_TOKEN".to_string(), "s".to_string())]);
+            assert_eq!(inherited.redactable_env(&caller)["Api_Token"], "s");
             later.unwrap();
         } else {
             for err in [inherited.err(), later.err()] {
@@ -3154,5 +3213,80 @@ mod tests {
         .unwrap();
         assert_eq!(results.vars["NAME"].0, "set");
         assert_eq!(results.vars["Name"].0, "fallback");
+    }
+
+    /// The last assignment counts, whatever order the spellings first appeared in.
+    #[tokio::test]
+    async fn test_default_and_templates_follow_the_last_assignment() {
+        let copy = || val_directive("COPY", "{{ env.Foo }}");
+        let results = resolve_env(
+            &[("Foo", "shell")],
+            vec![
+                val_directive("FOO", "earlier"),
+                val_directive("Foo", ""),
+                default_directive("Foo", None),
+                copy(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.env["Foo"].0, "fallback");
+        assert_eq!(results.env["COPY"].0, "fallback");
+
+        // the name the default was written with does not keep the value it yielded to
+        let results = resolve_env(
+            &[("FOO", "shell")],
+            vec![
+                default_directive("Foo", None),
+                val_directive("FOO", "changed"),
+                copy(),
+            ],
+        )
+        .await
+        .unwrap();
+        let expected = if cfg!(windows) { "changed" } else { "fallback" };
+        assert_eq!(results.env["COPY"].0, expected);
+    }
+
+    /// A value from a file set after an unset is kept, under any spelling on Windows.
+    #[tokio::test]
+    async fn test_file_after_unset_assigns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("after-unset.env.json");
+        std::fs::write(&file, r#"{"FOOVAR": "configured"}"#).unwrap();
+        let results = resolve_env(
+            &[("FOOVAR", "shell")],
+            vec![
+                EnvDirective::Rm("Foovar".into(), Default::default()),
+                EnvDirective::Rm("FOOVAR".into(), Default::default()),
+                EnvDirective::File(file.to_string_lossy().into_owned(), Default::default()),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.env["FOOVAR"].0, "configured");
+        assert!(!results.env_remove.contains("FOOVAR"));
+        assert_eq!(results.env_remove.is_empty(), cfg!(windows));
+    }
+
+    #[test]
+    fn test_merged_env_keeps_spellings_in_step() {
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let mut env = EnvMap::from_iter([pair("temp", "shell")]);
+        extend_env(&mut env, [pair("TEMP", "config")]);
+        assert_eq!(env["TEMP"], "config");
+        assert_eq!(env["temp"], if cfg!(windows) { "config" } else { "shell" });
+
+        let results = EnvResults {
+            caller_env_keys: BTreeSet::from(["Temp".to_string(), "ABSENT".to_string()]),
+            ..Default::default()
+        };
+        results.add_caller_spellings(&mut env);
+        assert_eq!(env.contains_key("Temp"), cfg!(windows));
+        assert!(!env.contains_key("ABSENT"));
+
+        let mut removals = BTreeSet::from(["tEmp".to_string()]);
+        add_removal_spellings(&mut removals, &env);
+        assert_eq!(removals.contains("TEMP"), cfg!(windows));
     }
 }

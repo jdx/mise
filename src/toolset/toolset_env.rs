@@ -7,7 +7,9 @@ use eyre::Result;
 
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::is_project_dir_trusted;
-use crate::config::env_directive::{EnvResolveOptions, EnvResults, ToolsFilter};
+use crate::config::env_directive::{
+    EnvResolveOptions, EnvResults, ToolsFilter, cancel_removal, extend_env,
+};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
 use crate::env_diff::EnvMap;
@@ -223,7 +225,8 @@ impl Toolset {
         for key in &env_remove {
             env.remove(key);
         }
-        env.extend(mise_env);
+        extend_env(&mut env, mise_env);
+        config.env_results().await?.add_caller_spellings(&mut env);
         Ok((env, env_remove, mise_keys))
     }
 
@@ -289,7 +292,7 @@ impl Toolset {
         for key in &config.env_results().await?.env_remove {
             env.remove(key);
         }
-        env.extend(self.env_with_path_without_tools(config).await?);
+        extend_env(&mut env, self.env_with_path_without_tools(config).await?);
         let mut removed = config.env_results().await?.env_remove.clone();
         self.certificates(config).decide(&mut env, &mut removed);
         Ok(env)
@@ -444,7 +447,7 @@ impl InstallDependencyContext {
             path_env.add(path);
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
-        full_env.extend(env);
+        extend_env(&mut full_env, env);
         Ok(full_env)
     }
 }
@@ -981,7 +984,7 @@ impl Toolset {
 
         let mut env = self.compose_tool_env(config, &entries)?;
 
-        env.extend(config.env().await?.clone());
+        extend_env(&mut env, config.env().await?.clone());
         if let Some(venv) = uv::uv_venv(config, self).await? {
             for (k, v) in venv.env.clone() {
                 env.insert(k, v);
@@ -1060,7 +1063,8 @@ impl Toolset {
         for key in &non_tool_env.env_remove {
             tera_env.remove(key);
         }
-        tera_env.extend(env.clone());
+        extend_env(&mut tera_env, env.clone());
+        non_tool_env.add_caller_spellings(&mut tera_env);
         let mut path_env = PathEnv::from_iter(self.inherited_path());
 
         for p in config.path_dirs().await?.clone() {
@@ -1101,7 +1105,8 @@ impl Toolset {
         env_results.tool_add_paths = add_paths;
         env_results.tool_add_paths_below = add_paths_below;
 
-        env.extend(
+        extend_env(
+            &mut env,
             env_results
                 .env
                 .iter()
@@ -1113,7 +1118,7 @@ impl Toolset {
 
         let mut effective_removals = non_tool_env.env_remove.clone();
         for key in env_results.env.keys() {
-            crate::config::env_directive::cancel_removal(&mut effective_removals, key);
+            cancel_removal(&mut effective_removals, key);
         }
         effective_removals.extend(env_results.env_remove.clone());
         env_results.env_remove = effective_removals;

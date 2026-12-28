@@ -342,7 +342,7 @@ impl EnvResults {
             } = load_venv(&venv, HashMap::new());
             ctx.results.env_paths.insert(0, venv_path);
             for (k, v) in venv_env {
-                env.insert(k, (v, Some(ctx.source.to_path_buf())));
+                super::assign(env, k, v, Some(ctx.source.to_path_buf()));
             }
         } else if !create {
             // The create "no venv found" warning is handled elsewhere

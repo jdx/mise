@@ -280,7 +280,7 @@ impl CachedEnv {
             }
         };
 
-        let cached: CachedEnv = match rmp_serde::from_slice(&decrypted_data) {
+        let mut cached: CachedEnv = match rmp_serde::from_slice(&decrypted_data) {
             Ok(c) => c,
             Err(e) => {
                 debug!("env_cache: deserialization failed: {}", e);
@@ -325,6 +325,10 @@ impl CachedEnv {
             return Ok(None);
         }
 
+        crate::config::env_directive::add_removal_spellings(
+            &mut cached.env_remove,
+            &env::PRISTINE_ENV,
+        );
         trace!("env_cache: loaded cache for key {}", cache_key);
         Ok(Some(cached))
     }
@@ -435,7 +439,7 @@ impl CachedNonToolEnv {
             }
         };
 
-        let cached: CachedNonToolEnv = match rmp_serde::from_slice(&decrypted_data) {
+        let mut cached: CachedNonToolEnv = match rmp_serde::from_slice(&decrypted_data) {
             Ok(c) => c,
             Err(e) => {
                 debug!("env_cache: deserialization failed: {}", e);
@@ -480,6 +484,10 @@ impl CachedNonToolEnv {
             return Ok(None);
         }
 
+        crate::config::env_directive::add_removal_spellings(
+            &mut cached.env_remove,
+            &env::PRISTINE_ENV,
+        );
         trace!("env_cache: loaded non-tool env cache for key {}", cache_key);
         Ok(Some(cached))
     }
