@@ -84,6 +84,11 @@ $new_other
 none"
 cp ../saved.nix flake.nix
 
+# One it has new enters the lock with any update, which has to cover them all.
+jq 'del(.nodes.other, .nodes.root.inputs.other)' ../saved.lock >flake.lock
+git add .
+assert "mise deps upgrade nix --package dep --dry-run --json | jq -c 'map([.name, .to])'" "[[\"dep\",\"$new_dep\"],[\"other\",\"$new_other\"]]"
+
 # flake.nix can be a symlink in the project, but flake.lock is not followed.
 cp ../saved.lock flake.lock
 mv flake.nix real.nix

@@ -717,9 +717,10 @@ says so, and [`mise upgrade --pr`](/dev-tools/upgrade-prs.html) has no group for
 it.
 
 `--package` and `--exclude-package` take the names of the inputs in `flake.nix`.
-An input's own inputs, such as `flake-utils/systems`, move with it. An input
-you just added has no lock to update yet: `mise nix lock` or an update of every
-input adds one.
+An input's own inputs, such as `flake-utils/systems`, move with it. The lock
+has to cover every input `flake.nix` declares, so an update of any input, also in
+an [update group](/dev-tools/update-groups.html), adds the ones that have no lock
+yet and removes the ones that are gone. `mise nix lock` does only that.
 
 Two options are refused:
 
