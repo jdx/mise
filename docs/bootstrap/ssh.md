@@ -392,6 +392,8 @@ Secretive is a GUI app; to install it with mise, add its cask to
 
 ### Run the TPM agent {#tpm-agent}
 
+<a id="run-ssh-tpm-agent"></a>
+
 On Linux, ssh reaches a key in the TPM through an agent, and mise has one:
 
 ```sh

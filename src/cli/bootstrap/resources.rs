@@ -232,6 +232,10 @@ pub(super) struct BootstrapSshAgent {
     /// The socket to listen on, ~/.ssh/tpm-agent.sock by default
     #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
     socket: Option<PathBuf>,
+
+    /// Set by `mise bootstrap --dry-run`
+    #[usage(skip)]
+    pub(super) dry_run: bool,
 }
 
 /// Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys
@@ -602,8 +606,10 @@ impl BootstrapSsh {
 impl BootstrapSshAgent {
     async fn run(self) -> Result<()> {
         // it only ever waits for connections, each on its own thread
-        tokio::task::spawn_blocking(move || system::ssh::hardware_keys::serve_agent(self.socket))
-            .await?
+        tokio::task::spawn_blocking(move || {
+            system::ssh::hardware_keys::serve_agent(self.socket, self.dry_run)
+        })
+        .await?
     }
 }
 

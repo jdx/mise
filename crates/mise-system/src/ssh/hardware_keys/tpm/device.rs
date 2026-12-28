@@ -32,6 +32,7 @@ const HANDLE_NULL: u32 = 0x4000_0007;
 /// A session that is a password, here the empty one.
 const HANDLE_PASSWORD: u32 = 0x4000_0009;
 
+const ALG_RSA: u16 = 0x01;
 const ALG_AES: u16 = 0x06;
 const ALG_SHA256: u16 = 0x0b;
 const ALG_NULL: u16 = 0x10;
@@ -39,6 +40,8 @@ const ALG_ECDSA: u16 = 0x18;
 const ALG_ECC: u16 = 0x23;
 const ALG_CFB: u16 = 0x43;
 const CURVE_P256: u16 = 0x03;
+const CURVE_P384: u16 = 0x04;
+const CURVE_P521: u16 = 0x05;
 
 /// Made in this TPM, usable only in it, and with the empty password. Without
 /// a password there is nothing to guess, so `noDA` keeps wrong guesses at
@@ -156,25 +159,68 @@ pub(super) fn sign(
     Ok((number(response.sized()?)?, number(response.sized()?)?))
 }
 
-/// The point of a P-256 public half, x and y, or `None` when it is another
-/// kind of key.
-pub(super) fn p256_point(public: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+/// What a public half says about its key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum PublicKey {
+    /// A point on the NIST curve of this many bits, padded to its size.
+    Ecdsa {
+        bits: u16,
+        x: Vec<u8>,
+        y: Vec<u8>,
+        /// The key signs only what another hash than SHA-256 made.
+        other_hash: bool,
+    },
+    Rsa {
+        exponent: u32,
+        modulus: Vec<u8>,
+    },
+}
+
+/// Read a public half, or `None` when it is no key for signing that ssh knows.
+pub(super) fn public_key(public: &[u8]) -> Option<PublicKey> {
     let mut reader = Reader(public);
     let mut parse = || -> Result<_> {
-        ensure!(reader.u16()? == ALG_ECC, "not an elliptic curve key");
+        let kind = reader.u16()?;
         reader.u16()?; // the hash that names the key
         reader.u32()?; // attributes
         reader.sized()?; // policy
         ensure!(reader.u16()? == ALG_NULL, "a parent key");
-        if reader.u16()? != ALG_NULL {
-            // a key that is bound to one scheme
-            ensure!(reader.u16()? == ALG_SHA256, "another hash");
-        }
-        ensure!(reader.u16()? == CURVE_P256, "another curve");
-        ensure!(reader.u16()? == ALG_NULL, "a key derivation scheme");
-        let point = (number(reader.sized()?)?, number(reader.sized()?)?);
+        // a key may be bound to one scheme and hash
+        let hash = match reader.u16()? {
+            ALG_NULL => None,
+            _ => Some(reader.u16()?),
+        };
+        let key = match kind {
+            ALG_ECC => {
+                let (bits, size) = match reader.u16()? {
+                    CURVE_P256 => (256, 32),
+                    CURVE_P384 => (384, 48),
+                    CURVE_P521 => (521, 66),
+                    curve => bail!("the curve {curve:#x}"),
+                };
+                ensure!(reader.u16()? == ALG_NULL, "a key derivation scheme");
+                PublicKey::Ecdsa {
+                    bits,
+                    x: pad(reader.sized()?, size)?,
+                    y: pad(reader.sized()?, size)?,
+                    other_hash: hash.is_some_and(|hash| hash != ALG_SHA256),
+                }
+            }
+            ALG_RSA => {
+                reader.u16()?; // bits
+                let exponent = match reader.u32()? {
+                    0 => 65537,
+                    exponent => exponent,
+                };
+                PublicKey::Rsa {
+                    exponent,
+                    modulus: reader.sized()?.to_vec(),
+                }
+            }
+            kind => bail!("a key of type {kind:#x}"),
+        };
         ensure!(reader.0.is_empty(), "trailing data");
-        Ok(point)
+        Ok(key)
     };
     parse().ok()
 }
@@ -271,16 +317,18 @@ fn describe(code: u32) -> String {
     format!("{meaning} (TPM error {code:#x})")
 }
 
-/// A number of the TPM's in the 32 bytes of P-256. A TPM may leave out zeros
-/// at its start.
-fn number(bytes: &[u8]) -> Result<[u8; 32]> {
-    let mut number = [0; 32];
-    let start = number
-        .len()
+/// A number of the TPM's in `size` bytes. A TPM may leave out zeros at its
+/// start.
+fn pad(bytes: &[u8], size: usize) -> Result<Vec<u8>> {
+    let zeros = size
         .checked_sub(bytes.len())
         .ok_or_else(|| eyre!("the TPM gave a number that is too long"))?;
-    number[start..].copy_from_slice(bytes);
-    Ok(number)
+    Ok([&vec![0; zeros], bytes].concat())
+}
+
+/// Half of a P-256 signature.
+fn number(bytes: &[u8]) -> Result<[u8; 32]> {
+    Ok(pad(bytes, 32)?.as_slice().try_into()?)
 }
 
 #[derive(Default)]
@@ -447,11 +495,17 @@ pub(super) mod tests {
     }
 
     pub(in super::super) fn verifies(
-        (x, y): ([u8; 32], [u8; 32]),
+        public: &[u8],
         digest: &[u8],
         (r, s): ([u8; 32], [u8; 32]),
     ) -> bool {
-        let point = [&[4], x.as_slice(), &y].concat();
+        let Some(PublicKey::Ecdsa {
+            bits: 256, x, y, ..
+        }) = public_key(public)
+        else {
+            panic!("not a P-256 key");
+        };
+        let point = [[4].as_slice(), &x, &y].concat();
         VerifyingKey::from_sec1_bytes(&point)
             .unwrap()
             .verify_prehash(digest, &Signature::from_scalars(r, s).unwrap())
@@ -463,10 +517,9 @@ pub(super) mod tests {
         let mut tpm = FakeTpm::new(7);
         let key = create(&mut tpm).unwrap();
         assert_eq!(key.private, SEALED);
-        let point = p256_point(&key.public).unwrap();
         let digest = [3; 32];
         let signature = sign(&mut tpm, HANDLE_OWNER, &key, &digest).unwrap();
-        assert!(verifies(point, &digest, signature));
+        assert!(verifies(&key.public, &digest, signature));
     }
 
     #[test]
@@ -510,16 +563,43 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn other_kinds_of_key_have_no_point() {
+    fn public_halves_are_read() {
         let public = FakeTpm::new(7).public();
-        assert!(p256_point(&public).is_some());
-        assert!(p256_point(&public[..public.len() - 1]).is_none());
-        assert!(p256_point(&[public.as_slice(), b"\0"].concat()).is_none());
-        // RSA, and the curve P-384
-        for (at, value) in [(1, 0x01), (15, 0x04)] {
+        assert!(public_key(&public).is_some());
+        assert!(public_key(&public[..public.len() - 1]).is_none());
+        assert!(public_key(&[public.as_slice(), b"\0"].concat()).is_none());
+        // a curve that ssh does not know, and a key type of its own
+        for (at, value) in [(15, 0x10), (1, 0x08)] {
             let mut other = public.clone();
             other[at] = value;
-            assert!(p256_point(&other).is_none());
+            assert!(public_key(&other).is_none());
         }
+
+        // P-384, bound to ECDSA with SHA-384, without a zero at the start of x
+        let p384 = Message::default()
+            .bytes(&hex::decode("0023000b00040072000000100018000c00040010").unwrap())
+            .sized(&[1; 47])
+            .sized(&[2; 48]);
+        assert_eq!(
+            public_key(&p384.0),
+            Some(PublicKey::Ecdsa {
+                bits: 384,
+                x: [vec![0], vec![1; 47]].concat(),
+                y: vec![2; 48],
+                other_hash: true,
+            })
+        );
+
+        // RSA with the usual exponent, which is written as 0
+        let rsa = Message::default()
+            .bytes(&hex::decode("0001000b00040072000000100010080000000000").unwrap())
+            .sized(&[9; 256]);
+        assert_eq!(
+            public_key(&rsa.0),
+            Some(PublicKey::Rsa {
+                exponent: 65537,
+                modulus: vec![9; 256],
+            })
+        );
     }
 }

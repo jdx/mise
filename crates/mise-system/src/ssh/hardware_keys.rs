@@ -291,12 +291,12 @@ fn parse_public_file(text: &str) -> Option<AuthorizedKey> {
 
 /// Run the SSH agent for your own hardware keys until it is stopped.
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn serve_agent(socket: Option<PathBuf>) -> Result<()> {
-    tpm::agent::serve(&mise_util::dirs::HOME.join(".ssh"), socket)
+pub fn serve_agent(socket: Option<PathBuf>, dry_run: bool) -> Result<()> {
+    tpm::agent::serve(&mise_util::dirs::HOME.join(".ssh"), socket, dry_run)
 }
 
 #[cfg(not(all(unix, not(target_os = "macos"))))]
-pub fn serve_agent(_socket: Option<PathBuf>) -> Result<()> {
+pub fn serve_agent(_socket: Option<PathBuf>, _dry_run: bool) -> Result<()> {
     bail!(
         "`mise bootstrap ssh agent` serves keys that a TPM holds, which mise only uses on Linux; on a Mac, set security_key_provider and ssh needs no agent"
     )

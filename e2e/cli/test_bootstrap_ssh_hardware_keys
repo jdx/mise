@@ -51,11 +51,14 @@ assert_contains "mise bootstrap ssh apply --dry-run" "would create a hardware-he
 assert_not_contains "mise bootstrap ssh apply --dry-run 2>&1" "already converged"
 assert_fail "test -e '$HOME/.ssh'"
 
+assert_contains "mise bootstrap --dry-run ssh agent" "would serve the TPM keys in $HOME/.ssh on $HOME/.ssh/tpm-agent.sock"
+assert_fail "test -e '$HOME/.ssh'"
+
 # never a key on disk instead, and nothing left behind
 if [[ ! -e /dev/tpmrm0 ]]; then
   assert_contains "mise bootstrap ssh status" "absent; this machine has no TPM 2.0"
   assert_fail_contains "mise bootstrap ssh apply --yes" "mise does not fall back to a key on disk"
-  assert "ls -A '$HOME/.ssh'" ""
+  assert_empty "ls -A '$HOME/.ssh'"
   assert_fail_contains "mise bootstrap ssh agent" "this machine has no TPM 2.0"
 fi
 

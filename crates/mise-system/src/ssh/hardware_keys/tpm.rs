@@ -14,7 +14,7 @@ use std::os::unix::fs::MetadataExt;
 use base64::Engine;
 use nix::unistd::Uid;
 
-use self::device::{DEVICE, Halves, Tpm};
+use self::device::{DEVICE, Halves, PublicKey, Tpm};
 use super::account::{Account, read};
 use super::*;
 
@@ -132,7 +132,15 @@ impl SealedKey {
             *tag == FIELD_EMPTY_AUTH
                 && matches!(der_element(content), Some((DER_BOOLEAN, [value], [])) if *value != 0)
         });
-        let unusable = if device::p256_point(&halves.public).is_none() {
+        let signs = matches!(
+            device::public_key(&halves.public),
+            Some(PublicKey::Ecdsa {
+                bits: 256,
+                other_hash: false,
+                ..
+            })
+        );
+        let unusable = if !signs {
             Some("it is not a P-256 key")
         } else if !no_password {
             Some("it has a PIN")
@@ -180,38 +188,40 @@ impl SealedKey {
         Ok(pem)
     }
 
-    /// The public half as ssh writes it, if this is a P-256 key.
-    fn blob(&self) -> Option<Vec<u8>> {
-        let (x, y) = device::p256_point(&self.halves.public)?;
+    /// The kind of key and its public half as ssh writes them, if ssh knows
+    /// this kind.
+    fn blob(&self) -> Option<(String, Vec<u8>)> {
         let mut blob = vec![];
-        agent::put(&mut blob, KEY_TYPE.as_bytes());
-        agent::put(&mut blob, b"nistp256");
-        agent::put(&mut blob, &[&[4], x.as_slice(), &y].concat());
-        Some(blob)
+        let kind = match device::public_key(&self.halves.public)? {
+            PublicKey::Ecdsa { bits, x, y, .. } => {
+                let kind = format!("ecdsa-sha2-nistp{bits}");
+                agent::put(&mut blob, kind.as_bytes());
+                agent::put(&mut blob, format!("nistp{bits}").as_bytes());
+                agent::put(&mut blob, &[[4].as_slice(), &x, &y].concat());
+                kind
+            }
+            PublicKey::Rsa { exponent, modulus } => {
+                let kind = "ssh-rsa".to_string();
+                agent::put(&mut blob, kind.as_bytes());
+                agent::put_number(&mut blob, &exponent.to_be_bytes());
+                agent::put_number(&mut blob, &modulus);
+                kind
+            }
+        };
+        Some((kind, blob))
     }
 
-    /// The line of the `.pub` file, if this is a P-256 key.
+    /// The line of the `.pub` file, if ssh knows this kind of key.
     fn public_key(&self) -> Option<AuthorizedKey> {
-        let blob = base64::prelude::BASE64_STANDARD.encode(self.blob()?);
-        parse_public_file(&format!("{KEY_TYPE} {blob}"))
+        let (kind, blob) = self.blob()?;
+        let blob = base64::prelude::BASE64_STANDARD.encode(blob);
+        parse_public_file(&format!("{kind} {blob}"))
     }
 
     /// Whether `key`, from a `.pub` file, is the public half of this key.
     fn has_public_half(&self, key: &AuthorizedKey) -> bool {
-        let Ok(blob) = base64::prelude::BASE64_STANDARD.decode(&key.blob) else {
-            return false;
-        };
-        if let Some(own) = self.blob() {
-            return own == blob;
-        }
-        // Another kind of key, made by another program. Both end in the
-        // number that identifies it, y of an ECDSA point or the RSA modulus.
-        // A TPM may leave out zeros at its start.
-        let Some(start) = blob.len().checked_sub(32) else {
-            return false;
-        };
-        let zeros = blob[start..].iter().take_while(|byte| **byte == 0).count();
-        self.halves.public.ends_with(&blob[start + zeros..])
+        self.public_key()
+            .is_some_and(|own| (own.kind, own.blob) == (key.kind.clone(), key.blob.clone()))
     }
 }
 
@@ -355,7 +365,7 @@ pub(super) fn create(account: &Account, name: &str, state: &KeyState) -> Result<
             .and_then(|pem| SealedKey::from_pem(&pem)?.public_key())
             .ok_or_else(|| {
                 eyre::eyre!(
-                    "mise can only write the public half of a P-256 key, which {} is not",
+                    "{} is a kind of key that ssh does not know, so it has no .pub file",
                     sealed_path.display()
                 )
             })?;
@@ -537,25 +547,24 @@ mod tests {
                 .contains("policy")
         );
 
-        // An RSA key, which only another agent serves, is still recognized.
-        // Its numbers have no zeros at the start in the TPM's half.
-        let rsa = read(
-            NO_PASSWORD,
-            OWNER,
-            &[b"\0\x01".as_slice(), &[9; 40]].concat(),
-        );
-        assert_eq!(rsa.unusable, Some("it is not a P-256 key"));
-        assert!(rsa.public_key().is_none());
-        let line = |modulus: &[u8]| {
-            let mut blob = vec![];
-            agent::put(&mut blob, b"ssh-rsa");
-            agent::put(&mut blob, &[1, 0, 1]);
-            agent::put(&mut blob, modulus);
-            let blob = base64::prelude::BASE64_STANDARD.encode(blob);
-            parse_public_file(&format!("ssh-rsa {blob}")).unwrap()
+        // An RSA key, which only another agent serves, still has a .pub file
+        let half = |modulus: u8| {
+            let mut half = b"\x00\x01\x00\x0b\x00\x04\x00\x72\x00\x00".to_vec();
+            half.extend(b"\x00\x10\x00\x10\x08\x00\x00\x00\x00\x00\x01\x00");
+            half.extend([modulus; 256]);
+            half
         };
-        assert!(rsa.has_public_half(&line(&[9; 40])));
-        assert!(!rsa.has_public_half(&line(&[8; 40])));
+        let rsa = read(NO_PASSWORD, OWNER, &half(0x99));
+        assert_eq!(rsa.unusable, Some("it is not a P-256 key"));
+        let mut blob = vec![];
+        agent::put(&mut blob, b"ssh-rsa");
+        agent::put(&mut blob, &[1, 0, 1]);
+        agent::put(&mut blob, &[vec![0], vec![0x99; 256]].concat());
+        let key = rsa.public_key().unwrap();
+        assert_eq!(key.kind, "ssh-rsa");
+        assert_eq!(key.blob, base64::prelude::BASE64_STANDARD.encode(blob));
+        assert!(rsa.has_public_half(&key));
+        assert!(!read(NO_PASSWORD, OWNER, &half(0x98)).has_public_half(&key));
     }
 
     #[test]

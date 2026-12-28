@@ -9,11 +9,13 @@
 //! The messages are those of the SSH agent protocol, draft-ietf-sshm-ssh-agent.
 
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
+use nix::sys::stat::Mode;
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -45,14 +47,26 @@ struct Identity {
 }
 
 /// Serve the keys in `directory`, an account's `~/.ssh`, until stopped.
-pub(in super::super) fn serve(directory: &Path, socket: Option<PathBuf>) -> Result<()> {
+pub(in super::super) fn serve(
+    directory: &Path,
+    socket: Option<PathBuf>,
+    dry_run: bool,
+) -> Result<()> {
+    let socket = socket.unwrap_or_else(|| directory.join(SOCKET));
+    if dry_run {
+        miseprintln!(
+            "would serve the TPM keys in {} on {}",
+            directory.display(),
+            socket.display()
+        );
+        return Ok(());
+    }
     let user = nix::unistd::User::from_uid(nix::unistd::geteuid())?
         .map_or_else(|| "this user".to_string(), |user| user.name);
     if let Some(obstacle) = device_obstacle(&user) {
         bail!(obstacle);
     }
-    let socket = socket.unwrap_or_else(|| directory.join(SOCKET));
-    let listener = listen(&socket)?;
+    let (listener, _lock) = listen(&socket)?;
     info!("ssh agent: listening on {}", socket.display());
     let identities = identities(directory, |path, reason| {
         warn!("ssh agent: not serving {}: {reason}", path.display());
@@ -115,57 +129,61 @@ fn accept(
 }
 
 /// Bind `socket` for this user only, in place of one that nobody answers.
-fn listen(socket: &Path) -> Result<UnixListener> {
-    let parent = match socket.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
+///
+/// An agent holds the lock on a file next to its socket for as long as it runs,
+/// so that of two that start together one gives up. The file stays, since
+/// removing it would let a third agent lock another one.
+fn listen(socket: &Path) -> Result<(UnixListener, Flock<std::fs::File>)> {
+    let taken = || {
+        eyre::eyre!(
+            "another agent already listens on {}; stop it or set --socket",
+            socket.display()
+        )
     };
-    // Of two agents that start together, the second must find the first one's
-    // socket. The lock is on the directory, so it leaves no file behind, and
-    // is held until the socket is in place.
-    let _lock = lock(parent)?;
+    let lock_path = with_suffix(socket, ".lock");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .wrap_err_with(|| format!("failed to open {}", lock_path.display()))?;
+    let lock = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => lock,
+        Err((_, Errno::EWOULDBLOCK)) => return Err(taken()),
+        Err((_, error)) => {
+            return Err(error).wrap_err_with(|| format!("failed to lock {}", lock_path.display()));
+        }
+    };
     match socket.symlink_metadata() {
         Ok(metadata) if !metadata.file_type().is_socket() => bail!(
             "{} exists and is not a socket; move it away or set --socket",
             socket.display()
         ),
-        Ok(_) if UnixStream::connect(socket).is_ok() => bail!(
-            "another agent already listens on {}; stop it or set --socket",
-            socket.display()
-        ),
-        Err(error) if error.kind() != ErrorKind::NotFound => {
+        // another program's agent does not know about the lock
+        Ok(_) => match UnixStream::connect(socket) {
+            Ok(_) => return Err(taken()),
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(socket)
+                    .wrap_err_with(|| format!("failed to replace {}", socket.display()))?;
+            }
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("failed to look at {}", socket.display()));
+            }
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
             return Err(error).wrap_err_with(|| format!("failed to look at {}", socket.display()));
         }
-        _ => {}
     }
-    // Made in a directory that only this user can enter and then moved, so
-    // that nobody can connect before the permissions are set.
-    let directory = tempfile::Builder::new()
-        .prefix(".mise-")
-        .tempdir_in(parent)
-        .wrap_err_with(|| format!("failed to write to {}", parent.display()))?;
-    let temporary = directory.path().join("s");
-    let bind = || -> std::io::Result<UnixListener> {
-        let listener = UnixListener::bind(&temporary)?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&temporary, socket)?;
-        Ok(listener)
-    };
-    bind().wrap_err_with(|| format!("failed to listen on {}", socket.display()))
-}
-
-/// Wait for the lock on a directory. Some network file systems cannot lock one,
-/// and an agent there works without.
-fn lock(directory: &Path) -> Result<Option<Flock<std::fs::File>>> {
-    let file = std::fs::File::open(directory)
-        .wrap_err_with(|| format!("failed to open {}", directory.display()))?;
-    match Flock::lock(file, FlockArg::LockExclusive) {
-        Ok(lock) => Ok(Some(lock)),
-        Err((_, error)) => {
-            debug!("ssh agent: cannot lock {}: {error}", directory.display());
-            Ok(None)
-        }
-    }
+    // nobody else may connect, not even before the permissions could be set
+    let umask = nix::sys::stat::umask(Mode::from_bits_truncate(0o177));
+    let listener = UnixListener::bind(socket);
+    nix::sys::stat::umask(umask);
+    let listener =
+        listener.wrap_err_with(|| format!("failed to listen on {}", socket.display()))?;
+    Ok((listener, lock))
 }
 
 /// Answer requests until the other side hangs up.
@@ -277,7 +295,9 @@ fn identities(directory: &Path, skipped: impl Fn(&Path, &str)) -> Result<Vec<Ide
             skipped(&path, reason);
             continue;
         }
-        let Some(blob) = key.blob() else { continue };
+        let Some((_, blob)) = key.blob() else {
+            continue;
+        };
         identities.push(Identity {
             blob,
             key,
@@ -296,7 +316,7 @@ pub(super) fn put(message: &mut Vec<u8>, bytes: &[u8]) {
 
 /// Append a positive number: without zeros at its start, but with one where
 /// its first bit would make it negative.
-fn put_number(message: &mut Vec<u8>, number: &[u8]) {
+pub(super) fn put_number(message: &mut Vec<u8>, number: &[u8]) {
     let zeros = number.iter().take_while(|byte| **byte == 0).count();
     let mut number = number[zeros..].to_vec();
     if number.first().is_some_and(|byte| byte & 0x80 != 0) {
@@ -316,6 +336,8 @@ fn take<'a>(message: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::super::device::tests::{FakeTpm, verifies};
     use super::*;
 
@@ -375,8 +397,11 @@ mod tests {
             <[u8; 32]>::try_from(&padded[padded.len() - 32..]).unwrap()
         };
         let signature = (number(), number());
-        let point = device::p256_point(&FakeTpm::new(7).public()).unwrap();
-        assert!(verifies(point, &Sha256::digest(b"data"), signature));
+        assert!(verifies(
+            &FakeTpm::new(7).public(),
+            &Sha256::digest(b"data"),
+            signature
+        ));
     }
 
     #[test]
@@ -416,19 +441,37 @@ mod tests {
     fn the_socket_is_private_and_replaces_only_a_dead_one() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("agent.sock");
-        let listener = listen(&socket).unwrap();
+        let agent = listen(&socket).unwrap();
         let mode = socket.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        let error = listen(&socket).unwrap_err().to_string();
-        assert!(error.contains("another agent"), "{error}");
-        drop(listener);
+        let refused = || {
+            let error = listen(&socket).unwrap_err().to_string();
+            assert!(error.contains("another agent"), "{error}");
+        };
+        refused();
+        // the socket stays when an agent ends
+        drop(agent);
         drop(listen(&socket).unwrap());
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        // an agent that takes no lock
+        std::fs::remove_file(&socket).unwrap();
+        let _other = UnixListener::bind(&socket).unwrap();
+        refused();
 
         let file = directory.path().join("file");
         std::fs::write(&file, "mine").unwrap();
         assert!(listen(&file).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_socket_path_may_be_as_long_as_the_system_allows() {
+        let directory = tempfile::tempdir().unwrap();
+        // 107 bytes and the zero that ends them
+        let length = 106 - directory.path().as_os_str().len();
+        let socket = directory.path().join("s".repeat(length));
+        assert_eq!(socket.as_os_str().len(), 107);
+        listen(&socket).unwrap();
+        assert!(listen(&with_suffix(&socket, "s")).is_err());
     }
 
     #[test]
@@ -458,7 +501,7 @@ mod tests {
     fn connections_over_the_limit_are_hung_up_on() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("agent.sock");
-        let listener = listen(&socket).unwrap();
+        let (listener, _lock) = listen(&socket).unwrap();
         std::thread::spawn(move || accept(&listener, 1, <[u8]>::to_vec));
         // whether a new connection is answered
         let connect = || {
