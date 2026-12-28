@@ -47,5 +47,6 @@ assert_fail_contains "mise nix dev -- demo" 'Run it with `mise exec --flake` ins
 assert_not_contains "mise nix dev -- sh -c 'exit 1' 2>&1 || true" "buildFHSEnv"
 
 # An ordinary program of that name, first on PATH, is not such a one.
-perl -0pi -e 's/packages = \[/packages = [ (pkgs.writeShellScriptBin "demo" "exit 1")/' flake.nix
+perl -0pi -e 's/packages = \[/packages = [ (pkgs.writeShellScriptBin "demo" "echo ordinary; exit 1")/' flake.nix
+assert_contains "mise nix dev -- demo 2>&1 || true" "ordinary"
 assert_not_contains "mise nix dev -- demo 2>&1 || true" "buildFHSEnv"

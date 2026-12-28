@@ -576,7 +576,7 @@ mod tests {
         // a record, it is like any other.
         let order = candidates(&dir, &existing, &recorded, None, &[1, 2].into());
         assert_eq!(order[..3], [4, 2, 3]);
-        assert_eq!(order[MAX - 2..], [99, 0]);
+        assert_eq!(order[MAX - 3..], [99, 0]);
         Ok(())
     }
 
