@@ -2,8 +2,10 @@
 //! A Cargo workspace and its members may be siblings inside the same repository.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use eyre::{Result, WrapErr, bail};
+use regex::{Captures, Regex};
 use toml::Value;
 
 use super::{ProjectLock, submodules};
@@ -130,7 +132,10 @@ impl ProjectLock {
                 let project = dunce::canonicalize(dir)?;
                 let is_ruby = |path: &&PathBuf| !path.ends_with(".bundle/config");
                 let named = inputs.iter().filter(is_ruby);
-                let named = named.map(|path| ruby_files(path, &project));
+                let named = named.map(|path| {
+                    let dir = dunce::canonicalize(path.parent().expect("absolute Gemfile path"))?;
+                    ruby_files(&dir.join(path.file_name().expect("a file")), &project)
+                });
                 let named = named.collect::<Result<Vec<_>>>()?.concat();
                 for path in &named {
                     check_input_path(path, &repo)?;
@@ -205,25 +210,49 @@ fn check_input_path(path: &Path, repo: &Path) -> Result<()> {
     Ok(())
 }
 
-// The lines of a Ruby file without its block comments and what follows the code.
-fn ruby_lines(text: &str) -> impl Iterator<Item = &str> {
-    let mut in_comment = false;
-    let code = text.lines().take_while(|line| *line != "__END__");
-    code.filter(move |line| {
-        in_comment |= line.starts_with("=begin");
-        let is_code = !in_comment;
-        in_comment &= !line.starts_with("=end");
-        is_code
-    })
+// Strings without Ruby in them, and comments.
+static INERT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"'((?:[^'\\]|\\.)*)'|"((?:[^"\\#]|\\.|#[^{"])*)"|#.*$"#).unwrap()
+});
+// What can start a literal that only Ruby can tell from code. A quote in that,
+// or Ruby in a string, makes it unclear what else on the line is a string.
+static UNCLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["'`/%?]"#).unwrap());
+
+// The lines of a Ruby file without its block comments and what follows the code. As
+// soon as a string could go on over several lines, these can be part of one, and
+// then all lines count.
+fn ruby_lines(text: &str) -> Vec<&str> {
+    let mut lines = vec![];
+    let (mut in_comment, mut in_string) = (false, false);
+    for line in text.lines() {
+        if in_comment {
+            in_comment = !line.starts_with("=end");
+            continue;
+        }
+        if !in_string && line == "__END__" {
+            break;
+        }
+        if !in_string && line.starts_with("=begin") {
+            in_comment = true;
+            continue;
+        }
+        let code = INERT.replace_all(line, "");
+        in_string |= code.contains("<<") || UNCLEAR.is_match(&code);
+        lines.push(line);
+    }
+    lines
 }
 
 // Follow literal includes without evaluating project Ruby during discovery.
 fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
-    static INCLUDE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"^eval_gemfile\s*\(?\s*(?:'([^'\\]+)'|"([^"\\#]+)")\s*\)?\s*(?:#.*)?$"#)
+    static INCLUDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^eval_gemfile\s*\(?\s*(?:'([^'\\]+)'|"([^"\\#]+)")\s*\)?\s*(?:#.*)?$"#)
             .unwrap()
     });
-    for line in ruby_lines(&std::fs::read_to_string(path)?).map(str::trim) {
+    for line in ruby_lines(&std::fs::read_to_string(path)?)
+        .into_iter()
+        .map(str::trim)
+    {
         if !line
             .strip_prefix("eval_gemfile")
             .is_some_and(|rest| rest.starts_with('(') || rest.starts_with(char::is_whitespace))
@@ -253,16 +282,7 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
 // known here, so both count. Fails for a name that has to be computed, and for an
 // include that `gemfiles` does not see.
 fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
-    use regex::{Captures, Regex};
-    use std::sync::LazyLock;
     static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beval_gemfile\b").unwrap());
-    // Strings without Ruby in them, and comments.
-    static INERT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"'((?:[^'\\]|\\.)*)'|"((?:[^"\\#]|\\.|#[^{"])*)"|#.*$"#).unwrap()
-    });
-    // What can start a literal that only Ruby can tell from code. A quote in that,
-    // or Ruby in a string, makes it unclear what else on the line is a string.
-    static UNCLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["'`/%?]"#).unwrap());
     static MAYBE_RUBY: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\bruby[\s({].*(?:\bfile\b|,\s*$)").unwrap());
     // The arguments can go on over several lines. Strings are numbers here.
@@ -761,6 +781,9 @@ mod tests {
             "ruby file: name",
             "ruby file: <0>",
             "=begin\n=end\nruby file: name",
+            "a = <<~TEXT\n=begin\nTEXT\nruby file: name",
+            "a = <<TEXT\n__END__\nTEXT\nif true; eval_gemfile 'x'; end",
+            "a = \"\n__END__\n\"\nruby file: name",
             "ruby(\n  file: File.join('a', 'b')\n)",
         ] {
             assert!(read(text).is_err(), "{text}");
