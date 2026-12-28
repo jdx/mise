@@ -637,7 +637,7 @@ impl Scratch {
     /// Whether `commit` is `other` or in its history, as far as that is here.
     fn leads_to(&self, commit: &str, other: &str) -> Result<bool> {
         let mut cmd = self.cmd();
-        let here = output(cmd.args(["cat-file", "-e", &format!("{commit}^{{commit}}")]))?;
+        let here = output(cmd.args(["cat-file", "-e", commit]))?;
         if !here.status.success() {
             return Ok(false);
         }
@@ -1165,8 +1165,9 @@ mod tests {
 
     #[test]
     fn a_commit_on_a_version_tag_stays_on_tags() {
+        let peeled = "^{}";
         let refs = Refs::parse(&format!(
-            "{C}\tHEAD\n{B}\trefs/tags/v1.9.0\n{A}\trefs/tags/v1.9.0^{{}}\n{A}\trefs/tags/v1\n\
+            "{C}\tHEAD\n{B}\trefs/tags/v1.9.0\n{A}\trefs/tags/v1.9.0{peeled}\n{A}\trefs/tags/v1\n\
              {A}\trefs/tags/stable\n{B}\trefs/tags/v1.10.0\n{C}\trefs/tags/v1.11.0-rc1\n\
              {C}\trefs/tags/v2.0.0\n{C}\trefs/tags/release-3.0.0\n{C}\trefs/tags/v1.12\n"
         ));
