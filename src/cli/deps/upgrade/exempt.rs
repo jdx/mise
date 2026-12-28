@@ -326,6 +326,52 @@ fn split_platform(version: &str) -> (&str, &str) {
     version.split_once('-').unwrap_or((version, ""))
 }
 
+/// The release of a gem that each platform has an entry for, and whether it can be
+/// vulnerable. A platform with none has the entry for any, which is under "".
+type ByPlatform<'a> = BTreeMap<&'a str, (&'a str, bool)>;
+
+fn by_platform<'a>(
+    packages: &'a BTreeSet<(String, String)>,
+    name: &str,
+    vulnerable: &[String],
+) -> ByPlatform<'a> {
+    let versions = packages.iter().filter(|(gem, _)| gem == name);
+    let entries = versions.map(|(_, version)| {
+        let (release, platform) = split_platform(version);
+        (platform, (release, vulnerable.contains(version)))
+    });
+    entries.collect()
+}
+
+/// Whether a platform is no longer on a vulnerable release, and none moved to one.
+fn is_better(old: &ByPlatform, new: &ByPlatform) -> bool {
+    let find = |entries: &ByPlatform, platform: &str| {
+        let entry = entries.get(platform).or_else(|| entries.get(""));
+        entry.map(|(release, vulnerable)| (release.to_string(), *vulnerable))
+    };
+    // Bundler can name a platform otherwise than before, which does not show. So a new
+    // vulnerable entry can be for one whose safe entry is gone.
+    let is_safe_gone = old.iter().any(|(p, e)| !e.1 && new.get(*p) != Some(e));
+    let has_new = new.iter().any(|(p, e)| e.1 && old.get(*p) != Some(e));
+    if is_safe_gone && has_new {
+        return false;
+    }
+    let is_gone = |release: &str| new.values().all(|(r, _)| *r != release);
+    let mut has_progress = false;
+    for platform in old.keys().chain(new.keys()) {
+        match (find(old, platform), find(new, platform)) {
+            (Some((from, _)), Some((to, true))) if from != to => return false,
+            (None, Some((_, true))) if old.values().any(|(_, vulnerable)| !vulnerable) => {
+                return false;
+            }
+            (Some((_, true)), Some((_, false))) => has_progress = true,
+            (Some((release, true)), None) => has_progress |= is_gone(&release),
+            _ => {}
+        }
+    }
+    has_progress
+}
+
 /// Whether Bundler took a fix.
 #[derive(Debug, PartialEq, Eq)]
 enum Taken {
@@ -423,17 +469,6 @@ impl Gems<'_> {
         let before = all_packages(self.copy, before)?;
         let public = public_packages(self.copy, after)?;
         let after = all_packages(self.copy, after)?;
-        let locked = |packages: &BTreeSet<(String, String)>| -> BTreeSet<String> {
-            let versions = packages.iter().filter(|(gem, _)| gem == name);
-            versions
-                .map(|(_, v)| split_platform(v).0.to_string())
-                .collect()
-        };
-        let (old, new) = (locked(&before), locked(&after));
-        let is_vulnerable = |release: &str| had.iter().any(|v| split_platform(v).0 == release);
-        let mut gone = before.difference(&after).filter(|(gem, _)| gem == name);
-        let is_safe_gone = gone.any(|(_, version)| !had.contains(version));
-        let mut renamed = false;
         for (gem, version) in after.difference(&before) {
             // Nothing says how old one from elsewhere is, or whether it has the fix,
             // and rubygems.org is not told its name.
@@ -448,17 +483,13 @@ impl Gems<'_> {
             }
             let (release, platform) = split_platform(version);
             if gem == name {
+                // Only what was locked has been looked up, so another release can have
+                // an advisory.
                 let mut versions = before.iter().filter(|(gem, _)| gem == name);
-                let has_moved = versions.any(|(_, v)| split_platform(v).1 == platform);
-                // Bundler can lock a release for other platforms than before. Whether
-                // one moved to it from a safe release does not show. Another release
-                // can have an advisory, as only what was locked has been looked up.
-                let is_worse = is_vulnerable(release) && (has_moved || is_safe_gone);
-                if !old.contains(release) || is_worse {
+                if !versions.any(|(_, version)| split_platform(version).0 == release) {
                     debug!("bundler moved {name} to {version}, which is not a fix");
                     return Ok(None);
                 }
-                renamed = true;
             }
             match self.published(gem, release).await {
                 Ok(published) if published <= self.cutoff => {}
@@ -473,12 +504,10 @@ impl Gems<'_> {
         // Another platform can have the fix already.
         let mut versions = public.iter().filter(|(gem, ..)| gem == name);
         let has_fix = versions.any(|(_, version, _)| self.lock.is_fix(name, version));
-        // Under other platforms, the number of versions says nothing.
-        let is_better = if renamed {
-            new != old
-        } else {
-            left.len() < had.len()
-        };
+        let is_better = is_better(
+            &by_platform(&before, name, &had),
+            &by_platform(&after, name, &left),
+        );
         Ok((has_fix && is_better).then_some(left))
     }
 
@@ -868,6 +897,60 @@ mod tests {
         };
         assert!(young(&after).is_empty());
         assert_eq!(young(&before), BTreeSet::from(["a".to_string()]));
+    }
+
+    #[test]
+    fn a_gem_is_better_when_no_platform_gets_worse() {
+        // 1 and 2 are vulnerable, 3 is safe, and 9 is a fix.
+        let check = |old: &str, new: &str| {
+            let parse = |text: &str| -> BTreeSet<(String, String)> {
+                let versions = text.split(' ').map(|v| ("a".to_string(), v.to_string()));
+                versions.collect()
+            };
+            let vulnerable = |packages: &BTreeSet<(String, String)>| {
+                let versions = packages.iter().map(|(_, version)| version.clone());
+                versions.filter(|v| v.starts_with(['1', '2'])).collect_vec()
+            };
+            let (old, new) = (parse(old), parse(new));
+            let (had, left) = (vulnerable(&old), vulnerable(&new));
+            is_better(
+                &by_platform(&old, "a", &had),
+                &by_platform(&new, "a", &left),
+            )
+        };
+        for (old, new) in [
+            ("1", "9"),
+            ("1 2-java", "9 2-java"),
+            // Entries that become one, or get another platform.
+            ("9 2-java", "9"),
+            ("1 2-java", "1-linux 9-java"),
+            ("1-linux", "9-linux-gnu"),
+            ("1 3-java", "3-linux 9-java"),
+            // One platform gets a fix, and the others keep the entry for any.
+            ("1", "1 9-java"),
+        ] {
+            assert!(check(old, new), "{old} -> {new}");
+        }
+        for (old, new) in [
+            ("1", "1"),
+            ("9 1-java", "9-linux 1-java"),
+            // Another name for a platform fixes nothing.
+            ("1 2-java", "1-linux 2-java"),
+            ("9 2-java", "9-linux 2-jruby"),
+            ("9 1-arm 1-x86", "9 1-arm 1-x64 1-x86"),
+            // Linux had the safe entry for any.
+            ("3 1-java", "3 1-linux 9-java"),
+            // Java gets the vulnerable entry for any.
+            ("1 3-java 1-arm", "1 9-arm"),
+            // A safe entry is gone, and can have been for the same platform.
+            ("1 3-java 3-arm", "1-x86 9-java 3-arm"),
+            ("1 3-linux 2-java", "1-linux-gnu 9-java"),
+            ("1-java 3-linux", "9-java 3-linux 1-arm"),
+            // Another vulnerable release.
+            ("1 2-java", "2 9-java"),
+        ] {
+            assert!(!check(old, new), "{old} -> {new}");
+        }
     }
 
     #[tokio::test]
