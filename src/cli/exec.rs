@@ -201,10 +201,11 @@ impl Exec {
                 latest_versions: true,
                 latest_versions_for_arguments_only: true,
                 use_locked_version: false,
-                ..Default::default()
+                // `require_lock_entries` reports what the lockfile lacks.
+                ..ResolveOptions::without_lockfile_warnings()
             }
         } else {
-            Default::default()
+            ResolveOptions::without_lockfile_warnings()
         };
 
         // A native Windows shim runs `mise x -- <name>` in place of `handle_shim`, which also
@@ -254,6 +255,21 @@ impl Exec {
         {
             config = Config::reset().await?;
             ts = build(&config).await?;
+        }
+        if env::MISE_SHIM_PATH.read().unwrap().is_some() {
+            if let Some(command) = &self.command
+                && !super::shim::is_native_shim_completion(command)
+                && let Some(program) = command.first()
+            {
+                let name = crate::shims::command_name_without_exe_suffix(program);
+                super::shim::require_lock_entries_for_command(&config, &ts, name).await?;
+            }
+        } else {
+            // With tools on the command line, `mise x` installs only those, and so it
+            // requires only those.
+            ts.require_lock_entries(&config, |ba| {
+                self.tool.is_empty() || self.tool.iter().any(|arg| arg.ba.as_ref() == ba)
+            })?;
         }
 
         // The hook would run before the command with everything the command

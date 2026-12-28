@@ -54,6 +54,7 @@ Toolset {
             source: MiseToml(
                 "/tmp/.mise.toml",
             ),
+            not_in_lockfile: None,
         },
     },
     source: Some(
