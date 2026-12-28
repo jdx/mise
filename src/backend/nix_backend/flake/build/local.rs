@@ -1,5 +1,5 @@
 use super::super::asked;
-use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild};
+use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild, from_scratch};
 use super::super::inputs;
 use super::super::runtime::Lease;
 use super::go;
@@ -47,9 +47,12 @@ impl Earlier {
     /// Use this one if `err`, from making it again, is [Unavailable].
     fn instead(self, logical: &str, err: eyre::Report) -> Result<(output::Prefix, PathBuf)> {
         if !err.is::<Unavailable>() {
+            let hint = match inputs::is_wrong(&err) {
+                true => String::new(),
+                false => from_scratch(&self.pin, &err),
+            };
             return Err(err.wrap_err(format!(
-                "could not relocate {logical} again. To build it from scratch, delete {}. The earlier output is {}",
-                self.pin.display(),
+                "could not relocate {logical} again{hint}. The earlier output is {}",
                 self.selected.display()
             )));
         }
@@ -672,6 +675,44 @@ mod tests {
         assert!(all.run(|| missing(&[]), |_| false).is_err());
         let last = all.run(|| missing(&[]), |_| true);
         assert!(!all.finish(last).unwrap_err().is::<Unavailable>());
+    }
+
+    #[test]
+    fn only_a_wrong_build_is_to_be_deleted() -> Result<()> {
+        use crate::backend::nix_backend::flake::runtime::Lease;
+        let store = tempfile::tempdir()?;
+        let lease = std::sync::Arc::new(Lease::acquire(store.path())?);
+        let os = |errno: nix::errno::Errno| io::Error::from_raw_os_error(errno as i32);
+        let full = BuildError::Io(os(nix::errno::Errno::ENOSPC));
+        for (err, hint) in [
+            (BuildError::Invalid("hash".into()).into(), true),
+            (
+                BuildError::from(os(nix::errno::Errno::ENOTDIR)).into(),
+                true,
+            ),
+            (
+                BuildError::from(os(nix::errno::Errno::EACCES)).into(),
+                false,
+            ),
+            (BuildError::from(os(nix::errno::Errno::EIO)).into(), false),
+            (eyre::Report::from(full).wrap_err("syncing"), false),
+        ] {
+            let dir = output::Prefix::new(store.path(), &lease)?;
+            let earlier = Earlier {
+                selected: dir.path.join("r/output"),
+                dir,
+                digest: [0; 32],
+                current: false,
+                pin: "/pins/key".into(),
+            };
+            let output = earlier.selected.display().to_string();
+            let err: eyre::Report = err;
+            let err = earlier.instead("output", err).err().unwrap().to_string();
+            assert!(err.ends_with(&format!(". The earlier output is {output}")));
+            let says = err.contains("delete /pins/key and run this again with network access");
+            assert_eq!(says, hint, "{err}");
+        }
+        Ok(())
     }
 
     #[test]
