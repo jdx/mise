@@ -45,4 +45,4 @@ cd .. || exit 1
 assert_fail_contains "mise install --locked 2>&1" "http:probe@1.0.0 is not in the lockfile"
 assert_fail "mise env --locked"
 assert_contains "mise ls 2>&1" "failed to read lockfile"
-[[ $(od -An -tx1 mise.lock) == " ff fe" ]] || fail "mise.lock was changed"
+printf '\xff\xfe' | cmp - mise.lock || fail "mise.lock was changed"
