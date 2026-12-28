@@ -396,6 +396,17 @@ impl ProjectLock {
         Ok(ids.iter().all(Vec::is_empty))
     }
 
+    /// Whether `contents`, an earlier version of the lockfile, has `name` at the
+    /// versions the lockfile has now.
+    pub(super) fn has_same_versions(&self, name: &str, contents: &str) -> Result<bool> {
+        let path = self.listing();
+        let versions = |contents: &str| -> Result<BTreeSet<_>> {
+            let packages = all_packages(path, contents)?.into_iter();
+            Ok(packages.filter(|(package, _)| package == name).collect())
+        };
+        Ok(versions(contents)? == versions(&std::fs::read_to_string(path)?)?)
+    }
+
     /// The versions of `name` in `contents` that are not known to be fixes. None
     /// when one is known to have an advisory, or it cannot be read.
     pub(super) fn others_in(&self, name: &str, contents: &str) -> Option<BTreeSet<String>> {
@@ -405,7 +416,15 @@ impl ProjectLock {
         if versions.iter().any(|v| self.is_vulnerable(name, v)) {
             return None;
         }
-        let others = versions.into_iter().filter(|v| !self.is_fix(name, v));
+        // Another registry can have a version that is not the release with the fix.
+        let public = public_packages(self.listing(), contents).ok()?;
+        let is_public = |version: &str| {
+            let mut public = public.iter();
+            public.any(|(package, v, _)| package == name && v == version)
+        };
+        let others = versions
+            .into_iter()
+            .filter(|v| !(self.is_fix(name, v) && is_public(v)));
         let others = others.map(|v| osv_version(self.ecosystem(), v).to_string());
         Some(others.collect())
     }

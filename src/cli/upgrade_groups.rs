@@ -2101,7 +2101,16 @@ async fn without_carried(
             if !is_security && carrier.is_some() {
                 continue;
             }
-            match found.is_fixed_in(package, |path| pull.file(path)).await {
+            // Merging a regular one fixes what it changed, not what the base got since.
+            let is_ours = match is_security {
+                true => Ok(true),
+                false => found.starts_from(package, |path| pull.file_before(path)),
+            };
+            let is_fixed = match is_ours {
+                Ok(true) => found.is_fixed_in(package, |path| pull.file(path)).await,
+                other => other,
+            };
+            match is_fixed {
                 Ok(true) if is_security => {
                     carrier = None;
                     break;
@@ -2109,7 +2118,7 @@ async fn without_carried(
                 Ok(true) => carrier = Some(pull),
                 Ok(false) => {}
                 Err(err) => warn!(
-                    "could not look up whether pull request #{} fixes the advisory for {package}: {err:#}",
+                    "could not tell whether pull request #{} fixes the advisory for {package}: {err:#}",
                     pull.number()
                 ),
             }

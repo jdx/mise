@@ -490,19 +490,29 @@ pub(in super::super) struct Vulnerable {
     pub fix: Option<String>,
 }
 
-/// The actions in the workflows at `root` whose version has an advisory.
-pub(in super::super) async fn vulnerable(root: &Path) -> Result<Vec<Vulnerable>> {
+/// The actions in the workflows at `root` whose version has an advisory, and whether
+/// every workflow could be read.
+pub(in super::super) async fn vulnerable(root: &Path) -> Result<(Vec<Vulnerable>, bool)> {
     let mut used = BTreeSet::new();
+    let mut is_complete = true;
     for path in files(root, true) {
         let path = path?;
         if !is_config(&path) && (workflow(&path) || is_action(&path)) {
             let text = std::fs::read_to_string(root.join(&path))?;
-            let references = text.lines().filter_map(reference);
-            used.extend(references.map(|(name, version)| (name.to_string(), version.to_string())));
+            match references_in(&text) {
+                Ok(references) => used.extend(references),
+                Err(err) => {
+                    warn!(
+                        "could not read {}, so advisories for the actions it uses are not looked up: {err:#}",
+                        path.display()
+                    );
+                    is_complete = false;
+                }
+            }
         }
     }
     if used.is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], is_complete));
     }
     let known = advisories::ActionAdvisories::read().await;
     let known = known.wrap_err("looking up advisories for GitHub Actions")?;
@@ -517,13 +527,19 @@ pub(in super::super) async fn vulnerable(root: &Path) -> Result<Vec<Vulnerable>>
     };
     let used = used.into_iter();
     let vulnerable = used.filter(|(name, version)| known.is_affected(name, version));
-    Ok(vulnerable
-        .map(|(name, version)| Vulnerable {
-            fix: fix(&name, &version),
-            name,
-            version,
-        })
-        .collect())
+    let vulnerable = vulnerable.map(|(name, version)| Vulnerable {
+        fix: fix(&name, &version),
+        name,
+        version,
+    });
+    Ok((vulnerable.collect(), is_complete))
+}
+
+/// The versions of `name` that `text`, a workflow, uses. None when it cannot be read.
+pub(in super::super) fn versions_in(name: &str, text: &str) -> Option<BTreeSet<String>> {
+    let references = references_in(text).ok()?.into_iter();
+    let versions = references.filter(|(used, _)| used == name);
+    Some(versions.map(|(_, version)| version).collect())
 }
 
 /// Whether `text`, a workflow, uses `name` only at versions that fix what is in
@@ -541,10 +557,12 @@ pub(in super::super) fn is_fixed_in(
         release(version).is_some_and(|version| fixes.any(|fix| fix == version))
     };
     let is_bad = |version: &str| {
-        known().any(|v| v.version == version) || (is_affected(version) && !is_fix(version))
+        // Nothing says what a commit without a version has.
+        release(version).is_none()
+            || known().any(|v| v.version == version)
+            || (is_affected(version) && !is_fix(version))
     };
-    let mut references = text.lines().filter_map(reference);
-    !references.any(|(used, version)| used == name && is_bad(version))
+    versions_in(name, text).is_some_and(|versions| !versions.iter().any(|v| is_bad(v)))
 }
 
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -974,7 +992,10 @@ mod tests {
         }];
         // An advisory came for v1.0.2 since, and v1.0.1 keeps an old one.
         let is_affected = |version: &str| matches!(version, "v1.0.0" | "v1.0.1" | "v1.0.2");
-        let is_fixed = |text: &str| is_fixed_in("a/b", &vulnerable, is_affected, text);
+        let is_fixed = |steps: &str| {
+            let text = format!("jobs:\n  test:\n    steps:\n{steps}");
+            is_fixed_in("a/b", &vulnerable, is_affected, &text)
+        };
         assert!(!is_fixed("      - uses: a/b@v1.0.2\n"));
         assert!(is_fixed("      - uses: a/b@v1.0.3\n"));
         assert!(!is_fixed(
@@ -987,5 +1008,11 @@ mod tests {
         let pinned = |version| format!("      - uses: a/b@{} # {version}\n", "a".repeat(40));
         assert!(!is_fixed(&pinned("v1.0.0")));
         assert!(is_fixed(&pinned("v1.0.1")));
+        // But not without one, and a use in braces counts like any other.
+        assert!(!is_fixed(&pinned("")));
+        let fixed = "      - uses: a/b@v1.0.1\n";
+        assert!(!is_fixed(&format!("{fixed}      - {{uses: a/b@v1.0.0}}\n")));
+        assert!(is_fixed(&format!("{fixed}      - {{uses: a/b@v1.0.3}}\n")));
+        assert!(!is_fixed("      - uses: [\n"));
     }
 }

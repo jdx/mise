@@ -910,10 +910,22 @@ impl OpenPull<'_> {
 
     /// The file at `path` in the checkout, as the pull request has it.
     pub(super) fn file(&self, path: &Path) -> Option<String> {
+        self.file_at(&self.pull.2, path)
+    }
+
+    /// The file at `path` in the checkout, as it was where the pull request started.
+    pub(super) fn file_before(&self, path: &Path) -> Option<String> {
+        let tip = &self.pull.2;
+        // A shallow checkout only has the parent.
+        let start = self.git.git(&["merge-base", "HEAD", tip]);
+        self.file_at(&start.unwrap_or_else(|_| format!("{tip}^")), path)
+    }
+
+    fn file_at(&self, commit: &str, path: &Path) -> Option<String> {
         let path = canonical(path);
         let path = path.strip_prefix(canonical(&self.git.root)).ok()?;
         let path = path.to_str()?.replace('\\', "/");
-        let object = format!("{}:{path}", self.pull.2);
+        let object = format!("{commit}:{path}");
         self.git.git(&["cat-file", "blob", &object]).ok()
     }
 }

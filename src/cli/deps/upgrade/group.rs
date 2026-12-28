@@ -133,6 +133,36 @@ enum Affected {
 }
 
 impl Security {
+    /// Whether the files as `read` has them, given their absolute paths, have `name`
+    /// at the versions the checkout has. An update that started from those moves the
+    /// ones with an advisory, and one that started from others need not.
+    pub(in crate::cli) fn starts_from(
+        &self,
+        name: &str,
+        read: impl Fn(&Path) -> Option<String>,
+    ) -> Result<bool> {
+        match &self.found {
+            Affected::Nowhere => Ok(false),
+            Affected::Lock(lock) => match read(lock.listing()) {
+                Some(text) => lock.has_same_versions(name, &text),
+                None => Ok(false),
+            },
+            Affected::Actions(_, paths) => {
+                for path in paths {
+                    let Some(text) = read(path) else {
+                        return Ok(false);
+                    };
+                    let started = actions::versions_in(name, &text);
+                    let now = actions::versions_in(name, &std::fs::read_to_string(path)?);
+                    if started.is_none() || started != now {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
     /// Whether the files as `read` has them, given their absolute paths, have
     /// `name` only at versions without an advisory or that fix one. One it does not
     /// have counts as unchanged.
@@ -928,8 +958,11 @@ impl Security {
 /// or all.
 async fn vulnerable_actions(req: &Request, only: Option<&[String]>) -> Result<Security> {
     let root = std::env::current_dir()?;
-    let vulnerable = actions::vulnerable(&root).await?;
-    let mut found = Security::default();
+    let (vulnerable, is_complete) = actions::vulnerable(&root).await?;
+    let mut found = Security {
+        is_partial: !is_complete,
+        ..Default::default()
+    };
     for action in &vulnerable {
         let name = &action.name;
         // An action can be in use at several versions.

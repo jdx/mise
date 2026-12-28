@@ -36,6 +36,7 @@ FIXED = {
     "demo": "1.0.1",
     "capped": "2.0.1",
     "odd": None,
+    "fresh": "1.1.0",
 }
 # What another advisory for demo, which comes later, affects.
 LATER = {"1.0.0", "1.0.1"}
@@ -177,7 +178,7 @@ cat >bin/bundle <<'SH'
 #!/bin/sh
 echo "$*" >>"$CALLS"
 names=${*#*--update}
-for name in rack sinatra held plain; do
+for name in rack sinatra held plain fresh; do
   case "$names" in
     "" | *" $name"*) sed "s/^    $name (.*/    $name (1.$([ $name = rack ] && echo 0.1 || echo 1.0))/" "$BUNDLE_LOCKFILE" >"$BUNDLE_LOCKFILE.new" && cat "$BUNDLE_LOCKFILE.new" >"$BUNDLE_LOCKFILE" ;;
   esac
@@ -288,6 +289,15 @@ git push -q "$REMOTE" HEAD:main
 assert_succeed "$security --group gems"
 assert "jq -r 'select(.body.state == \"closed\") | .path' $API_LOG" "/api/v3/repos/acme/app/pulls/2"
 assert_contains "cat $API_LOG" "has a known vulnerability with a fix any more"
+
+# A gem that came to the base after the regular pull request started is not in that
+# one, which does not count as having the fix.
+awk '{ print } /^    held/ { print "    fresh (1.0.0)" }' Gemfile.lock >../new.lock
+mv ../new.lock Gemfile.lock
+git commit -qam "add a gem"
+git push -q "$REMOTE" HEAD:main
+assert_succeed "$security --group gems"
+assert "locked mise/upgrade-gems--security Gemfile.lock fresh" "    fresh (1.1.0)"
 
 # The release in the regular pull request got an advisory of its own since, so that
 # no longer counts as the fix.

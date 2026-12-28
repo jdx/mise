@@ -799,6 +799,11 @@ mod tests {
         assert_eq!(others(&entry("1.2.1")), Some(Default::default()));
         assert_eq!(others(&(entry("1.2.0") + &entry("1.2.1"))), None);
         assert_eq!(others("not a lockfile"), None);
+        // Another registry's release is not the fix.
+        let elsewhere =
+            entry("1.2.1").replace("https://github.com/rust-lang", "https://example.com");
+        let asked = BTreeSet::from(["1.2.1".to_string()]);
+        assert_eq!(others(&elsewhere), Some(asked));
         // OSV is asked about one that is neither.
         let asked = BTreeSet::from(["1.2.2".to_string()]);
         assert_eq!(others(&(entry("1.2.1") + &entry("1.2.2"))), Some(asked));
