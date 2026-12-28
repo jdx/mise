@@ -753,6 +753,7 @@ mod tests {
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
             limits: Default::default(),
+            selected: vec![],
             cutoff: None,
             command: crate::deps::DepsCommand {
                 inline: false,

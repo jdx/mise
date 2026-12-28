@@ -43,7 +43,7 @@ make it unreadable by older clients such as npm 6.
 ## Flags
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
-  Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
+  Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
 - **`--bump`** — Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
   Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with --dry-run.
@@ -55,7 +55,7 @@ make it unreadable by older clients such as npm 6.
 - **`--allowed-version <NAME=RANGE>`** — Take only releases of a Cargo or npm package within a range, as in 'typescript=&lt;7' (repeatable)
 
   NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well as updates within the requirement. Cargo needs 1.97 or newer.
-- **`--age-exclude <NAME>`** — Exempt a crate, npm package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+- **`--age-exclude <NAME>`** — Exempt a crate, npm package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`--pr`** — Commit the update to a branch and open a GitHub pull request for it

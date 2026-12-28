@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# The content of a dotfile template reads `[env]` values as `env`
+# (https://github.com/jdx/mise/issues/17720).
+
+mkdir -p repo
+cat >repo/.env <<'EOF'
+FROM_FILE=file
+EOF
+cat >repo/mise.toml <<'TOML'
+[vars]
+who = "Ada"
+
+[env]
+PLAIN = "plain"
+TEMPLATED = "{{ env.PLAIN }}-{{ vars.who }}"
+INHERITED = "from-config"
+REMOVED = false
+TOKEN = { value = "hunter2hunter2", redact = true }
+_.file = ".env"
+
+[dotfiles]
+"~/out" = { source = "out.tera", mode = "template" }
+"~/rc/block" = { block = "block {{ env.PLAIN }}", template = "tera" }
+"~/seed.toml/seed" = { source = "seed.tera", template = "tera", merge = "missing" }
+TOML
+cat >repo/out.tera <<'TERA'
+plain: {{ env.PLAIN }}
+templated: {{ env.TEMPLATED }}
+file: {{ env.FROM_FILE }}
+inherited: {{ env.INHERITED }}
+process: {{ env.PROCESS }}
+removed: {{ env.REMOVED | default(value="unset") }}
+TERA
+echo 'plain = "{{ env.PLAIN }}"' >repo/seed.tera
+
+export PROCESS=process INHERITED=from-shell REMOVED=from-shell
+cd repo || exit 1
+
+assert_contains "mise dot diff" "templated: plain-Ada"
+assert_succeed "mise dot apply --yes"
+assert "cat ~/out" "plain: plain
+templated: plain-Ada
+file: file
+inherited: from-config
+process: process
+removed: unset"
+assert_contains "cat ~/rc" "block plain"
+assert "cat ~/seed.toml" 'plain = "plain"'
+assert_contains "mise dot status" "3 entries up to date"
+
+# an activated shell renders the same
+# shellcheck disable=SC2016
+assert_contains 'eval "$(mise hook-env -s bash)"; mise dot status' "3 entries up to date"
+
+# a changed value makes the target out of date
+cat >mise.local.toml <<'TOML'
+[env]
+PLAIN = "changed"
+TOML
+assert_contains "mise dot diff ~/out" "plain: changed"
+assert_succeed "mise bootstrap --only dotfiles --yes"
+assert_contains "cat ~/out" "plain: changed"
+rm mise.local.toml
+
+# a redacted value is written, and hidden in the diff
+echo 'token: {{ env.TOKEN }}' >out.tera
+cat >mise.local.toml <<'TOML'
+[dotfiles]
+"~/secret-rc/block" = { block = "export TOKEN={{ env.TOKEN }}", template = "tera" }
+"~/secret.toml/seed" = { source = "secret.tera", template = "tera", merge = true }
+TOML
+echo 'merged = "{{ env.TOKEN }}"' >secret.tera
+assert_contains "mise dot diff" "token: [redacted]"
+assert_contains "mise dot diff" "export TOKEN=[redacted]"
+assert_contains "mise dot diff" 'merged = "[redacted]"'
+assert_not_contains "mise dot diff 2>&1" "hunter2"
+assert_succeed "mise dot apply --yes"
+assert "cat ~/out" "token: hunter2hunter2"
+assert_contains "cat ~/secret-rc" "export TOKEN=hunter2hunter2"
+assert "cat ~/secret.toml" 'merged = "hunter2hunter2"'
+# the value a target already holds is hidden too
+echo 'merged = "other"' >secret.tera
+assert_contains "mise dot diff" 'merged = "other"'
+assert_not_contains "mise dot diff 2>&1" "hunter2"
+rm mise.local.toml
+
+# safe mode ignores a project's [env], also in the operator's own dotfiles
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[env]
+MINE = "mine"
+
+[dotfiles]
+"~/global" = { source = "~/global.tera", mode = "template" }
+TOML
+echo '{{ env.MINE }} {{ env.PLAIN | default(value="unset") }}' >~/global.tera
+assert_succeed "MISE_SAFE=1 mise dot apply --yes ~/global"
+assert "cat ~/global" "mine unset"
+assert_succeed "mise dot apply --yes ~/global"
+assert "cat ~/global" "mine plain"
+
+# an independently selected bootstrap root does not get the [env] of the config
+# that selects it, which can set the same variable to something else
+mkdir -p ../selecting/root
+cd ../selecting || exit 1
+cat >mise.toml <<'TOML'
+[bootstrap]
+config_roots = ["root"]
+
+[env]
+INHERITED = "from-selecting"
+TOML
+cat >root/mise.toml <<'TOML'
+[env]
+INHERITED = "from-root"
+
+[dotfiles]
+"~/root-out" = { source = "root.tera", mode = "template" }
+TOML
+echo '{{ env.INHERITED }}' >root/root.tera
+assert_succeed "mise dot apply --yes ~/root-out"
+assert "cat ~/root-out" "from-shell"
