@@ -758,7 +758,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
     }
     if req.bump {
         if !super::bumps(provider) {
-            bail!("bump needs the cargo, npm, bundler or uv provider, not {provider}");
+            bail!("bump needs the cargo, npm, bundler, uv or poetry provider, not {provider}");
         }
         return plan_bump(provider, lock, only, &req.held).await;
     }

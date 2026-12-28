@@ -380,7 +380,7 @@ impl DepsUpgrade {
         }
         if self.bump {
             if !self.provider.as_deref().is_some_and(bumps) {
-                bail!("--bump requires the cargo, npm, bundler or uv provider")
+                bail!("--bump requires the cargo, npm, bundler, uv or poetry provider")
             }
             let lock = &mut locks[0];
             lock.refresh_for_bump();
@@ -424,7 +424,7 @@ impl DepsUpgrade {
         }
         if !self.package.is_empty() {
             if !self.provider.as_deref().is_some_and(refreshes_by_name) {
-                bail!("--package requires cargo, bundler, go, uv or --bump");
+                bail!("--package requires cargo, bundler, go, uv, poetry or --bump");
             }
             locks[0].select(self.package)?;
         } else if !limits.is_empty() && !locks[0].leave_out_excluded()? {

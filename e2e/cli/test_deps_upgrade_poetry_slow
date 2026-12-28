@@ -38,12 +38,13 @@ helper = "^1.0"
 requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"
 TOML
-mkdir lib/lib && touch lib/lib/__init__.py
+mkdir lib/lib && touch lib/lib/__init__.py LICENSE
 cat >pyproject.toml <<TOML
 [project]
 name = "app"
 version = "1.0"
 requires-python = ">=3.10"
+license = { file = "LICENSE" }
 dynamic = ["dependencies"]
 
 [project.optional-dependencies]
@@ -150,6 +151,13 @@ assert "locked django" "4.2.9"
 assert "locked internal" "1.5"
 assert "cmp pyproject.toml original.toml"
 assert_fail_contains "mise deps upgrade poetry --package django --allowed-version 'django=<5'" "cargo or npm"
+
+# Requirements that another lockfile has to match too stay.
+reset
+touch uv.lock
+assert_contains "mise deps upgrade poetry --bump --dry-run 2>&1" "uv.lock would no longer match"
+assert "mise deps upgrade poetry --bump --dry-run --json" "[]"
+rm uv.lock
 
 # A group, and mise's own one, which keeps breaking updates apart.
 reset

@@ -629,6 +629,10 @@ past it, and keeps the number of components and everything around it:
 | `">= 5", "< 6"` | 6.1.0          | `">= 6", "< 7"` |
 | `>=2.0`         | 3.1            | unchanged       |
 
+In a project with both `poetry.lock` and `uv.lock`, mise raises nothing in
+`pyproject.toml`: the other lockfile would no longer match it. A refresh without
+`--bump` still works for both.
+
 The package manager finds the newest releases itself, in a temporary copy of the
 project, and picks ones that work together. Your indexes, gem sources and their
 credentials apply as they do to the project, so mise never looks up a private
