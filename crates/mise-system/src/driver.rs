@@ -231,7 +231,9 @@ async fn run_manager(
     if let Some(reason) = unavailable_package_reason(d, &statuses) {
         bail!("{reason}");
     }
-    if !d.dry_run {
+    // not on upgrade: handing a cask to Homebrew first would leave it outdated,
+    // because mise no longer upgrades it. An upgraded cask is handed over after.
+    if !d.dry_run && action == Action::Install {
         mp.manager
             .reconcile_installed(&statuses, &mp.options)
             .await?;
@@ -508,6 +510,7 @@ mod run_tests {
         fail_install: bool,
         installs: Mutex<Vec<String>>,
         removes: Mutex<Vec<String>>,
+        reconciles: Mutex<usize>,
     }
 
     #[async_trait::async_trait(?Send)]
@@ -547,6 +550,19 @@ mod run_tests {
             }
             let mut installs = self.installs.lock().unwrap();
             installs.extend(pkgs.iter().map(|pkg| pkg.name.clone()));
+            Ok(())
+        }
+
+        async fn upgrade(&self, pkgs: &[PackageRequest], opts: &InstallOpts) -> Result<()> {
+            self.install(pkgs, opts).await
+        }
+
+        async fn reconcile_installed(
+            &self,
+            _statuses: &[PackageStatus],
+            _manager_options: &crate::ManagerPackageOptions,
+        ) -> Result<()> {
+            *self.reconciles.lock().unwrap() += 1;
             Ok(())
         }
 
@@ -623,6 +639,30 @@ mod run_tests {
             },
         ];
         (first, second, mgrs)
+    }
+
+    #[tokio::test]
+    async fn installed_packages_are_reconciled_on_apply_but_not_before_an_upgrade() {
+        let manager = Arc::new(RecordingManager {
+            name: "first",
+            installed: vec!["git"],
+            ..Default::default()
+        });
+        let mgrs = vec![ManagerPackages {
+            manager: manager.clone(),
+            requests: vec![request("git", PackageDesiredState::Present)],
+            options: Default::default(),
+            disabled: false,
+        }];
+
+        run(mgrs.clone(), Action::Upgrade, &opts(None))
+            .await
+            .unwrap();
+        assert_eq!(*manager.installs.lock().unwrap(), ["git"]);
+        assert_eq!(*manager.reconciles.lock().unwrap(), 0);
+
+        run(mgrs, Action::Install, &opts(None)).await.unwrap();
+        assert_eq!(*manager.reconciles.lock().unwrap(), 1);
     }
 
     #[tokio::test]
