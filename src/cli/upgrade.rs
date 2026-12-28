@@ -707,32 +707,27 @@ impl Upgrade {
         if self.pr_rebase.is_some() && self.is_dry_run() {
             eyre::bail!("--pr-rebase cannot be combined with a dry run");
         }
+        // Checked before anything is read or planned, and unticked however the
+        // run ends: the box as it is now is the request this run answers, and
+        // one ticked again later is for the next run.
+        let request = match self.pr_rebase {
+            Some(number) => {
+                Settings::get().ensure_experimental("mise upgrade --pr")?;
+                Some(super::upgrade_pr::RebaseRequest::check(number).await?)
+            }
+            None => None,
+        };
         if self.pr {
-            let declared = match self.upgrade_prs_json.take() {
-                Some(json) => Some(super::upgrade_groups::inherited(&json)?),
-                None => {
-                    let config = Config::get().await?;
-                    match super::upgrade_groups::declared(&config).await {
-                        Ok(declared) => declared,
-                        Err(err) => {
-                            Box::pin(self.untick_rebase()).await;
-                            return Err(err);
-                        }
+            let declared = match Box::pin(self.groups()).await {
+                Ok(declared) => declared,
+                Err(err) => {
+                    if let Some(request) = &request {
+                        request.finish(false).await;
                     }
+                    return Err(err);
                 }
             };
-            // Without groups, a run that says what to upgrade opens one pull
-            // request with that. A bare one gets mise's own groups.
-            let declared = match declared {
-                Some(declared) if declared.has_groups() => Some(declared),
-                declared if self.group_flag().is_none() => Some(match declared {
-                    Some(declared) => declared,
-                    None => super::upgrade_groups::Declared::nothing(&*Config::get().await?)?,
-                }),
-                _ => None,
-            };
             if let Some(declared) = declared {
-                self.check_group_flags()?;
                 let args = super::upgrade_groups::Args {
                     groups: std::mem::take(&mut self.group),
                     rebase: self.pr_rebase.take(),
@@ -744,30 +739,9 @@ impl Upgrade {
                     jobs: self.jobs,
                     raw: self.raw,
                 };
-                return Box::pin(super::upgrade_groups::run(args, declared)).await;
-            }
-            if !self.group.is_empty() || self.json {
-                let flag = if self.json { "--json" } else { "--group" };
-                eyre::bail!(
-                    "{flag} works on groups, and {} asks for one pull request instead",
-                    self.group_flag().unwrap_or("this run")
-                );
-            }
-            if self.dry_run {
-                eyre::bail!(
-                    "--pr cannot be combined with --dry-run and {}, which asks for one pull request instead of groups",
-                    self.group_flag().unwrap_or("other flags")
-                );
+                return Box::pin(super::upgrade_groups::run(args, declared, request)).await;
             }
         }
-        // Checked before anything is planned, and unticked however the run ends.
-        let request = match self.pr_rebase.take() {
-            Some(number) => {
-                Settings::get().ensure_experimental("mise upgrade --pr")?;
-                Some(super::upgrade_pr::RebaseRequest::check(number).await?)
-            }
-            None => None,
-        };
         let published = std::rc::Rc::new(std::cell::Cell::new(false));
         let result = self.run_plain(request.as_ref(), &published).await;
         if let Some(request) = &request {
@@ -776,23 +750,41 @@ impl Upgrade {
         result
     }
 
-    /// Unticks the box of the pull request to rebase when `[upgrade_prs]`
-    /// cannot be read, such as a shared file on a host that is down: ticking
-    /// it again is how to retry.
-    async fn untick_rebase(&self) {
-        let Some(number) = self.pr_rebase else {
-            return;
+    /// The groups a `--pr` run is for, or None when it asks for one pull
+    /// request by itself.
+    async fn groups(&mut self) -> Result<Option<super::upgrade_groups::Declared>> {
+        let declared = match self.upgrade_prs_json.take() {
+            Some(json) => Some(super::upgrade_groups::inherited(&json)?),
+            None => super::upgrade_groups::declared(&*Config::get().await?).await?,
         };
-        if Settings::get()
-            .ensure_experimental("mise upgrade --pr")
-            .is_err()
-        {
-            return;
+        // Without groups, a run that says what to upgrade opens one pull
+        // request with that. A bare one gets mise's own groups.
+        let declared = match declared {
+            Some(declared) if declared.has_groups() => Some(declared),
+            declared if self.group_flag().is_none() => Some(match declared {
+                Some(declared) => declared,
+                None => super::upgrade_groups::Declared::nothing(&*Config::get().await?)?,
+            }),
+            _ => None,
+        };
+        if declared.is_some() {
+            self.check_group_flags()?;
+            return Ok(declared);
         }
-        match super::upgrade_pr::RebaseRequest::check(number).await {
-            Ok(request) => request.finish(false).await,
-            Err(err) => debug!("the rebase box of #{number} is left as it is: {err:#}"),
+        if !self.group.is_empty() || self.json {
+            let flag = if self.json { "--json" } else { "--group" };
+            eyre::bail!(
+                "{flag} works on groups, and {} asks for one pull request instead",
+                self.group_flag().unwrap_or("this run")
+            );
         }
+        if self.dry_run {
+            eyre::bail!(
+                "--pr cannot be combined with --dry-run and {}, which asks for one pull request instead of groups",
+                self.group_flag().unwrap_or("other flags")
+            );
+        }
+        Ok(None)
     }
 
     /// Runs the upgrade, or with --pr, publishes it without `[upgrade_prs]`,

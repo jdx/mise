@@ -1137,3 +1137,18 @@ git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qm "mo
 assert_contains "python3 ../box.py $checked_pull show" '- [x] <!-- mise rebase -->'
 assert_fail_contains "mise upgrade --pr --pr-rebase $checked_pull 2>&1" "groups.toml"
 assert_contains "python3 ../box.py $checked_pull show" '- [ ] <!-- mise rebase -->'
+# One that someone ticks again while the file is read is for the next run. The
+# stand-in for git ticks it, so mise must not clone with its own library.
+tick "$checked_pull"
+mkdir ../bin
+cat >../bin/git <<SH
+#!/bin/sh
+case "\$*" in
+*example.test/org/shared.git*) python3 "$PWD/../box.py" "$checked_pull" edit ;;
+esac
+exec "$(command -v git)" "\$@"
+SH
+chmod +x ../bin/git
+assert_fail_contains "MISE_GIX=0 MISE_LIBGIT2=0 PATH=\"$PWD/../bin:\$PATH\" mise upgrade --pr --pr-rebase $checked_pull 2>&1" "groups.toml"
+assert_contains "python3 ../box.py $checked_pull show" "edited during the run"
+assert_contains "python3 ../box.py $checked_pull show" '- [x] <!-- mise rebase -->'

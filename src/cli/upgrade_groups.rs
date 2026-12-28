@@ -1017,14 +1017,14 @@ fn excluded_actions(groups: &[(&str, &UpgradePrGroup)]) -> Vec<String> {
         .collect()
 }
 
-/// Runs `mise upgrade --pr` once per group of `declared`.
-pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
+/// Runs `mise upgrade --pr` once per group of `declared`. `request` is the
+/// checked `--pr-rebase`, unticked however the run ends.
+pub(super) async fn run(
+    args: Args,
+    declared: Declared,
+    request: Option<super::upgrade_pr::RebaseRequest>,
+) -> Result<()> {
     Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
-    // Checked before anything is planned, and unticked however the run ends.
-    let request = match args.rebase {
-        Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
-        None => None,
-    };
     // Set once a run in a group's dir reports that it finished the request,
     // even if it failed. One that stopped before that leaves it to this run.
     let delegated = std::cell::Cell::new(false);
