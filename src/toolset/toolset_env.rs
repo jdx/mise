@@ -1041,14 +1041,14 @@ impl Toolset {
     /// The certificates of programs from nixpkgs, `nix:` tools and flake shells, for the
     /// complete environment of a child.
     pub fn certificates(&self, config: &Arc<Config>) -> certificates::Fallback {
-        let from_nixpkgs = || {
+        let programs = || {
             self.flake.is_some()
                 || self
                     .list_current_installed_versions(config)
                     .iter()
                     .any(|(backend, _)| backend.get_type() == BackendType::Nix)
         };
-        certificates::Fallback::new(cfg!(target_os = "macos") && from_nixpkgs())
+        certificates::Fallback::new(cfg!(target_os = "macos") && programs())
     }
 
     /// Resolve the complete environment, including tools-aware directives.

@@ -19,6 +19,8 @@ use crate::toolset::{ToolVersion, ToolVersionOptions};
 pub(crate) mod admission;
 mod catalog;
 #[cfg(nix_store)]
+mod certificates;
+#[cfg(nix_store)]
 pub mod flake;
 #[cfg(nix_store)]
 mod hosted;
@@ -394,6 +396,7 @@ impl Backend for NixBackend {
         if let Err(err) = install::complete_slot(&tv.install_path()) {
             warn!("cannot complete the Nix installation for {tv}: {err:#}");
         }
+        certificates::update();
         Ok(())
     }
 
