@@ -43,8 +43,13 @@ make it unreadable by older clients such as npm 6.
   Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges.
 - **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
 - **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker or terraform (repeatable)
-- **`--exclude-package <NAME>`** — Skip a named GitHub Action, Docker image, git submodule, Nix flake input, or Terraform provider or module (repeatable)
-- **`--age-exclude <NAME>`** — Exempt a crate, GitHub Actions repository, Docker image, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+- **`--exclude-package <NAME>`** — Leave a package, GitHub Action, Docker image, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
+
+  A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an exact name for github-actions, docker, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+- **`--allowed-version <NAME=RANGE>`** — Take only releases of a Cargo or npm package within a range, as in 'typescript=&lt;7' (repeatable)
+
+  NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well as updates within the requirement. Cargo needs 1.97 or newer.
+- **`--age-exclude <NAME>`** — Exempt a crate, npm package, GitHub Actions repository, Docker image, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`--pr`** — Commit the update to a branch and open a GitHub pull request for it

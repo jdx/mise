@@ -11,6 +11,7 @@ use eyre::{Result, WrapErr, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use super::super::limits::Limits;
 use super::{DepsCommand, Provider};
 
 #[derive(Debug, Default, Clone)]
@@ -20,6 +21,8 @@ pub(in crate::cli::deps::upgrade) struct Selection {
     pub json: bool,
     /// When it applies, only the changes whose `breaking` is this.
     pub breaking: Option<bool>,
+    /// The packages whose changes are not taken.
+    pub limits: std::sync::Arc<Limits>,
 }
 
 /// A change a structured provider plans, as a pull request group splits them.
@@ -40,6 +43,8 @@ struct Request<'a> {
     files: Vec<&'a Path>,
     bump: bool,
     packages: &'a [String],
+    #[serde(skip)]
+    limits: &'a Limits,
     cutoff: Option<Timestamp>,
     changes: Vec<Change>,
 }
@@ -76,7 +81,9 @@ impl Request<'_> {
             {
                 bail!("invalid or duplicate change for {:?}", change.name);
             }
-            if !self.packages.is_empty() && !self.packages.contains(&change.name) {
+            if !self.packages.is_empty() && !self.packages.contains(&change.name)
+                || self.limits.excludes(&change.name)
+            {
                 continue;
             }
             if let Some(cutoff) = self.cutoff {
@@ -251,6 +258,7 @@ impl Runner<'_> {
                 .map(|p| p.strip_prefix(&provider.root))
                 .collect::<Result<_, _>>()?,
             packages: &options.packages,
+            limits: &options.limits,
             bump: options.bump,
             cutoff: provider.cutoff,
             changes: vec![],

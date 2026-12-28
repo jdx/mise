@@ -30,6 +30,9 @@ commit_message = "deps: {{ summary }}"
 
 [upgrade_prs.groups.tools]
 tools = ["*"]
+npm = ["*"]
+exclude_packages = ["mise-*"]
+allowed_versions = { typescript = "<7" }
 bump = true
 
 [upgrade_prs.groups.hex]
@@ -161,6 +164,14 @@ groups.old-tools.enabled = false
 TOML
 assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "[upgrade_prs.groups.old-tools] turns off a group that"
 
+# Nor may it limit packages in a group that has none here, as the shared file may.
+project_with <<TOML
+[upgrade_prs]
+extends = "$url"
+groups.tools.allowed_versions = { typescript = "<6" }
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "allowed_versions applies to packages, and this group takes none"
+
 echo "=== with every group left out, mise adds none of its own ==="
 project_with <<TOML
 [upgrade_prs]
@@ -228,6 +239,7 @@ nix = ["*"]
 terraform = ["*"]
 exclude_paths = ["vendor"]
 exclude_packages = ["postgres"]
+allowed_versions = { typescript = "<7" }
 minimum_release_age = "0s"
 
 [upgrade_prs.groups.locks]

@@ -166,11 +166,6 @@ fn names_of(which: impl Fn(Takes) -> bool, or: &str) -> String {
     names.map(|p| p.name()).join(or)
 }
 
-/// The names of all planners, joined with `or`.
-pub(super) fn all(or: &str) -> String {
-    names_of(|_| true, or)
-}
-
 /// The names of the planners that take `--exclude-path`.
 pub(super) fn excluding_paths() -> String {
     names_of(|takes| takes.exclude_path, " or ")
