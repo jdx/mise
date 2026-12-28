@@ -180,7 +180,7 @@ use crate::watch_files::WatchFile;
 use crate::wildcard::Wildcard;
 pub use command_wrapper::{CommandWrapper, CommandWrapperOptions};
 
-type AliasMap = IndexMap<String, Alias>;
+pub(crate) type AliasMap = IndexMap<String, Alias>;
 pub type ConfigMap = IndexMap<PathBuf, Arc<dyn ConfigFile>>;
 
 /// `warn!` for a problem with a tracked config or stub: see [`report_tracked_problem`].
