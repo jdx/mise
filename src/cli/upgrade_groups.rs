@@ -155,13 +155,13 @@ impl Declared {
             if shared.has_group(name) || !group.tools.is_empty() || !group.providers.is_empty() {
                 continue;
             }
-            // It changes a shared group that is gone or was never there.
+            // It changes a shared group that is gone or was never there. One it
+            // turns off may only have a new name, and would run under that.
             if group.enabled == Some(false) {
-                warn!(
-                    "[upgrade_prs.groups.{name}] turns off a group that {} does not have",
+                bail!(
+                    "[upgrade_prs.groups.{name}] turns off a group that {} does not have; use its new name if it was renamed, or remove this one",
                     source.extends
                 );
-                continue;
             }
             bail!(
                 "[upgrade_prs.groups.{name}] takes no tools or packages, and {} has no group of that name to change",

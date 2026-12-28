@@ -153,6 +153,13 @@ extends = "$url"
 automerge = false
 TOML
 assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "has no group of that name to change"
+# Nor may one that was turned off run again under a new name.
+project_with <<TOML
+[upgrade_prs]
+extends = "$url"
+groups.old-tools.enabled = false
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "[upgrade_prs.groups.old-tools] turns off a group that"
 
 echo "=== with every group left out, mise adds none of its own ==="
 project_with <<TOML

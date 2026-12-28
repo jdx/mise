@@ -161,7 +161,8 @@ and the commit it was read at.
   `--group cargo` updates nothing there. A `dir` or
   provider that the repository's own file sets still has to exist.
 - A repository's group that takes nothing and has no shared group to change is an
-  error, so a renamed shared group does not go unnoticed.
+  error, also with `enabled = false`. A shared group with a new name then does
+  not run where a repository turned it off under the old one.
 - A shared file without groups sets its keys for mise's built-in groups.
 
 #### What a shared file can do
@@ -203,7 +204,8 @@ the same change to a repository's own `[upgrade_prs]` does:
   issues, or give your own token that access.
 - **A group that is removed, renamed or turned off**: close its open pull
   requests. mise no longer updates or closes them, and one with auto-merge on
-  still merges when its checks pass.
+  still merges when its checks pass. A repository that changes or turns off a
+  removed or renamed group has to follow, and its runs fail until it does.
 - **`automerge` turned off**: turn auto-merge off on the pull requests that
   already have it. mise does not, because someone may have turned it on by hand.
 
