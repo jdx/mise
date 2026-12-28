@@ -588,9 +588,7 @@ impl ProjectLock {
         let dir = dunce::canonicalize(temp.path())?;
         let stubs = dir.join("stand-ins");
         for name in &project.left_out {
-            crate::file::create_dir_all(stubs.join(name))?;
-            let text = format!("[project]\nname = \"{name}\"\nversion = \"0\"\n");
-            std::fs::write(stubs.join(name).join("pyproject.toml"), text)?;
+            write_stand_in(&stubs, name)?;
         }
         let copy = project.relaxed(relaxed, lock, &stubs)?;
         std::fs::write(dir.join("pyproject.toml"), copy)?;
@@ -652,6 +650,20 @@ fn settings_file(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Writes a project called `name` with nothing in it to a directory in `stubs`.
+/// The name is from a manifest, and one such as `/etc` would lead elsewhere.
+fn write_stand_in(stubs: &Path, name: &str) -> Result<()> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    if name.is_empty() || !name.chars().all(is_plain) {
+        bail!("{name:?} is not the name of a Python package");
+    }
+    let dir = stubs.join(name);
+    crate::file::create_dir_all(&dir)?;
+    let text = format!("[project]\nname = \"{name}\"\nversion = \"0\"\n");
+    std::fs::write(dir.join("pyproject.toml"), text)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -720,6 +732,19 @@ explicit = true
 internal = { index = "corp" }
 sibling = { path = "../sibling" }
 "#;
+
+    #[test]
+    fn a_stand_in_stays_in_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let stubs = dir.path().join("stubs");
+        let outside = dir.path().join("outside");
+        for name in [outside.to_str().unwrap(), "a/b", "a\\b", "c:", "a\"b", ""] {
+            assert!(write_stand_in(&stubs, name).is_err(), "{name}");
+        }
+        assert!(!outside.exists() && !stubs.exists());
+        write_stand_in(&stubs, "my-app2").unwrap();
+        assert!(stubs.join("my-app2/pyproject.toml").is_file());
+    }
 
     #[test]
     fn reads_what_an_index_has() {
