@@ -90,3 +90,8 @@ assert_fail_contains "mise install" "fetching pinned nixpkgs"
 assert_fail_contains "mise install --locked" "fetching pinned nixpkgs"
 assert_succeed "cmp kept.lock mise.lock"
 rm -r "$slot"
+
+# Reinstalling a tool from the index needs the saved index, which is not here.
+sed "s|$url|https://cache.nixos.org/00000000000000000000000000000000.narinfo|; s/nixpkgs-v1-/v1-/" kept.lock >mise.lock
+assert_fail_contains "mise install --locked 2>&1" "and the saved one can't be used"
+cp kept.lock mise.lock

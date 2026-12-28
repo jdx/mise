@@ -186,7 +186,20 @@ enum ReadPolicy {
     AutomaticOffline,
 }
 
-fn refresh(tool: &str, system: &str, automatic: bool) -> Result<ReadPolicy> {
+/// What a lookup may do if the index can't be reached.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Request {
+    /// Nothing, without `MISE_OFFLINE=1`.
+    Exact,
+    /// Use the saved index, or choose another source if it doesn't have the tool.
+    Automatic,
+    /// Use the saved index. The lock entry names the record that it must have, and the
+    /// index is checked as always: its signature, age and rollback floor.
+    Locked,
+}
+
+fn refresh(tool: &str, system: &str, request: Request) -> Result<ReadPolicy> {
+    let automatic = request == Request::Automatic;
     let settings = Settings::get();
     if settings.offline() {
         if automatic && outage::first_use(&dirs::STATE)? {
@@ -202,15 +215,31 @@ fn refresh(tool: &str, system: &str, automatic: bool) -> Result<ReadPolicy> {
         return Ok(ReadPolicy::Strict);
     }
     let http = install::client()?;
-    let mut pointer = if automatic {
+    let mut pointer = if request != Request::Exact {
         match outage::pointer(|key| install::download(&http, ORIGIN, key)) {
             Ok(pointer) => Some(pointer),
-            Err(error) if error.is::<Unavailable>() && !outage::first_use(&dirs::STATE)? => {
+            Err(error)
+                if automatic && error.is::<Unavailable>() && !outage::first_use(&dirs::STATE)? =>
+            {
                 // Require a fresh, authenticated offline lookup even when
                 // the channel pointer is temporarily unavailable.
                 return Ok(ReadPolicy::AutomaticOffline);
             }
-            Err(error) => return Err(error),
+            // Say why there is no newer index only if the saved one can't be used.
+            Err(error) if request == Request::Locked && error.is::<Unavailable>() => {
+                return match with_cached(tool, system, |_| Ok(())) {
+                    Ok(()) => Ok(ReadPolicy::Strict),
+                    Err(saved) => Err(error.wrap_err(format!(
+                        "refreshing hosted Nix index for {tool} on {system}, and the saved one \
+                         can't be used ({saved:#})"
+                    ))),
+                };
+            }
+            Err(error) => {
+                return Err(error).wrap_err_with(|| {
+                    format!("refreshing hosted Nix index for {tool} on {system}")
+                });
+            }
         }
     } else {
         None
@@ -237,10 +266,10 @@ fn refresh(tool: &str, system: &str, automatic: bool) -> Result<ReadPolicy> {
 pub(super) fn lookup<T>(
     tool: &str,
     system: &str,
-    automatic: bool,
+    request: Request,
     consume: impl FnOnce(&Shard) -> Result<T>,
 ) -> Result<T> {
-    read(tool, system, refresh(tool, system, automatic)?, consume)
+    read(tool, system, refresh(tool, system, request)?, consume)
 }
 
 /// Recheck freshness and the rollback floor at consumption. Never initialize
