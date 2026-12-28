@@ -1763,6 +1763,13 @@ pub struct RepoDir {
     pub private: bool,
 }
 
+/// Whether mise-versions serves the files of `commit`. It takes full SHA-1
+/// commits only and answers 400 for one of a SHA-256 repository, which is never
+/// retried on GitHub.
+fn mirrors_commit(commit: &str) -> bool {
+    commit.len() == 40 && is_full_commit_sha(commit)
+}
+
 /// The files of the skill in the directory `path` (empty for the root) of
 /// `repo` at `commit`, from mise-versions. `None` where it is not the source for
 /// this repository's files or serves no such skill, which is then read with
@@ -1774,9 +1781,7 @@ pub async fn mirrored_skill(
     commit: &str,
     path: &str,
 ) -> Result<Option<Vec<crate::versions_host::GithubSkillFile>>> {
-    // mise-versions takes SHA-1 commits only
-    if commit.len() != 40 || !is_full_commit_sha(commit) || !mirrors_github_metadata(api_url, repo)
-    {
+    if !mirrors_commit(commit) || !mirrors_github_metadata(api_url, repo) {
         return Ok(None);
     }
     // A `url_replacements` rule for the listing or the files makes that the
@@ -1801,6 +1806,7 @@ pub async fn mirrored_skill(
 /// List `path` in `repo` at `commit`, a full commit SHA; an empty `path` is
 /// the repository's root. From mise-versions
 /// whenever it applies; the files themselves are on raw.githubusercontent.com.
+/// A SHA-256 commit is listed by GitHub (see [`mirrors_commit`]).
 pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) -> Result<RepoDir> {
     let url = format!(
         "{api_url}/repos/{repo}/contents/{}?ref={commit}",
@@ -1808,7 +1814,8 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
     );
     // A `url_replacements` rule for this listing makes it the source, with
     // the files fetched as for a private repository.
-    if mirrors_github_metadata(api_url, repo)
+    if mirrors_commit(commit)
+        && mirrors_github_metadata(api_url, repo)
         && !crate::versions_host::github_api_url_is_replaced(&url)
     {
         let what = match path {

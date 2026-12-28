@@ -133,3 +133,11 @@ fn github_listing_symlinks_and_submodules_are_retyped_by_mode() {
     let kinds: Vec<_> = dir.entries.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(kinds, ["file", "symlink", "submodule"]);
 }
+
+/// The mirror's 400 for a SHA-256 commit would be final, so it is not asked.
+#[test]
+fn test_mirror_is_asked_for_sha1_commits_only() {
+    assert!(mirrors_commit(&"a".repeat(40)));
+    assert!(!mirrors_commit(&"a".repeat(64)));
+    assert!(!mirrors_commit("main"));
+}
