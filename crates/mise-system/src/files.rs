@@ -5704,48 +5704,135 @@ pub fn with_global_exclude(mode: FileMode, mut exclude: Vec<glob::Pattern>) -> V
     exclude
 }
 
-/// What to capture from the live directory `live` into `stored`, the source of
-/// `req` or a directory in it, when an `exclude` list skips something there:
-/// each path relative to `live`, and whether it is a directory. A directory
-/// comes before what it holds. `None` when nothing is skipped and `live` can
-/// be moved as a whole.
+/// The capture of a live directory into the source of the entry or group that
+/// deploys it, which leaves out what an `exclude` list skips.
 ///
-/// Moving the skipped files too would take them away from the target, because
-/// apply does not link them back.
-pub fn capture_beside_excluded(
-    req: &FileRequest,
-    live: &Path,
-    stored: &Path,
-) -> Result<Option<Vec<(PathBuf, bool)>>> {
-    let exclude = req
-        .exclude
-        .iter()
-        .filter(|pattern| !req.claimed.contains(pattern))
-        .cloned()
-        .collect_vec();
-    if exclude.is_empty() {
-        return Ok(None);
+/// Every path is judged by the entry that deploys it. That is the request the
+/// directory is captured for, or another entry of the same group whose target
+/// lies in the directory: its own list applies beneath that target.
+pub struct DirectoryCapture<'a> {
+    request: &'a FileRequest,
+    nested: Vec<&'a FileRequest>,
+    live: &'a Path,
+    stored: &'a Path,
+}
+
+impl<'a> DirectoryCapture<'a> {
+    /// `live` is captured as `stored`, the source of `request` or a directory
+    /// in it. `managed` holds every active request.
+    pub fn new(
+        request: &'a FileRequest,
+        managed: &'a [FileRequest],
+        live: &'a Path,
+        stored: &'a Path,
+    ) -> Self {
+        let nested = managed
+            .iter()
+            .filter(|other| {
+                other.group.is_some()
+                    && other.group == request.group
+                    && other.target != live
+                    && other.target.starts_with(live)
+            })
+            .collect();
+        Self {
+            request,
+            nested,
+            live,
+            stored,
+        }
     }
-    // names are stored as they are in `live`, so that is how the next walk of
-    // the source reads them, in a `dot_prefix` tree too
-    let stored = stored.strip_prefix(&req.source)?;
-    let mut captured = vec![];
-    let mut skipped = false;
-    let mut walk = walkdir::WalkDir::new(live).sort_by_file_name().into_iter();
-    while let Some(entry) = walk.next() {
-        let entry = entry?;
-        let rel = entry.path().strip_prefix(live)?;
-        let is_dir = entry.file_type().is_dir();
-        if !rel.as_os_str().is_empty() && is_excluded(&stored.join(rel), &exclude) {
-            skipped = true;
+
+    /// The excluded paths in the source, once it holds the directory, relative
+    /// to it. An excluded directory stands for everything beneath it.
+    pub fn excluded(&self) -> Result<Vec<PathBuf>> {
+        Ok(self.split(self.stored)?.0)
+    }
+
+    /// Whether the live directory holds excluded files and no others.
+    pub fn holds_only_excluded(&self) -> Result<bool> {
+        let (excluded, others) = self.split(self.live)?;
+        Ok(!excluded.is_empty() && !others)
+    }
+
+    /// The other entries of the group that deploy something now in the live
+    /// directory. Applying `request` alone does not write their targets again.
+    pub fn deployed_entries(&self) -> Vec<FileRequest> {
+        self.nested
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.mode,
+                    FileMode::Symlink
+                        | FileMode::SymlinkEach
+                        | FileMode::Copy
+                        | FileMode::Template
+                        | FileMode::Content
+                ) && entry.target.symlink_metadata().is_ok()
+            })
+            .map(|entry| (*entry).clone())
+            .collect()
+    }
+
+    /// The excluded paths in `dir`, which is `live` or `stored`, and whether it
+    /// holds a file that is not excluded.
+    fn split(&self, dir: &Path) -> Result<(Vec<PathBuf>, bool)> {
+        let mut excluded = vec![];
+        let mut others = false;
+        let mut walk = walkdir::WalkDir::new(dir).sort_by_file_name().into_iter();
+        while let Some(entry) = walk.next() {
+            let entry = entry?;
+            let rel = entry.path().strip_prefix(dir)?;
+            let is_dir = entry.file_type().is_dir();
+            if !self.excludes(rel)? {
+                others |= !is_dir;
+                continue;
+            }
+            let live = self.live.join(rel);
+            if is_dir && self.nested.iter().any(|e| e.target.starts_with(&live)) {
+                // another entry deploys something in here, so each path beneath
+                // is judged on its own
+                continue;
+            }
+            excluded.push(rel.to_path_buf());
             if is_dir {
                 walk.skip_current_dir();
             }
-        } else {
-            captured.push((rel.to_path_buf(), is_dir));
         }
+        Ok((excluded, others))
     }
-    Ok(skipped.then_some(captured))
+
+    fn excludes(&self, rel: &Path) -> Result<bool> {
+        let live = self.live.join(rel);
+        let owner = self
+            .nested
+            .iter()
+            .filter(|entry| live.starts_with(&entry.target))
+            .max_by_key(|entry| entry.target.components().count());
+        // names are matched as the source holds them: a capture stores them as
+        // they are in the live directory, in a `dot_prefix` tree too
+        let (request, rel) = match owner {
+            Some(owner) if !matches!(owner.mode, FileMode::SymlinkEach | FileMode::Copy) => {
+                return Ok(false);
+            }
+            Some(owner) => (*owner, live.strip_prefix(&owner.target)?.to_path_buf()),
+            None if rel.as_os_str().is_empty() => return Ok(false),
+            None => (
+                self.request,
+                self.stored.strip_prefix(&self.request.source)?.join(rel),
+            ),
+        };
+        if rel.as_os_str().is_empty() {
+            return Ok(false);
+        }
+        let exclude = request
+            .exclude
+            .iter()
+            .filter(|pattern| !request.claimed.contains(pattern))
+            .cloned()
+            .collect_vec();
+        Ok(is_excluded(&rel, &exclude))
+    }
 }
 
 /// Whether a source-relative (or entry-relative) path is dropped by the

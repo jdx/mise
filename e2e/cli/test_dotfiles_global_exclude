@@ -120,9 +120,35 @@ assert "readlink $HOME/.config/private/nested/private.conf" "$DOTS/private/neste
 assert_contains "ls -ld $DOTS/private" "drwx------"
 assert_contains "ls -ld $DOTS/private/nested" "drwx------"
 
+assert_contains "ls -ld $HOME/.config/private" "drwx------"
+assert "cat $HOME/.config/private/node_modules/dep.js" "dep"
+
+# An add that was interrupted after it moved the directory leaves only excluded
+# files in the live one. Adding again keeps the source and links it.
+mkdir -p "$HOME/.config/again/node_modules" "$DOTS/again"
+echo "dep" >"$HOME/.config/again/node_modules/dep.js"
+echo "again" >"$DOTS/again/again.conf"
+assert_succeed "mise dot add --yes --mode symlink-each --source $DOTS/again $HOME/.config/again"
+assert "cat $DOTS/again/again.conf" "again"
+assert "readlink $HOME/.config/again/again.conf" "$DOTS/again/again.conf"
+assert "cat $HOME/.config/again/node_modules/dep.js" "dep"
+
+# Adding without moving leaves the skipped files out of the source too.
+for args in "--mode copy" "--mode symlink-each --no-apply"; do
+  rm -rf "$HOME/.config/still" "$DOTS/still"
+  mkdir -p "$HOME/.config/still/node_modules"
+  echo "still" >"$HOME/.config/still/still.conf"
+  echo "dep" >"$HOME/.config/still/node_modules/dep.js"
+  config '[".DS_Store", "node_modules"]'
+  assert_succeed "mise dot add --yes $args --source $DOTS/still $HOME/.config/still"
+  assert "cat $DOTS/still/still.conf" "still"
+  assert_fail "test -e $DOTS/still/node_modules"
+  assert "cat $HOME/.config/still/still.conf" "still"
+  assert "cat $HOME/.config/still/node_modules/dep.js" "dep"
+done
+
 # In a dot_prefix group, the setting is matched against the names as they are
-# captured. A file another entry of the group deploys is not excluded: it is
-# captured with the rest.
+# captured, and the entry that deploys a path decides what to exclude in it.
 mkdir -p "$DOTS/dotted"
 cat <<EOF >mise.toml
 [settings.dotfiles]
@@ -133,20 +159,44 @@ dot_prefix = true
 
 [dotfile_groups.dotted.entries]
 "~/.config/dotted/own.conf" = { mode = "copy" }
+"~/.config/dotted/node_modules/kept.js" = { mode = "copy" }
+"~/.config/dotted/sub" = { exclude = ["local.conf"] }
 EOF
-mkdir -p "$HOME/.config/dotted/node_modules"
+mkdir -p "$HOME/.config/dotted/node_modules" "$HOME/.config/dotted/sub" "$HOME/.config/dotted/readonly/node_modules"
 echo "dotted" >"$HOME/.config/dotted/dotted.conf"
 echo "own" >"$HOME/.config/dotted/own.conf"
 echo "store" >"$HOME/.config/dotted/.DS_Store"
 echo "dep" >"$HOME/.config/dotted/node_modules/dep.js"
+echo "kept" >"$HOME/.config/dotted/node_modules/kept.js"
+echo "sub" >"$HOME/.config/dotted/sub/sub.conf"
+echo "local" >"$HOME/.config/dotted/sub/local.conf"
+echo "readonly" >"$HOME/.config/dotted/readonly/readonly.conf"
+echo "dep" >"$HOME/.config/dotted/readonly/node_modules/dep.js"
+chmod 555 "$HOME/.config/dotted/readonly"
 assert_succeed "mise dot add --yes --group dotted $HOME/.config/dotted"
-assert "readlink $HOME/.config/dotted/dotted.conf" "$DOTS/dotted/dot-config/dotted/dotted.conf"
-assert "cat $DOTS/dotted/dot-config/dotted/own.conf" "own"
+STORED="$DOTS/dotted/dot-config/dotted"
+assert "readlink $HOME/.config/dotted/dotted.conf" "$STORED/dotted.conf"
 assert "cat $HOME/.config/dotted/.DS_Store" "store"
 assert "cat $HOME/.config/dotted/node_modules/dep.js" "dep"
-assert_fail "test -e $DOTS/dotted/dot-config/dotted/.DS_Store"
-assert_succeed "mise dot apply --yes"
+assert_fail "test -e $STORED/.DS_Store"
+assert_fail "test -e $STORED/node_modules/dep.js"
+# what other entries deploy is captured and deployed again, although the
+# setting matches the directory one of them is in
+assert "cat $STORED/own.conf" "own"
 assert "cat $HOME/.config/dotted/own.conf" "own"
+assert_fail "test -L $HOME/.config/dotted/own.conf"
+assert "cat $STORED/node_modules/kept.js" "kept"
+assert "cat $HOME/.config/dotted/node_modules/kept.js" "kept"
+# the list of the entry that deploys a directory applies in it
+assert "readlink $HOME/.config/dotted/sub/sub.conf" "$STORED/sub/sub.conf"
+assert "cat $HOME/.config/dotted/sub/local.conf" "local"
+assert_fail "test -e $STORED/sub/local.conf"
+# a directory that is not writable
+assert "readlink $HOME/.config/dotted/readonly/readonly.conf" "$STORED/readonly/readonly.conf"
+assert "cat $HOME/.config/dotted/readonly/node_modules/dep.js" "dep"
+assert_contains "ls -ld $STORED/readonly" "dr-xr-xr-x"
+assert_succeed "mise dot status --missing"
+chmod 755 "$STORED/readonly"
 
 # A directory that holds nothing excluded is captured whole.
 config '[".DS_Store"]'

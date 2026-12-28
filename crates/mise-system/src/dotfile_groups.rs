@@ -41,6 +41,7 @@ use crate::files::{self, CopyKind, FileMode, FileRequest, FileTomlEntry, FileTom
 use crate::history::journal;
 use crate::host::ConfigMap;
 use crate::resources::ResourceOrigin;
+use mise_settings::Settings;
 use mise_util::dirs;
 use mise_util::file;
 use mise_util::path::PathExt;
@@ -415,12 +416,19 @@ fn expand_group(
     for (entry, cut) in entries.into_iter().zip(nested) {
         let key = entry.key.clone();
         let mut table = entry.table;
+        let mut declared_exclude = vec![];
         if !cut.is_empty() {
             let mut exclude = table
                 .get("exclude")
                 .and_then(toml::Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            declared_exclude.extend(
+                exclude
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(str::to_string),
+            );
             exclude.extend(cut.iter().cloned().map(toml::Value::String));
             table.insert("exclude".into(), toml::Value::Array(exclude));
         }
@@ -453,7 +461,7 @@ fn expand_group(
             vars,
             &mut entry_requests,
         )?;
-        let claimed = claimed_patterns(&cut);
+        let claimed = claimed_patterns(&cut, &declared_exclude);
         for request in entry_requests.values_mut().skip(before) {
             request.claimed.clone_from(&claimed);
         }
@@ -554,7 +562,7 @@ fn expand_group(
             }
         }
     }
-    let claimed = claimed_patterns(&exclude[group.exclude.len()..]);
+    let claimed = claimed_patterns(&exclude[group.exclude.len()..], &group.exclude);
     let walks = mode != FileMode::Symlink;
     files::merge_group_entry(
         target_raw.clone(),
@@ -602,9 +610,13 @@ fn expand_group(
     ))
 }
 
-/// The generated `cuts` as the patterns [`FileRequest::claimed`] holds.
-fn claimed_patterns(cuts: &[String]) -> Vec<glob::Pattern> {
+/// The generated `cuts` as the patterns [`FileRequest::claimed`] holds, without
+/// the ones an `exclude` list spells the same way: `declared`, or the
+/// `dotfiles.exclude` setting. Those still keep their path out of the source.
+fn claimed_patterns(cuts: &[String], declared: &[String]) -> Vec<glob::Pattern> {
+    let settings = Settings::get();
     cuts.iter()
+        .filter(|cut| !declared.contains(cut) && !settings.dotfiles.exclude.contains(cut))
         .filter_map(|cut| glob::Pattern::new(cut).ok())
         .collect()
 }
@@ -830,12 +842,14 @@ fn group_entry(defaults: &EntryDefaults, key: &str, value: toml::Value) -> Resul
         "source".into(),
         toml::Value::String(source.to_string_lossy().to_string()),
     );
+    // before `mise dot add` captures a directory there is only the live one
+    let is_dir = source.is_dir() || !source.exists() && target.is_dir();
     let mode = match mode {
         Some(mode) => mode,
         // deploy like the group: a directory the same way, a file as one
         // link (or one copy)
         None => {
-            let mode = if source.is_dir() {
+            let mode = if is_dir {
                 group_mode
             } else if group_mode == FileMode::Copy {
                 FileMode::Copy
@@ -846,7 +860,7 @@ fn group_entry(defaults: &EntryDefaults, key: &str, value: toml::Value) -> Resul
             mode.name().to_string()
         }
     };
-    let walks = matches!(mode.as_str(), "symlink-each" | "copy") && source.is_dir();
+    let walks = matches!(mode.as_str(), "symlink-each" | "copy") && is_dir;
     // a tree inferred from the group's root reads like the group's tree
     let entry_dot_prefix = if walks && !table.contains_key("dot_prefix") && dot_prefix {
         table.insert("dot_prefix".into(), toml::Value::Boolean(true));
@@ -1648,6 +1662,42 @@ mod tests {
         assert_eq!(tree.group.as_deref(), Some("pkg"));
         assert_eq!(tree.source, group_root("pkg"));
         assert!(tree.exclude.iter().any(|p| p.as_str() == "*.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_judges_each_path_by_the_entry_that_deploys_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("home/app");
+        for file in ["a.conf", "notes", "own.bak", "b.bak", "sub/c", "sub/local"] {
+            file::create_dir_all(live.join(file).parent().unwrap())?;
+            file::write(live.join(file), file)?;
+        }
+        // `notes` is excluded and also the source of an entry that deploys it
+        // somewhere else; `own.bak` matches an exclusion, but has an entry
+        let group: GroupToml = toml::from_str(&format!(
+            "root = {root:?}\ntarget = {target:?}\nexclude = [\"/app/notes\", \"*.bak\"]\n[entries]\n{notes:?} = {{ source = \"app/notes\", mode = \"copy\" }}\n{own:?} = {{ mode = \"copy\" }}\n{sub:?} = {{ exclude = [\"local\"] }}",
+            root = dir.path().join("root"),
+            target = dir.path().join("home"),
+            notes = dir.path().join("elsewhere/notes"),
+            own = live.join("own.bak"),
+            sub = live.join("sub"),
+        ))?;
+        let origin = ResourceOrigin {
+            config: dir.path().join("mise.toml"),
+            config_root: dir.path().to_path_buf(),
+            environment: vec![],
+            source: None,
+        };
+        let (files, _) = expand_group("common", group, dir.path(), &origin, &None)?;
+        let stored = dir.path().join("root/app");
+        let capture = files::DirectoryCapture::new(&files[0], &files, &live, &stored);
+        assert!(!capture.holds_only_excluded()?);
+        file::create_dir_all(dir.path().join("root"))?;
+        file::rename(&live, &stored)?;
+        let excluded = capture.excluded()?;
+        let expected = ["b.bak", "notes", "sub/local"].map(PathBuf::from);
+        assert_eq!(excluded, expected);
         Ok(())
     }
 
