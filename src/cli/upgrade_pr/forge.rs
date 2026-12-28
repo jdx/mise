@@ -335,7 +335,7 @@ pub(in crate::cli) struct Comment {
     pub id: u64,
     pub body: Option<String>,
     #[serde(skip)]
-    pub user: Option<User>,
+    pub(super) user: Option<User>,
     /// What the author is to the repository, where the service says so.
     #[serde(skip)]
     pub association: String,
