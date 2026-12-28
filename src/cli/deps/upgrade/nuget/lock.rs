@@ -141,8 +141,8 @@ pub(super) fn refresh(
         let lock = Lock::parse(&text).wrap_err_with(|| format!("reading {}", path.display()))?;
         // A project that is left out has a part in this only through what it shares.
         let shares = |edited: &PathBuf| {
-            let (dir, name) = (edited.parent(), edited.file_stem());
-            dir.is_some_and(|dir| path.starts_with(dir))
+            let name = edited.file_stem();
+            project.touches(edited, path)
                 || name.is_some_and(|name| {
                     lock.has(&BTreeSet::from([name
                         .to_string_lossy()

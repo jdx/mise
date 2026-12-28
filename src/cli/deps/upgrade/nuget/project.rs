@@ -47,6 +47,8 @@ const OWN: [&str; 3] = ["version", "versionprefix", "packageversion"];
 pub(super) struct Project {
     pub files: BTreeMap<PathBuf, String>,
     pub pins: Vec<Pin>,
+    /// The directories with projects.
+    dirs: BTreeSet<PathBuf>,
     /// The directories with projects that use each package, by lowercase id.
     used: BTreeMap<String, BTreeSet<PathBuf>>,
     /// The packages, by lowercase id, that are SDKs: a lock file does not have
@@ -263,6 +265,7 @@ impl Project {
         let mut project = Self {
             files: BTreeMap::new(),
             pins: vec![],
+            dirs: BTreeSet::new(),
             used: BTreeMap::new(),
             sdks: BTreeSet::new(),
             sources: vec![],
@@ -417,6 +420,7 @@ impl Project {
         }
         pins.retain(|pin| !excluded(&pin.path) && project.files.contains_key(&pin.path));
         project.pins = pins::merged(pins);
+        project.dirs = dirs;
         Ok(project)
     }
 
@@ -428,6 +432,14 @@ impl Project {
     pub(super) fn dirs(&self, package: &str) -> BTreeSet<PathBuf> {
         let used = self.used.get(&package.to_ascii_lowercase());
         used.cloned().unwrap_or_default()
+    }
+
+    /// Whether an edit of `edited` can change what the project next to `path` has.
+    pub(super) fn touches(&self, edited: &Path, path: &Path) -> bool {
+        match has_extension(edited, &SHARED) {
+            true => reaches(edited, path, &self.dirs),
+            false => path.starts_with(parent(edited)),
+        }
     }
 
     /// The projects that the lock file at `path` is for.

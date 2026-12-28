@@ -106,11 +106,11 @@ async fn json<T: DeserializeOwned>(source: &Source, url: &Url) -> Result<Option<
     }
 }
 
-/// `link` from a reply of `feed`, which may not lead from HTTPS to HTTP.
-fn follow(feed: &Url, link: &str) -> Result<Url> {
-    let url = feed.join(link)?;
+/// `link` from the reply at `base`, which may not lead from HTTPS to HTTP.
+fn follow(base: &Url, link: &str) -> Result<Url> {
+    let url = base.join(link)?;
     ensure!(
-        url.scheme() == "https" || url.scheme() == feed.scheme(),
+        url.scheme() == "https" || url.scheme() == base.scheme(),
         "expected an https address: {url}"
     );
     Ok(url)
@@ -151,7 +151,8 @@ async fn ask(
     );
     let id = package.to_ascii_lowercase();
     let list = lists(source, feed).await?;
-    let Some(index) = json::<Index>(source, &list.join(&format!("{id}/index.json"))?).await? else {
+    let list = list.join(&format!("{id}/index.json"))?;
+    let Some(index) = json::<Index>(source, &list).await? else {
         return Ok(None);
     };
     let pages = index.items.into_iter();
@@ -162,7 +163,7 @@ async fn ask(
                 return Ok(leaves);
             }
             let link = page.id.ok_or_eyre("the list of versions has a gap")?;
-            let page: Option<Page> = json(source, &follow(feed, &link)?).await?;
+            let page: Option<Page> = json(source, &follow(&list, &link)?).await?;
             page.and_then(|page| page.items)
                 .ok_or_eyre("the list of versions has a gap")
         })

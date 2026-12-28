@@ -58,7 +58,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         page = {"@id": "page.json", "lower": min(package), "upper": "99.0.0", "items": leaves}
         if feed == "org" and rest[1] == "acme.log":
             # A long list is in pages of its own.
-            page = {"@id": f"https://api.nuget.org/list/{rest[1]}/page.json", "upper": "99.0.0"}
+            page = {"@id": "page.json", "upper": "99.0.0"}
         self.reply(200, {"items": [page]})
 PY
 export MISE_URL_REPLACEMENTS="{\"https://api.nuget.org\": \"http://127.0.0.1:$HTTP_PORT/org\"}"
@@ -142,7 +142,7 @@ assert_contains "$upgrade --minimum-release-age 2010-01-01 --dry-run 2>&1" "keep
 # One that stays keeps the others with its version.
 assert "$upgrade --exclude-package '*.sinks' --exclude-path .config --dry-run --json | jq -r '.[].name'" "Acme.Withdrawn"
 assert_fail_contains "$upgrade --package Acme.None 2>&1" "no version of acme.none that mise can update"
-assert "cat $CALLS" ""
+assert_empty "cat $CALLS"
 
 # A private package is never looked up on nuget.org, whatever its feed says.
 mkdir ../private
@@ -219,15 +219,21 @@ assert "$versions" '{"Acme.Needy":"1.0.0","Acme.Deep":"1.0.0","Acme.Withdrawn":"
 cp ../before/* app/
 assert_fail_contains "$upgrade --exclude-package Acme.Deep 2>&1" "the update needs Acme.Deep 1.1.0, which is excluded"
 assert_fail_contains "$upgrade --exclude-path app/packages.lock.json 2>&1" "app/packages.lock.json has to change too, and it is excluded"
-assert "diff -r ../before app" ""
+assert_empty "diff -r ../before app"
 # A project that is left out and shares nothing with the others keeps its lock.
 cp -R app old
 sed -i.bak 's/Version="1.0.0"/Version="1.*"/' old/app.csproj
 : >"$CALLS"
 $upgrade --exclude-path old
 assert "wc -l <$CALLS | tr -d ' '" "1"
-assert "diff ../before/packages.lock.json old/packages.lock.json" ""
-rm -r old
+assert_empty "diff ../before/packages.lock.json old/packages.lock.json"
+# It has a part in a shared file that it can import.
+mkdir shared
+echo '<Project><PropertyGroup><Gone>1.0.0</Gone></PropertyGroup></Project>' >shared/versions.props
+cp ../before/* app/
+sed -i.bak '/Acme.Withdrawn/s/1.0.0/$(Gone)/' app/app.csproj
+assert_fail_contains "$upgrade --package Acme.Withdrawn --exclude-path old 2>&1" "and it is excluded"
+rm -r old shared
 cp ../before/* app/
 
 # An SDK can change what a lock has, and is in none itself.

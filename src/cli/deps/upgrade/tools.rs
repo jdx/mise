@@ -51,10 +51,18 @@ impl Tools {
 
     /// The variable `name`, as the tools have it.
     pub(super) fn var(&self, name: &str) -> Option<String> {
-        if self.remove.contains(name) {
+        // Windows ignores case in the names of variables.
+        let same = |known: &str| match cfg!(windows) {
+            true => known.eq_ignore_ascii_case(name),
+            false => known == name,
+        };
+        if self.remove.iter().any(|known| same(known)) {
             return None;
         }
-        let own = self.env.get(name).cloned();
+        let mut own = self.env.iter();
+        let own = own
+            .find(|(known, _)| same(known))
+            .map(|(_, value)| value.clone());
         own.or_else(|| std::env::var(name).ok())
     }
 
