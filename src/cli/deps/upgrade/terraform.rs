@@ -547,9 +547,14 @@ mod tests {
             ["hashicorp/aws", "hashicorp/random"]
         );
         // A lock is for the local modules its directory calls, too.
-        let constraints = project.constraints(Path::new("env"));
+        let (constraints, complete) = project.constraints(Path::new("env"));
         let texts = constraints.iter().map(|(_, c)| c.literal.text.as_str());
         assert_eq!(texts.collect_vec(), ["~> 5.0", ">= 4.0"]);
+        assert!(complete);
+        let call = "module \"g\" {\n  source = \"git::https://git.example/m\"\n}\n";
+        write(root, "modules/x/calls.tf", call)?;
+        let project = Project::read(root, &["broken".into()])?;
+        assert!(!project.constraints(Path::new("env")).1);
 
         write(
             root,

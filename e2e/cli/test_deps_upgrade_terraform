@@ -211,7 +211,7 @@ assert "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm
 # When every module is in the project, it is what a file said earlier.
 sed -i.bak '/^module "vpc"/,/^}/d' deploy/main.tf
 rm deploy/*.bak
-assert "mise deps upgrade terraform --minimum-release-age 7d" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
+assert "mise deps upgrade terraform" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
 assert_contains "cat deploy/.terraform.lock.hcl" 'constraints = "~> 5.0, >= 5.0.0, < 6.0.0"'
 
 # A lock from OpenTofu has the hashes of its registry, which it serves.
