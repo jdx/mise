@@ -128,6 +128,9 @@ struct Project {
     /// The lock files that are left out. They still say which versions some of
     /// the constraints have to accept. None for one that cannot be read.
     kept: BTreeMap<PathBuf, Option<Vec<Locked>>>,
+    /// The lock files that Git ignores. They are nobody else's, so they do not
+    /// change and hold nothing back.
+    ignored: BTreeMap<PathBuf, Option<Vec<Locked>>>,
     /// Whether each of `locks` is OpenTofu's, or None when it can be either's.
     tools: BTreeMap<PathBuf, Option<bool>>,
     /// The registry an address without a host means.
@@ -155,6 +158,7 @@ impl Project {
             links: BTreeMap::new(),
             unread: BTreeSet::new(),
             kept: BTreeMap::new(),
+            ignored: BTreeMap::new(),
             tools: BTreeMap::new(),
             default_host: REGISTRIES[0],
         };
@@ -241,9 +245,14 @@ impl Project {
                     project.unread.insert(dir.to_owned());
                 }
                 let is_lock = entry.file_name() == LOCK;
-                if is_lock && is_excluded(&path, exclude) && !project.kept.contains_key(&path) {
+                let known = project.locks.contains_key(&path) || project.kept.contains_key(&path);
+                if is_lock && !known {
                     let locked = kept(&root.join(&path));
-                    project.kept.insert(path, locked);
+                    let files = match is_excluded(&path, exclude) {
+                        true => &mut project.kept,
+                        false => &mut project.ignored,
+                    };
+                    files.insert(path, locked);
                 }
             }
         }
@@ -822,6 +831,19 @@ impl Updates<'_> {
                     let edits = self.edits.entry(path.to_path_buf()).or_default();
                     edits.push((literal.span.clone(), text.clone()));
                     raised.insert((path.to_path_buf(), literal.span.start), text);
+                }
+                for (path, locked) in &project.ignored {
+                    let locked = locked.iter().flatten().find(|l| is_it(&l.address));
+                    let Some(locked) = locked else { continue };
+                    let known = project.constraints(parent(path), None).0;
+                    let mut places = known.iter().map(place);
+                    if places.any(|(path, at)| raised.contains_key(&(path.to_owned(), at))) {
+                        warn!(
+                            "{} still has {name} {}, since Git ignores it: run `terraform init -upgrade` or `tofu init -upgrade` there",
+                            path.display(),
+                            locked.version
+                        );
+                    }
                 }
             }
         }

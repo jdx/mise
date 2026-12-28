@@ -745,6 +745,9 @@ registry's host: `hashicorp/aws` for a provider, or
 mise cannot read, can still have constraints, so `--bump` then keeps the ones in
 the lock file it is for.
 
+A lock file that Git ignores stays as it is. When `--bump` raises a constraint that
+it is for, mise tells you to run `init -upgrade` in its directory.
+
 Not updated:
 
 - modules from Git or another address that is not a registry

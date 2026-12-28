@@ -106,7 +106,7 @@ pub struct UpgradePrGroup {
     /// project-relative files or directories the docker and terraform providers skip
     #[serde(default)]
     pub exclude_paths: Vec<String>,
-    /// GitHub Actions, Docker images, and Terraform providers and modules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, provider or module); they do not go to a later group, and an excluded action is left alone by every group in the same directory
+    /// GitHub Actions, Docker images, and Terraform providers and modules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, provider or module); the ones this group's globs match do not go to a later group, and an excluded action is left alone by every group in the same directory
     #[serde(default)]
     pub exclude_packages: Vec<String>,
     /// globs of the source repository URLs this group's packages come from, such as "https://github.com/jdx/*"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`

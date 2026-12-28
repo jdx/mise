@@ -314,9 +314,14 @@ cat >"$HOME/.config/mise/config.toml" <<TOML
 command = "echo secret"
 TOML
 sed -i.bak '/url_replacements/,/^$/d' mise.toml
+echo 'default login someone password secret' >"$HOME/netrc"
+chmod 600 "$HOME/netrc"
+export MISE_NETRC_FILE=$HOME/netrc
 assert_succeed "mise deps upgrade terraform"
+unset MISE_NETRC_FILE
 assert_contains "grep localhost $REQUESTS" "/files/"
 assert_not_contains "grep localhost $REQUESTS" "Bearer"
+assert_not_contains "grep localhost $REQUESTS" "Basic"
 
 # A file that is left out still has constraints, which the lock names.
 reset
@@ -351,6 +356,25 @@ terraform {
 HCL
 assert "mise deps upgrade terraform --bump --package hashicorp/azurerm" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
 assert_succeed "diff $HOME/deploy/main.tf deploy/main.tf"
+
+# The oldest way to write a constraint counts as well.
+reset
+cat >deploy/escaped.tf <<'HCL'
+provider "azurerm" {
+  version = "~> 5.0"
+}
+HCL
+# Only this one keeps it from 6.0.
+sed -i.bak -e '/^module "vpc"/,/^}/d' -e 's/~> 5.0/>= 5.0/' -e 's/, < 6.0//' deploy/main.tf modules/net/versions.tf
+rm deploy/*.bak modules/net/*.bak
+assert "mise deps upgrade terraform --package hashicorp/azurerm" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+
+# A lock file that Git ignores stays, and what to do about it is said.
+reset
+echo .terraform.lock.hcl >.gitignore
+assert_contains "mise deps upgrade terraform --bump --package hashicorp/azurerm 2>&1" "deploy/.terraform.lock.hcl still has hashicorp/azurerm 5.1.0, since Git ignores it"
+assert_succeed "diff $HOME/deploy/.terraform.lock.hcl deploy/.terraform.lock.hcl"
+rm .gitignore
 
 # A provider of the project's with this name no longer runs.
 reset

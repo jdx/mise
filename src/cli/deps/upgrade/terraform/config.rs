@@ -188,6 +188,10 @@ impl Config {
                 }
             }
         }
+        // The oldest way to write a constraint. Which provider it is for can be
+        // in another file.
+        let mut blocks = body.get_blocks("provider");
+        config.partial |= blocks.any(|block| block.body.get_attribute("version").is_some());
         for block in body.get_blocks("module") {
             let attribute = |name| block.body.get_attribute(name);
             let label = block.labels.first().map(|label| label.as_str());
@@ -238,6 +242,8 @@ pub(super) struct Locked {
     pub version: Version,
     version_span: Range<usize>,
     pub constraints: Option<Literal>,
+    /// The line or lines that `constraints` is on.
+    constraints_line: Range<usize>,
     pub hashes: Vec<String>,
     hashes_span: Option<Range<usize>>,
 }
@@ -258,6 +264,13 @@ impl Locked {
                         Literal::new(text, &attribute.value)
                     };
                     let version = string("version")?;
+                    let constraints = string("constraints").filter(|c| !c.text.trim().is_empty());
+                    let line = constraints.as_ref().map_or(0..0, |constraints| {
+                        let Range { start, end } = constraints.span;
+                        let start = text[..start].rfind('\n').map_or(0, |at| at + 1);
+                        let end = text[end..].find('\n').map_or(text.len(), |at| end + at + 1);
+                        start..end
+                    });
                     let hashes = block.body.get_attribute("hashes");
                     let list = match hashes {
                         Some(hashes) => {
@@ -272,7 +285,8 @@ impl Locked {
                         host,
                         version: constraint::version(&version.text)?.0,
                         version_span: version.span,
-                        constraints: string("constraints"),
+                        constraints,
+                        constraints_line: line,
                         hashes: list,
                         hashes_span: hashes.and_then(|hashes| hashes.value.span()),
                     })
@@ -291,7 +305,11 @@ impl Locked {
     ) -> Vec<(Range<usize>, String)> {
         let mut edits = vec![(self.version_span.clone(), version.to_string())];
         if let (Some(old), Some(new)) = (&self.constraints, constraints) {
-            edits.push((old.span.clone(), new));
+            // Terraform leaves it out when there are none.
+            edits.push(match new.is_empty() {
+                true => (self.constraints_line.clone(), new),
+                false => (old.span.clone(), new),
+            });
         }
         if let Some(span) = &self.hashes_span {
             let lines = hashes.iter().map(|hash| format!("    \"{hash}\",\n"));
@@ -427,6 +445,16 @@ provider "registry.terraform.io/coder/envbuilder" {
             .replace("    \"zh:old\",\n", "    \"zh:new\",\n    \"zh:newer\",\n")
             .replace("\"1.0.0\"", "\"1.1.0\"");
         assert_eq!(apply(lock, edits), expected);
+        // Without constraints there is no line for them.
+        let edits = locked[0].edits(
+            &Version::new(2, 11, 0),
+            Some(String::new()),
+            &locked[0].hashes,
+        );
+        let expected = lock.replace("  constraints = \"~> 2.0, >= 2.5.0\"\n", "");
+        assert_eq!(apply(lock, edits), expected);
+        let empty = lock.replace("~> 2.0, >= 2.5.0", "");
+        assert_eq!(Locked::read_all(&empty).unwrap()[0].constraints, None);
         assert!(Locked::read_all("provider \"x/y\" {\n version = \"1.0.0\"\n}\n").is_err());
     }
 }
