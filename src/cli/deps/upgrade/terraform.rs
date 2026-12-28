@@ -1318,14 +1318,14 @@ mod tests {
         let addresses = project.provider_addresses();
         let hosts = addresses.iter().map(|((path, _), addresses)| {
             let hosts = addresses.iter().flat_map(|a| a.host.as_deref());
-            (path.to_str().unwrap(), hosts.collect_vec())
+            (*path, hosts.collect_vec())
         });
         assert_eq!(
             hosts.collect_vec(),
             [
-                ("a/main.tf", vec![REGISTRIES[0]]),
-                ("b/main.tf", vec![REGISTRIES[1]]),
-                ("c/main.tofu", vec![REGISTRIES[1]]),
+                (Path::new("a/main.tf"), vec![REGISTRIES[0]]),
+                (Path::new("b/main.tf"), vec![REGISTRIES[1]]),
+                (Path::new("c/main.tofu"), vec![REGISTRIES[1]]),
             ]
         );
         Ok(())
