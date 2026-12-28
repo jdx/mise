@@ -106,7 +106,11 @@ async fn json<T: DeserializeOwned>(source: &Source, url: &Url) -> Result<Option<
         Err(err) if status(&err) == Some(404) => Ok(None),
         // An address can have a token in its query.
         Err(err) => Err(match url.query().filter(|query| !query.is_empty()) {
-            Some(query) => eyre!("{}", format!("{err:#}").replace(query, "..")),
+            // The status in it still counts.
+            Some(query) => match err.downcast::<reqwest::Error>() {
+                Ok(err) => err.without_url().into(),
+                Err(err) => eyre!("{}", format!("{err:#}").replace(query, "..")),
+            },
             None => err,
         }),
     }
