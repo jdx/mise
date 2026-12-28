@@ -12,7 +12,8 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::forge::{
-    Address, Comment, Forge, Identity, PullBranches, PullCommit, PullEdit, PullRequest, User, identity, is_mise_body,
+    Address, Comment, Forge, Identity, PullBranches, PullCommit, PullEdit, PullRequest, User,
+    identity, is_mise_body,
 };
 use super::{REMOTE, Target, notes};
 

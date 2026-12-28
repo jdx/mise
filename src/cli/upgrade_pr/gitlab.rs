@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 
 use super::api::Api;
 use super::forge::{
-    Address, Comment, Forge, Identity, PullBranches, PullCommit, PullEdit, PullRequest, User, is_mise_body, missing_identity,
+    Address, Comment, Forge, Identity, PullBranches, PullCommit, PullEdit, PullRequest, User,
+    is_mise_body, missing_identity,
 };
 use super::{REMOTE, Target, notes, sign_in};
 

@@ -84,7 +84,15 @@ pub(super) fn reusing<T>(
     }
     let result = run(Some(&inputs));
     unmark(&marker);
-    result
+    match result {
+        // No later run could verify the inputs here, such as in a terminal whose
+        // files macOS labels. Nothing has started yet.
+        Err(BuildError::Io(err)) if err.kind() == io::ErrorKind::Unsupported => {
+            debug!("development shell inputs are not kept: {err}");
+            run(None)
+        }
+        result => result,
+    }
 }
 
 /// Record that this run may use the kept inputs, or `None` to relocate
@@ -212,6 +220,25 @@ mod tests {
         assert_eq!(runs, vec![Some(inputs.clone()); 4]);
         let mode = inputs.metadata().unwrap().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    /// As in a terminal whose files macOS labels.
+    #[test]
+    fn inputs_that_can_not_be_kept_are_relocated_for_the_run() {
+        let root = root();
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            reusing(root.path(), |inputs| {
+                runs.push(inputs.is_some());
+                match inputs {
+                    Some(_) => Err(io::Error::from(io::ErrorKind::Unsupported).into()),
+                    None => Ok(()),
+                }
+            })
+            .unwrap();
+        }
+        assert_eq!(runs, [true, false, true, false]);
+        assert!(unfinished(root.path()).is_none());
     }
 
     #[test]

@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# nixpkgs can have a package that its cache has no build of for a platform, such as julia 1.13
+# on Linux arm64. The error says that, and names an older release that the cache has.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != linux-arm64 && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+require_cmd python3
+require_cmd openssl
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=nixpkgs MISE_HTTP_RETRIES=0
+# The sandbox name is part of the path, which must be short on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+export MISE_NIXPKGS_NAR="$PWD/source.nar"
+MISE_NIXPKGS_NAR_HASH="$(
+  python3 - "$MISE_NIXPKGS_NAR" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+module = """{ system, ... }:
+let
+  mk = name: version: derivation {
+    name = "${name}-${version}";
+    inherit system;
+    builder = "/unused";
+  } // { inherit version; meta.mainProgram = name; };
+in {
+  julia = mk "julia" "1.13.0";
+  julia_112 = mk "julia" "1.12.5";
+  julia_111 = mk "julia" "1.11.9";
+  julia_110 = throw "julia_110 is end of life";
+  python3 = mk "python" "3.13.1";
+  python312 = mk "python" "3.12.9";
+  python310 = mk "python" "3.10.16";
+  odin = mk "odin" "2.0.0";
+  odin_1 = mk "synth" "1.0.0";
+}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(sys.argv[1]).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+)"
+export MISE_NIXPKGS_NAR_HASH
+
+mkdir -p proxy/files
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out proxy/ca.pem \
+  -subj "/CN=mise e2e" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=cache" 2>/dev/null
+openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
+  -extfile <(printf "%s\n" "subjectAltName=DNS:cache.nixos.org" "extendedKeyUsage=serverAuth") -out proxy/cert 2>/dev/null
+echo 404 >proxy/status
+python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
+proxy=$!
+trap 'kill $proxy' EXIT
+wait_for_file proxy/port "the proxy" 20 "$proxy"
+unset NO_PROXY no_proxy https_proxy ALL_PROXY all_proxy
+MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem"
+HTTPS_PROXY="http://127.0.0.1:$(cat proxy/port)"
+export MISE_EXTRA_CA_CERTS HTTPS_PROXY
+
+# The cache path that the last installation asked for.
+narinfo() {
+  : >proxy/requests
+  mise install "nix:$1" >/dev/null 2>&1 && fail "nix:$1 was installed"
+  sed -n 's#^GET /\([a-z0-9]*\.narinfo\) .*#\1#p' proxy/requests | head -1
+}
+none="has no prebuilt package of"
+refuses() {
+  local said
+  said=$(mise install "$1" 2>&1) && fail "$1 was installed"
+  [[ $said == *"$2"* && $said != *"$none"* ]] || fail "$1 said: $said"
+}
+
+# A server that has nothing at all is no cache. That is not about the package.
+refuses nix:julia "404 Not Found"
+wanted=$(narinfo julia)
+older=$(narinfo julia_111)
+[[ -n $wanted && -n $older ]] || fail "no request for a narinfo"
+
+printf 'StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n' >proxy/files/nix-cache-info
+message="pinned nixpkgs $none nix:julia@1.13.0 for $MISE_PLATFORM, and mise does not build it."
+for command in "mise install nix:julia" "mise use nix:julia@1.13" "mise x nix:julia -- true"; do
+  assert_fail_contains "$command" "$message Use another backend for it"
+  assert_not_contains "$command 2>&1 || true" "404"
+done
+# It names what the cache really has: not julia_112, which nixpkgs prefers.
+[[ $older =~ ^[a-z0-9]{32}\.narinfo$ ]] || fail "unexpected $older"
+echo "StorePath: /nix/store/${older%.narinfo}-julia-1.11.9" >"proxy/files/$older"
+assert_fail_contains "mise install nix:julia" "$message Use nix:julia_111, which provides 1.11.9, or another backend for it"
+# A page with another content is no build.
+echo "<html>Log in to this network</html>" >"proxy/files/$older"
+assert_fail_contains "mise install nix:julia" "$message Use another backend for it"
+# The name without a version comes up first here, and has a newer release than the one wanted.
+newer=$(narinfo python3)
+echo "StorePath: /nix/store/${newer%.narinfo}-python-3.13.1" >"proxy/files/$newer"
+none_older="nix:python312@3.12.9 for $MISE_PLATFORM, and mise does not build it. Use"
+assert_fail_contains "mise install nix:python312" "$none_older another backend for it"
+older=$(narinfo python310)
+echo "StorePath: /nix/store/${older%.narinfo}-python-3.10.16" >"proxy/files/$older"
+assert_fail_contains "mise install nix:python312" "$none_older nix:python310, which provides 3.10.16, or another backend for it"
+# Nor is another program with a similar name.
+odin=$(narinfo odin_1)
+echo "StorePath: /nix/store/${odin%.narinfo}-synth-1.0.0" >"proxy/files/$odin"
+assert_fail_contains "mise install nix:odin" "nix:odin@2.0.0 for $MISE_PLATFORM, and mise does not build it. Use another backend for it"
+
+# The same name helps with a version that the package doesn't have.
+assert_fail_contains "mise install nix:julia@1.12" "use nix:julia_112, which provides 1.12.5,"
+
+# The lockfile was written elsewhere.
+printf '[tools]\n"nix:julia" = "1.13.0"\n' >mise.toml
+assert_succeed "MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate mise lock --platform $MISE_PLATFORM"
+assert_fail_contains "MISE_LOCKFILE=1 mise install --locked" "$message"
+rm mise.toml mise.lock
+
+# Any other answer, and a network or signature problem, stays what it is.
+for status in 401 403 410 500 503; do
+  echo "$status" >proxy/status
+  refuses nix:julia "$status"
+done
+echo 404 >proxy/status
+hash=$(printf '1%.0s' {1..52})
+cat >"proxy/files/$wanted" <<EOF
+StorePath: /nix/store/${wanted%.narinfo}-julia-1.13.0
+URL: nar/$hash.nar
+Compression: none
+FileHash: sha256:$hash
+FileSize: 120
+NarHash: sha256:$hash
+NarSize: 120
+References: 
+Sig: cache.nixos.org-1:$(printf 'A%.0s' {1..86})==
+EOF
+refuses nix:julia "no valid trusted signature"
+rm "proxy/files/$wanted"
+HTTPS_PROXY=http://127.0.0.1:1 refuses nix:julia "tcp connect error"
+MISE_EXTRA_CA_CERTS='' refuses nix:julia "certificate"
+MISE_OFFLINE=1 refuses nix:julia "offline"
