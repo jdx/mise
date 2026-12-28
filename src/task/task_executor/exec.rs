@@ -352,6 +352,7 @@ impl TaskExecutor {
             otel_span_cx,
             usage,
             secrets,
+            mut certificates,
             covered: _,
             sandbox_tmp,
             on_host,
@@ -464,9 +465,11 @@ impl TaskExecutor {
         // marker carries names only, so it survives `deny_env` too.
         let granted_env;
         let granted_env_remove;
-        let (env, env_remove) = if secrets.is_some() || self.secrets_denied.is_some() {
+        let changes = secrets.is_some() || self.secrets_denied.is_some() || sandbox.is_active();
+        let (env, env_remove) = if changes {
             let mut e = env.clone();
             let mut r = env_remove.clone();
+            certificates.retract(&mut e, &mut r, sandbox.is_active());
             // a nested `mise run` keeps refusing grants, as it does under hooks
             if let Some(denied) = self.secrets_denied {
                 e.insert(
@@ -484,6 +487,7 @@ impl TaskExecutor {
                     );
                 }
             }
+            certificates.decide(&mut e, &mut r);
             granted_env = e;
             granted_env_remove = r;
             (&granted_env, &granted_env_remove)

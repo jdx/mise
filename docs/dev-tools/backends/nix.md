@@ -162,12 +162,13 @@ does not provide, select another backend explicitly.
 Programs from nixpkgs that use its OpenSSL or GnuTLS, such as Git, curl, Python,
 Node.js, and Cargo, look for a certificate file that a Mac without Nix doesn't
 have. While a `nix:` tool or a flake shell is active, mise therefore sets
-`NIX_SSL_CERT_FILE` to `/etc/ssl/cert.pem`. That file comes with macOS, and
-Apple's own `curl`, `git`, `openssl`, and `python3` trust it too. Only programs
-from nixpkgs, and Nix itself, read the variable.
+`NIX_SSL_CERT_FILE` to `/private/etc/ssl/cert.pem`, the file you may know as
+`/etc/ssl/cert.pem`. It comes with macOS, and Apple's own `curl`, `git`,
+`openssl`, and `python3` trust it too. Only programs from nixpkgs, and Nix
+itself, read the variable.
 
-mise leaves the variable alone if you set `NIX_SSL_CERT_FILE` or `SSL_CERT_FILE`
-yourself, in your shell or in `[env]`, and if
+mise leaves the variable alone if you set `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`,
+or `SSL_CERT_DIR` yourself, in your shell or in `[env]`, and if
 `/etc/ssl/certs/ca-certificates.crt` or the certificates of Nix's default
 profile exist. A script that sets only `SSL_CERT_FILE` for a program from nixpkgs
 must set `NIX_SSL_CERT_FILE` too, since that one wins.
@@ -176,8 +177,9 @@ These programs don't read the keychain. To use your company's own certificate
 authority, make a file with it and the public ones, and name it in `[env]`:
 
 ```sh
-security find-certificate -a -c "Example Corp CA" -p /Library/Keychains/System.keychain |
-  cat /etc/ssl/cert.pem - >~/.config/company-ca.pem
+mkdir -p ~/.config
+ca=$(security find-certificate -c "Example Corp CA" -p /Library/Keychains/System.keychain) &&
+  { cat /etc/ssl/cert.pem; echo "$ca"; } >~/.config/company-ca.pem
 ```
 
 ```toml
@@ -186,6 +188,8 @@ NIX_SSL_CERT_FILE = "{{ env.HOME }}/.config/company-ca.pem"
 ```
 
 Set `NIX_SSL_CERT_FILE = false` there to turn this off.
+
+`mise nix run` doesn't read `[env]`, so set the variable in your shell for it.
 
 ### Packages that do not work {#unsupported-packages}
 

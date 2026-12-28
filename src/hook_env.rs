@@ -1035,7 +1035,7 @@ pub(crate) fn get_watch_files(
 }
 
 /// gets a hash of all MISE_ environment variables, of pitchfork's variables that the exported
-/// daemon URLs are built from, and on macOS of those that choose TLS certificates
+/// daemon URLs are built from, and on macOS of what chooses the TLS certificates
 fn get_mise_env_vars_hashed() -> String {
     let env_vars: Vec<(&String, &String)> = env::PRISTINE_ENV
         .deref()
@@ -1047,8 +1047,12 @@ fn get_mise_env_vars_hashed() -> String {
     // one leaves out a variable that mise's own `[env]` exported.
     let proxy_env = crate::daemons::urls::PROXY_ENV.map(|key| env::var(key).ok());
     // mise takes back its own choice for programs from nixpkgs once the user makes one.
-    let certificates = cfg!(target_os = "macos")
-        .then(|| certificates::CHOSEN_BY.map(|key| env::PRISTINE_ENV.get(key)));
+    let certificates = cfg!(target_os = "macos").then(|| {
+        (
+            certificates::only_system_file(),
+            certificates::CHOSEN_BY.map(|key| env::PRISTINE_ENV.get(key)),
+        )
+    });
     hash_to_str(&(env_vars, proxy_env, certificates))
 }
 

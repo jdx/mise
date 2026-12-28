@@ -520,7 +520,7 @@ impl Exec {
         // without mise's activation state (a scrubbed child of an activated shell), and it must
         // still beat another tool's bundled binary, such as the npm tool over Node's npm.
         let (mut env, env_remove, configured_paths) = measure!("env_with_path", {
-            ts.env_with_path_removals_and_paths(&config).await?
+            ts.env_before_certificates(&config).await?
         });
         env.extend(wrapper_env);
         // Only this command is for the supervisor's context. A `mise x` the daemon
@@ -541,13 +541,16 @@ impl Exec {
             }
         }
         // Run auto-enabled deps steps (unless --no-deps or deps.auto = false)
+        let mut certificates = ts.certificates(&config);
         if !self.no_deps && Settings::get().deps.auto {
+            let (mut env, mut env_remove) = (env.clone(), env_remove.clone());
+            { certificates }.decide(&mut env, &mut env_remove);
             let engine = DepsEngine::new(&config)?;
             engine
                 .run(DepsOptions {
                     auto_only: true, // Only run providers with auto=true
-                    env: env.clone(),
-                    env_remove: env_remove.clone(),
+                    env,
+                    env_remove,
                     ..Default::default()
                 })
                 .await?;
@@ -592,6 +595,7 @@ impl Exec {
             .filter_map(|(key, _)| env.remove_entry(*key))
             .collect();
         env.remove("__MISE_DIFF");
+        certificates.decide(&mut env, &mut env_remove);
         // Not mise-managed env: a hook-env in the child would revert it from the diff and the
         // child's descendants would apply the running wrapper again.
         let active_wrappers_marker = env.remove(crate::shims::ACTIVE_WRAPPERS_ENV);
@@ -632,7 +636,7 @@ impl Exec {
             crate::secrets::ExecSecretsRequest {
                 keys: &self.secrets,
                 all: self.secrets_all,
-                base_env: &env,
+                base_env: &certificates.without(&env),
                 sandbox: &sandbox,
             },
         )
@@ -664,6 +668,7 @@ impl Exec {
         // or diff. `mise x` keeps its inherited environment, so the marker names what this
         // command was handed and what it already held.
         let mut scrub_on_failure: Vec<String> = vec![];
+        certificates.retract(&mut env, &mut env_remove, sandbox.is_active());
         if let Some(secrets) = &secrets {
             secrets.apply(&mut env, &mut env_remove);
             env.insert(
@@ -672,6 +677,7 @@ impl Exec {
             );
             scrub_on_failure = secrets.scrub_keys();
         }
+        certificates.decide(&mut env, &mut env_remove);
 
         // With --hook, fish starts after the hook, which may set what is
         // re-applied below: each value it leaves is copied into the

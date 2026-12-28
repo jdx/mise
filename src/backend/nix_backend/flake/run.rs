@@ -222,11 +222,8 @@ impl Staged {
     fn command(&self, args: Vec<String>) -> Command {
         let mut command = workers::command(&self.program);
         command.args(args);
-        // The app gets mise's own environment, without that of the tools.
-        let mut env = crate::env_diff::EnvMap::new();
-        let inherited = crate::env::vars_safe().collect();
-        crate::toolset::certificates::apply(&mut env, &Default::default(), &inherited);
-        command.envs(env);
+        // The app gets mise's own environment, without that of the config.
+        crate::toolset::certificates::Fallback::apply_to(&mut command);
         command
     }
 }

@@ -205,17 +205,19 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>)> {
-        let (env, env_remove, _) = self.full_env_with_removals_and_keys(config).await?;
+        let (mut env, mut env_remove, _) = self.full_env_with_removals_and_keys(config).await?;
+        self.certificates(config).decide(&mut env, &mut env_remove);
         Ok((env, env_remove))
     }
 
     /// Like `full_env_with_removals`, also returning every key mise itself sets, whatever
     /// its value (the keys of the mise-only env, before it is merged over the process env).
+    /// It is for a task, whose own env goes on top, so it is without `Self::certificates`.
     pub(crate) async fn full_env_with_removals_and_keys(
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, BTreeSet<String>)> {
-        let (mise_env, env_remove) = self.env_with_path_and_removals(config).await?;
+        let (mise_env, env_remove, _) = self.env_before_certificates(config).await?;
         let mise_keys = mise_env.keys().cloned().collect();
         let mut env = config.base_env();
         for key in &env_remove {
@@ -271,7 +273,6 @@ impl Toolset {
             tool_paths,
         };
         mise_env.insert(PATH_KEY.to_string(), base.path(self, &[], &[]));
-        self.apply_certificates(config, &mut mise_env, &BTreeSet::new());
         github::oauth::inject_token_env(&mut mise_env);
         base.keys = mise_env.keys().cloned().collect();
         base.env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
@@ -331,7 +332,11 @@ fn leave_activated_flake(env: &mut EnvMap, env_remove: &mut BTreeSet<String>) {
     }
     let live: EnvMap = env::vars_safe().collect();
     restore_undone(
-        env::__MISE_DIFF.new.keys(),
+        // `Toolset::certificates` decides about its own.
+        env::__MISE_DIFF
+            .new
+            .keys()
+            .filter(|key| !certificates::inherited_from_mise(key)),
         (&live, &env::PRISTINE_ENV),
         env,
         env_remove,
@@ -471,8 +476,8 @@ impl Toolset {
             }
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
-        let removed = &config.env_results().await?.env_remove;
-        self.apply_certificates(config, &mut env, removed);
+        let mut removed = config.env_results().await?.env_remove.clone();
+        self.certificates(config).decide(&mut env, &mut removed);
         Ok(env)
     }
 
@@ -497,6 +502,17 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
+        let (mut env, mut env_remove, paths) = self.env_before_certificates(config).await?;
+        self.certificates(config).decide(&mut env, &mut env_remove);
+        Ok((env, env_remove, paths))
+    }
+
+    /// `env_with_path_removals_and_paths` for a caller that adds more to the environment and
+    /// then applies `Self::certificates`.
+    pub async fn env_before_certificates(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
         // Try to load from cache if enabled
         if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
@@ -515,7 +531,7 @@ impl Toolset {
             return Ok((env, env_remove, added));
         }
 
-        let (mut env, mut env_results) = self.final_env(config).await?;
+        let (mut env, mut env_results) = self.final_env_before_certificates(config).await?;
         // Use split paths so we save a cache compatible with env_with_path_and_split
         let (user_paths, tool_paths) = self
             .list_final_paths_split(config, env_results.clone())
@@ -557,6 +573,18 @@ impl Toolset {
     /// This method uses the env cache when available and returns paths separately
     /// for proper handling in hook_env.
     pub async fn env_with_path_and_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
+        let mut split = self.split_before_certificates(config).await?;
+        self.certificates(config)
+            .decide(&mut split.env, &mut split.env_remove);
+        // The user may choose certificates while the shell is active.
+        if cfg!(target_os = "macos") {
+            let chosen_by = certificates::CHOSEN_BY.map(String::from);
+            split.caller_env_keys.extend(chosen_by);
+        }
+        Ok(split)
+    }
+
+    async fn split_before_certificates(&self, config: &Arc<Config>) -> Result<SplitEnv> {
         // Try to load from cache if enabled
         if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
@@ -591,7 +619,7 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(SplitEnv, BTreeSet<String>)> {
-        let (mut env, env_results) = self.final_env(config).await?;
+        let (mut env, env_results) = self.final_env_before_certificates(config).await?;
         let (user_paths, tool_paths) = self
             .list_final_paths_split(config, env_results.clone())
             .await?;
@@ -998,14 +1026,9 @@ impl Toolset {
         Ok(())
     }
 
-    /// See [certificates::apply]. Only for programs from nixpkgs: `nix:` tools and flake shells.
-    /// Returns whether there are any, so that the caller's own choice matters.
-    fn apply_certificates(
-        &self,
-        config: &Arc<Config>,
-        env: &mut EnvMap,
-        removed: &BTreeSet<String>,
-    ) -> bool {
+    /// The certificates of programs from nixpkgs, `nix:` tools and flake shells, for the
+    /// complete environment of a child.
+    pub fn certificates(&self, config: &Arc<Config>) -> certificates::Fallback {
         let from_nixpkgs = || {
             self.flake.is_some()
                 || self
@@ -1013,15 +1036,22 @@ impl Toolset {
                     .iter()
                     .any(|(backend, _)| backend.get_type() == BackendType::Nix)
         };
-        let applies = cfg!(target_os = "macos") && from_nixpkgs();
-        if applies {
-            certificates::apply(env, removed, &env::PRISTINE_ENV);
-        }
-        applies
+        certificates::Fallback::new(cfg!(target_os = "macos") && from_nixpkgs())
     }
 
     /// Resolve the complete environment, including tools-aware directives.
     pub async fn final_env(&self, config: &Arc<Config>) -> Result<(EnvMap, EnvResults)> {
+        let (mut env, mut env_results) = self.final_env_before_certificates(config).await?;
+        self.certificates(config)
+            .decide(&mut env, &mut env_results.env_remove);
+        Ok((env, env_results))
+    }
+
+    /// `final_env` as the env cache keeps it, whose key does not cover the certificates.
+    async fn final_env_before_certificates(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(EnvMap, EnvResults)> {
         let (mut env, (add_paths, add_paths_below)) = self.env(config).await?;
         let non_tool_env = config.env_results().await?;
         let mut tera_env = config.base_env();
@@ -1097,13 +1127,6 @@ impl Toolset {
         // every layer above, and list_final_paths puts its PATH entries first.
         if let Some(layer) = self.explicit_flake() {
             layer.apply_variables(&mut env, &mut env_results.env_remove)?;
-        }
-
-        if self.apply_certificates(config, &mut env, &env_results.env_remove) {
-            // The env cache compares only these with the caller's, and the
-            // user may choose certificates later, or no longer.
-            let chosen_by = certificates::CHOSEN_BY.map(String::from);
-            env_results.caller_env_keys.extend(chosen_by);
         }
 
         // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)

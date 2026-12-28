@@ -5,7 +5,7 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::env;
 use crate::task::Task;
 use crate::task::task_helpers::canonicalize_path;
-use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder, certificates};
+use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1085,7 +1085,6 @@ impl TaskContextBuilder {
         // task's templates read its values here, as they do for a task in this project.
         if let Some(layer) = ts.explicit_flake() {
             layer.apply_variables(&mut env, &mut env_remove)?;
-            certificates::yield_to(layer.variables.keys(), &mut env);
         }
 
         // The task's own vars apply to its env, not to the config-level env above.
@@ -1336,7 +1335,6 @@ impl TaskContextBuilder {
             env.insert(k.clone(), v.clone());
             env_remove.remove(k);
         }
-        certificates::yield_to(results.env.keys(), env);
 
         // Remove explicitly unset variables
         for key in &results.env_remove {

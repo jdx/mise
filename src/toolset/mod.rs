@@ -59,7 +59,7 @@ pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;
 
 mod builder;
-pub(crate) mod certificates;
+pub mod certificates;
 pub mod env_cache;
 pub(crate) mod flake_layer;
 mod helpers;

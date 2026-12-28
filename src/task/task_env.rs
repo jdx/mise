@@ -8,7 +8,7 @@ use crate::env;
 use crate::env_diff::EnvMap;
 use crate::path_env::PathEnv;
 use crate::tera::contains_template_syntax;
-use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder, certificates};
+use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder};
 use eyre::Result;
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashSet};
@@ -441,7 +441,6 @@ impl Task {
         }
         // Apply the resolved environment variables
         env.extend(task_env.clone());
-        certificates::yield_to(task_env.clone().map(|(key, _)| key), &mut env);
 
         // Remove environment variables that were explicitly unset
         for key in &env_results.env_remove {
