@@ -97,7 +97,7 @@ impl MiseToml {
         let doc = doc.get_mut().unwrap();
         // Remove from both tool_alias and deprecated alias sections
         for section in ["tool_alias", "alias"] {
-            if let Some(aliases) = doc.get_mut(section).and_then(|v| v.as_table_mut()) {
+            if let Some(aliases) = doc.get_mut(section).and_then(|v| v.as_table_like_mut()) {
                 aliases.remove(&fa.short);
                 if aliases.is_empty() {
                     doc.as_table_mut().remove(section);
@@ -124,12 +124,14 @@ impl MiseToml {
         let doc = doc.get_mut().unwrap();
         // Remove from both tool_alias and deprecated alias sections in doc
         for section in ["tool_alias", "alias"] {
-            if let Some(aliases) = doc.get_mut(section).and_then(|v| v.as_table_mut()) {
+            if let Some(aliases) = doc.get_mut(section).and_then(|v| v.as_table_like_mut()) {
                 if let Some(alias) = aliases
                     .get_mut(&fa.to_string())
-                    .and_then(|v| v.as_table_mut())
+                    .and_then(|v| v.as_table_like_mut())
                 {
-                    if let Some(versions) = alias.get_mut("versions").and_then(|v| v.as_table_mut())
+                    if let Some(versions) = alias
+                        .get_mut("versions")
+                        .and_then(|v| v.as_table_like_mut())
                     {
                         versions.remove(from);
                         if versions.is_empty() {

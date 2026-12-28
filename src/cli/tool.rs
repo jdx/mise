@@ -109,7 +109,7 @@ impl Tool {
         let (description, security) = if let Some(backend) = &backend {
             (
                 match ba.alias_metadata().description {
-                    Some(description) => Some(single_line(&description)),
+                    Some(description) => Some(single_line(&redact_output_in_arg(&description))),
                     None => backend.description().await,
                 },
                 backend.security_info().await,
@@ -124,7 +124,7 @@ impl Tool {
         let info = ToolInfo {
             backend: redact(&ba.full()),
             description: description.map(|d| redact(&d)),
-            url: ba.url().map(|url| redact(&single_line(&url))),
+            url: ba.url().map(|url| single_line(&redact(&url))),
             deprecated: ba
                 .registry_deprecation()
                 .map(|(_, reason)| reason.to_string()),

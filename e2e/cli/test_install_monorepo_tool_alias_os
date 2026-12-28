@@ -37,6 +37,8 @@ done
 
 echo "=== limits that both allow this platform share one install ==="
 cp ../root.toml mise.toml
+printf '[tools]\nkit = "1.0.0"\n\n[tool_alias.kit]\nos = "unix"\n' >packages/a/mise.toml
+assert "mise install --monorepo --force --dry-run 2>&1 | grep -c 'kit@1.0.0'" "1"
 reset_installs
 assert_succeed "mise install --monorepo"
 assert_kits "one 1.0.0" "one 1.0.0"
