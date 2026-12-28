@@ -11,8 +11,9 @@
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use nix::fcntl::{Flock, FlockArg};
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -25,6 +26,9 @@ const SIGN_RESPONSE: u8 = 14;
 
 /// OpenSSH's own limit for a message to or from an agent.
 const LARGEST_MESSAGE: usize = 256 * 1024;
+
+/// How many connections may be open at once. ssh needs one while it logs in.
+const CONNECTIONS: usize = 128;
 
 /// One signature at a time: a TPM does nothing in parallel, and many have
 /// room for only three keys.
@@ -62,6 +66,25 @@ pub(in super::super) fn serve(directory: &Path, socket: Option<PathBuf>) -> Resu
     for identity in &identities {
         info!("ssh agent: serving {}", identity.comment);
     }
+    let directory = directory.to_path_buf();
+    accept(&listener, CONNECTIONS, move |request| {
+        answer(&directory, request)
+    });
+    Ok(())
+}
+
+/// Answer each connection on a thread of its own, up to `limit` at a time.
+///
+/// There is no time limit: a program may keep its connection open for as long
+/// as it runs. More than the limit are hung up on, and nothing that goes wrong
+/// with one connection stops the others.
+fn accept(
+    listener: &UnixListener,
+    limit: usize,
+    answer: impl Fn(&[u8]) -> Vec<u8> + Clone + Send + 'static,
+) {
+    // each open connection holds a clone
+    let open = Arc::new(());
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
@@ -72,20 +95,35 @@ pub(in super::super) fn serve(directory: &Path, socket: Option<PathBuf>) -> Resu
                 continue;
             }
         };
-        let directory = directory.to_path_buf();
-        std::thread::Builder::new()
+        if Arc::strong_count(&open) > limit {
+            warn!("ssh agent: refused a connection, since {limit} are open");
+            continue;
+        }
+        let (slot, answer) = (Arc::clone(&open), answer.clone());
+        let thread = std::thread::Builder::new()
             .name("ssh-agent".to_string())
             .spawn(move || {
-                if let Err(error) = converse(stream, |request| answer(&directory, request)) {
+                let _slot = slot;
+                if let Err(error) = converse(stream, answer) {
                     debug!("ssh agent: a connection ended: {error:#}");
                 }
-            })?;
+            });
+        if let Err(error) = thread {
+            warn!("ssh agent: refused a connection: {error}");
+        }
     }
-    Ok(())
 }
 
 /// Bind `socket` for this user only, in place of one that nobody answers.
 fn listen(socket: &Path) -> Result<UnixListener> {
+    let parent = match socket.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    // Of two agents that start together, the second must find the first one's
+    // socket. The lock is on the directory, so it leaves no file behind, and
+    // is held until the socket is in place.
+    let _lock = lock(parent)?;
     match socket.symlink_metadata() {
         Ok(metadata) if !metadata.file_type().is_socket() => bail!(
             "{} exists and is not a socket; move it away or set --socket",
@@ -100,10 +138,6 @@ fn listen(socket: &Path) -> Result<UnixListener> {
         }
         _ => {}
     }
-    let parent = match socket.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
     // Made in a directory that only this user can enter and then moved, so
     // that nobody can connect before the permissions are set.
     let directory = tempfile::Builder::new()
@@ -118,6 +152,20 @@ fn listen(socket: &Path) -> Result<UnixListener> {
         Ok(listener)
     };
     bind().wrap_err_with(|| format!("failed to listen on {}", socket.display()))
+}
+
+/// Wait for the lock on a directory. Some network file systems cannot lock one,
+/// and an agent there works without.
+fn lock(directory: &Path) -> Result<Option<Flock<std::fs::File>>> {
+    let file = std::fs::File::open(directory)
+        .wrap_err_with(|| format!("failed to open {}", directory.display()))?;
+    match Flock::lock(file, FlockArg::LockExclusive) {
+        Ok(lock) => Ok(Some(lock)),
+        Err((_, error)) => {
+            debug!("ssh agent: cannot lock {}: {error}", directory.display());
+            Ok(None)
+        }
+    }
 }
 
 /// Answer requests until the other side hangs up.
@@ -381,6 +429,53 @@ mod tests {
         std::fs::write(&file, "mine").unwrap();
         assert!(listen(&file).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn of_agents_that_start_together_one_gets_the_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("agent.sock");
+        let start = std::sync::Barrier::new(8);
+        let listeners = std::thread::scope(|scope| {
+            let agents = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        listen(&socket).ok()
+                    })
+                })
+                .collect::<Vec<_>>();
+            agents
+                .into_iter()
+                .filter_map(|agent| agent.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(listeners.len(), 1);
+        assert!(UnixStream::connect(&socket).is_ok());
+    }
+
+    #[test]
+    fn connections_over_the_limit_are_hung_up_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("agent.sock");
+        let listener = listen(&socket).unwrap();
+        std::thread::spawn(move || accept(&listener, 1, <[u8]>::to_vec));
+        // whether a new connection is answered
+        let connect = || {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            let mut response = [0; 5];
+            let answered = stream.write_all(b"\0\0\0\x01a").is_ok()
+                && stream.read_exact(&mut response).is_ok();
+            answered.then_some(stream)
+        };
+        let first = connect().unwrap();
+        assert!(connect().is_none());
+        drop(first);
+        // its thread ends soon after
+        assert!((0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            connect().is_some()
+        }));
     }
 
     #[test]
