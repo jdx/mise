@@ -196,7 +196,15 @@ impl Project {
             let tofu = path
                 .extension()
                 .is_some_and(|extension| extension == "tofu");
-            opentofu |= tofu || name == Some(".opentofu-version");
+            opentofu |= tofu && is_config(&path) || name == Some(".opentofu-version");
+            if is_hidden(&path) && has_config(&path) && !is_link {
+                let text = std::fs::read_to_string(root.join(&path)).ok();
+                let says = text.as_ref().and_then(|text| Config::read(text).ok());
+                if let (Some(text), Some(says)) = (text, says) {
+                    project.configs.insert(path, File { text, says });
+                }
+                continue;
+            }
             if !is_lock && !is_config(&path) {
                 continue;
             }
@@ -245,6 +253,10 @@ impl Project {
                 }
             }
         }
+        // A hidden file counts only as what a symlink leads to.
+        let targets: BTreeSet<&PathBuf> = project.links.values().collect();
+        let counts = |path: &PathBuf| !is_hidden(path) || targets.contains(path);
+        project.configs.retain(|path, _| counts(path));
         // Git ignoring a file does not keep Terraform from reading it.
         let files = project.configs.keys().chain(project.links.keys());
         let dirs: BTreeSet<&Path> = files
@@ -349,8 +361,8 @@ impl Project {
     /// file each is in: first the files that override nothing, then the ones
     /// that do, in the order they apply.
     fn loaded(&self, dir: &Path, opentofu: bool) -> Vec<(bool, &Path, &Config)> {
-        let files = self.configs.keys().map(|path| (path, path));
-        let files = files.chain(&self.links);
+        let files = self.configs.keys().filter(|path| is_config(path));
+        let files = files.map(|path| (path, path)).chain(&self.links);
         let files = files.filter(|(name, _)| parent(name) == dir && self.loads(name, opentofu));
         let files = files.map(|(name, path)| {
             let stem = name.file_stem().and_then(|stem| stem.to_str());
@@ -605,8 +617,13 @@ fn is_json(path: &Path) -> bool {
         && name.is_some_and(|name| name.ends_with(".tf.json") || name.ends_with(".tofu.json"))
 }
 
+/// Whether the file has configuration, which a tool can still ignore.
+fn has_config(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "tf" || e == "tofu")
+}
+
 fn is_config(path: &Path) -> bool {
-    !is_hidden(path) && path.extension().is_some_and(|e| e == "tf" || e == "tofu")
+    !is_hidden(path) && has_config(path)
 }
 
 fn is_excluded(path: &Path, exclude: &[PathBuf]) -> bool {
@@ -1416,6 +1433,7 @@ mod tests {
         let texts = constraints.iter().map(|(_, c)| c.literal.text.as_str());
         assert_eq!(texts.sorted().collect_vec(), ["1.0", "3.0"]);
         assert!(complete);
+        assert_eq!(project.default_host, REGISTRIES[0]);
         Ok(())
     }
 
@@ -1584,6 +1602,17 @@ mod tests {
         // So does one in a directory with nothing else.
         std::fs::create_dir(root.join("links"))?;
         symlink("../shared/versions.tf", root.join("links/versions.tf"))?;
+        // Its own name matters, not that of the file it leads to.
+        let hidden = "terraform {\n  required_providers {\n    http = \"4.0\"\n  }\n}\n";
+        write(root, "hidden/.shared.tf", hidden)?;
+        write(root, "hidden/.unused.tf", hidden)?;
+        symlink(".shared.tf", root.join("hidden/versions.tf"))?;
+        let project = Project::read(root, &[])?;
+        let (found, complete) = project.constraints(Path::new("hidden"), Some(false));
+        let paths = found.iter().map(|(path, _)| *path).collect_vec();
+        assert_eq!(paths, [Path::new("hidden/.shared.tf")]);
+        assert!(complete);
+        std::fs::remove_dir_all(root.join("hidden"))?;
         let project = Project::read(root, &[])?;
         let (found, complete) = project.constraints(Path::new("links"), Some(false));
         assert_eq!((found.len(), complete), (1, true));
