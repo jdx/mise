@@ -632,7 +632,8 @@ literal images in:
   from an alias, a merge key or `extends`, and other services in the same file
   that run its image. A service that extends one in another file is skipped too.
   mise reads the Compose files of a directory together, so a service that
-  `compose.override.yaml` builds is also skipped in `compose.yaml`
+  `compose.override.yaml` builds is also skipped in `compose.yaml`. To update
+  it there, leave the file that builds it out with `--exclude-path`
 - GitHub workflows: job containers and services
 
 It skips values with variables and images from other registries.
