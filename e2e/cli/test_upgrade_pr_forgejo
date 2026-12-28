@@ -336,7 +336,7 @@ assert_not_contains "cat $API_LOG $API_LOG.git" "test-token"
 # A token stored for a host is not for a service on another port of it.
 printf '[tokens."127.0.0.1"]\ntoken = "other-service"\n' >"$MISE_CONFIG_DIR/forgejo_tokens.toml"
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_TOKEN= MISE_FORGEJO_TOKEN= mise upgrade --pr --group hex" "stored for its host and port"
-assert_fail_contains "FORGEJO_TOKEN= MISE_FORGEJO_TOKEN= mise upgrade --pr --group hex" "If it is not a GitHub server, set upgrade.pr_forge"
+assert_fail_contains "GITHUB_TOKEN= MISE_GITHUB_TOKEN= FORGEJO_TOKEN= MISE_FORGEJO_TOKEN= mise upgrade --pr --group hex" "If it is not a GitHub server, set upgrade.pr_forge"
 assert_not_contains "cat $API_LOG $API_LOG.git" "other-service"
 printf '[tokens."127.0.0.1:%s"]\ntoken = "test-token"\n' "$HTTP_PORT" >"$MISE_CONFIG_DIR/forgejo_tokens.toml"
 assert_succeed "FORGEJO_TOKEN= MISE_FORGEJO_TOKEN= mise upgrade --pr --pr-conflicts"
