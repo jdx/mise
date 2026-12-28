@@ -103,7 +103,14 @@ cat >>mise.toml <<'TOML'
 tools = ["*"]
 exclude_packages = ["owner/test"]
 TOML
-assert_fail_contains "mise upgrade --pr --dry-run" "exclude_packages applies only to github-actions and docker"
+assert_fail_contains "mise upgrade --pr --dry-run" "exclude_packages applies only to github-actions, docker"
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.paths]
+github-actions = ["*"]
+exclude_paths = [".github/workflows"]
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run --group paths" "exclude_paths applies only to docker"
 mv mise.toml.orig mise.toml
 assert_fail_contains "UNVERIFIED=1 $upgrade" "no matching release"
 assert_fail_contains "FAIL=1 $upgrade" "gh-actions-lock"
@@ -175,3 +182,11 @@ DOCKER
 assert "mise deps upgrade docker --dry-run --json --exclude-path ./ignored" "[]"
 assert "mise deps upgrade docker --dry-run --json --exclude-package alpine" "[]"
 assert_fail_contains "mise deps upgrade github-actions --exclude-path tests" "requires docker"
+
+# A provider of the project's that mise cannot read does not stop one of mise's.
+cat >>mise.toml <<'TOML'
+[deps.broken]
+sources = ["a"]
+run = "echo {{ oops"
+TOML
+assert "mise deps upgrade docker --dry-run --json --exclude-path ./ignored" "[]"
