@@ -316,7 +316,7 @@ impl ConfigFile for MiseToml {
         }
         let trusted_before = super::trusted_before_write(&self.path, &destination);
         file::write_atomic(&destination, &contents)?;
-        super::note_saved(&self.path);
+        super::note_saved(&self.path, &contents);
         trust_after_write(trusted_before, &contents)?;
         Ok(())
     }

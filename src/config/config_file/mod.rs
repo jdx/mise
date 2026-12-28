@@ -1149,16 +1149,25 @@ static UNTRUSTED_ENV_FILES: Mutex<Vec<(PathBuf, Option<PathBuf>)>> = Mutex::new(
 
 /// The mise.toml files this process wrote, such as the one `mise use` or
 /// `mise unuse` edited. The lockfiles regenerated after an install include
-/// theirs, wherever they live.
-static SAVED_CONFIGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// theirs, wherever they live. Each with what was written.
+static SAVED_CONFIGS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
-fn note_saved(path: &Path) {
-    SAVED_CONFIGS.lock().unwrap().push(path.to_path_buf());
+fn note_saved(path: &Path, contents: &str) {
+    let saved = (path.to_path_buf(), contents.to_string());
+    SAVED_CONFIGS.lock().unwrap().push(saved);
 }
 
 /// The mise.toml files this process has written so far.
 pub fn saved_configs() -> Vec<PathBuf> {
-    SAVED_CONFIGS.lock().unwrap().clone()
+    let saved = SAVED_CONFIGS.lock().unwrap();
+    saved.iter().map(|(path, _)| path.clone()).collect()
+}
+
+/// What this process last wrote to the mise.toml file at `path`, if it did.
+pub(crate) fn last_saved(path: &Path) -> Option<String> {
+    let saved = SAVED_CONFIGS.lock().unwrap();
+    let (_, contents) = saved.iter().rfind(|(saved, _)| saved == path)?;
+    Some(contents.clone())
 }
 
 /// Makes untrusted config skip instead of load or prompt, even for `mise trust`.
