@@ -333,10 +333,6 @@ async fn planned_names(
         .map(|changes| changes.into_iter().map(|change| change.name).collect()))
 }
 
-/// The `cargo update` package specs for `names`: a package Cargo.lock holds
-/// at more than one version, such as a parallel release line, is named once
-/// per version, and one it holds at the same version from more than one
-/// source once per source, which cargo needs to tell them apart.
 /// The crates `lockfile`, a Cargo.lock, holds from a registry.
 fn locked_names(lockfile: &str) -> Result<BTreeSet<String>> {
     #[derive(Deserialize)]
@@ -362,7 +358,21 @@ fn locked_names(lockfile: &str) -> Result<BTreeSet<String>> {
         .collect())
 }
 
-pub(super) fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
+/// The `cargo update` package specs for `names`: a package Cargo.lock holds
+/// at more than one version, such as a parallel release line, is named once
+/// per version, and one it holds at the same version from more than one
+/// source once per source, which cargo needs to tell them apart.
+/// A group takes registry crates: a git copy of the same name is left as it is.
+fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
+    specs(lockfile, names, false)
+}
+
+/// As `cargo_specs`, but with the copies of a package from every source.
+pub(super) fn all_cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String>> {
+    specs(lockfile, names, true)
+}
+
+fn specs(lockfile: &str, names: &[String], every_source: bool) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Lock {
         #[serde(default)]
@@ -392,14 +402,12 @@ pub(super) fn cargo_specs(lockfile: &str, names: &[String]) -> Result<Vec<String
                 .iter()
                 .any(|package| &package.version == version && package.source.is_some())
         };
-        // A group takes registry crates: a git copy of the same name is
-        // left as it is.
         let registry = |package: &&&Locked| {
             package.source.as_deref().is_some_and(|source| {
                 source.starts_with("registry+") || source.starts_with("sparse+")
             })
         };
-        let targets = if locked.iter().any(|package| registry(&package)) {
+        let targets = if !every_source && locked.iter().any(|package| registry(&package)) {
             locked.iter().filter(registry).copied().collect_vec()
         } else {
             locked.clone()
@@ -1002,6 +1010,15 @@ version = "1.2.3"
         assert_eq!(
             cargo_specs(lock, &["foo".to_string()]).unwrap(),
             [
+                "registry+https://github.com/rust-lang/crates.io-index#foo@1.2.3",
+                "foo@2.0.0"
+            ]
+        );
+        // An update of all but some packages is not a group's choice of crates.
+        assert_eq!(
+            all_cargo_specs(lock, &["foo".to_string()]).unwrap(),
+            [
+                "git+file:///a?branch=main#foo@1.2.3",
                 "registry+https://github.com/rust-lang/crates.io-index#foo@1.2.3",
                 "foo@2.0.0"
             ]

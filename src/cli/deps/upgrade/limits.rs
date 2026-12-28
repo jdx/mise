@@ -242,7 +242,7 @@ impl ProjectLock {
             return Ok(false);
         }
         let specs = match self.provider {
-            "cargo" => group::cargo_specs(&text, &kept)?,
+            "cargo" => group::all_cargo_specs(&text, &kept)?,
             _ => kept,
         };
         self.select(specs)?;
@@ -285,7 +285,12 @@ impl ProjectLock {
                     result
                 }
                 // Unread, it is unchecked. What was read before still counts.
-                Err(err) => result.and(Err(err.into())),
+                Err(err) => result.and(Err(err).wrap_err_with(|| {
+                    format!(
+                        "cannot check what aube wrote to {}, so restore it if it changed",
+                        self.lockfile.display()
+                    )
+                })),
             }
         };
         let run = || -> Result<()> {

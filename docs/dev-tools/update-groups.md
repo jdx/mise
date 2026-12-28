@@ -239,9 +239,9 @@ breaking = "separate"
 allowed_versions = { typescript = "<7" }
 ```
 
-`exclude_packages` leaves both the lockfile's version and the manifest's
-requirement of a package as they are. No later group in the same directory takes
-the package either.
+`exclude_packages` leaves a package's requirement in the manifest as it is, and
+takes no other version of it into the lockfile. No later group in the same
+directory takes the package either.
 
 - For `cargo`, `npm`, `go`, `bundler`, and custom `plan` providers, each entry is
   a glob of package names.
@@ -253,9 +253,10 @@ the package either.
 `allowed_versions` maps a glob of package names to a range, written as
 [Cargo](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html)
 or [npm](https://docs.npmjs.com/cli/configuring-npm/package-json#dependencies)
-writes one. The group takes the newest release within the range, for the lockfile
-and with `bump`, and `breaking = "separate"` still gives a breaking one a pull
-request of its own. A prerelease counts as the release it leads to, so `<7` does
+writes one. The group takes the newest release that is within the range and that
+the rest of the update allows: without `bump`, the manifest's requirement still
+applies, so `^5` stays on 5 with a range of `<7`. With `bump`,
+`breaking = "separate"` still gives a breaking release a pull request of its own. A prerelease counts as the release it leads to, so `<7` does
 not take `7.0.0-beta.1`. Only `cargo` and `npm` have ranges mise can read, so
 every provider the group takes must be one of the two. The ranges apply to that
 group only.
