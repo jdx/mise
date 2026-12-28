@@ -783,6 +783,14 @@ impl Project {
 
     fn plan_set(&mut self, set: &BTreeSet<PathBuf>, run: &Run, plan: &mut Plan) -> Result<()> {
         let mut manifests = Manifests::default();
+        // In any file, also ones without a pin and ones that mise does not edit.
+        let lines = set.iter().filter_map(|path| self.files.get(path));
+        let lines = lines.flat_map(|file| &file.lines);
+        let required = lines.filter_map(|line| match line {
+            Line::Requirement { name, .. } => Some(name.clone()),
+            _ => None,
+        });
+        let required = required.counts();
         for path in set.iter().filter(|path| self.is_edited(path)) {
             let file = &self.files[path];
             for line in &file.lines {
@@ -798,6 +806,11 @@ impl Project {
                 let Some(clause) = file.pin(specifier) else {
                     continue;
                 };
+                // Which of them pip installs a package for is not in its report.
+                if *has_marker && required[name] > 1 {
+                    manifests.skipped.insert(name.clone(), python::SEVERAL);
+                    continue;
+                }
                 let clauses = vec![clause];
                 if !clauses::is_supported(&clauses) {
                     let why = "mise cannot raise the way its requirement is written";
@@ -1067,7 +1080,10 @@ impl Project {
             let texts = changed
                 .iter()
                 .map(|path| (path.as_path(), &self.files[*path].text));
-            if let Err(err) = mirrored(run.root, &mirror, texts.collect()) {
+            // What `..` leads to from a directory depends on where that is.
+            let mut dirs: BTreeSet<_> = reads.iter().filter_map(|path| path.parent()).collect();
+            dirs.insert(&compile.dir);
+            if let Err(err) = mirrored(run.root, &mirror, texts.collect(), dirs) {
                 info!(
                     "not updating {}: it is made from {}, which this update changes, and mise could not show it that: {err:#}",
                     path.display(),
@@ -1185,16 +1201,26 @@ fn written_by(text: &str) -> Option<&str> {
 }
 
 /// Makes `mirror` look like the project at `root` where the files in `changed`
-/// have those contents. Everything else in it leads to the project.
-fn mirrored(root: &Path, mirror: &Path, changed: BTreeMap<&Path, &String>) -> Result<()> {
-    // uv would no longer find these from there.
-    let above = root.ancestors().skip(1);
-    let mut above = above.flat_map(|dir| [dir.join("uv.toml"), dir.join("pyproject.toml")]);
-    if let Some(settings) = above.find(|path| path.is_file()) {
-        bail!("{} can have settings for it", settings.display());
+/// have those contents. Everything else in it leads to the project, but `dirs` are
+/// directories of its own.
+fn mirrored(
+    root: &Path,
+    mirror: &Path,
+    changed: BTreeMap<&Path, &String>,
+    dirs: BTreeSet<&Path>,
+) -> Result<()> {
+    // The tools would no longer find these from there.
+    for dir in root.ancestors().skip(1) {
+        for name in ["uv.toml", ".pip-tools.toml", "pyproject.toml"] {
+            let path = dir.join(name);
+            if path.is_file() && (name != "pyproject.toml" || has_tool_settings(&path)) {
+                bail!("{} can have settings for it", path.display());
+            }
+        }
     }
-    let dirs = changed.keys().flat_map(|path| path.ancestors().skip(1));
-    let dirs: BTreeSet<_> = dirs.collect();
+    let changed_dirs = changed.keys().filter_map(|path| path.parent());
+    let dirs = dirs.into_iter().chain(changed_dirs);
+    let dirs: BTreeSet<_> = dirs.flat_map(|dir| dir.ancestors()).collect();
     for dir in &dirs {
         std::fs::create_dir_all(mirror.join(dir))?;
         for entry in std::fs::read_dir(root.join(dir))? {
@@ -1208,6 +1234,18 @@ fn mirrored(root: &Path, mirror: &Path, changed: BTreeMap<&Path, &String>) -> Re
         std::fs::write(mirror.join(path), text)?;
     }
     Ok(())
+}
+
+/// Whether the `pyproject.toml` at `path` has settings for uv or pip-compile, or
+/// cannot be read.
+fn has_tool_settings(path: &Path) -> bool {
+    let text = std::fs::read_to_string(path).ok();
+    let table = text.and_then(|text| text.parse::<toml::Table>().ok());
+    table.is_none_or(|table| {
+        let tool = table.get("tool");
+        let has = |name: &str| tool.is_some_and(|tool| tool.get(name).is_some());
+        has("uv") || has("pip-tools")
+    })
 }
 
 /// Whether the file at `path` only says which versions others may have.

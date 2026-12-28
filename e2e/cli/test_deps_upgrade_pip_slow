@@ -121,6 +121,9 @@ export PIP_INDEX_URL="$AUTH" UV_DEFAULT_INDEX="$AUTH"
 printf 'needs-helper==1.0\nhelper==1.0 ; python_version < "3"\n' >requirements.txt
 echo "numpy==1.26" >constraints.txt
 assert "mise deps upgrade pip --dry-run --json | jq -r '.[].name'" "needs-helper"
+# Also when another requirement has pip install the package.
+echo "helper>=1" >>requirements.txt
+assert "mise deps upgrade pip --dry-run --json | jq -r '.[].name'" "needs-helper"
 assert_fail_contains "mise deps upgrade pip --package numpy" "no requirements file includes it"
 
 # The tool that wrote a file writes it again, and names the same command in it.
@@ -186,7 +189,15 @@ echo "helper==1.0" >dev-requirements.txt
 pip-compile -q --no-emit-index-url requirements.in
 mise x -- uv pip compile -q dev.in -o dev-requirements.txt
 assert_contains "cat dev-requirements.txt" "helper==1.0"
+mkdir sub
+printf -- '-c ../requirements.txt\nhelper\n' >sub/dev.in
+echo "helper==1.0" >sub/dev.txt
+(cd sub && mise x -- uv pip compile -q dev.in -o dev.txt)
+assert_contains "cat sub/dev.txt" "helper==1.0"
+# Settings above the project only matter if they are for the tool.
+printf '[tool.other]\nkey = 1\n' >../pyproject.toml
 mise deps upgrade pip
+assert_contains "cat sub/dev.txt" "helper==2.0"
 assert_contains "cat requirements.txt" "helper==2.0"
 assert_contains "cat dev-requirements.txt" "helper==2.0"
 assert_not_contains "cat dev-requirements.txt" "/project"
