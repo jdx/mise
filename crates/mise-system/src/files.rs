@@ -9942,7 +9942,10 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                             // absent: recorded once it exists, even if the
                             // copy that created it then failed
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                                create_recorded(&target, written, || file::copy(&source, &target))?;
+                                create_recorded(&target, written, || {
+                                    file::copy(&source, &target)?;
+                                    restore_copied_mode(&source, &target)
+                                })?;
                             }
                             // something else is there (a directory, say):
                             // a copy that fails leaves it as it was, so it
@@ -9950,6 +9953,7 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                             Ok(_) => {
                                 file::copy(&source, &target)?;
                                 written.push(target.clone());
+                                restore_copied_mode(&source, &target)?;
                             }
                             Err(err) => return Err(err.into()),
                         }
@@ -9978,8 +9982,8 @@ fn apply_one(req: &FileRequest, rendered: Option<&str>, written: &mut Vec<PathBu
                 move_aside_directory(&req.target, written)?;
                 replace_recorded(&req.target, written, || write_target(req, rendered))?;
                 save_copy_state(req);
-                // an explicit `permissions` overrides the source's, and macOS
-                // drops setuid and setgid bits when it clones the source
+                // an explicit `permissions` overrides the source's, which the
+                // copy may not have kept whole (see `restore_copied_mode`)
                 #[cfg(unix)]
                 if let Some(permissions) = desired_permissions(req)? {
                     set_mode(&req.target, permissions)?;
@@ -10112,6 +10116,20 @@ fn write_target(req: &FileRequest, rendered: Option<&str>) -> Result<()> {
         FileMode::Fnox => write_private(&req.target, rendered.expect("content fnox stores")),
         mode => unreachable!("{} entries do not write one file", mode.name()),
     }
+}
+
+/// Give the file just copied to `target` its source's mode where the copy did
+/// not keep it whole: `fs::copy` can lose the setuid and setgid bits (Linux
+/// clears them when the content is written, macOS when it clones the file),
+/// and the target would then differ right after apply.
+fn restore_copied_mode(source: &Path, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some((_, desired)) = copy_mode_drift(source, target)? {
+        set_mode(target, desired)?;
+    }
+    #[cfg(not(unix))]
+    let _ = (source, target);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -13578,6 +13596,34 @@ source = "oldrc""#,
             assert_eq!(check_rendered(req, None)?, FileState::Applied);
         }
         assert_eq!(std::fs::metadata(&hello)?.ino(), inode);
+        Ok(())
+    }
+
+    /// One apply leaves a copy with every bit of its source's mode, also the
+    /// ones `fs::copy` can lose.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_copy_keeps_the_setuid_bit_of_its_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        file::create_dir_all(&source)?;
+        file::write(source.join("tool"), "tool")?;
+        set_mode(&source.join("tool"), 0o4755)?;
+
+        let tree = link_req(&source, &dir.path().join("tree"), FileMode::Copy);
+        let single = link_req(
+            &source.join("tool"),
+            &dir.path().join("single"),
+            FileMode::Copy,
+        );
+        for (req, target) in [
+            (&tree, tree.target.join("tool")),
+            (&single, single.target.clone()),
+        ] {
+            apply_one(req, None, &mut vec![])?;
+            assert_eq!(permission_bits(&std::fs::metadata(target)?), 0o4755);
+            assert_eq!(check_rendered(req, None)?, FileState::Applied);
+        }
         Ok(())
     }
 
