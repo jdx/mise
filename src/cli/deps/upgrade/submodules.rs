@@ -99,14 +99,15 @@ fn plan(root: &Path, opts: &Options) -> Result<Plan> {
     if !is_repository_root(root)? {
         bail!("git-submodule updates the submodules at the root of a repository; run it there");
     }
+    // The plan is for these addresses and branches. Read first, so a change
+    // while they are parsed is found when the plan is applied.
+    let text = std::fs::read_to_string(root.join(MODULES))?;
     let modules = Module::read_all(root)?;
     for name in &opts.package {
         if !modules.iter().any(|module| &module.name == name) {
             bail!("no submodule is named {name} in {MODULES}");
         }
     }
-    // The plan is for these addresses and branches.
-    let text = std::fs::read_to_string(root.join(MODULES))?;
     plan.edit(root, Path::new(MODULES), text.clone(), text);
     let origin = Origin::read(root)?;
     for module in modules {
@@ -206,8 +207,7 @@ impl Module {
             return Ok(vec![]);
         }
         let config = text(&mut cmd, output)?;
-        let index = read(git(root).args(["ls-files", "--stage", "-z"]))?;
-        Ok(modules(&config, &gitlinks(&index)))
+        Ok(modules(&config, &gitlinks(&read_gitlinks(root)?)))
     }
 
     /// What `.gitmodules` and the remote at `url` have for this submodule.
@@ -256,7 +256,10 @@ impl Module {
             Step::Wait => return Ok(Found::Wait),
             Step::Ahead => {
                 let name = branch.trim_start_matches("refs/heads/");
-                warn!("{}: the remote's {name} went back to an older commit, so the submodule stays where it is", self.name);
+                warn!(
+                    "{}: the remote's {name} went back to an older commit, so the submodule stays where it is",
+                    self.name
+                );
                 return Ok(Found::Current);
             }
         };
@@ -802,13 +805,24 @@ fn read(cmd: &mut Command) -> Result<String> {
     text(cmd, output)
 }
 
+/// The entries of the index at `root` that are submodules. The names of other
+/// files do not have to be UTF-8.
+fn read_gitlinks(root: &Path) -> Result<String> {
+    let mut cmd = git(root);
+    let mut index = output(cmd.args(["ls-files", "--stage", "-z"]))?;
+    let entries = index.stdout.split_inclusive(|byte| *byte == 0);
+    let links = entries.filter(|entry| entry.starts_with(b"160000 "));
+    index.stdout = links.flatten().copied().collect();
+    text(&mut cmd, index)
+}
+
 /// Records the new commits in the index at `root`, after checking that it
 /// still has the ones the plan started from.
 pub(super) fn stage(root: &Path, links: &Gitlinks) -> Result<()> {
     if links.is_empty() {
         return Ok(());
     }
-    let index = read(git(root).args(["ls-files", "--stage", "-z"]))?;
+    let index = read_gitlinks(root)?;
     let current = gitlinks(&index);
     for (path, (from, _)) in links {
         let path = path_text(path)?;
@@ -876,6 +890,8 @@ struct Checkout {
     /// The submodules in it that are checked out, by path from the
     /// repository's root. They move with it.
     nested: Vec<(PathBuf, Head)>,
+    /// Whether an index in it hid changes from `git status` already.
+    hides: bool,
 }
 
 /// The commit and branch a repository has checked out.
@@ -913,7 +929,7 @@ impl Head {
 
 /// Adds the submodules in `root/path` that are checked out, and theirs.
 fn read_nested(root: &Path, path: &Path, found: &mut Vec<(PathBuf, Head)>) -> Result<()> {
-    let index = read(git(&root.join(path)).args(["ls-files", "--stage", "-z"]))?;
+    let index = read_gitlinks(&root.join(path))?;
     for inner in gitlinks(&index).into_keys().sorted() {
         let inner = path.join(inner);
         if let Some(head) = Head::read(&root.join(&inner))? {
@@ -933,12 +949,14 @@ impl Checkouts {
             if head.is_some() {
                 read_nested(root, path, &mut nested)?;
             }
+            let hides = head.is_some() && hides_changes(root, path)?;
             Ok(Checkout {
                 path: path_text(path)?.to_owned(),
                 from: from.clone(),
                 to: to.clone(),
                 head,
                 nested,
+                hides,
             })
         });
         Ok(Self {
@@ -976,6 +994,12 @@ impl Checkouts {
     /// first time changes the repository's git config, which a pull request
     /// run does not allow.
     pub(in crate::cli) fn update_to_verify(&self) -> Result<()> {
+        if let Some(module) = self.modules.iter().find(|module| module.hides) {
+            bail!(
+                "the submodule {} has files marked assume-unchanged or skip-worktree, which hides changes to them from the verification; clear that with `git update-index --no-assume-unchanged` or `--no-skip-worktree` first",
+                module.path
+            );
+        }
         let absent = self.absent();
         if !absent.is_empty() {
             warn!(
@@ -999,6 +1023,7 @@ impl Checkouts {
             ];
             if Head::read(&dir)?.is_none_or(|head| head.commit != module.to)
                 || !read(git(&dir).args(args))?.is_empty()
+                || hides_changes(&self.root, Path::new(&module.path))?
             {
                 bail!("the submodule {} changed during verification", module.path);
             }
@@ -1054,9 +1079,13 @@ impl Checkouts {
             head.back_to_branch(&self.root.join(&module.path))?;
             for (path, head) in &module.nested {
                 let dir = self.root.join(path);
-                if Head::read(&dir)?.is_some_and(|now| now.commit == head.commit) {
-                    head.back_to_branch(&dir)?;
+                let now = Head::read(&dir)?;
+                if now.is_none() || now.as_ref() == Some(head) {
+                    continue;
                 }
+                // Its parent can record another commit than it had.
+                read(git(&dir).args(["checkout", "--quiet", "--detach", &head.commit]))?;
+                head.back_to_branch(&dir)?;
             }
         }
         Ok(())
@@ -1094,7 +1123,17 @@ impl Checkouts {
             let args = ["status", "--porcelain=v1", "--ignore-submodules=none"];
             Ok(read(git(dir).args(args))?.is_empty())
         };
-        if Head::read(&dir)?.as_ref() == Some(head) && clean(&dir)? {
+        let nested_now = || {
+            let mut nested = vec![];
+            read_nested(&self.root, Path::new(&module.path), &mut nested).map(|()| nested)
+        };
+        // A run starts only when nothing is hidden.
+        let hidden = !module.hides && hides_changes(&self.root, Path::new(&module.path))?;
+        if !hidden
+            && Head::read(&dir)?.as_ref() == Some(head)
+            && nested_now()? == module.nested
+            && clean(&dir)?
+        {
             return Ok(());
         }
         self.submodule_update(&["--force", "--no-fetch"], |other| {
@@ -1106,14 +1145,58 @@ impl Checkouts {
             if !is_checked_out(&dir) {
                 bail!("{} is not checked out anymore", dir.display());
             }
+            if hidden {
+                // Without an index, every file is checked out anew.
+                read(git(&dir).args(["read-tree", "--empty"]))?;
+            }
             // Its parent can record another commit than it had.
             read(git(&dir).args(["checkout", "--quiet", "--force", "--detach", &head.commit]))?;
-            // It was clean before, so whatever is left came from the run.
-            read(git(&dir).args(["clean", "--quiet", "--force", "-d"]))?;
+            // It was clean before, so whatever is left came from the run. The
+            // second --force is for a repository, such as a submodule that
+            // only the new commit has.
+            read(git(&dir).args(["clean", "--quiet", "--force", "--force", "-d"]))?;
             head.back_to_branch(&dir)?;
+        }
+        // The ones the run checked out for the first time. An outer one takes those in it along.
+        for (path, _) in nested_now()? {
+            if module.nested.iter().any(|(known, _)| *known == path) {
+                continue;
+            }
+            let parents = module.nested.iter().map(|(known, _)| known.as_path());
+            let parents = parents.chain([Path::new(&module.path)]);
+            let parent = parents
+                .filter(|parent| path.starts_with(parent))
+                .max_by_key(|parent| parent.components().count());
+            let Some(parent) = parent else { continue };
+            let args = ["submodule", "--quiet", "deinit", "--force", "--"];
+            let parent_dir = self.root.join(parent);
+            if is_checked_out(&self.root.join(&path)) {
+                read(git(&parent_dir).args(args).arg(path.strip_prefix(parent)?))?;
+            }
         }
         Ok(())
     }
+}
+
+/// Whether an index in the submodule at `root/path`, or in one inside it, marks
+/// a file assume-unchanged or skip-worktree: `git status` misses edits of it.
+fn hides_changes(root: &Path, path: &Path) -> Result<bool> {
+    let mut nested = vec![];
+    read_nested(root, path, &mut nested)?;
+    let nested = nested.iter().map(|(path, _)| path.as_path());
+    for path in std::iter::once(path).chain(nested) {
+        let mut cmd = git(&root.join(path));
+        let mut list = output(cmd.args(["ls-files", "-v", "-z"]))?;
+        let found = std::mem::take(&mut list.stdout)
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| entry.first())
+            .any(|tag| tag.is_ascii_lowercase() || *tag == b'S');
+        text(&mut cmd, list)?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the submodule in `dir` is checked out. Without a `.git` of its own,
