@@ -267,7 +267,19 @@ impl Locked {
         self.dist.as_ref().is_some_and(|dist| dist.r#type == "path")
     }
 
+    /// Whether it is a branch, by the rule Composer has.
+    fn is_branch(&self) -> bool {
+        let version = self.version.to_ascii_lowercase();
+        let version = version.split('#').next().unwrap_or_default();
+        version.starts_with("dev-") || version.ends_with("-dev")
+    }
+
+    /// When it came out. For a branch there is only what its newest commit says,
+    /// which can be long before it got there.
     fn date(&self) -> Option<Timestamp> {
+        if self.is_branch() {
+            return None;
+        }
         let date = self.published.as_ref().or(self.time.as_ref())?;
         date.parse().ok()
     }
@@ -1154,6 +1166,23 @@ mod tests {
         assert_eq!(v("1.0"), v("v1.0.0.0"));
         for branch in ["dev-main", "1.x-dev", "1.0.0-dev", ""] {
             assert_eq!(version(branch), None, "{branch}");
+        }
+    }
+
+    #[test]
+    fn a_branch_has_no_date() {
+        let locked = |version: &str| -> Locked {
+            let time = "2020-01-01T00:00:00+00:00";
+            serde_json::from_value(
+                serde_json::json!({"name": "a/b", "version": version, "time": time}),
+            )
+            .unwrap()
+        };
+        for branch in ["dev-main", "1.x-dev", "dev-Main#abc"] {
+            assert_eq!(locked(branch).date(), None, "{branch}");
+        }
+        for release in ["1.0.0", "v1.0.0-beta1"] {
+            assert!(locked(release).date().is_some(), "{release}");
         }
     }
 

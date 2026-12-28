@@ -81,6 +81,16 @@ pub(in super::super) struct Repo {
     pub off: bool,
 }
 
+/// The address `url` to show, which may be no valid one. All before the last `@` can
+/// be a part of a password.
+fn without_login(url: &str) -> String {
+    match (url.split_once("://"), url.rsplit_once('@')) {
+        (Some((scheme, _)), Some((_, rest))) => format!("{scheme}://[redacted]@{rest}"),
+        (None, Some((_, rest))) => format!("[redacted]@{rest}"),
+        (_, None) => url.to_string(),
+    }
+}
+
 impl Repo {
     pub(in super::super) fn central() -> Self {
         Self::new("central", CENTRAL)
@@ -90,7 +100,7 @@ impl Repo {
         let mut login = Login::default();
         let place = match Url::parse(&format!("{}/", url.trim_end_matches('/'))) {
             // With a property that mise cannot work out.
-            _ if url.contains('$') => Place::Unknown(url.to_string()),
+            _ if url.contains('$') => Place::Unknown(without_login(url)),
             Ok(mut url) if matches!(url.scheme(), "https" | "http") => {
                 // One in the address follows the same rules as others.
                 if !url.username().is_empty() {
@@ -107,9 +117,9 @@ impl Repo {
             }
             Ok(url) if url.scheme() == "file" => match url.to_file_path() {
                 Ok(path) => Place::Folder(path),
-                Err(()) => Place::Unknown(url.to_string()),
+                Err(()) => Place::Unknown(without_login(url.as_str())),
             },
-            _ => Place::Unknown(url.to_string()),
+            _ => Place::Unknown(without_login(url)),
         };
         Self {
             id: id.to_string(),
@@ -508,5 +518,30 @@ mod tests {
         assert!(matches!(unknown.place, Place::Unknown(_)));
         let unknown = Repo::new("a", "https://corp.example/${name}");
         assert!(matches!(unknown.place, Place::Unknown(_)));
+    }
+
+    #[test]
+    fn an_address_that_is_shown_has_no_login() {
+        for (url, shown) in [
+            (
+                "https://me:pa$s@corp.example/m2",
+                "https://[redacted]@corp.example/m2",
+            ),
+            (
+                "https://me:a/b@c@corp.example/$x",
+                "https://[redacted]@corp.example/$x",
+            ),
+            (
+                "scp://me:pass@corp.example/m2",
+                "scp://[redacted]@corp.example/m2",
+            ),
+            ("me:pass@corp.example", "[redacted]@corp.example"),
+            ("${corp}/m2", "${corp}/m2"),
+        ] {
+            let Place::Unknown(place) = Repo::new("a", url).place else {
+                panic!("{url} is known");
+            };
+            assert_eq!(place, shown);
+        }
     }
 }

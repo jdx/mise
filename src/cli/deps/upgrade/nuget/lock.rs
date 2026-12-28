@@ -187,19 +187,21 @@ pub(super) fn refresh(
     let copied = dunce::canonicalize(temp.path())?;
     copy(root, &copied)?;
     // The sources mise asked are the ones to restore from, also when Git ignores
-    // the file that names them, which can have a login.
+    // the file that names them, which can have a login. The same goes for the SDKs
+    // that a global.json names.
     let dirs = project
         .files
         .keys()
         .chain(&project.projects)
         .flat_map(|file| file.ancestors().skip(1));
     for dir in dirs.collect::<BTreeSet<_>>() {
-        let Some(file) = config::file_in(&root.join(dir)) else {
-            continue;
-        };
-        let dest = copied.join(file.strip_prefix(root)?);
-        if !dest.exists() {
-            std::fs::copy(file, dest)?;
+        let dir = root.join(dir);
+        let sdk = Some(dir.join("global.json")).filter(|file| file.is_file());
+        for file in config::file_in(&dir).into_iter().chain(sdk) {
+            let dest = copied.join(file.strip_prefix(root)?);
+            if !dest.exists() {
+                std::fs::copy(file, dest)?;
+            }
         }
     }
     for path in &project.ignored {
