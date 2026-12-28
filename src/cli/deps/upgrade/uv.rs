@@ -1319,7 +1319,7 @@ sibling = { path = "../sibling" }
              [tool.uv]\noverride-dependencies = ['api>=1', 'idna<4']\n\
              [tool.uv.workspace]\nmembers = ['packages/*']\n";
         let project = Project::read(&project(dir.path(), manifest)).unwrap();
-        assert_eq!(project.manifests.found.len(), 3);
+        assert_eq!(project.manifests.found.len(), 4);
         let lock = Lock::parse("").unwrap();
         let copy = relaxed_copy(&project, &["httpx"].into(), &lock);
         let copy: toml::Table = copy.parse().unwrap();
