@@ -2044,6 +2044,9 @@ async fn plan_group(
         (false, _) => Some(format!("Upgrade {name} tools and dependencies")),
     };
     for job in splits.values_mut() {
+        // Next to the others, a package can have a breaking update that it does
+        // not have on its own.
+        job.breaking = job.packages.is_empty() || job.packages.iter().any(|p| p.breaking);
         job.title = match single_package(&job.packages) {
             Some(package) => Some(package_title(package)),
             None => Some(format!("Update {} breaking dependencies", name)),

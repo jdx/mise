@@ -15,7 +15,7 @@ cat >index.json <<JSON
     "needs-helper": {"1.0": {"requires": ["helper>=1"]}, "2.0": {"requires": ["helper>=1.1"]}},
     "modern": {"1.0": {"python": ">=3.13"}},
     "numpy": {"1.26": {}, "2.3": {}},
-    "pair-a": {"1.0": {"requires": ["pair-b==1.0"]}, "2.0": {"requires": ["pair-b==2.0"]}},
+    "pair-a": {"1.0": {"requires": ["pair-b==1.0"]}, "1.1": {"requires": ["pair-b==1.0"]}, "2.0": {"requires": ["pair-b==2.0"]}},
     "pair-b": {"1.0": {}, "2.0": {}},
     "pytest": {"7.4.4": {}, "9.2.0": {}},
     "internal": {"99.0": {}}
@@ -176,16 +176,17 @@ git commit -qam groups
 plan="$(mise upgrade --pr --dry-run --json --group python)"
 assert_contains "jq -r '.[].branch' <<<'$plan'" "mise/upgrade-python--uv/django"
 assert_not_contains "jq -r '.[].branch' <<<'$plan'" "internal"
-# Two that only move together have no breaking update on their own, and no other
-# update goes into its place.
+# Two that only move together have no breaking update on their own. One gets the
+# update that fits, which is not called a breaking one.
 sed -i.bak 's/^dependencies = \[$/&"pair-a==1.0", "pair-b==1.0",/' pyproject.toml
 rm pyproject.toml.bak
 mise x -- uv lock
 git commit -qam pair
 plan="$(mise upgrade --pr --dry-run --json --group python 2>stderr)"
-assert_not_contains "jq -r '.[].packages[].name' <<<'$plan'" "pair-"
+assert "jq -c '[.[].packages[] | select(.name == \"pair-a\") | [.to, .breaking]]' <<<'$plan'" '[["==1.1",false]]'
+assert_not_contains "jq -r '.[].packages[] | select(.breaking) | .name' <<<'$plan'" "pair-"
 assert_contains "jq -r '.[].packages[].name' <<<'$plan'" "django"
-assert_contains "cat stderr" "leaving pair-a as it is"
+assert_contains "cat stderr" "no breaking update for pair-a"
 rm stderr
 # What a checkout would not have stops it before uv runs.
 git rm -q --cached uv.lock

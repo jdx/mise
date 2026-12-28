@@ -365,7 +365,9 @@ not a version-number rule.
 
 Bundler, Poetry and uv find releases that work together. A breaking update that only
 works next to another breaking one therefore gets no pull request with
-`"separate"`; a group with `breaking = "together"` takes both.
+`"separate"`; a group with `breaking = "together"` takes both. mise warns about it, and
+the package's own pull request has the newest release that fits without the other one,
+if there is one.
 
 Only an update that has to raise a requirement is split off. A release that the
 requirement already allows arrives with the lockfile refresh of the group, even
