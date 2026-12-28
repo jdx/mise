@@ -661,7 +661,9 @@ impl Project {
                 let dir = dir.parent().expect("a file");
                 let mut lines = project.files.get(path)?.lines.iter();
                 let what = lines.find_map(|line| match line {
-                    Line::Local(what) if local_constraint(what, dir).is_none() => Some(what),
+                    Line::Local(what) if local_constraints(what, root, dir).is_empty() => {
+                        Some(what)
+                    }
                     _ => None,
                 })?;
                 // A URL can have credentials.
@@ -1364,7 +1366,7 @@ impl Copy<'_> {
                 Line::Local(what) => {
                     debug!("leaving {what} out of the update of {}", path.display());
                     // No index is to be asked for it when another package needs it.
-                    if let Some(constraint) = local_constraint(what, dir) {
+                    for constraint in local_constraints(what, self.root, dir) {
                         self.constraints.push_str(&constraint);
                         self.constraints.push('\n');
                     }
@@ -1403,6 +1405,16 @@ impl Copy<'_> {
     }
 }
 
+/// `local_constraint` for each place `what` can be: pip takes a path from where it
+/// runs, which is most often `root`, and not from the file, which is in `dir`.
+/// Where both have the same package, it is the one for `root`.
+fn local_constraints(what: &str, root: &Path, dir: &Path) -> Vec<String> {
+    let dirs = [root, dir].into_iter();
+    let constraints = dirs.filter_map(|dir| local_constraint(what, dir));
+    let name = |constraint: &String| constraint.split(' ').next().map(str::to_string);
+    constraints.unique_by(name).collect()
+}
+
 /// A constraint that has pip look for `what`, a package that is not from an
 /// index, only where it is. pip does not go there unless another package needs
 /// it. None when nothing says what the package is called.
@@ -1434,6 +1446,9 @@ fn local_constraint(what: &str, dir: &Path) -> Option<String> {
     // A path can have extras after it.
     let path = place.split('[').next().unwrap_or(place).trim();
     let place = dir.join(path);
+    if !place.exists() {
+        return None;
+    }
     let name = egg.or_else(|| wheel(path)).or_else(|| local_name(&place))?;
     let place = dunce::canonicalize(&place).unwrap_or(place);
     let url = url::Url::from_file_path(place).ok()?;
@@ -1653,6 +1668,10 @@ mod tests {
                 ("script/setup.py", "setup(\n    name='A.b',\n)"),
                 ("cfg/setup.cfg", "[metadata]\nversion = 1\nname = c_d\n"),
                 ("poetry/pyproject.toml", "[tool.poetry]\nname = 'e'\n"),
+                ("x_y-1.0-py3-none-any.whl", ""),
+                ("x_y-1.0.tar.gz", ""),
+                ("sub/lib/pyproject.toml", "[project]\nname = 'my-lib'\n"),
+                ("sub/old/pyproject.toml", "[project]\nname = 'old'\n"),
             ],
         );
         let url = |path: &str| url::Url::from_file_path(root.join(path)).unwrap();
@@ -1672,6 +1691,7 @@ mod tests {
                 Some(format!("x-y @ {}", url("x_y-1.0.tar.gz"))),
             ),
             ("git+https://example.com/a.git", None),
+            ("./gone-1.0-py3-none-any.whl", None),
             (
                 "Tool[x] @ https://example.com/tool.whl",
                 Some("tool @ https://example.com/tool.whl".into()),
@@ -1682,6 +1702,13 @@ mod tests {
             ),
         ] {
             assert_eq!(local_constraint(what, &root), constraint, "{what}");
+        }
+        // pip runs in the project, or next to the file.
+        for (what, found) in [
+            ("./lib", vec![format!("my-lib @ {lib}")]),
+            ("./old", vec![format!("old @ {}", url("sub/old"))]),
+        ] {
+            assert_eq!(local_constraints(what, &root, &root.join("sub")), found);
         }
     }
 
@@ -1740,6 +1767,7 @@ mod tests {
         write(
             &root,
             &[
+                ("pyproject.toml", "[project]\nname = 'app'\n"),
                 ("requirements/base.txt", "a==1.0\nb>=2\n-f wheels\n-e .\n"),
                 (
                     "requirements/dev.txt",
@@ -1786,7 +1814,8 @@ mod tests {
             copy.requirements,
             format!("a>=1.0\nb>=2\n--find-links={}\nc==1.5\n", wheels.display())
         );
-        assert_eq!(copy.constraints, "a>=1.0\nd==1.0\n");
+        let app = url::Url::from_file_path(&root).unwrap();
+        assert_eq!(copy.constraints, format!("app @ {app}\na>=1.0\nd==1.0\n"));
         assert!(project.check(&["e".into()]).is_ok());
         let err = project.check(&["f".into()]).unwrap_err().to_string();
         assert!(err.contains("hashes"), "{err}");
