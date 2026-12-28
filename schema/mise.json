@@ -4018,6 +4018,11 @@
               "description": "Remove the version that `mise upgrade` replaced once `upgrade.prune_after` has passed.",
               "type": "boolean"
             },
+            "pr_forge": {
+              "description": "[experimental] Kind of server that `mise upgrade --pr` opens pull requests on, when it is a self-hosted one.",
+              "type": "string",
+              "enum": ["github", "gitlab"]
+            },
             "prune_after": {
               "default": "24h",
               "description": "Grace period before mise removes a version that `mise upgrade` replaced.",
@@ -13801,7 +13806,7 @@
         },
         "automerge": {
           "type": "boolean",
-          "description": "turn on GitHub auto-merge for the pull request of every group that does not set its own automerge",
+          "description": "turn on auto-merge for the pull request of every group that does not set its own automerge",
           "default": false
         },
         "automerge_breaking": {
@@ -13923,7 +13928,7 @@
               },
               "automerge": {
                 "type": "boolean",
-                "description": "turn on GitHub auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase; a breaking update that breaking = \"separate\" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
+                "description": "turn on auto-merge for the group's pull request, so it merges once its required checks pass, on GitHub by squash if the repository allows it, else a merge commit, else rebase, and on GitLab as the project is set up; a breaking update that breaking = \"separate\" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
               },
               "automerge_breaking": {
                 "type": "boolean",

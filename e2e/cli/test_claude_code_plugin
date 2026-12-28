@@ -25,6 +25,12 @@ PROBE = "root"
 
 [completions]
 probe = "probe completion {shell}"
+
+[shell_alias]
+probe_alias = "echo alias"
+
+[hooks]
+enter = "echo hook >&2"
 EOT
 cat >project/sub/mise.toml <<'EOT'
 [env]
@@ -51,6 +57,22 @@ for shell in "bash" "zsh -f"; do
   assert "cd project/sub && $shell -c '$probe' 2>&1" "kept sub"
   assert "cd project && $shell -c '. \"\$CLAUDE_ENV_FILE\"; probe && echo ran' 2>&1" "ran"
 done
+
+# Aliases and hooks are for a shell someone types in. The environment is kept beside the
+# file, so the next command need not work it out again.
+for shell in "bash" "zsh -f"; do
+  assert_fail "cd project && $shell -c '. \"\$CLAUDE_ENV_FILE\"; alias probe_alias' 2>/dev/null"
+  assert "cd project && $shell -c '. \"\$CLAUDE_ENV_FILE\"; echo \"\${__mise_dir-unset}\"' 2>&1" "unset"
+done
+sleep 1.5
+assert_succeed "cd project && bash -c '. \"\$CLAUDE_ENV_FILE\"'"
+assert_succeed "test -n \"\$(ls '$CLAUDE_ENV_FILE.mise')\""
+
+# A mise from before the options the hook asks for still loads the environment.
+mkdir old
+printf '#!/bin/sh\n[ "$*" = "hook-env -s bash" ] && echo "export PROBE=old"\n' >old/mise
+chmod +x old/mise
+assert "PATH='$PWD/old:$PATH' bash -c '$probe' 2>&1" "kept old"
 
 # A mise that fails does not stop the command, also in a shell that exits on errors.
 mkdir broken
