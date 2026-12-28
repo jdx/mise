@@ -575,9 +575,14 @@ so a pin whose marker does not match them stays, and so does a file that
 `pip-compile` wrote with another version of Python.
 
 Editable installs, paths, Git repositories and URLs stay as they are, and what
-they require does not limit the update. mise does not run their code.
-pip and uv may run the build code of a package from an index when it has no wheel;
-a line `--only-binary :all:` in the file prevents that.
+they require limits the update only when another package needs them. pip may then
+run their build code to read that, also for a preview. pip and uv may do the same
+for a package from an index that has no wheel; a line `--only-binary :all:` in the
+file prevents that.
+
+A constraints file that no requirements file includes is left alone, because pip
+finds versions only for something to install. When one generated file is made from
+another, such as `dev.in` with `-c requirements.txt`, mise updates them in that order.
 
 mise's built-in [update pull requests](/dev-tools/upgrade-prs.html) leave these
 files alone, because they wait for releases to age and many systems have an older
@@ -589,8 +594,9 @@ pip = ["*"]
 breaking = "separate"
 ```
 
-`--minimum-release-age` needs pip 26.0 or newer, and an index that says when a
-release was uploaded.
+`--minimum-release-age` needs an index that says when a release was uploaded. For
+files that you write yourself or that `pip-compile` wrote, it also needs pip 26.0
+or newer.
 
 ### Raise version requirements
 

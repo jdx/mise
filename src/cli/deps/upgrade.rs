@@ -62,7 +62,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// subdirectories. Add --bump to raise provider and module constraints in *.tf
 /// files. Neither Terraform nor OpenTofu is run.
 /// Select pip explicitly to update the versions pinned in requirements files.
-/// pip finds the releases, and pip-compile or uv write their own files again.
+/// pip finds the releases for files that you write yourself. pip-compile or uv
+/// write theirs again, and uv does so without pip.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -134,6 +135,11 @@ pub(super) struct DepsUpgrade {
     /// `[upgrade_prs]` groups do, rather than pin it to a commit or digest.
     #[usage(skip)]
     keep_tags: bool,
+
+    /// Leave a file alone when updating it takes a breaking release of a package
+    /// that the plan does not list, as a group that separates those does.
+    #[usage(skip)]
+    without_breaking: bool,
 
     /// Exempt a crate, npm package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]

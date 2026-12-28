@@ -633,6 +633,7 @@ fn options(req: &Request) -> DepsUpgrade {
         exclude_package: req.exclude_packages.clone(),
         allowed_version: vec![],
         keep_tags: req.keep_tags,
+        without_breaking: req.breaking == Some(false),
         age_exclude: req.age_exclude.clone(),
         json: false,
         dry_run: req.dry_run,

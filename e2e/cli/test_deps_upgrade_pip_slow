@@ -13,6 +13,7 @@ cat >index.json <<JSON
     "packaging": {"23.0": {}, "26.4": {}, "27.0": {"time": "$YOUNG"}},
     "helper": {"1.0": {}, "1.5": {}, "2.0": {}},
     "needs-helper": {"1.0": {"requires": ["helper>=1"]}, "2.0": {"requires": ["helper>=1.5"]}},
+    "wants-helper": {"1.0": {"requires": ["helper>=1"]}, "1.1": {"requires": ["helper>=2"]}},
     "numpy": {"1.26": {}, "2.3": {}},
     "pytest": {"7.4.4": {}, "9.2.0": {}},
     "internal": {"1.0": {}, "2.0": {}}
@@ -112,11 +113,20 @@ assert_contains "mise deps upgrade pip --dry-run 2>&1" "not updating requirement
 assert_fail_contains "mise deps upgrade pip --package pytest" "hashes"
 rm requirements/hashed.txt
 
+# pip installs helper for another package, but not for its own pin. Nothing
+# installs what only a constraint has.
+mkdir ../small
+cd ../small || exit 1
+export PIP_INDEX_URL="$AUTH" UV_DEFAULT_INDEX="$AUTH"
+printf 'needs-helper==1.0\nhelper==1.0 ; python_version < "3"\n' >requirements.txt
+echo "numpy==1.26" >constraints.txt
+assert "mise deps upgrade pip --dry-run --json | jq -r '.[].name'" "needs-helper"
+assert_fail_contains "mise deps upgrade pip --package numpy" "no requirements file includes it"
+
 # The tool that wrote a file writes it again, and names the same command in it.
 mkdir ../compiled
 cd ../compiled || exit 1
 mise use uv@0.14.0
-export PIP_INDEX_URL="$AUTH" UV_DEFAULT_INDEX="$AUTH"
 printf 'needs-helper\nhelper<2\n' >requirements.in
 printf 'needs-helper==1.0\nhelper==1.0\n' >requirements.txt
 cp requirements.txt uv-requirements.txt
@@ -164,3 +174,39 @@ minimum_release_age = "7d"
 TOML
 git -c user.name=t -c user.email=t@example.com commit -qam group
 assert_contains "mise upgrade --pr --dry-run --json --group python | jq -r '.[].branch'" "mise/upgrade-python--pip/needs-helper"
+
+# One file made from another gets the versions that this update gives the other.
+mkdir ../layers
+cd ../layers || exit 1
+mise use uv@0.14.0
+echo "needs-helper" >requirements.in
+printf 'needs-helper==1.0\nhelper==1.0\n' >requirements.txt
+printf -- '-c requirements.txt\nhelper\n' >dev.in
+echo "helper==1.0" >dev-requirements.txt
+pip-compile -q --no-emit-index-url requirements.in
+mise x -- uv pip compile -q dev.in -o dev-requirements.txt
+assert_contains "cat dev-requirements.txt" "helper==1.0"
+mise deps upgrade pip
+assert_contains "cat requirements.txt" "helper==2.0"
+assert_contains "cat dev-requirements.txt" "helper==2.0"
+assert_not_contains "cat dev-requirements.txt" "/project"
+
+# A breaking update that comes along with another one is not in its group.
+mkdir ../along
+cd ../along || exit 1
+mise use uv@0.14.0
+echo "wants-helper" >requirements.in
+printf 'wants-helper==1.0\nhelper==1.0\n' >requirements.txt
+mise x -- uv pip compile -q requirements.in -o requirements.txt
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.python]
+pip = ["wants-helper"]
+breaking = "separate"
+minimum_release_age = "0s"
+TOML
+git init -q
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+assert_contains "mise upgrade --pr --dry-run --group python 2>&1" "its update has a breaking one of helper"
+sed -i.bak 's/"separate"/"together"/' mise.toml
+assert_contains "mise upgrade --pr --dry-run --group python 2>&1" "wants-helper"

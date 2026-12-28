@@ -66,7 +66,7 @@ impl Planner for Pip {
                 "--age-exclude does not support pip, which has one release age for every package"
             );
         }
-        let project = Project::read(root, &opts.exclude_path)?;
+        let mut project = Project::read(root, &opts.exclude_path)?;
         let limits = Limits::new(self.name(), &opts.exclude_package, &Default::default())?;
         let selected: Vec<_> = opts.package.iter().map(|name| normalize(name)).collect();
         project.check(&selected)?;
@@ -76,6 +76,7 @@ impl Planner for Pip {
             selected,
             limits,
             cutoff: cutoff(opts)?,
+            without_breaking: opts.without_breaking,
             env,
             remove,
         };
@@ -264,7 +265,7 @@ fn origin(text: &str) -> Option<Origin> {
 }
 
 /// The command that wrote a file, in the terms of the tool.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Compile {
     /// As the file has it.
     command: String,
@@ -437,6 +438,38 @@ impl Compile {
             inputs,
         })
     }
+
+    /// The files of the project at `root` that decide what it writes.
+    fn reads(&self, root: &Path) -> BTreeSet<PathBuf> {
+        let named = self.options.iter().filter_map(|option| {
+            let (name, value) = option.split_once('=')?;
+            matches!(name, "--constraint" | "--override").then_some(value)
+        });
+        let named = self.inputs.iter().map(String::as_str).chain(named);
+        let mut paths = named.map(|file| self.dir.join(file)).collect_vec();
+        let mut reads = BTreeSet::new();
+        while let Some(path) = paths.pop() {
+            let Ok(path) = dunce::canonicalize(root.join(path)) else {
+                continue;
+            };
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            if !reads.insert(relative.to_owned()) || path.extension().is_some_and(|e| e == "toml") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let dir = path.parent().expect("a file");
+            let lines = File::parse(text).lines.into_iter();
+            paths.extend(lines.filter_map(|line| match line {
+                Line::Include { file, .. } => Some(dir.join(file)),
+                _ => None,
+            }));
+        }
+        reads
+    }
 }
 
 /// What to plan, and what to plan it with.
@@ -445,6 +478,8 @@ struct Run<'a> {
     selected: Vec<String>,
     limits: Limits,
     cutoff: Option<Timestamp>,
+    /// See `DepsUpgrade::without_breaking`.
+    without_breaking: bool,
     env: BTreeMap<String, String>,
     remove: BTreeSet<String>,
 }
@@ -455,7 +490,7 @@ impl Run<'_> {
             && !self.limits.excludes(name)
     }
 
-    /// The output of `program` in `dir`, relative to the project.
+    /// The output of `program` in `dir`, which can be relative to the project.
     fn output(
         &self,
         program: &str,
@@ -497,6 +532,8 @@ struct Project {
     compiled: BTreeMap<PathBuf, Compile>,
     /// The ones to leave as they are, with why.
     left: BTreeMap<PathBuf, String>,
+    /// The files that the plan changes, by now.
+    changed: BTreeSet<PathBuf>,
 }
 
 impl Project {
@@ -507,6 +544,7 @@ impl Project {
             includes: BTreeMap::new(),
             compiled: BTreeMap::new(),
             left: BTreeMap::new(),
+            changed: BTreeSet::new(),
         };
         // The ones to leave alone can still name the index for one they include.
         let mut paths = included(root, &[])?;
@@ -610,6 +648,13 @@ impl Project {
                 }
             }
         }
+        // pip installs nothing for constraints alone.
+        let mut alone = project.sets();
+        alone.retain(|set| set.iter().all(|path| is_constraints(path)));
+        for path in alone.into_iter().flatten() {
+            let why = "no requirements file includes it, so pip has nothing to find versions for";
+            project.left.entry(path).or_insert(why.into());
+        }
         Ok(project)
     }
 
@@ -662,7 +707,7 @@ impl Project {
         Ok(())
     }
 
-    fn plan(&self, run: &Run) -> Result<Plan> {
+    fn plan(&mut self, run: &Run) -> Result<Plan> {
         for (path, why) in &self.left {
             let has_pins = |file: &File| !file.pins().is_empty();
             if self.files.get(path).is_none_or(has_pins) {
@@ -670,12 +715,51 @@ impl Project {
             }
         }
         let mut plan = Plan::default();
-        for set in self.sets() {
-            self.plan_set(&set, run, &mut plan)?;
+        // What another file is made from, or installed with, goes first.
+        let mut sets = self.sets();
+        let compiled = std::mem::take(&mut self.compiled).into_iter();
+        let mut compiled = compiled
+            .map(|(path, compile)| {
+                let reads = compile.reads(run.root);
+                (path, compile, reads)
+            })
+            .collect_vec();
+        // Which files come from a command stays known.
+        self.compiled = compiled
+            .iter()
+            .map(|(p, c, _)| (p.clone(), c.clone()))
+            .collect();
+        let mut inputs = BTreeSet::new();
+        while !sets.is_empty() || !compiled.is_empty() {
+            let waits = |path: &PathBuf| compiled.iter().any(|(other, ..)| other == path);
+            let ready = compiled.iter().position(|(path, _, reads)| {
+                let mut reads = reads.iter().filter(|read| *read != path);
+                !reads.any(|read| {
+                    let is_in = |set: &BTreeSet<PathBuf>| set.contains(read);
+                    waits(read) || self.is_edited(read) && sets.iter().any(is_in)
+                })
+            });
+            let set = sets.iter().position(|set| !set.iter().any(waits));
+            let count = plan.changes.len();
+            // Without either, some are made from each other.
+            let reads = if ready.is_some() || set.is_none() && !compiled.is_empty() {
+                let (path, compile, reads) = compiled.remove(ready.unwrap_or_default());
+                self.compile(&path, &compile, &reads, run, &mut plan)
+                    .wrap_err_with(|| format!("updating {}", path.display()))?;
+                reads
+            } else {
+                let set = sets.remove(set.unwrap_or_default());
+                self.plan_set(&set, run, &mut plan)?;
+                set
+            };
+            if plan.changes.len() > count {
+                inputs.extend(reads);
+            }
         }
-        for (path, compile) in &self.compiled {
-            self.compile(path, compile, run, &mut plan)
-                .wrap_err_with(|| format!("updating {}", path.display()))?;
+        // The versions are only right while these stay as they are.
+        for path in inputs.difference(&self.changed) {
+            let text = std::fs::read_to_string(run.root.join(path))?;
+            plan.edit(run.root, path, text.clone(), text);
         }
         plan.changes
             .sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
@@ -697,7 +781,7 @@ impl Project {
         sets
     }
 
-    fn plan_set(&self, set: &BTreeSet<PathBuf>, run: &Run, plan: &mut Plan) -> Result<()> {
+    fn plan_set(&mut self, set: &BTreeSet<PathBuf>, run: &Run, plan: &mut Plan) -> Result<()> {
         let mut manifests = Manifests::default();
         for path in set.iter().filter(|path| self.is_edited(path)) {
             let file = &self.files[path];
@@ -743,7 +827,14 @@ impl Project {
         if raised.is_empty() {
             return Ok(());
         }
-        let versions = self.resolve_set(set, &raised, run)?;
+        let mut versions = self.resolve_set(set, &raised, run)?;
+        // pip can install a package for another one where the marker of its pin
+        // leaves it out.
+        for found in manifests.found.iter().filter(|found| found.has_marker) {
+            if versions.get(&found.name).is_some_and(|(_, asked)| !asked) {
+                versions.remove(&found.name);
+            }
+        }
         for name in raised.iter().filter(|name| !versions.contains_key(**name)) {
             info!("leaving {name} as it is: pip does not install it here");
         }
@@ -752,7 +843,13 @@ impl Project {
             let pinned = found.map(|found| found.clauses[0].version.as_str());
             pinned.collect()
         };
-        let newest = |name: &str| versions.get(name).map(String::as_str).into_iter().collect();
+        let newest = |name: &str| {
+            versions
+                .get(name)
+                .map(|(v, _)| v.as_str())
+                .into_iter()
+                .collect()
+        };
         let bumped = manifests.raise(run.root, &raised, current, newest)?;
         plan.changes
             .extend(bumped.changes.iter().map(|change| Change {
@@ -767,6 +864,7 @@ impl Project {
             }));
         for (path, (before, after)) in bumped.into_files() {
             let path = path.strip_prefix(run.root)?.to_owned();
+            self.change(&path, after.clone());
             plan.edit(run.root, &path, before, after);
         }
         Ok(())
@@ -774,14 +872,16 @@ impl Project {
 
     /// The version pip picks for each package that the files in `set` install,
     /// when the pins of `raised` are lower bounds. Each file that no other one
-    /// includes is installed by itself, also one that mise does not edit. When two of them get a different version
-    /// from a pin they share, both have to do with the older one.
+    /// includes is installed by itself, also one that mise does not edit. When two
+    /// of them get a different version from a pin they share, both have to do with
+    /// the older one. Each is with whether a requirement asks for the package,
+    /// rather than only another package.
     fn resolve_set(
         &self,
         set: &BTreeSet<PathBuf>,
         raised: &BTreeSet<&str>,
         run: &Run,
-    ) -> Result<BTreeMap<String, String>> {
+    ) -> Result<BTreeMap<String, (String, bool)>> {
         let included: BTreeSet<_> = set.iter().flat_map(|path| self.reads(path)).collect();
         let mut tops = set.iter().filter(|path| !included.contains(*path));
         let mut tops = tops.by_ref().collect_vec();
@@ -792,10 +892,12 @@ impl Project {
         let mut fixed = BTreeMap::new();
         loop {
             let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut requested = BTreeSet::new();
             for top in &tops {
                 let installed = self.resolve(top, raised, &fixed, run)?;
-                for (name, version) in installed {
+                for (name, (version, asked)) in installed {
                     if raised.contains(name.as_str()) {
+                        requested.extend(asked.then(|| name.clone()));
                         versions.entry(name).or_default().insert(version);
                     }
                 }
@@ -808,7 +910,8 @@ impl Project {
             let several = several.collect_vec();
             if several.is_empty() {
                 let one = |(name, versions): (String, BTreeSet<String>)| {
-                    Some((name, versions.into_iter().next()?))
+                    let asked = requested.contains(&name);
+                    Some((name, (versions.into_iter().next()?, asked)))
                 };
                 return Ok(versions.into_iter().filter_map(one).collect());
             }
@@ -822,14 +925,15 @@ impl Project {
         }
     }
 
-    /// What pip would install from the file at `top`, by name.
+    /// What pip would install from the file at `top`, by name, with whether a
+    /// requirement asks for it.
     fn resolve(
         &self,
         top: &Path,
         raised: &BTreeSet<&str>,
         fixed: &BTreeMap<String, String>,
         run: &Run,
-    ) -> Result<BTreeMap<String, String>> {
+    ) -> Result<BTreeMap<String, (String, bool)>> {
         #[derive(Deserialize)]
         struct Report {
             install: Vec<Install>,
@@ -837,6 +941,8 @@ impl Project {
         #[derive(Deserialize)]
         struct Install {
             metadata: Metadata,
+            #[serde(default)]
+            requested: bool,
         }
         #[derive(Deserialize)]
         struct Metadata {
@@ -893,14 +999,29 @@ impl Project {
         }
         let report: Report =
             serde_json::from_slice(&output.stdout).wrap_err("reading what pip would install")?;
-        let packages = report.install.into_iter().map(|install| install.metadata);
-        Ok(packages
-            .map(|package| (normalize(&package.name), package.version))
-            .collect())
+        let packages = report.install.into_iter().map(|install| {
+            let Metadata { name, version } = install.metadata;
+            (normalize(&name), (version, install.requested))
+        });
+        Ok(packages.collect())
     }
 
-    /// Plans what the command that wrote the file at `path` writes now.
-    fn compile(&self, path: &Path, compile: &Compile, run: &Run, plan: &mut Plan) -> Result<()> {
+    /// Has the plan go on from `text` for the file at `path`.
+    fn change(&mut self, path: &Path, text: String) {
+        self.files.insert(path.to_owned(), File::parse(text));
+        self.changed.insert(path.to_owned());
+    }
+
+    /// Plans what the command that wrote the file at `path`, from the ones in
+    /// `reads`, writes now.
+    fn compile(
+        &mut self,
+        path: &Path,
+        compile: &Compile,
+        reads: &BTreeSet<PathBuf>,
+        run: &Run,
+        plan: &mut Plan,
+    ) -> Result<()> {
         let file = &self.files[path];
         let old = file.pins();
         let names = old.keys().filter(|name| run.takes(name));
@@ -938,24 +1059,64 @@ impl Project {
             Tool::PipCompile => ("pip-compile", "CUSTOM_COMPILE_COMMAND"),
         };
         let env = [(variable, compile.command.as_str())];
-        let output = run.output(program, &compile.dir, &args, &env)?;
+        let changed = reads.intersection(&self.changed).collect_vec();
+        let mirror = temp.path().join("project");
+        let dir = if changed.is_empty() {
+            compile.dir.clone()
+        } else {
+            let texts = changed
+                .iter()
+                .map(|path| (path.as_path(), &self.files[*path].text));
+            if let Err(err) = mirrored(run.root, &mirror, texts.collect()) {
+                info!(
+                    "not updating {}: it is made from {}, which this update changes, and mise could not show it that: {err:#}",
+                    path.display(),
+                    changed.iter().map(|path| path.display()).join(" and ")
+                );
+                return Ok(());
+            }
+            mirror.join(&compile.dir)
+        };
+        let output = run.output(program, &dir, &args, &env)?;
+        // The versions depend on the Python that pip-compile runs on.
+        let other_python = |text: &str| {
+            let (Some(before), Some(after)) = (written_by(&file.text), written_by(text)) else {
+                return false;
+            };
+            if before != after {
+                info!(
+                    "not updating {}: it was written with another Python, `{before}` and not `{after}`",
+                    path.display()
+                );
+            }
+            before != after
+        };
         if !output.status.success() {
+            // Another Python can be why, and it says its version in any file.
+            if compile.tool == Tool::PipCompile {
+                let empty = temp.path().join("empty.in");
+                std::fs::write(&empty, "")?;
+                let written = temp.path().join("empty.txt");
+                let args = [
+                    "--quiet".to_string(),
+                    format!("--output-file={}", written.display()),
+                    empty.to_string_lossy().into_owned(),
+                ];
+                run.output(program, temp.path(), &args, &[])?;
+                if std::fs::read_to_string(&written).is_ok_and(|text| other_python(&text)) {
+                    return Ok(());
+                }
+            }
             return Err(failure(program, &output));
         }
         let text = std::fs::read_to_string(&copy)?;
-        // The versions depend on the Python that pip-compile runs on.
-        let python = |text: &str| {
-            let line = text.lines().find(|line| line.contains("autogenerated by"));
-            line.map(str::to_string)
-        };
-        if let (Some(before), Some(after)) = (python(&file.text), python(&text))
-            && before != after
-        {
+        if other_python(&text) {
+            return Ok(());
+        }
+        if text.contains(&*temp.path().to_string_lossy()) {
             info!(
-                "not updating {}: it was written with another Python, `{}` and not `{}`",
-                path.display(),
-                before.trim_start_matches(['#', ' ']),
-                after.trim_start_matches(['#', ' '])
+                "not updating {}: it has the place of a file that this update changes",
+                path.display()
             );
             return Ok(());
         }
@@ -964,7 +1125,8 @@ impl Project {
             false => text,
         };
         let new = File::parse(text);
-        let count = plan.changes.len();
+        let mut changes = vec![];
+        let mut others = vec![];
         for (name, versions) in new.pins() {
             let Some(before) = old.get(&name).filter(|before| **before != versions) else {
                 continue;
@@ -973,19 +1135,20 @@ impl Project {
             if run.limits.excludes(&name) {
                 bail!("{}", excluded_moved(&name, &to));
             }
-            if !run.takes(&name) {
-                info!(
-                    "{}: {name} moves to {to} with the packages that need it",
-                    path.display()
-                );
-                continue;
-            }
             let target = |versions: &[String]| python::target(versions.iter().map(String::as_str));
             let breaking = match (target(before), target(&versions)) {
                 (Some(before), Some(after)) => clauses::is_breaking(&before.text, &after),
                 _ => true,
             };
-            plan.changes.push(Change {
+            if !run.takes(&name) {
+                info!(
+                    "{}: {name} moves to {to} with the packages that need it",
+                    path.display()
+                );
+                others.extend(breaking.then_some(name));
+                continue;
+            }
+            changes.push(Change {
                 path: path.to_owned(),
                 name,
                 from: format!("=={}", before.iter().join(", ==")),
@@ -996,12 +1159,55 @@ impl Project {
                 release: None,
             });
         }
+        // A breaking update that nobody would see does not go along with others.
+        if run.without_breaking && !others.is_empty() && !changes.iter().any(|c| c.breaking) {
+            info!(
+                "not updating {}: its update has a breaking one of {}",
+                path.display(),
+                others.join(" and ")
+            );
+            return Ok(());
+        }
         // Another version of the tool can lay the same versions out anew.
-        if plan.changes.len() > count {
-            plan.edit(run.root, path, file.text.clone(), new.text);
+        if !changes.is_empty() {
+            plan.changes.extend(changes);
+            plan.edit(run.root, path, file.text.clone(), new.text.clone());
+            self.change(path, new.text);
         }
         Ok(())
     }
+}
+
+/// The comment in which pip-compile says which Python it ran on.
+fn written_by(text: &str) -> Option<&str> {
+    let line = text.lines().find(|line| line.contains("autogenerated by"));
+    line.map(|line| line.trim_start_matches(['#', ' ']))
+}
+
+/// Makes `mirror` look like the project at `root` where the files in `changed`
+/// have those contents. Everything else in it leads to the project.
+fn mirrored(root: &Path, mirror: &Path, changed: BTreeMap<&Path, &String>) -> Result<()> {
+    // uv would no longer find these from there.
+    let above = root.ancestors().skip(1);
+    let mut above = above.flat_map(|dir| [dir.join("uv.toml"), dir.join("pyproject.toml")]);
+    if let Some(settings) = above.find(|path| path.is_file()) {
+        bail!("{} can have settings for it", settings.display());
+    }
+    let dirs = changed.keys().flat_map(|path| path.ancestors().skip(1));
+    let dirs: BTreeSet<_> = dirs.collect();
+    for dir in &dirs {
+        std::fs::create_dir_all(mirror.join(dir))?;
+        for entry in std::fs::read_dir(root.join(dir))? {
+            let path = dir.join(entry?.file_name());
+            if !dirs.contains(path.as_path()) && !changed.contains_key(path.as_path()) {
+                crate::file::make_symlink(&root.join(&path), &mirror.join(&path))?;
+            }
+        }
+    }
+    for (path, text) in changed {
+        std::fs::write(mirror.join(path), text)?;
+    }
+    Ok(())
 }
 
 /// Whether the file at `path` only says which versions others may have.
