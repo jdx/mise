@@ -66,6 +66,8 @@ struct File<T> {
 struct Project {
     configs: BTreeMap<PathBuf, File<Config>>,
     locks: BTreeMap<PathBuf, File<Vec<Locked>>>,
+    /// The directories with `*.tf.json` files, which are not read.
+    unread: BTreeSet<PathBuf>,
     /// The registry an address without a host means.
     default_host: &'static str,
 }
@@ -75,6 +77,7 @@ impl Project {
         let mut project = Self {
             configs: BTreeMap::new(),
             locks: BTreeMap::new(),
+            unread: BTreeSet::new(),
             default_host: REGISTRIES[0],
         };
         let mut opentofu = false;
@@ -92,6 +95,11 @@ impl Project {
             let extension = path.extension().and_then(|extension| extension.to_str());
             opentofu |= extension == Some("tofu") || name == Some(".opentofu-version");
             let is_lock = name == Some(LOCK);
+            let json = |name: &str| name.ends_with(".tf.json") || name.ends_with(".tofu.json");
+            if name.is_some_and(json) {
+                let dir = path.parent().unwrap_or(Path::new(""));
+                project.unread.insert(dir.to_owned());
+            }
             if !is_lock && !matches!(extension, Some("tf" | "tofu")) {
                 continue;
             }
@@ -131,23 +139,33 @@ impl Project {
 
     /// The constraints on providers that the module in `dir` and the local
     /// modules it calls have, with the file each is in. The lock file in `dir`
-    /// is for all of them.
-    fn constraints(&self, dir: &Path) -> Vec<(&Path, &Constraint)> {
+    /// is for all of them. Also whether that is every constraint there is,
+    /// which it is not when one of them calls a module that is elsewhere.
+    fn constraints(&self, dir: &Path) -> (Vec<(&Path, &Constraint)>, bool) {
         let (mut found, mut seen) = (vec![], BTreeSet::new());
+        let mut complete = true;
         let mut left = vec![dir.to_owned()];
         while let Some(dir) = left.pop() {
             if !seen.insert(dir.clone()) {
                 continue;
             }
             let here = self.configs.iter();
-            for (path, file) in here.filter(|(path, _)| path.parent() == Some(&dir)) {
+            let here = here.filter(|(path, _)| path.parent() == Some(&dir));
+            let here = here.collect_vec();
+            complete &= !here.is_empty() && !self.unread.contains(&dir);
+            for (path, file) in here {
                 let providers = file.says.providers.iter();
                 found.extend(providers.map(|constraint| (path.as_path(), constraint)));
-                let calls = file.says.calls.iter();
-                left.extend(calls.filter_map(|call| config::below(&dir, call)));
+                complete &= !file.says.calls_elsewhere;
+                for call in &file.says.calls {
+                    match config::below(&dir, call) {
+                        Some(dir) => left.push(dir),
+                        None => complete = false,
+                    }
+                }
             }
         }
-        found
+        (found, complete)
     }
 }
 
@@ -304,7 +322,7 @@ impl Updates<'_> {
         let locks = locks
             .map(|(path, locked)| {
                 let dir = path.parent().unwrap_or(Path::new(""));
-                let known = project.constraints(dir);
+                let (known, complete) = project.constraints(dir);
                 let known = known.into_iter().filter(|(_, c)| is_it(&c.address));
                 let known = known.collect_vec();
                 let here = known
@@ -316,7 +334,14 @@ impl Updates<'_> {
                         .wrap_err_with(|| format!("reading {}", path.display()))?,
                     None => vec![],
                 };
-                Ok((path, locked, known, constraint::without(&all, &here)))
+                // Without a module that is elsewhere, they are what the files
+                // here said before someone changed them.
+                let mut elsewhere = constraint::without(&all, &here);
+                let stale = complete && !elsewhere.is_empty();
+                if stale {
+                    elsewhere.clear();
+                }
+                Ok((path, locked, known, elsewhere, stale))
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -324,7 +349,7 @@ impl Updates<'_> {
         if self.opts.bump
             && let Some((_, first)) = asked.first()
         {
-            let elsewhere = locks.iter().flat_map(|(.., elsewhere)| elsewhere);
+            let elsewhere = locks.iter().flat_map(|(.., elsewhere, _)| elsewhere);
             let elsewhere: Vec<Part> = elsewhere.cloned().collect();
             let all = asked.iter().map(|(path, c)| parts(path, c, &raised));
             let all = all.collect::<Result<Vec<_>>>()?;
@@ -363,7 +388,7 @@ impl Updates<'_> {
             }
         }
 
-        for (path, locked, known, elsewhere) in locks {
+        for (path, locked, known, elsewhere, stale) in locks {
             let mut wanted = elsewhere;
             for (path, constraint) in known {
                 wanted.extend(parts(path, constraint, &raised)?);
@@ -400,7 +425,7 @@ impl Updates<'_> {
                     .registry
                     .hashes(&search.package, &locked.version, &version, &locked.hashes)
                     .await?;
-                let constraints = (!raised.is_empty()).then(|| constraint::normal(&wanted));
+                let constraints = (stale || !raised.is_empty()).then(|| constraint::normal(&wanted));
                 let edits = locked.edits(&version, constraints, &hashes);
                 self.edits.entry(path.clone()).or_default().extend(edits);
             }

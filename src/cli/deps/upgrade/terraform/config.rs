@@ -110,6 +110,8 @@ pub(super) struct Config {
     pub modules: Vec<Constraint>,
     /// The directories of the local modules it calls, as it writes them.
     pub calls: Vec<String>,
+    /// Whether it calls a module that is not a local one.
+    pub calls_elsewhere: bool,
 }
 
 fn parse(text: &str) -> Result<Body> {
@@ -157,11 +159,15 @@ impl Config {
                 Literal::new(text, &attribute.value)
             };
             let Some(source) = string("source") else {
+                config.calls_elsewhere = true;
                 continue;
             };
             if source.text.starts_with("./") || source.text.starts_with("../") {
                 config.calls.push(source.text);
-            } else if let (Some(address), Some(literal)) =
+                continue;
+            }
+            config.calls_elsewhere = true;
+            if let (Some(address), Some(literal)) =
                 (Address::module(&source.text), string("version"))
             {
                 config.modules.push(Constraint { address, literal });

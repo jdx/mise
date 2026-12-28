@@ -187,8 +187,8 @@ assert "mise deps upgrade terraform --minimum-release-age 7d --age-exclude hashi
 # --bump raises every constraint in the way, and nothing else in the files.
 reset
 assert "mise deps upgrade terraform --bump --dry-run --json | jq -r '.[] | \"\\(.path) \\(.name) \\(.from) -> \\(.to) \\(.breaking)\"'" "deploy/.terraform.lock.hcl hashicorp/azurerm 5.1.0 -> 6.1.0 true
-deploy/main.tf hashicorp/azurerm ~> 5.0 -> ~> 6.1 true
 deploy/main.tf acme/vpc/aws ~> 5.0 -> ~> 6.2 true
+deploy/main.tf hashicorp/azurerm ~> 5.0 -> ~> 6.1 true
 modules/net/versions.tf hashicorp/azurerm >= 5.0, < 6.0 -> >= 5.0, < 7.0 true"
 assert_succeed "mise deps upgrade terraform --bump --package hashicorp/azurerm"
 new=(6.1.0 ">= 5.0.0, ~> 6.1, < 7.0.0" "$(h1 hashicorp/azurerm 6.1.0 darwin_arm64)" "$(zh hashicorp/azurerm 6.1.0 darwin_arm64)")
@@ -207,6 +207,12 @@ reset
 sed -i.bak 's/constraints = "/constraints = "< 5.3.0, /' deploy/.terraform.lock.hcl
 rm deploy/*.bak
 assert "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
+
+# When every module is in the project, it is what a file said earlier.
+sed -i.bak '/^module "vpc"/,/^}/d' deploy/main.tf
+rm deploy/*.bak
+assert "mise deps upgrade terraform --minimum-release-age 7d" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
+assert_contains "cat deploy/.terraform.lock.hcl" 'constraints = "~> 5.0, >= 5.0.0, < 6.0.0"'
 
 # A lock from OpenTofu has the hashes of its registry, which it serves.
 reset
