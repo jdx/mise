@@ -579,14 +579,18 @@ they require limits the update only when another package needs them. pip may the
 run their build code to read that, also for a preview. For a file that
 `pip-compile` or uv wrote, they do so whenever its input names such a package, or
 is a `pyproject.toml` with dynamic dependencies. All of them may also run the build
-code of a package from an index that has no wheel; a line `--only-binary :all:` in
-the file prevents that.
+code of a package from an index that has no wheel. A line `--only-binary :all:` in the
+file prevents that. For a file that a tool wrote, the option has to be in the input
+or in the command that the file names.
 
-A constraints file that no requirements file includes is left alone, because pip
-finds versions only for something to install. When one generated file is made from
-another, such as `dev.in` with `-c requirements.txt`, mise updates them in that order.
-In a group with `breaking = "separate"`, a generated file stays as it is when its
-update would also take a breaking release of a package that the group does not list.
+A constraints file that you write yourself is left alone when no requirements file
+includes it, because pip finds versions only for something to install. When one
+generated file is made from another, such as `dev.in` with `-c requirements.txt`, mise
+updates them in that order.
+In a group with `breaking = "separate"`, the ordinary pull request leaves a generated
+file as it is when its update would also take a breaking release of a package that the
+group does not list. When a listed package has a breaking update in the file too, the
+separate pull request has both.
 
 mise's built-in [update pull requests](/dev-tools/upgrade-prs.html) leave these
 files alone, because they wait for releases to age and many systems have an older
