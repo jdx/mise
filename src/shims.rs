@@ -2697,8 +2697,12 @@ fn lazy_bins_in_toml(config: &toml::Table, aliases: &AliasMap) -> Option<BTreeSe
         return Some(bins);
     };
     for (tool, value) in tools.as_table()? {
-        // An alias can make its tool lazy too.
-        let alias = aliases.get(tool).and_then(|alias| alias.backend.as_deref());
+        let ba = BackendArg::from(tool.as_str());
+        // An alias can make its tool lazy too. It goes by the short name: `nodejs` and
+        // `node[exclude_bins=x]` are both `node`.
+        let alias = aliases
+            .get(&ba.short)
+            .and_then(|alias| alias.backend.as_deref());
         if has_inline_lazy_option(tool) || alias.is_some_and(has_inline_lazy_option) {
             return None;
         }
@@ -2713,7 +2717,6 @@ fn lazy_bins_in_toml(config: &toml::Table, aliases: &AliasMap) -> Option<BTreeSe
                     options.insert_option(key.to_string(), value.clone()).ok()?;
                 }
             }
-            let ba = BackendArg::from(tool.as_str());
             let on_this_os = ba.is_os_supported()
                 && options.os.as_ref().is_none_or(|os| {
                     os.iter()
@@ -2892,7 +2895,8 @@ async fn get_desired_shims(
         }
         match request.lazy_bins() {
             Ok(Some(bins)) => {
-                shims.extend(configured.excluded.lazy_shims(request, &bins, mise_bin));
+                let names = configured.excluded.lazy_shims(request, &bins, mise_bin);
+                shims.extend(names.into_iter().filter(|name| can_name_a_file(name)));
             }
             Ok(None) => {}
             Err(err) => debug!("skipping lazy shim declaration: {err:#}"),
@@ -2997,6 +3001,15 @@ fn platform_shim_names(mise_bin: &Path, bin: &str) -> Vec<String> {
     } else {
         shim_file_names(mise_bin, bin)
     }
+}
+
+/// Whether a file can have this name. One that cannot would fail the write of every shim.
+fn can_name_a_file(name: &str) -> bool {
+    let reserved = |c: char| c.is_control() || r#"<>:"|?*"#.contains(c);
+    name.len() <= 255
+        && !name.contains('\0')
+        && Path::new(name).file_name() == Some(name.as_ref())
+        && !(cfg!(windows) && name.contains(reserved))
 }
 
 /// The name [`shim_file_names`] gave a shim file for. Unlike [`shim_name_key`] it drops one
@@ -3863,6 +3876,17 @@ mod tests {
     }
 
     #[test]
+    fn names_no_file_can_have_are_told_apart() {
+        for name in ["a", "tool.part", ".hidden", "a b", "..a"] {
+            assert!(can_name_a_file(name), "{name}");
+        }
+        for name in ["", ".", "..", "a/b", "a\0b", &"a".repeat(256)] {
+            assert!(!can_name_a_file(name), "{name:?}");
+        }
+        assert_eq!(can_name_a_file("a:b"), !cfg!(windows));
+    }
+
+    #[test]
     fn written_lazy_bins_go_by_content_except_for_tool_versions() {
         let global = AliasMap::new();
         let dir = tempfile::tempdir().unwrap();
@@ -3884,6 +3908,12 @@ mod tests {
         assert_eq!(bins("mise.toml", &limited), Some(BTreeSet::new()));
         let lazy_alias = "[tools]\na = '1'\n[tool_alias]\na = 'asdf:a[lazy=true]'\n";
         assert_eq!(bins("mise.toml", lazy_alias), None);
+        // Whatever way the tool's name is written.
+        for (tool, short) in [("'a[exclude_bins=b]'", "a"), ("nodejs", "node")] {
+            let text =
+                format!("[tools]\n{tool} = '1'\n[tool_alias]\n{short} = 'asdf:a[lazy=true]'\n");
+            assert_eq!(bins("mise.toml", &text), None, "{tool}");
+        }
         // So do global ones, where the config sets none, and only for the tools it has.
         let global = AliasMap::from([(
             "a".to_string(),
