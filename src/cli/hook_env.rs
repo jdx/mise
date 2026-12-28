@@ -71,6 +71,9 @@ impl HookEnv {
             // Aliases, completions and hooks are not part of what is kept.
             bail!("--session-dir requires --env-only");
         }
+        if !self.env_only {
+            hook_env::replay::set_up_whole_shell();
+        }
         let shell = require_shell(
             self.shell,
             &format!("Name the shell: `mise hook-env --shell {EXAMPLE_SHELL}`."),
@@ -351,7 +354,7 @@ impl HookEnv {
                     None
                 };
                 match refused {
-                    Some(reason) => debug!("hook-env: not keeping the environment: {reason}"),
+                    Some(reason) => hook_env::replay::discard(dir, &shell.to_string(), reason),
                     None => hook_env::replay::save(dir, &*shell, session, &patches),
                 }
             }

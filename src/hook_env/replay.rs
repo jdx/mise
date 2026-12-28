@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bumped when an entry written by this code must not be read by code that differs from it.
@@ -51,6 +52,9 @@ struct Inherited {
 }
 
 static INHERITED: OnceLock<Inherited> = OnceLock::new();
+
+/// Set once the command line is parsed and is a `hook-env` that sets up aliases and hooks too.
+static WHOLE_SHELL: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Entry {
@@ -234,9 +238,18 @@ impl Request {
     }
 }
 
+/// Says that this run is a `hook-env` without `--env-only`.
+pub fn set_up_whole_shell() {
+    WHOLE_SHELL.store(true, Ordering::Relaxed);
+}
+
 /// Whether this `hook-env` run was asked for tools and `[env]` alone. True for other commands,
 /// which set nothing up in the shell.
 pub(super) fn env_only_requested() -> bool {
+    if WHOLE_SHELL.load(Ordering::Relaxed) {
+        return false;
+    }
+    // The early exits come before parsing, and only for `hook-env` as the first argument.
     let args = env::ARGS.read().unwrap();
     args.get(1).is_none_or(|arg| arg != "hook-env")
         || args.iter().any(|arg| arg == "--env-only")
@@ -337,21 +350,17 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
     let Some(inherited) = INHERITED.get() else {
         return;
     };
+    let shell = shell.to_string();
     if let Some(reason) = not_replayable(inherited, &session) {
-        debug!("hook-env: not keeping the environment: {reason}");
-        return;
+        return discard(dir, &shell, reason);
     }
     let Some(patches) = patches
         .iter()
         .map(|op| Patch::new(op, &env::PRISTINE_ENV))
         .collect::<Option<Vec<_>>>()
     else {
-        debug!(
-            "hook-env: not keeping the environment: it has earlier values the shell does not hold"
-        );
-        return;
+        return discard(dir, &shell, "it has earlier values the shell does not hold");
     };
-    let shell = shell.to_string();
     let path = entry_path(dir, &inherited.cwd, &shell);
     let entry = Entry {
         v: ENTRY_VERSION,
@@ -369,6 +378,15 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
     match write(&path, &entry) {
         Ok(()) => debug!("hook-env: kept the environment in {}", path.display()),
         Err(err) => debug!("hook-env: could not keep the environment: {err:#}"),
+    }
+}
+
+/// Removes what an earlier run kept, which this one replaces but must not write: it can hold a
+/// value that has been marked `redact = true` since.
+pub fn discard(dir: &Path, shell: &str, reason: &str) {
+    debug!("hook-env: not keeping the environment: {reason}");
+    if let Some(inherited) = INHERITED.get() {
+        let _ = std::fs::remove_file(entry_path(dir, &inherited.cwd, shell));
     }
 }
 

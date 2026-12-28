@@ -90,6 +90,8 @@ rm -r sessions
 expect "a short ttl" full old MISE_ENV_CACHE_TTL=1s
 settle
 expect "an expired entry" full old MISE_ENV_CACHE_TTL=1s
+expect "no reuse" full old MISE_ENV_CACHE_TTL=0s
+expect "still none" full old MISE_ENV_CACHE_TTL=0s
 
 # A file loaded only once the tools are known is one of the things it depends on, and so is
 # a .miserc.toml, which decides which configs load.
@@ -147,7 +149,14 @@ for kind in source file; do
   echo "env._.$kind = 'later/*'" >project/mise.local.toml
   settle
   expect "a $kind glob" full old
-  expect "a $kind glob, which more can match later" full old
+  mkdir -p project/later
+  if [[ $kind == source ]]; then
+    echo 'export MATCHED=source' >project/later/new
+  else
+    echo 'MATCHED=file' >project/later/new
+  fi
+  assert "cd project && bash -c 'eval \"\$(mise hook-env -s bash --env-only --session-dir \"\$0\")\"; echo \"\$MATCHED\"' '$sessions'" "$kind"
+  rm -r project/later
 done
 cat >project/mise.local.toml <<'EOT'
 env._.file = "later.env"
@@ -212,6 +221,24 @@ EOT
 mkdir added
 assert "cd added && bash ../added.sh"
 assert "tail -n1 events" "added"
+
+# A global option before the command changes nothing.
+rm events
+sed -i.bak 's/mise hook-env -s bash)/mise --quiet hook-env -s bash)/' hooks.sh
+assert "cd left && bash ../hooks.sh"
+assert "cat events" "left
+entered"
+
+# A value marked as a secret after it was kept is removed.
+mkdir marked
+echo 'env.MARKED = "marked-secret"' >marked/mise.toml
+settle
+keep="cd marked && mise hook-env -s bash --env-only --session-dir '$sessions' >/dev/null"
+assert "$keep"
+assert_contains "python3 -c '$decode' '$sessions'" "marked-secret"
+echo 'env.MARKED = { value = "marked-secret", redact = true }' >marked/mise.toml
+assert "$keep"
+assert_not_contains "python3 -c '$decode' '$sessions'" "marked-secret"
 
 # What direnv holds is not written either.
 encode='import base64,json,os,zlib

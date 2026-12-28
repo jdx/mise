@@ -136,15 +136,18 @@ parent project's.
   resolves the tools again. With it, `hook-env` prints the kept result until a
   config file, an installed tool, the directory or an environment variable
   changes, or [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has
-  passed.
+  passed. mise knows the script that `_.source` names, but not the files that
+  script or an `exec()` command reads. If they change often, set `env_cache_ttl`
+  to a shorter time in that project, or to `"0s"` to load it for every command.
 
 The directory holds your `[env]` values in files only you can read. mise does
 not keep an environment that has decrypted values, values marked
 `redact = true`, or a plugin that asks to run each time, so those projects load
 in full for every command. So does one with a config you have not trusted. A
 secret written in plain text or printed by `exec()` is kept unless you mark it
-with [`redact = true`](/environments/secrets/#redaction). An older mise without these
-flags needs plain `mise hook-env -s bash`.
+with [`redact = true`](/environments/secrets/#redaction). If you mark one later,
+delete the directory: mise removes the old result only where the next command
+runs. An older mise without these flags needs plain `mise hook-env -s bash`.
 
 The line must be able to find `mise`. The installer can leave `~/.local/bin` off
 the `PATH` of a shell that does not run `mise activate`, which includes the
