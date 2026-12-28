@@ -267,6 +267,30 @@ assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "1.
 sed -i.bak "s|<repositories>|<repositories><repository><id>undated</id><url>http://127.0.0.1:$HTTP_PORT/undated</url></repository>|" b/pom.xml
 assert_contains "$upgrade --minimum-release-age 7d --dry-run 2>&1" "keeping com.corp:auth 1.0: no eligible release found"
 
+# A child has what its parent manages from its own repositories, and Maven Central
+# does not hear of what is private to one of them.
+mkdir -p ../managed/a
+cd ../managed || exit
+cat >pom.xml <<'XML'
+<project>
+  <groupId>com.corp</groupId><artifactId>all</artifactId><version>1</version>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>com.corp</groupId><artifactId>auth</artifactId><version>1.0</version></dependency>
+    <dependency><groupId>com.acme</groupId><artifactId>log</artifactId><version>1.0</version></dependency>
+  </dependencies></dependencyManagement>
+</project>
+XML
+cat >a/pom.xml <<XML
+<project>
+  <parent><groupId>com.corp</groupId><artifactId>all</artifactId><version>1</version></parent><artifactId>a</artifactId>
+  <repositories><repository><id>more</id><url>http://127.0.0.1:$HTTP_PORT/corp</url></repository></repositories>
+</project>
+XML
+: >"$REQUESTS"
+assert_contains "$upgrade --bump --dry-run 2>&1" "keeping com.corp:auth: the modules that use it take it from different repositories"
+assert_not_contains "cat $REQUESTS" "/central/com/corp"
+assert "$upgrade --package com.acme:log --dry-run --json | jq -r '.[].to'" "1.10"
+
 # Entities are not read.
 mkdir ../entity
 cd ../entity || exit

@@ -265,6 +265,27 @@ struct Found {
     listed: BTreeMap<String, Vec<Repo>>,
 }
 
+/// Whether one of the private ones of `repos` has `package`, or None when one of them
+/// does not say. No public one is asked.
+pub(super) async fn has(repos: &[Repo], package: &Package) -> Option<bool> {
+    let mut known = false;
+    for repo in repos.iter().filter(|repo| !repo.is_public()).unique() {
+        known |= match &repo.place {
+            Place::Unknown(_) => return None,
+            Place::Folder(path) if !path.is_dir() => return None,
+            Place::Folder(path) => path.join(package.dir()).exists(),
+            Place::Remote(_) => match repo.versions(package).await {
+                Ok(versions) => versions.is_some(),
+                Err(err) => {
+                    debug!("asking {} about {package}: {err:#}", repo.id);
+                    return None;
+                }
+            },
+        };
+    }
+    Some(known)
+}
+
 /// Asks `repos` about `package`, or returns None to leave it as it is. A public
 /// repository is asked only when all others said that they do not have it: a
 /// private name is not for it, and neither is what someone else published there

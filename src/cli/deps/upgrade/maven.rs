@@ -7,7 +7,7 @@ mod settings;
 pub(super) mod version;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -16,7 +16,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 
 use self::pom::{Kind, Pom, Repositories, Wanted};
-use self::repo::{Package, Place, Repo};
+use self::repo::{Package, Repo};
 use self::settings::Settings;
 use super::DepsUpgrade;
 use super::pins::{self, Pin, Registry, Release, Rules};
@@ -136,23 +136,19 @@ impl Project {
                 heirs.entry(above).or_default().push(path);
             }
         }
-        for (path, pom) in &project.poms {
-            loose.extend(pom.parts.iter().map(|name| (path.clone(), name.clone())));
-            // With what a child sets the property to, for a dependency it inherits.
+        for (above, pom) in &project.poms {
+            loose.extend(pom.parts.iter().map(|name| (above.clone(), name.clone())));
+            // A child has what it inherits from its own repositories, and can set
+            // the property to something else.
             let uses = pom.uses.iter().flat_map(|used| {
-                let sets = |heir: &&&Path| match &used.version {
-                    Wanted::Property(name) => project.poms[**heir].properties.contains_key(name),
-                    Wanted::Literal(_) => false,
-                };
-                let heirs = heirs[path.as_path()].iter().filter(sets).copied();
-                let others = heirs.filter(|heir| *heir != path);
-                let users = others.chain([path.as_path()]);
+                let heirs = heirs[above.as_path()].iter().copied();
+                let users = heirs.filter(|heir| used.inherited || *heir == above);
                 users.map(move |user| (user, used)).collect_vec()
             });
             for (path, used) in uses {
                 let is_own = project.own.contains_key(&used.package);
                 let place = match &used.version {
-                    Wanted::Literal(value) => Some((path, value.clone())),
+                    Wanted::Literal(value) => Some((above.as_path(), value.clone())),
                     Wanted::Property(name) => project.property(path, name),
                 };
                 let Some((at, value)) = place else {
@@ -369,16 +365,10 @@ async fn of_file(
         };
         let inherited = match version {
             Some(version) => {
-                let places = |repos: &[Repo]| -> Vec<_> {
-                    let repos = repos.iter();
-                    repos
-                        .map(|repo| (repo.id.clone(), repo.place.clone()))
-                        .collect()
-                };
                 let key = (
                     parent.package.clone(),
                     version.clone(),
-                    places(&repositories.packages),
+                    repositories.packages.clone(),
                 );
                 match parents.get(&key) {
                     Some(known) => known.clone(),
@@ -407,7 +397,7 @@ async fn of_file(
 
 /// What parents outside the project add, by which one and the repositories to
 /// look for it in. Modules often share theirs.
-type Parents = BTreeMap<(Package, String, Vec<(String, Place)>), Option<Repositories>>;
+type Parents = HashMap<(Package, String, Vec<Repo>), Option<Repositories>>;
 
 /// The repositories that a parent outside the project adds, or None when it
 /// cannot be read.
@@ -478,6 +468,19 @@ impl Registry for Repos {
     async fn releases(&self, pin: &Pin, package: &str) -> Result<Option<Vec<Release>>> {
         match (self.of(pin, package)?, Package::parse(package)) {
             (Some(all), Some(package)) => {
+                // A name that is private to one file is not for a public repository
+                // that another one would ask.
+                if all.len() > 1 {
+                    let private = repo::has(&all.concat(), &package).await;
+                    for repos in all.iter().filter(|_| private != Some(false)) {
+                        if private.is_none() || repo::has(repos, &package).await != Some(true) {
+                            warn_once!(
+                                "keeping {package}: the modules that use it take it from different repositories"
+                            );
+                            return Ok(None);
+                        }
+                    }
+                }
                 // Every file has to be able to get it.
                 let mut common: Option<Vec<Release>> = None;
                 for repos in all {

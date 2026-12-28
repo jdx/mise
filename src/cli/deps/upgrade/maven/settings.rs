@@ -176,7 +176,11 @@ impl Settings {
     /// The settings of the user and those of the Maven installation, or the ones
     /// `.mvn/maven.config` names instead.
     pub(super) fn read(root: &Path, tools: &Tools) -> Result<Self> {
-        let config = std::fs::read_to_string(root.join(".mvn/maven.config")).unwrap_or_default();
+        let config = match std::fs::read_to_string(root.join(".mvn/maven.config")) {
+            Ok(config) => config,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(err).wrap_err("reading .mvn/maven.config"),
+        };
         let user = match named(&config, ["-s", "--settings"]) {
             Some(path) => Some(root.join(path)),
             None => Some(crate::dirs::HOME.join(".m2/settings.xml")).filter(|p| p.is_file()),

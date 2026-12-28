@@ -33,6 +33,8 @@ pub(super) struct Use {
     pub kind: Kind,
     pub package: Package,
     pub version: Wanted,
+    /// Whether children of the file have it too.
+    pub inherited: bool,
 }
 
 /// The repositories of packages, and those of plugins.
@@ -259,6 +261,7 @@ impl Pom {
                     kind,
                     package,
                     version,
+                    inherited: name != "parent" && text(node, "inherited") != Some("false"),
                 }),
                 _ => pom.parts.extend(names),
             }
