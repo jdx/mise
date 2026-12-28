@@ -269,7 +269,7 @@ assert_not_contains "cat ../notes" "Secret notes"
 # markers appear only where mise writes them.
 assert_contains "cat ../notes" "Thanks @&#8203;octocat, closes #&#8203;42 and acme/app#&#8203;43"
 assert_contains "cat ../notes" '<a href="https://redirect.github.com/acme/app/pull/44">#&#8203;44</a>'
-assert "grep -c '<!--' ../notes" "1"
+assert "grep -c '<!--' ../notes" "2"
 assert "grep -o '</details>' ../notes | wc -l | tr -d ' '" "1"
 assert_not_contains "cat ../notes" "mise rebase"
 assert_not_contains "cat ../notes" "mise upgrade --pr"
@@ -294,7 +294,7 @@ rm "$API_LOG.moved"
 mise upgrade --bump --pr
 assert "edits" "$((before + 1))"
 notes 1 >../notes
-assert "grep -c 'mise release notes' ../notes" "1"
+assert "grep -c '^<!-- mise release notes -->' ../notes" "1"
 assert_contains "cat ../notes" "acme/tool 1.0.0 → 1.3.0"
 assert_contains "cat ../notes" "Newer still"
 
@@ -306,6 +306,11 @@ assert_empty "notes 2"
 # Nor does that take the notes away from one that has them.
 mise upgrade --bump --pr
 assert "edits" "$((before + 1))"
+# Unless they are about versions it no longer updates to.
+rm "$API_LOG.newer"
+mise upgrade --bump --pr
+assert_contains "notes 1" "mise could not read the release notes"
+assert_not_contains "notes 1" "Newer still"
 rm "$API_LOG.down"
 
 # A project can turn them off.

@@ -11,6 +11,7 @@
 //! being read.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -34,6 +35,9 @@ const HEADING: &str = "### Release notes\n\nmise copied these from each project'
 /// What the comment says once the pull request updates to versions without any.
 const NONE: &str =
     "mise found no release notes for the versions this pull request now updates to.\n";
+/// What it says instead when some could not be looked up.
+const UNREAD: &str =
+    "mise could not read the release notes of the versions this pull request now updates to.\n";
 /// The most packages and tools to look up for one pull request. Each takes up
 /// to one request to its registry and one to GitHub.
 const MAX_ITEMS: usize = 50;
@@ -428,7 +432,10 @@ async fn sections(items: Vec<Item>) -> (Vec<Section>, bool) {
         let urls = deps_upgrade::group::source_urls("cargo");
         match tokio::time::timeout(PATIENCE, urls).await {
             Ok(Ok(urls)) => cargo = urls.unwrap_or_default(),
-            Ok(Err(err)) => debug!("could not read where the crates come from: {err:#}"),
+            Ok(Err(err)) => {
+                partial = true;
+                debug!("could not read where the crates come from: {err:#}");
+            }
             Err(_) => {
                 partial = true;
                 debug!("cargo took too long to say where the crates come from");
@@ -436,6 +443,8 @@ async fn sections(items: Vec<Item>) -> (Vec<Section>, bool) {
         }
     }
     let cargo = &cargo;
+    let unread = AtomicBool::new(false);
+    let unread = &unread;
     let lookups = items.into_iter().map(|item| async move {
         let (repo, tags) = match &item.origin {
             Origin::Releases(repo, tags) => {
@@ -448,6 +457,7 @@ async fn sections(items: Vec<Item>) -> (Vec<Section>, bool) {
                 let tags = item.to.iter().map(|to| tags(&item.name, to)).collect_vec();
                 (
                     repo.unwrap_or_else(|err| {
+                        unread.store(true, Ordering::Relaxed);
                         debug!("could not read where {} comes from: {err:#}", item.name);
                         None
                     }),
@@ -458,7 +468,7 @@ async fn sections(items: Vec<Item>) -> (Vec<Section>, bool) {
         Some((repo?, item, tags))
     });
     let (found, late) = within(PATIENCE, lookups, 8).await;
-    partial |= late;
+    partial |= late || unread.load(Ordering::Relaxed);
     // Packages of one repository take one request.
     let mut repos: IndexMap<String, (GithubRepo, Vec<_>)> = IndexMap::new();
     for (repo, item, tags) in found.into_iter().flatten() {
@@ -554,19 +564,40 @@ fn is_refused(err: &eyre::Report) -> bool {
         || err.to_ascii_lowercase().contains("rate limit")
 }
 
-/// The first line of each section in `body`, which names what it is about.
-pub(super) fn titles(body: &str) -> impl Iterator<Item = &str> {
-    body.lines()
-        .filter_map(|line| Some(line.split_once("</summary>")?.0))
+/// A line that says which updates a comment is about, whether or not their
+/// notes were found.
+fn about(items: &[Item]) -> String {
+    let items = items
+        .iter()
+        .map(|item| (&item.name, &item.from, &item.to))
+        .sorted()
+        .collect_vec();
+    let id = crate::hash::hash_blake3_to_str(&format!("{items:?}"));
+    format!("<!-- mise release notes for {id} -->")
+}
+
+/// Whether two comments are about the same updates. The line is before anything
+/// that others wrote.
+pub(super) fn same_updates(a: &str, b: &str) -> bool {
+    let about = |body: &str| body.lines().nth(1).map(|line| line.trim_end().to_string());
+    about(a) == about(b)
 }
 
 /// The comment for `sections`, within GitHub's limit. `host` is the server it
 /// is posted on, and `skipped` how many updates were not looked up.
-fn comment_body(sections: &[Section], skipped: usize, host: &str) -> String {
+/// `about` is the line of that name, and `partial` whether a lookup failed.
+fn comment_body(
+    sections: &[Section],
+    about: &str,
+    partial: bool,
+    skipped: usize,
+    host: &str,
+) -> String {
+    let mut body = format!("{MARKER}\n{about}\n{HEADING}\n");
     if sections.is_empty() {
-        return format!("{MARKER}\n{HEADING}\n{NONE}");
+        body.push_str(if partial { UNREAD } else { NONE });
+        return body;
     }
-    let mut body = format!("{MARKER}\n{HEADING}\n");
     let mut left_out = 0;
     // Room for the last line. What a short section leaves goes to the rest.
     let limit = BODY_LIMIT - 200;
@@ -651,11 +682,12 @@ pub(super) async fn publish(
     head: &str,
     mut items: Vec<Item>,
 ) {
+    let about = about(&items);
     let skipped = items.len().saturating_sub(MAX_ITEMS);
     items.truncate(MAX_ITEMS);
     let (sections, partial) = sections(items).await;
     let skipped = if sections.is_empty() { 0 } else { skipped };
-    let body = comment_body(&sections, skipped, &own.host);
+    let body = comment_body(&sections, &about, partial, skipped, &own.host);
     // The lookup takes a while, in which another run can publish newer versions
     // and their notes.
     match own.head(pull.number).await {
@@ -804,6 +836,32 @@ mod tests {
     }
 
     #[test]
+    fn a_comment_says_which_updates_it_is_about() {
+        let item = |name: &str, to: &str| Item {
+            name: name.into(),
+            from: strings(&["1.0"]),
+            to: strings(&[to]),
+            origin: Origin::Registry(Source::Npm),
+        };
+        let body = |items: &[Item], sections: &[Section]| {
+            comment_body(sections, &about(items), true, 0, "github.com")
+        };
+        let now = body(
+            &[item("a", "2.0"), item("b", "2.0")],
+            &[section("a", "notes")],
+        );
+        // Whatever was found, in any order, with GitHub's line ends.
+        let same = body(&[item("b", "2.0"), item("a", "2.0")], &[]);
+        assert!(same_updates(&now.replace('\n', "\r\n"), &same));
+        for items in [
+            &[item("a", "2.0")][..],
+            &[item("a", "3.0"), item("b", "2.0")],
+        ] {
+            assert!(!same_updates(&now, &body(items, &[])));
+        }
+    }
+
+    #[test]
     fn a_failure_of_one_repository_is_not_a_refusal() {
         for (message, refused) in [
             ("GitHub answered 401 Unauthorized to POST x: ", true),
@@ -918,6 +976,8 @@ mod tests {
     fn each_section_is_one_line() {
         let body = comment_body(
             &[section("a", "New: `x`"), section("<b>", "b")],
+            "<!-- about -->",
+            false,
             3,
             "github.com",
         );
@@ -925,7 +985,7 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                "{MARKER}\n{HEADING}\n\
+                "{MARKER}\n<!-- about -->\n{HEADING}\n\
                 <details><summary>a 1.0 → 2.0 (o/r)</summary>\
                 <h4><a href=\"{link}/v2.0\">v2.0</a></h4><p>New: <code>x</code></p>\
                 <h4><a href=\"{link}/v1.5\">v1.5</a></h4><p>New: <code>x</code></p></details>\n\n\
@@ -935,7 +995,8 @@ mod tests {
                 3 more updates are not shown here.\n"
             )
         );
-        assert!(comment_body(&[], 0, "github.com").contains(NONE));
+        assert!(comment_body(&[], "", false, 0, "github.com").contains(NONE));
+        assert!(comment_body(&[], "", true, 0, "github.com").contains(UNREAD));
     }
 
     #[test]
@@ -947,7 +1008,7 @@ mod tests {
         for (count, notes) in [(1, &long), (3, &long), (50, &long), (2000, &some)] {
             let mut sections = vec![section("short", "short notes")];
             sections.extend((0..count).map(|i| section(&format!("p{i}"), notes)));
-            let body = comment_body(&sections, 0, "github.com");
+            let body = comment_body(&sections, "", false, 0, "github.com");
             assert!(body.len() <= BODY_LIMIT, "{count}: {}", body.len());
             assert_eq!(
                 body.matches("<details>").count(),

@@ -3512,8 +3512,8 @@ impl GithubRepo {
 
     /// Writes `body` over the comment on `pull` that holds the release notes,
     /// or comments it. Without notes (`empty`) only a comment that is there
-    /// already changes, and after a `partial` lookup only one that lacks an
-    /// update in `body`: the notes it has may be the ones missing now.
+    /// already changes, and after a `partial` lookup only one about
+    /// other updates: the notes it has may be the ones missing now.
     async fn put_notes(
         &self,
         pull: &PullRequest,
@@ -3533,9 +3533,7 @@ impl GithubRepo {
                 .as_deref()
                 .is_some_and(|now| now.replace("\r\n", "\n").trim_end() == body.trim_end());
             let now = comment.body.as_deref().unwrap_or_default();
-            let covered =
-                || notes::titles(body).all(|title| notes::titles(now).any(|t| t == title));
-            return match same || (partial && covered()) {
+            return match same || (partial && notes::same_updates(now, body)) {
                 true => Ok(()),
                 false => self.edit_comment(comment.id, body).await,
             };
