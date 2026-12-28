@@ -75,7 +75,7 @@ fn definitions(
 }
 
 /// Names of mise's own providers, which a project cannot override.
-fn is_built_in(name: &str) -> bool {
+pub(super) fn is_built_in(name: &str) -> bool {
     mise_config::deps::UPGRADE_PROVIDERS.contains(&name)
 }
 

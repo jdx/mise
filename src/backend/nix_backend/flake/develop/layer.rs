@@ -188,8 +188,8 @@ pub async fn prepare_layer(
                 Settings::get().offline(),
                 signed_transport(closure, build_local),
             )?;
-            let (hold, env) = slots::acquire(root.path(), &closure.drv_path, |inputs| {
-                capture(&plan, root.path(), inputs)
+            let (hold, env) = slots::acquire(root.path(), &closure.drv_path, |inputs, fill| {
+                capture(&plan, root.path(), inputs, fill)
             })
             .wrap_err("preparing the flake development shell")?;
             // The command uses only the kept copy of the inputs.
@@ -263,12 +263,25 @@ pub async fn prepare_layer(
 }
 
 #[cfg(target_os = "linux")]
-fn capture(plan: &DevShellPlan, _root: &Path, inputs: &Path) -> Result<DevShellEnv, BuildError> {
-    plan.capture_env_reused(inputs)
+fn capture(
+    plan: &DevShellPlan,
+    _root: &Path,
+    inputs: &Path,
+    fill: slots::Fill,
+) -> Result<DevShellEnv, BuildError> {
+    match fill {
+        slots::Fill::Reusable => plan.capture_env_reused(inputs),
+        slots::Fill::Unverified => plan.capture_env_relocated(inputs),
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn capture(plan: &DevShellPlan, root: &Path, inputs: &Path) -> Result<DevShellEnv, BuildError> {
+fn capture(
+    plan: &DevShellPlan,
+    root: &Path,
+    inputs: &Path,
+    fill: slots::Fill,
+) -> Result<DevShellEnv, BuildError> {
     use std::os::unix::fs::PermissionsExt;
     // A short scratch directory for setup's build directory, as for a
     // development command (see super::darwin).
@@ -278,7 +291,10 @@ fn capture(plan: &DevShellPlan, root: &Path, inputs: &Path) -> Result<DevShellEn
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(root)?
         .keep();
-    let result = plan.capture_env_reused(inputs, &scratch);
+    let result = match fill {
+        slots::Fill::Reusable => plan.capture_env_reused(inputs, &scratch),
+        slots::Fill::Unverified => plan.capture_env_relocated(inputs, &scratch),
+    };
     // The runner removes its own tree. Never recurse into leftovers.
     if let Err(err) = std::fs::remove_dir(&scratch) {
         warn!(

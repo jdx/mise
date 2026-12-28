@@ -109,7 +109,7 @@ impl GithubAction {
         let mut dashboard = false;
         let output = if self.upgrade_pr {
             let config = Config::get().await?;
-            let declared = upgrade_groups::declared(&config);
+            let declared = upgrade_groups::declared(&config).await?;
             let prefix = declared.as_ref().map(|d| d.branch_prefix());
             let has_groups = declared.as_ref().is_some_and(|d| d.has_groups());
             // --task asks for one pull request, and only groups are listed.
@@ -260,6 +260,15 @@ jobs:
             }
             let deps = if self.deps { " --deps" } else { "" };
             inputs.push(("args", quote(&format!("--bump{deps} --pr-verify {task}"))));
+        }
+        // GitHub would evaluate an expression here, which a shared
+        // `[upgrade_prs]` file could bring in.
+        if let Some(prefix) = prefix
+            && (prefix.contains("${{") || !upgrade_groups::valid_branch(&format!("{prefix}group")))
+        {
+            bail!(
+                "upgrade_prs.branch_prefix {prefix:?} does not start a branch name mise can put in a workflow"
+            );
         }
         if let Some(prefix) = prefix.filter(|prefix| !prefix.starts_with(DEFAULT_BRANCH)) {
             inputs.push(("branch_prefix", quote(prefix)));

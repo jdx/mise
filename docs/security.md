@@ -691,6 +691,11 @@ These are skipped without an error, so resolution commands keep working:
   skipped include declares. A tool the project's own config requests still
   updates, which can replace its old locked version.
 
+- A project's [`upgrade_prs.extends`](/dev-tools/update-groups.html#extends),
+  unless it is a `git::https://github.com/…` file pinned to a full commit SHA,
+  which mise fetches as it does such an `include`. `mise upgrade --pr` fails on
+  any other, since going on without the shared rules could merge what they hold
+  back.
 - Remote `task_config.includes` (`git::…`, `oci::…`, `zip::…`) in project config
   (not fetched; those tasks are not listed). Remote task files
   (`file = "https://…"`, `git::…`) in project config are listed from their TOML

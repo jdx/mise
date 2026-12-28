@@ -365,7 +365,10 @@ impl Backend for NixBackend {
             // A detached blocking task would outlive the slot and publication
             // guards if the caller cancelled this future. Keep the write in
             // this poll while allowing Tokio to schedule other tasks.
-            tokio::task::block_in_place(|| install::install(&output, &path))?;
+            let installed = tokio::task::block_in_place(|| install::install(&output, &path));
+            if let Err(err) = installed {
+                return Err(catalog::explain_not_built(&output, err).await);
+            }
             tv.lock_platforms.insert(platform, lock);
             Ok(tv)
         }

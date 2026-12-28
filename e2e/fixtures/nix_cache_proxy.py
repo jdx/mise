@@ -2,6 +2,7 @@
 
 Usage: nix_cache_proxy.py CERT KEY DIR. Writes the port to DIR/port. Each
 request gets the status in DIR/status, or a page that is no narinfo for 200.
+A file in DIR/files with the name of the last part of the path is served instead.
 Every requested path is added to DIR/requests. The port in DIR/silent-port never
 answers. Linux doesn't complete a connection to it, as if the network dropped the
 packets. macOS does.
@@ -37,6 +38,9 @@ class Proxy(socketserver.BaseRequestHandler):
                     requests.write(lines[0].decode() + "\n")
                 status = (folder / "status").read_text().strip()
                 body = b"<html>Log in to this network</html>"
+                file = folder / "files" / lines[0].split()[1].decode().split("/")[-1]
+                if file.is_file():
+                    status, body = "200", file.read_bytes()
                 tls.sendall(
                     f"HTTP/1.1 {status} X\r\nContent-Length: {len(body)}\r\n\r\n".encode()
                     + body

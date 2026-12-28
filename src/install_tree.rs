@@ -575,7 +575,7 @@ fn is_windows_device(name: &str) -> bool {
 /// a character Windows reserves, ends in a space or a dot, which Windows
 /// drops, or names a device (`NUL`, `CON.txt`). An install there would not
 /// have the file under that name.
-fn ensure_windows_name(name: &std::ffi::OsStr, relative: &Path) -> Result<()> {
+pub(crate) fn ensure_windows_name(name: &std::ffi::OsStr, relative: &Path) -> Result<()> {
     let allowed = name.to_str().is_some_and(|name| {
         !is_windows_device(name)
             && !name.ends_with([' ', '.'])

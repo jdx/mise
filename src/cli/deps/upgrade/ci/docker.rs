@@ -45,7 +45,13 @@ impl Planner for Docker {
     }
 
     fn used(&self, root: &Path) -> Result<bool> {
-        used(root, Kind::of)
+        used(root, Kind::of, Reference::moves)
+    }
+
+    // Mise's own group keeps tags as they are written, and one that names docker
+    // pins every image to a digest.
+    fn used_by_name(&self, root: &Path) -> Result<bool> {
+        used(root, Kind::of, |_| true)
     }
 
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -78,6 +84,10 @@ impl Planner for Kubernetes {
 
     fn used(&self, _root: &Path) -> Result<bool> {
         Ok(false)
+    }
+
+    fn used_by_name(&self, root: &Path) -> Result<bool> {
+        used(root, Kind::of_kubernetes, |_| true)
     }
 
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -483,7 +493,8 @@ pub(super) struct Reference {
 }
 
 impl Reference {
-    /// Whether an update can move it without pinning it to a digest.
+    /// Whether an update can move it without pinning it to a digest: it has one,
+    /// or a numeric tag.
     fn moves(&self) -> bool {
         self.digest.is_some() || self.tag.as_deref().is_some_and(|tag| series(tag).is_some())
     }
@@ -1029,15 +1040,14 @@ fn read(root: &Path, path: &Path, compose: &BTreeMap<PathBuf, String>) -> Result
     }
 }
 
-/// Whether a file at `root` references an image an update can move while it
-/// keeps its tag: one with a digest or a numeric tag.
-fn used(root: &Path, kind: KindOf) -> Result<bool> {
+/// Whether a file at `root` references an image that is `wanted`.
+fn used(root: &Path, kind: KindOf, wanted: impl Fn(&Reference) -> bool) -> Result<bool> {
     let files = image_files(root, &[], kind)?;
     let compose = compose_files(root, &files)?;
     for (path, kind) in &files {
         let text = read(root, path, &compose)?;
         let mut references = kind.images(&compose, path, &text)?.into_iter();
-        if references.any(|image| image.reference.moves()) {
+        if references.any(|image| wanted(&image.reference)) {
             return Ok(true);
         }
     }

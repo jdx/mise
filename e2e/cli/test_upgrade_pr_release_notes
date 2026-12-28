@@ -333,3 +333,17 @@ asked=$(grep -c 'releases(' "$API_LOG")
 assert_contains "mise upgrade --bump --pr --pr-branch mise/upgrade-off" "https://github.example/acme/app/pull/3"
 assert_empty "notes 3"
 assert "grep -c 'releases(' $API_LOG" "$asked"
+
+# So can a shared file, also for a run without groups.
+git init -q -b main ../shared
+echo '[upgrade_prs]
+release_notes = false' >../shared/settings.toml
+git -C ../shared add -A
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qm settings
+git config --global url."file://$PWD/../shared".insteadOf "https://example.test/org/shared.git"
+sed 's|^release_notes = false$|extends = "git::https://example.test/org/shared.git//settings.toml"|' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "share the settings"
+git push -q "$REMOTE" HEAD:main
+assert_contains "MISE_EXPERIMENTAL=1 mise upgrade --bump --pr --pr-branch mise/upgrade-shared" "https://github.example/acme/app/pull/4"
+assert_empty "notes 4"
