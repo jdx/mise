@@ -61,6 +61,9 @@ impl ProjectLock {
         });
         let locked = all_packages(&self.lockfile, &before).unwrap_or_default();
         for (name, fixes) in &self.fixes.releases {
+            if !self.is_affected(&locked, name) {
+                continue;
+            }
             // The newest fix last, to be tried first.
             for fix in fixes {
                 let can_pin = self.can_pin(&locked, name, fix);
@@ -77,6 +80,16 @@ impl ProjectLock {
             }
         }
         self.run_uv(cmd, &before, cutoff, exemptions, execute)
+    }
+
+    /// Whether what is `locked` still has a version of `name` with an advisory. What
+    /// ran since the lookup can have moved it, and then nothing needs the fix early.
+    fn is_affected(&self, locked: &BTreeSet<(String, String)>, name: &str) -> bool {
+        let of = |packages: &BTreeSet<(String, String)>| -> BTreeSet<_> {
+            let versions = packages.iter().filter(|(n, _)| n == name);
+            versions.filter_map(|(_, v)| self.release(v)).collect()
+        };
+        !of(locked).is_disjoint(&of(&self.fixes.affected))
     }
 
     /// Whether uv may be told to take no other version of `name` than `fix`, which
@@ -231,8 +244,14 @@ impl ProjectLock {
             cutoff,
             dates: Default::default(),
         };
+        // Not the copy, which the update has moved already.
+        let locked = std::fs::read_to_string(&self.lockfile)?;
+        let locked = all_packages(&self.lockfile, &locked)?;
         for (name, fixes) in &self.fixes.releases {
-            if self.limits.excludes(name) || !(only.is_empty() || only.contains(name)) {
+            if self.limits.excludes(name)
+                || !(only.is_empty() || only.contains(name))
+                || !self.is_affected(&locked, name)
+            {
                 continue;
             }
             let before = std::fs::read_to_string(copy)?;
@@ -697,6 +716,21 @@ mod tests {
         assert!(!can_pin(&["0.9", "1.0.0"], &["1.0.0"]));
         // It would move 2.0.0 back.
         assert!(!can_pin(&["1.0.0", "2.0.0"], &["1.0.0", "2.0.0"]));
+    }
+
+    #[test]
+    fn a_fix_is_not_taken_early_once_the_vulnerable_version_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = lock(dir.path(), &[("a", "1.0.2")]);
+        let mut fixes = Fixes::clone(&lock.fixes);
+        fixes.affected.insert(("a".into(), "1.0.0".into()));
+        lock.fixes = fixes.into();
+        let is_affected = |name: &str, version: &str| {
+            lock.is_affected(&[(name.to_string(), version.to_string())].into(), name)
+        };
+        assert!(is_affected("a", "1.0.0"));
+        assert!(!is_affected("a", "1.0.1"));
+        assert!(!is_affected("b", "1.0.0"));
     }
 
     #[test]
