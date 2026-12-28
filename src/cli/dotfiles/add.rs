@@ -549,7 +549,7 @@ impl DotfilesAdd {
         };
         let mut source_backups = vec![];
         let mut target_backups = vec![];
-        let mut moved_targets = vec![];
+        let mut moved_targets: Vec<MovedTarget> = vec![];
         let mut apply_started = false;
         let result = (|| -> Result<()> {
             let mut accepted = vec![];
@@ -598,6 +598,26 @@ impl DotfilesAdd {
                                 || item.group_capture
                                 || dir_capture.is_some()));
                     if !self.no_apply && move_before_apply && !item.target.is_symlink() {
+                        // entries can share a source: the second move would
+                        // replace the only copy of what the first one took
+                        let whole = [(item.target.as_path(), item.source.as_path())];
+                        let captured: Vec<_> = match &dir_capture {
+                            Some(capture) => capture.files().collect(),
+                            None => whole.to_vec(),
+                        };
+                        for (live, stored) in captured {
+                            if let Some(first) = moved_targets
+                                .iter()
+                                .find_map(|moved| moved.holds_other(live, stored))
+                            {
+                                bail!(
+                                    "{} and {} are both stored as {}; add them one at a time",
+                                    first.display_user(),
+                                    live.display_user(),
+                                    stored.display_user()
+                                );
+                            }
+                        }
                         let pending = journal::begin_changes(
                             "dotfiles",
                             &item.target_raw,
@@ -1223,6 +1243,15 @@ pub(super) struct MovedTarget {
 }
 
 impl MovedTarget {
+    /// The path this move took to `stored`, when that is not `live`.
+    fn holds_other(&self, live: &std::path::Path, stored: &std::path::Path) -> Option<PathBuf> {
+        // moving a directory takes the paths in it along
+        let rel = stored.strip_prefix(&self.source).ok()?;
+        // `components` drops the slash that joining an empty path leaves
+        let taken: PathBuf = self.target.join(rel).components().collect();
+        (taken != live && std::fs::symlink_metadata(stored).is_ok()).then_some(taken)
+    }
+
     fn keep_recovery(&mut self) -> Option<PathBuf> {
         self.recovery
             .take()
@@ -1239,6 +1268,11 @@ fn rollback_add(
     original_config: Option<&[u8]>,
 ) -> Result<()> {
     let mut errors = vec![];
+    // what apply wrote goes first: one capture can have recorded a path as
+    // missing because an earlier one had moved it
+    if restore_targets && let Err(err) = restore_paths(target_backups) {
+        errors.push(format!("targets: {err}"));
+    }
     for moved in moved_targets.iter_mut().rev() {
         let result = (|| -> Result<()> {
             remove_path(&moved.target)?;
@@ -1265,9 +1299,6 @@ fn rollback_add(
             }
             errors.push(message);
         }
-    }
-    if restore_targets && let Err(err) = restore_paths(target_backups) {
-        errors.push(format!("targets: {err}"));
     }
     if let Err(err) = restore_paths(source_backups) {
         errors.push(format!("sources: {err}"));

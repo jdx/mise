@@ -186,6 +186,18 @@ assert "readlink $APP/a.conf" "../../.dotfiles/foo/.config/app/a.conf"
 assert_deployed "$APP/a.conf" "$TREE/a.conf" one
 assert_deployed "$APP/b.conf" "$TREE/b.conf" two
 
+# `..` after a link to a directory leaves the directory it leads to
+reset_group
+mkdir -p "$TREE/sub/deep"
+echo top >"$TREE/a.conf"
+echo sub >"$TREE/sub/a.conf"
+ln -s sub/deep "$TREE/alias"
+ln -s ../../.dotfiles/foo/.config/app/alias/../a.conf "$APP/up.conf"
+assert "cat $APP/up.conf" "sub"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert "cat $TREE/up.conf" "sub"
+assert "readlink $TREE/up.conf" "sub/a.conf"
+
 # --- a [dotfiles] entry, with and without --no-apply ---
 TREE="$HOME/.dotfiles/.config/app"
 reset_group
@@ -232,12 +244,17 @@ mkdir "$TREE/gone.d"
 echo gone >"$TREE/gone.conf"
 echo gone >"$TREE/gone.d/x.conf"
 echo readme >"$TREE/README.md"
+mkdir -p "$TREE/docs/old"
+echo nested >"$TREE/docs/README.md"
+echo gone >"$TREE/docs/old/x.conf"
 rm "$APP/a.conf"
 ln -s "$TREE/a.conf" "$APP/a.conf"
 assert_succeed "mise dot add --yes $APP"
 assert_fail "test -e $TREE/gone.conf"
 assert_fail "test -e $TREE/gone.d"
 assert "cat $TREE/README.md" "readme"
+assert "cat $TREE/docs/README.md" "nested"
+assert_fail "test -e $TREE/docs/old"
 assert "cat $TREE/a.conf" "one"
 assert "cat $TREE/b.conf" "two"
 
@@ -255,6 +272,29 @@ assert_succeed "mise dot add --yes $APP"
 assert "readlink $APP" "$TREE"
 assert "cat $APP/README.md" "mine"
 assert "cat $APP/a.conf" "one"
+
+# --- two entries with one source: the second must not replace the first ---
+reset_group
+mkdir -p "$HOME/shared" "$HOME/one" "$HOME/two"
+echo old >"$HOME/shared/x.conf"
+cat <<EOF >mise.toml
+[dotfiles]
+"~/one" = { source = "~/shared", mode = "symlink-each" }
+"~/two" = { source = "~/shared", mode = "symlink-each" }
+EOF
+assert_succeed "mise dot apply --yes"
+rm "$HOME/one/x.conf" "$HOME/two/x.conf"
+echo first >"$HOME/one/x.conf"
+echo second >"$HOME/two/x.conf"
+assert_fail_contains "mise dot add --yes ~/one ~/two" "both stored as"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf" "second"
+assert "cat $HOME/shared/x.conf" "old"
+# the first directory can also be the one that creates the source
+rm -rf "$HOME/shared"
+assert_fail "mise dot add --yes ~/one ~/two"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf" "second"
 
 # --- a pipe has nothing to copy, so the source file stays ---
 TREE="$HOME/.dotfiles/foo/.config/app"
@@ -304,4 +344,20 @@ if [ "$(id -u)" != 0 ]; then
   assert_fail "test -L $APP/a-first.conf"
   assert_fail "test -e $APP/a-first.d"
   assert "cat $TREE/a-first.conf" "first"
+
+  # also what an earlier path of the same command moved
+  reset_group
+  mkdir -p "$APP/ro" "$TREE/ro"
+  echo one >"$APP/a.conf"
+  echo two >"$APP/b.conf"
+  echo blocked >"$TREE/ro/z.conf"
+  chmod 500 "$APP/ro"
+  assert_fail "mise dot add --yes --group foo $APP/a.conf $APP/b.conf"
+  chmod 700 "$APP/ro"
+  assert_fail "test -L $APP/a.conf"
+  assert "cat $APP/a.conf" "one"
+  assert_fail "test -L $APP/b.conf"
+  assert "cat $APP/b.conf" "two"
+  assert_fail "test -e $TREE/a.conf"
+  assert_fail "test -e $TREE/b.conf"
 fi

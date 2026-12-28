@@ -6,7 +6,7 @@
 //! path.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use eyre::{Result, bail};
 use walkdir::WalkDir;
@@ -51,7 +51,7 @@ enum StoredForm {
 
 /// A live link that leads into the source, but not to its own place there.
 struct SourceLink {
-    /// where its text leads, before following any other link
+    /// where its text leads, following only the links that a `..` leaves
     first: PathBuf,
     /// where it ends
     dest: PathBuf,
@@ -63,13 +63,14 @@ impl SourceLink {
     fn read(link: &Path, live: &Path, root: &Path) -> Option<Self> {
         let text = std::fs::read_link(link).ok()?;
         let dir = dunce::canonicalize(link.parent()?).ok()?;
-        let first = system::files::lexical_normalize(&dir.join(text));
+        let path = dir.join(text);
+        let first = without_parents(&path)?;
         // it is captured along with the path it names
         if first.starts_with(live) {
             return None;
         }
         let dest = dunce::canonicalize(link).ok()?;
-        let through = links_followed(&first)
+        let through = links_followed(&path)
             .iter()
             .chain([&dest])
             .filter_map(|path| Some(path.strip_prefix(root).ok()?.to_path_buf()))
@@ -80,6 +81,21 @@ impl SourceLink {
             through,
         })
     }
+}
+
+/// `path` without its `..` parts. The parent of a link to a directory is the
+/// parent of what it leads to.
+fn without_parents(path: &Path) -> Option<PathBuf> {
+    let mut at = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            at = dunce::canonicalize(&at).ok()?;
+            at.pop();
+        } else {
+            at.push(part);
+        }
+    }
+    Some(at)
 }
 
 /// The physical paths of the links followed on the way along `path`.
@@ -159,6 +175,7 @@ impl DirCapture {
         let mut names = HashSet::new();
         let mut replaced = HashSet::new();
         let mut source_links = vec![];
+        let mut behind_link = None;
         // source paths that live links lead to, which stay with all they hold
         let mut reached = vec![];
         let mut walk = WalkDir::new(live)
@@ -200,12 +217,8 @@ impl DirCapture {
                 if existing.as_ref().is_some_and(|meta| meta.is_dir()) {
                     continue;
                 }
-                if existing.is_some() && stored.is_dir() {
-                    bail!(
-                        "{} is a directory, but its source {} is a symlink to one; change what the symlink leads to instead",
-                        live_path.display_user(),
-                        stored.display_user()
-                    );
+                if existing.is_some() && stored.is_dir() && behind_link.is_none() {
+                    behind_link = Some((live_path.clone(), stored.clone()));
                 }
             } else if system::files::link_points_to(&stored, &live_path) {
                 applies = true;
@@ -234,6 +247,13 @@ impl DirCapture {
         }
         if !applies {
             return Ok(None);
+        }
+        if let Some((live, stored)) = behind_link {
+            bail!(
+                "{} is a directory, but its source {} is a symlink to one; change what the symlink leads to instead",
+                live.display_user(),
+                stored.display_user()
+            );
         }
         if canonical_root.starts_with(&canonical_live) {
             bail!(
@@ -266,6 +286,13 @@ impl DirCapture {
     /// Whether the source already matches the live directory.
     pub(super) fn is_empty(&self) -> bool {
         self.stale.is_empty() && self.dirs.is_empty() && self.files.is_empty()
+    }
+
+    /// Each captured file, as (live, stored).
+    pub(super) fn files(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.files
+            .iter()
+            .map(|file| (file.live.as_path(), file.stored.as_path()))
     }
 
     /// Move what is captured into the source. `backup` is a copy of the source
@@ -355,6 +382,16 @@ fn stale_paths(
             continue;
         }
         if !kept {
+            let holds_excluded = entry.file_type().is_dir()
+                && WalkDir::new(entry.path())
+                    .min_depth(1)
+                    .into_iter()
+                    .filter_map(|inner| inner.ok())
+                    .any(|inner| inner.path().strip_prefix(root).is_ok_and(&excluded));
+            // the paths beside the excluded one are still stale
+            if holds_excluded {
+                continue;
+            }
             stale.push(entry.path().to_path_buf());
         }
         if entry.file_type().is_dir() {
