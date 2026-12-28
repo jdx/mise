@@ -610,14 +610,18 @@ impl Registry for Repos {
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let mut project = Project::read(root, &opts.exclude_path)?;
     let rules = Rules::new(opts)?;
-    rules.check_named(&project.pins)?;
-    if project.pins.is_empty() {
+    if project.files.is_empty() {
+        rules.check_named(&project.pins)?;
         return Ok(Plan::default());
     }
     let tools = Tools::load(opts.pr).await?;
     // The config of the project can set it too.
     if let Some(args) = tools.var(settings::ARGS) {
         project = Project::read_with(root, &opts.exclude_path, &args)?;
+    }
+    rules.check_named(&project.pins)?;
+    if project.pins.is_empty() {
+        return Ok(Plan::default());
     }
     let repos = Repos::read(root, &project, &tools).await?;
     let choices = rules.choices(&project.pins, &repos).await?;

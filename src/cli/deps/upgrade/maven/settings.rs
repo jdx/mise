@@ -184,7 +184,7 @@ impl Settings {
         // The first one counts, but the last one for a property.
         let args = tools.var(ARGS).unwrap_or_default();
         let given = given(root, &args)?;
-        let config = format!("{args}\n{}", config(root)?);
+        let config = [words(&args), self::args(&config(root)?)].concat();
         let user = match named(&config, ["-s", "--settings"]) {
             Some(path) => Some(root.join(path)),
             None => Some(crate::dirs::HOME.join(".m2/settings.xml")).filter(|p| p.is_file()),
@@ -258,13 +258,12 @@ pub(super) const ARGS: &str = "MAVEN_ARGS";
 
 /// The properties that a maven.config and `args` set, over what the project says.
 pub(super) fn given(root: &Path, args: &str) -> Result<BTreeMap<String, String>> {
-    let mut given = defined(&config(root)?);
-    given.extend(defined(args));
+    let mut given = defined(&self::args(&config(root)?));
+    given.extend(defined(&words(args)));
     Ok(given)
 }
 
-fn defined(config: &str) -> BTreeMap<String, String> {
-    let args = args(config);
+fn defined(args: &[String]) -> BTreeMap<String, String> {
     let mut args = args.iter().map(String::as_str);
     let mut given = BTreeMap::new();
     while let Some(arg) = args.next() {
@@ -279,6 +278,12 @@ fn defined(config: &str) -> BTreeMap<String, String> {
         }
     }
     given
+}
+
+/// The arguments in the variable. The script of Maven splits it at spaces, whatever the
+/// quotes.
+fn words(args: &str) -> Vec<String> {
+    args.split_whitespace().map(str::to_string).collect()
 }
 
 /// The arguments in a maven.config. Maven 3.9 has one in each line, and older ones
@@ -306,9 +311,8 @@ fn args(config: &str) -> Vec<String> {
     args
 }
 
-/// The profiles that a maven.config turns on.
-fn profiles(config: &str) -> Vec<String> {
-    let args = args(config);
+/// The profiles that `args` turn on.
+fn profiles(args: &[String]) -> Vec<String> {
     let mut args = args.iter().map(String::as_str);
     let mut profiles = vec![];
     while let Some(arg) = args.next() {
@@ -325,9 +329,8 @@ fn profiles(config: &str) -> Vec<String> {
     profiles
 }
 
-/// The settings file that a maven.config names with one of `flags`.
-fn named(config: &str, flags: [&str; 2]) -> Option<PathBuf> {
-    let args = args(config);
+/// The settings file that `args` name with one of `flags`.
+fn named(args: &[String], flags: [&str; 2]) -> Option<PathBuf> {
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         if flags.contains(&arg) {
@@ -444,16 +447,16 @@ mod tests {
             2
         );
         assert_eq!(count(&when("<property><name>ci</name></property>"), &[]), 2);
-        assert_eq!(count("", &profiles("-T4\n-Pa,off,-on")), 2);
+        assert_eq!(count("", &profiles(&args("-T4\n-Pa,off,-on"))), 2);
         assert_eq!(
-            profiles("-P a,!b,?c --activate-profiles=d"),
+            profiles(&args("-P a,!b,?c --activate-profiles=d")),
             ["a", "c", "d"]
         );
     }
 
     #[test]
     fn a_config_can_set_properties() {
-        let given = defined("-Da=1 -D b=2\n--define=c=x y\n-Dd\n-T4");
+        let given = defined(&args("-Da=1 -D b=2\n--define=c=x y\n-Dd\n-T4"));
         let given = given.iter().map(|(name, value)| format!("{name}={value}"));
         assert_eq!(given.collect::<Vec<_>>(), ["a=1", "b=2", "c=x y", "d=true"]);
         // The last one counts, and those of the variable over the file.
@@ -470,8 +473,16 @@ mod tests {
     }
 
     #[test]
+    fn a_goal_can_follow_the_arguments_of_the_variable() {
+        let args = words("-s my.xml verify -P corp clean -Da=1 install");
+        assert_eq!(named(&args, ["-s", "--settings"]), Some("my.xml".into()));
+        assert_eq!(profiles(&args), ["corp"]);
+        assert_eq!(defined(&args)["a"], "1");
+    }
+
+    #[test]
     fn a_config_can_name_the_settings() {
-        let user = |config: &str| named(config, ["-s", "--settings"]);
+        let user = |config: &str| named(&args(config), ["-s", "--settings"]);
         assert_eq!(user("# -s old.xml\n-T4"), None);
         assert_eq!(user("-T 4 -s\nmy own.xml"), Some("my own.xml".into()));
         assert_eq!(user("-s my own.xml -B"), Some("my own.xml".into()));
