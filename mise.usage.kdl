@@ -7519,6 +7519,8 @@ Select nix explicitly to update the inputs in flake.lock, without Nix.
 Select terraform explicitly to update .terraform.lock.hcl files here and in
 subdirectories. Add --bump to raise provider and module constraints in *.tf
 files. Neither Terraform nor OpenTofu is run.
+Select pip explicitly to update the versions pinned in requirements files.
+pip finds the releases, and pip-compile or uv write their own files again.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -7547,7 +7549,7 @@ Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproje
         flag --package help="Select packages for Bundler, Cargo, Go, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --exclude-path help="Skip this project-relative file or directory with docker, kubernetes, helm or terraform (repeatable)" var=#true {
+        flag --exclude-path help="Skip this project-relative file or directory with docker, kubernetes, helm, terraform or pip (repeatable)" var=#true {
             arg <PATH>
         }
         flag --exclude-package help="Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)" var=#true {

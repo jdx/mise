@@ -16,7 +16,10 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use super::submodules::{self, Gitlinks};
-use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes, helm, terraform};
+use super::{
+    DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes, helm, requirements,
+    terraform,
+};
 
 /// Every planner, in the order mise's own groups run them.
 const PLANNERS: &[&dyn Planner] = &[
@@ -27,6 +30,7 @@ const PLANNERS: &[&dyn Planner] = &[
     &submodules::Submodules,
     &flakes::Flake,
     &terraform::Terraform,
+    &requirements::Pip,
 ];
 
 /// A provider that works out its edits ahead.

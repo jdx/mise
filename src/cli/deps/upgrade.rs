@@ -15,6 +15,7 @@ pub(in crate::cli) mod limits;
 pub(in crate::cli) mod planner;
 mod poetry;
 mod python;
+mod requirements;
 pub(in crate::cli) mod submodules;
 mod terraform;
 mod uv;
@@ -60,6 +61,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Select terraform explicitly to update .terraform.lock.hcl files here and in
 /// subdirectories. Add --bump to raise provider and module constraints in *.tf
 /// files. Neither Terraform nor OpenTofu is run.
+/// Select pip explicitly to update the versions pinned in requirements files.
+/// pip finds the releases, and pip-compile or uv write their own files again.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -104,7 +107,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with docker, kubernetes, helm or terraform (repeatable)
+    /// Skip this project-relative file or directory with docker, kubernetes, helm, terraform or pip (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 

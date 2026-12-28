@@ -554,6 +554,7 @@ impl ProjectLock {
         let resolved = self.resolve_uv(&project, &ceilings, &text, &before, env, remove)?;
         let after = Lock::parse(&resolved)?;
         let plan = project.manifests.raise(
+            project.manifests.root(),
             &ceilings,
             |name| before.versions(name),
             |name| after.versions(name),

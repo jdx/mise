@@ -539,6 +539,59 @@ Poetry may run a package's build code to learn its dependencies when the package
 has no wheel, and it installs and loads the plugins that
 `tool.poetry.requires-plugins` names.
 
+### Pinned Python requirements {#requirements}
+
+`mise deps upgrade pip` moves the `==` pins in requirements files to newer
+releases, including new major versions:
+
+```sh
+mise deps upgrade pip --dry-run
+mise deps upgrade pip --package django
+mise deps upgrade pip --exclude-package 'pytest*' --exclude-path docs
+```
+
+It reads the files whose name contains `requirements` or `constraints` and ends in `.txt`
+or `.pip`, every `.txt` file in a directory called `requirements`, and the files
+they include with `-r` and `-c`. Files that Git ignores are left out.
+
+- **Files you write yourself:** pip looks for releases that fit together, with a
+  copy in which each pin is a lower bound, and mise changes only the versions.
+  Extras, markers, comments and line endings stay. A range such as `>=2,<3` stays
+  too, and limits what the pins can move to. Nothing is installed.
+- **Files that `pip-compile` or `uv pip compile` wrote:** mise runs the command
+  that the file names again, from the directory where its inputs are, with an
+  option to upgrade. Hashes are written anew. With
+  `--package`, `pip-compile` keeps every other version, so also name a package
+  that has to move along; uv moves it by itself. A command with an option that can
+  run something else, such as `--pip-args`, is not run, and the file is left as
+  it is.
+- **Files with hashes that nobody generated,** and files that another program
+  generated: mise leaves them as they are and says so.
+
+pip, `pip-compile` or uv does every lookup, with its own configuration and the
+options in the files, so private indexes and their credentials work as usual.
+mise never asks an index itself. pip picks versions for the Python and the platform it runs on,
+so a pin whose marker does not match them stays, and so does a file that
+`pip-compile` wrote with another version of Python.
+
+Editable installs, paths, Git repositories and URLs stay as they are, and what
+they require does not limit the update. mise does not run their code.
+pip and uv may run the build code of a package from an index when it has no wheel;
+a line `--only-binary :all:` in the file prevents that.
+
+mise's built-in [update pull requests](/dev-tools/upgrade-prs.html) leave these
+files alone, because they wait for releases to age and many systems have an older
+pip. Add a group to update them:
+
+```toml
+[upgrade_prs.groups.python]
+pip = ["*"]
+breaking = "separate"
+```
+
+`--minimum-release-age` needs pip 26.0 or newer, and an index that says when a
+release was uploaded.
+
 ### Raise version requirements
 
 Use `--bump` with `cargo`, `npm`, `bundler`, `poetry` or `uv` to change the manifest and refresh the

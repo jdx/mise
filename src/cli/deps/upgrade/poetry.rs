@@ -269,6 +269,7 @@ impl ProjectLock {
         let resolved = self.resolve_poetry(&manifests, &ceilings, &lockfile, env, remove)?;
         let after = Lock::parse(&resolved)?;
         let plan = manifests.raise(
+            manifests.root(),
             &ceilings,
             |name| before.versions(name),
             |name| after.versions(name),
@@ -428,7 +429,9 @@ mkdocs = "^1.0"
                 _ => return vec![],
             }]
         };
-        let plan = manifests.raise(&ceilings, |_| vec![], target).unwrap();
+        let plan = manifests
+            .raise(manifests.root(), &ceilings, |_| vec![], target)
+            .unwrap();
         let changes = plan.changes.iter();
         let changes =
             changes.map(|change| format!("{} {} {}", change.name, change.from, change.to));

@@ -24,6 +24,8 @@ Select nix explicitly to update the inputs in flake.lock, without Nix.
 Select terraform explicitly to update .terraform.lock.hcl files here and in
 subdirectories. Add --bump to raise provider and module constraints in *.tf
 files. Neither Terraform nor OpenTofu is run.
+Select pip explicitly to update the versions pinned in requirements files.
+pip finds the releases, and pip-compile or uv write their own files again.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -45,7 +47,7 @@ make it unreadable by older clients such as npm 6.
 
   Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with --dry-run.
 - **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
-- **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker, kubernetes, helm or terraform (repeatable)
+- **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker, kubernetes, helm, terraform or pip (repeatable)
 - **`--exclude-package <NAME>`** — Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
   A glob for Cargo, npm, Go, Bundler, Poetry, uv and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. Custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.

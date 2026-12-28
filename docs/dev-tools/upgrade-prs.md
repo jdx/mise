@@ -65,6 +65,9 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                                                       |
 | `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions                                            |
 
+Pinned [requirements files](/dev-tools/deps.html#requirements) are updated only by a
+group that names `pip`.
+
 With these built-in groups:
 
 - A provider of your own that lists a lock file, such as `Cargo.lock` or `Chart.lock`, in its

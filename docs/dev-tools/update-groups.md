@@ -256,14 +256,14 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `enabled`             | `false` leaves the group out, such as one from a [shared file](#extends); what it would take goes to a later group                                                                                                                                              |
 | `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                        |
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                               |
-| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `poetry`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider            |
+| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `poetry`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, `pip`, or a custom `[deps.<name>.upgrade]` provider     |
 | `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `bundler`, `poetry`, `uv`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
 | `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                                        |
 | `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                                        |
 | `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                          |
 | `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                                             |
 | `age_exclude`         | Crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                                                 |
-| `exclude_paths`       | Project-relative files or directories the `docker`, `kubernetes`, `helm`, and `terraform` providers skip                                                                                                                                                        |
+| `exclude_paths`       | Project-relative files or directories the `docker`, `kubernetes`, `helm`, `terraform`, and `pip` providers skip                                                                                                                                                 |
 | `exclude_packages`    | Packages, actions, images, Helm charts, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                                                         |
 | `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                                                                    |
 | `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                                                                |
@@ -309,7 +309,7 @@ and lists globs of package names:
   crates present only in `Cargo.lock`). `go` matches modules required by
   `go.mod`, `bundler` matches gems in `Gemfile.lock`, `uv` and `poetry` match packages in
   their lockfile, by their names in lowercase with `-` for `_` and `.`, `docker` and
-  `kubernetes` match image names, `helm` matches chart names, `git-submodule` matches the names in `.gitmodules`, `nix` matches the inputs in `flake.nix`, `terraform` matches providers and modules, such as `hashicorp/*`, and `github-actions` and custom `plan` providers match packages with
+  `kubernetes` match image names, `helm` matches chart names, `git-submodule` matches the names in `.gitmodules`, `nix` matches the inputs in `flake.nix`, `terraform` matches providers and modules, such as `hashicorp/*`, `pip` matches the packages that requirements files pin, and `github-actions` and custom `plan` providers match packages with
   an available update.
 - Custom providers with a `run` command update their files as a whole,
   so a group must take them with `["*"]` and cannot combine them with
@@ -317,7 +317,7 @@ and lists globs of package names:
 - Without `bump`, the first group taking all of a provider's packages refreshes
   the lockfile as `mise deps upgrade` does. A partial subset updates only those
   packages for `cargo`, `bundler`, `go`, `poetry`, `uv`, `github-actions`, `docker`, `kubernetes`,
-  `helm`, `git-submodule`, `nix`, `terraform`, and `plan` providers; `npm` refreshes its lockfile whole and requires `bump = true` for
+  `helm`, `git-submodule`, `nix`, `terraform`, `pip`, and `plan` providers; `npm` refreshes its lockfile whole and requires `bump = true` for
   a subset.
 - A `terraform` group without `bump` takes only the providers in lock files. Modules
   and other providers go to a later group with `bump = true`.
@@ -481,6 +481,7 @@ Some package managers have constraints on release-age filtering:
 - `bundler` requires a Bundler version that supports `bundle lock --cooldown`
   (rounded up to whole days).
 - `poetry` requires Poetry 2.4 or newer, and rounds up to whole days.
+- `pip` requires pip 26.0 or newer, for files that pip or `pip-compile` updates.
 - `docker` and `kubernetes` check when the registry received an image, which
   [not every registry says](/dev-tools/deps.html#image-registries). If a date
   cannot be verified, the update is deferred; `age_exclude` lets that image move.
