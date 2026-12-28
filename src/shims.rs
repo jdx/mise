@@ -2626,21 +2626,16 @@ fn existing_lazy_shims(
         }
     }
     let scripts = shims_are_scripts(mise_bin);
-    let existing = list_shims_in(shims_dir)?;
-    for name in &existing {
-        let key = shim_name_key(name);
-        let path = shims_dir.join(name);
+    for name in list_shims_in(shims_dir)? {
+        let key = shim_name_key(&name);
+        let path = shims_dir.join(&name);
         if wanted.as_ref().is_none_or(|wanted| wanted.contains(&key))
             // The directory can be shared with files that are not mise's.
             && is_mise_shim(&path, mise_bin).unwrap_or(false)
             // `plugin_launchers` decides on these.
             && !is_plugin_launcher(&path)
         {
-            kept.extend(kept_shim_names(
-                name,
-                is_script_shim(name, &existing),
-                scripts,
-            ));
+            kept.extend(kept_shim_names(&name, is_script_shim(&path), scripts));
         }
     }
     Ok(kept)
@@ -3045,10 +3040,12 @@ fn can_name_a_shim(name: &str, scripts: bool) -> bool {
                     .all(|c| c.is_alphanumeric() || "-_.+@".contains(c)))
 }
 
-/// Whether `file`, one of the `existing` shims, is a script of the Windows "file" mode. That
-/// mode writes them in pairs, so `tool.exe` is one if there is a `tool.exe.cmd`.
-fn is_script_shim(file: &str, existing: &HashSet<String>) -> bool {
-    cfg!(windows) && (!file.ends_with(".exe") || existing.contains(&format!("{file}.cmd")))
+/// Whether the shim at `path` is a script of the Windows "file" mode. The Git Bash one of a
+/// command called `tool.exe` has the name of the native shim of `tool`, so its text decides.
+fn is_script_shim(path: &Path) -> bool {
+    cfg!(windows)
+        && (path.extension().is_none_or(|ext| ext != "exe")
+            || read_file_prefix(path).is_ok_and(|text| text.starts_with(b"#!")))
 }
 
 /// The files to keep for the existing shim `file` of another project.
@@ -3981,11 +3978,22 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_kept_shim_goes_on_running_the_same_command() {
+        // `files` are the shims of a command: one native, or a pair of scripts.
         let kept = |files: &[&str], scripts: bool| {
-            let existing: HashSet<_> = files.iter().map(|file| file.to_string()).collect();
-            existing
+            let dir = tempfile::tempdir().unwrap();
+            files
                 .iter()
-                .flat_map(|file| kept_shim_names(file, is_script_shim(file, &existing), scripts))
+                .flat_map(|file| {
+                    let path = dir.path().join(file);
+                    if files.len() == 1 {
+                        fs::write(&path, "MZ").unwrap();
+                        // Says nothing about the shim next to it.
+                        fs::write(dir.path().join(format!("{file}.cmd")), "").unwrap();
+                    } else {
+                        add_file_shim(&path, file).unwrap();
+                    }
+                    kept_shim_names(file, is_script_shim(&path), scripts)
+                })
                 .collect::<BTreeSet<_>>()
         };
         let names = |files: &[&str]| files.iter().map(|file| file.to_string()).collect();
