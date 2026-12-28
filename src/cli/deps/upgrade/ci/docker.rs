@@ -625,18 +625,18 @@ fn workflow_images(text: &str) -> Result<Vec<Image<'_>>> {
 
 /// The images a Compose file's services pull. One a service builds is the
 /// project's own, also where another service runs it by name.
-/// `local` are the services that another file of the same project builds.
-fn compose_images<'a>(text: &'a str, local: &BTreeSet<String>) -> Result<Vec<Image<'a>>> {
+/// `built` is what the Compose files next to it build.
+fn compose_images<'a>(text: &'a str, built: &Built) -> Result<Vec<Image<'a>>> {
     // Whether a service builds its image can come from an alias, a merge key or
     // another service, so that is read with those resolved. The scalars to edit
     // are then found where they are written.
     let resolved: Vec<Value> = mise_util::yaml::from_lockfile_str(text)?;
     let written = compose_services(&resolved);
     let mut pulled = BTreeSet::new();
-    let mut own = BTreeSet::new();
+    let mut own = built.images.clone();
     for (name, service) in &written {
         let service = Service::new(&written, service);
-        if !service.local() && !local.contains(*name) {
+        if !service.local() && !built.services.contains(*name) {
             pulled.insert(*name);
         } else if let Some(name) = service.get("image").and_then(Value::as_str) {
             own.extend(image(name, 0).map(|image| image.reference.key()));
@@ -671,46 +671,54 @@ fn compose_services(resolved: &[Value]) -> Vec<(&str, &Value)> {
         .collect()
 }
 
-/// The services of the Compose file `file` that `text`, another Compose file
-/// next to it, builds. Compose merges services of the same name when it reads
-/// both, as it does with an override file.
-fn built_next_to(file: &str, text: &str) -> Result<BTreeSet<String>> {
-    let resolved: Vec<Value> = mise_util::yaml::from_lockfile_str(text)?;
-    let written = compose_services(&resolved);
-    let mut names = BTreeSet::new();
-    for (name, service) in &written {
-        let service = Service::new(&written, service);
-        if !service.builds() {
-            continue;
-        }
-        names.insert((*name).to_owned());
-        let extends = service.chain.iter().filter_map(|s| s.get("extends"));
-        names.extend(extends.filter_map(|extends| {
-            let from = extends.get("file")?.as_str()?;
-            let base = extends.get("service")?.as_str()?;
-            (from.trim_start_matches("./") == file).then(|| base.to_owned())
-        }));
-    }
-    Ok(names)
+/// What the other Compose files in a directory build. Compose merges services of
+/// the same name when it reads several, as it does with an override file.
+#[derive(Debug, Default)]
+struct Built {
+    services: BTreeSet<String>,
+    /// The images they name, by `Reference::key`.
+    images: BTreeSet<(String, String)>,
 }
 
-/// The services of the Compose file at `path` that others in its directory
-/// build. One of those that cannot be read has its own warning.
-fn built_by_siblings(path: &Path) -> Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    let (Some(dir), Some(file)) = (path.parent(), path.file_name().and_then(|f| f.to_str())) else {
-        return Ok(names);
-    };
-    for entry in std::fs::read_dir(dir)? {
-        let other = entry?.path();
-        if other != path
-            && Kind::of(Path::new(other.file_name().unwrap_or_default())) == Some(Kind::Compose)
-            && let Ok(text) = std::fs::read_to_string(&other)
-        {
-            names.extend(built_next_to(file, &text).unwrap_or_default());
+impl Built {
+    /// Adds what `text`, a file next to the Compose file `file`, builds.
+    fn read(&mut self, file: &str, text: &str) -> Result<()> {
+        let resolved: Vec<Value> = mise_util::yaml::from_lockfile_str(text)?;
+        let written = compose_services(&resolved);
+        for (name, service) in &written {
+            let service = Service::new(&written, service);
+            if !service.builds() {
+                continue;
+            }
+            self.services.insert((*name).to_owned());
+            let name = service.get("image").and_then(Value::as_str);
+            let name = name.and_then(|name| image(name, 0));
+            self.images.extend(name.map(|name| name.reference.key()));
+            let extends = service.chain.iter().filter_map(|s| s.get("extends"));
+            self.services.extend(extends.filter_map(|extends| {
+                let from = extends.get("file")?.as_str()?;
+                let base = extends.get("service")?.as_str()?;
+                (from.trim_start_matches("./") == file).then(|| base.to_owned())
+            }));
         }
+        Ok(())
     }
-    Ok(names)
+
+    /// Reads those of `files` that are next to the Compose file at `path`.
+    fn next_to(root: &Path, path: &Path, files: &[(PathBuf, Kind)]) -> Result<Self> {
+        let mut built = Self::default();
+        let file = path.file_name().and_then(|file| file.to_str());
+        for (other, kind) in files {
+            if *kind == Kind::Compose && other != path && other.parent() == path.parent() {
+                let text = std::fs::read_to_string(root.join(other))?;
+                // One that is not YAML has a warning of its own.
+                if let Err(err) = built.read(file.unwrap_or_default(), &text) {
+                    debug!("not reading what {} builds: {err:#}", other.display());
+                }
+            }
+        }
+        Ok(built)
+    }
 }
 
 /// Where the image of a Compose `service` is written: there, or where an alias
@@ -917,8 +925,15 @@ impl Kind {
         }
     }
 
-    /// The images `text`, the file at `path` in `root`, names.
-    fn images<'a>(self, root: &Path, path: &Path, text: &'a str) -> Result<Vec<Image<'a>>> {
+    /// The images `text`, the file at `path` in `root`, names. `files` are all
+    /// those the update reads.
+    fn images<'a>(
+        self,
+        root: &Path,
+        files: &[(PathBuf, Self)],
+        path: &Path,
+        text: &'a str,
+    ) -> Result<Vec<Image<'a>>> {
         let images = match self {
             Self::Dockerfile => return Ok(dockerfile_images(text)),
             Self::Workflow => {
@@ -926,7 +941,7 @@ impl Kind {
                     .wrap_err_with(|| format!("reading {}", path.display()));
             }
             Self::Compose => {
-                built_by_siblings(&root.join(path)).and_then(|local| compose_images(text, &local))
+                Built::next_to(root, path, files).and_then(|built| compose_images(text, &built))
             }
             Self::Kustomization => kubernetes::kustomization_images(text),
             Self::Manifest => kubernetes::manifest_images(text),
@@ -961,9 +976,10 @@ fn image_files(
 /// Whether a file at `root` references an image an update can move while it
 /// keeps its tag: one with a digest or a numeric tag.
 fn used(root: &Path, kind: KindOf) -> Result<bool> {
-    for (path, kind) in image_files(root, &[], kind)? {
-        let text = std::fs::read_to_string(root.join(&path))?;
-        let mut references = kind.images(root, &path, &text)?.into_iter();
+    let files = image_files(root, &[], kind)?;
+    for (path, kind) in &files {
+        let text = std::fs::read_to_string(root.join(path))?;
+        let mut references = kind.images(root, &files, path, &text)?.into_iter();
         if references.any(|image| image.reference.moves()) {
             return Ok(true);
         }
@@ -974,9 +990,10 @@ fn used(root: &Path, kind: KindOf) -> Result<bool> {
 /// The names of the images the files reference, read without resolving any.
 fn names(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    for (path, kind) in image_files(root, &opts.exclude_path, kind)? {
-        let text = std::fs::read_to_string(root.join(&path))?;
-        let references = kind.images(root, &path, &text)?;
+    let files = image_files(root, &opts.exclude_path, kind)?;
+    for (path, kind) in &files {
+        let text = std::fs::read_to_string(root.join(path))?;
+        let references = kind.images(root, &files, path, &text)?;
         names.extend(references.into_iter().map(|image| image.reference.name));
     }
     Ok(names)
@@ -994,10 +1011,11 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
     let cutoff = cutoff(opts)?;
-    for (path, kind) in image_files(root, &opts.exclude_path, kind)? {
-        let text = std::fs::read_to_string(root.join(&path))?;
+    let files = image_files(root, &opts.exclude_path, kind)?;
+    for (path, kind) in &files {
+        let text = std::fs::read_to_string(root.join(path))?;
         let mut next = text.clone();
-        let images = kind.images(root, &path, &text)?;
+        let images = kind.images(root, &files, path, &text)?;
         if images.is_empty() {
             continue;
         }
@@ -1075,7 +1093,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
                 release: None,
             });
         }
-        plan.edit(root, &path, text, next);
+        plan.edit(root, path, text, next);
     }
     Ok(plan)
 }
@@ -1190,7 +1208,7 @@ mod tests {
     fn compose_services_that_pull_an_image() {
         let input = "x-base: &base\n  image: base:1\nservices:\n  app:\n    build: .\n    image: app:1\n  worker: # runs what app builds\n    image: app:1\n  local:\n    image: tool:1\n    pull_policy: never\n  db:\n    image: 'postgres:16' # keep\n    environment:\n      image: ignored\n  cache: {image: \"redis:7\"}\n  anchored:\n    image: &img ghcr.io/org/app:v1\n  alias:\n    image: *img\n  variable:\n    image: ${REPO}/app:1\n  default:\n    image: \"postgres:${TAG:-16}\"\n  merged:\n    <<: *base\n  override: !reset null\nvolumes:\n  image: ignored\n";
         assert_eq!(
-            compose_images(input, &BTreeSet::new())
+            compose_images(input, &Built::default())
                 .unwrap()
                 .iter()
                 .map(|i| &input[i.span.clone()])
@@ -1198,18 +1216,18 @@ mod tests {
             ["base:1", "postgres:16", "redis:7", "ghcr.io/org/app:v1"]
         );
         assert!(
-            compose_images("volumes: {}\n", &BTreeSet::new())
+            compose_images("volumes: {}\n", &Built::default())
                 .unwrap()
                 .is_empty()
         );
-        assert!(compose_images("", &BTreeSet::new()).unwrap().is_empty());
-        assert!(compose_images("services:\n  a: {{ image }\n  - b\n", &BTreeSet::new()).is_err());
+        assert!(compose_images("", &Built::default()).unwrap().is_empty());
+        assert!(compose_images("services:\n  a: {{ image }\n  - b\n", &Built::default()).is_err());
     }
 
     #[test]
     fn compose_services_that_build_an_image() {
         let pulled = |input: &str| {
-            let images = compose_images(input, &BTreeSet::new()).unwrap();
+            let images = compose_images(input, &Built::default()).unwrap();
             images
                 .iter()
                 .map(|i| i.text.to_string())
@@ -1249,24 +1267,26 @@ mod tests {
     #[test]
     fn compose_services_that_a_file_next_to_it_builds() {
         let built = |text| {
-            let names = built_next_to("compose.yaml", text).unwrap();
-            names.into_iter().collect::<Vec<_>>()
+            let mut built = Built::default();
+            built.read("compose.yaml", text).unwrap();
+            built
         };
+        let services = |text| built(text).services.into_iter().collect::<Vec<_>>();
         assert_eq!(
-            built(
+            services(
                 "services:\n  app: {build: .}\n  db: {environment: {A: b}}\n  tool: {pull_policy: never}\n"
             ),
             ["app", "tool"]
         );
         assert_eq!(
-            built(
+            services(
                 "services:\n  dev: {build: ., extends: {file: ./compose.yaml, service: app}}\n  b: {build: ., extends: {file: other.yaml, service: c}}\n  d: {extends: {file: compose.yaml, service: e}}\n"
             ),
             ["app", "b", "dev"]
         );
-        let local = BTreeSet::from(["app".to_owned()]);
-        let input = "services:\n  app: {image: 'app:1'}\n  worker: {image: 'app:1'}\n  db: {image: 'postgres:16'}\n";
-        let images = compose_images(input, &local).unwrap();
+        let other = built("services:\n  app: {build: .}\n  tool: {build: ., image: 'tool:1'}\n");
+        let input = "services:\n  app: {image: 'app:1'}\n  worker: {image: 'app:1'}\n  runs: {image: 'tool:1'}\n  db: {image: 'postgres:16'}\n";
+        let images = compose_images(input, &other).unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].text, "postgres:16");
     }
@@ -1274,7 +1294,7 @@ mod tests {
     #[test]
     fn compose_images_written_outside_a_service() {
         let input = "x-image: &img postgres:16\nx-app: &app\n  image: 'redis:7.2' # shared\n  restart: always\nx-unused: {image: node:20}\nservices:\n  db: {image: *img}\n  a: {<<: *app}\n  b:\n    <<: [*app]\n    command: run\n  c: *app\n  d: {<<: *app, image: nginx:1}\n";
-        let images = compose_images(input, &BTreeSet::new()).unwrap();
+        let images = compose_images(input, &Built::default()).unwrap();
         let spans = images.iter().map(|i| &input[i.span.clone()]);
         assert_eq!(
             spans.collect::<Vec<_>>(),
@@ -1283,7 +1303,7 @@ mod tests {
         // One that a service builds is left alone there too.
         let input =
             "x-app: &app {image: 'redis:7.2'}\nservices:\n  a: *app\n  b: {<<: *app, build: .}\n";
-        assert!(compose_images(input, &BTreeSet::new()).unwrap().is_empty());
+        assert!(compose_images(input, &Built::default()).unwrap().is_empty());
     }
 
     #[test]
