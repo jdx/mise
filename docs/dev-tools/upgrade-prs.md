@@ -405,7 +405,9 @@ checks.
 `mise generate github-action` writes a workflow for GitHub only, so add this one.
 On Gitea, put it in `.gitea/workflows/`. Its `concurrency` block needs Forgejo 14
 or Gitea 1.26. On an older server two runs can overlap: neither overwrites the
-other's branch, but one of them can fail.
+other's branch, but one of them can fail. Gitea, like GitHub, can drop a waiting
+run for a newer one. If a ticked rebase box does nothing, untick it and tick it
+again.
 
 ```yaml [.forgejo/workflows/mise-upgrade.yml]
 name: mise upgrade
