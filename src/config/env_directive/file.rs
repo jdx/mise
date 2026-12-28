@@ -177,6 +177,10 @@ impl EnvResults {
             return Ok(out);
         }
         let expand = expand && crate::config::Settings::get().env_shell_expand;
+        if patterns.iter().any(|pattern| pattern.dir.is_some()) {
+            // A file that starts to match a glob is not in the env cache key.
+            ctx.results.has_uncacheable = true;
+        }
         // Accumulate loaded vars so opted-in expansion can reference values from
         // an earlier file in the same directive or an earlier env block.
         let mut acc: TeraEnvMap = ctx.exec_env.clone();
@@ -248,11 +252,9 @@ impl EnvResults {
             if !operator_owned
                 && !crate::config::config_file::env_file_trust_check_from(&p, Some(ctx.source))?
             {
-                // Trusting the file later changes nothing the cache key sees. A file that is not
-                // there has nothing to trust.
-                if p.exists() {
-                    ctx.results.has_uncacheable = true;
-                }
+                // Neither trusting the file later nor creating it changes anything the cache key
+                // sees.
+                ctx.results.has_uncacheable = true;
                 continue;
             }
             let config = ctx.config;

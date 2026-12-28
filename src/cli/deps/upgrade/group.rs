@@ -15,7 +15,7 @@ use super::go_majors::MajorPlan;
 use super::limits::Limits;
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, custom, discover,
-    github_token_vars, planner,
+    planner, publishing_token_vars,
 };
 use crate::config::Config;
 use crate::deps::DepsCommand;
@@ -688,7 +688,7 @@ pub(in crate::cli) async fn planning_env() -> Result<(BTreeMap<String, String>, 
     let ts = ToolsetBuilder::new().build(&config).await?;
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
     // A project .npmrc can send a token to its registry.
-    for key in github_token_vars() {
+    for key in publishing_token_vars() {
         env.remove(&key);
         remove.insert(key);
     }
