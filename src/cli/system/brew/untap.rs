@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use eyre::Result;
 
-use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
+use crate::config::config_file::{self, ConfigFile};
 use crate::config::{ConfigPathOptions, resolve_target_config_path};
 use crate::file::display_path;
 
@@ -70,6 +70,7 @@ impl SystemBrewUntap {
             );
             return Ok(());
         }
+        let _lock = config_file::lock_for_edit(&path)?;
         let mut cf = MiseToml::from_file(&path)?;
         for tap in &self.taps {
             cf.remove_bootstrap_brew_tap(tap)?;

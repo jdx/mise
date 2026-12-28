@@ -291,8 +291,7 @@ impl ProjectLock {
     /// that fix an advisory for a version the lockfile holds. A failed lookup
     /// only means that they wait.
     pub(super) async fn find_fixes(&mut self) {
-        // Go has no release age that a release could be excepted from.
-        let has_exceptions = matches!(self.provider, "cargo" | "npm" | "uv" | "bundler");
+        let has_exceptions = matches!(self.provider, "cargo" | "npm" | "uv" | "bundler" | "go");
         if self.cutoff.is_none() || !has_exceptions || offline() {
             return;
         }
@@ -305,15 +304,24 @@ impl ProjectLock {
         }
     }
 
+    /// The file that names the versions in use.
+    pub(super) fn listing(&self) -> &Path {
+        match self.provider {
+            "go" => &self.manifest,
+            _ => &self.lockfile,
+        }
+    }
+
     async fn look_up_fixes(&self) -> Result<Arc<Fixes>> {
         // Planning a group reads the same lockfile for each of its pull requests.
         static FOUND: Lazy<Mutex<HashMap<String, Arc<Fixes>>>> = Lazy::new(Default::default);
-        let contents = std::fs::read_to_string(&self.lockfile)?;
-        let key = crate::hash::hash_to_str(&(&self.lockfile, &contents));
+        let path = self.listing();
+        let contents = std::fs::read_to_string(path)?;
+        let key = crate::hash::hash_to_str(&(path, &contents));
         if let Some(fixes) = FOUND.lock().unwrap().get(&key) {
             return Ok(fixes.clone());
         }
-        let locked = osv(locked(&self.lockfile, &contents, None).await?);
+        let locked = osv(locked(path, &contents, None).await?);
         let ids = audit::advisory_ids(&locked).await?;
         let known = details(&ids).await?;
         let held = |ids: &Vec<String>| -> Vec<Advisory> {

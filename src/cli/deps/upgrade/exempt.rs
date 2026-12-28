@@ -569,6 +569,7 @@ mod tests {
             fixes: found.into(),
             cutoff: Some(CUTOFF.parse().unwrap()),
             limits: Default::default(),
+            selected: vec![],
             command: DepsCommand {
                 program: "uv".into(),
                 args: vec!["lock".into(), "--upgrade".into()],

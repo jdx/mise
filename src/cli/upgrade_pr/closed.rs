@@ -11,8 +11,9 @@ use itertools::Itertools;
 use crate::hash::hash_sha256_to_str;
 
 use super::deps_upgrade::PlannedChange;
+use super::forge::{Forge, PullCommit, PullRequest};
 use super::lock_changes::LockChange;
-use super::{GithubRepo, PullCommit, PullRequest, Target, ToolChange, has_trailers, is_fixup};
+use super::{Target, ToolChange, has_trailers, is_fixup};
 
 /// Starts the line that names the updates in a description.
 const MARKER: &str = "<!-- mise updates:";
@@ -76,7 +77,7 @@ impl Updates {
     /// someone who took those commits over lets mise update the branch again.
     pub(super) async fn turned_down(
         &self,
-        repo: &GithubRepo,
+        repo: &dyn Forge,
         target: &Target,
         fixup_authors: &[String],
     ) -> Result<Option<PullRequest>> {
@@ -111,17 +112,11 @@ impl Updates {
 /// A merge brings in other commits, whoever made it.
 fn only_own(commits: &[PullCommit], branch: &str, fixup_authors: &[String]) -> bool {
     !commits.is_empty()
-        && commits.iter().all(
-            |PullCommit {
-                 commit, parents, ..
-             }| {
-                let tree = commit.tree.as_ref().map_or("", |tree| &tree.sha);
-                let author = commit.author.as_ref().map_or("", |author| &author.email);
-                parents.len() <= 1
-                    && (has_trailers(&commit.message, branch, tree)
-                        || is_fixup(&commit.message, author, branch, fixup_authors))
-            },
-        )
+        && commits.iter().all(|commit| {
+            commit.parents <= 1
+                && (has_trailers(&commit.message, branch, &commit.tree)
+                    || is_fixup(&commit.message, &commit.author, branch, fixup_authors))
+        })
 }
 
 /// The hidden line that names the updates, or nothing without any to name.
@@ -211,16 +206,12 @@ mod tests {
 
     #[test]
     fn commits_someone_added_are_told_from_mises() {
-        let commit = |tree: &str, email: &str, message: &str| -> PullCommit {
-            serde_json::from_value(serde_json::json!({
-                "sha": "0",
-                "commit": {
-                    "message": message,
-                    "author": { "email": email },
-                    "tree": { "sha": tree },
-                },
-            }))
-            .unwrap()
+        let commit = |tree: &str, email: &str, message: &str| PullCommit {
+            sha: "0".into(),
+            message: message.into(),
+            author: email.into(),
+            tree: tree.into(),
+            parents: 1,
         };
         let own = "Upgrade\n\nMise-Upgrade-Branch: mise/upgrade\nMise-Upgrade-Tree: abc\n";
         let bot = ["bot@example.com".to_string()];
@@ -230,7 +221,7 @@ mod tests {
         assert!(only_own(&[mise(), commit("def", &bot[0], "Relock")]));
         assert!(!only_own(&[mise(), commit("def", "me@example.com", "Fix")]));
         let mut merge = commit("def", &bot[0], "Merge");
-        merge.parents = serde_json::from_str("[{}, {}]").unwrap();
+        merge.parents = 2;
         assert!(!only_own(&[mise(), merge]));
         // An amended commit no longer has the tree it names.
         assert!(!only_own(&[commit("def", "me@example.com", own)]));

@@ -23,9 +23,11 @@ use regex::Regex;
 use serde::Deserialize;
 
 use super::deps_upgrade::{self, PlannedChange};
+use super::forge::{Forge, PullRequest};
+use super::github::GithubRepo;
 use super::links::Source;
 use super::lock_changes::LockChange;
-use super::{BODY_LIMIT, GithubRepo, PullRequest, ToolChange};
+use super::{BODY_LIMIT, ToolChange};
 use crate::backend::{go_private_modules, names_from_public_registry};
 use crate::cli::deps::upgrade::advisories::{is_private_module, module_globs};
 
@@ -138,7 +140,7 @@ async fn named(root: &Path, changes: &[LockChange]) -> Named {
 /// first. `direct` are the packages its manifests require, and `asked` what
 /// [`named`] found.
 fn items(
-    own: &GithubRepo,
+    own: Option<&GithubRepo>,
     tools: &[ToolChange],
     changes: &[PlannedChange],
     lock_changes: &[LockChange],
@@ -208,7 +210,7 @@ fn items(
 
 /// The repository and tag of the GitHub release at `url`, on github.com or the
 /// server the pull request is on.
-fn release(url: &str, own: &GithubRepo) -> Option<(GithubRepo, String)> {
+fn release(url: &str, own: Option<&GithubRepo>) -> Option<(GithubRepo, String)> {
     let url = url::Url::parse(url).ok()?;
     let mut path = url.path_segments()?;
     let (owner, name) = (path.next()?, path.next()?);
@@ -218,7 +220,8 @@ fn release(url: &str, own: &GithubRepo) -> Option<(GithubRepo, String)> {
     let tag = urlencoding::decode(&path.join("/")).ok()?.into_owned();
     let origin = url.origin().ascii_serialization();
     let repo = GithubRepo::from_remote_url(&format!("{origin}/{owner}/{name}")).ok()?;
-    let known = origin == "https://github.com" || repo.api_url == own.api_url;
+    let known =
+        origin == "https://github.com" || own.is_some_and(|own| repo.api_url == own.api_url);
     (known && !tag.is_empty()).then_some((repo, tag))
 }
 
@@ -905,14 +908,21 @@ pub(super) struct Pending {
 /// Prepares the notes for the pull request at `head`. The rest waits for
 /// others, or runs what the project's `[env]` does, so it can come once the
 /// checkout is as it was.
-pub(super) async fn prepare(own: &GithubRepo, head: String, updates: Updates) -> Pending {
+pub(super) async fn prepare(own: &dyn Forge, head: String, updates: Updates) -> Pending {
     let Updates {
         tools,
         changes,
         lock_changes,
         direct,
     } = &updates;
-    let items = items(own, tools, changes, lock_changes, direct, &Named::new());
+    let items = items(
+        own.github(),
+        tools,
+        changes,
+        lock_changes,
+        direct,
+        &Named::new(),
+    );
     let cargo = match needs_cargo(&items) {
         true => crate_urls().await,
         false => None,
@@ -927,7 +937,7 @@ pub(super) async fn prepare(own: &GithubRepo, head: String, updates: Updates) ->
 /// Comments the `pending` notes on `pull`, or edits the comment that has them.
 /// `root` is the project's checkout. Only warns when it cannot: the pull
 /// request is published either way.
-pub(super) async fn publish(own: &GithubRepo, pull: &PullRequest, root: &Path, pending: Pending) {
+pub(super) async fn publish(own: &dyn Forge, pull: &PullRequest, root: &Path, pending: Pending) {
     let Pending {
         head,
         updates:
@@ -940,7 +950,14 @@ pub(super) async fn publish(own: &GithubRepo, pull: &PullRequest, root: &Path, p
         cargo,
     } = pending;
     let asked = named(root, &lock_changes).await;
-    let mut items = items(own, &tools, &changes, &lock_changes, &direct, &asked);
+    let mut items = items(
+        own.github(),
+        &tools,
+        &changes,
+        &lock_changes,
+        &direct,
+        &asked,
+    );
     let skipped = items.len().saturating_sub(MAX_ITEMS);
     items.truncate(MAX_ITEMS);
     let mut updates = items
@@ -957,7 +974,7 @@ pub(super) async fn publish(own: &GithubRepo, pull: &PullRequest, root: &Path, p
     for update in &mut updates {
         update.read = read.contains(&update.id);
     }
-    let body = |now: &str| comment_body(&sections, &updates, skipped, &own.host, now);
+    let body = |now: &str| comment_body(&sections, &updates, skipped, own.host(), now);
     // The lookup takes a while, in which another run can publish newer versions
     // and their notes.
     match own.head(pull.number).await {
@@ -1267,11 +1284,11 @@ mod tests {
     fn releases_are_read_from_known_servers() {
         let own = repo("https://ghe.example/acme/app");
         assert_eq!(
-            release("https://github.com/o/r/releases/tag/sub%2Fv1", &own),
+            release("https://github.com/o/r/releases/tag/sub%2Fv1", Some(&own)),
             Some((repo("https://github.com/o/r"), "sub/v1".into()))
         );
         assert_eq!(
-            release("https://ghe.example/o/r/releases/tag/v1", &own),
+            release("https://ghe.example/o/r/releases/tag/v1", Some(&own)),
             Some((repo("https://ghe.example/o/r"), "v1".into()))
         );
         for url in [
@@ -1280,7 +1297,7 @@ mod tests {
             "https://github.com/o/r/releases/v1",
             "https://releases.rs/docs/1.80.0/",
         ] {
-            assert_eq!(release(url, &own), None, "{url}");
+            assert_eq!(release(url, Some(&own)), None, "{url}");
         }
     }
 
@@ -1387,7 +1404,7 @@ mod tests {
         let known = asked(&[("a", true), ("b", true), ("@acme/x", false)]);
         assert_eq!(locked.len(), 4);
         let found = items(
-            &own,
+            Some(&own),
             &[
                 tool(
                     "node",
@@ -1408,7 +1425,7 @@ mod tests {
         // When nothing says which ones are public, none is asked about, and
         // each still is the update it was.
         let direct = BTreeSet::new();
-        let untold = items(&own, &[], &[], &locked, &direct, &asked(&[]));
+        let untold = items(Some(&own), &[], &[], &locked, &direct, &asked(&[]));
         let is_untold = |item: &Item| item.origin == Origin::Untold(Source::Npm);
         assert_eq!(untold.iter().filter(|item| is_untold(item)).count(), 3);
         let same = |item: &&Item| item.name == "a";
@@ -1427,7 +1444,7 @@ mod tests {
             let is_public = !change.name().starts_with("github.com/acme");
             (named_by(change), is_public)
         });
-        let found = items(&own, &[], &[], &go, &direct, &known.collect());
+        let found = items(Some(&own), &[], &[], &go, &direct, &known.collect());
         let names = found.iter().map(|item| item.name.as_str()).collect_vec();
         assert_eq!(names, ["github.com/o/y"]);
     }
