@@ -279,8 +279,14 @@ impl ProjectLock {
         let execute = |cmd: &DepsCommand| -> Result<()> {
             // It can write the lockfile and then fail.
             let result = execute(cmd);
-            *wrote.borrow_mut() = std::fs::read_to_string(&self.lockfile).ok();
-            result
+            match std::fs::read_to_string(&self.lockfile) {
+                Ok(text) => {
+                    *wrote.borrow_mut() = Some(text);
+                    result
+                }
+                // Unread, it is unchecked. What was read before still counts.
+                Err(err) => result.and(Err(err.into())),
+            }
         };
         let run = || -> Result<()> {
             if pinned.is_empty() {
