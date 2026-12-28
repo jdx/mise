@@ -16,6 +16,8 @@ commit() { # <repository> <name> <date>
 at() { git -C "$remotes/$1" rev-parse "$2^{commit}"; }
 for repo in branch tagged followed; do
   git init -q -b main "$remotes/$repo"
+  # As GitHub does, so mise gets no files.
+  git -C "$remotes/$repo" config uploadpack.allowFilter true
   commit $repo one 2020-01-01T00:00:00Z
 done
 git -C "$remotes/tagged" tag v1.0.0

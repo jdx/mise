@@ -594,7 +594,8 @@ impl Scratch {
             );
         }
         let date = |commit: &str| -> Result<i64> {
-            let args = ["show", "--no-patch", "--format=%ct", commit];
+            // `git show` would need the files, which are not here.
+            let args = ["log", "--no-walk", "--format=%ct", commit];
             Ok(self.read(&args)?.trim().parse()?)
         };
         Ok(date(commit)? >= date(other)?)
