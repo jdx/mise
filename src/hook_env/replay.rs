@@ -6,12 +6,17 @@
 //! current and the new shell starts from the same environment, that output is what a full run
 //! would print.
 //!
-//! The output holds the values of `[env]`, so the caller does not save one with values that the
-//! environment cache would not store either.
+//! The files hold the values of `[env]`, so the caller does not save one with values that the
+//! environment cache would not store either. A value the shell had before mise is not written:
+//! only its name is, and a replay takes the value from the environment it was given, which it
+//! has checked is the same one.
 
-use super::HookEnvSession;
+use super::{HookEnvSession, build_env_commands, clear_old_env_patches, session_paths};
 use crate::config::{Settings, SettingsExt};
+use crate::env::PATH_KEY;
+use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvDiffPatches, EnvMap};
 use crate::hash::hash_to_str;
+use crate::shell::{Shell, ShellType, get_shell};
 use crate::{dirs, env, tool_update};
 use eyre::Result;
 use serde::{Deserialize, Serialize};
@@ -25,13 +30,19 @@ const ENTRY_VERSION: u32 = 1;
 const ENV_ONLY_ENV: &str = "__MISE_HOOK_ENV_ONLY";
 const SESSION_DIR_ENV: &str = "__MISE_HOOK_ENV_SESSION_DIR";
 
-/// Variables that differ between two shells without changing what mise builds for them.
-const IGNORED_ENV: [&str; 5] = ["_", "SHLVL", "OLDPWD", "TRACEPARENT", "TRACESTATE"];
+const DIFF_ENV: &str = "__MISE_DIFF";
+
+/// Set anew by the shell for each command it runs.
+const LAST_COMMAND_ENV: &str = "_";
+/// Variables that differ between two shells, and matter only to a config that names one.
+const VOLATILE_ENV: [&str; 4] = ["SHLVL", "OLDPWD", "TRACEPARENT", "TRACESTATE"];
 
 /// What this process was started with, before mise changed any of it.
 struct Inherited {
     cwd: PathBuf,
     env: String,
+    /// The same for [`VOLATILE_ENV`].
+    volatile: String,
     at: SystemTime,
 }
 
@@ -45,12 +56,83 @@ struct Entry {
     shell: String,
     /// [`Inherited::env`] of the run that wrote it.
     env: String,
+    /// [`Inherited::volatile`], when one of the session's files names such a variable.
+    volatile: Option<String>,
     /// When to stop using it, in milliseconds since the epoch.
     expires: u128,
     /// [`HookEnvSession::file_signatures`] of `session`.
     files: String,
     session: HookEnvSession,
-    output: String,
+    patches: Vec<Patch>,
+}
+
+/// An [`EnvDiffOperation`] without the values the shell had before mise.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+enum Patch {
+    Set(String, String),
+    /// Set the variable to the value it has in the pristine environment.
+    Caller(String),
+    Remove(String),
+    /// Set `__MISE_DIFF`, whose `old` values are the pristine ones.
+    Diff {
+        v: u32,
+        old: Vec<String>,
+        new: Vec<(String, String)>,
+        #[serde(with = "session_paths")]
+        path: Vec<PathBuf>,
+    },
+}
+
+impl Patch {
+    /// `None` when the patch holds an earlier value that `pristine` does not.
+    fn new(op: &EnvDiffOperation, pristine: &EnvMap) -> Option<Self> {
+        Some(match op {
+            EnvDiffOperation::Remove(key) => Self::Remove(key.clone()),
+            EnvDiffOperation::Add(key, value) | EnvDiffOperation::Change(key, value) => {
+                if key == DIFF_ENV {
+                    let diff = EnvDiff::deserialize(value).ok()?;
+                    if diff.old.iter().any(|(k, v)| pristine.get(k) != Some(v)) {
+                        return None;
+                    }
+                    Self::Diff {
+                        v: diff.v,
+                        old: diff.old.into_keys().collect(),
+                        new: diff.new.into_iter().collect(),
+                        path: diff.path,
+                    }
+                } else if key != PATH_KEY.as_str() && pristine.get(key) == Some(value) {
+                    Self::Caller(key.clone())
+                } else {
+                    Self::Set(key.clone(), value.clone())
+                }
+            }
+        })
+    }
+
+    fn into_op(self, pristine: &EnvMap) -> Option<EnvDiffOperation> {
+        let caller = |key: String| {
+            let value = pristine.get(&key)?.clone();
+            Some((key, value))
+        };
+        Some(match self {
+            Self::Set(key, value) => EnvDiffOperation::Add(key, value),
+            Self::Caller(key) => {
+                let (key, value) = caller(key)?;
+                EnvDiffOperation::Add(key, value)
+            }
+            Self::Remove(key) => EnvDiffOperation::Remove(key),
+            Self::Diff { v, old, new, path } => {
+                // Its `new` values are digests already, which `EnvDiff::serialize` would hash.
+                let diff = EnvDiff {
+                    v,
+                    old: old.into_iter().map(caller).collect::<Option<_>>()?,
+                    new: new.into_iter().collect(),
+                    path,
+                };
+                EnvDiffOperation::Add(DIFF_ENV.into(), super::serialize(&diff).ok()?)
+            }
+        })
+    }
 }
 
 impl Entry {
@@ -60,6 +142,10 @@ impl Entry {
             && self.mise == env!("CARGO_PKG_VERSION")
             && self.shell == shell
             && self.env == inherited.env
+            && self
+                .volatile
+                .as_ref()
+                .is_none_or(|volatile| *volatile == inherited.volatile)
             && self.session.dir.as_ref() == Some(&inherited.cwd)
             && super::mtime_to_millis(inherited.at) < self.expires
             && self.session.file_signatures() == self.files
@@ -73,7 +159,7 @@ impl Entry {
 /// The options of a `hook-env` command line that decide whether it can be replayed.
 #[derive(Debug, Default, PartialEq)]
 struct Request {
-    shell: Option<String>,
+    shell: Option<ShellType>,
     session_dir: Option<PathBuf>,
     env_only: bool,
 }
@@ -87,7 +173,7 @@ impl Request {
             session_dir: var(SESSION_DIR_ENV)
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from),
-            env_only: var(ENV_ONLY_ENV).is_some_and(|value| value == "1" || value == "true"),
+            env_only: var(ENV_ONLY_ENV).is_some_and(|value| is_truthy(&value)),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -97,7 +183,15 @@ impl Request {
             };
             match name {
                 "--env-only" if value.is_none() => request.env_only = true,
-                "-s" | "--shell" => request.shell = Some(value.or_else(|| args.next().cloned())?),
+                "-s" | "--shell" => {
+                    let name = value.or_else(|| args.next().cloned())?;
+                    // `parse` also takes a path or `sh`, which the option refuses.
+                    let shell: ShellType = name.parse().ok()?;
+                    if name != shell.to_string() && name != "powershell" {
+                        return None;
+                    }
+                    request.shell = Some(shell);
+                }
                 "--session-dir" => {
                     request.session_dir =
                         Some(PathBuf::from(value.or_else(|| args.next().cloned())?));
@@ -109,13 +203,33 @@ impl Request {
     }
 }
 
-fn env_fingerprint(vars: impl Iterator<Item = (String, String)>) -> String {
-    let mut vars: Vec<_> = vars
-        .filter(|(key, _)| !IGNORED_ENV.contains(&key.as_str()))
-        .collect();
+/// Whether this `hook-env` run was asked for tools and `[env]` alone. True for other commands,
+/// which set nothing up in the shell.
+pub(super) fn env_only_requested() -> bool {
+    let args = env::ARGS.read().unwrap();
+    args.get(1).is_none_or(|arg| arg != "hook-env")
+        || args.iter().any(|arg| arg == "--env-only")
+        || env::var(ENV_ONLY_ENV).is_ok_and(|value| is_truthy(&value))
+}
+
+fn is_truthy(value: &str) -> bool {
+    value == "1" || value == "true"
+}
+
+/// Fingerprints of `vars`: of all but the volatile ones, and of those.
+fn env_fingerprints(vars: impl Iterator<Item = (String, String)>) -> (String, String) {
+    let mut vars: Vec<_> = vars.filter(|(key, _)| key != LAST_COMMAND_ENV).collect();
     vars.sort();
-    // `.miserc.toml` can choose the environments too, and is not one of the session's files.
-    hash_to_str(&(vars, &*env::MISE_ENV))
+    let (volatile, vars): (Vec<_>, Vec<_>) = vars
+        .into_iter()
+        .partition(|(key, _)| VOLATILE_ENV.contains(&key.as_str()));
+    // `.miserc.toml` decides which config files load, and is not one of the session's files.
+    // Its settings rather than its times are compared, because it can hold templates.
+    let miserc = format!("{:?}", crate::config::miserc::get());
+    (
+        hash_to_str(&(vars, &*env::MISE_ENV, miserc)),
+        hash_to_str(&volatile),
+    )
 }
 
 fn entry_path(dir: &Path, cwd: &Path, shell: &str) -> PathBuf {
@@ -131,40 +245,63 @@ pub fn try_replay(args: &[String]) -> bool {
     else {
         return false;
     };
-    let (Some(dir), Some(shell), true) = (request.session_dir, request.shell, request.env_only)
-    else {
+    let (Some(dir), true) = (request.session_dir, request.env_only) else {
         return false;
     };
+    // Without `--shell` a full run takes it from the environment, and so does this.
+    let Some(shell) = get_shell(request.shell) else {
+        return false;
+    };
+    let shell_name = shell.to_string();
     let Some(cwd) = dirs::CWD.clone() else {
         return false;
     };
-    let inherited = INHERITED.get_or_init(|| Inherited {
-        cwd,
-        env: env_fingerprint(env::vars_safe()),
-        at: SystemTime::now(),
+    let inherited = INHERITED.get_or_init(|| {
+        let (env, volatile) = env_fingerprints(env::vars_safe());
+        Inherited {
+            cwd,
+            env,
+            volatile,
+            at: SystemTime::now(),
+        }
     });
-    let Some(entry) = std::fs::read_to_string(entry_path(&dir, &inherited.cwd, &shell))
+    let Some(entry) = std::fs::read_to_string(entry_path(&dir, &inherited.cwd, &shell_name))
         .ok()
         .and_then(|raw| super::deserialize::<Entry>(raw).ok())
     else {
         return false;
     };
     // An opted-in tool's update check is due: the full run starts it.
-    if !entry.is_current(inherited, &shell) || tool_update::prompt_check_due() {
+    if !entry.is_current(inherited, &shell_name) || tool_update::prompt_check_due() {
         return false;
     }
+    let Some(patches) = restore(entry.patches, &env::PRISTINE_ENV) else {
+        return false;
+    };
+    let undo = clear_old_env_patches(&*shell);
     // A failed write means nobody reads the output, and a full run would only print it again.
-    let _ = print(&entry.output);
+    let _ = print(&format!(
+        "{}{}",
+        build_env_commands(&*shell, &undo),
+        build_env_commands(&*shell, &patches)
+    ));
     true
+}
+
+fn restore(patches: Vec<Patch>, pristine: &EnvMap) -> Option<EnvDiffPatches> {
+    patches
+        .into_iter()
+        .map(|patch| patch.into_op(pristine))
+        .collect()
 }
 
 fn print(output: &str) -> std::io::Result<()> {
     miseprint!("{output}")
 }
 
-/// Keeps `output` in `dir` for the next shell that starts like this one. Failing to is not an
+/// Keeps `patches`, what this run set, in `dir` for the next shell that starts like this one. Failing to is not an
 /// error: a sandboxed agent may not be allowed to write there.
-pub fn save(dir: &Path, shell: &str, session: HookEnvSession, output: String) {
+pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &EnvDiffPatches) {
     let Some(inherited) = INHERITED.get() else {
         return;
     };
@@ -172,22 +309,50 @@ pub fn save(dir: &Path, shell: &str, session: HookEnvSession, output: String) {
         debug!("hook-env: not keeping the environment: {reason}");
         return;
     }
+    let Some(patches) = patches
+        .iter()
+        .map(|op| Patch::new(op, &env::PRISTINE_ENV))
+        .collect::<Option<Vec<_>>>()
+    else {
+        debug!("hook-env: not keeping the environment: it undoes values the shell did not have");
+        return;
+    };
+    let shell = shell.to_string();
+    let path = entry_path(dir, &inherited.cwd, &shell);
     let entry = Entry {
         v: ENTRY_VERSION,
         mise: env!("CARGO_PKG_VERSION").to_string(),
-        shell: shell.to_string(),
+        shell,
         env: inherited.env.clone(),
+        volatile: names_volatile_env(&session).then(|| inherited.volatile.clone()),
         expires: super::mtime_to_millis(inherited.at)
             .saturating_add(Settings::get().env_cache_ttl().as_millis()),
         files: session.file_signatures(),
         session,
-        output,
+        patches,
     };
-    let path = entry_path(dir, &inherited.cwd, shell);
     match write(&path, &entry) {
         Ok(()) => debug!("hook-env: kept the environment in {}", path.display()),
         Err(err) => debug!("hook-env: could not keep the environment: {err:#}"),
     }
+}
+
+/// Whether a file the session was built from mentions one of [`VOLATILE_ENV`]. A template that
+/// dumps the whole environment, or a program that reads one unasked, is not noticed.
+fn names_volatile_env(session: &HookEnvSession) -> bool {
+    const MAX_READ: u64 = 1024 * 1024;
+    session
+        .files()
+        .filter(|path| !session.moved_to_share(path))
+        .filter(|path| {
+            path.metadata()
+                .is_ok_and(|stat| stat.is_file() && stat.len() <= MAX_READ)
+        })
+        .filter_map(|path| std::fs::read(path).ok())
+        .any(|content| {
+            let content = String::from_utf8_lossy(&content);
+            VOLATILE_ENV.iter().any(|key| content.contains(key))
+        })
 }
 
 /// Why a later run would not print what this one did, although the session looks the same.
@@ -206,13 +371,13 @@ fn not_replayable(inherited: &Inherited, session: &HookEnvSession) -> Option<&'s
     {
         return Some("the working directory changed");
     }
-    // A file edited while this run read it can carry the time of the edit it missed. The
-    // second before allows for file systems with coarse times.
+    // A file changed while this run read it may not be what the output was made from, and the
+    // entry would record it as it is now. The second before allows for coarse file times.
     let started = inherited
         .at
         .checked_sub(Duration::from_secs(1))
         .unwrap_or(UNIX_EPOCH);
-    if session.latest_update >= super::mtime_to_millis(started) {
+    if session.last_change() >= super::mtime_to_millis(started) {
         return Some("a file it depends on just changed");
     }
     None
@@ -250,7 +415,7 @@ mod tests {
     #[test]
     fn reads_options_from_flags_and_variables() {
         let expected = Request {
-            shell: Some("zsh".into()),
+            shell: Some(ShellType::Zsh),
             session_dir: Some("a=b".into()),
             env_only: true,
         };
@@ -271,6 +436,7 @@ mod tests {
             &["-s", "zsh", "-C", "dir"],
             &["-s"],
             &["-szsh"],
+            &["-s", "sh"],
             &["--session-dir"],
         ] {
             assert_eq!(parse(args, &[]), None, "{args:?}");
@@ -279,12 +445,47 @@ mod tests {
 
     #[test]
     fn fingerprint_covers_all_but_the_ignored_variables() {
-        let print = |vars: &[(&str, &str)]| {
-            env_fingerprint(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())))
-        };
-        let base = print(&[("A", "1"), ("B", "2")]);
-        assert_eq!(print(&[("B", "2"), ("SHLVL", "3"), ("A", "1")]), base);
-        assert_ne!(print(&[("A", "1"), ("B", "3")]), base);
-        assert_ne!(print(&[("A", "1")]), base);
+        let print = |vars: &[(&str, &str)]| env_fingerprints(map(vars).into_iter());
+        let (base, volatile) = print(&[("A", "1"), ("B", "2")]);
+        let other = print(&[("B", "2"), ("SHLVL", "3"), ("_", "x"), ("A", "1")]);
+        assert_eq!(other.0, base);
+        assert_ne!(other.1, volatile);
+        assert_ne!(print(&[("A", "1"), ("B", "3")]).0, base);
+        assert_ne!(print(&[("A", "1")]).0, base);
+    }
+
+    fn map(vars: &[(&str, &str)]) -> EnvMap {
+        vars.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn patches_hold_no_value_the_shell_had_before() {
+        let pristine = map(&[("TOKEN", "caller-secret"), ("KEPT", "caller-kept")]);
+        let diff = EnvDiff::new(&pristine, map(&[("TOKEN", "project"), ("NEW", "1")]));
+        let ops = vec![
+            EnvDiffOperation::Change("TOKEN".into(), "project".into()),
+            EnvDiffOperation::Add("KEPT".into(), "caller-kept".into()),
+            EnvDiffOperation::Remove("GONE".into()),
+            EnvDiffOperation::Add(DIFF_ENV.into(), diff.serialize().unwrap()),
+        ];
+        let patches: Vec<Patch> = ops
+            .iter()
+            .map(|op| Patch::new(op, &pristine).unwrap())
+            .collect();
+        let stored = format!("{patches:?}");
+        assert!(stored.contains("project"));
+        assert!(!stored.contains("caller-"), "{stored}");
+
+        // A replay gives the shell exactly what the full run did.
+        let shell = ShellType::Bash.as_shell();
+        let restored = restore(patches, &pristine).unwrap();
+        assert_eq!(
+            build_env_commands(&*shell, &restored),
+            build_env_commands(&*shell, &ops)
+        );
+        // An earlier value that is not the caller's has no other source.
+        assert!(Patch::new(&ops[3], &map(&[("TOKEN", "other")])).is_none());
     }
 }

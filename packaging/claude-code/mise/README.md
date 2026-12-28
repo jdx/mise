@@ -22,8 +22,9 @@ Run `mise install` in a project to install its tools. If its config needs trust,
 
 ## What it runs
 
-- When a session starts, `hooks/session-start.sh` adds a few lines to the environment file Claude Code keeps for that session. They run `mise hook-env` before each Bash command. `mise hook-env` reads the mise config that applies to the current directory. If you have trusted that config, this includes the scripts and templates in its `[env]`. Shell aliases, completions and `[hooks]` are left out.
+- When a session starts, `hooks/session-start.sh` adds a few lines to the environment file Claude Code keeps for that session. They run `mise hook-env` before each Bash command. `mise hook-env` reads the mise config that applies to the current directory. If you have trusted that config, this includes the scripts and templates in its `[env]`. The hook leaves out shell aliases, completions and `[hooks]`.
 - mise keeps the environment it printed in a directory beside that file, which only you can read, and reuses it until something it depends on changes. An environment with decrypted values or ones marked `redact = true` is not kept.
+- Both of these need a mise whose `hook-env` has the `--env-only` option. With an older one the plugin still works, but every command loads the config again and gets aliases, completions and hooks too.
 - When Claude uses the skill, it runs `mise --cd / skills ls --json` and reads the files at the path that prints.
 
 The plugin has no server, makes no network requests of its own, and collects no data. mise can use the network, for example to look up tool versions.

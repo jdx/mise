@@ -629,7 +629,13 @@ impl Toolset {
             caller_env_keys: env_results.caller_env_keys,
             user_paths,
             tool_paths,
-            watch_files: env_results.watch_files,
+            // The files a `tools = true` directive loaded are listed nowhere else.
+            watch_files: env_results
+                .watch_files
+                .into_iter()
+                .chain(env_results.env_files)
+                .chain(env_results.env_scripts)
+                .collect(),
             cacheable: !env_results.has_uncacheable,
         };
         Ok((split, assigned))

@@ -410,7 +410,11 @@ pub fn schedule_dir_change_hooks() -> bool {
 }
 
 pub(crate) fn dir_change() -> Option<(Option<PathBuf>, PathBuf)> {
-    match (&PREV_SESSION.dir, &*dirs::CWD) {
+    // `hook-env --env-only` set no aliases and ran no hooks, so for a run that does both the
+    // shell enters the directory now.
+    let entered = !PREV_SESSION.env_only || replay::env_only_requested();
+    let previous = PREV_SESSION.dir.as_ref().filter(|_| entered);
+    match (previous, &*dirs::CWD) {
         (Some(old), Some(new)) if old != new => {
             trace!("dir change: {:?} -> {:?}", old, new);
             Some((Some(old.clone()), new.clone()))
@@ -524,6 +528,9 @@ pub struct HookEnvSession {
     dir: Option<PathBuf>,
     env_var_hash: String,
     latest_update: u128,
+    /// Whether the shell only got what `hook-env --env-only` prints.
+    #[serde(default)]
+    pub env_only: bool,
     /// Whether the full run that wrote this session found `hook_env.chpwd_only`
     /// off and `hook_env.cache_ttl` unset, which lets the fast path skip
     /// loading settings. False in sessions from older mise versions.
@@ -558,10 +565,30 @@ impl HookEnvSession {
                     let stat = (!self.moved_to_share(path))
                         .then(|| path.metadata().ok())
                         .flatten();
-                    (path, stat.as_ref().map(file_identity))
+                    (path, stat.map(|stat| file_identity(path, &stat)))
                 })
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// When the newest of the session's files last changed, in milliseconds since the epoch.
+    /// On unix that includes a change that kept the file's modification time.
+    fn last_change(&self) -> u128 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.files()
+                .filter(|path| !self.moved_to_share(path))
+                .filter_map(|path| path.metadata().ok())
+                .map(|stat| {
+                    let secs = u128::try_from(stat.ctime()).unwrap_or(0);
+                    let nanos = u128::try_from(stat.ctime_nsec()).unwrap_or(0);
+                    secs * 1000 + nanos / 1_000_000
+                })
+                .fold(self.latest_update, u128::max)
+        }
+        #[cfg(not(unix))]
+        self.latest_update
     }
 
     /// Whether the files the session was built from have changed since: a loaded
@@ -685,7 +712,7 @@ impl HookEnvSession {
 
 /// Tells a file from the one that was at its path before.
 #[cfg(unix)]
-fn file_identity(stat: &std::fs::Metadata) -> impl std::hash::Hash + use<> {
+fn file_identity(_path: &Path, stat: &std::fs::Metadata) -> impl std::hash::Hash + use<> {
     use std::os::unix::fs::MetadataExt;
     (
         stat.ino(),
@@ -695,9 +722,21 @@ fn file_identity(stat: &std::fs::Metadata) -> impl std::hash::Hash + use<> {
     )
 }
 
+/// Windows has a change time too, but the standard library does not offer it, so a file is
+/// known by what it holds. Config, dotenv and script files are small; a larger watched file
+/// goes by its times and size alone.
 #[cfg(not(unix))]
-fn file_identity(stat: &std::fs::Metadata) -> impl std::hash::Hash + use<> {
-    (stat.len(), stat.modified().ok(), stat.created().ok())
+fn file_identity(path: &Path, stat: &std::fs::Metadata) -> impl std::hash::Hash + use<> {
+    const MAX_READ: u64 = 1024 * 1024;
+    let content = (stat.is_file() && stat.len() <= MAX_READ)
+        .then(|| std::fs::read(path).ok())
+        .flatten();
+    (
+        stat.len(),
+        stat.modified().ok(),
+        stat.created().ok(),
+        content,
+    )
 }
 
 /// Deps sources as configured, which stay few however many files they cover,
@@ -1030,6 +1069,7 @@ pub async fn build_session(
         loaded_tools,
         config_paths,
         latest_update: mtime_to_millis(max_modtime),
+        env_only: false,
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
     })
 }

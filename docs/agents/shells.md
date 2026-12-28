@@ -58,7 +58,8 @@ The plugin has two parts, and both use the mise you have installed:
   nothing when `mise` is not on the `PATH` of Claude's shell. In that case add
   mise's directory to `PATH`, or set up the hook by hand with an absolute path.
   Aliases, completions and `[hooks]` are for a shell you type in, so Claude's
-  commands do not get them.
+  commands do not get them. An older mise, whose `hook-env` has no `--env-only`
+  option, still loads them, and loads everything again for each command.
 - A short skill that sends Claude to [the skill inside mise](/agents/skill.html#mise-skill), so
   the instructions match your version. If your global config puts another skill
   named `mise` in its place, Claude reads that one. You do not need
