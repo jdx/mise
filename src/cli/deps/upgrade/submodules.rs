@@ -377,12 +377,12 @@ impl Refs {
     }
 
     /// The version tag at `commit`; of several, the one with the most parts,
-    /// since a `v1` next to `v1.2.3` moves by itself.
+    /// since a `v1` next to `v1.2.3` moves by itself, and then the newest.
     fn tag_at(&self, commit: &str) -> Option<&str> {
         self.tags()
             .filter(|(_, at)| *at == commit)
-            .filter_map(|(tag, _)| Some((series(tag)?.1.len(), tag)))
-            .max()
+            .filter_map(|(tag, _)| Some((series(tag)?.1, tag)))
+            .max_by(|(a, first), (b, second)| (a.len(), a, first).cmp(&(b.len(), b, second)))
             .map(|(_, tag)| tag)
     }
 
@@ -1133,15 +1133,20 @@ impl Checkouts {
     /// in a submodule: it did not verify what goes into the pull request. New
     /// files are fine.
     pub(in crate::cli) fn check_verified(&self) -> Result<()> {
-        for module in self.modules.iter().filter(|module| module.head.is_some()) {
+        for module in &self.modules {
             let dir = self.root.join(&module.path);
+            let head = Head::read(&dir)?;
+            // The task can have checked it out.
+            if head.is_none() && module.head.is_none() {
+                continue;
+            }
             let args = [
                 "status",
                 "--porcelain=v1",
                 "--untracked-files=no",
                 "--ignore-submodules=untracked",
             ];
-            if Head::read(&dir)?.is_none_or(|head| head.commit != module.to)
+            if head.is_none_or(|head| head.commit != module.to)
                 || !read(git(&dir).args(args))?.is_empty()
                 || hides_changes(&self.root, Path::new(&module.path))?
             {
@@ -1430,6 +1435,12 @@ mod tests {
         };
         assert_eq!(names(false), ["v1.10.0"]);
         assert_eq!(names(true), ["v2.0.0", "v1.10.0"]);
+        // Two for one commit: the greater number, not the greater text.
+        let refs = Refs::parse(&format!(
+            "{A}\trefs/tags/v1.9.0\n{A}\trefs/tags/v1.10.0\n{A}\trefs/tags/v2\n"
+        ));
+        assert_eq!(refs.tag_at(A), Some("v1.10.0"));
+        assert!(refs.newer_tags("v1.10.0", true).is_empty());
     }
 
     #[test]
