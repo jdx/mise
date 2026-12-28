@@ -176,7 +176,6 @@ pub(super) struct PullRequest {
     pub user: Option<User>,
     pub html_url: String,
     pub body: Option<String>,
-    pub closed: bool,
     /// What else than its number the API names it by.
     pub id: Option<String>,
     /// Whether auto-merge is on.
@@ -400,16 +399,17 @@ impl dyn Forge + '_ {
     /// Closes pull request `number`, which has nothing left to update. Its
     /// description no longer names its updates, which would read as someone
     /// turning them down. Returns the description before and after, or none
-    /// when someone closed it first, which does turn them down.
-    pub(super) async fn close(&self, number: u64) -> Result<Option<(String, String)>> {
+    /// when someone closed it first, which does turn them down, or when it no
+    /// longer goes to `base`.
+    pub(super) async fn close(&self, number: u64, base: &str) -> Result<Option<(String, String)>> {
         // Read now: another run may have updated it since this one looked. An
         // edit between the two requests is still lost, as the API takes no
         // condition on one.
-        let pull = self.pull(number).await?;
-        if pull.closed {
+        let pull = self.pull_branches(number).await?;
+        if !pull.open || pull.base != base {
             return Ok(None);
         }
-        let before = pull.body.unwrap_or_default();
+        let before = pull.body;
         let after = closed::without_updates(&before);
         let body = (after != before).then_some(after.as_str());
         self.set_open(number, false, body).await?;

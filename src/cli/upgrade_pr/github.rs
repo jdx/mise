@@ -85,7 +85,6 @@ impl From<ApiPull> for PullRequest {
             user: pull.user,
             html_url: pull.html_url,
             body: pull.body,
-            closed: pull.state == "closed",
             id: pull.node_id,
             merges_automatically: pull.auto_merge.is_some_and(|a| !a.is_null()),
         }

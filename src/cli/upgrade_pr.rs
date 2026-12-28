@@ -1495,8 +1495,11 @@ where
                     "closing pull request #{}, which has nothing left to update",
                     pull.number
                 );
-                let Some(bodies) = repo.close(pull.number).await? else {
-                    info!("pull request #{} was closed already", pull.number);
+                let Some(bodies) = repo.close(pull.number, &target.base).await? else {
+                    info!(
+                        "pull request #{} was closed already, or goes to another branch now",
+                        pull.number
+                    );
                     return Ok(None);
                 };
                 // GitHub cannot make the close depend on the branch tips, so

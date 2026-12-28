@@ -322,6 +322,17 @@ assert_not_contains "cat ../out" "already moves demo"
 assert "locked mise/upgrade-python--security uv.lock '^version = .1'" 'version = "1.0.2"'
 assert "locked mise/upgrade-python uv.lock '^version = .1'" 'version = "1.0.1"'
 
+# A group whose providers have no advisories tells nothing about its pull request.
+closed=$(grep -c '"state": "closed"' "$API_LOG")
+sed -i 's/^uv = .*/docker = ["*"]/' mise.toml
+echo "FROM debian:12" >Dockerfile
+git add -A
+git commit -qm "change the group"
+git push -q "$REMOTE" HEAD:main
+$security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert_contains "cat ../out" "mise/upgrade-python--security still has updates that are not on main, so its pull request stays open"
+assert "grep -c '\"state\": \"closed\"' $API_LOG" "$closed"
+
 # A release that allowed_versions leaves out is not taken, and the run says so.
 mkdir ../capped
 cd ../capped || exit 1

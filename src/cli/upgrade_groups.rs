@@ -2195,7 +2195,9 @@ async fn plan_group(
         upgrades: Default::default(),
     };
     let mut splits: IndexMap<String, Job> = IndexMap::new();
-    let mut resolved = ctx.security;
+    // Without a provider that looked, nothing is known.
+    let mut is_checked = false;
+    let mut has_rest = false;
     for (provider, selection) in &claims.providers {
         let mut req = request(provider, selection.clone(), false);
         let mut plan = deps_upgrade::group::plan(&req)
@@ -2203,7 +2205,8 @@ async fn plan_group(
             .wrap_err_with(|| format!("planning {provider}"))?;
         if let Some(found) = &plan.security {
             ctx.found.borrow_mut().add(provider, found);
-            resolved &= found.ours.is_empty() && !found.is_partial;
+            is_checked = true;
+            has_rest |= !found.ours.is_empty() || found.is_partial;
             plan = without_carried(ctx, name, &req, plan).await?;
             // Planned again below without the breaking ones.
             let taken = plan.packages.iter().map(|package| package.name.clone());
@@ -2269,6 +2272,7 @@ async fn plan_group(
             }
         }
     }
+    let resolved = is_checked && !has_rest;
     if ctx.security && single_package(&main.packages).is_none() {
         main.title = Some(format!("Fix advisories in {name} dependencies"));
         return Ok(Planned {
