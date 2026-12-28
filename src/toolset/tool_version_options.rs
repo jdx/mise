@@ -1,4 +1,5 @@
 use indexmap::IndexMap;
+use std::collections::BTreeSet;
 use std::fmt::Formatter;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, DerefMut};
@@ -21,6 +22,7 @@ pub const EPHEMERAL_OPT_KEYS: &[&str] = &[
     "auto_update",
     "bump",
     "skills",
+    "exclude_bins",
 ];
 
 /// Option keys a task's cache key leaves out, because they cannot change what a task
@@ -39,6 +41,7 @@ const NON_TASK_RESULT_OPT_KEYS: &[&str] = &[
     "auto_update",
     "bump",
     "skills",
+    "exclude_bins",
 ];
 
 /// Options that hold nothing but credentials: the http backend's `headers`
@@ -785,6 +788,27 @@ impl ToolOptions {
             .is_none_or(|v| bool_value_or_default("skills", v, true))
     }
 
+    /// The commands the tool's `exclude_bins` option names, which get no shim: a list, or a
+    /// comma-separated string. It has no per-platform form, since a name the tool does not
+    /// have on a platform excludes nothing there.
+    pub(crate) fn exclude_bins(&self) -> BTreeSet<String> {
+        if !self.opts.contains_key("exclude_bins") {
+            return BTreeSet::new();
+        }
+        let options = self.literal();
+        let names: Vec<&str> = match options.opts.get("exclude_bins") {
+            Some(toml::Value::String(names)) => names.split(',').collect(),
+            Some(toml::Value::Array(names)) => names.iter().filter_map(|v| v.as_str()).collect(),
+            _ => vec![],
+        };
+        names
+            .into_iter()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
     pub fn minimum_release_age(&self) -> Option<&str> {
         if let Some(value) = self.get("minimum_release_age") {
             return Some(value);
@@ -925,6 +949,16 @@ impl ToolOptions {
                 {
                     return Err("lazy_bins must contain command names, not paths".to_string());
                 }
+                Ok(true)
+            }
+            "exclude_bins" => {
+                if parse_string_or_array(value, "exclude_bins")?
+                    .iter()
+                    .any(|bin| bin.contains(['/', '\\']))
+                {
+                    return Err("exclude_bins must contain command names, not paths".to_string());
+                }
+                self.opts.insert(key.to_string(), value.clone());
                 Ok(true)
             }
             "auto_update" => {
@@ -1326,6 +1360,30 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use test_log::test;
+
+    #[test]
+    fn exclude_bins_reads_lists_and_strings_as_literal_text() {
+        let names = |text: &str| {
+            let options: ToolVersionOptions = toml::from_str(text).unwrap();
+            options.exclude_bins().into_iter().collect::<Vec<_>>()
+        };
+        assert!(names("").is_empty());
+        assert_eq!(names("exclude_bins = [\"b\", \"a\"]"), ["a", "b"]);
+        assert_eq!(names("exclude_bins = \"a, b,\""), ["a", "b"]);
+        let escaped = crate::tera::escape_template_syntax("tool{");
+        assert_eq!(names(&format!("exclude_bins = ['{escaped}']")), ["tool{"]);
+    }
+
+    #[test]
+    fn exclude_bins_rejects_paths_and_non_strings() {
+        let insert = |value: toml::Value| {
+            ToolVersionOptions::default().insert_option("exclude_bins".to_string(), value)
+        };
+        assert!(insert("node,npm".into()).is_ok());
+        assert!(insert("bin/node".into()).is_err());
+        assert!(insert(true.into()).is_err());
+        assert!(insert(toml::Value::Array(vec![1.into()])).is_err());
+    }
 
     #[test]
     fn skills_option_reads_this_platform_first() {
