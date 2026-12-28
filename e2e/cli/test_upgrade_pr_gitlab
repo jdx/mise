@@ -331,6 +331,7 @@ assert_not_contains "cat $API_LOG $API_LOG.git" "test-token"
 # Nor does a server on another computer get a token over plain http.
 git remote set-url origin http://gitlab.example/team/sub/app.git
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=gitlab GITLAB_HOST=gitlab.example mise upgrade --pr --group hex" "http://gitlab.example has no https"
+assert_fail_contains "MISE_UPGRADE_PR_FORGE=gitlab GITLAB_CI=true CI_SERVER_URL=http://gitlab.example mise upgrade --pr --group hex" "http://gitlab.example has no https"
 git remote set-url origin "$ORIGIN"
 export GITLAB_HOST="$SERVER"
 

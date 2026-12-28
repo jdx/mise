@@ -501,9 +501,11 @@ pub fn resolve_token_to_write(server: &url::Url) -> Option<(String, TokenSource)
 }
 
 /// Whether anyone on the way to `server` could read a token: it has plain http,
-/// is not on this computer, and the environment does not name it as such.
+/// is not on this computer, and `GITLAB_HOST` does not name it as such. That a CI
+/// job runs on it is not enough.
 pub fn is_in_the_clear(server: &url::Url) -> bool {
-    tokens::sent_in_the_clear(env_server().as_ref(), server)
+    let named = env_host().and_then(|host| tokens::server_url(&host));
+    tokens::sent_in_the_clear(named.as_ref(), server)
 }
 
 /// Whether the token environment variables are for the GitLab server at `server`.
@@ -514,12 +516,19 @@ pub fn env_tokens_are_for(server: &url::Url) -> bool {
 /// The GitLab server the environment names: `GITLAB_HOST`, as the glab CLI
 /// reads it, or in a GitLab CI job the server that runs it.
 pub fn env_server() -> Option<url::Url> {
-    let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
-    if let Some(host) = var("GITLAB_HOST") {
+    if let Some(host) = env_host() {
         return tokens::server_url(&host);
     }
-    var("GITLAB_CI")?;
-    tokens::server_url(&var("CI_SERVER_URL")?)
+    env_var("GITLAB_CI")?;
+    tokens::server_url(&env_var("CI_SERVER_URL")?)
+}
+
+fn env_host() -> Option<String> {
+    env_var("GITLAB_HOST")
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 /// Whether `host` is known to be a GitLab server: the environment names it, or

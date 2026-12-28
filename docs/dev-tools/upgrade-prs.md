@@ -356,7 +356,7 @@ a redirect with it:
   the glab CLI, a [credential command](/dev-tools/github-tokens.html#credential-command)
   or git's credential helpers belong to a host already.
 - A server with plain `http` gets none of them, unless it is on the same computer or
-  `GITLAB_HOST` names it with `http://`.
+  `GITLAB_HOST` names it with `http://`. A CI job on such a server needs that too.
 
 mise takes a self-managed server for GitLab when `GITLAB_HOST` names it, when it
 runs the CI job, or when `gitlab_tokens.toml` or glab has a token for it. For any
@@ -475,7 +475,8 @@ follows a redirect with it:
   [credential command](/dev-tools/github-tokens.html#credential-command) or git's
   credential helpers belong to a host already.
 - A server with plain `http` gets none of them, unless it is on the same computer or
-  `FORGEJO_SERVER_URL` names it with `http://`.
+  `FORGEJO_SERVER_URL` names it with `http://`. In an Actions job, the server that runs
+  the job counts as named, since runners set that variable themselves.
 - In an Actions job, `GITHUB_TOKEN` holds the job's own token for the Forgejo or
   Gitea server. mise stops rather than send that to github.com for release notes.
 
