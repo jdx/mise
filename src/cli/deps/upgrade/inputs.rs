@@ -688,7 +688,11 @@ mod tests {
             "  ruby(:file => \"version.txt\")",
             "eval_gemfile 'other'\nruby file: \"version.txt\"",
         ] {
-            assert_eq!(read(text).unwrap(), [version.clone()], "{text}");
+            assert_eq!(
+                read(text).unwrap(),
+                std::slice::from_ref(&version),
+                "{text}"
+            );
         }
         assert!(
             read("ruby '3.4.1'\n# if true; eval_gemfile 'x'; end")
