@@ -949,15 +949,13 @@ async fn plan_bump(
         break;
     }
     // One that moves only together with another package has no breaking update
-    // on its own, and an update within its range is not for this pull request.
+    // on its own, but can have another one.
     if req.breaking == Some(true) && !packages.iter().any(|package| package.breaking) {
-        for package in &packages {
+        for name in packages.iter().map(|package| &package.name).unique() {
             warn!(
-                "leaving {} as it is: its breaking update needs another package to move with it, and breaking = \"separate\" keeps them apart",
-                package.name
+                "no breaking update for {name}: it needs another package to move with it, and breaking = \"separate\" keeps them apart"
             );
         }
-        return Ok(ProviderPlan::default());
     }
     Ok(ProviderPlan { packages, upgrades })
 }
