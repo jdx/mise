@@ -2,9 +2,11 @@
 //! to its images.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use jiff::Timestamp;
+use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, LINK};
 use serde::Deserialize;
 
@@ -16,7 +18,7 @@ use mise_util::http::{HTTP, buffer_body, parse_json, redact_error_url};
 pub const MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
 /// More pages than any repository needs, so a listing that never ends does.
-const MAX_PAGES: usize = 1000;
+pub const MAX_PAGES: usize = 1000;
 
 /// One page of a registry's answer to `/v2/<name>/tags/list`.
 #[derive(Debug, Default, Deserialize)]
@@ -59,18 +61,21 @@ impl Tags {
 /// query is used: the header is the registry's to write, and its host and path
 /// must not choose where the next request, with its authorization, goes.
 pub fn next_page(headers: &HeaderMap) -> Option<String> {
-    headers.get_all(LINK).iter().find_map(|link| {
-        let (url, params) = link
-            .to_str()
-            .ok()?
-            .trim()
-            .strip_prefix('<')?
-            .split_once('>')?;
-        params
-            .split(';')
-            .any(|param| matches!(param.trim(), "rel=\"next\"" | "rel=next"))
-            .then(|| Some(url.split_once('?')?.1.to_string()))?
-    })
+    // One header can have several links. A comma inside <> is part of a URL.
+    static LINKS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<([^>]*)>((?:\s*;\s*[^\s=;,]+=(?:"[^"]*"|[^\s;,]*))*)"#).unwrap()
+    });
+    static NEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i);\s*rel=(?:"(?:[^"]*\s)?next(?:\s[^"]*)?"|next(?:\s*;|$))"#).unwrap()
+    });
+    let links = headers
+        .get_all(LINK)
+        .iter()
+        .filter_map(|link| link.to_str().ok());
+    links
+        .flat_map(|link| LINKS.captures_iter(link))
+        .find(|link| NEXT.is_match(&link[2]))
+        .and_then(|link| Some(link[1].split_once('?')?.1.to_string()))
 }
 
 /// A repository on a registry that speaks the OCI distribution API. Requests
@@ -82,6 +87,11 @@ pub struct Repository {
 }
 
 impl Repository {
+    /// Whether there is a saved login for `registry`.
+    pub fn login_saved(registry: &str) -> bool {
+        crate::auth::resolve_credential(registry).is_ok_and(|login| login.is_some())
+    }
+
     pub async fn open(registry: &str, repository: &str) -> Result<Self> {
         let reference = Reference {
             registry: registry.to_string(),
@@ -173,6 +183,13 @@ mod tests {
             Some("last=b")
         );
         assert_eq!(next("</v2/app/tags/list?last=1>; rel=\"prev\""), None);
+        assert_eq!(
+            next(
+                "</v2/app?last=a,b>; rel=\"prev\", </v2/app?last=c,d>; title=\"x, y\"; rel=\"next\""
+            )
+            .as_deref(),
+            Some("last=c,d")
+        );
         assert_eq!(next("</v2/app/tags/list>; rel=\"next\""), None);
         assert_eq!(next_page(&HeaderMap::new()), None);
     }
