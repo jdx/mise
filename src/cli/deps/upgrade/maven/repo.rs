@@ -13,6 +13,7 @@ use url::Url;
 
 use super::super::ci::docker::unavailable;
 use super::super::pins::{Release, status};
+use super::super::tools::is_there;
 use super::super::xml;
 use crate::http::{HTTP, same_server};
 
@@ -278,7 +279,7 @@ pub(super) async fn has(repos: &[Repo], package: &Package) -> Option<bool> {
         known |= match &repo.place {
             Place::Unknown(_) => return None,
             Place::Folder(path) if !path.is_dir() => return None,
-            Place::Folder(path) => path.join(package.dir()).exists(),
+            Place::Folder(path) => is_there(&path.join(package.dir())).ok()?,
             Place::Remote(_) => match repo.versions(package).await {
                 Ok(versions) => versions.is_some(),
                 Err(err) => {
@@ -306,7 +307,7 @@ async fn find(repos: &[Repo], package: &Package) -> Result<Option<Found>> {
                     warn_once!("keeping {package}: there is no folder {}", path.display());
                     return Ok(None);
                 }
-                Place::Folder(path) if path.join(package.dir()).exists() => {
+                Place::Folder(path) if is_there(&path.join(package.dir()))? => {
                     warn_once!(
                         "keeping {package}: it comes from the folder {}, which mise does not update from",
                         path.display()
