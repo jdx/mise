@@ -234,8 +234,9 @@ mod tests {
         // An amended commit no longer has the tree it names.
         let mut amended = commit("def", "me@example.com", own);
         assert!(!only_own(std::slice::from_ref(&amended)));
+        // Nor does one that nobody could read count as mise's.
         amended.tree = None;
-        assert!(only_own(&[amended]));
+        assert!(!only_own(&[amended]));
         assert!(!only_own(&[]));
     }
 
