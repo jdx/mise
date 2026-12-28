@@ -575,6 +575,7 @@ git -C "$HOME/dep" commit -qm two
 new=$(git -C "$HOME/dep" rev-parse HEAD)
 mise trust -q
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "the submodule here changed during verification"
+assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "submodules of submodules, which are not checked out: here/late."
 assert "git -C here branch --show-current" "main"
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify hidden-edit" "the submodule here changed during verification"
 assert "cat here/file" "one"

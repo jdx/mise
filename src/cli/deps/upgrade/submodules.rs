@@ -882,13 +882,16 @@ pub(super) fn apply(root: &Path, links: &Gitlinks) -> Result<()> {
         let old = links.iter().map(|(path, (from, _))| (path, from));
         if let Err(back) = set_index(&mut git(root), old) {
             // The checkouts follow the index, so they stay too.
+            let finish = checkouts.update_command();
+            let undo = checkouts.unstage_command();
             warn!(
-                "the index still has the new commits, since restoring it failed: {back:#}. Run `git submodule update` to finish the update, or `git restore --staged .` before it to undo it"
+                "the index still has the new commits, since restoring it failed: {back:#}. To finish the update, run `{finish}`. To undo it, run `{undo}` first"
             );
             return Err(err);
         }
         if let Err(back) = checkouts.move_back() {
-            warn!("{back:#}. Run `git submodule update` to put the submodules back");
+            let command = checkouts.update_command();
+            warn!("{back:#}. Run `{command}` to put the submodules back");
         }
         return Err(err);
     }
@@ -1015,6 +1018,52 @@ impl Checkouts {
         absent.map(|module| &module.path).join(", ")
     }
 
+    /// What a person runs to check out what the index records, as
+    /// [`Self::update`] does.
+    fn update_command(&self) -> String {
+        let args = ["submodule", "update", "--checkout", "--recursive", "--"];
+        let here = self.modules.iter().filter(|module| module.head.is_some());
+        self.command(args.into_iter().chain(here.map(|m| m.path.as_str())))
+    }
+
+    /// What a person runs to have the index record the old commits again, and
+    /// nothing else in it changed.
+    fn unstage_command(&self) -> String {
+        let links = self.modules.iter();
+        let links = links.map(|m| format!("160000,{},{}", m.from, m.path));
+        let links = links.flat_map(|link| ["--cacheinfo".to_owned(), link]);
+        let args = links.collect_vec();
+        self.command(
+            ["update-index"]
+                .into_iter()
+                .chain(args.iter().map(String::as_str)),
+        )
+    }
+
+    fn command<'a>(&'a self, args: impl Iterator<Item = &'a str>) -> String {
+        let root = self.root.to_string_lossy();
+        let words = ["git", "-C", &root].into_iter().chain(args);
+        shell_words::join(words)
+    }
+
+    /// The submodules inside the ones here that are not checked out.
+    fn absent_nested(&self) -> Result<Vec<String>> {
+        let mut absent = vec![];
+        for module in self.modules.iter().filter(|module| module.head.is_some()) {
+            let mut dirs = vec![];
+            read_nested(&self.root, Path::new(&module.path), &mut dirs)?;
+            let dirs = dirs.into_iter().map(|(dir, _)| dir);
+            for dir in [PathBuf::from(&module.path)].into_iter().chain(dirs) {
+                let index = read_gitlinks(&self.root.join(&dir))?;
+                let inner = gitlinks(&index).into_keys().sorted();
+                let inner = inner.map(|inner| dir.join(inner));
+                let inner = inner.filter(|inner| !is_checked_out(&self.root.join(inner)));
+                absent.extend(inner.map(|inner| inner.display().to_string()));
+            }
+        }
+        Ok(absent)
+    }
+
     /// Checks out the new commits for a task that verifies the update. Only
     /// in submodules that are checked out already: checking one out for the
     /// first time changes the repository's git config, which a pull request
@@ -1032,7 +1081,15 @@ impl Checkouts {
                 "the update is verified without these submodules, which are not checked out: {absent}. Run `git submodule update --init` first, or set `submodules: true` for actions/checkout"
             );
         }
-        self.update()
+        self.update()?;
+        // The new commit can have one that the old one did not.
+        let nested = self.absent_nested()?.join(", ");
+        if !nested.is_empty() {
+            warn!(
+                "the update is verified without these submodules of submodules, which are not checked out: {nested}. The verification can check them out with `git submodule update --init --recursive`"
+            );
+        }
+        Ok(())
     }
 
     /// Refuses a task that checked out or edited something else than the update
@@ -1237,6 +1294,35 @@ mod tests {
     const A: &str = "1111111111111111111111111111111111111111";
     const B: &str = "2222222222222222222222222222222222222222";
     const C: &str = "3333333333333333333333333333333333333333";
+
+    #[test]
+    fn recovery_commands_name_only_the_submodules() {
+        let module = |path: &str, checked_out: bool| Checkout {
+            path: path.into(),
+            from: A.into(),
+            to: B.into(),
+            head: checked_out.then(|| Head {
+                commit: A.into(),
+                branch: None,
+            }),
+            nested: vec![],
+            hides: false,
+        };
+        let checkouts = Checkouts {
+            root: "/my repo".into(),
+            modules: vec![module("a b", true), module("c", false)],
+        };
+        assert_eq!(
+            checkouts.update_command(),
+            "git -C '/my repo' submodule update --checkout --recursive -- 'a b'"
+        );
+        assert_eq!(
+            checkouts.unstage_command(),
+            format!(
+                "git -C '/my repo' update-index --cacheinfo '160000,{A},a b' --cacheinfo 160000,{A},c"
+            )
+        );
+    }
 
     #[test]
     fn modules_are_the_ones_with_a_gitlink() {
