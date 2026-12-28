@@ -11547,7 +11547,7 @@ make it unreadable by older clients such as npm 6.
 \fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
 Limit updates to releases older than a duration (7d) or published by a date (2026\-01\-01)
 
-Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update \-\-precise.
+Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update \-\-precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
 .TP
 \fB\-\-bump\fR
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
@@ -11571,7 +11571,7 @@ Take only releases of a Cargo or npm package within a range, as in 'typescript=<
 NAME is a glob, and RANGE is what Cargo or npm calls one. Limits \-\-bump as well as updates within the requirement. Cargo needs 1.97 or newer.
 .TP
 \fB\-\-age\-exclude\fR \fI<NAME>\fR
-Exempt a crate, npm package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from \-\-minimum\-release\-age (repeatable)
+Exempt a crate, npm package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from \-\-minimum\-release\-age (repeatable)
 .TP
 \fB\-\-json\fR
 Print proposed changes with \-\-dry\-run for a planner or \-\-bump

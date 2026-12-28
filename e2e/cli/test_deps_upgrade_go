@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Runs the real Go against a module proxy in a directory.
+export MISE_EXPERIMENTAL=1
+cat >mise.toml <<'TOML'
+[tools]
+go = "1.25.5"
+TOML
+mise install go
+
+source "$ROOT/e2e/fixtures/go/proxy.sh"
+
+old=2020-01-01T00:00:00Z mid=2022-01-01T00:00:00Z new=2024-06-01T00:00:00Z
+upgrade="mise deps upgrade go --minimum-release-age 2024-01-01T00:00:00Z"
+
+# The newest release is too young, and so is what the one before it needs.
+release example.com/a v1.0.0 $old
+release example.com/a v1.1.0 $mid 'require example.com/b v1.0.0'
+release example.com/a v1.2.0 $mid 'require example.com/b v1.5.0'
+release example.com/a v1.3.0 $new
+release example.com/b v1.0.0 $old
+release example.com/b v1.5.0 $new
+# This one has a release without a date.
+release example.com/undated v1.0.0 $old
+release example.com/undated v1.1.0 none
+release example.com/plain v1.0.0 $old
+release example.com/plain v1.1.0 $mid
+cat >app.go <<'GO'
+package app
+
+import (
+	_ "example.com/a"
+	_ "example.com/b"
+	_ "example.com/plain"
+	_ "example.com/undated"
+)
+GO
+go_mod example.com/a v1.0.0 example.com/b v1.0.0 example.com/plain v1.0.0 example.com/undated v1.0.0 >go.mod
+mise x -- go mod tidy
+cp go.mod go.mod.before
+cp go.sum go.sum.before
+reset() {
+  cp go.mod.before go.mod
+  cp go.sum.before go.sum
+}
+
+assert "$upgrade --dry-run" "go get -u -t ./... (release cutoff 2024-01-01T00:00:00Z)"
+assert_empty "diff go.mod.before go.mod"
+output="$($upgrade 2>&1)"
+assert_contains "echo '$output'" "example.com/a v1.3.0 (2024-06-01T00:00:00Z)"
+assert_contains "echo '$output'" "example.com/undated v1.1.0 (no date)"
+assert_contains "echo '$output'" "holding back example.com/a: example.com/b v1.5.0 is from 2024-06-01T00:00:00Z"
+assert "grep example.com/ go.mod | tail -4" "	example.com/a v1.1.0
+	example.com/b v1.0.0
+	example.com/plain v1.1.0
+	example.com/undated v1.0.0"
+assert "mise x -- go mod tidy -diff"
+assert "mise x -- go build ./..."
+
+# One module, and nothing left to do.
+reset
+$upgrade --package example.com/plain
+assert_contains "cat go.mod" "example.com/plain v1.1.0"
+assert_contains "cat go.mod" "example.com/a v1.0.0"
+assert_contains "$upgrade --package example.com/plain 2>&1" "no Go module has an update to take"
+assert_fail_contains "$upgrade --package example.com/other 2>&1" "example.com/other"
+assert_contains "$upgrade --package example.com/plain --dry-run" "go get example.com/plain@upgrade (release cutoff"
+
+# An exempt module may be of any age, or have none. One that an update needs is
+# still checked, unless it is exempt too.
+reset
+$upgrade --age-exclude example.com/undated --age-exclude example.com/b
+assert "grep example.com/ go.mod | tail -4" "	example.com/a v1.2.0
+	example.com/b v1.5.0
+	example.com/plain v1.1.0
+	example.com/undated v1.1.0"
+
+# An update that needs a newer release of an excluded module is held back too.
+reset
+$upgrade --exclude-package example.com/b --age-exclude example.com/b
+assert_contains "cat go.mod" "example.com/a v1.1.0"
+assert_contains "cat go.mod" "example.com/b v1.0.0"
+
+# A replaced module is built from elsewhere, so its date does not matter.
+reset
+mkdir local-b
+printf 'module example.com/b\n\ngo 1.21\n' >local-b/go.mod
+echo 'package lib' >local-b/lib.go
+echo 'replace example.com/b => ./local-b' >>go.mod
+$upgrade
+assert_contains "cat go.mod" "example.com/a v1.2.0"
+assert_contains "cat go.mod" "example.com/b v1.5.0"
+
+# Checksums are still verified, and a failure leaves both files as they were.
+reset
+release example.com/plain v1.1.1 $mid
+echo 'example.com/plain v1.1.1 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' >>go.sum
+cp go.sum go.sum.bad
+assert_fail_contains "$upgrade --package example.com/plain 2>&1" "checksum mismatch"
+assert_empty "diff go.mod.before go.mod"
+assert_empty "diff go.sum.bad go.sum"
+
+# A private module is not asked of the proxy, and one that cannot be reached is
+# reported. Go itself takes it for one without updates.
+reset
+export GOPRIVATE=example.com/plain
+assert_contains "$upgrade 2>&1" "example.com/plain stays as it is, since its versions cannot be read"
+assert_contains "cat go.mod" "example.com/plain v1.0.0"
+assert_contains "cat go.mod" "example.com/a v1.1.0"
+assert_fail_contains "$upgrade --package example.com/plain 2>&1" "looking up the versions of example.com/plain"
+unset GOPRIVATE
+reset
+
+# Update groups wait as well, also mise's own.
+assert_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-go"
