@@ -245,6 +245,8 @@ pub(super) fn refresh(
                 .arg(copied.join(file))
                 .args([
                     "--force-evaluate",
+                    // It would write next to those that are not in the copy.
+                    "--no-dependencies",
                     "-p:RestoreLockedMode=false",
                     "-nodeReuse:false",
                 ])

@@ -214,7 +214,7 @@ $upgrade --dry-run
 assert_fail "test -e $CALLS"
 $upgrade
 assert "$versions" '{"Acme.Needy":"1.1.0","Acme.Deep":"1.1.0","Acme.Withdrawn":"1.1.0"}'
-assert "cat $CALLS" "restore app.csproj --force-evaluate -p:RestoreLockedMode=false -nodeReuse:false -"
+assert "cat $CALLS" "restore app.csproj --force-evaluate --no-dependencies -p:RestoreLockedMode=false -nodeReuse:false -"
 # What an update brings along has to be old enough too.
 cp ../before/* app/
 assert_contains "$upgrade --minimum-release-age 7d 2>&1" "keeping Acme.Needy 1.0.0: no eligible release found"
