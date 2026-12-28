@@ -52,6 +52,9 @@ struct Finding {
     offset: usize,
     /// Human-readable description of the rule and key name, never the value.
     reason: String,
+    /// Whether `reason` includes an assignment key name that must be verified as
+    /// a structural key on the full line before displaying.
+    is_assignment: bool,
 }
 
 impl Finding {
@@ -65,6 +68,7 @@ impl Finding {
         Self {
             offset,
             reason: format!("assignment to `{shown}`"),
+            is_assignment: true,
         }
     }
 
@@ -87,6 +91,7 @@ impl Finding {
         Self {
             offset,
             reason: label.to_string(),
+            is_assignment: false,
         }
     }
 
@@ -96,35 +101,70 @@ impl Finding {
     }
 }
 
+/// Whether `key_start` sits at a structural key position on `line` (outside any
+/// enclosing quoted string and after a line, statement, or object boundary), so
+/// echoing the key name cannot leak text from inside a credential value such as
+/// `DATABASE_URL="postgres://user:secret_password=foo@localhost/db"`.
+fn is_structural_key(line: &str, key_start: usize) -> bool {
+    let mut before = &line[..key_start];
+    if before.ends_with(['"', '\'']) {
+        before = &before[..before.len() - 1];
+    }
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for c in before.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match in_quote {
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => in_quote = None,
+            Some(_) => {}
+            None if matches!(c, '"' | '\'') => in_quote = Some(c),
+            None => {}
+        }
+    }
+    if in_quote.is_some() {
+        return false;
+    }
+    before
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, ';' | '{' | ',' | '('))
+}
+
 /// First finding on a line that looks like it holds a secret. `allowed` are
 /// values the user vouched for (`history.allow_secret_values`). The line is
 /// judged as it is; a finding is set aside only when its whole value, or the
 /// whole token, is one of them. A key name, part of a longer value, or
 /// anything else on the line still counts.
-fn find_suspicious(line: &str, allowed: &[String]) -> Option<Finding> {
+///
+/// When `flag_assignments` is `false` (used for very long minified JS/CSS/map
+/// lines), heuristic assignment matches are not flagged, while approved whole
+/// values still cover embedded tokens and unapproved provider token formats and
+/// private key blocks are still flagged.
+fn find_suspicious(line: &str, allowed: &[String], flag_assignments: bool) -> Option<Finding> {
     // a shell line is several commands; judge each in turn, without nesting
     let mut offset = 0;
     loop {
-        match scan(&line[offset..], allowed) {
-            Scan::Flagged(finding) => return Some(finding.shift(offset)),
+        match scan(&line[offset..], allowed, flag_assignments) {
+            Scan::Flagged(finding) => {
+                let mut finding = finding.shift(offset);
+                if finding.is_assignment && !is_structural_key(line, finding.offset) {
+                    finding.reason = "secret-like assignment".to_string();
+                }
+                return Some(finding);
+            }
             Scan::Clean => return None,
             Scan::Next(from) => offset += from,
         }
     }
 }
 
-/// Check only high-confidence provider token formats and private key blocks.
-fn find_token_format(line: &str, allowed: &[String]) -> Option<Finding> {
-    let approved = |found: &str| allowed.iter().any(|value| value == found);
-    TOKEN_FORMATS
-        .find_iter(line)
-        .find(|found| !approved(found.as_str()))
-        .map(|found| Finding::token_format(found.start(), found.as_str()))
-}
-
 #[cfg(test)]
 fn suspicious(line: &str, allowed: &[String]) -> bool {
-    find_suspicious(line, allowed).is_some()
+    find_suspicious(line, allowed, true).is_some()
 }
 
 /// Whether what follows a captured value ends it: nothing, or whitespace.
@@ -232,7 +272,7 @@ enum Scan {
     Next(usize),
 }
 
-fn scan(line: &str, allowed: &[String]) -> Scan {
+fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
     let approved = |found: &str| allowed.iter().any(|value| value == found);
     // Where approved values sit, so a token format inside one is covered too.
     let mut covered = Vec::new();
@@ -318,7 +358,7 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         if let Some(path) = templated {
             // `"{{ data_dir }}/ca.key"` is a path, as `"/etc/ca.key"` is. The
             // match may have been cut short, so judge what is inside it.
-            if let Some(inner) = find_suspicious(&line[path.clone()], allowed) {
+            if let Some(inner) = find_suspicious(&line[path.clone()], allowed, flag_assignments) {
                 return Scan::Flagged(inner.shift(path.start));
             }
             // judged whole, token formats inside included
@@ -328,7 +368,10 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
         if !bare && text.starts_with("{{") && !expressions_closed(text) {
             // the capture stopped at a quote inside an expression, so approving
             // it approves a fragment; only the whole value, matched above, counts
-            return flag();
+            if flag_assignments {
+                return flag();
+            }
+            continue;
         }
         if bare && structured {
             // a plain scalar may hold spaces and `;` and runs to the end of the
@@ -345,7 +388,10 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
                 continue;
             }
             // the capture may be capped; only the whole scalar can be approved
-            return flag();
+            if flag_assignments {
+                return flag();
+            }
+            continue;
         }
         // a value approved whole,  and all, is not split
         let whole_approved = approved(text) && !continues && ends_value(&line[value.end()..]);
@@ -358,7 +404,7 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             let first = text.split(';').next().unwrap_or_default();
             if approved(first) && !continues {
                 covered.push(value.start()..value.start() + first.len());
-            } else if first.chars().count() >= 8 {
+            } else if first.chars().count() >= 8 && flag_assignments {
                 return flag();
             }
             // `password=abc;actual-secret` (ini, `.env`) keeps the `;` in the
@@ -366,7 +412,8 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             let rest = line.get(value.start() + first.len() + 1..).unwrap_or("");
             // `password=abcdefg;` is an 8 character value in ini and `.env`
             let tail = rest.trim_start();
-            if !approved(first)
+            if flag_assignments
+                && !approved(first)
                 && first.chars().count() + 1 >= 8
                 && (tail.is_empty() || tail.starts_with('#'))
             {
@@ -376,7 +423,8 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
                 .find(|c: char| c == ';' || c.is_whitespace())
                 .unwrap_or(rest.len());
             let word = &rest[..word_end];
-            if (word_end == rest.len() || rest[word_end..].starts_with(';'))
+            if flag_assignments
+                && (word_end == rest.len() || rest[word_end..].starts_with(';'))
                 && word.chars().count() >= 8
                 && !word.contains('=')
             {
@@ -387,7 +435,7 @@ fn scan(line: &str, allowed: &[String]) -> Scan {
             break;
         } else if approved(text) && !continues {
             covered.push(value.range());
-        } else {
+        } else if flag_assignments {
             return flag();
         }
     }
@@ -513,10 +561,14 @@ pub(crate) fn audit_unpublished(
     }
     // Contents the origin has anywhere in its history are already out, even
     // when they were removed and later saved again unchanged.
-    let mut seen: BTreeSet<String> = match upstream {
+    let published: BTreeSet<String> = match upstream {
         Some(upstream) => repo.reachable_objects(upstream)?,
         None => BTreeSet::new(),
     };
+    // Track local scans by (blob OID, minified_candidate) so a minified-mode
+    // scan on a `.js` copy never suppresses a full scan on a `.json` copy with
+    // identical content.
+    let mut scanned: BTreeSet<(String, bool)> = BTreeSet::new();
     // Oldest first, so the report names the commit that introduced the secret.
     for commit in commits.iter().rev() {
         for entry in repo.ls_tree(commit)? {
@@ -524,7 +576,13 @@ pub(crate) fn audit_unpublished(
                 || entry.path.starts_with(".mise-history/")
                 || entry.size.is_some_and(|size| size > MAX_SCANNED_BYTES)
                 || exempt_paths.matches(&entry.path)
-                || !seen.insert(entry.oid.clone())
+                || published.contains(&entry.oid)
+            {
+                continue;
+            }
+            let minified_candidate = is_minified_candidate_path(&entry.path);
+            if scanned.contains(&(entry.oid.clone(), false))
+                || !scanned.insert((entry.oid.clone(), minified_candidate))
             {
                 continue;
             }
@@ -533,15 +591,11 @@ pub(crate) fn audit_unpublished(
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
-            let minified_candidate = is_minified_candidate_path(&entry.path);
             if let Some((line_idx, column, reason)) =
                 text.lines().enumerate().find_map(|(i, line)| {
-                    let finding = if minified_candidate && line.len() > MINIFIED_LINE_BYTES {
-                        find_token_format(line, allowed_values)
-                    } else {
-                        find_suspicious(line, allowed_values)
-                    };
-                    finding.map(|finding| {
+                    let flag_assignments =
+                        !(minified_candidate && line.len() > MINIFIED_LINE_BYTES);
+                    find_suspicious(line, allowed_values, flag_assignments).map(|finding| {
                         let column = line[..finding.offset].chars().count() + 1;
                         (i, column, finding.reason)
                     })
@@ -908,8 +962,20 @@ mod tests {
             (
                 r#"ca_key: "{{ d }}/password=example-value""#,
                 18,
-                "assignment to `password`",
+                "secret-like assignment",
                 "example-value",
+            ),
+            (
+                r#"DATABASE_URL="postgres://user:hunter2_password=foo@localhost/db""#,
+                31,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                "DATABASE_URL=postgres://user:hunter2_password=foo@localhost/db",
+                30,
+                "secret-like assignment",
+                "hunter2_password",
             ),
             (
                 "val = ghp_abcdefghijklmnopqrstuvwxyz0123456789",
@@ -955,12 +1021,70 @@ mod tests {
             ),
         ];
         for (line, expected_col, expected_reason, secret) in cases {
-            let finding = find_suspicious(line, &[]).unwrap_or_else(|| panic!("{line}"));
+            let finding = find_suspicious(line, &[], true).unwrap_or_else(|| panic!("{line}"));
             let col = line[..finding.offset].chars().count() + 1;
             assert_eq!(col, expected_col, "{line}");
             assert_eq!(finding.reason, expected_reason, "{line}");
             assert!(!finding.reason.contains(secret), "{line}");
         }
+    }
+
+    #[test]
+    fn minified_js_long_lines_preserve_approved_whole_values_and_dedup_by_mode() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repo = HistoryRepo::open_or_init_in(temporary.path())
+            .unwrap()
+            .unwrap();
+        let pad = "a=1;".repeat(600); // > MINIFIED_LINE_BYTES
+        let bearer = "Bearer ghp_000000000000000000000000000000";
+
+        // Approved whole value covering an embedded token passes on a long .js line.
+        let approved_js = format!(r#"{pad}API_TOKEN="{bearer}";"#);
+        let saved = commit_path(
+            &repo,
+            None,
+            "home/.config/app/bundle.js",
+            approved_js.as_bytes(),
+        );
+        audit_unpublished(&repo, &saved, None, &[bearer.to_string()], &[]).unwrap();
+
+        // An unapproved token outside the approved whole value on the same line still fails.
+        let mixed_js =
+            format!(r#"{pad}API_TOKEN="{bearer}";const x="ghp_111111111111111111111111111111";"#);
+        let leaked = commit_path(
+            &repo,
+            None,
+            "home/.config/app/bundle.js",
+            mixed_js.as_bytes(),
+        );
+        let err = audit_unpublished(&repo, &leaked, None, &[bearer.to_string()], &[]).unwrap_err();
+        assert!(err.to_string().contains("GitHub token"), "{err}");
+
+        // Identical >2048-byte JSON blob at both home/a.js and home/b.json must still
+        // fail on home/b.json even though home/a.js is visited first in sorted tree order.
+        let long_json = format!(
+            "{{\"pad\":\"{}\",\"password\":\"hunter2hunter2\"}}\n",
+            "x".repeat(MINIFIED_LINE_BYTES)
+        );
+        let oid = repo.hash_blob(long_json.as_bytes()).unwrap();
+        let tree = repo
+            .compose(
+                &repo.empty_object("tree").unwrap(),
+                &[
+                    Overlay {
+                        path: "home/a.js".into(),
+                        object: Some(("100644".into(), oid.clone())),
+                    },
+                    Overlay {
+                        path: "home/b.json".into(),
+                        object: Some(("100644".into(), oid)),
+                    },
+                ],
+            )
+            .unwrap();
+        let dup_commit = repo.commit_tree(&tree, vec![], "save").unwrap();
+        let err = audit_unpublished(&repo, &dup_commit, None, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("home/b.json"), "{err}");
     }
 
     #[test]
