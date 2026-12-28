@@ -599,18 +599,16 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 
 The commit holds only the files that update owns: the lockfile, the files a
 custom provider declares, the manifests `--bump` raises, the workflows,
-Dockerfiles, Compose files and `actions.lock` the CI providers edit, or the submodules'
-commits. A change to any other
-tracked file stops the pull request, and a new file the update does not own is
-left out. Because `git status` cannot show changes to a file the index marks
-`assume-unchanged` or `skip-worktree`, the command refuses to run while any
-file carries those flags. The tools mise runs for the update do not see GitHub
-token variables, so the token that publishes the pull request stays with mise,
-and a branch that already has an open pull request against another base is
-left alone.
-For `--bump` and the providers you have to name, the description
-lists each package or reference that moved; a plain lockfile refresh lists the
-files.
+Dockerfiles, Compose files and `actions.lock` the CI providers edit, or the
+submodules' commits. A change to any other tracked file stops the pull request,
+and a new file the update does not own is left out. Because `git status` cannot
+show changes to a file the index marks `assume-unchanged` or `skip-worktree`, the
+command refuses to run while any file carries those flags. The tools mise runs
+for the update do not see GitHub token variables, so the token that publishes the
+pull request stays with mise, and a branch that already has an open pull request
+against another base is left alone. For `--bump` and the providers you have to
+name, the description lists each package or reference that moved; a plain
+lockfile refresh lists the files.
 
 As with `mise upgrade --pr`, the checkout is left as it was, a later run
 force-pushes the branch and updates the open pull request or closes it once
