@@ -1151,6 +1151,7 @@ pub fn rust_analyzer_proxy_path(
 }
 
 /// `path` without the directories where `name` is one of mise's shims, or None if it has none.
+/// Also None if it has no others: many programs take an empty `PATH` for the working directory.
 /// On Windows a shim is `name` with any of the extensions the shim modes give it.
 fn path_without_shims_of(name: &str, path: &OsStr) -> Option<OsString> {
     let extensions: &[&str] = if cfg!(windows) {
@@ -1168,7 +1169,7 @@ fn path_without_shims_of(name: &str, path: &OsStr) -> Option<OsString> {
             })
         })
         .collect_vec();
-    if kept.len() == dirs.len() {
+    if kept.is_empty() || kept.len() == dirs.len() {
         return None;
     }
     std::env::join_paths(kept).ok()
@@ -5461,5 +5462,9 @@ mod tests {
             Some(kept.clone())
         );
         assert_eq!(path_without_shims_of("rust-analyzer", &kept), None);
+        assert_eq!(
+            path_without_shims_of("rust-analyzer", shims.as_os_str()),
+            None
+        );
     }
 }
