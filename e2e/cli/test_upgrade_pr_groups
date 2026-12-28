@@ -1152,3 +1152,38 @@ chmod +x ../bin/git
 assert_fail_contains "MISE_GIX=0 MISE_LIBGIT2=0 PATH=\"$PWD/../bin:\$PATH\" mise upgrade --pr --pr-rebase $checked_pull 2>&1" "groups.toml"
 assert_contains "python3 ../box.py $checked_pull show" "edited during the run"
 assert_contains "python3 ../box.py $checked_pull show" '- [x] <!-- mise rebase -->'
+# Nor does a run in the group's directory, which checks the box later, untick a
+# newer request when it fails. One made before it is unticked.
+cat >../shared/groups.toml <<'TOML'
+[upgrade_prs.groups.low]
+dir = "sub"
+hex = ["*"]
+minimum_release_age = "0s"
+TOML
+git -C ../shared add -A
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qm "a group in a directory"
+cat >mise.toml <<'TOML'
+[upgrade_prs]
+extends = "git::https://example.test/org/shared.git//groups.toml"
+TOML
+cat >sub/mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = '[ -z "$FAIL_HEX" ] || exit 1; echo low >mix.lock'
+TOML
+echo start >sub/mix.lock
+git add -A
+git commit -qm "a group in a directory"
+git push -q "$REMOTE" HEAD:main
+mise upgrade --pr >/dev/null
+low_pull=$(curl -fsS "$PULLS_URL?state=open&base=main" | jq '.[] | select(.head.ref == "mise/upgrade-low").number')
+tick "$low_pull"
+assert_fail "FAIL_HEX=1 mise upgrade --pr --pr-rebase $low_pull"
+assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'
+tick "$low_pull"
+sed -i.bak "s/\"$checked_pull\" edit/\"$low_pull\" edit/" ../bin/git
+assert_fail "FAIL_HEX=1 MISE_GIX=0 MISE_LIBGIT2=0 PATH=\"$PWD/../bin:\$PATH\" mise upgrade --pr --pr-rebase $low_pull"
+assert_contains "python3 ../box.py $low_pull show" "edited during the run"
+assert_contains "python3 ../box.py $low_pull show" '- [x] <!-- mise rebase -->'
+assert_contains "mise upgrade --pr --pr-rebase $low_pull" "pull/$low_pull"
+assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'

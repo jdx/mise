@@ -423,7 +423,7 @@ pub(super) struct Args {
     /// belongs to runs, and only that pull request is updated.
     pub rebase: Option<u64>,
     /// Handed down by the run that started this one in a group's `dir`: the
-    /// file to write once this run has finished the request.
+    /// file to write once this run has published the request.
     pub rebase_report: Option<PathBuf>,
     /// `--pr-conflicts`: only update the open pull requests with conflicts.
     pub conflicts: bool,
@@ -1018,30 +1018,31 @@ fn excluded_actions(groups: &[(&str, &UpgradePrGroup)]) -> Vec<String> {
 }
 
 /// Runs `mise upgrade --pr` once per group of `declared`. `request` is the
-/// checked `--pr-rebase`, unticked however the run ends.
+/// checked `--pr-rebase`, unticked however the run ends, but never by a run in
+/// a group's `dir`: it checked later than the run that started it, so its box
+/// can be a request made since.
 pub(super) async fn run(
     args: Args,
     declared: Declared,
     request: Option<super::upgrade_pr::RebaseRequest>,
 ) -> Result<()> {
     Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
-    // Set once a run in a group's dir reports that it finished the request,
-    // even if it failed. One that stopped before that leaves it to this run.
+    // Set once a run in a group's dir reports that it published the request,
+    // even if it failed afterwards. Otherwise unticking is up to this run.
     let delegated = std::cell::Cell::new(false);
     // Set once the requested pull request is published, even if the run
     // fails afterwards.
     let rebased = std::rc::Rc::new(std::cell::Cell::new(false));
     let report = args.rebase_report.clone();
     let result = run_groups(args, declared, request.as_ref(), &delegated, &rebased).await;
-    if let Some(request) = &request
-        && !delegated.get()
-    {
-        request.finish(rebased.get()).await;
-        if let Some(report) = &report
-            && let Err(err) = std::fs::write(report, "finished")
-        {
-            warn!("could not tell the parent run the rebase request was finished: {err}");
+    match (&request, &report) {
+        (Some(_), Some(report)) if rebased.get() => {
+            if let Err(err) = std::fs::write(report, "published") {
+                warn!("could not tell the parent run the rebase was published: {err}");
+            }
         }
+        (Some(request), None) => request.finish(rebased.get() || delegated.get()).await,
+        _ => {}
     }
     result
 }
@@ -1987,7 +1988,7 @@ fn run_child(
         .envs(crate::env::mise_env_for_child());
     // The pull request names the group and its base; --pr-rebase cannot be
     // given with --group or --pr-base.
-    // The child writes this once it has finished the request.
+    // The child writes this once it has published the request.
     let report_dir = match args.rebase {
         Some(_) => Some(tempfile::tempdir()?),
         None => None,

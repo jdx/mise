@@ -348,8 +348,8 @@ pub(crate) struct Upgrade {
     #[usage(long, requires = "pr", conflicts = ["group", "pr_base", "dry_run"], value_name = "NUMBER")]
     pr_rebase: Option<u64>,
 
-    /// A file the run in a group's `dir` writes once it has finished the
-    /// `--pr-rebase` request, so the parent run leaves the box to it
+    /// A file the run in a group's `dir` writes once it has published the
+    /// `--pr-rebase` request; otherwise the parent run unticks the box
     #[usage(long, hide = true, requires = "pr_rebase", value_name = "PATH")]
     pr_rebase_report: Option<PathBuf>,
 
@@ -721,7 +721,10 @@ impl Upgrade {
             let declared = match Box::pin(self.groups()).await {
                 Ok(declared) => declared,
                 Err(err) => {
-                    if let Some(request) = &request {
+                    // A run in a group's dir leaves the box to its parent.
+                    if let Some(request) = &request
+                        && self.pr_rebase_report.is_none()
+                    {
                         request.finish(false).await;
                     }
                     return Err(err);
