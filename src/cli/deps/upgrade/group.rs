@@ -113,19 +113,18 @@ pub(in crate::cli) struct Found {
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
     let config = Config::get().await?;
     let custom = custom::found(&config, root).await?;
+    // A project's own provider for a lockfile updates it instead.
+    let files = custom.iter().flat_map(|(_, files, _)| files);
+    let files = files.filter_map(|file| dunce::canonicalize(file).ok());
+    let files: BTreeSet<PathBuf> = files.collect();
+    let owned = |file: &Path| dunce::canonicalize(file).is_ok_and(|file| files.contains(&file));
     let mut found = vec![];
     for (provider, manifest, lockfiles) in super::BUILT_IN {
         let lockfile = lockfiles.iter().find(|name| root.join(name).is_file());
         let Some(lockfile) = lockfile.filter(|_| root.join(manifest).is_file()) else {
             continue;
         };
-        // A project's own provider for the lockfile updates it instead.
-        let lockfile = dunce::canonicalize(root.join(lockfile))?;
-        let owned = custom.iter().flat_map(|(_, files, _)| files);
-        if owned
-            .into_iter()
-            .any(|file| dunce::canonicalize(file).is_ok_and(|file| file == lockfile))
-        {
+        if owned(&root.join(lockfile)) {
             continue;
         }
         found.push(Found {
@@ -141,7 +140,7 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         release_age: plans,
     }));
     found.extend(
-        planner::found(root)?
+        planner::found(root, owned)?
             .into_iter()
             .map(|(name, takes)| Found {
                 provider: name.to_string(),
