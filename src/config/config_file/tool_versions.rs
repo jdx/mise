@@ -12,7 +12,8 @@ use tera::Context;
 
 use crate::args::BackendArg;
 use crate::config::config_file::{
-    ConfigFile, ensure_tool_request_count, ensure_versions_are_not_templates, trust_check,
+    ConfigFile, ToolDeclaration, ensure_tool_request_count, ensure_versions_are_not_templates,
+    trust_check,
 };
 use crate::file;
 use crate::file::display_path;
@@ -221,6 +222,16 @@ impl Display for ToolVersions {
 impl ConfigFile for ToolVersions {
     fn get_path(&self) -> &Path {
         self.path.as_path()
+    }
+
+    fn tool_declaration(&self, ba: &BackendArg) -> Option<ToolDeclaration> {
+        let plugins = self.plugins.lock().unwrap();
+        let (name, plugin) = plugins.get_key_value(ba)?;
+        let versions = plugin.versions.iter();
+        Some(ToolDeclaration {
+            name_options: name.opts.clone(),
+            versions: versions.map(|version| (version.clone(), None)).collect(),
+        })
     }
 
     /// The template lines kept after the tool stay in the file, after the tool

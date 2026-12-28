@@ -200,6 +200,18 @@
                 },
                 "minItems": 1,
                 "uniqueItems": true
+              },
+              "env": {
+                "type": "object",
+                "description": "Environment variables set only for the command that prints the script. {shell} stands for the shell as in run. PATH is not allowed; mise sets it",
+                "propertyNames": {
+                  "pattern": "^[^=\\u0000]+$",
+                  "not": { "pattern": "^[Pp][Aa][Tt][Hh]$" }
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^[^\\u0000]*$"
+                }
               }
             },
             "required": ["run"],

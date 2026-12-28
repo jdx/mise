@@ -3,3 +3,6 @@ bins = ["pdm"]
 description = "A modern Python package and dependency manager supporting the latest PEP standards"
 test = { cmd = "pdm --version", expected = "PDM, version {{version}}" }
 version_order = "semver"
+
+[completions]
+pdm = { run = "pdm completion {shell}", env = { PDM_CHECK_UPDATE = "false" } }

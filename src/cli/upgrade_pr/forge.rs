@@ -1,0 +1,505 @@
+//! What `mise upgrade --pr` needs from the service that hosts the repository.
+//!
+//! [`Forge`] has the calls that differ between services. What mise decides with
+//! their answers, such as whose rebase box counts or when a comment may be
+//! rewritten, is the same for each and is written once, on `dyn Forge`.
+
+use std::process::Command;
+
+use async_trait::async_trait;
+use eyre::{Result, bail};
+use serde::Deserialize;
+
+use super::github::GithubRepo;
+use super::{
+    BODY_MARKER, Target, closed, has_rebase_box, notes, rebase_box, rebase_ticked, untick_rebase,
+};
+
+/// The repository a git remote URL names, on the service that hosts it.
+pub(super) fn from_remote_url(remote: &str) -> Result<Box<dyn Forge>> {
+    Ok(Box::new(GithubRepo::from_remote_url(remote)?))
+}
+
+/// A repository on the service that hosts it.
+#[async_trait(?Send)]
+pub(super) trait Forge: std::fmt::Debug {
+    fn host(&self) -> &str;
+
+    /// The repository's path on the host, as `owner/name`.
+    fn path(&self) -> String;
+
+    /// The address of this repository in a browser.
+    fn page(&self) -> String;
+
+    /// The GitHub repository this is, if it is one.
+    fn github(&self) -> Option<&GithubRepo>;
+
+    /// Whether the git remote URL `remote` names this repository.
+    fn is_at(&self, remote: &str) -> bool;
+
+    /// Fails unless there is a token for the API, which `what` needs.
+    fn check_token(&self, what: &str) -> Result<()>;
+
+    /// Lets the git command `cmd` sign in to the host with mise's token where
+    /// git has no credentials of its own. With `reset`, git's own are not
+    /// asked, as something mise ran could have changed them.
+    fn authenticate(&self, cmd: &mut Command, reset: bool);
+
+    /// The id of the CI run this is, if it is one of this repository's.
+    fn ci_run(&self) -> Option<u64>;
+
+    /// The address that the id of a CI run follows.
+    fn ci_runs_page(&self) -> String;
+
+    /// Turns on auto-merge for `pull` at `head`, with the first merge method
+    /// the repository allows. Only warns when it cannot: the pull request is
+    /// published either way.
+    async fn enable_auto_merge(&self, pull: &PullRequest, head: &str);
+
+    /// Turns off auto-merge for `pull`, if it is on.
+    async fn disable_auto_merge(&self, pull: &PullRequest) -> Result<()>;
+
+    async fn pull(&self, number: u64) -> Result<PullRequest>;
+
+    /// The branches of pull request `number`.
+    async fn pull_branches(&self, number: u64) -> Result<PullBranches>;
+
+    async fn open_new_pull(&self, target: &Target, title: &str, body: &str) -> Result<PullRequest>;
+
+    async fn edit_pull(&self, number: u64, edit: PullEdit<'_>) -> Result<PullRequest>;
+
+    /// The open pull request from `branch` to `base`, if there is one.
+    async fn open_pull(&self, branch: &str, base: &str) -> Result<Option<PullRequest>>;
+
+    /// A branch other than `base` that an open pull request from `branch`
+    /// targets.
+    async fn other_base(&self, branch: &str, base: &str) -> Result<Option<String>>;
+
+    /// The number and branch of each open pull request to `base` that mise
+    /// opened from a branch of this repository.
+    async fn open_mise_pulls(&self, base: &str) -> Result<Vec<(u64, String)>>;
+
+    /// A page of the closed pull requests from `branch` to `base`, the latest
+    /// first, without the merged ones, and whether there can be more pages.
+    async fn closed_pulls(
+        &self,
+        branch: &str,
+        base: &str,
+        page: usize,
+    ) -> Result<(Vec<PullRequest>, bool)>;
+
+    /// The commits of pull request `number` that its base lacks. None when
+    /// they fill a page, which mise's commit and its fixups cannot.
+    async fn pull_commits(&self, number: u64) -> Result<Option<Vec<PullCommit>>>;
+
+    /// How many commits pull request `number` has.
+    async fn commit_count(&self, number: u64) -> Result<u64>;
+
+    /// The commit pull request `number` is at.
+    async fn head(&self, number: u64) -> Result<String>;
+
+    /// Whether pull request `number` has merge conflicts. One the service
+    /// doesn't settle counts as having none: the next run looks again.
+    async fn has_conflicts(&self, number: u64) -> Result<bool>;
+
+    /// Whether pull request `number` changes a file that defines a workflow.
+    async fn changes_workflows(&self, number: u64) -> Result<bool>;
+
+    /// Whether `commit` is `base` or one of its ancestors, as the service sees
+    /// them. It can't compare a commit it doesn't have.
+    async fn contains(&self, base: &str, commit: &str) -> Result<bool>;
+
+    /// The comments of pull request `number`.
+    async fn comments(&self, number: u64) -> Result<Vec<Comment>>;
+
+    /// Comment `id` of pull request `number` as it is now.
+    async fn read_comment(&self, number: u64, id: u64) -> Result<Comment>;
+
+    async fn edit_comment(&self, number: u64, id: u64, body: &str) -> Result<()>;
+
+    /// Comments on pull request `number`.
+    async fn comment(&self, number: u64, body: &str) -> Result<()>;
+
+    /// Whether someone the repository let in wrote `comment`.
+    async fn is_trusted(&self, comment: &Comment) -> Result<bool>;
+
+    /// Whether this run's token comments as `user`.
+    async fn comments_as(&self, user: Option<&User>) -> Result<bool>;
+
+    /// The number and text of the open issue that is the dependency dashboard,
+    /// which starts with `marker`. The newest if there are several: an old one
+    /// that someone reopened does not take over from the one that replaced it.
+    /// Anyone can open an issue that looks like it, so only one by someone the
+    /// repository let in counts.
+    async fn dashboard(&self, marker: &str) -> Result<Option<(u64, String)>>;
+
+    async fn open_issue(&self, title: &str, body: &str) -> Result<()>;
+
+    async fn edit_issue(&self, number: u64, body: &str) -> Result<()>;
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+pub(super) struct User {
+    pub login: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
+#[derive(Debug)]
+pub(super) struct Comment {
+    pub id: u64,
+    pub body: Option<String>,
+    pub user: Option<User>,
+    /// What the author is to the repository, where the service says so.
+    pub association: String,
+    pub updated_at: Option<String>,
+}
+
+/// The comments on a pull request that hold something mise writes, such as a
+/// rebase box.
+#[derive(Default)]
+pub(super) struct MiseComments {
+    /// The ones by the pull request's author. Runs that overlapped may each
+    /// have commented one.
+    pub own: Vec<Comment>,
+    /// Whether someone else the repository let in commented one.
+    pub other: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct PullRequest {
+    pub number: u64,
+    pub user: Option<User>,
+    pub html_url: String,
+    pub body: Option<String>,
+    pub closed: bool,
+    /// What else than its number the API names it by.
+    pub id: Option<String>,
+    /// Whether auto-merge is on.
+    pub merges_automatically: bool,
+}
+
+impl PullRequest {
+    /// Whether mise wrote this pull request's description.
+    pub(super) fn is_mise(&self) -> bool {
+        self.body.as_deref().is_some_and(is_mise_body)
+    }
+}
+
+/// Whether mise wrote the description `body`.
+pub(super) fn is_mise_body(body: &str) -> bool {
+    body.contains(BODY_MARKER)
+}
+
+/// A pull request with where it comes from and goes to.
+pub(super) struct PullBranches {
+    pub open: bool,
+    /// Whether it comes from a branch of the repository it is in.
+    pub same_repository: bool,
+    pub body: String,
+    pub user: Option<User>,
+    pub branch: String,
+    pub base: String,
+}
+
+/// What to change of a pull request.
+#[derive(Default)]
+pub(super) struct PullEdit<'a> {
+    pub title: Option<&'a str>,
+    pub body: Option<&'a str>,
+    /// Whether to open or close it.
+    pub open: Option<bool>,
+}
+
+/// A commit of a pull request.
+#[derive(Debug)]
+pub(super) struct PullCommit {
+    pub sha: String,
+    pub message: String,
+    /// The email address of its author.
+    pub author: String,
+    pub tree: String,
+    pub parents: usize,
+}
+
+impl dyn Forge + '_ {
+    /// The target's open pull request. With `only`, another one than that
+    /// counts as none, so that a run for one leaves its successor alone.
+    pub(super) async fn open_target_pull(
+        &self,
+        target: &Target,
+        only: Option<u64>,
+    ) -> Result<Option<PullRequest>> {
+        let open = self.open_pull(&target.branch, &target.base).await?;
+        Ok(open.filter(|pull| only.is_none_or(|number| pull.number == number)))
+    }
+
+    /// Unticks the rebase box of pull request `number`, if mise wrote its
+    /// description and the box is ticked.
+    pub(super) async fn untick_rebase(&self, number: u64, seen: &str) -> Result<()> {
+        let pull = self.pull(number).await?;
+        if !pull.is_mise() {
+            return Ok(());
+        }
+        let Some(body) = pull.body.as_deref().filter(|body| rebase_ticked(body)) else {
+            return Ok(());
+        };
+        if body != seen {
+            debug!(
+                "the description of pull request #{number} changed during the run, so its rebase box was left as it is"
+            );
+            return Ok(());
+        }
+        let edit = PullEdit {
+            body: Some(&untick_rebase(body)),
+            ..Default::default()
+        };
+        self.edit_pull(number, edit).await?;
+        Ok(())
+    }
+
+    /// The comments of pull request `number` that hold a rebase box. Only one
+    /// by `author`, who opened the pull request, counts: anyone can comment,
+    /// and only they and those with write access can tick theirs.
+    pub(super) async fn rebase_comment(
+        &self,
+        number: u64,
+        author: Option<&User>,
+    ) -> Result<MiseComments> {
+        self.comments_with(number, author, has_rebase_box).await
+    }
+
+    /// The comments of pull request `number` whose text `wanted` accepts,
+    /// told apart by whether `author` wrote them.
+    async fn comments_with(
+        &self,
+        number: u64,
+        author: Option<&User>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<MiseComments> {
+        let mut found = MiseComments::default();
+        for comment in self.comments(number).await? {
+            if !comment.body.as_deref().is_some_and(&wanted) {
+                continue;
+            }
+            if author.is_some() && comment.user.as_ref() == author {
+                found.own.push(comment);
+            } else if !found.other {
+                found.other = self.is_trusted(&comment).await?;
+            }
+        }
+        Ok(found)
+    }
+
+    /// The boxes the author commented on the open pull request mise made for
+    /// `branch`.
+    pub(super) async fn rebase_boxes(&self, branch: &str, base: &str) -> Result<Vec<Comment>> {
+        match self.open_pull(branch, base).await? {
+            Some(pull) if pull.is_mise() => {
+                let found = self.rebase_comment(pull.number, pull.user.as_ref());
+                Ok(found.await?.own)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Comments the rebase box on mise's pull request `pull` if it has none.
+    /// Resets those of `answered` that have not changed since they were read,
+    /// once the pull request holds a new commit.
+    /// Only warns when it cannot: the pull request is published either way.
+    pub(super) async fn offer_rebase(&self, pull: &PullRequest, base: &str, answered: &[Comment]) {
+        if !pull.is_mise() {
+            return;
+        }
+        let offer = async {
+            let found = self.rebase_comment(pull.number, pull.user.as_ref()).await?;
+            let wanted = rebase_box(base);
+            if !found.own.is_empty() {
+                let stale = answered
+                    .iter()
+                    .filter(|comment| comment.body.as_deref() != Some(wanted.as_str()));
+                // One that cannot be reset must not leave the rest ticked.
+                let mut done = Ok(());
+                for comment in stale {
+                    done = done.and(self.replace_comment(pull.number, comment, &wanted).await);
+                }
+                return done;
+            }
+            // Someone else's box does not count. When this run's token is not
+            // the author's either, another comment from each run would not
+            // count.
+            if found.other && !self.comments_as(pull.user.as_ref()).await? {
+                debug!(
+                    "pull request #{} has a rebase box its author did not comment, and this token is not theirs, so no other was added",
+                    pull.number
+                );
+                return Ok(());
+            }
+            self.comment(pull.number, &wanted).await
+        };
+        if let Err(err) = offer.await {
+            warn!(
+                "could not update the rebase box of pull request #{}: {err:#}",
+                pull.number
+            );
+        }
+    }
+
+    /// Writes the comment on `pull` that holds the release notes, or edits it.
+    /// `body` makes its text from the one it has. Without notes (`empty`) only
+    /// a comment that is there already changes.
+    pub(super) async fn put_notes(
+        &self,
+        pull: &PullRequest,
+        body: impl Fn(&str) -> String,
+        empty: bool,
+    ) -> Result<()> {
+        let found = self
+            .comments_with(pull.number, pull.user.as_ref(), |body| {
+                body.starts_with(notes::MARKER)
+            })
+            .await?;
+        if let Some(comment) = found.own.first() {
+            let now = comment.body.as_deref().unwrap_or_default();
+            let body = body(now);
+            // GitHub can send a comment back without its last line break.
+            return match now.replace("\r\n", "\n").trim_end() == body.trim_end() {
+                true => Ok(()),
+                false => self.edit_comment(pull.number, comment.id, &body).await,
+            };
+        }
+        // As with the rebase box, a token that is not the author's would add
+        // another comment on each run.
+        if empty || (found.other && !self.comments_as(pull.user.as_ref()).await?) {
+            return Ok(());
+        }
+        self.comment(pull.number, &body("")).await
+    }
+
+    /// Unticks the box in `seen`, unless the comment changed since.
+    pub(super) async fn untick_comment(&self, number: u64, seen: &Comment) -> Result<()> {
+        let body = untick_rebase(seen.body.as_deref().unwrap_or_default());
+        self.replace_comment(number, seen, &body).await
+    }
+
+    /// Writes `body` over the comment `seen`, unless it changed since it was
+    /// read, as when someone ticks its box in the meantime.
+    async fn replace_comment(&self, number: u64, seen: &Comment, body: &str) -> Result<()> {
+        let comment = self.read_comment(number, seen.id).await?;
+        if comment.body != seen.body || comment.updated_at != seen.updated_at {
+            debug!("a rebase box changed during the run, so it was left as it is");
+            return Ok(());
+        }
+        self.edit_comment(number, seen.id, body).await
+    }
+
+    /// Closes pull request `number`, which has nothing left to update. Its
+    /// description no longer names its updates, which would read as someone
+    /// turning them down. Returns the description before and after, or none
+    /// when someone closed it first, which does turn them down.
+    pub(super) async fn close(&self, number: u64) -> Result<Option<(String, String)>> {
+        // Read now: another run may have updated it since this one looked. An
+        // edit between the two requests is still lost, as the API takes no
+        // condition on one.
+        let pull = self.pull(number).await?;
+        if pull.closed {
+            return Ok(None);
+        }
+        let before = pull.body.unwrap_or_default();
+        let after = closed::without_updates(&before);
+        let body = (after != before).then_some(after.as_str());
+        self.set_open(number, false, body).await?;
+        Ok(Some((before, after)))
+    }
+
+    /// Reopens pull request `number`, and gives it back the description it had
+    /// before `close`, unless someone changed it since.
+    pub(super) async fn reopen(
+        &self,
+        number: u64,
+        (before, after): &(String, String),
+    ) -> Result<()> {
+        // Opening it again matters more than its description.
+        let ours = before != after
+            && match self.pull(number).await {
+                Ok(pull) => pull.body.as_ref() == Some(after),
+                Err(err) => {
+                    warn!(
+                        "could not read the description of #{number}, leaving it as it is: {err:#}"
+                    );
+                    false
+                }
+            };
+        self.set_open(number, true, ours.then_some(before.as_str()))
+            .await
+    }
+
+    async fn set_open(&self, number: u64, open: bool, body: Option<&str>) -> Result<()> {
+        let edit = PullEdit {
+            open: Some(open),
+            body,
+            ..Default::default()
+        };
+        self.edit_pull(number, edit).await?;
+        Ok(())
+    }
+
+    /// Fails when `branch` is already the head of an open pull request
+    /// against another base: pushing would change what that one shows.
+    pub(super) async fn check_base(&self, branch: &str, base: &str) -> Result<()> {
+        if let Some(other) = self.other_base(branch, base).await? {
+            bail!(
+                "{branch} already has a pull request against {other}; pass --pr-branch to update {base} from another branch"
+            );
+        }
+        Ok(())
+    }
+
+    /// Updates the target's open pull request, or opens one. None when `known`,
+    /// the one that was open before the push, closed since: it gets no other in
+    /// its place. A `rebase`, which redoes that one, fails then.
+    pub(super) async fn open_or_update(
+        &self,
+        target: &Target,
+        title: &str,
+        body: &str,
+        known: Option<u64>,
+        rebase: bool,
+    ) -> Result<Option<PullRequest>> {
+        let Target { branch, base } = target;
+        let existing = self.open_pull(branch, base).await?;
+        if let Some(number) = known
+            && existing.as_ref().map(|pr| pr.number) != Some(number)
+        {
+            if rebase {
+                bail!(
+                    "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+                );
+            }
+            info!(
+                "pull request #{number} was closed while {branch} was pushed, so no other was opened"
+            );
+            return Ok(None);
+        }
+        if let Some(existing) = existing {
+            // A pull request someone else opened keeps its title and
+            // description, so mise never marks one as its own.
+            if !existing.is_mise() {
+                info!(
+                    "pull request #{} was not opened by mise, so its title and description were left as they are",
+                    existing.number
+                );
+                return Ok(Some(existing));
+            }
+            info!("updating pull request #{}", existing.number);
+            let edit = PullEdit {
+                title: Some(title),
+                body: Some(body),
+                ..Default::default()
+            };
+            return self.edit_pull(existing.number, edit).await.map(Some);
+        }
+        info!("opening a pull request from {branch} to {base}");
+        self.open_new_pull(target, title, body).await.map(Some)
+    }
+}

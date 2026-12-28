@@ -1077,6 +1077,24 @@ pub fn reset_env_cache_key() {
     remove_var("__MISE_ENV_CACHE_KEY");
 }
 
+/// Where programs from nixpkgs look for certificates first.
+pub const NIX_SSL_CERT_FILE: &str = "NIX_SSL_CERT_FILE";
+/// Its value from mise on a Mac without Nix: the file that macOS shows as
+/// `/etc/ssl/cert.pem`. People write it that way. jdix uses this spelling too, so each knows
+/// the other's value when nested.
+pub const MACOS_CERTIFICATES: &str = "/private/etc/ssl/cert.pem";
+/// With one of these, the user or the project chose certificates. OpenSSL uses
+/// [NIX_SSL_CERT_FILE] before the first and in addition to the second.
+pub const CERTIFICATES_CHOSEN_BY: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+/// Whether mise's own certificates would win over chosen ones in the environment `get`.
+pub fn overrules_certificates(get: impl Fn(&str) -> Option<OsString>) -> bool {
+    get(NIX_SSL_CERT_FILE).is_some_and(|value| value == MACOS_CERTIFICATES)
+        && CERTIFICATES_CHOSEN_BY
+            .iter()
+            .any(|name| get(name).is_some())
+}
+
 /// Safe wrapper around std::env::vars() that handles invalid UTF-8 gracefully.
 /// This function uses vars_os() and converts OsString to String, skipping any
 /// environment variables that contain invalid UTF-8 sequences.
@@ -1423,6 +1441,27 @@ pub const PROJECT_TOOLS_ONLY_ENV: &str = "__MISE_PROJECT_TOOLS_ONLY";
 /// Names-only marker a parent mise sets in the environment of a child that was
 /// granted secrets: a comma-separated list of variable names, never values.
 pub const SECRET_KEYS_MARKER: &str = "__MISE_SECRET_KEYS";
+
+/// Changes `env` as a config does: without the variables `removed` names, and with those of `set`.
+/// Names match as in [`env_key_eq`]. An inherited variable that `set` spells differently gets the
+/// new value under both spellings, as a template looks a name up exactly. A spelling that `set` has
+/// itself keeps the value it has there.
+pub fn overlay<'a>(
+    env: &mut EnvMap,
+    removed: &BTreeSet<String>,
+    set: impl IntoIterator<Item = (&'a String, &'a String), IntoIter: Clone>,
+) {
+    let set = set.into_iter();
+    env.retain(|key, _| !removed.iter().any(|name| env_key_eq(name, key)));
+    for (name, value) in set.clone() {
+        for (key, inherited) in env.iter_mut() {
+            if env_key_eq(name, key) {
+                inherited.clone_from(value);
+            }
+        }
+    }
+    env.extend(set.map(|(name, value)| (name.clone(), value.clone())));
+}
 
 /// Whether two environment variable names are the same variable: exact on
 /// Unix, case-insensitive on Windows.
@@ -2877,5 +2916,71 @@ mod tests {
             uv_data_dir(true, xdg, None, home),
             home.join("AppData").join("Roaming").join("uv")
         );
+    }
+
+    #[test]
+    fn mises_certificates_do_not_overrule_chosen_ones() {
+        let overrules = |vars: &[(&str, &str)]| {
+            overrules_certificates(|name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+        };
+        let ours = (NIX_SSL_CERT_FILE, MACOS_CERTIFICATES);
+        assert!(!overrules(&[ours]));
+        assert!(overrules(&[ours, ("SSL_CERT_FILE", "/own.pem")]));
+        assert!(overrules(&[ours, ("SSL_CERT_DIR", "/own")]));
+        // The user's own value stays.
+        let own = (NIX_SSL_CERT_FILE, "/own.pem");
+        assert!(!overrules(&[own, ("SSL_CERT_FILE", "/other.pem")]));
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    fn map(vars: &[(&str, &str)]) -> EnvMap {
+        vars.iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn overlay_matches_names_by_the_platforms_rules() {
+        let mut env = map(&[("GONE", "shell"), ("KEPT", "shell"), ("SET", "shell")]);
+        let removed = ["Gone".to_string()].into();
+        overlay(&mut env, &removed, &map(&[("Set", "config")]));
+        let expected: &[_] = if cfg!(windows) {
+            &[("KEPT", "shell"), ("SET", "config"), ("Set", "config")]
+        } else {
+            &[
+                ("GONE", "shell"),
+                ("KEPT", "shell"),
+                ("SET", "shell"),
+                ("Set", "config"),
+            ]
+        };
+        assert_eq!(env, map(expected));
+
+        let removed = ["KEPT".to_string()].into();
+        overlay(&mut env, &removed, &map(&[("SET", "again")]));
+        assert!(!env.contains_key("KEPT"));
+        assert_eq!(env["SET"], "again");
+    }
+
+    #[test]
+    fn overlay_keeps_the_value_of_each_spelling_that_is_set() {
+        let (global, project) = (
+            ("FOO".to_string(), "global".to_string()),
+            ("Foo".to_string(), "project".to_string()),
+        );
+        for set in [[&project, &global], [&global, &project]] {
+            let mut env = map(&[("Foo", "shell")]);
+            let set = set.into_iter().map(|(name, value)| (name, value));
+            overlay(&mut env, &BTreeSet::new(), set);
+            assert_eq!(env, map(&[("FOO", "global"), ("Foo", "project")]));
+        }
     }
 }

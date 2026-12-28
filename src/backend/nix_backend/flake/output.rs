@@ -1,6 +1,7 @@
 //! An authenticated output is portable between callers. A private relocation
 //! and the right to execute a particular program are not.
-use super::super::{gc, install::HttpStatus, roots};
+pub(super) use super::super::install::is_miss;
+use super::super::{gc, roots};
 use super::runtime::{self, Lease, Runtime, private_dir};
 use eyre::{Result, ensure};
 use jdix_lib::nix::{Client, Report};
@@ -107,15 +108,6 @@ pub(super) fn cache_error(key: &str, err: io::Error) -> io::Error {
         return io::Error::other(err);
     }
     err
-}
-
-/// A definite narinfo 404 from the signed cache.
-pub(super) fn is_miss(key: &str, err: &io::Error) -> bool {
-    key.ends_with(".narinfo")
-        && err
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<HttpStatus>())
-            .is_some_and(|status| status.0 == reqwest::StatusCode::NOT_FOUND)
 }
 
 /// Name the store path behind a narinfo key, and what produces it, so a
@@ -274,6 +266,7 @@ mod tests {
 
     #[test]
     fn only_narinfo_http_not_found_is_a_miss() {
+        use super::super::super::install::HttpStatus;
         let status = |code| io::Error::other(HttpStatus(code));
         let missing = reqwest::StatusCode::NOT_FOUND;
         let other = reqwest::StatusCode::BAD_GATEWAY;
