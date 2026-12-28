@@ -210,6 +210,18 @@ fn prefer_data_path(data: &Path, limit: usize) -> bool {
     path.as_os_str().len() <= limit && validate_root(&path).is_ok() && !path.is_symlink()
 }
 
+/// The data directory that the store at `path` belongs to, if it is another one than `data` and
+/// still there.
+fn other_owner(path: &Path, data: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let marker = path.join(".mise-data");
+    if !marker.symlink_metadata().ok()?.is_file() || owned_by_mise(path, data) {
+        return None;
+    }
+    let owner = PathBuf::from(std::ffi::OsString::from_vec(fs::read(marker).ok()?));
+    (owner.is_absolute() && owner.is_dir()).then_some(owner)
+}
+
 fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
     private(path)?;
     let marked = match path.join(".mise-data").symlink_metadata() {
@@ -217,6 +229,15 @@ fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
+    if let Some(owner) = other_owner(path, data) {
+        eyre::bail!(
+            "{} belongs to the mise data in {}. Set MISE_NIX_ROOT to another private directory \
+             for the data in {}",
+            path.display(),
+            owner.display(),
+            data.display()
+        );
+    }
     ensure!(
         (custom && !marked) || owned_by_mise(path, data),
         "{} is not owned by this mise installation. {}",

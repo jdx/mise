@@ -41,6 +41,8 @@ impl Source {
 
 #[cfg(nix_store)]
 mod native;
+#[cfg(all(test, nix_store))]
+pub(super) use native::fallback_error;
 #[cfg(nix_store)]
 pub(super) use native::{explain_not_built, left_out};
 
