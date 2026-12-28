@@ -1032,10 +1032,16 @@ impl EnvResults {
 
         // Every name the config gives a variable. Templates may use any of them for the current
         // value, also after an unset and a new assignment under another spelling. The names come
-        // from all directives, because `tools = true` ones run in a pass of their own.
+        // from the directives of every pass, because `tools = true` ones run in their own, but
+        // not from those that no pass runs.
         let written_names: BTreeSet<&String> = input
             .iter()
-            .filter(|_| cfg!(windows) && !resolve_opts.vars)
+            .filter(|(directive, source)| {
+                cfg!(windows)
+                    && !resolve_opts.vars
+                    && !dropped_in_safe_mode(directive, source)
+                    && !(*SKIP_TOOLS_ENV && directive.options().tools)
+            })
             .filter_map(|(directive, _)| match directive {
                 EnvDirective::Val(k, ..)
                 | EnvDirective::Default(k, ..)
