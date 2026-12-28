@@ -221,11 +221,11 @@ impl Declared {
         Ok(())
     }
 
-    /// In a run started for a group's `dir`, drops the shared providers that
-    /// the config here does not declare. Returns the groups left with nothing.
+    /// For the groups whose `dir` this run is in, drops the shared providers
+    /// that the config here does not declare. Returns those left with nothing.
     async fn leave_out_here(&mut self) -> Result<BTreeSet<String>> {
         let mut absent = BTreeSet::new();
-        if !self.inherited || self.shared_providers.is_empty() {
+        if self.shared_providers.is_empty() {
             return Ok(absent);
         }
         let root = canonical(&self.root);
@@ -1045,7 +1045,10 @@ async fn run_groups(
     mise_util::sandbox::hide_environment_from_children()?;
     let absent = Box::pin(declared.leave_out_here()).await?;
     // The parent asks for one group by its name.
-    if request.is_none() && args.groups.iter().any(|name| absent.contains(name)) {
+    if declared.inherited
+        && request.is_none()
+        && args.groups.iter().any(|name| absent.contains(name))
+    {
         if args.json {
             miseprintln!("[]");
         }

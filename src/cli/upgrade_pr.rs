@@ -162,8 +162,8 @@ pub(super) struct PrOptions {
     pub branch: Option<String>,
     pub base: Option<String>,
     pub verify: Option<String>,
-    /// `verify` names a task, never the path of a script: a shared
-    /// `[upgrade_prs]` file wrote it, not this project.
+    /// `verify` names a task of this project, not one of the global config and
+    /// never the path of a script: a shared `[upgrade_prs]` file wrote it.
     pub verify_task_only: bool,
     pub title: Option<String>,
     /// The `[upgrade_prs]` template the title goes through, as the summary.
@@ -1585,11 +1585,13 @@ where
         // upgrade must not count as a pass.
         let mut verify = Command::new(&*crate::env::MISE_BIN);
         verify
-            .args(["run", "--force", "--task-cache", "off", task])
+            .args(["run", "--force", "--task-cache", "off"])
             .envs(crate::env::mise_env_for_child());
         if opts.verify_task_only {
+            verify.arg("--no-global");
             verify.env(crate::env::MISE_TASK_NAMES_ONLY_ENV, "1");
         }
+        verify.arg(task);
         // A dependency update's task, and one an [upgrade_prs] group names,
         // which the project picked rather than the operator, get no token.
         if !opts.upgrades.is_empty() || opts.group.is_some() {

@@ -164,11 +164,14 @@ and the commit it was read at.
 
 The file holds one `[upgrade_prs]` table. Any other key, such as `[tools]`,
 `[env]`, `[hooks]` or `[tasks]`, is an error, and so is an `extends` of its own.
-`verify` can only name a task, which the repository has to define itself; the
-path of a script, such as `./scripts/check.sh`, does not run. The
+`verify` can only name a task, which the repository has to define itself; a task
+from your global config, or the path of a script such as `./scripts/check.sh`,
+does not run. The
 `commit_message` template cannot run commands or read the environment.
 
-It does decide what merges without review and how long releases wait. Whoever can
+It does decide what merges without review, how long releases wait, and with
+`fixup_authors` whose commits on a pull request mise may replace. Set a key in
+the repository to keep that decision there. Whoever can
 change the file can change that in every repository that extends it, so protect
 its branch as you protect theirs.
 
@@ -186,7 +189,7 @@ file. [Paranoid mode](/paranoid.html#remote-includes) (the `config` category)
 accepts only a commit SHA. [Safe mode](/security.html#safe-mode) accepts only a
 `git::https://github.com/…` URL with one.
 
-Two changes to a shared file need a step in each repository that extends it, as
+Some changes to a shared file need a step in each repository that extends it, as
 the same change to a repository's own `[upgrade_prs]` does:
 
 - **A new `branch_prefix`**: generate the workflow again. It holds the prefix it
@@ -195,6 +198,8 @@ the same change to a repository's own `[upgrade_prs]` does:
 - **A group that is removed, renamed or turned off**: close its open pull
   requests. mise no longer updates or closes them, and one with auto-merge on
   still merges when its checks pass.
+- **`automerge` turned off**: turn auto-merge off on the pull requests that
+  already have it. mise does not, because someone may have turned it on by hand.
 
 mise reads the file only for `mise upgrade --pr` and
 `mise generate github-action --upgrade-pr`, and only in a

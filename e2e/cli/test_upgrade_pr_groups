@@ -1109,6 +1109,16 @@ git push -q "$REMOTE" HEAD:main
 assert_fail_contains "mise upgrade --pr 2>&1" "\`mise run ./check.sh\` failed"
 assert_fail "test -e ../check.out"
 assert_fail "git -C \"$REMOTE\" rev-parse --verify -q refs/heads/mise/upgrade-checked"
+# Nor does it run a task that only the global config has.
+mkdir -p ~/.config/mise/tasks
+printf '#!/bin/sh\necho global >>"%s"\n' "$PWD/../check.out" >~/.config/mise/tasks/global-check
+chmod +x ~/.config/mise/tasks/global-check
+assert_succeed "mise run global-check"
+rm ../check.out
+sed -i.bak 's|./check.sh|global-check|' ../shared/groups.toml
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qam "a global task"
+assert_fail_contains "mise upgrade --pr 2>&1" "\`mise run global-check\` failed"
+assert_fail "test -e ../check.out"
 cat >>mise.toml <<'TOML'
 groups.checked.verify = "./check.sh"
 TOML
