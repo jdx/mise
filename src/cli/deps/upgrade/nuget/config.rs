@@ -167,7 +167,7 @@ impl Merged {
 
     /// Adds the file at `path`, which is closer than the ones before it.
     fn add(&mut self, path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
-        let text = std::fs::read_to_string(path)?;
+        let (text, _) = xml::decoded(std::fs::read(path)?);
         let doc = xml::parse(&text)?;
         let root = doc.root_element();
         let written = |node: Node, name: &str| {
@@ -391,18 +391,14 @@ fn files_in(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The files for everyone on this machine, which have the least say.
-fn machine_files() -> Result<Vec<PathBuf>> {
-    let dir = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
+fn machine_files(env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<PathBuf>> {
+    let dir = |name: &str| env(name).filter(|dir| !dir.is_empty());
     let base = if cfg!(windows) {
         dir("ProgramFiles(x86)").or_else(|| dir("ProgramFiles"))
+    } else if cfg!(target_os = "macos") {
+        Some("/Library/Application Support".into())
     } else {
-        dir("NUGET_COMMON_APPLICATION_DATA").or_else(|| {
-            let default = match cfg!(target_os = "macos") {
-                true => "/Library/Application Support",
-                false => "/etc/opt",
-            };
-            Some(default.into())
-        })
+        dir("NUGET_COMMON_APPLICATION_DATA").or_else(|| Some("/etc/opt".into()))
     };
     let dir = base.map(|base| PathBuf::from(base).join("NuGet/Config"));
     dir.map_or_else(|| Ok(vec![]), |dir| files_in(&dir))
@@ -411,9 +407,10 @@ fn machine_files() -> Result<Vec<PathBuf>> {
 /// The files of the user, the one that has the last say first. NuGet writes the
 /// first of them itself, with nuget.org in it.
 fn user_files(env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<PathBuf>> {
-    let home = env("DOTNET_CLI_HOME").filter(|home| !home.is_empty());
-    let home = home.map_or_else(|| crate::dirs::HOME.to_path_buf(), PathBuf::from);
-    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let dir = |name: &str| env(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let home = dir("DOTNET_CLI_HOME").or_else(|| dir("HOME"));
+    let home = home.unwrap_or_else(|| crate::dirs::HOME.to_path_buf());
+    let roaming = dir("APPDATA");
     let (main, more) = match roaming.filter(|_| cfg!(windows)) {
         Some(roaming) => (roaming.join("NuGet"), roaming.join("NuGet/config")),
         None => (home.join(".nuget/NuGet"), home.join(".nuget/NuGet/config")),
@@ -437,7 +434,7 @@ pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<S
     }
     let mut files: Vec<_> = dir.ancestors().filter_map(file_in).collect();
     files.extend(user);
-    files.extend(machine_files()?);
+    files.extend(machine_files(env)?);
     // One closer to the project changes what the ones before it say.
     for file in files.iter().rev() {
         merged
@@ -505,6 +502,44 @@ mod tests {
         let env = |name: &str| (name == "DOTNET_CLI_HOME").then(|| "/dotnet".to_string());
         let files = user_files(&env).unwrap();
         assert_eq!(files, [PathBuf::from("/dotnet/.nuget/NuGet/NuGet.Config")]);
+        let env = |name: &str| (name == "HOME").then(|| "/home/of/project".to_string());
+        let files = user_files(&env).unwrap();
+        let expected = "/home/of/project/.nuget/NuGet/NuGet.Config";
+        assert_eq!(files, [PathBuf::from(expected)]);
+    }
+
+    /// NuGet merges its files from the last to the first.
+    #[cfg(unix)]
+    #[test]
+    fn the_main_file_of_the_user_has_the_last_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let more = dir.path().join(".nuget/NuGet/config");
+        std::fs::create_dir_all(&more).unwrap();
+        for name in ["b.config", "a.config"] {
+            std::fs::write(more.join(name), "").unwrap();
+        }
+        let home = dir.path().to_string_lossy().into_owned();
+        let files = user_files(&|name| (name == "HOME").then(|| home.clone())).unwrap();
+        let names = files.iter().map(|file| file.file_name().unwrap());
+        assert_eq!(
+            names.collect_vec(),
+            ["NuGet.Config", "a.config", "b.config"]
+        );
+    }
+
+    #[test]
+    fn a_file_in_utf_16_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nuget.config");
+        let text = format!(
+            r#"<?xml version="1.0" encoding="utf-16"?><configuration>{TWO}</configuration>"#
+        );
+        let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+        std::fs::write(&path, [0xff, 0xfe].into_iter().chain(units).collect_vec()).unwrap();
+        let mut merged = Merged::default();
+        merged.add(&path, &|_| None).unwrap();
+        let settings = merged.settled(&|_| None);
+        assert_eq!(names(&settings.sources), ["nuget.org", "Corp Feed"]);
     }
 
     #[test]
