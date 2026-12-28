@@ -10,6 +10,8 @@
 //!
 //! - `sc_auth` uses the keychain of the login session it runs in, whoever it
 //!   runs as: after `sudo -u other`, still that of the user who ran sudo.
+//! - The key signs only while the account is logged in at the screen, which
+//!   may be locked. After a logout it is still listed.
 //! - It exits with status 0 when it fails, so the list of keys decides.
 //! - `ssh-keygen -K` writes every key there is. macOS 15 names them all the
 //!   same, and macOS 27 those that share a label.
@@ -337,11 +339,11 @@ mod macos {
         }
         let message = message(&output);
         // errSecInteractionNotAllowed: the keychain that protects the
-        // account's keys opens when it logs in at the screen. An SSH login
-        // does not open it, not even one with a password.
+        // account's keys is open while it is logged in at the screen. An SSH
+        // login does not open it, not even one with a password.
         if message.contains("-25308") {
             bail!(
-                "the Secure Enclave keys of '{0}' are locked until '{0}' logs in at this Mac's screen, once after each restart; log in there, or turn on automatic login, and run the apply again",
+                "the Secure Enclave keys of '{0}' are locked while '{0}' is not logged in at this Mac's screen; log in there, or turn on automatic login, and run the apply again",
                 account.name
             );
         }

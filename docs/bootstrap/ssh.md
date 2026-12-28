@@ -262,12 +262,18 @@ In pull mode that is root, so write the account's file with
 
 ### On a Mac {#secure-enclave}
 
-The user must have logged in at the Mac's screen since it last started, to
-create the key and to use it. That login opens the keychain that protects the
-user's keys. An SSH login does not, not even with a password. Until then apply
-fails and says so, and ssh reports `device not found`. On a Mac nobody sits at,
-turn on automatic login. A service account that never logs in cannot have such
-a key, and neither can root.
+The user must be logged in at the Mac's screen, both to create the key and to
+use it. The screen may be locked. After a restart or a logout the key does not
+work until the user logs in there again, because that login opens the keychain
+that protects it. An SSH login does not, not even with a password.
+
+While the user is logged out, `mise bootstrap` fails to create a key and says
+why. A key that exists still shows as unchanged, and a server accepts its
+public half, but signing fails and ssh reports `device not found`.
+
+On a Mac nobody sits at, turn on automatic login and stay logged in. A key
+that has to work with nobody logged in cannot be held this way. That includes
+a service account that never logs in, and root.
 
 `sc_auth list-ctk-identities` lists the key as `mise-<name>` with a date two
 years ahead and `Valid: NO`. Both are about a certificate that macOS makes
