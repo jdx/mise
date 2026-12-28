@@ -673,6 +673,12 @@ the same 7-day grace period, removing up to 32 objects per store per run.
 `--dry-run` counts reclaimable objects without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 
+A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
+removed as usual, and a warning names it and says [what to do](#repair). The same happens to
+a package that only a newer mise can check. If mise can't tell what is still needed, for example
+because it can't read a file of a damaged package or a record of the store, it removes nothing
+and stops with an error.
+
 ### Repair damaged objects and receipts {#repair}
 
 Tool installs hard-link files that relocation left unchanged directly from
@@ -687,6 +693,9 @@ mise nix store repair /nix/store/...
 Stop other mise commands first. `repair` sets the damaged object aside and
 lists every installed tool that shared its files so you can reinstall each one
 with `mise install --force <tool>@<version>`.
+
+If another package in the store still needs the damaged one, reinstall the tools that use it
+right after the repair. Until then, `mise nix store gc` stops with `missing store object`.
 
 Similarly, when a cached signed flake receipt fails verification, mise leaves
 the receipt untouched and refuses to fall back silently. Clear it explicitly
