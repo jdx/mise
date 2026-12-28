@@ -13,7 +13,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 
 use super::{Change, DepsUpgrade, Plan, cutoff, files, workflow};
-use crate::http::HTTP;
+use crate::http::{HTTP, apply_url_replacements};
 
 #[derive(Deserialize)]
 struct Tag {
@@ -171,8 +171,9 @@ impl Registry {
             ))
             .await;
         let response = match response {
-            // A private package, which a saved login may be able to read.
-            Err(err) if unavailable(&err) && Repository::login_saved(host) => {
+            // A private package, which a saved login may be able to read. A
+            // mirror of `url_replacements` does not get that login.
+            Err(err) if unavailable(&err) && !mirrored(host) && Repository::login_saved(host) => {
                 return Ok(Self::Oci(Repository::open(host, repo).await?));
             }
             response => response?,
@@ -216,6 +217,16 @@ impl Registry {
             Self::Oci(repository) => repository.tags().await,
         }
     }
+}
+
+/// Whether `url_replacements` sends requests for `host` somewhere else.
+fn mirrored(host: &str) -> bool {
+    let Ok(url) = url::Url::parse(&format!("https://{host}/v2/")) else {
+        return false;
+    };
+    let mut replaced = url.clone();
+    apply_url_replacements(&mut replaced);
+    replaced != url
 }
 
 /// Google's registries, whose tag listings say when each image was uploaded.

@@ -683,7 +683,8 @@ sends the login only to that registry and the token service the registry names.
 Registries use HTTPS, except loopback addresses and those in
 [`oci.insecure_registries`](/configuration/settings.html#oci.insecure_registries).
 [`url_replacements`](/configuration/settings.html#url_replacements) apply only
-to Docker Hub and `ghcr.io`.
+to Docker Hub and `ghcr.io`. A saved login is not used for a `ghcr.io` that they
+replace.
 
 ### GitHub Actions
 
