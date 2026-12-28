@@ -64,6 +64,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                      |
 | `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch             |
 | `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                  |
+| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions       |
 
 With these built-in groups:
 

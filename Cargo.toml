@@ -28,7 +28,7 @@ members = [
 
 [package]
 name = "mise"
-version = "2026.12.20"
+version = "2026.12.21"
 edition = "2024"
 description = "Dev tools, env vars, and tasks in one CLI"
 authors = ["Jeff Dickey (@jdx)"]
@@ -185,6 +185,7 @@ globset = "0.4"
 ignore = { version = "0.4", features = [] }
 heck = "0.5"
 fnox-client = "1.51"
+hcl-edit = "0.10"
 hex = "0.4"
 http = "1"
 hyper-util = { version = "0.1", features = [

@@ -1231,6 +1231,12 @@ outputs = ["chart/charts/*.tgz"]
 run = "nix develop --command true"
 sources = ["flake.nix", "flake.lock"]
 `,
+  "deps.terraform": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.terraform]
+run = "terraform init -backend=false"
+sources = ["*.tf", ".terraform.lock.hcl"]
+`,
   "deps.cargo": toml`
 [deps.cargo]
 run = "cargo fetch --locked"

@@ -59,6 +59,7 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.kubernetes` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.helm` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.nix` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.terraform` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.<key>` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 
 ## Examples
@@ -265,6 +266,15 @@ outputs = ["chart/charts/*.tgz"]
 [deps.nix]
 run = "nix develop --command true"
 sources = ["flake.nix", "flake.lock"]
+```
+
+### `deps.terraform`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.terraform]
+run = "terraform init -backend=false"
+sources = ["*.tf", ".terraform.lock.hcl"]
 ```
 
 ### `deps.<key>`

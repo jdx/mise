@@ -471,6 +471,16 @@ fn check_unchanged(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuses when one of the symlinks `links` no longer leads to its target.
+pub(super) fn check_links(links: &BTreeMap<PathBuf, PathBuf>) -> Result<()> {
+    for (path, target) in links {
+        if dunce::canonicalize(path).ok().as_ref() != Some(target) {
+            bail!("{} changed while upgrading dependencies", path.display())
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Edits<'a>(Vec<(&'a Path, &'a str, &'a str)>);
 
@@ -575,6 +585,25 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_has_to_lead_where_it_did() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        let [link, one, two] = ["link", "one", "two"].map(|name| root.join(name));
+        std::fs::write(&one, "")?;
+        std::fs::write(&two, "")?;
+        symlink(&one, &link)?;
+        let links = BTreeMap::from([(link.clone(), one)]);
+        check_links(&links)?;
+        std::fs::remove_file(&link)?;
+        assert!(check_links(&links).is_err());
+        symlink(&two, &link)?;
+        assert!(check_links(&links).is_err());
+        Ok(())
+    }
+
     #[test]
     fn workspace_edit_paths_are_canonical_and_unique() -> Result<()> {
         let temp = tempfile::tempdir()?;
