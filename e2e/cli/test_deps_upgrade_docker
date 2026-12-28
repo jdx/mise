@@ -177,6 +177,12 @@ echo "{\"auths\": {\"ghcr.io\": {\"auth\": \"$(printf me:secret | base64)\"}}}" 
 withheld="login is not used while url_replacements is set"
 assert_contains "DOCKER_CONFIG=$PWD/ghcr-login $upgrade --dry-run 2>&1" "keeping ghcr.io/org/private:v1: the saved ghcr.io $withheld"
 assert_not_contains "$upgrade --dry-run 2>&1" "$withheld"
+# One saved under the name with its port is found by that name.
+sed -i.bak 's/ghcr.io/ghcr.io:443/' ghcr-login/config.json
+mkdir ported
+echo 'services: {app: {image: "ghcr.io:443/org/private:v1"}}' >ported/compose.yaml
+assert_contains "DOCKER_CONFIG=$PWD/ghcr-login $upgrade --dry-run 2>&1" "keeping ghcr.io:443/org/private:v1: the saved ghcr.io $withheld"
+rm ported/compose.yaml
 
 # mise's own group moves a tag to a tag, and splits off a new major version.
 git init -q

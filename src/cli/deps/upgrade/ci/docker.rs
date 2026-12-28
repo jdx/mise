@@ -236,7 +236,7 @@ impl Registry {
         struct Token {
             token: String,
         }
-        if host != "ghcr.io" {
+        if known(host) != "ghcr.io" {
             return Ok(Self::Oci(Repository::open(host, repo).await?));
         }
         let response: Result<Token> = HTTP
@@ -308,7 +308,8 @@ fn replaces_urls() -> bool {
 }
 
 /// `host` without the default port, where that is a registry mise treats in a
-/// way of its own.
+/// way of its own. Only to tell which one it is: a login can be saved under
+/// the name with the port.
 fn known(host: &str) -> &str {
     match host {
         "ghcr.io:443" => "ghcr.io",
@@ -370,7 +371,6 @@ pub(in super::super) struct Hosted<'a> {
 
 impl<'a> Hosted<'a> {
     pub(in super::super) async fn open(host: &'a str, repo: &'a str) -> Result<Self> {
-        let host = known(host);
         Ok(Self {
             host,
             repo,
@@ -393,7 +393,7 @@ impl<'a> Hosted<'a> {
     /// or None, with a note why nothing moves, if it does not say.
     async fn published(&self, tag: &str, digest: &str) -> Option<Timestamp> {
         let (host, repo) = (self.host, self.repo);
-        let date = match host {
+        let date = match known(host) {
             "ghcr.io" => published(repo, digest).await,
             "quay.io" => quay_published(repo, tag, digest).await,
             "registry-1.docker.io" | "index.docker.io" => hub_published(repo, tag, digest).await,
