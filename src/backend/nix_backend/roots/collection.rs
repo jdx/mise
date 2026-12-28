@@ -9,7 +9,7 @@ use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
 use jdix_lib::nix::{
     Client, Object,
-    gc::{Entry, Inventory, Registry, Root, RootKind},
+    gc::{Collected, Registry, Root, RootKind},
 };
 use std::fs::{self, File};
 use std::io;
@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub(in crate::backend::nix_backend) mod automatic;
+mod kept;
 mod receipts;
 mod repair;
 #[cfg(test)]
@@ -44,19 +45,25 @@ impl NixRoot {
         for store in &stores.managed {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let path = store.path.display();
-            if dry_run {
-                let count = store
+            let found = if dry_run {
+                let found = store
                     .preview(&client, now)
                     .wrap_err_with(|| format!("cannot verify Nix inventory at {path}"))?;
                 info!(
-                    "{path} [dryrun] up to {count} unused Nix objects. A cleanup without --dry-run removes those that an earlier one saw unused at least 7 days before, up to {BATCH} per run"
+                    "{path} [dryrun] up to {} unused Nix objects. A cleanup without --dry-run removes those that an earlier one saw unused at least 7 days before, up to {BATCH} per run",
+                    found.objects
                 );
+                found
             } else {
-                let count = store
+                let found = store
                     .reclaim(&client, now)
                     .wrap_err_with(|| format!("cannot complete Nix cleanup at {path}"))?;
-                info!("{path} removed {}", removed(count));
-            }
+                info!("{path} removed {}", removed(found.objects));
+                found
+            };
+            // A warning, not a failure: everything else was cleaned up, as
+            // `mise prune` does when it can't read a project's config.
+            store.warn_kept(&client, &found);
         }
         Ok(())
     }
@@ -249,45 +256,50 @@ impl Store {
             .collect())
     }
 
-    // with_candidates advances grace. A dry run must leave no history, so
-    // report a conservative upper bound using the read-only plan instead.
-    fn preview(&self, client: &Client, now: u64) -> Result<usize> {
-        let registry = &self.registry;
-        let objects = registry
-            .objects(client)
-            .map_err(crate::backend::nix_backend::gc::name_repair)?;
-        let entries: Vec<_> = objects
-            .iter()
-            .map(|object| Entry {
-                object,
-                unreferenced_since: None,
-            })
-            .collect();
-        let inventory = Inventory {
-            entries: &entries,
-            roots: &self.roots()?,
-            complete: true,
-        };
-        Ok(registry
-            .plan(&inventory, now, 0)?
-            .candidate_order()
-            .ordered
-            .len())
+    /// What a cleanup could remove, ignoring grace, so an upper bound. Leaves
+    /// the grace history as it is.
+    fn preview(&self, client: &Client, now: u64) -> Result<Collected> {
+        self.registry
+            .preview_collect(client, now, || self.roots())
+            .map_err(crate::backend::nix_backend::gc::name_repair)
     }
 
-    fn reclaim(&self, client: &Client, now: u64) -> Result<usize> {
+    fn reclaim(&self, client: &Client, now: u64) -> Result<Collected> {
         self.reclaim_batch(client, now, BATCH)
     }
 
-    fn reclaim_batch(&self, client: &Client, now: u64, limit: usize) -> Result<usize> {
-        let registry = &self.registry;
+    /// An object that fails its check is kept and listed, and the rest is
+    /// removed. An unreadable record, root or lock still ends the pass.
+    fn reclaim_batch(&self, client: &Client, now: u64, limit: usize) -> Result<Collected> {
         // Host locks still exclude every prefix change. The registry freshly
         // authenticates inventory, pins, applications and leases under its
         // own exclusive lock. Never pass a preview to the writer.
-        Ok(registry
-            .reclaim(client, now, GRACE, limit, || self.roots())
-            .map_err(crate::backend::nix_backend::gc::name_repair)?
-            .objects)
+        self.registry
+            .collect(client, now, GRACE, limit, || self.roots())
+            .map_err(crate::backend::nix_backend::gc::name_repair)
+    }
+
+    /// Name what the pass that `found` it could not check. Never an error, as
+    /// the pass is done.
+    fn warn_kept(&self, client: &Client, found: &Collected) {
+        if found.kept.is_empty() {
+            return;
+        }
+        // The host locks are still held, so this is what the pass has seen.
+        let state = || {
+            Ok((
+                self.registry.objects(client)?,
+                self.registry.links_enabled()?,
+            ))
+        };
+        let state: io::Result<_> = state();
+        if let Err(e) = &state {
+            debug!("cannot tell what needs the damaged Nix packages: {e}");
+        }
+        let store = self.path.join("store");
+        if let Some(text) = kept::report(&store, &found.kept, state.ok().as_ref()) {
+            warn!("{text}");
+        }
     }
 }
 
