@@ -38,3 +38,8 @@ assert_contains "cat Gemfile.lock" "first (2)"
 assert_contains "cat Gemfile.lock" "second (1)"
 mise deps upgrade bundler
 assert_contains "cat Gemfile.lock" "second (2)"
+# An excluded gem stays while the others move.
+VERSION=3 mise x -- ruby index.rb first second
+mise deps upgrade bundler --exclude-package first
+assert_contains "cat Gemfile.lock" "first (2)"
+assert_contains "cat Gemfile.lock" "second (3)"
