@@ -41,6 +41,7 @@ pub(super) fn render(markdown: &str, host: &str, limit: usize) -> Html {
         text: String::new(),
         html: None,
         in_head: false,
+        shown: false,
         cut: false,
     };
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
@@ -55,7 +56,12 @@ pub(super) fn render(markdown: &str, host: &str, limit: usize) -> Html {
         writer.close();
     }
     Html {
-        text: writer.out,
+        // Tags around nothing are no notes.
+        text: if writer.shown {
+            writer.out
+        } else {
+            String::new()
+        },
         cut: writer.cut,
     }
 }
@@ -74,6 +80,8 @@ struct Writer<'a> {
     /// The HTML of the notes' own block being read.
     html: Option<String>,
     in_head: bool,
+    /// Whether any text was written.
+    shown: bool,
     cut: bool,
 }
 
@@ -108,12 +116,12 @@ impl Writer<'_> {
                 }
                 // Each line of a code block fits or not on its own.
                 for line in text.split_inclusive('\n') {
-                    self.push(&code_text(line));
+                    self.shown |= self.push(&code_text(line));
                 }
             }
             Event::Code(code) => {
                 self.flush();
-                self.push(&format!("<code>{}</code>", code_text(&code)));
+                self.shown |= self.push(&format!("<code>{}</code>", code_text(&code)));
             }
             Event::Html(html) => match &mut self.html {
                 Some(block) => block.push_str(&html),
@@ -185,23 +193,47 @@ impl Writer<'_> {
             return;
         }
         let text = std::mem::take(&mut self.text);
-        let html = if self.in_link() {
-            plain(&text)
-        } else {
-            prose(&text, self.host)
+        let (in_link, host) = (self.in_link(), self.host);
+        let html = |text: &str| match in_link {
+            true => plain(text),
+            false => prose(text, host),
         };
-        self.push(&html);
+        let whole = html(&text);
+        if self.cut || whole.len() <= self.room() {
+            self.shown |= self.push(&whole);
+            return;
+        }
+        // As many of its words as fit: notes can be one long paragraph.
+        let words = text
+            .char_indices()
+            .filter(|(_, c)| c.is_whitespace())
+            .map(|(i, _)| i)
+            .collect_vec();
+        let fit = words.partition_point(|end| html(&text[..*end]).len() <= self.room());
+        if let Some(end) = fit.checked_sub(1).map(|i| words[i])
+            && !text[..end].trim().is_empty()
+        {
+            self.shown |= self.push(&html(&text[..end]));
+        }
+        self.cut = true;
     }
 
-    /// Writes `piece` if it fits with the tags that are still to be closed.
-    /// Nothing is written after a piece that does not.
-    fn push(&mut self, piece: &str) {
+    /// How many bytes fit with the tags that are still to be closed.
+    fn room(&self) -> usize {
+        let closing: usize = self.open.iter().map(|tag| tag.len() + 3).sum();
+        self.limit.saturating_sub(self.out.len() + closing)
+    }
+
+    /// Writes `piece` if there is [`Self::room`], and says whether it did.
+    /// Nothing is written after a piece that does not fit.
+    fn push(&mut self, piece: &str) -> bool {
         let closing: usize = self.open.iter().map(|tag| tag.len() + 3).sum();
         if self.cut || self.out.len() + piece.len() + closing > self.limit {
             self.cut = true;
-            return;
+            return false;
         }
         self.out.push_str(piece);
+        true
     }
 
     fn open(&mut self, tag: &'static str, attributes: &str) {
@@ -355,7 +387,7 @@ pub(super) fn link(url: &str, host: &str) -> Option<String> {
         url.set_port(None).ok()?;
         url.set_username("").ok()?;
         url.set_password(None).ok()?;
-    } else if to == host.to_ascii_lowercase() {
+    } else if to == host.trim_end_matches('.').to_ascii_lowercase() {
         return None;
     }
     Some(url.to_string())
@@ -453,10 +485,13 @@ mod tests {
             assert_eq!(link(url, "github.com"), None, "{url}");
         }
         // Nothing redirects to an Enterprise Server.
-        assert_eq!(
-            link("https://GHE.example/a/b/issues/1", "ghe.example"),
-            None
-        );
+        for url in [
+            "https://GHE.example/a/b/issues/1",
+            "https://ghe.example./a/b/issues/1",
+        ] {
+            assert_eq!(link(url, "ghe.example"), None, "{url}");
+            assert_eq!(link(url, "ghe.example."), None, "{url}");
+        }
         assert_eq!(
             render("https://ghe.example/a/b/issues/1", "ghe.example", 1000).text,
             "<p>https://ghe.example/a/b/issues/&#8203;1</p>"
@@ -526,6 +561,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_long_paragraph_is_cut_between_words() {
+        let html = render("one two three four", "github.com", 16);
+        assert_eq!(html.text, "<p>one two</p>");
+        assert!(html.cut);
+        let html = render(&"@someone's #1 ".repeat(1000), "github.com", 500);
+        assert!(html.text.len() <= 500 && html.text.len() > 400);
+        assert_eq!(
+            html.text.matches('@').count(),
+            html.text.matches("@&#8203;").count()
+        );
+        // Tags with nothing in them are left out.
+        let html = render("incomprehensible", "github.com", 10);
+        assert_eq!((html.text.as_str(), html.cut), ("", true));
     }
 
     #[test]

@@ -1813,7 +1813,7 @@ where
             .flatten()
             .collect();
         let items = notes::items(repo, &tools, &changes, &lock_changes, &direct);
-        Box::pin(notes::publish(repo, &pull, items)).await;
+        Box::pin(notes::publish(repo, &pull, &commit, items)).await;
     }
     Ok(Some(pull))
 }
@@ -2710,6 +2710,16 @@ impl PullRequest {
     }
 }
 
+/// The releases among GraphQL's `nodes` that are published.
+fn published(nodes: impl IntoIterator<Item = serde_json::Value>) -> Vec<notes::Release> {
+    nodes
+        .into_iter()
+        .filter_map(|release| serde_json::from_value::<notes::Release>(release).ok())
+        .filter(|release| !release.is_draft && release.published_at.is_some())
+        .unique_by(|release| release.tag_name.clone())
+        .collect()
+}
+
 /// A commit as GitHub lists it for a pull request.
 #[derive(Debug, Deserialize)]
 struct PullCommit {
@@ -3502,8 +3512,15 @@ impl GithubRepo {
 
     /// Writes `body` over the comment on `pull` that holds the release notes,
     /// or comments it. Without notes (`empty`) only a comment that is there
-    /// already changes.
-    async fn put_notes(&self, pull: &PullRequest, body: &str, empty: bool) -> Result<()> {
+    /// already changes, and after a `partial` lookup only one that lacks an
+    /// update in `body`: the notes it has may be the ones missing now.
+    async fn put_notes(
+        &self,
+        pull: &PullRequest,
+        body: &str,
+        empty: bool,
+        partial: bool,
+    ) -> Result<()> {
         let found = self
             .comments_with(pull.number, pull.user.as_ref(), |body| {
                 body.starts_with(notes::MARKER)
@@ -3515,7 +3532,10 @@ impl GithubRepo {
                 .body
                 .as_deref()
                 .is_some_and(|now| now.replace("\r\n", "\n").trim_end() == body.trim_end());
-            return match same {
+            let now = comment.body.as_deref().unwrap_or_default();
+            let covered =
+                || notes::titles(body).all(|title| notes::titles(now).any(|t| t == title));
+            return match same || (partial && covered()) {
                 true => Ok(()),
                 false => self.edit_comment(comment.id, body).await,
             };
@@ -3528,45 +3548,71 @@ impl GithubRepo {
         self.comment(pull.number, body).await
     }
 
-    /// The published releases of this repository, the latest 100 and those of
-    /// `tags`. None are given for a repository that is not public: whoever can
-    /// read the pull request may not be allowed to read them.
-    ///
-    /// One GraphQL request asks for all of it. That has a rate limit apart
-    /// from REST's, which updating needs.
-    async fn releases(&self, tags: &[String]) -> Result<Vec<notes::Release>> {
-        let mut variables = json!({ "owner": self.owner, "name": self.name });
-        let mut parameters = String::new();
-        let mut by_tag = String::new();
+    /// The commit pull request `number` is at.
+    async fn head(&self, number: u64) -> Result<String> {
+        let url = self.url(&format!("pulls/{number}"))?;
+        let pull: serde_json::Value = self.request(Method::GET, url, None).await?;
+        let sha = pull["head"]["sha"].as_str();
+        Ok(sha
+            .ok_or_else(|| eyre!("GitHub did not say what commit it is at"))?
+            .to_string())
+    }
+
+    /// The latest 100 published releases of this repository, and whether there
+    /// may be more.
+    async fn releases(&self) -> Result<(Vec<notes::Release>, bool)> {
+        const LATEST: usize = 100;
+        let fields = format!(
+            "releases(first: {LATEST}, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ ...notes }} }}"
+        );
+        let mut found = self.query_releases("", &fields, json!({})).await?;
+        let nodes = match found["releases"]["nodes"].take() {
+            serde_json::Value::Array(nodes) => nodes,
+            _ => vec![],
+        };
+        let more = nodes.len() == LATEST;
+        Ok((published(nodes), more))
+    }
+
+    /// The published releases of this repository with one of `tags`.
+    async fn tagged_releases(&self, tags: &[String]) -> Result<Vec<notes::Release>> {
+        let mut variables = json!({});
+        let (mut parameters, mut fields) = (String::new(), String::new());
         for (i, tag) in tags.iter().enumerate() {
             variables[format!("t{i}")] = tag.as_str().into();
             let _ = write!(parameters, ", $t{i}: String!");
-            let _ = write!(by_tag, "t{i}: release(tagName: $t{i}) {{ ...notes }} ");
+            let _ = write!(fields, "t{i}: release(tagName: $t{i}) {{ ...notes }} ");
         }
+        let mut found = self.query_releases(&parameters, &fields, variables).await?;
+        let nodes = (0..tags.len()).map(|i| found[format!("t{i}")].take());
+        Ok(published(nodes))
+    }
+
+    /// Asks for `fields` of this repository, in one GraphQL request: that has a
+    /// rate limit apart from REST's, which updating needs. Null for a
+    /// repository that is not public: whoever can read the pull request may not
+    /// be allowed to read its releases.
+    async fn query_releases(
+        &self,
+        parameters: &str,
+        fields: &str,
+        mut variables: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        variables["owner"] = self.owner.as_str().into();
+        variables["name"] = self.name.as_str().into();
         let query = format!(
-            "query($owner: String!, $name: String!{parameters}) {{ repository(owner: $owner, name: $name) {{ visibility {by_tag}releases(first: 100, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ ...notes }} }} }} }} fragment notes on Release {{ tagName isDraft isPrerelease publishedAt url description }}"
+            "query($owner: String!, $name: String!{parameters}) {{ repository(owner: $owner, name: $name) {{ visibility {fields} }} }} fragment notes on Release {{ tagName isDraft isPrerelease publishedAt url description }}"
         );
         let mut data = self.graphql(&query, variables).await?;
-        let repository = &mut data["repository"];
+        let repository = data["repository"].take();
         if repository["visibility"] != "PUBLIC" {
             debug!(
                 "{}/{} is not public, so its release notes are left out",
                 self.owner, self.name
             );
-            return Ok(vec![]);
+            return Ok(serde_json::Value::Null);
         }
-        let listed = match repository["releases"]["nodes"].take() {
-            serde_json::Value::Array(nodes) => nodes,
-            _ => vec![],
-        };
-        let by_tag = (0..tags.len()).map(|i| repository[format!("t{i}")].take());
-        Ok(listed
-            .into_iter()
-            .chain(by_tag)
-            .filter_map(|release| serde_json::from_value::<notes::Release>(release).ok())
-            .filter(|release| !release.is_draft && release.published_at.is_some())
-            .unique_by(|release| release.tag_name.clone())
-            .collect())
+        Ok(repository)
     }
 
     /// Whether this run's token comments as `user`. A token of GitHub Actions

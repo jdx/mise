@@ -11,12 +11,11 @@
 //! being read.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use eyre::Result;
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 use indexmap::IndexMap;
 use itertools::Itertools;
 use regex::Regex;
@@ -38,11 +37,13 @@ const NONE: &str =
 /// The most packages and tools to look up for one pull request. Each takes up
 /// to one request to its registry and one to GitHub.
 const MAX_ITEMS: usize = 50;
+/// The most tags to ask one repository for besides the releases it lists.
+const MAX_TAGS: usize = 100;
 /// The most releases one section shows.
 const MAX_RELEASES: usize = 20;
 /// How many names a section's title has.
 const MAX_NAMES: usize = 5;
-/// How long to wait for registries and then for GitHub.
+/// How long to wait for cargo, then for registries, and then for GitHub.
 const PATIENCE: Duration = Duration::from_secs(45);
 
 /// A tool or package and the versions it moves between.
@@ -250,7 +251,7 @@ async fn source_of(
 /// that name the package come first: a repository can hold several.
 fn tags(name: &str, version: &str) -> Vec<String> {
     let short = name.rsplit('/').next().unwrap_or(name);
-    let bare = version.strip_prefix('v').unwrap_or(version);
+    let bare = bare(version);
     let mut tags = vec![];
     for name in [name, short].into_iter().dedup() {
         for between in ["@", "-v", "-", "/v", "/", "@v", "_v", "_"] {
@@ -282,6 +283,18 @@ impl Release {
     }
 }
 
+/// `version` without the `v` some write before it.
+fn bare(version: &str) -> &str {
+    version.strip_prefix('v').unwrap_or(version)
+}
+
+/// The tag of `from`, when `tag` is the one of `to`: both are the version after
+/// the same prefix, such as `v` or `package@`.
+fn old_tag(from: &str, to: &str, tag: &str) -> Option<String> {
+    let prefix = tag.strip_suffix(bare(to))?;
+    Some(format!("{prefix}{}", bare(from)))
+}
+
 /// The releases an update brings, the newest first: those published after the
 /// old version's up to the new one's, by their dates. Nothing here reads which
 /// version is newer. When the old version's release is not among `releases`,
@@ -300,23 +313,20 @@ fn brought<'a>(
         new.iter()
             .map(|(_, release)| *release)
             .unique_by(|release| &release.tag_name)
+            .sorted_by(|a, b| b.published_at.cmp(&a.published_at))
             .collect_vec()
     };
     let ([from], [(to, new)], 1) = (from, new.as_slice(), to.len()) else {
         return own();
     };
-    // Both tags are the version after the same prefix, such as `v` or
-    // `package@`, and so is every release of that package between them.
-    let bare = |version: &str| version.strip_prefix('v').unwrap_or(version).to_string();
-    let (from, to) = (bare(from), bare(to));
-    let Some(prefix) = new.tag_name.strip_suffix(&to) else {
+    let Some(old) = old_tag(from, to, &new.tag_name).and_then(|tag| named(&tag)) else {
         return own();
     };
-    let Some(old) = named(&format!("{prefix}{from}")) else {
-        return own();
-    };
+    // Every release of that package has the same prefix.
+    let to = bare(to);
+    let prefix = new.tag_name.strip_suffix(to).unwrap_or_default();
     let numbered = |version: &str| version.starts_with(|c: char| c.is_ascii_digit());
-    if old.published_at >= new.published_at || !numbered(&to) {
+    if old.published_at >= new.published_at || !numbered(to) {
         return own();
     }
     releases
@@ -341,29 +351,90 @@ struct Section {
     releases: Vec<Release>,
 }
 
-/// The results of `stream` until `deadline`.
-async fn until<T>(deadline: tokio::time::Instant, stream: impl Stream<Item = T>) -> Vec<T> {
+/// What `lookups` find within `patience`, in their order, `at_once` at a time.
+/// One that is still going then is left out, which the second value says.
+async fn within<T, F: Future<Output = T>>(
+    patience: Duration,
+    lookups: impl IntoIterator<Item = F>,
+    at_once: usize,
+) -> (Vec<T>, bool) {
+    let deadline = tokio::time::Instant::now() + patience;
+    let lookups = lookups
+        .into_iter()
+        .enumerate()
+        .map(|(i, lookup)| async move { (i, lookup.await) });
+    let stream = futures_util::stream::iter(lookups).buffer_unordered(at_once);
     let mut stream = std::pin::pin!(stream);
     let mut found = vec![];
-    while let Ok(Some(item)) = tokio::time::timeout_at(deadline, stream.next()).await {
-        found.push(item);
-    }
-    found
+    let late = loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(item)) => found.push(item),
+            Ok(None) => break false,
+            Err(_) => break true,
+        }
+    };
+    found.sort_by_key(|(i, _)| *i);
+    (found.into_iter().map(|(_, item)| item).collect(), late)
 }
 
-/// Looks up the notes for `items`. What cannot be found is left out.
-async fn sections(items: Vec<Item>) -> Vec<Section> {
+/// The tags to ask GitHub for by name, for the versions of `item` that are not
+/// among `releases`: a repository can have more releases than it lists at once.
+fn unlisted(item: &Item, tags: &[Vec<String>], releases: &[Release]) -> Vec<String> {
+    let listed = |tag: &String| releases.iter().any(|release| release.tag_name == *tag);
+    let mut missing = tags
+        .iter()
+        .filter(|tags| !tags.iter().any(listed))
+        .flatten()
+        .cloned()
+        .collect_vec();
+    // The old version's release says which ones came after it.
+    if let ([from], [to], [tags]) = (item.from.as_slice(), item.to.as_slice(), tags) {
+        let new = tags
+            .iter()
+            .filter(|tag| missing.contains(tag) || listed(tag));
+        let old = new.filter_map(|tag| old_tag(from, to, tag));
+        missing.extend(old.filter(|tag| !listed(tag)).collect_vec());
+    }
+    missing
+}
+
+/// The releases of `repo` that `items` may need, and the listed ones.
+async fn releases_for(
+    repo: &GithubRepo,
+    items: &[(Item, Vec<Vec<String>>)],
+) -> Result<Vec<Release>> {
+    let (mut releases, more) = repo.releases().await?;
+    if more {
+        let missing = items
+            .iter()
+            .flat_map(|(item, tags)| unlisted(item, tags, &releases))
+            .unique()
+            .take(MAX_TAGS)
+            .collect_vec();
+        if !missing.is_empty() {
+            releases.extend(repo.tagged_releases(&missing).await?);
+        }
+    }
+    Ok(releases)
+}
+
+/// Looks up the notes for `items`. What cannot be found is left out; the second
+/// value says whether some could not be looked up this time.
+async fn sections(items: Vec<Item>) -> (Vec<Section>, bool) {
     let is_crate = |item: &Item| item.origin == Origin::Registry(Source::CratesIo);
-    let cargo = match items.iter().any(is_crate) {
-        true => match deps_upgrade::group::source_urls("cargo").await {
-            Ok(urls) => urls.unwrap_or_default(),
-            Err(err) => {
-                debug!("could not read where the crates come from: {err:#}");
-                Default::default()
+    let mut partial = false;
+    let mut cargo = BTreeMap::new();
+    if items.iter().any(is_crate) {
+        let urls = deps_upgrade::group::source_urls("cargo");
+        match tokio::time::timeout(PATIENCE, urls).await {
+            Ok(Ok(urls)) => cargo = urls.unwrap_or_default(),
+            Ok(Err(err)) => debug!("could not read where the crates come from: {err:#}"),
+            Err(_) => {
+                partial = true;
+                debug!("cargo took too long to say where the crates come from");
             }
-        },
-        false => Default::default(),
-    };
+        }
+    }
     let cargo = &cargo;
     let lookups = items.into_iter().map(|item| async move {
         let (repo, tags) = match &item.origin {
@@ -386,8 +457,8 @@ async fn sections(items: Vec<Item>) -> Vec<Section> {
         };
         Some((repo?, item, tags))
     });
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    let found = until(deadline, futures_util::stream::iter(lookups).buffered(8)).await;
+    let (found, late) = within(PATIENCE, lookups, 8).await;
+    partial |= late;
     // Packages of one repository take one request.
     let mut repos: IndexMap<String, (GithubRepo, Vec<_>)> = IndexMap::new();
     for (repo, item, tags) in found.into_iter().flatten() {
@@ -395,71 +466,98 @@ async fn sections(items: Vec<Item>) -> Vec<Section> {
         let entry = repos.entry(key).or_insert_with(|| (repo, vec![]));
         entry.1.push((item, tags));
     }
-    // Without a token GitHub takes, or past its rate limit, each request
-    // would fail like the first.
-    let refused = AtomicBool::new(false);
-    let refused = &refused;
+    // Servers that refused the token, or a request past the rate limit: each
+    // request after that would fail like the first.
+    let refused = Mutex::new(BTreeSet::new());
+    let failed = Mutex::new(vec![]);
+    let (refused, failed) = (&refused, &failed);
     let lookups = repos.into_values().map(|(repo, items)| async move {
-        if refused.load(Ordering::Relaxed) {
+        if refused.lock().unwrap().contains(&repo.api_url) {
             return vec![];
         }
-        // A release GitHub is asked for by its tag may be older than the ones
-        // it lists. Packages have too many possible tags for that.
-        let known = items
-            .iter()
-            .filter(|(item, _)| matches!(item.origin, Origin::Releases(..)))
-            .flat_map(|(_, tags)| tags.iter().flatten())
-            .unique()
-            .take(5)
-            .cloned()
-            .collect_vec();
-        let releases = match repo.releases(&known).await {
-            Ok(releases) => releases,
+        match releases_for(&repo, &items).await {
+            Ok(releases) => in_sections(&repo, items, &releases),
             Err(err) => {
-                debug!("could not read the releases of {}/{}: {err:#}", repo.owner, repo.name);
-                if !is_missing(&err) && !refused.swap(true, Ordering::Relaxed) {
-                    warn!(
-                        "could not read release notes from {}, so the pull request has none from there: {err:#}",
-                        repo.host
-                    );
+                let name = format!("{}/{}", repo.owner, repo.name);
+                debug!("could not read the releases of {name}: {err:#}");
+                if is_refused(&err) {
+                    refused.lock().unwrap().insert(repo.api_url.clone());
                 }
-                return vec![];
-            }
-        };
-        let mut sections: Vec<Section> = vec![];
-        for (item, tags) in items {
-            let to = item.to.iter().cloned().zip(tags).collect_vec();
-            let releases = brought(&item.from, &to, &releases)
-                .into_iter()
-                .filter(|release| !release.notes().is_empty())
-                .cloned()
-                .collect_vec();
-            if releases.is_empty() {
-                continue;
-            }
-            // Packages released together share their notes.
-            match sections.iter_mut().find(|section| section.releases == releases) {
-                Some(section) => section.names.push(item.name),
-                None => sections.push(Section {
-                    names: vec![item.name],
-                    from: item.from,
-                    to: item.to,
-                    repo: repo.clone(),
-                    releases,
-                }),
+                if !is_missing(&err) {
+                    failed.lock().unwrap().push((repo.host.clone(), name, err));
+                }
+                vec![]
             }
         }
-        sections
     });
-    let deadline = tokio::time::Instant::now() + PATIENCE;
-    let found = until(deadline, futures_util::stream::iter(lookups).buffered(4)).await;
-    found.into_iter().flatten().collect()
+    let (found, late) = within(PATIENCE, lookups, 4).await;
+    partial |= late;
+    let failed = failed.lock().unwrap();
+    if let Some((host, name, err)) = failed.first() {
+        partial = true;
+        let more = match failed.len() {
+            1 => String::new(),
+            count => format!(" and {} more", count - 1),
+        };
+        warn!("could not read release notes from {host} for {name}{more}: {err:#}");
+    }
+    (found.into_iter().flatten().collect(), partial)
+}
+
+/// The notes in `releases` of `repo` for each of `items`.
+fn in_sections(
+    repo: &GithubRepo,
+    items: Vec<(Item, Vec<Vec<String>>)>,
+    releases: &[Release],
+) -> Vec<Section> {
+    let mut sections: Vec<Section> = vec![];
+    for (item, tags) in items {
+        let to = item.to.iter().cloned().zip(tags).collect_vec();
+        let releases = brought(&item.from, &to, releases)
+            .into_iter()
+            .filter(|release| !release.notes().is_empty())
+            .cloned()
+            .collect_vec();
+        if releases.is_empty() {
+            continue;
+        }
+        // Packages released together share their notes.
+        let same = sections.iter_mut().find(|section| {
+            section.releases == releases && section.from == item.from && section.to == item.to
+        });
+        match same {
+            Some(section) => section.names.push(item.name),
+            None => sections.push(Section {
+                names: vec![item.name],
+                from: item.from,
+                to: item.to,
+                repo: repo.clone(),
+                releases,
+            }),
+        }
+    }
+    sections
 }
 
 /// Whether GitHub only said that it knows no such repository.
 fn is_missing(err: &eyre::Report) -> bool {
     err.to_string()
         .contains("Could not resolve to a Repository")
+}
+
+/// Whether GitHub turned down whoever asked, and not only this request.
+fn is_refused(err: &eyre::Report) -> bool {
+    let err = err.to_string();
+    ["401", "403", "429"]
+        .iter()
+        .any(|status| err.starts_with(&format!("GitHub answered {status}")))
+        || err.to_ascii_lowercase().contains("rate limit")
+}
+
+/// The first line of each section in `body`, which names what it is about.
+pub(super) fn titles(body: &str) -> impl Iterator<Item = &str> {
+    body.lines()
+        .filter_map(|line| Some(line.split_once("</summary>")?.0))
 }
 
 /// The comment for `sections`, within GitHub's limit. `host` is the server it
@@ -546,13 +644,38 @@ fn section_html(section: &Section, host: &str, limit: usize) -> Option<String> {
 
 /// Comments the notes for `items` on `pull`, or edits the comment that has
 /// them. Only warns when it cannot: the pull request is published either way.
-pub(super) async fn publish(own: &GithubRepo, pull: &PullRequest, mut items: Vec<Item>) {
+/// `head` is the commit the notes are for.
+pub(super) async fn publish(
+    own: &GithubRepo,
+    pull: &PullRequest,
+    head: &str,
+    mut items: Vec<Item>,
+) {
     let skipped = items.len().saturating_sub(MAX_ITEMS);
     items.truncate(MAX_ITEMS);
-    let sections = sections(items).await;
+    let (sections, partial) = sections(items).await;
     let skipped = if sections.is_empty() { 0 } else { skipped };
     let body = comment_body(&sections, skipped, &own.host);
-    if let Err(err) = own.put_notes(pull, &body, sections.is_empty()).await {
+    // The lookup takes a while, in which another run can publish newer versions
+    // and their notes.
+    match own.head(pull.number).await {
+        Ok(now) if now != head => {
+            debug!(
+                "pull request #{} changed, so its notes were left alone",
+                pull.number
+            );
+            return;
+        }
+        Ok(_) => {}
+        Err(err) => debug!(
+            "could not read the head of pull request #{}: {err:#}",
+            pull.number
+        ),
+    }
+    if let Err(err) = own
+        .put_notes(pull, &body, sections.is_empty(), partial)
+        .await
+    {
         warn!(
             "could not comment the release notes on pull request #{}: {err:#}",
             pull.number
@@ -628,12 +751,85 @@ mod tests {
         assert_eq!(
             brought_tags(
                 &["2.0.0", "1.0.8"],
-                &[("2.1.0", &["v2.1.0"]), ("1.0.9", &["v1.0.9"])],
+                &[("1.0.9", &["v1.0.9"]), ("2.1.0", &["v2.1.0"])],
                 &releases
             ),
             ["v2.1.0", "v1.0.9"]
         );
         assert!(brought_tags(&["2.0.0"], &[("4", &["v4"])], &releases).is_empty());
+    }
+
+    #[test]
+    fn releases_that_are_not_listed_are_asked_for_by_tag() {
+        let item = |from: &str| Item {
+            name: "a".into(),
+            from: strings(&[from]),
+            to: strings(&["2.0"]),
+            origin: Origin::Registry(Source::Npm),
+        };
+        let tags = [strings(&["a@2.0", "v2.0"])];
+        let missing = |from: &str, listed: &[&str]| {
+            let listed = listed
+                .iter()
+                .map(|tag| release_of(tag, 1, ""))
+                .collect_vec();
+            unlisted(&item(from), &tags, &listed)
+        };
+        assert!(missing("1.0", &["v2.0", "v1.0"]).is_empty());
+        assert_eq!(missing("1.0", &["v2.0"]), ["v1.0"]);
+        assert_eq!(
+            missing("1.0", &["v3.0"]),
+            ["a@2.0", "v2.0", "a@1.0", "v1.0"]
+        );
+    }
+
+    #[test]
+    fn only_packages_that_move_alike_share_a_section() {
+        let item = |name: &str, from: &str| {
+            let item = Item {
+                name: name.into(),
+                from: strings(&[from]),
+                to: strings(&["2.0"]),
+                origin: Origin::Registry(Source::Npm),
+            };
+            (item, vec![strings(&["v2.0"])])
+        };
+        let sections = in_sections(
+            &repo("https://github.com/o/r"),
+            vec![item("a", "1.0"), item("b", "1.0"), item("c", "1.5")],
+            &[release_of("v2.0", 2, "notes")],
+        );
+        let names = sections.iter().map(|s| s.names.join(",")).collect_vec();
+        assert_eq!(names, ["a,b", "c"]);
+    }
+
+    #[test]
+    fn a_failure_of_one_repository_is_not_a_refusal() {
+        for (message, refused) in [
+            ("GitHub answered 401 Unauthorized to POST x: ", true),
+            ("GitHub answered 403 Forbidden to POST x: ", true),
+            ("GitHub answered: API rate limit exceeded", true),
+            ("GitHub answered 502 Bad Gateway to POST x: 403", false),
+            ("GitHub answered: Something went wrong", false),
+        ] {
+            assert_eq!(is_refused(&eyre::eyre!(message)), refused, "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_lookup_does_not_lose_the_others() {
+        let lookup = |i: u64| async move {
+            if i == 0 {
+                std::future::pending::<()>().await;
+            }
+            // The first of the rest is the last to finish.
+            tokio::time::sleep(Duration::from_millis(5 * (4 - i))).await;
+            i
+        };
+        let found = within(Duration::from_millis(200), (0..4).map(lookup), 4).await;
+        assert_eq!(found, (vec![1, 2, 3], true));
+        let found = within(Duration::from_secs(30), (1..3).map(lookup), 2).await;
+        assert_eq!(found, (vec![1, 2], false));
     }
 
     #[test]

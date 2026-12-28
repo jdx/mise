@@ -181,6 +181,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 for p in PULLS
                 if p["state"] == state and p["head"] == head
             ])
+        if path.startswith(API + "/"):
+            # LOG.moved makes the pull request look like another run updated it.
+            sha = subprocess.run(
+                ["git", "-C", f"{GIT_ROOT}/acme/app.git", "rev-parse", PULLS[int(path.rsplit("/", 1)[1]) - 1]["head"]],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            return self.send(200, {"head": {"sha": "0" * 40 if os.path.exists(LOG + ".moved") else sha}})
         self.send(404, {"message": "Not Found"})
 
     def do_POST(self):
@@ -192,15 +199,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "releases(" not in body["query"] or os.path.exists(LOG + ".down"):
                 return self.send(502, {"message": "Server Error"})
             host, repo = self.headers["Host"], variables["name"]
-            by_tag = {
-                key: graphql_release(host, repo, tag)
-                for key, tag in variables.items()
-                if key.startswith("t")
-            }
             return self.send(200, {"data": {"repository": {
                 "visibility": "PUBLIC" if repo == "tool" else "PRIVATE",
                 "releases": {"nodes": [graphql_release(host, repo, tag) for tag in tags()]},
-                **by_tag,
             }}})
         if self.path.startswith(ISSUES) and self.path.endswith("/comments"):
             number = int(self.path[len(ISSUES):].split("/")[0])
@@ -285,6 +286,11 @@ before=$(edits)
 mise upgrade --bump --pr
 assert "edits" "$before"
 touch "$API_LOG.newer"
+# Unless another run updated the pull request in the meantime.
+touch "$API_LOG.moved"
+mise upgrade --bump --pr
+assert "edits" "$before"
+rm "$API_LOG.moved"
 mise upgrade --bump --pr
 assert "edits" "$((before + 1))"
 notes 1 >../notes
@@ -297,6 +303,9 @@ touch "$API_LOG.down"
 assert_contains "mise upgrade --bump --pr --pr-branch mise/upgrade-down 2>&1" "could not read release notes from 127.0.0.1"
 assert_contains "grep '\"title\"' $API_LOG" '"head": "mise/upgrade-down"'
 assert_empty "notes 2"
+# Nor does that take the notes away from one that has them.
+mise upgrade --bump --pr
+assert "edits" "$((before + 1))"
 rm "$API_LOG.down"
 
 # A project can turn them off.
