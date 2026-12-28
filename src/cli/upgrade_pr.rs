@@ -172,6 +172,15 @@ const MAX_FIXUPS: usize = 20;
 /// Ends an update trailer whose update is breaking.
 const BREAKING_MARK: &str = " (breaking)";
 
+/// A checked request to redo a pull request.
+#[derive(Debug)]
+pub(super) struct Asked {
+    /// The pull request.
+    number: u64,
+    /// The comments with the ticked box, as the check read them.
+    boxes: Vec<Comment>,
+}
+
 /// What `--pr` and the flags that go with it ask for.
 #[derive(Debug, Default)]
 pub(super) struct PrOptions {
@@ -212,7 +221,7 @@ pub(super) struct PrOptions {
     /// The pull request whose [`RebaseRequest`] for this branch was checked:
     /// the run replaces commits mise did not make, as long as that pull
     /// request is still the branch's open one.
-    pub rebase: Option<u64>,
+    pub rebase: Option<Asked>,
     /// With `--pr-conflicts`, the pull request to redo: the run opens no other
     /// in its place.
     pub only: Option<u64>,
@@ -793,6 +802,14 @@ impl RebaseRequest {
         })
     }
 
+    /// The request, for the run that redoes the pull request.
+    pub(super) fn asked(&self) -> Asked {
+        Asked {
+            number: self.number,
+            boxes: self.comments.clone(),
+        }
+    }
+
     /// What messages call the pull request.
     pub(super) fn label(&self) -> String {
         self.repo.label(self.number)
@@ -1079,7 +1096,7 @@ where
     }
     // The rebase boxes as they are before the update is made, which are the
     // ones its push answers: a box ticked from here on stays ticked.
-    let boxes = match opts.rebasable() {
+    let mut boxes = match opts.rebasable() {
         true => match repo.rebase_boxes(&target.branch, &target.base).await {
             Ok(boxes) => boxes,
             // A requested rebase that published without them would leave its
@@ -1363,10 +1380,11 @@ where
                 false => None,
             };
             // A rebase closes only the pull request whose box was ticked.
-            let pull = open
-                .as_ref()
-                .filter(|_| close)
-                .filter(|pull| opts.rebase.is_none_or(|number| pull.number == number));
+            let pull = open.as_ref().filter(|_| close).filter(|pull| {
+                opts.rebase
+                    .as_ref()
+                    .is_none_or(|asked| pull.number == asked.number)
+            });
             // A commit besides mise's and its fixups means the pull request
             // also carries commits from the checkout it was made in that the
             // base lacks. GitHub lists the ones the base lacks, which a
@@ -1795,7 +1813,8 @@ where
         );
         return Ok(None);
     }
-    if let Some(number) = opts.rebase {
+    if let Some(asked) = &opts.rebase {
+        let number = asked.number;
         // The box was checked on this pull request: redo it only while it is
         // still the branch's open one, rather than open another, and replace
         // the commits on its branch only then.
@@ -1814,25 +1833,21 @@ where
             );
         }
         // One request is good for one push. A box that stayed ticked after it
-        // would let a later run replace commits made since.
+        // would let a later run replace commits made since. Only the boxes the
+        // check found are unticked: one ticked since is another request.
         if repo.github().is_none() {
             let label = repo.label(number);
-            let ticked = |comment: &&Comment| comment.body.as_deref().is_some_and(rebase_ticked);
-            let mut asked = false;
-            for comment in boxes.iter().filter(ticked) {
-                asked = repo
-                    .untick_comment(number, comment)
-                    .await
-                    .wrap_err_with(|| {
-                        format!("could not untick the rebase box of {label}, so it was not rebased")
-                    })?;
-                if !asked {
-                    break;
+            for comment in &asked.boxes {
+                let unticked = repo.untick_comment(number, comment).await;
+                if !unticked.wrap_err_with(|| {
+                    format!("could not untick the rebase box of {label}, so it was not rebased")
+                })? {
+                    bail!(
+                        "the rebase box of {label} changed during the run, so it was not rebased"
+                    );
                 }
             }
-            if !asked {
-                bail!("the rebase box of {label} changed during the run, so it was not rebased");
-            }
+            boxes.clear();
         }
     }
     // Auto-merge turned on earlier merges whatever is pushed. Unless the
@@ -1868,7 +1883,8 @@ where
         }
     }
     git.push(repo, &commit, &target.branch, tip.as_deref())?;
-    let known = opts.rebase.or(open.map(|pull| pull.number));
+    let asked = opts.rebase.as_ref().map(|asked| asked.number);
+    let known = asked.or(open.map(|pull| pull.number));
     let Some(pull) = repo
         .open_or_update(target, &title, &body, known, opts.rebase.is_some())
         .await?

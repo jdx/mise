@@ -429,7 +429,10 @@ concurrency:
 
 jobs:
   upgrade:
-    if: github.event_name != 'issue_comment' || contains(github.event.comment.body, '- [x] <!-- mise rebase -->')
+    if: >-
+      github.event_name != 'issue_comment' ||
+      github.event.comment.user.id == github.event.issue.user.id &&
+      contains(github.event.comment.body, '- [x] <!-- mise rebase -->')
     # A label of your runner, whose image needs git, curl and Node.js.
     runs-on: docker
     timeout-minutes: 30

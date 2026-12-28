@@ -2184,7 +2184,8 @@ async fn publish_job(
     let rebase = ctx
         .rebase
         .filter(|rebase| rebase.branch == job.branch)
-        .map(|rebase| rebase.number);
+        .map(|rebase| rebase.asked());
+    let rebases = rebase.is_some();
     // A breaking update split off has a branch of its own.
     let automerge = if job.branch == group_branch(ctx.config, name) {
         ctx.config.automerge(group)
@@ -2219,9 +2220,9 @@ async fn publish_job(
         only,
         fixup_authors: ctx.config.fixup_authors.clone(),
         // Only the requested pull request answers the request.
-        published: match rebase {
-            Some(_) => ctx.rebased.clone(),
-            None => Default::default(),
+        published: match rebases {
+            true => ctx.rebased.clone(),
+            false => Default::default(),
         },
         automerge,
         release_notes: Some(ctx.config.release_notes()),

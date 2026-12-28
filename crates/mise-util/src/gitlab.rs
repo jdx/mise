@@ -556,11 +556,13 @@ pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
 
 /// [`resolve_token`] for a request to `url`, when the caller has one.
 fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, TokenSource)> {
-    // The name with the port is the closer one.
+    // The name with the port is the closer one. It is for no server that would
+    // get the token in the clear.
     let mut names = vec![host.to_string()];
     if let Some(key) = url.and_then(tokens::server_key)
         && url.and_then(|url| url.host_str()) == Some(host)
         && key != host
+        && !url.is_some_and(is_in_the_clear)
     {
         names.insert(0, key);
     }
@@ -1052,15 +1054,22 @@ hosts:
 
     #[test]
     fn get_headers_takes_a_token_stored_for_the_port() {
-        let api_url = "https://git.example.com:8443/api";
-        let sent = |stored| {
+        let sent = |api_url: &str, stored| {
             let _token = TokensFileOverrideGuard::set(stored);
             let headers = get_headers(api_url, api_url).unwrap();
-            headers.contains_key(reqwest::header::AUTHORIZATION)
+            // Not one the environment has.
+            let auth = headers.get(reqwest::header::AUTHORIZATION);
+            auth.is_some_and(|auth| *auth == *format!("Bearer {TEST_TOKEN}"))
         };
-        assert!(sent("git.example.com:8443"));
-        assert!(sent("git.example.com"));
-        assert!(!sent("git.example.com:9443"));
+        let https = "https://git.example.com:8443/api";
+        assert!(sent(https, "git.example.com:8443"));
+        assert!(sent(https, "git.example.com"));
+        assert!(!sent(https, "git.example.com:9443"));
+        assert!(!sent(
+            "http://git.example.com:8443/api",
+            "git.example.com:8443"
+        ));
+        assert!(sent("http://127.0.0.1:8080/api", "127.0.0.1:8080"));
     }
 
     #[test]
