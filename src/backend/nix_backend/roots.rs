@@ -140,8 +140,10 @@ fn resolve_root(path: &Path) -> Result<PathBuf> {
             })?;
             ensure!(
                 meta.uid() == nix::unistd::geteuid().as_raw() || meta.uid() == 0,
-                "untrusted Nix parent {}",
-                parent.display()
+                "{} belongs to another user (uid {}), so a Nix store is not safe there. Use a \
+                 folder whose parent folders all belong to you or root",
+                parent.display(),
+                meta.uid()
             );
             if meta.is_symlink() {
                 expanded = Some(
@@ -153,9 +155,19 @@ fn resolve_root(path: &Path) -> Result<PathBuf> {
                 );
                 break;
             }
+            ensure!(meta.is_dir(), "{} is not a folder", parent.display());
+            // validate_spelling left no character to quote in the command.
+            let fix = if meta.uid() == nix::unistd::geteuid().as_raw() {
+                format!(
+                    "Run `chmod go-w {}`, or use another folder",
+                    parent.display()
+                )
+            } else {
+                "Use another folder".into()
+            };
             ensure!(
-                meta.is_dir() && (meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0),
-                "untrusted Nix parent {}",
+                meta.mode() & 0o022 == 0 || meta.mode() & 0o1000 != 0,
+                "other users can write to {}, so a Nix store is not safe there. {fix}",
                 parent.display()
             );
         }

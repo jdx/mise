@@ -48,17 +48,27 @@ impl NixRoot {
                 let count = store
                     .preview(&client, now)
                     .wrap_err_with(|| format!("cannot verify Nix inventory at {path}"))?;
-                info!("{path} [dryrun] {count} unowned Nix objects before grace and batch limits");
+                info!(
+                    "{path} [dryrun] {count} unused Nix objects. Each can be removed after 7 days without use, up to {BATCH} per run"
+                );
             } else {
                 let count = store
                     .reclaim(&client, now)
                     .wrap_err_with(|| format!("cannot complete Nix cleanup at {path}"))?;
-                info!(
-                    "{path} removed {count} Nix objects (seven-day grace, up to {BATCH} per run)"
-                );
+                info!("{path} removed {}", removed(count));
             }
         }
         Ok(())
+    }
+}
+
+fn removed(count: usize) -> String {
+    if count >= BATCH {
+        format!("{count} Nix objects, the most for one run. Run it again to remove more")
+    } else {
+        format!(
+            "{count} Nix objects. An unused one stays until 7 days after a cleanup first saw it unused"
+        )
     }
 }
 
@@ -302,7 +312,10 @@ fn check_volume(path: &Path, parent: &File) -> Result<()> {
         && path.join("store").symlink_metadata()?.dev() == parent.metadata()?.dev();
     ensure!(
         supported,
-        "Nix cleanup requires persistent inode numbers on ext4, XFS or APFS"
+        "mise can only clean up a Nix store on ext4, XFS or APFS. {} is on another file system, \
+         such as Btrfs, ZFS or the overlay of a container. Installed tools work there, but \
+         unused packages stay on disk",
+        path.display()
     );
     Ok(())
 }

@@ -555,3 +555,36 @@ fn repair_locks_without_the_receipts_cleanup_needs() -> Result<()> {
     assert_eq!(fs::read(&f.payload)?, b"data");
     Ok(())
 }
+
+#[test]
+fn a_cleanup_says_why_unused_objects_are_still_there() {
+    for count in [0, 1, BATCH - 1] {
+        let text = removed(count);
+        assert!(text.starts_with(&format!("{count} Nix objects.")), "{text}");
+        assert!(text.contains("7 days"), "{text}");
+    }
+    let text = removed(BATCH);
+    assert!(text.contains("Run it again"), "{text}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cleanup_on_an_unsupported_file_system_names_the_supported_ones() -> Result<()> {
+    // Usually a tmpfs.
+    let Ok(tmp) = tempfile::tempdir_in("/dev/shm") else {
+        return Ok(());
+    };
+    let parent = File::open(tmp.path())?;
+    if nix::sys::statfs::fstatfs(&parent)?.filesystem_type() != nix::sys::statfs::TMPFS_MAGIC {
+        return Ok(());
+    }
+    let error = check_volume(tmp.path(), &parent).unwrap_err().to_string();
+    assert!(
+        error.contains(&format!(
+            "only clean up a Nix store on ext4, XFS or APFS. {} is on another file system",
+            tmp.path().display()
+        )),
+        "{error}"
+    );
+    Ok(())
+}

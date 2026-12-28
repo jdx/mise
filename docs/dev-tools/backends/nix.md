@@ -79,6 +79,9 @@ nested attributes. Look up attribute names at
 "nix:python3Packages.pip" = "latest"
 ```
 
+The package often has another name than its program: `rg` is in `nix:ripgrep`, and `node` in
+`nix:nodejs`. For common programs such as these the error names the package.
+
 To try a tool once without editing `mise.toml`:
 
 ```sh
@@ -641,6 +644,13 @@ mise cleans up unused store data automatically in the background:
   pointing into them. Use `-o` / `--out-link` to keep a build output; a printed
   path or a symlink you created or moved yourself is not tracked.
 
+So the first cleanup after you remove a tool usually frees nothing. It only notes which
+objects are unused, and a cleanup at least 7 days later removes them.
+
+Cleanup needs a store on ext4, XFS or APFS. On another file system, such as Btrfs, ZFS or the
+overlay of a container, `mise nix store gc` stops with an error, and the automatic cleanup
+does nothing. Tools install and run there as usual, but unused packages stay on disk.
+
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
 the same 7-day grace period, removing up to 32 objects per store per run.
 `--dry-run` counts reclaimable objects without deleting anything or advancing
@@ -701,6 +711,8 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Unfree, broken, or uncached `nix:` package    | Use another [backend](/dev-tools/backends/), or allow an [unfree package](#unfree-packages) in a flake. `nix:` tools are cache-only.            |
 | Path too long / `prefix cannot fit`           | Set `MISE_NIX_ROOT` to a short private directory you own outside `/nix` and mise's directories (for example `/mise`).                           |
 | Tool cannot find files in its own `share`     | Installs from mise 2026.12.20 and earlier link only `bin`. Run `mise install nix:<tool>` once to add the other folders. It doesn't reinstall.   |
+| `other users can write to` a folder           | A Nix store needs parent folders that only you or root can change. Run the `chmod` from the message, or use a folder elsewhere.                 |
+| Cleanup removes nothing                       | Unused objects stay for 7 days, and cleanup needs ext4, XFS or APFS. See [Remove tools and reclaim space](#cleanup).                            |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 2 GiB of memory).                                            |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.          |
 | Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online. |
