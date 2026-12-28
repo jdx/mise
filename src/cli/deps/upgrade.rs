@@ -511,11 +511,10 @@ impl ProjectLock {
             "uv" => ("UV_CONFIG_FILE", "uv.lock"),
             _ => return Ok(()),
         };
-        let is_set = match env.get(name) {
-            Some(value) => !value.is_empty(),
-            None => !remove.contains(name) && std::env::var_os(name).is_some_and(|v| !v.is_empty()),
-        };
-        if is_set {
+        let inherited = std::env::var_os(name).filter(|_| !remove.contains(name));
+        let value = env.get(name).map(Into::into).or(inherited);
+        // Bundler takes an empty one for the project's directory.
+        if value.is_some_and(|value| self.provider == "bundler" || !value.is_empty()) {
             bail!("unset {name} before updating {file} in a pull request");
         }
         Ok(())
