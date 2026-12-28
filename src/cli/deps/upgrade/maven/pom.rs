@@ -157,7 +157,9 @@ impl Parent {
 
 impl Pom {
     /// `dir` is where the file is, for the addresses of repositories next to it.
-    pub(super) fn parse(source: &str, dir: &str) -> Result<Self> {
+    /// Reads `source`, of a file in `dir`. The properties in `given` have those values,
+    /// whatever a file says.
+    pub(super) fn parse(source: &str, dir: &str, given: &BTreeMap<String, String>) -> Result<Self> {
         let doc = xml::parse(source)?;
         let root = doc.root_element();
         let mut pom = Self::default();
@@ -267,6 +269,11 @@ impl Pom {
                 _ => pom.parts.extend(names.into_iter().flatten()),
             }
         }
+        for (name, value) in given {
+            addresses.insert(name.clone(), [value.clone()].into());
+        }
+        // An edit of those would change nothing.
+        pom.parts.extend(given.keys().cloned());
         let expanded = |url: &str| {
             let mut url = url.to_string();
             // One with several is left as it is, which is no address.
@@ -326,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_pom_names_its_packages() {
-        let pom = Pom::parse(POM, "/srv").unwrap();
+        let pom = Pom::parse(POM, "/srv", &BTreeMap::new()).unwrap();
         assert_eq!(pom.package.unwrap().to_string(), "com.acme:app");
         let uses = pom.uses.iter().map(|used| {
             let version = match &used.version {
@@ -366,7 +373,10 @@ mod tests {
                 <repositories><repository><id>corp</id><url>https://${{host}}/m2</url></repository></repositories>
                 <profiles><profile><properties><host>{profile}</host></properties></profile></profiles></project>"
             );
-            let mut repos = Pom::parse(&text, "").unwrap().repositories.packages;
+            let mut repos = Pom::parse(&text, "", &BTreeMap::new())
+                .unwrap()
+                .repositories
+                .packages;
             repos.remove(0).place
         };
         assert!(matches!(place("corp.example"), Place::Remote(_)));

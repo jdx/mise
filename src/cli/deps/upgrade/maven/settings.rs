@@ -26,6 +26,8 @@ pub(super) struct Settings {
     mirrors: Vec<Mirror>,
     logins: BTreeMap<String, Login>,
     pub repositories: pom::Repositories,
+    /// The properties that the maven.config sets.
+    pub given: BTreeMap<String, String>,
 }
 
 /// `text` with the variables it names as `${env.NAME}`, or None when one is not
@@ -176,14 +178,7 @@ impl Settings {
     /// The settings of the user and those of the Maven installation, or the ones
     /// `.mvn/maven.config` names instead.
     pub(super) fn read(root: &Path, tools: &Tools) -> Result<Self> {
-        // Maven looks for that directory above a module too.
-        let mut above = root.ancestors();
-        let top = above.find(|dir| dir.join(".mvn").is_dir()).unwrap_or(root);
-        let config = match std::fs::read_to_string(top.join(".mvn/maven.config")) {
-            Ok(config) => config,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(err).wrap_err("reading .mvn/maven.config"),
-        };
+        let config = config(root)?;
         let user = match named(&config, ["-s", "--settings"]) {
             Some(path) => Some(root.join(path)),
             None => Some(crate::dirs::HOME.join(".m2/settings.xml")).filter(|p| p.is_file()),
@@ -201,7 +196,10 @@ impl Settings {
             active.extend(Self::active(&text, &env).wrap_err_with(what)?);
             texts.push((path, text));
         }
-        let mut settings = Self::default();
+        let mut settings = Self {
+            given: defined(&config),
+            ..Self::default()
+        };
         for (path, text) in texts {
             let read = Self::parse(&text, &env, &active);
             settings.extend(read.wrap_err_with(|| format!("reading {}", path.display()))?);
@@ -235,6 +233,41 @@ fn installed(tools: &Tools) -> Option<PathBuf> {
         ["conf/settings.xml", "libexec/conf/settings.xml"].map(|file| home.join(file))
     });
     files.into_iter().find(|file| file.is_file())
+}
+
+/// The text of the maven.config for the project at `root`. Maven looks for its
+/// directory above a module too.
+fn config(root: &Path) -> Result<String> {
+    let mut above = root.ancestors();
+    let top = above.find(|dir| dir.join(".mvn").is_dir());
+    match std::fs::read_to_string(top.unwrap_or(root).join(".mvn/maven.config")) {
+        Ok(config) => Ok(config),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).wrap_err("reading .mvn/maven.config"),
+    }
+}
+
+/// The properties that a maven.config sets, over what the project says.
+pub(super) fn given(root: &Path) -> Result<BTreeMap<String, String>> {
+    Ok(defined(&config(root)?))
+}
+
+fn defined(config: &str) -> BTreeMap<String, String> {
+    let args = args(config);
+    let mut args = args.iter().map(String::as_str);
+    let mut given = BTreeMap::new();
+    while let Some(arg) = args.next() {
+        let text = match arg {
+            "-D" | "--define" => args.next(),
+            _ => arg.strip_prefix("--define=").or(arg.strip_prefix("-D")),
+        };
+        if let Some(text) = text {
+            // One without a value is `true`.
+            let (name, value) = text.split_once('=').unwrap_or((text, "true"));
+            given.insert(name.trim().to_string(), value.trim().to_string());
+        }
+    }
+    given
 }
 
 /// The arguments in a maven.config. Maven 3.9 has one in each line, and older ones
@@ -405,6 +438,13 @@ mod tests {
             profiles("-P a,!b,?c --activate-profiles=d"),
             ["a", "c", "d"]
         );
+    }
+
+    #[test]
+    fn a_config_can_set_properties() {
+        let given = defined("-Da=1 -D b=2\n--define=c=x y\n-Dd\n-T4");
+        let given = given.iter().map(|(name, value)| format!("{name}={value}"));
+        assert_eq!(given.collect::<Vec<_>>(), ["a=1", "b=2", "c=x y", "d=true"]);
     }
 
     #[test]
