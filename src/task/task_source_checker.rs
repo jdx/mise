@@ -459,11 +459,7 @@ pub(crate) async fn sources_are_fresh(
             // empty file list. Same reason the mismatch branch does not write:
             // the task is about to run, and `save_checksum` records the baseline
             // once it succeeds.
-            if fresh {
-                file::write(&source_hash_path, &source_hash)?;
-                save_upstream_set(task, &root, use_content_hash)?;
-            }
-            return Ok(fresh);
+            return Ok(fresh && refresh_baseline(task, &root, use_content_hash, &source_hash)?);
         }
         let sources = get_last_modified_from_metadatas(&source_metadatas);
         let outputs = get_last_modified(&root, &task.outputs.paths(task, &root))?;
@@ -478,14 +474,10 @@ pub(crate) async fn sources_are_fresh(
             }
             _ => false,
         };
-        if fresh {
-            // Write a snapshot of the current hash so future checks can detect
-            // source changes even when mtime would appear fresh (e.g. after a
-            // touch or a cache restore).
-            file::write(&source_hash_path, &source_hash)?;
-            save_upstream_set(task, &root, use_content_hash)?;
-        }
-        Ok(fresh)
+        // Write a snapshot of the current hash so future checks can detect
+        // source changes even when mtime would appear fresh (e.g. after a
+        // touch or a cache restore).
+        Ok(fresh && refresh_baseline(task, &root, use_content_hash, &source_hash)?)
     };
     Ok(run().await.unwrap_or_else(|err| {
         warn!("sources_are_fresh: {err:?}");
@@ -505,10 +497,7 @@ pub(crate) async fn save_checksum(
         if task.tracks_upstream_sources() {
             let root = task_cwd(task, config).await?;
             for content_hash in [false, true] {
-                let path = sources_hash_path(task, &root, content_hash);
-                if path.exists() {
-                    file::remove_file(&path)?;
-                }
+                remove_baseline(task, &root, content_hash)?;
             }
         }
         return Ok(());
@@ -563,12 +552,13 @@ pub(crate) async fn save_checksum(
             file::create_dir_all(dir)?;
         }
         file::write(&path, &hash)?;
-        // After the baseline: a set recorded next to an older baseline would vouch for it.
-        save_upstream_set(
-            task,
-            &root,
-            Settings::get().task.source_freshness_hash_contents,
-        )?;
+        if task.tracks_upstream_sources() {
+            let content_hash = Settings::get().task.source_freshness_hash_contents;
+            save_upstream_record(task, &root, content_hash, &hash)?;
+            // The other freshness mode's baseline can be from other upstream projects. If they
+            // came back it would match, although the outputs are from this run.
+            remove_baseline(task, &root, !content_hash)?;
+        }
     }
     // This run did all of the task's work.
     let _ = std::fs::remove_file(partial_run_path(task, &root));
@@ -641,24 +631,61 @@ fn task_state_key(task: &Task, root: &Path) -> String {
     format!("{:x}", hasher.finish())
 }
 
-/// The expanded `sources` of a task with `^glob` entries, as stored with its baseline.
-fn upstream_set(task: &Task) -> String {
-    task.sources.join("\n")
+/// Which upstream projects a baseline covers: its source hash and the expanded `sources` of a
+/// task with `^glob` entries. The hash ties the record to that baseline, so one left by an
+/// interrupted run, or by another run that finished at the same time, does not vouch for it.
+fn upstream_record(task: &Task, source_hash: &str) -> String {
+    format!("{source_hash}\n{}", task.sources.join("\n"))
 }
 
-/// Where [`upstream_set`] is stored, next to the baseline it belongs to.
-fn upstream_set_path(task: &Task, root: &Path, content_hash: bool) -> PathBuf {
+/// Where [`upstream_record`] is stored, next to the baseline.
+fn upstream_record_path(task: &Task, root: &Path, content_hash: bool) -> PathBuf {
     sources_hash_path(task, root, content_hash).with_extension("upstream")
 }
 
 /// Records which upstream projects the baseline just written covers. It does not decide
 /// freshness, only whether [`source_baseline_path`] can offer that baseline.
-fn save_upstream_set(task: &Task, root: &Path, content_hash: bool) -> Result<()> {
-    if task.tracks_upstream_sources() {
-        file::write(
-            upstream_set_path(task, root, content_hash),
-            upstream_set(task),
-        )?;
+fn save_upstream_record(
+    task: &Task,
+    root: &Path,
+    content_hash: bool,
+    source_hash: &str,
+) -> Result<()> {
+    file::write(
+        upstream_record_path(task, root, content_hash),
+        upstream_record(task, source_hash),
+    )
+}
+
+/// Advances the baseline of a task whose check found nothing to do. Returns whether the task
+/// is still fresh: with `^glob` sources, a run with other upstream projects shares the
+/// baseline, and one that finished during the check replaced the outputs it looked at.
+fn refresh_baseline(
+    task: &Task,
+    root: &Path,
+    content_hash: bool,
+    source_hash: &str,
+) -> Result<bool> {
+    let path = sources_hash_path(task, root, content_hash);
+    if !task.tracks_upstream_sources() {
+        file::write(&path, source_hash)?;
+        return Ok(true);
+    }
+    if source_existing_hash(task, root, content_hash).as_deref() != Some(source_hash) {
+        debug!("another run replaced {}", path.display());
+        return Ok(false);
+    }
+    // The hash is already there. Writing it again could undo that of a run finishing now.
+    file::touch_file(&path)?;
+    save_upstream_record(task, root, content_hash, source_hash)?;
+    Ok(true)
+}
+
+/// Removes the source hash one freshness mode stored, so the task is stale in that mode.
+fn remove_baseline(task: &Task, root: &Path, content_hash: bool) -> Result<()> {
+    let path = sources_hash_path(task, root, content_hash);
+    if path.exists() {
+        file::remove_file(&path)?;
     }
     Ok(())
 }
@@ -690,11 +717,12 @@ pub(crate) async fn source_baseline_path(
 ) -> Result<Option<PathBuf>> {
     let root = task_cwd(task, config).await?;
     let content_hash = Settings::get().task.source_freshness_hash_contents;
-    if task.tracks_upstream_sources()
-        && file::read_to_string(upstream_set_path(task, &root, content_hash)).ok()
-            != Some(upstream_set(task))
-    {
-        return Ok(None);
+    if task.tracks_upstream_sources() {
+        let baseline = source_existing_hash(task, &root, content_hash);
+        let record = file::read_to_string(upstream_record_path(task, &root, content_hash)).ok();
+        if record.is_none() || record != baseline.map(|hash| upstream_record(task, &hash)) {
+            return Ok(None);
+        }
     }
     Ok(Some(sources_hash_path(task, &root, content_hash)))
 }
