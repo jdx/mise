@@ -130,9 +130,7 @@ impl ProjectLock {
                 let project = dunce::canonicalize(dir)?;
                 let is_ruby = |path: &&PathBuf| !path.ends_with(".bundle/config");
                 let named = inputs.iter().filter(is_ruby);
-                let lock = std::fs::read_to_string(&self.lockfile)?;
-                let root = reads_from_root(&lock).then_some(project.as_path());
-                let named = named.map(|path| ruby_files(path, root));
+                let named = named.map(|path| ruby_files(path, &project));
                 let named = named.collect::<Result<Vec<_>>>()?;
                 inputs.extend(named.into_iter().flatten());
             }
@@ -231,22 +229,11 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
     Ok(())
 }
 
-// Whether a Bundler that has `ruby file:` next to the project's Gemfile can read
-// the lockfile: releases before 2.5 do. They switch to the release it names.
-fn reads_from_root(lock: &str) -> bool {
-    let mut lines = lock.lines().skip_while(|line| *line != "BUNDLED WITH");
-    let version = lines.nth(1).unwrap_or_default().trim();
-    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
-    match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), Some(minor)) => (major, minor) < (2, 5),
-        _ => true,
-    }
-}
-
 // The files with a Ruby version that a Gemfile names. Bundler has them next to it,
-// or in older releases next to the project's own, in `root`. Fails for a name that
-// has to be computed, and for an include that `gemfiles` does not see.
-fn ruby_files(path: &Path, root: Option<&Path>) -> Result<Vec<PathBuf>> {
+// and before 2.5 next to the project's own, in `root`. Which release runs is not
+// known here, so both count. Fails for a name that has to be computed, and for an
+// include that `gemfiles` does not see.
+fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
     use regex::{Captures, Regex};
     use std::sync::LazyLock;
     static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beval_gemfile\b").unwrap());
@@ -299,14 +286,14 @@ fn ruby_files(path: &Path, root: Option<&Path>) -> Result<Vec<PathBuf>> {
         let name = found
             .get(1)
             .and_then(|at| at.as_str().parse::<usize>().ok());
-        let name = name.map(|at| strings[at].as_str());
+        let name = name.and_then(|at| strings.get(at));
         let Some(name) = name.filter(|name| !name.contains('\\')) else {
             bail!(
                 "expected ruby with the literal name of a file in {}",
                 path.display()
             );
         };
-        let paths = path.parent().into_iter().chain(root);
+        let paths = path.parent().into_iter().chain([root]);
         let paths = paths.map(|dir| dir.join(name));
         files.extend(paths.filter(|path| path.is_file()));
     }
@@ -708,7 +695,7 @@ mod tests {
         let gemfile = nested.join("Gemfile");
         let read = |text: &str| {
             std::fs::write(&gemfile, text).unwrap();
-            ruby_files(&gemfile, None)
+            ruby_files(&gemfile, dir.path())
         };
         for text in [
             "ruby file: 'version.txt'",
@@ -751,6 +738,7 @@ mod tests {
             r##"ruby "3.#{minor}", file: 'version.txt'"##,
             "ruby file: 'version' + '.txt'",
             "ruby file: name",
+            "ruby file: <0>",
             "ruby(\n  file: File.join('a', 'b')\n)",
         ] {
             assert!(read(text).is_err(), "{text}");
@@ -758,17 +746,6 @@ mod tests {
         // Older releases of Bundler have the file next to the project's Gemfile.
         let own = dir.path().join("version.txt");
         std::fs::write(&own, "3.4.1").unwrap();
-        let text = "ruby file: 'version.txt'";
-        assert_eq!(read(text).unwrap(), std::slice::from_ref(&version));
-        let both = ruby_files(&gemfile, Some(dir.path())).unwrap();
-        assert_eq!(both, [version, own]);
-        for (lock, from_root) in [
-            ("GEM\n\nBUNDLED WITH\n   2.4.22\n", true),
-            ("GEM\n\nBUNDLED WITH\n   2.5.0\n", false),
-            ("GEM\n\nBUNDLED WITH\n  4.0.20\n", false),
-            ("GEM\n", true),
-        ] {
-            assert_eq!(reads_from_root(lock), from_root, "{lock}");
-        }
+        assert_eq!(read("ruby file: 'version.txt'").unwrap(), [version, own]);
     }
 }
