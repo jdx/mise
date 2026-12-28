@@ -24,6 +24,7 @@ REPOS = {
     },
     "corp": {"com.corp:auth": {"1.0": OLD, "1.1": OLD}, "com.corp:parent": {"1.0": OLD}},
     "old": {"com.corp:auth": {"1.0": OLD}},
+    "undated": {"com.corp:auth": {"1.0": None, "1.1": None}},
 }
 MORE = (
     "<project><repositories><repository><id>more</id>"
@@ -209,7 +210,10 @@ XML
 done
 assert "$upgrade --dry-run --json" "[]"
 sed -i.bak "s|/old<|/corp<|" b/pom.xml
-assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.1"
+assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "1.1"
+# Each repository that has it has to say since when.
+sed -i.bak "s|<repositories>|<repositories><repository><id>undated</id><url>http://127.0.0.1:$HTTP_PORT/undated</url></repository>|" b/pom.xml
+assert_contains "$upgrade --minimum-release-age 7d --dry-run 2>&1" "keeping com.corp:auth 1.0: no eligible release found"
 
 # Entities are not read.
 mkdir ../entity

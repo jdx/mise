@@ -172,7 +172,15 @@ impl Repo {
         let reply = HTTP.head_without_netrc_or_host_auth(url, &headers, 1).await;
         let reply = match reply {
             Ok(reply) => reply,
-            Err(err) if unavailable(&err) => return Ok(None),
+            // A version without a date waits. Not every server takes a HEAD.
+            Err(err)
+                if !self.is_public()
+                    || unavailable(&err)
+                    || crate::http::error_code(&err) == Some(405) =>
+            {
+                debug!("asking {} for a date: {err:#}", self.id);
+                return Ok(None);
+            }
             Err(err) => return Err(err),
         };
         let date = reply.headers().get(LAST_MODIFIED);
@@ -222,8 +230,8 @@ impl std::fmt::Display for Package {
 /// What there is of a package.
 struct Found {
     releases: Vec<Release>,
-    /// Whether it came from the public repositories.
-    public: bool,
+    /// The repositories that list each version.
+    listed: BTreeMap<String, Vec<Repo>>,
 }
 
 /// Asks `repos` about `package`, or returns None to leave it as it is. A public
@@ -232,8 +240,9 @@ struct Found {
 /// under that name.
 async fn find(repos: &[Repo], package: &Package) -> Result<Option<Found>> {
     let (public, private): (Vec<_>, Vec<_>) = repos.iter().partition(|repo| repo.is_public());
-    for (repos, public) in [(private, false), (public, true)] {
+    for repos in [private, public] {
         let mut found: Option<BTreeMap<String, Release>> = None;
+        let mut listed: BTreeMap<String, Vec<Repo>> = BTreeMap::new();
         for repo in repos {
             let answer = match &repo.place {
                 Place::Folder(path) if !path.is_dir() => {
@@ -269,6 +278,10 @@ async fn find(repos: &[Repo], package: &Package) -> Result<Option<Found>> {
                 }
                 Err(err) => return Err(err.wrap_err(format!("asking {} about {package}", repo.id))),
             };
+            for version in &versions {
+                let known = listed.entry(version.clone()).or_default();
+                known.push(repo.clone());
+            }
             let releases = versions.into_iter().map(|version| {
                 let page = repo.is_public().then(|| page(repo, package, &version));
                 let release = Release {
@@ -283,7 +296,7 @@ async fn find(repos: &[Repo], package: &Package) -> Result<Option<Found>> {
         }
         if let Some(found) = found {
             let releases = found.into_values().collect();
-            return Ok(Some(Found { releases, public }));
+            return Ok(Some(Found { releases, listed }));
         }
     }
     warn_once!("keeping {package}: none of its repositories lists it");
@@ -336,8 +349,9 @@ pub(in super::super) async fn releases(
     Ok(found.map(|found| found.releases.clone()))
 }
 
-/// When the last of `repos` to have it got `version` of `package`. Only the kind that listed the
-/// package is asked: the public ones do not hear of a private one here either.
+/// When the last of `repos` to have it got `version` of `package`, or None when
+/// one of them does not say. Only the ones that list it are asked: the public ones
+/// do not hear of a private package here either.
 pub(in super::super) async fn published(
     repos: &[Repo],
     package: &Package,
@@ -353,9 +367,12 @@ pub(in super::super) async fn published(
     let answer = KNOWN.lock().unwrap().entry(key).or_default().clone();
     let find = || async {
         let mut last = None;
-        for repo in repos.iter().filter(|r| r.is_public() == found.public) {
+        for repo in found.listed.get(version).into_iter().flatten() {
             let date = repo.date(package, version).await;
             let date = date.wrap_err_with(|| format!("asking {} about {package}", repo.id))?;
+            if date.is_none() {
+                return Ok(None);
+            }
             last = last.max(date);
         }
         Ok(last)

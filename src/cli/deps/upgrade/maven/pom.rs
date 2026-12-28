@@ -66,6 +66,8 @@ impl Repositories {
 pub(super) struct Parent {
     pub package: Package,
     pub version: Option<Wanted>,
+    /// The version as the file has it.
+    pub text: Option<String>,
     /// Where it may be in the project, relative to this file.
     pub path: Option<String>,
 }
@@ -73,6 +75,8 @@ pub(super) struct Parent {
 #[derive(Default)]
 pub(super) struct Pom {
     pub package: Option<Package>,
+    /// The version of the project, as the file has it.
+    pub version: Option<String>,
     pub parent: Option<Parent>,
     /// Every place that defines each property.
     pub properties: BTreeMap<String, Vec<Value>>,
@@ -126,6 +130,17 @@ pub(super) fn repositories(node: Node, expanded: &dyn Fn(&str) -> String) -> Rep
     }
 }
 
+impl Parent {
+    /// Whether the version is that of `pom`, as far as that can be told: another
+    /// one comes from a repository.
+    pub(super) fn is_at(&self, pom: &Pom) -> bool {
+        let plain = |text: &&String| !text.contains(['$', '[', '(', ',']);
+        let versions = self.text.as_ref().filter(plain);
+        let versions = versions.zip(pom.version.as_ref().filter(plain));
+        versions.is_none_or(|(a, b)| a == b)
+    }
+}
+
 impl Pom {
     /// `dir` is where the file is, for the addresses of repositories next to it.
     pub(super) fn parse(source: &str, dir: &str) -> Result<Self> {
@@ -146,6 +161,8 @@ impl Pom {
             Package::new(group, text(node, "artifactId")?)
         };
         pom.package = package(root, Some(&own_group));
+        let version = text(root, "version").or_else(|| text(child(root, "parent")?, "version"));
+        pom.version = version.map(str::to_string);
         if let Some(node) = child(root, "parent") {
             let path = child(node, "relativePath").map(|path| path.text().unwrap_or_default());
             let path = path.unwrap_or("../pom.xml").trim();
@@ -153,12 +170,15 @@ impl Pom {
                 package,
                 version: child(node, "version")
                     .and_then(|version| wanted(xml::text(source, version)?)),
+                text: text(node, "version").map(str::to_string),
                 path: (!path.is_empty()).then(|| path.to_string()),
             });
         }
         let here = ["project.basedir", "basedir"];
-        let mut addresses: BTreeMap<String, String> =
-            here.map(|name| (name.to_string(), dir.to_string())).into();
+        // With every value a profile can give them.
+        let mut addresses: BTreeMap<String, BTreeSet<String>> = here
+            .map(|name| (name.to_string(), [dir.to_string()].into()))
+            .into();
         for node in doc.descendants().filter(Node::is_element) {
             let name = node.tag_name().name();
             if name == "properties" {
@@ -169,7 +189,8 @@ impl Pom {
                 for property in node.children().filter(Node::is_element) {
                     let name = property.tag_name().name().to_string();
                     if let Some(value) = property.text() {
-                        addresses.insert(name.clone(), value.trim().to_string());
+                        let values = addresses.entry(name.clone()).or_default();
+                        values.insert(value.trim().to_string());
                     }
                     // One that is not literal is still another definition.
                     let value = xml::text(source, property).unwrap_or(Value {
@@ -223,8 +244,11 @@ impl Pom {
         }
         let expanded = |url: &str| {
             let mut url = url.to_string();
-            for (name, value) in &addresses {
-                url = url.replace(&format!("${{{name}}}"), value);
+            // One with several is left as it is, which is no address.
+            for (name, values) in &addresses {
+                if let (Some(value), 1) = (values.first(), values.len()) {
+                    url = url.replace(&format!("${{{name}}}"), value);
+                }
             }
             url
         };
@@ -241,6 +265,7 @@ impl Pom {
 
 #[cfg(test)]
 mod tests {
+    use super::super::repo::Place;
     use super::*;
 
     const POM: &str = r#"<project xmlns="http://maven.apache.org/POM/4.0.0">
@@ -305,5 +330,20 @@ mod tests {
         let repos = pom.repositories.packages;
         assert_eq!(repos.len(), 1);
         assert!(repos[0] == Repo::new("corp", "https://corp.example/m2"));
+    }
+
+    #[test]
+    fn an_address_that_depends_on_a_profile_is_not_known() {
+        let place = |profile: &str| {
+            let text = format!(
+                "<project><properties><host>corp.example</host></properties>
+                <repositories><repository><id>corp</id><url>https://${{host}}/m2</url></repository></repositories>
+                <profiles><profile><properties><host>{profile}</host></properties></profile></profiles></project>"
+            );
+            let mut repos = Pom::parse(&text, "").unwrap().repositories.packages;
+            repos.remove(0).place
+        };
+        assert!(matches!(place("corp.example"), Place::Remote(_)));
+        assert!(matches!(place("repo1.maven.org"), Place::Unknown(_)));
     }
 }

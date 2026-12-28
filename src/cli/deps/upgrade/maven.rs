@@ -173,7 +173,9 @@ impl Project {
             }
             chain.push((path, pom));
             let Some(parent) = &pom.parent else { break };
-            next = self.own.get(&parent.package).map(PathBuf::as_path);
+            let is_it = |path: &&Path| self.poms.get(*path).is_some_and(|pom| parent.is_at(pom));
+            let own = self.own.get(&parent.package).map(PathBuf::as_path);
+            next = own.filter(is_it);
             // Two files can build the same package; the one it points at counts.
             if let Some(near) = &parent.path
                 && let Some(near) = plain(&path.parent().unwrap_or(Path::new("")).join(near))
@@ -182,7 +184,9 @@ impl Project {
                 let mut poms = files
                     .iter()
                     .filter_map(|file| self.poms.get_key_value(file));
-                let found = poms.find(|(_, pom)| pom.package.as_ref() == Some(&parent.package));
+                let found = poms.find(|(_, pom)| {
+                    pom.package.as_ref() == Some(&parent.package) && parent.is_at(pom)
+                });
                 next = found.map(|(path, _)| path.as_path()).or(next);
             }
         }
@@ -517,6 +521,22 @@ mod tests {
         std::fs::write(dir.path().join("pom.xml"), user).unwrap();
         // Not even asked about, as the project builds it.
         assert!(Project::read(dir.path(), &[]).unwrap().pins.is_empty());
+    }
+
+    #[test]
+    fn a_parent_at_another_version_is_not_the_one_here() {
+        let shared = "<version>2</version><properties><a>1.0</a></properties>";
+        let app = pom("app", &format!("{PARENT}{}", dependency("a:x", "${a}")));
+        let with = |shared: &str| {
+            let files = [
+                ("pom.xml", pom("parent", shared)),
+                ("app/pom.xml", app.clone()),
+            ];
+            pins(&files).len()
+        };
+        assert_eq!(with(shared), 0);
+        assert_eq!(with(&shared.replace("n>2<", "n>1<")), 1);
+        assert_eq!(with(&shared.replace("n>2<", "n>${revision}<")), 1);
     }
 
     #[test]
