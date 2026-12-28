@@ -600,7 +600,8 @@ mise runs `composer update --no-install --no-scripts --no-plugins` on copies of
 the files. Nothing is installed, no code of the project or its packages runs,
 and a failed update changes nothing. Composer asks the repositories and uses
 the logins that it would without mise, including `auth.json` in the project. In
-a pull request run, it does not see GitHub token variables.
+a pull request run, it does not see the token variables of GitHub or of the service
+the project is on.
 
 - `--bump` raises exact versions and requirements with `^`, `~` or `*`, and keeps
   their form: `^1.2` becomes `^2.3`, `~1.2.0` becomes `~2.3.4`, and `1.2.*`
