@@ -157,6 +157,10 @@ mise x -- go mod tidy
 assert_not_contains "cat go.mod" "example.com/named"
 assert_contains "$upgrade 2>&1" "holding back example.com/starts: example.com/named v1.0.0 is from $new"
 assert_contains "cat go.mod" "example.com/starts v1.0.0"
+# Excluding it only keeps it at its version.
+$upgrade --age-exclude example.com/named --exclude-package example.com/named
+assert_contains "cat go.mod" "example.com/starts v1.1.0"
+assert_contains "cat go.mod" "example.com/named v1.0.0"
 cd ..
 
 # Before Go 1.17, go.mod does not name the modules that only others require.

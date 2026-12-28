@@ -511,6 +511,7 @@ impl ProjectLock {
 
     /// What the update selects that the project does not allow.
     fn refused(&self, go: &Go, before_mod: &GoMod, before: &[Module]) -> Result<Vec<Refused>> {
+        let selected: BTreeSet<_> = before.iter().map(Module::id).collect();
         // One that only took part in choosing versions was not in use yet.
         let used = before_mod.required();
         let had: BTreeSet<_> = before
@@ -534,7 +535,10 @@ impl ProjectLock {
                 continue;
             }
             let (name, version) = (&module.path, &module.version);
-            let reason = if self.limits.excludes(name) && names.contains(name.as_str()) {
+            let reason = if self.limits.excludes(name)
+                && names.contains(name.as_str())
+                && !selected.contains(&module.id())
+            {
                 excluded_moved(name, version)
             } else if self.old_enough(name, built.date()) {
                 continue;
@@ -727,15 +731,32 @@ fn go_requirements(error: &str) -> Vec<(String, String)> {
 
 /// What the go.mod `text` requires, each as `path@version`.
 fn requirements(text: &str) -> Vec<String> {
-    let lines = text.lines().filter_map(|line| {
-        let line = line.split("//").next().unwrap_or_default().trim();
-        let line = line.strip_prefix("require ").unwrap_or(line);
-        let (path, version) = line.split_whitespace().collect_tuple()?;
-        let (path, version) = (go_unquote(path)?, go_unquote(version)?);
-        go_version(&version)?;
-        Some(format!("{path}@{version}"))
-    });
-    lines.collect()
+    let mut found = vec![];
+    let mut block = None;
+    for line in text.lines() {
+        let line = line.split("//").next().unwrap_or_default();
+        let words = line.split_whitespace().collect_vec();
+        let (verb, rest) = match (block, words.as_slice()) {
+            (None, [verb, "("]) => {
+                block = Some(*verb);
+                continue;
+            }
+            (Some(_), [")"]) => {
+                block = None;
+                continue;
+            }
+            (Some(verb), rest) => (verb, rest),
+            (None, [verb, rest @ ..]) => (*verb, rest),
+            (None, []) => continue,
+        };
+        if verb == "require"
+            && let [path, version] = rest
+            && let (Some(path), Some(version)) = (go_unquote(path), go_unquote(version))
+        {
+            found.push(format!("{path}@{version}"));
+        }
+    }
+    found
 }
 
 /// The numbers of a Go release, and its name.
@@ -863,7 +884,7 @@ mod tests {
 
     #[test]
     fn requirements_are_read_in_both_forms() {
-        let text = "module example.com/a\n\ngo 1.21\n\nrequire \"example.com/b\" v1.0.0 // indirect\nrequire (\n\texample.com/c v0.0.0-20200101000000-abcdefabcdef\n\texample.com/d v2.0.0+incompatible\n)\nexclude example.com/e v1.0.0\nreplace example.com/f => ../f\n";
+        let text = "module example.com/a\n\ngo 1.21\n\nrequire \"example.com/b\" v1.0.0 // indirect\nrequire (\n\texample.com/c v0.0.0-20200101000000-abcdefabcdef\n\texample.com/d v2.0.0+incompatible\n)\nexclude example.com/e v1.0.0\nexclude (\n\texample.com/e v1.1.0\n)\nreplace example.com/f => ../f\n";
         assert_eq!(
             requirements(text),
             [

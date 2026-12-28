@@ -505,7 +505,8 @@ mise not old enough to take yet: golang.org/x/net v0.48.0 (2026-12-24T17:02:11Z)
 - A release can also ask for a newer Go, which `go` would download and run. mise
   keeps `go` at the release your project uses until it has checked that the newer
   one is old enough too. With `GOTOOLCHAIN=path`, which downloads nothing, `go` can
-  run a newer release you have installed, and mise checks its date afterwards.
+  run a newer release you have installed, and mise only checks the one that `go.mod`
+  asks for in the end.
 - A release without a date counts as too young. So does one whose date Go
   cannot look up.
 - The dates are those `go list -m -json` shows. For most modules that is the date
