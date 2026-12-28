@@ -2635,13 +2635,7 @@ fn existing_lazy_shims(
             // `plugin_launchers` decides on these.
             && !is_plugin_launcher(&path)
         {
-            // The shim may be from another Windows shim mode, which names it differently.
-            let names = shim_file_names(mise_bin, shim_file_stem(&name));
-            kept.extend(
-                names
-                    .into_iter()
-                    .filter(|new| can_keep_shim_as(&name, new, scripts)),
-            );
+            kept.extend(kept_shim_names(&name, scripts));
         }
     }
     Ok(kept)
@@ -3008,11 +3002,13 @@ pub(crate) fn shim_name_excluded(excluded: &BTreeSet<String>, name: &str) -> boo
 }
 
 fn platform_shim_names(mise_bin: &Path, bin: &str) -> Vec<String> {
+    // Loading settings rejects any other mode, and add_shim errors on one.
+    let scripts = shims_are_scripts(mise_bin);
     if cfg!(windows) {
         let stem = Path::new(bin).with_extension("");
-        shim_file_names(mise_bin, &stem.to_string_lossy())
+        shim_file_names(&stem.to_string_lossy(), scripts)
     } else {
-        shim_file_names(mise_bin, bin)
+        shim_file_names(bin, scripts)
     }
 }
 
@@ -3044,10 +3040,18 @@ fn can_name_a_shim(name: &str, scripts: bool) -> bool {
                     .all(|c| c.is_alphanumeric() || "-_.+@".contains(c)))
 }
 
-/// Whether another project's shim `existing` may be kept under the name `new`. One that stays as
-/// it is always may: only a new name puts a command into a script that was not in it before.
-fn can_keep_shim_as(existing: &str, new: &str, scripts: bool) -> bool {
-    new == existing || can_name_a_shim(new, scripts)
+/// The files to keep for the existing shim `file` of another project.
+fn kept_shim_names(file: &str, scripts: bool) -> Vec<String> {
+    // One of the current Windows shim mode stays as it is. Its name does not tell which command
+    // it is for: `tool.cmd` belongs to `tool`, or is the Git Bash script of `tool.cmd`.
+    if cfg!(windows) && file.ends_with(".exe") != scripts {
+        return vec![file.to_string()];
+    }
+    // Another mode named it differently.
+    shim_file_names(shim_file_stem(file), scripts)
+        .into_iter()
+        .filter(|name| can_name_a_shim(name, scripts))
+        .collect()
 }
 
 /// The name [`shim_file_names`] gave a shim file for. Unlike [`shim_name_key`] it drops one
@@ -3066,20 +3070,16 @@ fn shim_file_stem(file: &str) -> &str {
 
 /// The files of the shim called `name`, which has no executable suffix. A dot in it is part
 /// of the name.
-fn shim_file_names(_mise_bin: &Path, name: &str) -> Vec<String> {
+fn shim_file_names(name: &str, scripts: bool) -> Vec<String> {
     if cfg!(windows) {
-        #[cfg(windows)]
-        let shim_mode = effective_shim_mode(_mise_bin);
-        #[cfg(not(windows))]
-        let shim_mode = String::new();
         // Windows resolves ASCII case variants to the same file. Match lazy
         // declarations (JQ.EXE) to installed tool names (jq.exe) before diffing,
         // so installing through a hardlink never replaces the executing shim.
         let name = name.to_ascii_lowercase();
-        // Loading settings rejects any other mode, and add_shim errors on one.
-        match shim_mode.as_ref() {
-            "file" => vec![name.clone(), format!("{name}.cmd")],
-            _ => vec![format!("{name}.exe")],
+        if scripts {
+            vec![name.clone(), format!("{name}.cmd")]
+        } else {
+            vec![format!("{name}.exe")]
         }
     } else if cfg!(macos) {
         vec![name.to_lowercase()]
@@ -3936,17 +3936,6 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_shim_gets_no_new_script_with_an_unsafe_name() {
-        assert!(can_keep_shim_as("my tool", "my tool", true));
-        assert!(can_keep_shim_as("my tool.cmd", "my tool.cmd", true));
-        assert!(can_keep_shim_as("tool.exe", "tool.cmd", true));
-        assert!(can_keep_shim_as("my tool", "my tool.exe", false));
-        // From the "exe" mode to the "file" one.
-        assert!(!can_keep_shim_as("a&b.exe", "a&b", true));
-        assert!(!can_keep_shim_as("a&b.exe", "a&b.cmd", true));
-    }
-
-    #[test]
     fn written_lazy_bins_go_by_content_except_for_tool_versions() {
         let global = AliasMap::new();
         let dir = tempfile::tempdir().unwrap();
@@ -3993,21 +3982,33 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_kept_shim_keeps_the_dots_in_its_name() {
-        let mise_bin = Path::new("mise.exe");
-        assert_eq!(shim_file_stem("tool"), "tool");
-        assert_eq!(shim_file_stem("tool.part"), "tool.part");
-        for name in ["tool.part", "tool.cmd"] {
-            for file in [format!("{name}.exe"), format!("{name}.cmd")] {
-                assert_eq!(shim_file_stem(&file), name);
-                assert!(
-                    shim_file_names(mise_bin, shim_file_stem(&file))
-                        .iter()
-                        .all(|kept| kept.starts_with(name))
-                );
-            }
+    fn a_kept_shim_goes_on_running_the_same_command() {
+        // Of the current mode, so kept as it is on every reshim.
+        for file in [
+            "tool",
+            "tool.cmd",
+            "tool.cmd.cmd",
+            "tool.part",
+            "my tool",
+            "a&b.cmd",
+        ] {
+            assert_eq!(kept_shim_names(file, true), [file]);
         }
-        for file in platform_shim_names(mise_bin, "Python3.12") {
+        for file in ["tool.exe", "tool.cmd.exe", "a&b.exe"] {
+            assert_eq!(kept_shim_names(file, false), [file]);
+        }
+        // Of another mode.
+        assert_eq!(kept_shim_names("tool.cmd", false), ["tool.exe"]);
+        assert_eq!(kept_shim_names("tool.part", false), ["tool.part.exe"]);
+        for name in ["tool", "tool.part", "tool.cmd"] {
+            assert_eq!(
+                kept_shim_names(&format!("{name}.exe"), true),
+                [name.to_string(), format!("{name}.cmd")]
+            );
+        }
+        // No new script gets a name that Bash or cmd would act on.
+        assert!(kept_shim_names("a&b.exe", true).is_empty());
+        for file in platform_shim_names(Path::new("mise.exe"), "Python3.12") {
             assert_eq!(shim_name_key(&file), "python3");
         }
     }
