@@ -21,6 +21,7 @@ INDEX = {
     "acme/util": {"1.0.0": (900, {}), "1.1.0": (80, {}), "2.0.0": (70, {})},
     "acme/dates": {"1.0.0": (900, {}), "1.1.0": (None, {})},
     "acme/tree": {"1.0.0": (900, {}), "1.1.0": (90, {"acme/new": "^1.0"})},
+    "acme/drops": {"1.0.0": (900, {"acme/new": "^1.0"}), "1.1.0": (90, {})},
     "acme/new": {"1.0.0": (90, {"acme/undated": "^1.0"})},
     "acme/undated": {"1.0.0": (None, {})},
     "symfony/flex": {"2.0.0": (900, {})},
@@ -128,7 +129,7 @@ for name, requirement in required.items():
 if "acme/util" in locked:
     choose("acme/util", [], "acme/util" in names)
 for key in ["packages", "packages-dev"]:
-    lock[key] = [package(p["name"], chosen[p["name"]]) for p in lock[key]]
+    lock[key] = [package(p["name"], chosen[p["name"]]) for p in lock[key] if p["name"] in chosen]
 lock["packages"] += [package(name, version) for name, version in chosen.items() if name not in locked]
 lock["content-hash"] = str(hash(json.dumps(required)))
 json.dump(lock, open(lock_path, "w"), indent=4)
@@ -248,6 +249,13 @@ assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -c '.[] | [.name
 
 # An excluded package is not added either.
 assert_fail_contains "$upgrade --package acme/tree --exclude-package acme/new 2>&1" "the update adds acme/new, which is excluded"
+
+# Nor removed.
+reset
+sed -i.bak 's|acme/log|acme/drops|g' composer.json composer.lock
+jq '.packages += [{"name": "acme/new", "version": "1.0.0", "source": {"reference": "ref-1.0.0"}}]' composer.lock >lock.new && mv lock.new composer.lock
+assert "$upgrade --package acme/drops --dry-run --json | jq -r '.[].to'" "1.1.0"
+assert_fail_contains "$upgrade --package acme/drops --exclude-package acme/new 2>&1" "the update removes acme/new, which is excluded"
 
 # What extra.symfony.require does not allow stays, and the rest is updated.
 reset
