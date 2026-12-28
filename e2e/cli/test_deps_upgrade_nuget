@@ -79,6 +79,10 @@ NEEDS = {("Acme.Needy", "1.1.0"): {"Acme.Deep": "1.1.0"}, ("Acme.Needy", "1.0.0"
 with open(os.environ["CALLS"], "a") as log:
     log.write(" ".join([os.path.basename(a) for a in sys.argv[1:]]) + "\n")
 assert sys.argv[1] == "restore" and "--force-evaluate" in sys.argv
+# Someone else changes the lock file of the project while the first restore runs.
+if drift := os.environ.get("DRIFT"):
+    if len(open(os.environ["CALLS"]).readlines()) == 1:
+        open(drift, "a").write("\n")
 project = sys.argv[2]
 packages = {}
 for name, version in re.findall(r'Include="([^"]+)" Version="([^"]+)"', open(project).read()):
@@ -219,6 +223,13 @@ assert "cat $CALLS" "restore app.csproj --force-evaluate --no-dependencies -p:Re
 cp ../before/* app/
 assert_contains "$upgrade --minimum-release-age 7d 2>&1" "keeping Acme.Needy 1.0.0: no eligible release found"
 assert "$versions" '{"Acme.Needy":"1.0.0","Acme.Deep":"1.0.0","Acme.Withdrawn":"1.1.0"}'
+# A lock file that changes before the second restore is not overwritten.
+cp ../before/* app/
+: >"$CALLS"
+assert_fail_contains "DRIFT=$PWD/app/packages.lock.json $upgrade --minimum-release-age 7d 2>&1" "app/packages.lock.json changed"
+assert "wc -l <$CALLS | tr -d ' '" "2"
+assert_empty "diff ../before/app.csproj app/app.csproj"
+assert_contains "cat app/packages.lock.json" '"resolved": "1.0.0"'
 cp ../before/* app/
 assert_fail_contains "$upgrade --exclude-package Acme.Deep 2>&1" "the update needs Acme.Deep 1.1.0, which is excluded"
 assert_fail_contains "$upgrade --exclude-path app/packages.lock.json 2>&1" "app/packages.lock.json has to change too, and it is excluded"
