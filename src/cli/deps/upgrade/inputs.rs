@@ -231,17 +231,23 @@ static UNCLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["'`/%?]"#).unw
 
 // Literals that end on their line, and comments.
 static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    // Any punctuation can be around one with a percent sign.
+    let same = r##"!"#$%&'*+,-./:;?@^_`|~"##.chars().map(|mark| {
+        let mark = format!(r"\x{:02x}", mark as u32);
+        format!("|%[a-zA-Z]?{mark}[^{mark}]*{mark}")
+    });
+    let same: String = same.collect();
+    let brackets = concat!(
         r#"'(?:[^'\\]|\\.)*'|"(?:#\{[^{}]*\}|[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`"#,
-        r"|%[a-zA-Z]?(?:\[[^\[\]]*\]|\([^()]*\)|\{[^{}]*\}|<[^<>]*>|\|[^|]*\||![^!]*!)",
-        r"|/[^\s/\\](?:[^/\\]|\\.)*/|#.*$",
-    ))
-    .unwrap()
+        r"|%[a-zA-Z]?(?:\[[^\[\]]*\]|\([^()]*\)|\{[^{}]*\}|<[^<>]*>)",
+    );
+    let others = r"|/[^\s/\\](?:[^/\\]|\\.)*/|#.*$";
+    Regex::new(&format!("{brackets}{same}{others}")).unwrap()
 });
 static HEREDOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<<[~-]?['\w]").unwrap());
 // What starts a literal, where those that end on the line are gone.
 static OPEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"["'`]|%[a-zA-Z]?[\[({<|!]|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"["'`]|%[a-zA-Z]?[^\w\s=]|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap());
 
 // The lines of a Ruby file without its block comments and what follows the code.
 // After a literal that goes on over several lines, these can be part of it, and then
@@ -796,6 +802,7 @@ mod tests {
             r##"source "https://#{ENV.fetch("HOST")}/a"
 gems = []
 gems << (name.empty? ? %w[a b] : 4 / 2) if name =~ /'/
+gems << %q-it's- if name =~ %r/"/ && 5 % 2 == 1
 =begin
 ruby file: name
 =end
@@ -822,6 +829,8 @@ ruby file: name"##,
             "a = <<TEXT\n__END__\nTEXT\nif true; eval_gemfile 'x'; end",
             "a = \"\n__END__\n\"\nruby file: name",
             "a = %w[\n__END__\n]\nruby file: name",
+            "a = %r/\n__END__\n/\nruby file: name",
+            "a = %q-\n__END__\n-\nruby file: name",
             "a = <<'A'\n__END__\nA\nruby file: name",
             "ruby(\n  file: File.join('a', 'b')\n)",
         ] {
