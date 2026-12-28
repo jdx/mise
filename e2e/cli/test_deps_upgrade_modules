@@ -134,6 +134,7 @@ assert_contains "GO_DATE=0001-01-01T00:00:00Z $aged" "the release date of Go 1.2
 assert_empty "cmp go.before go.mod"
 # That this computer runs a newer one does not make it any older.
 assert_contains "RUNS=go1.27.1 GO_DATE=2026-02-10T00:00:00Z $aged" "holding back example.org/one: Go 1.26.0 is from 2026-02-10T00:00:00Z"
+assert_contains "RUNS=go1.27.1 GO_DATE=0001-01-01T00:00:00Z $aged" "the release date of Go 1.26.0 is unknown"
 assert_empty "cmp go.before go.mod"
 GO_DATE=2025-12-01T00:00:00Z mise deps upgrade go --minimum-release-age 2026-01-01T00:00:00Z
 assert_contains "cat go.mod" "go 1.26"

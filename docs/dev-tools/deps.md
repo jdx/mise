@@ -499,8 +499,9 @@ mise deps upgrade go --minimum-release-age 7d
 mise not old enough to take yet: golang.org/x/net v0.48.0 (2026-12-24T17:02:11Z)
 ```
 
-- Go raises other modules to the versions a release requires. mise checks all
-  versions that end up in `go.mod`. When one is too young, the release that needs
+- Go raises other modules to the versions a release requires. mise checks
+  every version that is new in `go.mod`, but not those the project already had.
+  When one is too young, the release that needs
   it goes to an older one, or stays as it is.
 - A release can also ask for a newer Go, which `go` would download and run. mise
   keeps `go` at the release your project uses until it has checked that the newer
@@ -508,17 +509,20 @@ mise not old enough to take yet: golang.org/x/net v0.48.0 (2026-12-24T17:02:11Z)
   run a newer release you have installed, and mise only checks the one that `go.mod`
   asks for in the end.
 - A release without a date counts as too young. So does one whose date Go
-  cannot look up.
+  cannot look up. This includes the Go release that `go.mod` starts to ask for, so
+  a proxy without `golang.org/toolchain` holds such updates back.
+  `--age-exclude go` exempts Go.
 - The dates are those `go list -m -json` shows. For most modules that is the date
   of the tagged commit, which its author sets, and not the date the release was
   published.
 - `go` makes every request, so `GOPROXY`, `GOPRIVATE`, `GONOPROXY` and `GONOSUMDB`
   apply as usual, and downloads are checked against `go.sum` and the checksum
   database.
-- A module with a `replace` stays at the version `go.mod` requires.
+- mise does not pick a new version for a module with a `replace`. Another update
+  can still raise the version that `go.mod` requires of it.
 - mise warns about a module whose versions it cannot read, such as a private one
   without access, and updates the rest. `go get` leaves such a module as it is
-  without a message.
+  without a message. When `--package` names the module, mise fails instead.
 
 `--age-exclude example.com/module` exempts a module.
 

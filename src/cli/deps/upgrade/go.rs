@@ -563,18 +563,14 @@ impl ProjectLock {
             (after_mod.go != before_mod.go).then_some(after_mod.go.as_str()),
             (after_mod.toolchain != before_mod.toolchain).then_some(toolchain),
         ];
-        let running = go.toolchain.as_ref().and_then(|t| t.running.as_ref());
         for (number, release) in asked.into_iter().flatten().filter_map(go_release) {
-            let date = go_date(go, &release)?;
-            let Some(reason) = self.young_go(&release, date) else {
-                continue;
-            };
-            // The project already uses one that is at least as new. Module proxies
-            // do not have all of the old ones.
-            if date.is_none() && running.is_some_and(|running| number <= running.0) {
-                warn!("{reason}; go.mod asks for it now");
+            // No Go downloads one from before 1.21.
+            if (number.0, number.1) < (1, 21) {
                 continue;
             }
+            let Some(reason) = self.young_go(&release, go_date(go, &release)?) else {
+                continue;
+            };
             refused.push(Refused {
                 node: format!("go@{}", after_mod.go),
                 reason,
