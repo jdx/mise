@@ -23,7 +23,7 @@ use super::{files, workflow};
 use crate::config::Settings;
 use crate::http::HTTP;
 
-/// The Docker Hub and GHCR images in Dockerfiles and workflows.
+/// The images in Dockerfiles, workflows and Compose files.
 pub(in super::super) struct Docker;
 
 #[async_trait(?Send)]

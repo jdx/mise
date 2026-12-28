@@ -259,7 +259,7 @@ struct Claims {
 struct Universe {
     tools: Vec<String>,
     providers: BTreeMap<String, Option<BTreeSet<String>>>,
-    /// The images or charts a group sees past its `exclude_paths`, by those
+    /// The packages a group sees past its `exclude_paths`, by those
     /// paths: a file one group skips is read only for the groups that do not.
     excluding: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
     /// The cargo requirements a bump can raise, and the packages a `plan`
@@ -267,7 +267,7 @@ struct Universe {
     /// it leaves the others to a group that refreshes them.
     bumpable: BTreeMap<String, BTreeSet<String>>,
     /// Providers whose names could not be listed, with why, by the
-    /// `exclude_paths` of the listing where it has them. The groups that name one
+    /// `exclude_paths` of the listing if it reads them. The groups that name one
     /// fail, and the others still run.
     failed: BTreeMap<(String, Vec<String>), String>,
     /// Providers whose names for a group with `bump` could not be listed,
@@ -281,13 +281,14 @@ struct Universe {
 }
 
 impl Universe {
-    /// The key of a listing of `provider`'s names, with its `exclude_paths` if
-    /// it reads them.
+    /// The key of a listing of `provider`'s names, which only some providers
+    /// read `exclude_paths` for.
     fn key(provider: &str, exclude_paths: &[String]) -> (String, Vec<String>) {
-        match deps_upgrade::group::excludes_paths(provider) {
-            true => (provider.to_string(), exclude_paths.to_vec()),
-            false => (provider.to_string(), vec![]),
-        }
+        let paths = match deps_upgrade::group::excludes_paths(provider) {
+            true => exclude_paths.to_vec(),
+            false => vec![],
+        };
+        (provider.to_string(), paths)
     }
 
     /// Why `provider`'s names could not be listed for a group with
@@ -381,6 +382,17 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
             errors.push(format!(
                 "[upgrade_prs.groups.{name}] exclude_packages applies only to {}, and this group takes none of them",
                 deps_upgrade::group::excluding_packages()
+            ));
+        }
+        if !group.exclude_paths.is_empty()
+            && !group
+                .providers
+                .keys()
+                .any(|provider| deps_upgrade::group::excludes_paths(provider))
+        {
+            errors.push(format!(
+                "[upgrade_prs.groups.{name}] exclude_paths applies only to {}, which this group does not take",
+                deps_upgrade::group::excluding_paths()
             ));
         }
         // Packages must also come from one of these repositories.

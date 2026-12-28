@@ -26,6 +26,16 @@ pub(in crate::cli) fn excluding_packages() -> String {
     planner::all(", ")
 }
 
+/// Whether `provider` leaves out the files `exclude_paths` names.
+pub(in crate::cli) fn excludes_paths(provider: &str) -> bool {
+    planner::find(provider).is_some_and(|planner| planner.takes().exclude_path)
+}
+
+/// The providers `exclude_paths` applies to, as a message lists them.
+pub(in crate::cli) fn excluding_paths() -> String {
+    planner::excluding_paths()
+}
+
 /// Which of a provider's packages a group takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::cli) enum Selection {
@@ -103,19 +113,18 @@ pub(in crate::cli) struct Found {
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
     let config = Config::get().await?;
     let custom = custom::found(&config, root).await?;
+    // A project's own provider for a lockfile updates it instead.
+    let files = custom.iter().flat_map(|(_, files, _)| files);
+    let files = files.filter_map(|file| dunce::canonicalize(file).ok());
+    let files: BTreeSet<PathBuf> = files.collect();
+    let owned = |file: &Path| dunce::canonicalize(file).is_ok_and(|file| files.contains(&file));
     let mut found = vec![];
     for (provider, manifest, lockfiles) in super::BUILT_IN {
         let lockfile = lockfiles.iter().find(|name| root.join(name).is_file());
         let Some(lockfile) = lockfile.filter(|_| root.join(manifest).is_file()) else {
             continue;
         };
-        // A project's own provider for the lockfile updates it instead.
-        let lockfile = dunce::canonicalize(root.join(lockfile))?;
-        let owned = custom.iter().flat_map(|(_, files, _)| files);
-        if owned
-            .into_iter()
-            .any(|file| dunce::canonicalize(file).is_ok_and(|file| file == lockfile))
-        {
+        if owned(&root.join(lockfile)) {
             continue;
         }
         found.push(Found {
@@ -131,7 +140,7 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         release_age: plans,
     }));
     found.extend(
-        planner::found(root)?
+        planner::found(root, owned)?
             .into_iter()
             .map(|(name, takes)| Found {
                 provider: name.to_string(),
@@ -160,11 +169,6 @@ pub(in crate::cli) async fn cargo_without_age(root: &Path) -> Result<Option<Stri
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .filter(|version| !super::resolves_elsewhere(version)))
-}
-
-/// Whether `provider` leaves out a group's `exclude_paths`.
-pub(in crate::cli) fn excludes_paths(provider: &str) -> bool {
-    planner::find(provider).is_some_and(|planner| planner.takes().exclude_path)
 }
 
 /// The names `provider`'s packages are matched by: what the manifests
