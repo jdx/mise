@@ -185,11 +185,11 @@ impl Settings {
         let args = tools.var(ARGS).unwrap_or_default();
         let given = given(root, &args)?;
         let config = [words(&args), self::args(&config(root)?)].concat();
-        let user = match named(&config, ["-s", "--settings"]) {
+        let user = match named(&config, ["-s", "--settings"])? {
             Some(path) => Some(root.join(path)),
             None => own()?,
         };
-        let global = match named(&config, ["-gs", "--global-settings"]) {
+        let global = match named(&config, ["-gs", "--global-settings"])? {
             Some(path) => Some(root.join(path)),
             None => installed(tools)?,
         };
@@ -340,26 +340,28 @@ fn profiles(args: &[String]) -> Vec<String> {
     profiles
 }
 
-/// The settings file that `args` name with one of `flags`.
-fn named(args: &[String], flags: [&str; 2]) -> Option<PathBuf> {
+/// The settings file that `args` name with one of `flags`. Maven does not run with
+/// a flag that names none.
+fn named(args: &[String], flags: [&str; 2]) -> Result<Option<PathBuf>> {
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         if flags.contains(&arg) {
-            return args.next().map(PathBuf::from);
+            let path = args.next().filter(|path| !path.is_empty());
+            let path = path.ok_or_else(|| eyre!("no file follows {arg} for Maven"))?;
+            return Ok(Some(path.into()));
         }
         // What follows a short one can be attached to it.
         let value = |flag: &&str| {
             let rest = arg.strip_prefix(*flag)?;
-            let rest = rest
-                .strip_prefix('=')
-                .or((!flag.starts_with("--")).then_some(rest));
-            rest.filter(|rest| !rest.is_empty())
+            rest.strip_prefix('=')
+                .or((!flag.starts_with("--")).then_some(rest))
         };
         if let Some(path) = flags.iter().find_map(value) {
-            return Some(path.into());
+            ensure!(!path.is_empty(), "no file follows {arg} for Maven");
+            return Ok(Some(path.into()));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -486,14 +488,19 @@ mod tests {
     #[test]
     fn a_goal_can_follow_the_arguments_of_the_variable() {
         let args = words("-s my.xml verify -P corp clean -Da=1 install");
-        assert_eq!(named(&args, ["-s", "--settings"]), Some("my.xml".into()));
+        let user = named(&args, ["-s", "--settings"]).unwrap();
+        assert_eq!(user, Some("my.xml".into()));
         assert_eq!(profiles(&args), ["corp"]);
         assert_eq!(defined(&args)["a"], "1");
     }
 
     #[test]
     fn a_config_can_name_the_settings() {
-        let user = |config: &str| named(&args(config), ["-s", "--settings"]);
+        let read = |config: &str| named(&args(config), ["-s", "--settings"]);
+        for cut in ["-T4\n-s", "--settings", "--settings=", "-s="] {
+            assert!(read(cut).is_err(), "{cut}");
+        }
+        let user = |config: &str| read(config).unwrap();
         assert_eq!(user("# -s old.xml\n-T4"), None);
         assert_eq!(user("-T 4 -s\nmy own.xml"), Some("my own.xml".into()));
         assert_eq!(user("-s my own.xml -B"), Some("my own.xml".into()));
