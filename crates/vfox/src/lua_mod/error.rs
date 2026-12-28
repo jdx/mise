@@ -25,8 +25,12 @@ pub(crate) fn mod_error(lua: &Lua) -> Result<()> {
     lua.globals().set("error", error)?;
     // `pcall` and `coroutine.resume` run the function on its own stack, so a Lua
     // wrapper does not change the levels it sees. `xpcall` uses the caller's.
-    let native: Value = lua.globals().get("xpcall")?;
-    lua.set_named_registry_value(NATIVE_XPCALL, native)?;
+    // A plugin that failed to load is set up again on the next try. The global is
+    // then already the replacement, which would call itself without end.
+    if lua.named_registry_value::<Value>(NATIVE_XPCALL)?.is_nil() {
+        let native: Value = lua.globals().get("xpcall")?;
+        lua.set_named_registry_value(NATIVE_XPCALL, native)?;
+    }
     // SAFETY: `xpcall` follows the calling convention of a Lua C function.
     let xpcall = unsafe { lua.create_c_function(xpcall)? };
     lua.globals().set("xpcall", xpcall)?;
@@ -253,6 +257,30 @@ mod tests {
         let lua = Lua::new();
         mod_error(&lua).unwrap();
         assert_eq!(run(&lua), native);
+    }
+
+    #[test]
+    fn can_be_set_up_again() {
+        let lua = Lua::new();
+        for _ in 0..2 {
+            crate::lua_mod::pcall(&lua).unwrap();
+            mod_error(&lua).unwrap();
+        }
+        let out: String = lua
+            .load(
+                r#"
+                local function fail() error("boom", 0) end
+                local _, a = xpcall(fail, function(e) return e end)
+                local _, b = pcall(fail)
+                local _, c = coroutine.resume(coroutine.create(fail))
+                return a .. b .. c
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(out, "boomboomboom");
+        let err = lua.load("error('same', 0)").exec().unwrap_err();
+        assert_eq!(deliberate_message(&lua, &err).as_deref(), Some("same"));
     }
 
     #[test]
