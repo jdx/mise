@@ -221,3 +221,22 @@ fn an_unsafe_parent_folder_says_what_is_wrong_and_how_to_fix_it() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn only_a_folder_without_a_marker_can_be_a_leftover() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let root = data.join("it's");
+    create_root(&root, &data, false)?;
+    assert_eq!(leftover_hint(&root, &data.join("other")), None);
+    fs::remove_file(root.join(".mise-data"))?;
+    let hint = leftover_hint(&root, &data).unwrap();
+    let path = root.display().to_string();
+    let path = shell_words::quote(&path);
+    assert!(hint.contains(&format!("chmod -R u+w {path} && rm -rf {path}")));
+    // Never name a folder that has mise's data in it.
+    assert_eq!(leftover_hint(&root, &root.join("data")), None);
+    Ok(())
+}

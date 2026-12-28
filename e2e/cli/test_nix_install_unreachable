@@ -95,3 +95,23 @@ rm -r "$slot"
 sed "s|$url|https://cache.nixos.org/00000000000000000000000000000000.narinfo|; s/nixpkgs-v1-/v1-/" kept.lock >mise.lock
 assert_fail_contains "mise install --locked 2>&1" "and the saved one can't be used"
 cp kept.lock mise.lock
+
+# What `rm -rf` leaves of a store has no marker any more. mise names the command to remove it
+# and doesn't touch the folder itself, as it may be somebody else's.
+export MISE_DATA_DIR="$PWD/d"
+mkdir -m 700 d d/nix
+mkdir -p d/nix/store/package/lib
+touch d/nix/store/package/lib/file
+chmod -R a-w d/nix/store/package
+root="$(cd d && pwd -P)/nix"
+command="chmod -R u+w $root && rm -rf $root"
+assert_fail_contains "mise implode --dry-run" "$command"
+assert_succeed "test -f d/nix/store/package/lib/file"
+# A folder with the marker of another mise installation is none of that.
+printf /somewhere/else >d/nix/.mise-data
+assert_fail_contains "mise implode --dry-run" "Move the unowned Nix directory"
+assert_not_contains "mise implode --dry-run 2>&1 || true" "rm -rf $root"
+rm d/nix/.mise-data
+assert_succeed "$command"
+assert_directory_not_exists "$root"
+assert_succeed "mise implode --dry-run"
