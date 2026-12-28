@@ -433,10 +433,11 @@ only when it starts: when you add a key later, restart it with
 `systemctl restart ssh-tpm-agent-deploy`.
 
 Arch Linux, Debian 14, Ubuntu 26.04, and later releases package ssh-tpm-agent.
-Elsewhere, put the programs from its
-[releases](https://github.com/Foxboron/ssh-tpm-agent/releases) in
-`/usr/local/bin` before the `ssh` step, for example in a `post-packages`
-[hook](/bootstrap.html#hooks), and use that path in `ExecStart`.
+Elsewhere, leave `apt:ssh-tpm-agent` out of the example, put the programs from
+its [releases](https://github.com/Foxboron/ssh-tpm-agent/releases) in
+`/usr/local/bin`, and use that path in `ExecStart`. A `pre-packages`
+[hook](/bootstrap.html#hooks) can do that: it always runs before the `ssh`
+step, which `post-packages` does not.
 
 ## Preview and apply
 
