@@ -295,7 +295,9 @@ impl Exec {
                 super::shim::apply_native_shim_command_wrapper(&mut config, &mut ts, command)
                     .await?
         {
-            return self.run_with_command_wrapper(config, ts, wrapper_env).await;
+            return self
+                .run_with_command_wrapper(config, ts, wrapper_env, layer)
+                .await;
         }
         // A native shim gets what `which_shim` gives a shim that is mise itself: the tool that
         // provides the command. The user typed the tool's name, not `mise exec`, so
@@ -355,6 +357,7 @@ impl Exec {
         self,
         config: Arc<Config>,
         ts: Toolset,
+        layer: Option<FlakeLayer>,
     ) -> eyre::Result<()> {
         self.run_with_context(
             config,
@@ -362,7 +365,7 @@ impl Exec {
             ResolveOptions::default(),
             false,
             BTreeMap::new(),
-            None,
+            layer,
         )
         .await
     }
@@ -400,6 +403,7 @@ impl Exec {
         config: Arc<Config>,
         ts: Toolset,
         wrapper_env: BTreeMap<String, String>,
+        layer: Option<FlakeLayer>,
     ) -> eyre::Result<()> {
         self.run_with_context(
             config,
@@ -407,7 +411,7 @@ impl Exec {
             ResolveOptions::default(),
             false,
             wrapper_env,
-            None,
+            layer,
         )
         .await
     }

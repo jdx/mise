@@ -6,10 +6,11 @@ use crate::config::{
     insert_config_file_template_vars, load_command_wrappers,
 };
 use crate::file::display_path;
+use crate::flake::FlakeLayer;
 use crate::request_exit;
 use crate::sandbox::SandboxConfig;
 use crate::shims::*;
-use crate::toolset::{ResolveOptions, Toolset, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, ToolVersion, Toolset, ToolsetBuilder};
 use crate::{env, file};
 use color_eyre::eyre::{Result, bail};
 use itertools::Itertools;
@@ -71,18 +72,49 @@ pub(crate) async fn handle_shim() -> Result<()> {
     let handed_off = |bin: &Path| fallback_chain.handed_off_to(bin_name, bin);
     #[cfg(not(unix))]
     let handed_off = |_: &Path| false;
-    let (mut command, mut ts) =
-        which_shim(&mut config, &env::MISE_BIN_NAME, &args, &handed_off).await?;
+    let completing =
+        is_offline_completion(command_name_without_exe_suffix(&env::MISE_BIN_NAME), &args);
+    // Completion gets no shell: a message about it would land on the line being typed.
+    #[cfg(nix_store)]
+    let layer = match completing {
+        true => None,
+        false => {
+            let sandboxed = SandboxConfig::from_settings_and_cli(
+                &Settings::get().sandbox,
+                false,
+                SandboxConfig::default(),
+            )
+            .is_active();
+            crate::flake::shim_layer(&config, bin_name, sandboxed).await
+        }
+    };
+    #[cfg(not(nix_store))]
+    let layer: Option<FlakeLayer> = None;
+    let (mut command, mut ts) = which_shim(
+        &mut config,
+        &env::MISE_BIN_NAME,
+        &args,
+        layer.as_ref(),
+        &handed_off,
+    )
+    .await?;
     // A due `auto_update` upgrades this shim's tool before it runs, so look
     // the binary up again to launch the new version. Never while completing.
     // Nor for a shim that only passes the command on: the binary it runs is not this shim's tool.
     let shim_name = command_name_without_exe_suffix(&env::MISE_BIN_NAME);
     if !matches!(command, ShimCommand::PathLookup(_))
-        && !is_offline_completion(shim_name, &args)
+        && !completing
         && super::tool_update::update_before_launch(&config, &ts, shim_name).await
     {
         config = Config::reset().await?;
-        (command, ts) = which_shim(&mut config, &env::MISE_BIN_NAME, &args, &handed_off).await?;
+        (command, ts) = which_shim(
+            &mut config,
+            &env::MISE_BIN_NAME,
+            &args,
+            layer.as_ref(),
+            &handed_off,
+        )
+        .await?;
     }
     let (bin, wrapper) = match command {
         ShimCommand::Tool(bin) => (bin, None),
@@ -131,13 +163,12 @@ pub(crate) async fn handle_shim() -> Result<()> {
     time!("shim exec");
     if let Some(wrapper) = wrapper {
         #[cfg(unix)]
-        replay::arm(
-            &config,
-            &ts,
-            shim_name,
-            &wrapper,
-            is_offline_completion(shim_name, &env::ARGS.read().unwrap()),
-        );
+        replay::arm(&config, &ts, shim_name, &wrapper, completing);
+        // A terminal that inherited this one's session has not seen the warning.
+        #[cfg(nix_store)]
+        if layer.as_ref().is_some_and(|layer| layer.needs_warning) {
+            replay::disarm("the flake shell needs a warning");
+        }
         exec.run_with_command_wrapper(
             config,
             ts,
@@ -150,10 +181,11 @@ pub(crate) async fn handle_shim() -> Result<()> {
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect(),
             ),
+            layer,
         )
         .await?;
     } else {
-        exec.run_with_toolset(config, ts).await?;
+        exec.run_with_toolset(config, ts, layer).await?;
     }
     Err(request_exit(0))
 }
@@ -208,15 +240,17 @@ fn invoked_shim_path() -> PathBuf {
 
 /// Whether a selected but uninstalled tool version may provide `shim_name`: it is named after the
 /// command, the registry lists the command as one of its bins, or another installed version of
-/// the same tool provides it. Lookup errors count as "no" so a leftover wrapper still falls
-/// through.
+/// the same tool provides it. Only a version that `counts` is looked at. Lookup errors count as
+/// "no" so a leftover wrapper still falls through.
 async fn missing_version_may_provide(
     config: &Arc<Config>,
     ts: &Toolset,
     shim_name: &str,
     bin_name: &str,
+    counts: impl Fn(&ToolVersion) -> bool,
 ) -> bool {
-    let missing = ts.list_missing_versions(config).await;
+    let mut missing = ts.list_missing_versions(config).await;
+    missing.retain(counts);
     if missing.is_empty() {
         return false;
     }
@@ -238,6 +272,26 @@ async fn missing_version_may_provide(
         }
     }
     false
+}
+
+/// Whether the flake shell in `ts` has the command, and no tool above that shell still has to be
+/// installed for it. Then the command is looked up on the `PATH` that mise composes, as
+/// `mise x -- <name>` does: that knows which tools go above the shell and which below, and
+/// looks past the shims.
+async fn flake_shell_provides(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    shim_name: &str,
+    bin_name: &str,
+) -> bool {
+    let Some(flake) = &ts.flake else {
+        return false;
+    };
+    first_on_path(shim_name, flake.path().iter()).is_some()
+        && !missing_version_may_provide(config, ts, shim_name, bin_name, |tv| {
+            !flake.is_above(tv.request.source())
+        })
+        .await
 }
 
 /// Whether this process was started through a shim in the command-wrappers dir: by its path when
@@ -583,6 +637,7 @@ async fn which_shim(
     config: &mut Arc<Config>,
     bin_name: &str,
     args: &[String],
+    layer: Option<&FlakeLayer>,
     handed_off: &(dyn Fn(&Path) -> bool + Sync),
 ) -> Result<(ShimCommand, Toolset)> {
     let shim_name = command_name_without_exe_suffix(bin_name);
@@ -602,6 +657,9 @@ async fn which_shim(
         .with_deferred_lazy_resolution()
         .build(config)
         .await?;
+    if let Some(layer) = layer {
+        super::flake_args::apply(layer, &mut ts);
+    }
     if let Some(wrapper) =
         command_wrapper_for(config, &mut ts, shim_name, &args[1..], !completion_offline).await?
     {
@@ -624,6 +682,10 @@ async fn which_shim(
             trace!("shim[{bin_name}] PATH {bin}", bin = display_path(&bin));
             return Ok((ShimCommand::PathLookup(bin), ts));
         }
+    }
+    if flake_shell_provides(config, &ts, shim_name, bin_name).await {
+        trace!("shim[{bin_name}] looked up as mise x does: the flake shell has one");
+        return Ok((ShimCommand::Tool(PathBuf::from(shim_name)), ts));
     }
     // A configured tool may intentionally override an executable bundled by another installed
     // tool (for example, a pinned npm overrides Node's npm). Install a missing provider declared
@@ -708,7 +770,7 @@ async fn which_shim(
     // Only when no missing tool version could provide this command: that must still fail.
     // Installed tools were tried above.
     let inactive_wrapper = invoked_from_wrapper_dir(bin_name, &env::PATH)
-        && !missing_version_may_provide(config, &ts, shim_name, bin_name).await;
+        && !missing_version_may_provide(config, &ts, shim_name, bin_name, |_| true).await;
     if (Settings::get().not_found_system_fallback || inactive_wrapper)
         && let Some(bin) = system_fallback_bin(bin_name, handed_off)
     {
@@ -721,7 +783,7 @@ async fn which_shim(
     }
     // A configured tool with a missing version that may provide this command keeps its own error:
     // another installed tool shipping the same executable must not stand in for a pinned one.
-    if !missing_version_may_provide(config, &ts, shim_name, bin_name).await
+    if !missing_version_may_provide(config, &ts, shim_name, bin_name, |_| true).await
         && let Some(bin) =
             crate::shims::installed_fallback_bin(config, &mut ts, &tvs, shim_name, bin_name).await?
     {

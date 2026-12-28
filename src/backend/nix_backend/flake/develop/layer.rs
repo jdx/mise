@@ -35,6 +35,8 @@ pub struct FlakeLayer {
     pub attribute: String,
     /// The flake's directory, which a hook approval names.
     pub dir: PathBuf,
+    /// Whether a command may only use it with a warning about its inputs.
+    pub needs_warning: bool,
     hold: slots::Hold,
     _root: NixRoot,
 }
@@ -105,6 +107,7 @@ pub fn last_layer(
     };
     prepared::note_use(&path);
     let notices = record.notices(&shell);
+    let needs_warning = !record.separate.is_empty();
     let unchanged = record.is_unchanged(&shell);
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
@@ -117,6 +120,7 @@ pub fn last_layer(
             function_names: Vec::new(),
             attribute,
             dir,
+            needs_warning,
             hold,
             _root: root,
         },
@@ -257,6 +261,7 @@ pub async fn prepare_layer(
                 function_names: env.function_names,
                 attribute: closure.attribute.clone(),
                 dir,
+                needs_warning: !warnings.is_empty(),
                 hold,
                 _root: root,
             })

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Bumped when a plan written by this code must not be read by code that differs from it.
-const PLAN_VERSION: u32 = 1;
+const PLAN_VERSION: u32 = 2;
 const DIFF_ENV: &str = "__MISE_DIFF";
 const SESSION_ENV: &str = "__MISE_SESSION";
 const SHIM_ENV: &str = "__MISE_SHIM";

@@ -256,13 +256,52 @@ pub fn activation(config: &Config, can_warn: bool) -> Activation {
 }
 
 /// Whether the activated shell that started this process already printed
-/// `notice`, so a command in it need not repeat it.
+/// `notice`, or a shim that did, so a command in it need not repeat it.
 #[cfg(nix_store)]
 pub(crate) fn already_shown(notice: &Notice) -> bool {
     crate::hook_env::PREV_SESSION
         .flake
         .as_ref()
         .is_some_and(|watch| watch.notices.contains(&notice.mark))
+        || std::env::var(SHOWN_ENV)
+            .is_ok_and(|shown| shown.split(',').any(|mark| mark == notice.mark))
+}
+
+/// The marks of the notices that the shims around a command printed. A build
+/// can start a compiler's shim a thousand times.
+#[cfg(nix_store)]
+const SHOWN_ENV: &str = "__MISE_FLAKE_SHOWN";
+
+/// The project's flake shell, or the one of `MISE_FLAKE`, for the command that
+/// the shim `name` runs. It is the shell as last prepared, as at the prompt: a
+/// shim evaluates, downloads and builds nothing. What is wrong with it is a
+/// message, and the command runs without it.
+#[cfg(nix_store)]
+pub async fn shim_layer(config: &Arc<Config>, name: &str, sandboxed: bool) -> Option<FlakeLayer> {
+    let selection = selection(config)?;
+    if sandboxed {
+        left_out_of_sandbox(name);
+        return None;
+    }
+    let usable = |layer: &FlakeLayer| -> Result<()> {
+        layer_env(layer).apply(&mut Default::default(), &mut Default::default())?;
+        layer.share_with_children()
+    };
+    let layer = selected_layer(config, &selection, false).await;
+    match layer.and_then(|layer| {
+        layer
+            .map(|layer| usable(&layer).map(|()| layer))
+            .transpose()
+    }) {
+        Ok(layer) => layer,
+        Err(err) => {
+            warn!(
+                "{name} runs without the flake shell {}: {err:#}",
+                selection.reference
+            );
+            None
+        }
+    }
 }
 
 #[cfg(nix_store)]
@@ -341,6 +380,13 @@ pub async fn selected_layer(
         };
         for notice in notices.iter().filter(|notice| !already_shown(notice)) {
             warn_once!("{}", notice.text);
+            if *crate::env::IS_RUNNING_AS_SHIM {
+                let shown = match std::env::var(SHOWN_ENV) {
+                    Ok(shown) => format!("{shown},{}", notice.mark),
+                    Err(_) => notice.mark.clone(),
+                };
+                crate::env::set_var(SHOWN_ENV, shown);
+            }
         }
         Ok(layer)
     }
