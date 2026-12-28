@@ -185,7 +185,18 @@ impl ProjectLock {
                 "HEAD",
                 "--",
             ];
-            if run(&repo, &args, &[file])?.is_empty() || !run(&repo, &staged, &[file])?.is_empty() {
+            // Nor is one that `git add -N` only announced.
+            let announced = [
+                "--literal-pathspecs",
+                "diff",
+                "--name-only",
+                "--diff-filter=A",
+                "--",
+            ];
+            if run(&repo, &args, &[file])?.is_empty()
+                || !run(&repo, &staged, &[file])?.is_empty()
+                || !run(&repo, &announced, &[file])?.is_empty()
+            {
                 bail!(
                     "commit {} before updating {} in a pull request",
                     file.display(),
@@ -305,11 +316,11 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
 fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
     static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beval_gemfile\b").unwrap());
     static MAYBE_RUBY: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\bruby[\s({].*(?:\bfile\b|,\s*$)").unwrap());
+        LazyLock::new(|| Regex::new(r"\bruby[\s({].*(?:\bfile\b|[,\\]\s*$)").unwrap());
     // The arguments can go on over several lines. Strings are numbers here.
     static RUBY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?m)(?:^|[^\w:.@$])ruby[\s({]+(?:[^;\n,]*,\s*)*\{?\s*(?:file:|:file\s*=>)\s*(?:<(\d+)>[ \t]*(?:[,;)}]|$|if\b|unless\b|end\b))?",
+            r"(?m)(?:^|[^\w:.@$])ruby[\s({*\\]+(?:[^;\n,]*,[\s{*\\]*)*(?:file:|:file\s*=>)\s*(?:<(\d+)>[ \t]*(?:[,;)}]|$|if\b|unless\b|end\b))?",
         )
         .unwrap()
     });
@@ -824,6 +835,9 @@ mod tests {
             "if true; ruby file: 'version.txt'; end",
             "ruby(engine('ruby'), file: 'version.txt') if true",
             "ruby '3.4.1', { file: 'version.txt' }",
+            "ruby(**{file: 'version.txt'})",
+            "ruby \\\n  file: 'version.txt'",
+            "ruby engine('ruby'), \\\n  file: 'version.txt'",
         ] {
             assert_eq!(
                 read(text).unwrap(),
