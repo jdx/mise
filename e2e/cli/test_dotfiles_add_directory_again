@@ -116,6 +116,10 @@ echo two >"$APP/b.conf"
 assert_succeed "mise dot add --yes --group foo $APP/a.conf $APP"
 assert_deployed "$APP/a.conf" "$TREE/a.conf" one
 assert_deployed "$APP/b.conf" "$TREE/b.conf" two
+rm "$APP/a.conf"
+echo again >"$APP/a.conf"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP/a.conf $APP"
+assert "cat $TREE/a.conf" "again"
 
 # --- a directory link into the source, as GNU Stow folds one ---
 reset_group
@@ -138,7 +142,17 @@ assert "cat $APP/.rc" "rc"
 echo new >"$APP/.new"
 rm "$APP/.d/.n"
 echo edited >"$APP/.d/.n"
+# links between two files of the directory, by their live names
+ln -s .rc "$APP/alias"
+ln -s ../.new "$APP/.d/up"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert "readlink $DOT_TREE/alias" "dot-rc"
+assert "readlink $APP/alias" ".rc"
 assert_succeed "mise dot add --yes --group foo $APP"
+assert "readlink $DOT_TREE/alias" "dot-rc"
+assert "cat $APP/alias" "rc"
+assert "readlink $DOT_TREE/dot-d/up" "../dot-new"
+assert "cat $APP/.d/up" "new"
 assert_deployed "$APP/.rc" "$DOT_TREE/dot-rc" rc
 assert_deployed "$APP/.new" "$DOT_TREE/dot-new" new
 assert_deployed "$APP/.d/.n" "$DOT_TREE/dot-d/dot-n" edited
@@ -194,9 +208,14 @@ echo sub >"$TREE/sub/a.conf"
 ln -s sub/deep "$TREE/alias"
 ln -s ../../.dotfiles/foo/.config/app/alias/../a.conf "$APP/up.conf"
 assert "cat $APP/up.conf" "sub"
+# without the link this would be a path that leads to itself
+ln -s loop.conf "$TREE/loop.conf"
+echo fine >"$TREE/sub/loop.conf"
+ln -s ../../.dotfiles/foo/.config/app/alias/../loop.conf "$APP/no-loop.conf"
 assert_succeed "mise dot add --yes --no-apply --group foo $APP"
 assert "cat $TREE/up.conf" "sub"
 assert "readlink $TREE/up.conf" "sub/a.conf"
+assert "cat $TREE/no-loop.conf" "fine"
 
 # --- a [dotfiles] entry, with and without --no-apply ---
 TREE="$HOME/.dotfiles/.config/app"
@@ -286,10 +305,35 @@ assert_succeed "mise dot apply --yes"
 rm "$HOME/one/x.conf" "$HOME/two/x.conf"
 echo first >"$HOME/one/x.conf"
 echo second >"$HOME/two/x.conf"
-assert_fail_contains "mise dot add --yes ~/one ~/two" "both stored as"
+assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
 assert "cat $HOME/one/x.conf" "first"
 assert "cat $HOME/two/x.conf" "second"
 assert "cat $HOME/shared/x.conf" "old"
+# --no-apply copies, and must not drop the first edit from the source either
+assert_fail_contains "mise dot add --yes --no-apply ~/one ~/two" "share the source"
+assert "cat $HOME/shared/x.conf" "old"
+# a directory in the place of the first one's file, and the other way round
+rm "$HOME/two/x.conf"
+mkdir "$HOME/two/x.conf"
+echo second >"$HOME/two/x.conf/y"
+assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf/y" "second"
+assert_fail_contains "mise dot add --yes ~/two ~/one" "share the source"
+assert "cat $HOME/one/x.conf" "first"
+assert "cat $HOME/two/x.conf/y" "second"
+assert "cat $HOME/shared/x.conf" "old"
+rm -r "$HOME/two/x.conf"
+echo second >"$HOME/two/x.conf"
+# different files are no conflict
+echo only >"$HOME/one/only.conf"
+echo other >"$HOME/two/other.conf"
+rm "$HOME/two/x.conf"
+assert_succeed "mise dot add --yes --no-apply ~/one ~/two"
+assert "cat $HOME/shared/only.conf" "only"
+assert "cat $HOME/shared/other.conf" "other"
+rm "$HOME/one/only.conf" "$HOME/two/other.conf"
+echo second >"$HOME/two/x.conf"
 # the first directory can also be the one that creates the source
 rm -rf "$HOME/shared"
 assert_fail "mise dot add --yes ~/one ~/two"

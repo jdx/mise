@@ -5,7 +5,7 @@
 //! to itself, so only what the source does not hold yet is captured, path by
 //! path.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use eyre::{Result, bail};
@@ -21,6 +21,8 @@ use crate::system::files::{FileMode, FileRequest};
 pub(super) struct DirCapture {
     /// the source directory, with any symlink to it resolved
     pub(super) root: PathBuf,
+    /// `root` without a symlink anywhere on the way
+    canonical_root: PathBuf,
     /// live links that already lead to their own source path
     pub(super) linked: Vec<PathBuf>,
     /// source paths that are gone from the live directory
@@ -41,7 +43,7 @@ enum StoredForm {
     /// the path as it is
     Same,
     /// a relative link to this path of the source, for a relative link whose own
-    /// text only leads there from the live directory
+    /// text only leads to the same content from the live directory
     Link(PathBuf),
     /// the old contents of a link into the source that leads through something
     /// this capture replaces: the path in a copy of the source from before the
@@ -81,6 +83,31 @@ impl SourceLink {
             through,
         })
     }
+}
+
+/// Where the source keeps the path that a relative link leads to in the same
+/// live directory, when the link's own text does not lead there from `stored`:
+/// `.rc` is stored as `dot-rc` with `dot_prefix`.
+fn stored_neighbor(
+    link: &Path,
+    live: &Path,
+    stored: &Path,
+    root: &Path,
+    dot_prefix: bool,
+) -> Option<PathBuf> {
+    let text = std::fs::read_link(link).ok()?;
+    if !text.is_relative() {
+        return None;
+    }
+    let dir = dunce::canonicalize(link.parent()?).ok()?;
+    let first = without_parents(&dir.join(&text))?;
+    std::fs::symlink_metadata(&first).ok()?;
+    let rel = first.strip_prefix(live).ok()?;
+    let path = root.join(system::dotfile_groups::source_rel_for(
+        root, rel, dot_prefix,
+    ));
+    let normal = system::files::lexical_normalize;
+    (normal(&stored.parent()?.join(text)) != normal(&path)).then_some(path)
 }
 
 /// `path` without its `..` parts. The parent of a link to a directory is the
@@ -167,6 +194,7 @@ impl DirCapture {
         let mut applies = mode == FileMode::SymlinkEach;
         let mut capture = Self {
             root,
+            canonical_root: canonical_root.clone(),
             linked: vec![],
             stale: vec![],
             dirs: vec![],
@@ -238,10 +266,18 @@ impl DirCapture {
             if is_dir {
                 capture.dirs.push((live_path, stored));
             } else {
+                let form = stored_neighbor(
+                    &live_path,
+                    &canonical_live,
+                    &stored,
+                    &capture.root,
+                    req.is_some_and(|req| req.dot_prefix),
+                )
+                .map_or(StoredForm::Same, StoredForm::Link);
                 capture.files.push(CapturedFile {
                     live: live_path,
                     stored,
-                    form: StoredForm::Same,
+                    form,
                 });
             }
         }
@@ -288,11 +324,12 @@ impl DirCapture {
         self.stale.is_empty() && self.dirs.is_empty() && self.files.is_empty()
     }
 
-    /// Each captured file, as (live, stored).
-    pub(super) fn files(&self) -> impl Iterator<Item = (&Path, &Path)> {
-        self.files
-            .iter()
-            .map(|file| (file.live.as_path(), file.stored.as_path()))
+    /// `stored` without a symlink on the way to it.
+    fn physical(&self, stored: &Path) -> PathBuf {
+        match stored.strip_prefix(&self.root) {
+            Ok(rel) => self.canonical_root.join(rel),
+            Err(_) => stored.to_path_buf(),
+        }
     }
 
     /// Move what is captured into the source. `backup` is a copy of the source
@@ -345,6 +382,103 @@ impl DirCapture {
         }
         Ok(())
     }
+}
+
+/// The source paths that one `add` has captured so far, each with the live path
+/// it holds. Entries can share a source, and a later one must not replace what
+/// an earlier one put there: it can be the only copy.
+#[derive(Default)]
+pub(super) struct Captured(HashMap<PathBuf, PathBuf>);
+
+impl Captured {
+    /// Fail when capturing `live` replaces or removes an earlier capture. It
+    /// goes into `source` as a whole when there is no `capture`.
+    pub(super) fn check(
+        &self,
+        live: &Path,
+        source: &Path,
+        capture: Option<&DirCapture>,
+    ) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let replaced: Vec<(Option<&Path>, PathBuf)> = match capture {
+            None => vec![(Some(live), physical_entry(source))],
+            Some(capture) => {
+                let files = capture.files.iter().map(|file| (&file.live, &file.stored));
+                let dirs = capture.dirs.iter().map(|(live, stored)| (live, stored));
+                files
+                    .chain(dirs)
+                    .map(|(live, stored)| (Some(live.as_path()), capture.physical(stored)))
+                    .chain(
+                        capture
+                            .stale
+                            .iter()
+                            .map(|path| (None, capture.physical(path))),
+                    )
+                    .collect()
+            }
+        };
+        for (from, stored) in replaced {
+            if let Some(first) = self.other(from, &stored) {
+                bail!(
+                    "{} and {} share the source {}; add them one at a time",
+                    first.display_user(),
+                    from.unwrap_or(live).display_user(),
+                    stored.display_user()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The live path other than `live` whose capture is at, in or above `stored`.
+    fn other(&self, live: Option<&Path>, stored: &Path) -> Option<PathBuf> {
+        // nothing is there to replace
+        let meta = std::fs::symlink_metadata(stored).ok()?;
+        for path in stored.ancestors() {
+            if let Some(first) = self.0.get(path) {
+                // `components` drops the slash that joining an empty path leaves
+                let held: PathBuf = first
+                    .join(stored.strip_prefix(path).ok()?)
+                    .components()
+                    .collect();
+                if live != Some(held.as_path()) {
+                    return Some(held);
+                }
+            }
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+        self.0
+            .iter()
+            .find(|(path, _)| path.as_path() != stored && path.starts_with(stored))
+            .map(|(_, first)| first.clone())
+    }
+
+    /// Remember what capturing `live` put into the source.
+    pub(super) fn record(&mut self, live: &Path, source: &Path, capture: Option<&DirCapture>) {
+        match capture {
+            None => {
+                self.0.insert(physical_entry(source), live.to_path_buf());
+            }
+            Some(capture) => self.0.extend(
+                capture
+                    .files
+                    .iter()
+                    .map(|file| (capture.physical(&file.stored), file.live.clone())),
+            ),
+        }
+    }
+}
+
+/// `path` with the directory it is in resolved, but not `path` itself.
+fn physical_entry(path: &Path) -> PathBuf {
+    path.parent()
+        .and_then(|dir| dunce::canonicalize(dir).ok())
+        .zip(path.file_name())
+        .map_or_else(|| path.to_path_buf(), |(dir, name)| dir.join(name))
 }
 
 impl CapturedFile {
