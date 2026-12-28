@@ -2,26 +2,29 @@
 //! by one, so the caller can summarize them in a single line. mise uses it while it
 //! scans every tracked config for something the user did not ask about directly.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// Only caller-defined categories belong here. The original diagnostics can
+/// include paths, config values and multi-line errors from unrelated projects.
+pub type Summary = BTreeMap<&'static str, usize>;
 
 tokio::task_local! {
-    static COUNT: Arc<AtomicUsize>;
+    static COUNT: Arc<Mutex<Summary>>;
 }
 
-/// Runs `future` with problems counted rather than shown. Returns its result and
-/// how many problems there were.
-pub async fn scope<T>(future: impl Future<Output = T>) -> (T, usize) {
-    let count = Arc::new(AtomicUsize::new(0));
-    let out = COUNT.scope(count.clone(), future).await;
-    (out, count.load(Ordering::Relaxed))
+/// Collect problems by cause for this scan, including inherited tasks.
+pub async fn scope<T>(future: impl Future<Output = T>) -> (T, Summary) {
+    let counts = Arc::new(Mutex::new(Summary::new()));
+    let out = COUNT.scope(counts.clone(), future).await;
+    let summary = std::mem::take(&mut *counts.lock().unwrap());
+    (out, summary)
 }
 
-/// Whether problems are being counted rather than shown. Counts the problem when
-/// they are.
-pub fn count() -> bool {
+/// Count a problem in a quiet scan. Outside a scan the caller reports it.
+pub fn count(cause: &'static str) -> bool {
     COUNT
-        .try_with(|count| count.fetch_add(1, Ordering::Relaxed))
+        .try_with(|counts| *counts.lock().unwrap().entry(cause).or_default() += 1)
         .is_ok()
 }
 
@@ -45,16 +48,19 @@ mod tests {
     #[tokio::test]
     async fn counts_problems_in_spawned_tasks() {
         let ((), count) = scope(async {
-            assert!(count());
-            tokio::spawn(inherit(async { assert!(count()) }))
+            assert!(count("invalid"));
+            tokio::spawn(inherit(async { assert!(count("invalid")) }))
                 .await
                 .unwrap();
-            crate::parallel::parallel(vec![1, 2], |_| async { Ok(count()) })
+            crate::parallel::parallel(vec![1, 2], |_| async { Ok(count("unreadable")) })
                 .await
                 .unwrap();
         })
         .await;
-        assert_eq!(count, 4);
-        assert!(!self::count(), "outside the scope problems are shown");
+        assert_eq!(count, Summary::from([("invalid", 2), ("unreadable", 2)]));
+        assert!(
+            !self::count("invalid"),
+            "outside the scope problems are shown"
+        );
     }
 }

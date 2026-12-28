@@ -256,7 +256,10 @@ impl MiseToml {
             &mut |field| {
                 let segments = super::super::unknown_key::segments(field);
                 // Counts in a scan of all tracked configs that does not list problems.
-                crate::config::report_tracked_problem(&unknown.message(&segments));
+                crate::config::tracked_configs::report_tracked_cause(
+                    "unknown field",
+                    &unknown.message(&segments),
+                );
                 if let [field] = segments.as_slice() {
                     unknown_field.get_or_insert_with(|| field.clone());
                 }
@@ -300,9 +303,12 @@ impl MiseToml {
             );
         }
         for key in moved.unknown {
-            crate::config::tracked_warn!(
-                "unknown key in {}: bootstrap.settings.macos.{key}",
-                display_path(path)
+            crate::config::tracked_configs::report_tracked_cause(
+                "unknown field",
+                &format!(
+                    "unknown key in {}: bootstrap.settings.macos.{key}",
+                    display_path(path)
+                ),
             );
         }
         Ok(())
