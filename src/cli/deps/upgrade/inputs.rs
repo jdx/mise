@@ -250,7 +250,7 @@ fn ruby_files(path: &Path, project: &Path) -> Result<Vec<PathBuf>> {
     // The arguments can go on over several lines.
     static RUBY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?m)^\s*ruby\b[\s(](?:[^()\n,]*,\s*)*(?:file:|:file\s*=>)\s*(?:'([^'\\]+)'|"([^"\\#]+)")?"#,
+            r#"(?m)^\s*ruby\b[\s(]+(?:[^()\n,]*,\s*)*(?:file:|:file\s*=>)\s*(?:'([^'\\]+)'|"([^"\\#]+)")?"#,
         )
         .unwrap()
     });
