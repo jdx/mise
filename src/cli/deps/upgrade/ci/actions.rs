@@ -232,8 +232,9 @@ fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
     const MARK: &str = "mise-line-";
     let mut versions = vec![];
     let lines = text.lines().map(|line| {
-        // One that goes on in the next line is not all there.
-        let uses = USE.captures(line).filter(|uses| !uses[3].contains('\\'));
+        // Nothing but a commit, as what follows can be YAML: `uses: a/b@v1}`.
+        let is_hash = |at: &str| is_commit(at) && at.bytes().all(|b| b.is_ascii_hexdigit());
+        let uses = USE.captures(line).filter(|uses| is_hash(&uses[3]));
         let Some((at, version)) = uses.and_then(|uses| Some((uses.get(3)?, version(&uses)?)))
         else {
             return line.to_string();
@@ -884,6 +885,11 @@ mod tests {
         assert_eq!(both.unwrap().len(), 2);
         let disabled = references_in(&format!("{commented}  # - uses: acme/scan@{commit} # v1\n"));
         assert_eq!(disabled.unwrap(), used);
+        for at in ["v1.2.3", &commit] {
+            let split = format!("runs:\n steps:\n  - {{name: x,\n    uses: acme/scan@{at}}}\n");
+            let used = references_in(&split).unwrap();
+            assert_eq!(used, [("acme/scan".into(), at.to_string())].into());
+        }
         // A script's line is no such comment, however the script and the use are written.
         let uses = [
             format!("{{uses: acme/scan@{commit}}}"),
