@@ -14,7 +14,7 @@ use url::Url;
 use super::config::{Place, Settings, Source};
 use super::version::Version;
 use crate::cli::deps::upgrade::ci::docker::unavailable;
-use crate::cli::deps::upgrade::pins::Release;
+use crate::cli::deps::upgrade::pins::{Release, status};
 use crate::http::HTTP;
 
 const MAX_REPLY: usize = 64 << 20;
@@ -101,7 +101,7 @@ async fn json<T: DeserializeOwned>(source: &Source, url: &Url) -> Result<Option<
             let reply = serde_json::from_str(text.trim_start_matches('\u{feff}'));
             Ok(Some(reply.wrap_err_with(|| format!("reading {url}"))?))
         }
-        Err(err) if crate::http::error_code(&err) == Some(404) => Ok(None),
+        Err(err) if status(&err) == Some(404) => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -289,13 +289,13 @@ pub(super) async fn releases(
     package: &str,
     from: &str,
 ) -> Result<Option<Vec<Release>>> {
-    type Key = (Vec<(String, Place)>, String, String);
+    type Key = (Vec<Source>, String, String);
     static KNOWN: LazyLock<Mutex<HashMap<Key, Answer>>> = LazyLock::new(Default::default);
     let Some(version) = Version::parse(from) else {
         return Ok(None);
     };
-    let sources = settings.sources_for(package).into_iter();
-    let sources = sources.map(|source| (source.name.clone(), source.place.clone()));
+    // With their logins, which can show different packages.
+    let sources = settings.sources_for(package).into_iter().cloned();
     let key = (sources.collect(), package.to_ascii_lowercase(), from.into());
     let answer = KNOWN.lock().unwrap().entry(key).or_default().clone();
     let found = answer.get_or_try_init(|| find(settings, package, &version));

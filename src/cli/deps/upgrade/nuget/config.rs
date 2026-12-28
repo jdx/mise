@@ -28,13 +28,13 @@ pub(super) enum Place {
     Unknown,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Login {
     user: String,
     password: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Source {
     pub name: String,
     pub place: Place,
@@ -161,6 +161,10 @@ impl Merged {
         for node in entries("packageSources") {
             if node.tag_name().name() == "clear" {
                 self.sources.clear();
+                continue;
+            }
+            // NuGet knows no other element here, and takes no source away.
+            if node.tag_name().name() != "add" {
                 continue;
             }
             let Some(name) = attribute(node, "key") else {
@@ -335,20 +339,27 @@ pub(super) fn file_in(dir: &Path) -> Option<PathBuf> {
     files.into_iter().find(|path| path.is_file())
 }
 
-/// The configuration files in `dir`, in order.
-fn files_in(dir: &Path) -> Vec<PathBuf> {
-    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    let files = entries.map(|entry| entry.path()).filter(|path| {
+/// The configuration files in `dir`, in order. One that cannot be read can have a
+/// private source.
+fn files_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        entries => entries.wrap_err_with(|| format!("reading {}", dir.display()))?,
+    };
+    let mut files = vec![];
+    for entry in entries {
+        let path = entry?.path();
         let extension = path.extension();
-        extension.is_some_and(|extension| extension.eq_ignore_ascii_case("config"))
-    });
-    let mut files: Vec<_> = files.collect();
+        if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("config")) {
+            files.push(path);
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 /// The files for everyone on this machine, which have the least say.
-fn machine_files() -> Vec<PathBuf> {
+fn machine_files() -> Result<Vec<PathBuf>> {
     let dir = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
     let base = if cfg!(windows) {
         dir("ProgramFiles(x86)").or_else(|| dir("ProgramFiles"))
@@ -362,12 +373,12 @@ fn machine_files() -> Vec<PathBuf> {
         })
     };
     let dir = base.map(|base| PathBuf::from(base).join("NuGet/Config"));
-    dir.map(|dir| files_in(&dir)).unwrap_or_default()
+    dir.map_or_else(|| Ok(vec![]), |dir| files_in(&dir))
 }
 
 /// The files of the user, the one that has the last say first. NuGet writes the
 /// first of them itself, with nuget.org in it.
-fn user_files() -> Vec<PathBuf> {
+fn user_files() -> Result<Vec<PathBuf>> {
     let home = &*crate::dirs::HOME;
     let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
     let (main, more) = match roaming.filter(|_| cfg!(windows)) {
@@ -375,13 +386,13 @@ fn user_files() -> Vec<PathBuf> {
         None => (home.join(".nuget/NuGet"), home.join(".nuget/config")),
     };
     let mut files = vec![main.join("NuGet.Config")];
-    files.extend(files_in(&more));
-    files
+    files.extend(files_in(&more)?);
+    Ok(files)
 }
 
 /// The settings for the projects in `dir`, which is absolute.
 pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
-    let user = user_files();
+    let user = user_files()?;
     let mut merged = Merged::default();
     if user.first().is_none_or(|file| !file.is_file()) {
         merged.sources.push((
@@ -392,7 +403,7 @@ pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<S
     }
     let mut files: Vec<_> = dir.ancestors().filter_map(file_in).collect();
     files.extend(user.into_iter().filter(|file| file.is_file()));
-    files.extend(machine_files());
+    files.extend(machine_files()?);
     // One closer to the project changes what the ones before it say.
     for file in files.iter().rev() {
         merged
@@ -415,6 +426,25 @@ mod tests {
             merged.add(&path, env).unwrap();
         }
         merged.settled(env)
+    }
+
+    #[test]
+    fn only_a_folder_that_is_not_there_has_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(files_in(&dir.path().join("none")).unwrap().is_empty());
+        let file = dir.path().join("a.config");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(files_in(dir.path()).unwrap(), std::slice::from_ref(&file));
+        assert!(files_in(&file).is_err());
+    }
+
+    #[test]
+    fn an_element_nuget_does_not_know_changes_nothing() {
+        let add = r#"<packageSources><add key="a" value="https://a.example/index.json" /></packageSources>"#;
+        let remove = r#"<packageSources><remove key="a" /></packageSources>"#;
+        let settings = merged(&[add, remove], &|_| None);
+        let sources = settings.sources_for("X");
+        assert!(matches!(sources.as_slice(), [a] if matches!(a.place, Place::Feed(_))));
     }
 
     fn names<'a>(sources: impl IntoIterator<Item = &'a Source>) -> Vec<&'a str> {

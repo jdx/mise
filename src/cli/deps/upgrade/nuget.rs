@@ -137,6 +137,13 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         );
         return Ok(Plan::default());
     }
+    if let Some(path) = project.linked_locks.first() {
+        warn_once!(
+            "not updating NuGet packages: {} is a link, which mise does not refresh",
+            path.display()
+        );
+        return Ok(Plan::default());
+    }
     let tools = Tools::load(opts.pr).await?;
     let sources = Sources::read(root, &project, &tools)?;
     let (files, pins) = (&project.files, &project.pins);
@@ -167,7 +174,8 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 packages.collect::<Vec<_>>()
             });
             let checked: Vec<_> = checked.collect();
-            let late = late(root, &tools, &rules, &packages, &checked, &locks).await?;
+            let given = (&project, &sources);
+            let late = late(root, &tools, &rules, given, &packages, &checked, &locks).await?;
             if late.is_empty() {
                 break;
             }
@@ -186,7 +194,9 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             }
         }
     }
-    if let Some(path) = locks.keys().find(|path| is_excluded(path, opts)) {
+    if let Some(path) = locks.iter().find_map(|(path, (before, after))| {
+        (before != after && is_excluded(path, opts)).then_some(path)
+    }) {
         eyre::bail!(
             "{} has to change too, and it is excluded; exclude its project as well",
             path.display()
@@ -210,6 +220,7 @@ async fn late(
     root: &Path,
     tools: &Tools,
     rules: &Rules,
+    (project, sources): (&Project, &Sources),
     packages: &BTreeSet<String>,
     checked: &[(String, Option<Version>)],
     locks: &BTreeMap<PathBuf, (String, String)>,
@@ -225,9 +236,13 @@ async fn late(
         for moved in moved {
             let package = &moved.package;
             // What a version moved to is checked already. A range elsewhere can
-            // give the same package another one.
+            // give the same package another one, and another source another date.
             let version = Version::parse(&moved.version);
-            if checked.contains(&(package.to_ascii_lowercase(), version.clone())) {
+            let id = package.to_ascii_lowercase();
+            let asked = sources.settings.get(&id).and_then(Option::as_ref);
+            let same = asked
+                .is_some_and(|asked| asked.sources_for(package) == settings.sources_for(package));
+            if same && checked.contains(&(id, version.clone())) {
                 continue;
             }
             ensure!(
@@ -244,7 +259,11 @@ async fn late(
             if rules.is_ripe(package, release.and_then(|release| release.published)) {
                 continue;
             }
-            let causes: BTreeSet<_> = moved.needed_by.intersection(packages).cloned().collect();
+            let mut causes: BTreeSet<_> = moved.needed_by.intersection(packages).cloned().collect();
+            // What an SDK adds has nothing in the lock that needs it.
+            if causes.is_empty() {
+                causes.extend(project.sdks.intersection(packages).cloned());
+            }
             ensure!(
                 !causes.is_empty(),
                 "refreshing {} moves {package} to {}, which is newer than the minimum release age allows",

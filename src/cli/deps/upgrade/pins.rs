@@ -71,6 +71,15 @@ pub(super) struct Release {
     pub page: Option<String>,
 }
 
+/// The status a server answered with, if `err` is about that. Not from what it
+/// says: the name of a package in it can have a number too.
+pub(super) fn status(err: &eyre::Report) -> Option<u16> {
+    let mut statuses = err
+        .chain()
+        .filter_map(|err| err.downcast_ref::<reqwest::Error>()?.status());
+    Some(statuses.next()?.as_u16())
+}
+
 /// Where an ecosystem's packages come from, and how it reads their versions.
 #[async_trait(?Send)]
 pub(super) trait Registry {
@@ -89,6 +98,12 @@ pub(super) trait Registry {
     }
 
     fn compare(&self, a: &str, b: &str) -> Ordering;
+
+    /// Whether a version that one package lists as `a` and another as `b` can be
+    /// written as either.
+    fn same(&self, a: &str, b: &str) -> bool {
+        self.compare(a, b).is_eq()
+    }
 
     /// Whether `to` is something to update `from` to: newer, and no less of a
     /// release.
@@ -200,9 +215,7 @@ impl Rules {
         'candidates: for candidate in candidates {
             let mut all = vec![];
             for (package, releases) in &listed {
-                let same = |release: &&Release| {
-                    registry.compare(&release.version, &candidate.version) == Ordering::Equal
-                };
+                let same = |release: &&Release| registry.same(&release.version, &candidate.version);
                 let Some(release) = releases.iter().find(same) else {
                     continue 'candidates;
                 };
@@ -286,8 +299,25 @@ pub(super) fn plan(
             release,
         });
     }
-    for (path, after) in edited(files, pins, choices) {
-        plan.edit(root, &path, files[&path].clone(), after);
+    let mut edited = edited(files, pins, choices);
+    if edited.is_empty() {
+        return plan;
+    }
+    // The other files say what uses each version, so they have to stay as well.
+    for (path, before) in files {
+        let after = edited.remove(path).unwrap_or_else(|| before.clone());
+        plan.edit(root, path, before.clone(), after);
     }
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_in_a_message_is_no_status() {
+        let err = eyre::eyre!("https://a.example/acme.404/index.json timed out");
+        assert_eq!(status(&err), None);
+    }
 }

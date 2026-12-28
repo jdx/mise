@@ -58,6 +58,8 @@ pub(super) struct Project {
     pub sources: Vec<PathBuf>,
     /// The files that put a lock file where mise does not look for one.
     pub far_locks: Vec<PathBuf>,
+    /// The lock files that are links.
+    pub linked_locks: Vec<PathBuf>,
     pub locks: Vec<PathBuf>,
 }
 
@@ -147,8 +149,17 @@ struct Read {
     items: Vec<(String, Option<Wanted>)>,
     properties: Vec<(String, Value)>,
     sdks: Vec<String>,
+    /// The properties that are a part of a version.
+    parts: BTreeSet<String>,
     own_sources: bool,
     far_lock: bool,
+}
+
+/// The names of the properties in `text`.
+fn properties_in(text: &str) -> Vec<String> {
+    let names = text.split("$(").skip(1);
+    let names = names.filter_map(|rest| rest.split_once(')'));
+    names.map(|(name, _)| name.to_ascii_lowercase()).collect()
 }
 
 fn attribute<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<roxmltree::Attribute<'a, 'i>> {
@@ -185,10 +196,15 @@ fn read(text: &str) -> Result<Read> {
             for id in ids {
                 let mut any = false;
                 for metadata_name in ["Version", "VersionOverride"] {
-                    let version = metadata(text, node, metadata_name).and_then(Wanted::read);
-                    if let Some(version) = version {
+                    let Some(value) = metadata(text, node, metadata_name) else {
+                        continue;
+                    };
+                    let names = properties_in(&value.text);
+                    if let Some(version) = Wanted::read(value) {
                         any = true;
                         read.items.push((id.to_string(), Some(version)));
+                    } else {
+                        read.parts.extend(names);
                     }
                 }
                 if !any {
@@ -289,6 +305,7 @@ impl Project {
             sdks: BTreeSet::new(),
             sources: vec![],
             far_locks: vec![],
+            linked_locks: vec![],
             locks: vec![],
         };
         // The spelling of an id that comes first is the one for all of them.
@@ -306,6 +323,7 @@ impl Project {
         };
         let mut properties: BTreeMap<String, Vec<(PathBuf, Value)>> = BTreeMap::new();
         let mut wanted: Vec<(PathBuf, String, String)> = vec![];
+        let mut parts = BTreeSet::new();
         let mut dirs = BTreeSet::new();
         let mut uses: Vec<(PathBuf, String)> = vec![];
         let excluded = |path: &Path| {
@@ -405,6 +423,7 @@ impl Project {
             }
             let sdks = read.sdks.iter().map(|name| name.to_ascii_lowercase());
             project.sdks.extend(sdks);
+            parts.extend(read.parts);
             for (name, version) in read.items {
                 let name = id(name);
                 uses.push((path.clone(), name.clone()));
@@ -421,6 +440,10 @@ impl Project {
             }
         }
         for (user, property, name) in wanted {
+            // It would change a version that mise does not check.
+            if parts.contains(&property) {
+                continue;
+            }
             let defined = properties.get(&property).into_iter().flatten();
             // What a project defines is for itself alone. A shared file can be
             // for projects that define another value.
@@ -445,6 +468,16 @@ impl Project {
                 .iter()
                 .filter(|dir| reaches(&path, &dir.join("_"), &dirs));
             used.extend(reached.cloned());
+        }
+        // The search for files leaves out links.
+        for dir in dirs.iter().filter(|dir| !excluded(dir)) {
+            for entry in std::fs::read_dir(root.join(dir))? {
+                let entry = entry?;
+                let path = dir.join(entry.file_name());
+                if is_lock(&path) && entry.file_type()?.is_symlink() && !excluded(&path) {
+                    project.linked_locks.push(path);
+                }
+            }
         }
         pins.retain(|pin| !excluded(&pin.path) && project.files.contains_key(&pin.path));
         project.pins = pins::merged(pins);
@@ -575,13 +608,14 @@ mod tests {
 
     #[test]
     fn a_property_is_followed_when_there_is_one_of_it() {
-        let props = "<Project><PropertyGroup><Shared>1.0.0</Shared><Twice>1.0.0</Twice><Version>1.0.0</Version></PropertyGroup></Project>";
+        let props = "<Project><PropertyGroup><Shared>1.0.0</Shared><Twice>1.0.0</Twice><Part>1.0.0</Part><Version>1.0.0</Version></PropertyGroup></Project>";
         let packages = r#"<Project><PropertyGroup><Twice>2.0.0</Twice></PropertyGroup><ItemGroup>
             <PackageVersion Include="A" Version="$(Shared)" />
             <PackageVersion Include="B" Version="$(shared)" />
             <PackageVersion Include="C" Version="$(Twice)" />
             <PackageVersion Include="D" Version="$(Version)" />
-            <PackageVersion Include="E" Version="$(Shared)-rc" />
+            <PackageVersion Include="E" Version="$(Part)" />
+            <PackageVersion Include="F" Version="$(part)-rc" />
         </ItemGroup></Project>"#;
         let files = [
             ("Directory.Build.props", props),
@@ -683,6 +717,17 @@ mod tests {
             );
             assert_eq!(read(&text).unwrap().far_lock, !near, "{value}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_that_is_a_link_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.csproj"), "<Project />").unwrap();
+        std::os::unix::fs::symlink("x", dir.path().join("packages.lock.json")).unwrap();
+        let links = |exclude: &[PathBuf]| Project::read(dir.path(), exclude).unwrap().linked_locks;
+        assert_eq!(links(&[]), [PathBuf::from("packages.lock.json")]);
+        assert!(links(&["packages.lock.json".into()]).is_empty());
     }
 
     #[test]

@@ -125,8 +125,8 @@ fn copy(root: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The lock files that change with `edits`, which change `packages`, with what
-/// becomes of each.
+/// The lock files as they are and with `edits`, which change `packages`, or none
+/// if the edits do not concern them.
 pub(super) fn refresh(
     root: &Path,
     project: &Project,
@@ -230,9 +230,7 @@ pub(super) fn refresh(
     let mut refreshed = BTreeMap::new();
     for (path, before) in before {
         let after = std::fs::read_to_string(copied.join(path))?;
-        if before != after {
-            refreshed.insert(path.clone(), (before, after));
-        }
+        refreshed.insert(path.clone(), (before, after));
     }
     Ok(refreshed)
 }
