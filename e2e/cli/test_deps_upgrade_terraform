@@ -200,7 +200,7 @@ assert_contains "cat modules/net/versions.tf" 'version = ">= 5.0, < 7.0" }'
 assert_succeed "mise deps upgrade terraform --bump --exclude-package hashicorp/azurerm"
 assert_contains "cat deploy/main.tf" 'version = "~> 6.2"'
 assert_contains "cat deploy/.terraform/modules/x/main.tf" '~> 1.0'
-assert "mise deps upgrade terraform --bump" ""
+assert_empty "mise deps upgrade terraform --bump"
 
 # A constraint of a module that is elsewhere is in the lock alone, and holds.
 reset
