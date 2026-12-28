@@ -474,6 +474,8 @@ follows a redirect with it:
 - Tokens from [`forgejo_tokens.toml`](/dev-tools/github-tokens.html), the fj CLI, a
   [credential command](/dev-tools/github-tokens.html#credential-command) or git's
   credential helpers belong to a host already.
+- A server with plain `http` gets none of them, unless it is on the same computer or
+  `FORGEJO_SERVER_URL` names it with `http://`.
 - In an Actions job, `GITHUB_TOKEN` holds the job's own token for the Forgejo or
   Gitea server. mise stops rather than send that to github.com for release notes.
 

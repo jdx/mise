@@ -12,8 +12,9 @@ Update PRs are experimental and publishing requires GitHub, GitLab, Forgejo
 or Gitea. The
 [generated workflow](/dev-tools/upgrade-prs.html#generated-workflow)
 runs on GitHub.com. GitHub Enterprise Server needs its own workflow. On GitLab,
-use [its pipeline](/dev-tools/upgrade-prs.html#gitlab-ci) wherever the steps below
-name the workflow or Actions.
+use [its pipeline](/dev-tools/upgrade-prs.html#gitlab-ci), and on Forgejo or Gitea
+[their workflow](/dev-tools/upgrade-prs.html#forgejo-workflow), wherever the steps
+below name the generated one.
 
 ## Decide what to hand over
 

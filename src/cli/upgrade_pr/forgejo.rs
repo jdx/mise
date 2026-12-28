@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::api::Api;
 use super::forge::{
-    Address, Comment, Forge, PullBranches, PullCommit, PullEdit, PullRequest, User, is_mise_body,
+    Address, Comment, Forge, Identity, PullBranches, PullCommit, PullEdit, PullRequest, User, is_mise_body, missing_identity,
 };
 use super::{REMOTE, Target, sign_in};
 
@@ -27,6 +27,15 @@ const API_PATH: &str = "/api/v1";
 /// How many items to ask for a page of a list. A server can have a lower
 /// limit, so only an empty page is the last.
 const PAGE: usize = 50;
+
+/// The environment variables that can hold a token for these servers. mise reads
+/// the first three.
+pub(super) const TOKEN_VARS: &[&str] = &[
+    "FORGEJO_TOKEN",
+    "MISE_FORGEJO_TOKEN",
+    "MISE_FORGEJO_ENTERPRISE_TOKEN",
+    "GITEA_TOKEN",
+];
 
 /// A repository on a Forgejo or Gitea server, as named by a git remote URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,18 +447,13 @@ impl Forge for ForgejoRepo {
     }
 
     fn token_vars(&self) -> &'static [&'static str] {
-        &[
-            "FORGEJO_TOKEN",
-            "MISE_FORGEJO_TOKEN",
-            "MISE_FORGEJO_ENTERPRISE_TOKEN",
-            "GITEA_TOKEN",
-        ]
+        TOKEN_VARS
     }
 
     /// The token's user, whose commits the server then shows as theirs.
-    async fn ci_identity(&self) -> Result<Option<(String, String)>> {
+    async fn ci_identity(&self) -> Result<Identity> {
         if !crate::forgejo::in_actions() {
-            return Ok(None);
+            return Ok(vec![]);
         }
         let user = self.this_user().await?;
         let email = match user.email.is_empty() {
@@ -460,7 +464,7 @@ impl Forge for ForgejoRepo {
             true => user.login,
             false => user.full_name,
         };
-        Ok(Some((name, email)))
+        Ok(missing_identity(&name, &email))
     }
 
     fn is_at(&self, remote: &str) -> bool {
@@ -485,6 +489,12 @@ impl Forge for ForgejoRepo {
             return Ok(());
         }
         let server = self.server()?;
+        if crate::forgejo::is_in_the_clear(&server) {
+            bail!(
+                "{0} has no https, so anyone on the way could read a token that {what} sends there; use an https remote, or set FORGEJO_SERVER_URL={0} to do it anyway, see {DOCS}",
+                self.address.server
+            );
+        }
         let set = self.token_vars().iter().take(3);
         let set = set
             .copied()

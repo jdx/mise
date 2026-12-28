@@ -331,6 +331,10 @@ assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_SERVER_URL=https://1
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo GITEA_ACTIONS=true GITHUB_SERVER_URL=https://forgejo.example mise upgrade --pr --group hex" "nothing says that FORGEJO_TOKEN is for that server"
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=bitbucket mise upgrade --pr --group hex" 'upgrade.pr_forge is `bitbucket`'
 assert_not_contains "cat $API_LOG $API_LOG.git" "test-token"
+# Nor does a server on another computer get a token over plain http.
+git remote set-url origin http://forgejo.example/team/app.git
+assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_SERVER_URL=forgejo.example mise upgrade --pr --group hex" "http://forgejo.example has no https"
+git remote set-url origin "$ORIGIN"
 export FORGEJO_SERVER_URL="$SERVER"
 
 # In a job, GITHUB_TOKEN is the job's own token for the server. mise reads
@@ -427,19 +431,19 @@ assert_contains "cd ../shallow && MISE_LOG_LEVEL=info mise upgrade --pr --group 
 assert "git -C ../shallow cat-file -t $sha" "commit"
 assert "state '.pulls | length'" "2"
 # A newer version opens another. A CI job without a git identity commits as the
-# token's user.
+# token's user, unless the environment names someone.
 git -C ../shallow config --unset user.email || true
 mv ~/.gitconfig ../gitconfig 2>/dev/null || true
 (
   cd ../shallow || exit 1
   export FORGEJO_ACTIONS=true GITHUB_SERVER_URL="$SERVER" HEX=newer GIT_CONFIG_NOSYSTEM=1
-  unset FORGEJO_SERVER_URL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL EMAIL
-  mise upgrade --pr --group hex
+  unset FORGEJO_SERVER_URL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_EMAIL EMAIL
+  GIT_COMMITTER_NAME=Someone mise upgrade --pr --group hex
 )
 mv ../gitconfig ~/.gitconfig 2>/dev/null || true
 assert "state '.pulls[2] | .branch, .state'" "mise/upgrade-hex
 open"
-assert "git -C $REMOTE log -1 --format='%an <%ae>' mise/upgrade-hex" "Mise Bot <mise-bot@noreply.forgejo.example>"
+assert "git -C $REMOTE log -1 --format='%an <%ae>, %cn <%ce>' mise/upgrade-hex" "Mise Bot <mise-bot@noreply.forgejo.example>, Someone <mise-bot@noreply.forgejo.example>"
 
 # When the base gets the update some other way, the pull request closes, and
 # that does not turn it down.

@@ -1926,14 +1926,15 @@ fn shown(cmd: &Command) -> String {
 /// published with, besides the ones for GitHub: those of the service that
 /// hosts this checkout's repository.
 pub(super) fn token_vars() -> &'static [&'static str] {
-    static VARS: std::sync::OnceLock<&[&str]> = std::sync::OnceLock::new();
+    static VARS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
     VARS.get_or_init(|| {
         let find = || -> Result<_> {
             let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
-            Ok(forge::from_remote_url(&git.remote_url(REMOTE)?)?.token_vars())
+            let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
+            Ok(repo.token_vars().to_vec())
         };
         // Without a repository to publish to, any of them may be the one.
-        find().unwrap_or(gitlab::TOKEN_VARS)
+        find().unwrap_or_else(|_| [gitlab::TOKEN_VARS, forgejo::TOKEN_VARS].concat())
     })
 }
 
