@@ -5386,7 +5386,8 @@ fn empty_render_target(req: &FileRequest) -> Result<EmptyRenderTarget> {
     })
 }
 
-pub(crate) fn link_points_to(source: &Path, target: &Path) -> bool {
+/// Whether `target` is a link to `source`, by whatever path its text gets there.
+pub fn link_points_to(source: &Path, target: &Path) -> bool {
     if !target.is_symlink() {
         return false;
     }
@@ -5686,7 +5687,7 @@ pub(crate) fn rooted_pattern(pattern: &str) -> Option<&str> {
 /// to leave out**, so a path only that older reading drops is still
 /// dropped, with a warning to write `**` instead. When this is removed,
 /// bump `history::tracked::MATCHER_VERSION`: exclusions then match less.
-pub(crate) fn is_excluded(rel: &Path, patterns: &[glob::Pattern]) -> bool {
+pub fn is_excluded(rel: &Path, patterns: &[glob::Pattern]) -> bool {
     if is_selected(rel, patterns) {
         return true;
     }

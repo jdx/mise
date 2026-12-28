@@ -18,6 +18,8 @@ use crate::system::history::OperationScope;
 use crate::system::history::journal;
 use crate::ui::prompt;
 
+use super::dir_capture::DirCapture;
+
 /// Start deploying a file, or copy its edits back to the source
 ///
 /// For a target that is not managed yet, saves its contents as a source under
@@ -555,7 +557,25 @@ impl DotfilesAdd {
             let mut apply_requests = vec![];
             for (index, item) in planned.iter().enumerate() {
                 if item.target.exists() && !same_file(&item.target, &item.source) {
-                    if item.source.exists() && !self.force && prompt::should_ask(self.yes) {
+                    // `capture_git_manifest` compares each file itself
+                    let git_manifest = item.already_managed.as_ref().filter(|request| {
+                        request.manifest == Some(FileManifest::Git) && !item.group_capture
+                    });
+                    let dir_capture = if git_manifest.is_some() {
+                        None
+                    } else {
+                        DirCapture::plan(
+                            item.already_managed.as_ref(),
+                            item.mode,
+                            &item.target,
+                            &item.source,
+                        )?
+                    };
+                    if item.source.exists()
+                        && !dir_capture.as_ref().is_some_and(DirCapture::is_empty)
+                        && !self.force
+                        && prompt::should_ask(self.yes)
+                    {
                         let ok = prompt::confirm(format!(
                             "dotfiles: overwrite source {} from {}?",
                             item.source.display_user(),
@@ -567,69 +587,55 @@ impl DotfilesAdd {
                             continue;
                         }
                     }
-                    source_backups.push((
-                        item.source.clone(),
-                        backup_path(
-                            &item.source,
-                            &backup_dir.path().join("sources").join(index.to_string()),
-                        )?,
-                    ));
+                    let source = dir_capture
+                        .as_ref()
+                        .map_or(&item.source, |capture| &capture.root);
+                    let source_backup = backup_dir.path().join("sources").join(index.to_string());
+                    source_backups.push((source.clone(), backup_path(source, &source_backup)?));
                     let move_before_apply = item.mode == FileMode::Symlink
                         || (item.mode == FileMode::SymlinkEach
-                            && (item.already_managed.is_none() || item.group_capture));
+                            && (item.already_managed.is_none()
+                                || item.group_capture
+                                || dir_capture.is_some()));
                     if !self.no_apply && move_before_apply && !item.target.is_symlink() {
                         let pending = journal::begin_changes(
                             "dotfiles",
                             &item.target_raw,
-                            [item.target.clone(), item.source.clone()],
+                            [item.target.clone(), source.clone()],
                         )?;
-                        remove_path(&item.source)?;
-                        if let Some(parent) = item.source.parent() {
-                            file::create_dir_all(parent)?;
-                        }
-                        match file::try_rename(&item.target, &item.source) {
-                            Ok(()) => {
-                                moved_targets.push(MovedTarget {
-                                    target: item.target.clone(),
-                                    source: item.source.clone(),
-                                    recovery: None,
-                                });
+                        if let Some(capture) = &dir_capture {
+                            capture.move_live(&source_backup, &mut moved_targets)?;
+                            if item.mode == FileMode::Symlink {
+                                // only links into the source are left, and the
+                                // whole directory becomes a link
+                                moved_targets.push(stage_target(&item.target, source)?);
+                            } else {
+                                // apply can rewrite them, as relative links say
+                                for link in &capture.linked {
+                                    target_backups.push((
+                                        link.clone(),
+                                        PathBackup::Symlink(file::SavedLink::read(link)?),
+                                    ));
+                                }
                             }
-                            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                                let parent = item.target.parent().ok_or_else(|| {
-                                    eyre::eyre!(
-                                        "cannot stage target without a parent: {}",
-                                        item.target.display_user()
-                                    )
-                                })?;
-                                let recovery = tempfile::Builder::new()
-                                    .prefix(".mise-dotfiles-rollback-")
-                                    .tempdir_in(parent)?;
-                                let recovery_path = recovery.path().join("target");
-                                // Keep the original on its own filesystem until
-                                // the entire transaction succeeds. This makes
-                                // rollback an atomic rename instead of another
-                                // potentially failing recursive removal.
-                                file::rename(&item.target, &recovery_path)?;
-                                moved_targets.push(MovedTarget {
-                                    target: item.target.clone(),
-                                    source: item.source.clone(),
-                                    recovery: Some(recovery),
-                                });
-                                system::files::copy_path(&recovery_path, &item.source)?;
-                            }
-                            Err(err) => bail!(
-                                "failed rename: {} -> {}: {err}",
-                                item.target.display_user(),
-                                item.source.display_user()
-                            ),
+                        } else {
+                            remove_path(&item.source)?;
+                            move_target(&item.target, &item.source, None, &mut moved_targets)?;
                         }
                         journal::commit_changes(pending);
-                        info!(
-                            "dotfiles: moved {} to {}",
-                            item.target.display_user(),
-                            item.source.display_user()
-                        );
+                        if dir_capture.as_ref().is_some_and(DirCapture::is_empty) {
+                            info!(
+                                "dotfiles: {} already holds everything in {}",
+                                item.source.display_user(),
+                                item.target.display_user()
+                            );
+                        } else {
+                            info!(
+                                "dotfiles: moved {} to {}",
+                                item.target.display_user(),
+                                item.source.display_user()
+                            );
+                        }
                     } else {
                         target_backups.push((
                             item.target.clone(),
@@ -638,10 +644,10 @@ impl DotfilesAdd {
                                 &backup_dir.path().join("targets").join(index.to_string()),
                             )?,
                         ));
-                        if let Some(request) = item.already_managed.as_ref().filter(|request| {
-                            request.manifest == Some(FileManifest::Git) && !item.group_capture
-                        }) {
+                        if let Some(request) = git_manifest {
                             system::files::capture_git_manifest(request)?;
+                        } else if let Some(capture) = &dir_capture {
+                            capture.copy_live(&source_backup)?;
                         } else {
                             system::files::copy_path(&item.target, &item.source)?;
                         }
@@ -790,6 +796,72 @@ impl DotfilesAdd {
         }
         Ok(())
     }
+}
+
+/// Move a live path into the source, recording it in `moved` so that a failed
+/// add can put it back. With `contents`, the source gets a copy of that path
+/// instead, for a live link whose text would lead nowhere from there.
+pub(super) fn move_target(
+    target: &std::path::Path,
+    source: &std::path::Path,
+    contents: Option<&std::path::Path>,
+    moved: &mut Vec<MovedTarget>,
+) -> Result<()> {
+    if let Some(parent) = source.parent() {
+        file::create_dir_all(parent)?;
+    }
+    if let Some(contents) = contents {
+        moved.push(stage_target(target, source)?);
+        return system::files::copy_path(contents, source);
+    }
+    match file::try_rename(target, source) {
+        Ok(()) => moved.push(MovedTarget {
+            target: target.to_path_buf(),
+            source: source.to_path_buf(),
+            recovery: None,
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            let staged = stage_target(target, source)?;
+            let original = staged
+                .recovery
+                .as_ref()
+                .map(|dir| dir.path().join("target"));
+            moved.push(staged);
+            let original = original.expect("a staged target has a recovery directory");
+            if original.is_symlink() {
+                file::SavedLink::read(&original)?.write(source)?;
+            } else {
+                system::files::copy_path(&original, source)?;
+            }
+        }
+        Err(err) => bail!(
+            "failed rename: {} -> {}: {err}",
+            target.display_user(),
+            source.display_user()
+        ),
+    }
+    Ok(())
+}
+
+/// Take `target` out of its place, keeping the original on its own filesystem
+/// until the entire transaction succeeds. This makes rollback an atomic rename
+/// instead of another potentially failing recursive removal.
+fn stage_target(target: &std::path::Path, source: &std::path::Path) -> Result<MovedTarget> {
+    let parent = target.parent().ok_or_else(|| {
+        eyre::eyre!(
+            "cannot stage target without a parent: {}",
+            target.display_user()
+        )
+    })?;
+    let recovery = tempfile::Builder::new()
+        .prefix(".mise-dotfiles-rollback-")
+        .tempdir_in(parent)?;
+    file::rename(target, recovery.path().join("target"))?;
+    Ok(MovedTarget {
+        target: target.to_path_buf(),
+        source: source.to_path_buf(),
+        recovery: Some(recovery),
+    })
 }
 
 /// Whether a live copy-mode file no longer matches its source.
@@ -1110,7 +1182,7 @@ fn restore_paths(backups: &[(PathBuf, PathBackup)]) -> Result<()> {
     Ok(())
 }
 
-fn remove_path(path: &std::path::Path) -> Result<()> {
+pub(super) fn remove_path(path: &std::path::Path) -> Result<()> {
     if file::is_symlink_or_junction(path) {
         file::remove_symlink_or_junction(path)?;
     } else if path.is_file() {
@@ -1121,7 +1193,7 @@ fn remove_path(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-struct MovedTarget {
+pub(super) struct MovedTarget {
     target: PathBuf,
     source: PathBuf,
     /// A same-filesystem staging directory used by cross-device captures.
