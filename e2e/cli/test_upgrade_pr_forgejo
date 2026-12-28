@@ -1,0 +1,504 @@
+#!/usr/bin/env bash
+
+# `mise upgrade --pr` on Forgejo and Gitea: pull requests, their comments,
+# auto-merge, the rebase box and the dependency dashboard, with the token going
+# only to the server it is for. A stand-in for the server answers on loopback:
+# the API, and git's smart HTTP protocol, which needs the token too, for a local
+# bare repository. Like Forgejo, it gives a commit's own id as its tree's, says
+# that a pull request it still looks at cannot be merged, takes a second
+# auto-merge for an error and keeps one through a push.
+
+export MISE_LOCKFILE=1 MISE_EXPERIMENTAL=1 GIT_TERMINAL_PROMPT=0
+export FORGEJO_TOKEN=test-token MISE_FORGEJO_TOKEN=test-token
+export MISE_GITHUB_TOKEN=github-token GITHUB_TOKEN=github-token
+unset GITHUB_API_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN MISE_FORGEJO_ENTERPRISE_TOKEN
+unset FORGEJO_ACTIONS GITEA_ACTIONS FORGEJO_SERVER_URL GITHUB_SERVER_URL GITHUB_REPOSITORY GITHUB_RUN_NUMBER
+export API_LOG="$PWD/api.log" TOKENS="$PWD/tokens.out"
+touch "$API_LOG" "$API_LOG.git"
+
+git init -q --bare -b main git/team/app.git
+git -C git/team/app.git config http.receivepack true
+git -C git/team/app.git config uploadpack.allowAnySHA1InWant true
+REMOTE="$PWD/git/team/app.git"
+
+start_http_server --handler - "$API_LOG" "$PWD/git" <<'PY'
+import base64
+import http.server
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+
+LOG = sys.argv[1]
+GIT_ROOT = sys.argv[2]
+BARE = ["git", "-C", f"{GIT_ROOT}/team/app.git"]
+PROJECT = "/api/v1/repos/team/app"
+BOT = {"id": 7, "login": "mise-bot", "full_name": "Mise Bot", "email": "mise-bot@noreply.forgejo.example"}
+STRANGER = {"id": 9, "login": "stranger", "full_name": "", "email": ""}
+COLLABORATORS = ["mise-bot"]
+PULLS = []
+NOTES = []
+# Anyone can open an issue that looks like the dashboard.
+ISSUES = [
+    {"id": 100, "number": 101, "title": "Dependency dashboard", "state": "open", "user": STRANGER,
+     "body": "<!-- mise dashboard for main -->\nnot by mise", "updated_at": "now"}
+]
+
+
+def git(*args):
+    return subprocess.run([*BARE, *args], capture_output=True, text=True)
+
+
+def flag(name):
+    return os.path.exists(f"{LOG}.{name}")
+
+
+def tip(branch):
+    return git("rev-parse", "--verify", "-q", f"refs/heads/{branch}").stdout.strip()
+
+
+def between(base, head):
+    out = git("log", "-z", "--format=%H%n%ae%n%B", f"{base}..{head}").stdout
+    commits = [entry.split("\n", 2) for entry in out.split("\0") if entry]
+    return [
+        {"sha": sha, "commit": {"message": message, "author": {"email": email}, "tree": {"sha": sha}}, "parents": [{}]}
+        for sha, email, message in commits
+    ]
+
+
+def shown(pull):
+    """What the API has of a pull request."""
+    head = tip(pull["branch"]) or pull["sha"]
+    if pull["state"] == "open":
+        pull["sha"] = head
+    if pull["state"] == "open" and pull.get("checked") != (head, tip(pull["target"])):
+        pull["checked"] = (head, tip(pull["target"]))
+        mergeable = False
+    else:
+        mergeable = git("merge-tree", "--write-tree", f"refs/heads/{pull['target']}", head).returncode == 0
+    return {
+        "id": pull["number"] + 50, "number": pull["number"], "user": pull["user"], "title": pull["title"],
+        "html_url": f"https://forgejo.example/team/app/pulls/{pull['number']}", "body": pull["body"],
+        "state": pull["state"], "merged": pull["merged"], "mergeable": mergeable,
+        "head": {"ref": pull["branch"], "sha": pull["sha"], "repo": {"full_name": pull["from"]}},
+        "base": {"ref": pull["target"], "sha": tip(pull["target"]), "repo": {"full_name": "team/app"}},
+    }
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def git(self):
+        path, _, query = self.path.partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        sent = self.rfile.read(length)
+        auth = self.headers.get("Authorization") or ""
+        login = base64.b64decode(auth.removeprefix("Basic ")).decode()
+        with open(LOG + ".git", "a") as f:
+            f.write(f"{self.headers['Host']} {path} {login}\n")
+        if login != "oauth2:test-token":
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Forgejo"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        env = dict(
+            os.environ,
+            GIT_PROJECT_ROOT=GIT_ROOT,
+            GIT_HTTP_EXPORT_ALL="1",
+            REQUEST_METHOD=self.command,
+            PATH_INFO=path,
+            QUERY_STRING=query,
+            CONTENT_TYPE=self.headers.get("Content-Type", ""),
+            CONTENT_LENGTH=str(length),
+            HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""),
+            GIT_PROTOCOL=self.headers.get("Git-Protocol", ""),
+            REMOTE_ADDR="127.0.0.1",
+            REMOTE_USER="mise-bot",
+        )
+        out = subprocess.run(["git", "http-backend"], input=sent, env=env, capture_output=True).stdout
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+        head, _, data = out.partition(sep)
+        status, headers = 200, []
+        for line in head.decode().splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            else:
+                headers.append((name, value.strip()))
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def answer(self):
+        path, _, query = self.path.partition("?")
+        if path.startswith("/team/app.git/"):
+            return self.git()
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(query).items()}
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else {}
+        method = self.command
+        # What the test itself asks for or changes, as someone else would.
+        if path == "/test/state":
+            return self.send(200, {"pulls": PULLS, "notes": NOTES, "issues": ISSUES})
+        if path == "/test/note":
+            NOTES.append(dict(body, id=len(NOTES) + 1, user=STRANGER, updated_at="now"))
+            return self.send(200, {})
+        if path.startswith("/test/"):
+            kind, number = path.split("/")[2:]
+            {"pull": PULLS, "edit": NOTES, "issue": ISSUES}[kind][int(number) - 1].update(body)
+            return self.send(200, {})
+        auth = self.headers.get("Authorization")
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"host": self.headers["Host"], "method": method, "path": path, "auth": auth, "body": body}) + "\n")
+        if auth != "Bearer test-token":
+            return self.send(401, {"message": "token is required"})
+        if flag("moved"):
+            self.send_response(301)
+            self.send_header("Location", f"http://localhost:{self.server.server_port}{self.path}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/api/v1/user":
+            return self.send(200, BOT)
+        if path == PROJECT:
+            return self.send(200, {"allow_squash_merge": False, "allow_merge_commits": False, "allow_rebase": True})
+        if not path.startswith(PROJECT + "/"):
+            return self.send(404, {"message": "not found"})
+        parts = [urllib.parse.unquote(p) for p in path.removeprefix(PROJECT + "/").split("/")]
+
+        # The server has a limit of its own, below what mise asks for.
+        def page(items):
+            size = min(int(query.get("limit", 30)), 2)
+            start = (int(query.get("page", 1)) - 1) * size
+            return self.send(200, items[start : start + size])
+
+        match (method, *parts):
+            case ("GET", "collaborators", login):
+                return self.send(204 if login in COLLABORATORS else 404, {})
+            case ("GET", "pulls"):
+                return page([shown(p) for p in reversed(PULLS) if p["state"] == query["state"]])
+            case ("POST", "pulls"):
+                pull = {
+                    "number": len(PULLS) + 1, "user": BOT, "title": body["title"], "body": body["body"], "state": "open",
+                    "merged": False, "branch": body["head"], "target": body["base"], "sha": tip(body["head"]),
+                    "from": "team/app", "scheduled": None, "events": [],
+                }
+                PULLS.append(pull)
+                return self.send(201, shown(pull))
+            case (_, "pulls", number, *rest):
+                return self.pull(method, PULLS[int(number) - 1], rest, body, page)
+            case ("GET", "compare", refs):
+                base, head = refs.split("...")
+                commits = between(base if tip(base) == "" else f"refs/heads/{base}", head if tip(head) == "" else f"refs/heads/{head}")
+                return self.send(200, {"total_commits": len(commits), "commits": commits})
+            case ("GET", "branches", name):
+                return self.send(200, {"name": name, "commit": {"id": tip(name)}, "enable_status_check": flag("checks")})
+            case ("GET", "issues"):
+                assert query["type"] == "issues", query
+                return page([i for i in reversed(ISSUES) if i["state"] == query["state"]])
+            case ("POST", "issues"):
+                issue = dict(body, id=len(ISSUES) + 100, number=len(ISSUES) + 101, state="open", user=BOT, updated_at="now")
+                ISSUES.append(issue)
+                return self.send(201, issue)
+            case ("PATCH", "issues", number):
+                ISSUES[int(number) - 101].update(body)
+                return self.send(201, ISSUES[int(number) - 101])
+            case ("GET", "issues", number, "timeline"):
+                return page([{"id": 1, "type": kind} for kind in PULLS[int(number) - 1]["events"]])
+            case ("GET", "issues", number, "comments"):
+                return self.send(200, [n for n in NOTES if n["number"] == int(number)])
+            case ("POST", "issues", number, "comments"):
+                note = dict(body, id=len(NOTES) + 1, number=int(number), user=BOT, updated_at="now")
+                NOTES.append(note)
+                return self.send(201, note)
+            case ("GET", "issues", "comments", id):
+                return self.send(200, NOTES[int(id) - 1])
+            case ("PATCH", "issues", "comments", id):
+                NOTES[int(id) - 1].update(body)
+                return self.send(200, NOTES[int(id) - 1])
+        self.send(404, {"message": "not found"})
+
+    def pull(self, method, pull, rest, body, page):
+        match (method, *rest):
+            case ("GET",):
+                return self.send(200, shown(pull))
+            case ("PATCH",):
+                pull.update(body)
+                return self.send(201, shown(pull))
+            case ("GET", "commits"):
+                return page(between(f"refs/heads/{pull['target']}", tip(pull["branch"]) or pull["sha"]))
+            case ("POST", "merge"):
+                if pull["scheduled"]:
+                    return self.send(409, {"message": "pull request is already scheduled to auto merge when checks succeed"})
+                # Gitea says so while it still looks at the pull request.
+                if pull.get("asked") != pull["sha"]:
+                    pull["asked"] = pull["sha"]
+                    return self.send(405, {"message": "Please try again later"})
+                assert body["merge_when_checks_succeed"] and body["Do"] == "rebase", body
+                # `head_commit_id` is not looked at.
+                pull["scheduled"] = pull["sha"]
+                pull["events"].append("pull_scheduled_merge")
+                if flag("push-meanwhile"):
+                    tree = git("rev-parse", f"{pull['sha']}^{{tree}}").stdout.strip()
+                    who = ["-c", "user.name=x", "-c", "user.email=x@example.com"]
+                    new = git(*who, "commit-tree", tree, "-p", pull["sha"], "-m", "meanwhile").stdout.strip()
+                    git("update-ref", f"refs/heads/{pull['branch']}", new)
+                return self.send(201, {})
+            case ("DELETE", "merge"):
+                if not pull["scheduled"]:
+                    return self.send(404, {"message": "not found"})
+                pull["scheduled"] = None
+                pull["events"].append("pull_cancel_scheduled_merge")
+                return self.send(204, {})
+        self.send(404, {"message": "not found"})
+
+    do_GET = do_POST = do_PATCH = do_DELETE = answer
+PY
+
+export SERVER="http://127.0.0.1:$HTTP_PORT"
+# What the server has: `state '.pulls[0].title'`.
+state() { curl -fsS "$SERVER/test/state" | jq -r "$1"; }
+# Changes pull, note or issue $2 as someone would: `change pull 1 '{...}'`.
+change() { curl -fsS -X PATCH -H 'Content-Type: application/json' -d "$3" "$SERVER/test/$1/$2" >/dev/null; }
+# Ticks the box in note $1.
+tick() {
+  change edit "$1" "$(state ".notes[$1 - 1].body" | jq -Rsc '{body: sub("- \\[ \\]"; "- [x]")}')"
+}
+# The section of a group in the dashboard, which is issue 2.
+row() {
+  state '.issues[1].body' | awk -v name="### $1" '/^###/ || /^<!--/ {on = ($0 == name); next} on && NF'
+}
+export -f state row
+
+mkdir project
+cd project || exit 1
+export CHECKOUT="$PWD"
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+ORIGIN="$SERVER/team/app.git"
+git remote add origin "$ORIGIN"
+
+cat >mise.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+
+[deps.hex.upgrade]
+files = ["hex.lock"]
+run = '[ -z "$MOVE" ] || git -C "$CHECKOUT" remote set-url origin "$MOVE"; env | grep -c -e github-tok[e]n -e test-tok[e]n >"$TOKENS" || true; echo "${HEX:-bumped}" >hex.lock'
+
+[tasks.token]
+run = 'env | grep -c -e github-tok[e]n -e test-tok[e]n >"$MISE_PROJECT_ROOT/../verify.out" || true'
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+verify = "token"
+
+[upgrade_prs.groups.hex]
+hex = ["*"]
+TOML
+echo start >hex.lock
+mise trust -q
+mise install dummy@1.0.0
+mise lock
+git add -A
+git commit -qm init
+git push -q "$REMOTE" HEAD:main
+
+# A self-hosted server that nothing says is a Forgejo one counts as a GitHub
+# Enterprise Server, which gets GitHub's token.
+assert_fail_contains "mise upgrade --pr --group hex" "If it is not a GitHub server, set upgrade.pr_forge"
+: >"$API_LOG"
+
+# The token variables name no server, so nothing is sent until someone says so.
+assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo mise upgrade --pr --group hex" "nothing says that FORGEJO_TOKEN is for that server; set FORGEJO_SERVER_URL=$SERVER"
+assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_SERVER_URL=https://127.0.0.1:$HTTP_PORT mise upgrade --pr --group hex" "nothing says that FORGEJO_TOKEN is for that server"
+assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo GITEA_ACTIONS=true GITHUB_SERVER_URL=https://forgejo.example mise upgrade --pr --group hex" "nothing says that FORGEJO_TOKEN is for that server"
+assert_fail_contains "MISE_UPGRADE_PR_FORGE=bitbucket mise upgrade --pr --group hex" 'upgrade.pr_forge is `bitbucket`'
+assert_not_contains "cat $API_LOG $API_LOG.git" "test-token"
+export FORGEJO_SERVER_URL="$SERVER"
+
+# In a job, GITHUB_TOKEN is the job's own token for the server. mise reads
+# release notes from GitHub, which must not get it.
+JOB="GITEA_ACTIONS=true GITHUB_SERVER_URL=$SERVER"
+assert_fail_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise upgrade --pr --group hex 2>&1" "GITHUB_TOKEN holds this job's token for $SERVER"
+assert_not_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise upgrade --pr --group hex 2>&1 || true" "job-secret"
+
+# A redirect, as for a repository that moved, is not followed.
+touch "$API_LOG.moved"
+assert_fail_contains "mise upgrade --pr --group hex 2>&1" "the repository may have moved; set the origin remote to its address"
+rm "$API_LOG.moved"
+
+# Each group gets a branch and a pull request. Neither package managers nor
+# verification tasks get a token, and no message shows it.
+MISE_LOG_LEVEL=debug mise upgrade --pr >../out 2>../err
+assert "grep /pulls/ ../out" "https://forgejo.example/team/app/pulls/1
+https://forgejo.example/team/app/pulls/2"
+assert "cat ../tokens.out" "0"
+assert "cat ../verify.out" "0"
+assert_not_contains "cat ../err" "test-token"
+assert "state '.pulls[0] | .branch, .target, .title'" "mise/upgrade-tools
+main
+chore(deps): upgrade dummy to 2.0.0"
+assert_contains "state '.pulls[0].body'" "| dummy | 1.0.0 | 2.0.0 |"
+assert_contains "git -C $REMOTE log -1 --format=%B mise/upgrade-hex" "Mise-Upgrade-Branch: mise/upgrade-hex"
+assert "git -C $REMOTE log -1 --format=%ae mise/upgrade-hex" "test@test.com"
+assert_not_contains "cat $API_LOG" "github-token"
+assert_contains "cat $API_LOG.git" "oauth2:test-token"
+assert "git config --get-all credential.$SERVER.helper || echo none" "none"
+assert "state '.notes | length'" "2"
+assert_contains "state '.notes[0].body'" '- [ ] <!-- mise rebase --> Tick to have mise redo this pull request from the latest `main`'
+assert_contains "state '.notes[0].body'" "needs a [workflow that"
+
+# A later run updates the pull request and keeps its one box.
+HEX=again mise upgrade --pr --group hex
+assert "state '.pulls | length'" "2"
+assert "state '.notes | length'" "2"
+assert "git -C $REMOTE show mise/upgrade-hex:hex.lock" "again"
+
+# A remote that changes during the run gets neither the push nor the token.
+assert_fail_contains "MOVE=http://localhost:$HTTP_PORT/team/app.git mise upgrade --pr --group hex 2>&1" "Git configuration changed during the upgrade, so no pull request was opened"
+git remote set-url origin "$ORIGIN"
+assert "git remote get-url origin" "$ORIGIN"
+git remote set-url --push origin "http://localhost:$HTTP_PORT/team/app.git"
+assert_fail_contains "mise upgrade --pr --group hex 2>&1" "pushes to http://localhost:$HTTP_PORT/team/app.git"
+git config --unset-all remote.origin.pushurl
+assert_not_contains "cat $API_LOG $API_LOG.git" "localhost"
+
+# A stranger's comment with a ticked box asks for nothing, nor does an unticked one.
+curl -fsS -X POST -H 'Content-Type: application/json' \
+  -d '{"number": 2, "body": "- [x] <!-- mise rebase --> Tick"}' "$SERVER/test/note" >/dev/null
+assert_fail_contains "mise upgrade --pr --pr-rebase 2" "pull request #2 does not have its rebase box ticked"
+
+# Someone's commit freezes the branch. Ticking mise's box replaces it.
+git fetch -q "$REMOTE" mise/upgrade-hex
+git switch -q -c someone FETCH_HEAD
+echo mine >someone.txt
+git add someone.txt
+git commit -qm "someone's commit"
+git push -q "$REMOTE" HEAD:mise/upgrade-hex
+git switch -q main
+git branch -q -D someone
+assert_contains "mise upgrade --pr --group hex 2>&1" "has commits mise did not make"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade-hex" "someone's commit"
+tick 2
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-rebase 2 2>&1" "replacing the commits mise did not make on mise/upgrade-hex"
+assert_fail "git -C $REMOTE cat-file -e mise/upgrade-hex:someone.txt"
+assert_contains "state '.notes[1].body'" '- [ ] <!-- mise rebase -->'
+# A pull request from a fork is never redone.
+change pull 2 '{"from": "someone/app"}'
+assert_fail_contains "mise upgrade --pr --pr-rebase 2" "pull request #2 does not come from a branch of team/app"
+change pull 2 '{"from": "team/app"}'
+
+# --pr-conflicts redoes only the pull requests with conflicts.
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts 2>&1" "no pull request of these upgrade groups has merge conflicts"
+echo moved >hex.lock
+git commit -qam "change hex.lock"
+git push -q "$REMOTE" HEAD:main
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-conflicts 2>&1" "redoing the pull requests with merge conflicts: mise/upgrade-hex"
+assert "git -C $REMOTE rev-parse mise/upgrade-hex^" "$(git rev-parse HEAD)"
+
+# A closed pull request turns its update down, also once its branch is gone and
+# in a shallow checkout, which has to fetch the commit to see that it is mise's.
+change pull 2 '{"state": "closed"}'
+sha=$(git -C "$REMOTE" rev-parse mise/upgrade-hex)
+git -C "$REMOTE" update-ref refs/keep-around/2 "$sha"
+git -C "$REMOTE" update-ref -d refs/heads/mise/upgrade-hex
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --group hex 2>&1" "pull request #2 with these updates was closed"
+git clone -q --depth 1 "file://$REMOTE" ../shallow
+git -C ../shallow remote set-url origin "$ORIGIN"
+mise trust -q ../shallow
+assert_contains "cd ../shallow && MISE_LOG_LEVEL=info mise upgrade --pr --group hex 2>&1" "pull request #2 with these updates was closed"
+assert "git -C ../shallow cat-file -t $sha" "commit"
+assert "state '.pulls | length'" "2"
+# A newer version opens another. A CI job without a git identity commits as the
+# token's user.
+git -C ../shallow config --unset user.email || true
+mv ~/.gitconfig ../gitconfig 2>/dev/null || true
+(
+  cd ../shallow || exit 1
+  export FORGEJO_ACTIONS=true GITHUB_SERVER_URL="$SERVER" HEX=newer GIT_CONFIG_NOSYSTEM=1
+  unset FORGEJO_SERVER_URL GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL EMAIL
+  mise upgrade --pr --group hex
+)
+mv ../gitconfig ~/.gitconfig 2>/dev/null || true
+assert "state '.pulls[2] | .branch, .state'" "mise/upgrade-hex
+open"
+assert "git -C $REMOTE log -1 --format='%an <%ae>' mise/upgrade-hex" "Mise Bot <mise-bot@noreply.forgejo.example>"
+
+# When the base gets the update some other way, the pull request closes, and
+# that does not turn it down.
+echo newer >hex.lock
+git commit -qam "newer hex.lock"
+git push -q "$REMOTE" HEAD:main
+HEX=newer mise upgrade --pr --group hex
+assert "state '.pulls[2].state'" "closed"
+assert_contains "state '.notes[-1].body'" "is already the same on main"
+assert_not_contains "state '.pulls[2].body'" "<!-- mise updates:"
+git -C "$REMOTE" update-ref -d refs/heads/mise/upgrade-hex
+
+# With automerge, the server merges once the checks of mise's commit pass. That
+# needs a branch protection with checks: the server merges at once otherwise.
+sed -i 's/^hex = \["\*"\]/&\nautomerge = true/' mise.toml
+git commit -qam automerge
+git push -q "$REMOTE" HEAD:main
+assert_contains "HEX=four mise upgrade --pr --group hex 2>&1" "main has no branch protection with status checks"
+assert_not_contains "cat $API_LOG" "pulls/4/merge"
+touch "$API_LOG.checks"
+assert_contains "HEX=five MISE_LOG_LEVEL=info mise upgrade --pr --group hex 2>&1" "pull request #4 merges (rebase) once its required checks pass"
+assert "state '.pulls[3].scheduled'" "$(git -C "$REMOTE" rev-parse mise/upgrade-hex)"
+# It would survive a push, so a new commit gets one of its own.
+assert_contains "HEX=six MISE_LOG_LEVEL=info mise upgrade --pr --group hex 2>&1" "pull request #4 merges (rebase) once its required checks pass"
+assert "state '.pulls[3].scheduled'" "$(git -C "$REMOTE" rev-parse mise/upgrade-hex)"
+# Nor may it merge what someone pushes while mise turns it on.
+touch "$API_LOG.push-meanwhile"
+assert_contains "HEX=seven mise upgrade --pr --group hex 2>&1" "its branch changed meanwhile"
+assert "state '.pulls[3].scheduled'" "null"
+rm "$API_LOG.push-meanwhile"
+git -C "$REMOTE" update-ref refs/heads/mise/upgrade-hex mise/upgrade-hex^
+HEX=five mise upgrade --pr --group hex
+assert "state '.pulls[3].scheduled'" "$(git -C "$REMOTE" rev-parse mise/upgrade-hex)"
+# A fixup on top of mise's commit is for review: auto-merge goes off.
+git fetch -q "$REMOTE" mise/upgrade-hex
+git switch -q -c fixup FETCH_HEAD
+echo fix >fix.txt
+git add fix.txt
+git commit -qm "Relock" -m "Mise-Upgrade-Fixup: mise/upgrade-hex"
+git push -q "$REMOTE" HEAD:mise/upgrade-hex
+git switch -q main
+git branch -q -D fixup
+assert_contains "HEX=five MISE_LOG_LEVEL=info mise upgrade --pr --group hex 2>&1" "pull request #4 has fixup commits, so it is left for review"
+assert "state '.pulls[3].scheduled'" "null"
+assert "git -C $REMOTE show mise/upgrade-hex:fix.txt" "fix"
+
+# The dashboard is an issue, and one by someone who may not push is not it. It
+# links pull requests, and the job that failed.
+sed -i 's/^\[upgrade_prs.groups.tools\]/[upgrade_prs]\ndashboard = true\n\n&/; s/^run = .*hex.lock.$/run = "exit 1"/' mise.toml
+git commit -qam dashboard
+git push -q "$REMOTE" HEAD:main
+assert_fail "FORGEJO_ACTIONS=true GITHUB_SERVER_URL=$SERVER GITHUB_REPOSITORY=team/app GITHUB_RUN_NUMBER=77 mise upgrade --pr"
+assert "state '.issues | length'" "2"
+assert "state '.issues[0].body'" "<!-- mise dashboard for main -->
+not by mise"
+assert "row tools" "- Open: #1"
+assert "row hex" "- Open: #4
+- The last run failed. [Its log]($SERVER/team/app/actions/runs/77) says why."
+assert_fail "mise upgrade --pr --group hex"
+assert "row hex" "- Open: #4
+- The last run failed. The output of that run says why."
+assert "state '.issues | length'" "2"

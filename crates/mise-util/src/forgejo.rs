@@ -311,8 +311,76 @@ pub fn resolve_token(host: &str) -> Option<(String, TokenSource)> {
     resolve_token_inner(host, None)
 }
 
+/// The token to write to the Forgejo or Gitea server at `server` with. As
+/// [`resolve_token`], except that the environment variables, which name no
+/// host, count only for the server they are known to be for: the one
+/// [`env_server`] names, or codeberg.org when it names none. No token goes to
+/// a server where [`is_in_the_clear`].
+pub fn resolve_token_to_write(server: &url::Url) -> Option<(String, TokenSource)> {
+    let host = server.host_str()?;
+    if is_in_the_clear(server) {
+        return None;
+    }
+    resolve_token_from(host, Some(server), env_tokens_are_for(server))
+}
+
+/// Whether anyone on the way to `server` could read a token: it has plain http,
+/// is not on this computer, and the environment does not name it as such.
+pub fn is_in_the_clear(server: &url::Url) -> bool {
+    tokens::sent_in_the_clear(env_server().as_ref(), server)
+}
+
+/// Whether the token environment variables are for the server at `server`.
+pub fn env_tokens_are_for(server: &url::Url) -> bool {
+    tokens::env_tokens_are_for(env_server().as_ref(), "codeberg.org", server)
+}
+
+/// Whether this is a job of Forgejo or Gitea Actions.
+pub fn in_actions() -> bool {
+    ["FORGEJO_ACTIONS", "GITEA_ACTIONS"]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| value == "true"))
+}
+
+/// The server that runs this job of Forgejo or Gitea Actions.
+pub fn actions_server() -> Option<url::Url> {
+    if !in_actions() {
+        return None;
+    }
+    // Forgejo has other names for these variables too, but Gitea and older
+    // runners do not.
+    tokens::server_url(&std::env::var("GITHUB_SERVER_URL").ok()?)
+}
+
+/// The Forgejo or Gitea server the environment names: `FORGEJO_SERVER_URL`,
+/// which newer Forgejo runners set too, or the one that runs this job.
+pub fn env_server() -> Option<url::Url> {
+    match std::env::var("FORGEJO_SERVER_URL") {
+        Ok(server) if !server.is_empty() => tokens::server_url(&server),
+        _ => actions_server(),
+    }
+}
+
+/// Whether `host` is known to be a Forgejo or Gitea server: the environment
+/// names it, or mise or the fj CLI has a token for it.
+pub fn is_known_host(host: &str) -> bool {
+    env_server().is_some_and(|server| server.host_str() == Some(host))
+        || MISE_FORGEJO_TOKENS.contains_key(host)
+        || (Settings::get().forgejo.fj_cli_tokens && FJ_HOSTS.contains_key(host))
+}
+
 /// [`resolve_token`] for a request to `url`, when the caller has one.
 fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, TokenSource)> {
+    resolve_token_from(host, url, true)
+}
+
+/// [`resolve_token_inner`], reading the token environment variables only with
+/// `from_env`.
+fn resolve_token_from(
+    host: &str,
+    url: Option<&url::Url>,
+    from_env: bool,
+) -> Option<(String, TokenSource)> {
     // An origin that project config named in safe mode; see `untrusted_hosts`.
     let forge = crate::untrusted_hosts::Forge::Forgejo;
     if match url {
@@ -331,13 +399,16 @@ fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, To
     let is_codeberg = host == "codeberg.org";
 
     // 1. Enterprise token (non-codeberg.org only)
-    if !is_codeberg && let Some(token) = env::scoped_var("MISE_FORGEJO_ENTERPRISE_TOKEN") {
+    if from_env
+        && !is_codeberg
+        && let Some(token) = env::scoped_var("MISE_FORGEJO_ENTERPRISE_TOKEN")
+    {
         return Some((token, TokenSource::EnvVar("MISE_FORGEJO_ENTERPRISE_TOKEN")));
     }
 
     // 2. Standard env vars
     for var_name in &["MISE_FORGEJO_TOKEN", "FORGEJO_TOKEN"] {
-        if let Some(tok) = env::scoped_var(var_name) {
+        if from_env && let Some(tok) = env::scoped_var(var_name) {
             return Some((tok, TokenSource::EnvVar(var_name)));
         }
     }

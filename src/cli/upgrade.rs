@@ -246,7 +246,7 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     for_auto_update: bool,
 
-    /// Commit the upgrade to a branch and open a GitHub pull request or GitLab merge request for it
+    /// Commit the upgrade to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
     ///
     /// Upgrades as usual, then commits what changed in the project's config
     /// files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes
@@ -289,8 +289,8 @@ pub(crate) struct Upgrade {
     ///
     /// Needs a clean working tree and a GitHub token (see
     /// https://mise.jdx.dev/dev-tools/github-tokens.html), or for a project on
-    /// GitLab one of that server (see
-    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html#gitlab). Experimental.
+    /// GitLab, Forgejo or Gitea one of that server (see
+    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html). Experimental.
     #[usage(long, conflicts = ["dry_run_code", "global", "local", "inactive", "prune"])]
     pr: bool,
 

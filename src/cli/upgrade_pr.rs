@@ -33,6 +33,7 @@ mod api;
 mod closed;
 pub(super) mod dashboard;
 mod forge;
+mod forgejo;
 mod github;
 mod gitlab;
 pub(super) mod links;

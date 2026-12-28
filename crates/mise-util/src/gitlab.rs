@@ -503,31 +503,12 @@ pub fn resolve_token_to_write(server: &url::Url) -> Option<(String, TokenSource)
 /// Whether anyone on the way to `server` could read a token: it has plain http,
 /// is not on this computer, and the environment does not name it as such.
 pub fn is_in_the_clear(server: &url::Url) -> bool {
-    sent_in_the_clear(env_server().as_ref(), server)
-}
-
-fn sent_in_the_clear(named: Option<&url::Url>, server: &url::Url) -> bool {
-    let local = match server.host() {
-        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    server.scheme() != "https"
-        && !local
-        && named.is_none_or(|named| named.origin() != server.origin())
+    tokens::sent_in_the_clear(env_server().as_ref(), server)
 }
 
 /// Whether the token environment variables are for the GitLab server at `server`.
 pub fn env_tokens_are_for(server: &url::Url) -> bool {
-    tokens_are_for(env_server().as_ref(), server)
-}
-
-fn tokens_are_for(named: Option<&url::Url>, server: &url::Url) -> bool {
-    match named {
-        Some(named) => named.origin() == server.origin(),
-        None => server.origin().ascii_serialization() == "https://gitlab.com",
-    }
+    tokens::env_tokens_are_for(env_server().as_ref(), "gitlab.com", server)
 }
 
 /// The GitLab server the environment names: `GITLAB_HOST`, as the glab CLI
@@ -535,21 +516,10 @@ fn tokens_are_for(named: Option<&url::Url>, server: &url::Url) -> bool {
 pub fn env_server() -> Option<url::Url> {
     let var = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
     if let Some(host) = var("GITLAB_HOST") {
-        return server_url(&host);
+        return tokens::server_url(&host);
     }
     var("GITLAB_CI")?;
-    server_url(&var("CI_SERVER_URL")?)
-}
-
-/// `server`, a URL or a host with or without a port, which https is for.
-fn server_url(server: &str) -> Option<url::Url> {
-    let url = match server.contains("://") {
-        true => server.to_string(),
-        false => format!("https://{server}"),
-    };
-    url::Url::parse(&url)
-        .ok()
-        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+    tokens::server_url(&var("CI_SERVER_URL")?)
 }
 
 /// Whether `host` is known to be a GitLab server: the environment names it, or
@@ -782,54 +752,6 @@ fn find_expired_glab_tokens(contents: &str) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn env_tokens_go_only_to_the_server_they_are_for() {
-        let url = |url: &str| url::Url::parse(url).unwrap();
-        let named = |server: &str| server_url(server).unwrap();
-        for (env, server, expected) in [
-            (None, "https://gitlab.com", true),
-            (None, "http://gitlab.com", false),
-            (None, "https://gitlab.com:443", true),
-            (None, "https://gitlab.com:8443", false),
-            (None, "https://git.example.com", false),
-            (Some("git.example.com"), "https://git.example.com", true),
-            (Some("git.example.com"), "https://gitlab.com", false),
-            // Neither in the clear nor to another port of the host.
-            (Some("git.example.com"), "http://git.example.com", false),
-            (
-                Some("git.example.com"),
-                "https://git.example.com:8443",
-                false,
-            ),
-            (
-                Some("git.example.com:8443"),
-                "https://git.example.com:8443",
-                true,
-            ),
-            (Some("http://127.0.0.1:80"), "http://127.0.0.1", true),
-        ] {
-            let env = env.map(named);
-            assert_eq!(
-                tokens_are_for(env.as_ref(), &url(server)),
-                expected,
-                "{env:?} {server}"
-            );
-        }
-        assert!(server_url("ssh://git.example.com").is_none());
-        for (env, server, expected) in [
-            (None, "https://git.example.com", false),
-            (None, "http://git.example.com", true),
-            (Some("git.example.com"), "http://git.example.com", true),
-            (Some("http://git.example.com"), "http://git.example.com", false),
-            (None, "http://127.0.0.1:8080", false),
-            (None, "http://[::1]", false),
-            (None, "http://localhost:3000", false),
-        ] {
-            let env = env.map(named);
-            assert_eq!(sent_in_the_clear(env.as_ref(), &url(server)), expected, "{env:?} {server}");
-        }
-    }
 
     #[test]
     fn cache_key_separates_names_kebab_case_collapses() {

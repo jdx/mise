@@ -55,13 +55,13 @@ make it unreadable by older clients such as npm 6.
 - **`--age-exclude <NAME>`** — Exempt a crate, npm package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
-- **`--pr`** — Commit the update to a branch and open a GitHub pull request or GitLab merge request for it
+- **`--pr`** — Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
   Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the files docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see the token variables of GitHub or of the service the project is on. The checkout is left as it was.
 
   A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 
-  Needs a clean working tree and a GitHub or GitLab token, as `mise upgrade --pr` does. Experimental.
+  Needs a clean working tree and a token for the service the project is on, as `mise upgrade --pr` does. Experimental.
 - **`--pr-branch <BRANCH>`** — Branch to push the update to [default: mise/deps-&lt;provider>, or mise/deps without a provider]
 
   A custom provider whose name has a slash needs one.
