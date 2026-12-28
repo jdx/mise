@@ -181,7 +181,10 @@ impl Settings {
     /// The settings of the user and those of the Maven installation, or the ones
     /// `.mvn/maven.config` names instead.
     pub(super) fn read(root: &Path, tools: &Tools) -> Result<Self> {
-        let config = config(root, tools.var("MAVEN_ARGS"))?;
+        // The first one counts, but the last one for a property.
+        let args = tools.var(ARGS).unwrap_or_default();
+        let given = given(root, &args)?;
+        let config = format!("{args}\n{}", config(root)?);
         let user = match named(&config, ["-s", "--settings"]) {
             Some(path) => Some(root.join(path)),
             None => Some(crate::dirs::HOME.join(".m2/settings.xml")).filter(|p| p.is_file()),
@@ -200,7 +203,7 @@ impl Settings {
             texts.push((path, text));
         }
         let mut settings = Self {
-            given: defined(&config),
+            given,
             ..Self::default()
         };
         for (path, text) in texts {
@@ -260,22 +263,25 @@ fn installed(tools: &Tools) -> Option<PathBuf> {
 }
 
 /// The text of the maven.config for the project at `root`. Maven looks for its
-/// directory above a module too. What is in `MAVEN_ARGS` comes first, and counts over
-/// it.
-fn config(root: &Path, first: Option<String>) -> Result<String> {
-    let first = first.unwrap_or_default();
+/// directory above a module too.
+fn config(root: &Path) -> Result<String> {
     let mut above = root.ancestors();
     let top = above.find(|dir| dir.join(".mvn").is_dir());
     match std::fs::read_to_string(top.unwrap_or(root).join(".mvn/maven.config")) {
-        Ok(config) => Ok(format!("{first}\n{config}")),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(first),
+        Ok(config) => Ok(config),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(err) => Err(err).wrap_err("reading .mvn/maven.config"),
     }
 }
 
-/// The properties that a maven.config sets, over what the project says.
-pub(super) fn given(root: &Path) -> Result<BTreeMap<String, String>> {
-    Ok(defined(&config(root, std::env::var("MAVEN_ARGS").ok())?))
+/// The variable with arguments for Maven, which count over those of a maven.config.
+pub(super) const ARGS: &str = "MAVEN_ARGS";
+
+/// The properties that a maven.config and `args` set, over what the project says.
+pub(super) fn given(root: &Path, args: &str) -> Result<BTreeMap<String, String>> {
+    let mut given = defined(&config(root)?);
+    given.extend(defined(args));
+    Ok(given)
 }
 
 fn defined(config: &str) -> BTreeMap<String, String> {
@@ -290,8 +296,7 @@ fn defined(config: &str) -> BTreeMap<String, String> {
         if let Some(text) = text {
             // One without a value is `true`.
             let (name, value) = text.split_once('=').unwrap_or((text, "true"));
-            let known = given.entry(name.trim().to_string());
-            known.or_insert_with(|| value.trim().to_string());
+            given.insert(name.trim().to_string(), value.trim().to_string());
         }
     }
     given
@@ -472,6 +477,17 @@ mod tests {
         let given = defined("-Da=1 -D b=2\n--define=c=x y\n-Dd\n-T4");
         let given = given.iter().map(|(name, value)| format!("{name}={value}"));
         assert_eq!(given.collect::<Vec<_>>(), ["a=1", "b=2", "c=x y", "d=true"]);
+        // The last one counts, and those of the variable over the file.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".mvn")).unwrap();
+        std::fs::write(
+            dir.path().join(".mvn/maven.config"),
+            "-Da=1\n-Da=2\n-Db=1\n",
+        )
+        .unwrap();
+        let given = super::given(dir.path(), "-Db=2 -Db=3").unwrap();
+        let given = given.iter().map(|(name, value)| format!("{name}={value}"));
+        assert_eq!(given.collect::<Vec<_>>(), ["a=2", "b=3"]);
     }
 
     #[test]
