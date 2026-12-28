@@ -270,7 +270,7 @@ incompatible v1.0.0 $old
 incompatible v2.0.0+incompatible $old
 incompatible v2.0.1+incompatible $new
 incompatible v3.0.0+incompatible $old
-mkdir major && cp -r fixes/bin fixes/mise.toml major && cd major || exit 1
+mkdir major && cp -R fixes/bin fixes/mise.toml major && cd major || exit 1
 printf 'package app\n\nimport (\n\t_ "example.com/flawed"\n\t_ "example.com/major"\n)\n' >app.go
 go_mod example.com/flawed v1.0.0 example.com/major v1.0.0 >go.mod
 mise trust -q
