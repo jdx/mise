@@ -35,6 +35,14 @@ assert_fail_contains "MISE_OFFLINE=1 mise install nix:jq@99" "nix:jq@99 is not a
 unindexed="MISE_STATE_DIR=$PWD/no-index-state env -u MISE_NIX_INDEX MISE_OFFLINE=1 mise ls-remote nix:missing"
 assert_fail_contains "$unindexed" "nixpkgs has no package missing"
 assert_not_contains "$unindexed 2>&1 || true" "hosted Nix index"
+# nixpkgs has no release dates. One warning says so for all tools of a command.
+undated="nixpkgs has no release dates, so minimum_release_age cannot be checked for nix: tools"
+several="mise install nix:jq@latest nix:sample@latest"
+assert_fail "$several >undated.log 2>&1"
+assert "grep -c '$undated' undated.log" "1"
+assert_not_contains "cat undated.log" "has no release date,"
+assert_not_contains "MISE_MINIMUM_RELEASE_AGE_EXCLUDES='nix:*' $several 2>&1 || true" "release date"
+assert_not_contains "mise install nix:jq@1.8.2 2>&1 || true" "release date"
 if [[ $MISE_PLATFORM == linux-x64 ]]; then
   assert_contains "mise ls-remote nix:shfmt" "3.14.1"
 else

@@ -48,17 +48,27 @@ impl NixRoot {
                 let count = store
                     .preview(&client, now)
                     .wrap_err_with(|| format!("cannot verify Nix inventory at {path}"))?;
-                info!("{path} [dryrun] {count} unowned Nix objects before grace and batch limits");
+                info!(
+                    "{path} [dryrun] up to {count} unused Nix objects. A cleanup without --dry-run removes those that an earlier one saw unused at least 7 days before, up to {BATCH} per run"
+                );
             } else {
                 let count = store
                     .reclaim(&client, now)
                     .wrap_err_with(|| format!("cannot complete Nix cleanup at {path}"))?;
-                info!(
-                    "{path} removed {count} Nix objects (seven-day grace, up to {BATCH} per run)"
-                );
+                info!("{path} removed {}", removed(count));
             }
         }
         Ok(())
+    }
+}
+
+fn removed(count: usize) -> String {
+    if count >= BATCH {
+        format!("{count} Nix objects, the most for one run. Another run may remove more")
+    } else {
+        format!(
+            "{count} Nix objects. An unused one stays until 7 days after a cleanup first saw it unused"
+        )
     }
 }
 
@@ -298,11 +308,19 @@ fn check_volume(path: &Path, parent: &File) -> Result<()> {
         matches!(volume.filesystem_type(), EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC)
     };
     #[cfg(target_os = "macos")]
-    let supported = volume.filesystem_type_name() == "apfs"
-        && path.join("store").symlink_metadata()?.dev() == parent.metadata()?.dev();
+    let supported = volume.filesystem_type_name() == "apfs";
     ensure!(
         supported,
-        "Nix cleanup requires persistent inode numbers on ext4, XFS or APFS"
+        "mise can only clean up a Nix store on ext4, XFS or APFS. {} is on another file system, \
+         such as Btrfs, ZFS or the overlay of a container. Installed tools work there, but \
+         unused packages stay on disk",
+        path.display()
+    );
+    #[cfg(target_os = "macos")]
+    ensure!(
+        path.join("store").symlink_metadata()?.dev() == parent.metadata()?.dev(),
+        "mise can't clean up the Nix store in {}, as its store folder is on another volume",
+        path.display()
     );
     Ok(())
 }

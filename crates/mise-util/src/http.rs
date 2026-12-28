@@ -1455,6 +1455,32 @@ impl Client {
             .map_err(|err| eyre!("Could not initialize the HTTP client: {err}"))
     }
 
+    /// [`Client::reqwest`] without following redirects, for a request whose
+    /// body no other server may get: a 307 or 308 would send it on.
+    pub fn without_redirects(&self) -> Result<&reqwest::Client> {
+        self.manual_redirects(true)
+    }
+
+    fn manual_redirects(&self, decode: bool) -> Result<&reqwest::Client> {
+        let client = if decode {
+            &self.manual_redirects
+        } else {
+            &self.undecoded_manual_redirects
+        };
+        client
+            .get_or_init(|| {
+                mise_tls::build_client(|| {
+                    Self::_new_with(decode)
+                        .read_timeout(self.timeout)
+                        .connect_timeout(self.timeout)
+                        .redirect(reqwest::redirect::Policy::none())
+                })
+                .map_err(|err| format!("{err:#}"))
+            })
+            .as_ref()
+            .map_err(|err| eyre!("Could not initialize the HTTP client: {err}"))
+    }
+
     /// [`Client::reqwest`] with every `Content-Encoding` decoder off: a body
     /// is the bytes the server sent. For a request that asks for `identity`,
     /// and for a caller that bounds what a response decompresses to by what
@@ -1516,25 +1542,9 @@ impl Client {
                 .await
                 .map_err(Into::into);
         }
-        let manual_redirects = if decode {
-            &self.manual_redirects
-        } else {
-            &self.undecoded_manual_redirects
-        };
-        let client = manual_redirects
-            .get_or_init(|| {
-                mise_tls::build_client(|| {
-                    Self::_new_with(decode)
-                        .read_timeout(self.timeout)
-                        .connect_timeout(self.timeout)
-                        .redirect(reqwest::redirect::Policy::none())
-                })
-                .map_err(|err| format!("{err:#}"))
-            })
-            .as_ref()
-            .map_err(|err| {
-                SendError::Refused(format!("Could not initialize the HTTP client: {err}"))
-            })?;
+        let client = self
+            .manual_redirects(decode)
+            .map_err(|err| SendError::Refused(format!("{err:#}")))?;
         let mut method = method.clone();
         let mut url = url.clone();
         let mut headers = headers.clone();
@@ -2070,10 +2080,24 @@ impl Client {
     ) -> Result<()> {
         let url = url.into_url()?;
         let headers = host_auth_headers(&url)?;
+        self.download_file_with_headers_limited(url, path, &headers, max_bytes, pr)
+            .await
+    }
+
+    /// [`Client::download_file_limited`] with `headers` and no credentials that
+    /// [`host_auth_headers`] adds by host alone, for a URL a third party chose.
+    pub async fn download_file_with_headers_limited(
+        &self,
+        url: Url,
+        path: &Path,
+        headers: &HeaderMap,
+        max_bytes: u64,
+        pr: Option<&dyn SingleReport>,
+    ) -> Result<()> {
         self.download_file_with_pin_limited(
             url.clone(),
             path,
-            &headers,
+            headers,
             None,
             pr,
             DownloadOptions {

@@ -18,6 +18,7 @@ pub mod layout;
 pub mod manifest;
 pub mod packages;
 pub mod registry;
+pub mod tags;
 
 pub use layer::LayerOwner;
 pub use mise_config::oci::{OciConfig, OciCopy};
