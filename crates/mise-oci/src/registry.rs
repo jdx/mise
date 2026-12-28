@@ -270,7 +270,7 @@ fn header_str(resp: &reqwest::Response, name: &str) -> String {
 /// optimization so the first real request usually already carries a token;
 /// callers must still retry once when an operation returns `401`, feeding the
 /// operation's own challenge back into [`AuthSession::answer_challenge`].
-struct AuthSession {
+pub(crate) struct AuthSession {
     reference: Reference,
     credential: Option<Credential>,
     /// Full scope strings for token requests, e.g.
@@ -281,7 +281,7 @@ struct AuthSession {
 }
 
 impl AuthSession {
-    async fn new(reference: Reference, actions: &str) -> Result<Self> {
+    pub(crate) async fn new(reference: Reference, actions: &str) -> Result<Self> {
         let scope = format!("repository:{}:{actions}", reference.repository);
         Self::with_scopes(reference, vec![scope]).await
     }
@@ -350,6 +350,17 @@ impl AuthSession {
         let www_auth = header_str(resp, "www-authenticate");
         match parse_auth_challenge(&www_auth) {
             Some(AuthChallenge::Bearer { realm, service }) => {
+                // A login that reached the registry over TLS must not leave it in
+                // the clear because the registry named such a token service.
+                if self.credential.is_some()
+                    && self.reference.registry_url().starts_with("https:")
+                    && !realm.to_ascii_lowercase().starts_with("https:")
+                {
+                    bail!(
+                        "{} asks for its login to be sent to {realm}, which is not HTTPS",
+                        self.reference.registry
+                    );
+                }
                 let token = fetch_bearer_token(
                     &realm,
                     service.as_deref(),
@@ -377,7 +388,7 @@ impl AuthSession {
     /// called with the current `Authorization` header (if any) and must
     /// produce a complete request — it may be invoked twice, so it reopens
     /// any streamed body itself.
-    async fn send<F>(&mut self, build: F) -> Result<reqwest::Response>
+    pub(crate) async fn send<F>(&mut self, build: F) -> Result<reqwest::Response>
     where
         F: Fn(Option<&str>) -> Result<reqwest::RequestBuilder>,
     {
@@ -491,14 +502,18 @@ async fn fetch_bearer_token(
         if let Some(s) = service {
             form.push(("service", s));
         }
+        // The body has the login, which is only for this token service.
         let resp = HTTP
-            .reqwest()?
+            .without_redirects()?
             .post(realm)
             .form(&form)
             .send()
             .await
             .wrap_err_with(|| format!("fetching OAuth2 token from {realm}"))?
             .error_for_status()?;
+        if resp.status().is_redirection() {
+            bail!("{realm} redirects the request for a token, and mise does not send the login on");
+        }
         let resp: TokenResponse = buffer_body(resp).await?.json().await?;
         return Ok(resp.access_token.or(resp.token));
     }
@@ -3029,6 +3044,36 @@ mod tests {
         assert!(!shown.contains("sig-1234"), "{shown}");
         assert!(shown.contains("retry-after: 10s"), "{shown}");
         assert!(mise_util::http::is_transient(&err));
+    }
+
+    #[tokio::test]
+    async fn an_identity_token_does_not_follow_a_redirect() {
+        let mut service = mockito::Server::new_async().await;
+        let mut other = mockito::Server::new_async().await;
+        service
+            .mock("POST", "/token")
+            .with_status(307)
+            .with_header("location", &format!("{}/token", other.url()))
+            .create_async()
+            .await;
+        let elsewhere = other
+            .mock("POST", "/token")
+            .with_body(r#"{"access_token": "stolen"}"#)
+            .expect(0)
+            .create_async()
+            .await;
+        let login = Credential {
+            username: "<token>".to_string(),
+            secret: "identity".to_string(),
+        };
+
+        let realm = format!("{}/token", service.url());
+        let err = fetch_bearer_token(&realm, None, &[], Some(&login))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("redirects"), "{err:#}");
+        elsewhere.assert_async().await;
     }
 
     #[tokio::test]
