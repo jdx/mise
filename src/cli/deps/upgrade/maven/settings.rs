@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use eyre::{Result, WrapErr, bail};
 use roxmltree::Node;
 
 use super::super::tools::Tools;
@@ -227,25 +227,37 @@ impl Settings {
     }
 }
 
-/// Where Maven's folder on this machine can be.
-pub(super) fn local(tools: &Tools) -> Vec<PathBuf> {
+/// Where Maven's folder on this machine can be. An error when the settings may
+/// name one that mise cannot make out.
+pub(super) fn local(tools: &Tools) -> Result<Vec<PathBuf>> {
     let home = &*crate::dirs::HOME;
     let mut found = vec![home.join(".m2/repository")];
-    let user = home.join(".m2/settings.xml");
-    for path in [Some(user), installed(tools)].into_iter().flatten() {
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let text = xml::decoded(bytes).0;
-        let Ok(doc) = xml::parse(&text) else { continue };
-        let named = xml::children(doc.root_element(), "localRepository");
-        let named = named.filter_map(|node| node.text());
-        found.extend(named.filter_map(|text| {
-            let text = text.trim().replace("${user.home}", &home.to_string_lossy());
-            expand(&text, &|name| tools.var(name)).map(PathBuf::from)
-        }));
+    let user = Some(home.join(".m2/settings.xml")).filter(|path| path.is_file());
+    for path in [user, installed(tools)].into_iter().flatten() {
+        let what = || format!("reading {}", path.display());
+        let (text, _) = xml::decoded(std::fs::read(&path).wrap_err_with(what)?);
+        let named = local_in(&text, home, &|name| tools.var(name));
+        found.extend(named.wrap_err_with(what)?);
     }
-    found
+    Ok(found)
+}
+
+/// The folders that `text`, a settings file, names.
+fn local_in(text: &str, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<PathBuf>> {
+    let doc = xml::parse(text)?;
+    let mut found = vec![];
+    for node in xml::children(doc.root_element(), "localRepository") {
+        let text = xml::inner(node);
+        let text = text.trim().replace("${user.home}", &home.to_string_lossy());
+        if text.is_empty() {
+            continue;
+        }
+        let Some(path) = expand(&text, env) else {
+            bail!("mise cannot work out its localRepository, {text}");
+        };
+        found.push(PathBuf::from(path));
+    }
+    Ok(found)
 }
 
 /// The settings that came with the Maven the project would run.
@@ -391,6 +403,22 @@ mod tests {
   </profiles>
   <activeProfiles><activeProfile>on</activeProfile></activeProfiles>
 </settings>"#;
+
+    #[test]
+    fn a_local_repository_that_is_not_clear_is_an_error() {
+        let home = Path::new("/home/me");
+        let env = |name: &str| (name == "M2").then(|| "/m2".to_string());
+        let read = |text: &str| local_in(&format!("<settings>{text}</settings>"), home, &env);
+        let named = |text: &str| read(&format!("<localRepository>{text}</localRepository>"));
+        assert!(read("").unwrap().is_empty());
+        assert!(named(" ").unwrap().is_empty());
+        let known = named("<!-- a -->${user.home}/a").unwrap();
+        assert_eq!(known, [PathBuf::from("/home/me/a")]);
+        assert_eq!(named("${env.M2}/a").unwrap(), [PathBuf::from("/m2/a")]);
+        assert!(named("${env.OTHER}/a").is_err());
+        assert!(named("${other}/a").is_err());
+        assert!(read("<localRepository>").is_err());
+    }
 
     /// `text`, with the profiles it turns on and `more`.
     fn read(text: &str, env: &dyn Fn(&str) -> Option<String>, more: &[String]) -> Settings {

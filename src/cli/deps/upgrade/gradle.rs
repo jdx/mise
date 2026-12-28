@@ -451,6 +451,8 @@ struct Repos {
     plugins: Vec<Source>,
     /// Where Maven's folder on this machine can be, when the project uses it.
     local: Vec<PathBuf>,
+    /// Why mise cannot tell where that is.
+    unclear: Option<String>,
 }
 
 /// The value of the property `name`, which Gradle looks for in the environment,
@@ -539,6 +541,7 @@ impl Repos {
             libraries: vec![],
             plugins: vec![],
             local: vec![],
+            unclear: None,
         };
         for declared in declared {
             let url = |default: &str| match &declared.url {
@@ -550,8 +553,13 @@ impl Repos {
                 "google" => Repo::new("google", &url(GOOGLE)),
                 "gradlePluginPortal" => Repo::new("gradlePluginPortal", &url(PLUGINS)),
                 "mavenLocal" if declared.url.is_none() => {
-                    repos.local = super::maven::local(tools);
                     let named = value("systemProp.maven.repo.local").map(PathBuf::from);
+                    // The property counts over the settings.
+                    match (super::maven::local(tools), &named) {
+                        (Ok(local), _) => repos.local = local,
+                        (Err(_), Some(_)) => {}
+                        (Err(err), None) => repos.unclear = Some(format!("{err:#}")),
+                    }
                     repos.local.extend(named);
                     continue;
                 }
@@ -609,6 +617,10 @@ impl Repos {
 
     /// The repositories that can have `name`, or None to leave it alone.
     fn of(&self, name: &Name, package: &Package) -> Option<Vec<Repo>> {
+        if let Some(why) = &self.unclear {
+            warn_once!("keeping {name}: mise cannot tell where mavenLocal() is: {why}");
+            return None;
+        }
         let built = Path::new(&package.dir()).join("maven-metadata-local.xml");
         if self.local.iter().any(|local| local.join(&built).exists()) {
             warn_once!("keeping {name}: it was built on this machine, for mavenLocal()");
@@ -1025,6 +1037,7 @@ dependencies { implementation("a:y:$a-jre") }"#;
             ),
             plugins: vec![],
             local: vec![],
+            unclear: None,
         };
         let ids = |name: &str| {
             let (repos, _) = repos.find(name).unwrap();
@@ -1112,6 +1125,7 @@ dependencies { implementation("a:y:$a-jre") }"#;
             libraries: vec![],
             plugins: vec![],
             local: vec![],
+            unclear: None,
         };
         // To Maven, a release is the same as one without a word, and sp is newer.
         assert!(repos.follows("1.0-ga", "1.0"));

@@ -102,7 +102,7 @@ fn read_pom(
 }
 
 /// Where Maven's folder on this machine can be.
-pub(super) fn local(tools: &Tools) -> Vec<PathBuf> {
+pub(super) fn local(tools: &Tools) -> Result<Vec<PathBuf>> {
     settings::local(tools)
 }
 

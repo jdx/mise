@@ -26,6 +26,14 @@ pub(super) fn read(source: &str) -> Option<Wrapper> {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^https\\?://(?:services|downloads)\.gradle\.org/distributions/gradle-([0-9][0-9a-zA-Z.-]*)-(bin|all)\.zip$").unwrap()
     });
+    // A line that goes on in the next one can hide a name or part of a value.
+    let is_comment = |line: &str| line.trim_start().starts_with(['#', '!']);
+    if source
+        .lines()
+        .any(|line| line.ends_with('\\') && !is_comment(line))
+    {
+        return None;
+    }
     let properties = script::properties(source);
     // A name can be written with escapes, and then be any of these.
     if properties
@@ -131,6 +139,9 @@ mod tests {
         assert_eq!(&spaced[wrapper.span.clone()], "8.10.2");
         assert_eq!(wrapper.checksum.unwrap().value, "abc");
         assert!(read(&source.replace("Sha256Sum", "Sha256Su\\u006d")).is_none());
+        assert!(read(&source.replace("Sha256Sum", "Sha256Su\\\nm")).is_none());
+        assert!(read(&source.replace("=abc", "=ab\\\r\n  c")).is_none());
+        assert!(read(&format!("# a \\\n{source}")).is_some());
         let other = source.replace("services.gradle.org", "corp.example");
         assert!(read(&other).is_none());
         let nightly = source.replace("distributions/", "distributions-snapshots/");
