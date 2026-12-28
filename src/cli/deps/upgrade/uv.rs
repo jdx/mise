@@ -1335,7 +1335,7 @@ sibling = { path = "../sibling" }
                 .as_str(),
             Some(">=3.13")
         );
-        assert!(groups.contains_key("mise-member-of-1-group-dev"));
+        assert!(groups.get("mise-member-of-1-group-dev").is_some());
         // No index is asked for the member, whatever requires it.
         let overrides = copy["tool"]["uv"]["override-dependencies"].as_array();
         let stub = stand_in(&std::env::temp_dir(), "api").unwrap();
