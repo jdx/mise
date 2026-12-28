@@ -357,7 +357,8 @@ impl Gems<'_> {
 
     /// Whether `name` moved to a fix, with no version left that has an advisory, and
     /// nothing moved that is neither a fix nor old enough. A gem can be locked at
-    /// another version for another platform.
+    /// another version for another platform. That can be a fix too, though it has an
+    /// advisory that nothing fixes.
     async fn is_taken(&mut self, name: &str, before: &str, after: &str) -> Result<bool> {
         if let Err(err) = self.lock.limits.check(self.copy, before, after) {
             debug!("{err:#}");
@@ -390,7 +391,9 @@ impl Gems<'_> {
                 }
             }
         }
-        Ok(taken && !self.lock.is_affected(&public, name))
+        let mut others = public;
+        others.retain(|(gem, version, _)| !self.lock.is_fix(gem, version));
+        Ok(taken && !self.lock.is_affected(&others, name))
     }
 
     async fn published(&mut self, name: &str, version: &str) -> Result<Timestamp> {
@@ -811,6 +814,19 @@ mod tests {
         let one = contents(["1.0.0", "2.0.1-java"]);
         assert!(!gems.is_taken("a", &before, &one).await.unwrap());
         let both = contents(["1.0.1", "2.0.1-java"]);
+        assert!(gems.is_taken("a", &before, &both).await.unwrap());
+        // The fix for the first is locked already, with another advisory.
+        let mut fixes = Fixes::clone(&lock.fixes);
+        fixes.affected.insert(("a".into(), "1.0.1".into()));
+        lock.fixes = fixes.into();
+        let mut gems = Gems {
+            lock: &lock,
+            cmd: &lock.command,
+            copy: &lock.lockfile,
+            cutoff: lock.cutoff.unwrap(),
+            dates: Default::default(),
+        };
+        let before = contents(["1.0.1", "2.0.0-java"]);
         assert!(gems.is_taken("a", &before, &both).await.unwrap());
     }
 
