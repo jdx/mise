@@ -1173,8 +1173,10 @@ mod tests {
     fn a_branch_has_no_date() {
         let locked = |version: &str| -> Locked {
             let time = "2020-01-01T00:00:00+00:00";
-            serde_json::from_value(json!({"name": "a/b", "version": version, "time": time}))
-                .unwrap()
+            serde_json::from_value(
+                serde_json::json!({"name": "a/b", "version": version, "time": time}),
+            )
+            .unwrap()
         };
         for branch in ["dev-main", "1.x-dev", "dev-Main#abc"] {
             assert_eq!(locked(branch).date(), None, "{branch}");
