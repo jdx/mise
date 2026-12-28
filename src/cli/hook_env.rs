@@ -256,7 +256,11 @@ impl HookEnv {
         .await?;
         let flake_notices = match flake.watch.as_mut() {
             Some(watch) => watch.show(&flake.notices, PREV_SESSION.flake.as_ref()),
-            None => flake.notices.iter().map(String::as_str).collect(),
+            None => flake
+                .notices
+                .iter()
+                .map(|notice| notice.text.as_str())
+                .collect(),
         };
         session.flake = flake.watch;
         session.flake_moved = in_original_path(flake_paths);

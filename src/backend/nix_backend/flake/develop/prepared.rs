@@ -16,7 +16,7 @@ use super::super::{authorize, ensure_enabled, parse_reference, separate};
 use super::slots;
 use crate::config::Config;
 use crate::file::display_path;
-use crate::flake::{Activation, Selection, Watch};
+use crate::flake::{Activation, Notice, Selection, Watch};
 use crate::toolset::{FlakeEnv, FlakePosition};
 use eyre::Result;
 use serde::{Deserialize, Serialize};
@@ -119,7 +119,7 @@ pub(super) fn position(dir: &Path, selection: &Selection) -> FlakePosition {
     ])
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Prepared {
     format: u32,
     /// Another mise can evaluate the same source to another shell.
@@ -141,6 +141,9 @@ pub(super) struct Prepared {
     /// used only where the user sees them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) separate: Vec<String>,
+    /// Random, for [Self::mark]. A project cannot know it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    secret: String,
 }
 
 /// What a shell was evaluated from.
@@ -154,14 +157,14 @@ pub(super) struct Source<'a> {
 }
 
 /// A path that evaluation read.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Read {
     path: String,
     state: State,
     stamp: Option<Stamp>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum State {
     Missing,
     Dir,
@@ -178,7 +181,7 @@ enum State {
 }
 
 /// Tells an untouched file without reading it.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stamp {
     len: u64,
     ino: u64,
@@ -358,6 +361,11 @@ impl Prepared {
             reads,
             // Nor does the record follow the indexes of submodules.
             more: source.reads.more || !source.project.gitlinks.is_empty(),
+            secret: if separate.is_empty() {
+                String::new()
+            } else {
+                new_secret()
+            },
             separate,
         }
     }
@@ -370,12 +378,6 @@ impl Prepared {
     pub(super) fn save(&self, path: &Path, shell: &Shell) -> Result<()> {
         let dir = path.parent().unwrap();
         super::super::runtime::private_dir(dir)?;
-        // Created readable by the user alone: variables may be private.
-        let temp = tempfile::NamedTempFile::new_in(dir)?;
-        let mut writer = io::BufWriter::new(temp.as_file());
-        serde_json::to_writer(&mut writer, self)?;
-        writer.flush()?;
-        drop(writer);
         let _lock = lock(dir)?;
         let last = Self::load(path);
         if let Some(last) = &last
@@ -386,6 +388,19 @@ impl Prepared {
             debug!("keeping the newer record of {shell}");
             return Ok(());
         }
+        let mut record = self.clone();
+        // A terminal that has said it about this shell need not repeat it.
+        if let Some(last) = &last
+            && self.is_same_shell(last)
+        {
+            record.secret.clone_from(&last.secret);
+        }
+        // Created readable by the user alone: variables may be private.
+        let temp = tempfile::NamedTempFile::new_in(dir)?;
+        let mut writer = io::BufWriter::new(temp.as_file());
+        serde_json::to_writer(&mut writer, &record)?;
+        writer.flush()?;
+        drop(writer);
         // Open terminals use the last inputs until their next prompt. Before the
         // new record: from then on, nothing else keeps their slot.
         if let Some(last) = last.filter(|last| last.slot != self.slot || last.drv != self.drv)
@@ -447,6 +462,57 @@ impl Prepared {
         self.index.is_some() && self.index == project::index_digest(&shell.root, paths)
     }
 
+    /// Whether `last` is the same shell, from the same lock.
+    fn is_same_shell(&self, last: &Self) -> bool {
+        self.root == last.root
+            && self.drv == last.drv
+            && self.separate == last.separate
+            && match (self.lock_file(), last.lock_file()) {
+                (Some(new), Some(old)) => new.state != State::Unknown && new.state == old.state,
+                _ => false,
+            }
+    }
+
+    fn lock_file(&self) -> Option<&Read> {
+        let path = self.dir.strip_prefix(&self.root).ok()?.join("flake.lock");
+        self.reads.iter().find(|read| Path::new(&read.path) == path)
+    }
+
+    /// What the user should know when a command or the prompt uses `shell` as
+    /// recorded.
+    pub(super) fn notices(&self, shell: &Shell) -> Vec<Notice> {
+        let session = rustix::process::getsid(None).ok();
+        self.changed()
+            .map(|changed| out_of_date(shell, changed))
+            .into_iter()
+            .chain(left_out(&self.attribute, &self.variables))
+            .map(Notice::from)
+            .chain(self.separate.iter().map(|warning| {
+                // Without a terminal to name, no mark is like another one.
+                let mark = session.map_or_else(new_secret, |id| {
+                    self.mark(warning, id.as_raw_nonzero().get())
+                });
+                Notice::marked(warning.clone(), mark)
+            }))
+            .collect()
+    }
+
+    /// Tells the session of an activated terminal that `warning` was shown. It
+    /// is for this shell and this lock in the terminal of the Unix session
+    /// `session`: another terminal can inherit the variable that has the mark,
+    /// and a project can set that variable.
+    fn mark(&self, warning: &str, session: i32) -> String {
+        let is_current = self
+            .lock_file()
+            .is_some_and(|lock| lock.is_current(&self.root));
+        let mut sha = Sha256::new();
+        sha.update(self.secret.as_bytes());
+        sha.update(session.to_le_bytes());
+        sha.update([u8::from(is_current)]);
+        sha.update(warning.as_bytes());
+        hex::encode(&sha.finalize()[..16])
+    }
+
     pub(super) fn slot(&self) -> usize {
         self.slot
     }
@@ -460,6 +526,10 @@ impl Prepared {
             position,
         }
     }
+}
+
+fn new_secret() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
 }
 
 fn format_with(separate: &[String]) -> u32 {
@@ -586,7 +656,7 @@ pub(crate) fn activate(config: &Config, selection: &Selection, can_warn: bool) -
             let dir = Path::new(path.strip_prefix("path:").unwrap_or(path));
             Activation {
                 env: None,
-                notices: vec![format!("flake shell {}: {err:#}", selection.reference)],
+                notices: vec![format!("flake shell {}: {err:#}", selection.reference).into()],
                 watch: Some(Watch::new(None, vec![dir.join("flake.nix")])),
             }
         }
@@ -605,24 +675,18 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     let Some(prepared) = prepared else {
         return Ok(Activation {
             env: None,
-            notices: vec![not_prepared(&shell)],
+            notices: vec![not_prepared(&shell).into()],
             watch,
         });
     };
     if !prepared.separate.is_empty() && !can_warn {
         return Ok(Activation {
             env: None,
-            notices: vec![not_shown(&shell)],
+            notices: vec![not_shown(&shell).into()],
             watch,
         });
     }
-    let notices = prepared
-        .changed()
-        .map(|changed| out_of_date(&shell, changed))
-        .into_iter()
-        .chain(left_out(&prepared.attribute, &prepared.variables))
-        .chain(prepared.separate.iter().cloned())
-        .collect();
+    let notices = prepared.notices(&shell);
     let position = shell.position(selection);
     Ok(Activation {
         env: Some(Arc::new(prepared.env(position))),
@@ -934,6 +998,49 @@ mod tests {
         assert_eq!(written(&["pin"], 1), (true, None));
         assert_eq!(written(&[], 2), (false, None));
         assert_eq!((format_with(&[]), format_with(&["pin".into()])), (1, 2));
+    }
+
+    /// What the prompt showed is known by its mark. See [Prepared::mark].
+    #[test]
+    fn a_separate_input_is_new_to_another_terminal_shell_and_lock() {
+        let (_tmp, root) = root();
+        let dir = root.join("p");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(root.join("runtime")).unwrap();
+        write(&dir.join("flake.nix"), "{ }");
+        let lock = |text: &str| write(&dir.join("flake.lock"), text);
+        lock("{ }");
+        let shell = shell(&dir, true, "");
+        let path = shell.record(&root);
+        // As `mise install` leaves it.
+        let install = |drv: &str| {
+            let mut record = prepared(&dir, reads(&[], &[]));
+            record.separate = vec!["pin".into()];
+            record.format = format_with(&record.separate);
+            record.secret = new_secret();
+            record.drv = drv.into();
+            record.save(&path, &shell).unwrap();
+            Prepared::load(&path).unwrap()
+        };
+        let first = install("a.drv");
+        let mark = first.mark("pin", 1);
+        assert_eq!(first.mark("pin", 1), mark);
+        assert_ne!(first.mark("pin", 2), mark);
+        assert_ne!(first.mark("other", 1), mark);
+        // Prepared again from the same lock, as a command can do each time.
+        assert_eq!(install("a.drv").mark("pin", 1), mark);
+
+        lock("{ \"nodes\": { } }");
+        assert_ne!(first.mark("pin", 1), mark);
+        let changed = install("a.drv").mark("pin", 1);
+        assert_ne!(changed, mark);
+        assert_ne!(install("b.drv").mark("pin", 1), changed);
+        // Without the secret, a project could work it out.
+        let mut guess = first.clone();
+        lock("{ }");
+        assert_eq!(first.mark("pin", 1), mark);
+        guess.secret.clear();
+        assert_ne!(guess.mark("pin", 1), mark);
     }
 
     #[test]

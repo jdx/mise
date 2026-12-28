@@ -353,15 +353,19 @@ these limits in mind when locking with mise:
 A dependency can say in its `flake.nix` that an input of its own dependency
 follows another one, for example `inputs.overlay.inputs.nixpkgs.follows =
 "nixpkgs"`. After an override with Nix or `jdix`, `flake.lock` can pin a separate
-nixpkgs there instead. Like Nix, mise uses the pin. Each command that evaluates
-the flake or uses its shell warns once:
+nixpkgs there instead. Like Nix, mise uses the pin and warns:
 
 ```text
 mise WARN  input 'dep/overlay/nixpkgs' of '~/src/app' is locked to 'github:NixOS/nixpkgs/<rev>', but the flake.nix of 'dep' has it follow 'dep/nixpkgs'. Run `mise nix update dep --flake /home/me/src/app` to update 'dep' and lock its inputs as declared
 ```
 
 The `overlay` in this example may then use another nixpkgs than the author of
-`dep` intended. Without the warning, mise does not use the pin: with `--quiet` or
+`dep` intended. Every command that evaluates the flake or uses its shell warns
+once. In a terminal with `mise activate`, the prompt warns when it loads a
+[`[flake]`](#project-flake) shell, and commands that reuse this shell don't
+repeat it. A new terminal, another shell, or a changed `flake.lock` warns again.
+
+Without the warning, mise does not use the pin: with `--quiet` or
 `log_level = "error"`, commands refuse the lock and
 [`mise activate`](#project-flake) leaves the shell out. If your own `flake.nix`
 has the `follows`, a lock that differs from it is always an error.

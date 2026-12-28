@@ -143,13 +143,37 @@ fn reference(root: &Path, shell: &FlakeShell) -> Option<String> {
     })
 }
 
+/// What the user should know about a shell: a sentence, which an activated
+/// terminal says once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    /// Tells the terminal's session that it was shown.
+    mark: String,
+}
+
+impl From<String> for Notice {
+    fn from(text: String) -> Self {
+        let mark = crate::hash::hash_to_str(&text);
+        Self { text, mark }
+    }
+}
+
+impl Notice {
+    /// A notice that is new wherever `mark` is.
+    #[cfg_attr(not(nix_store), allow(dead_code))]
+    pub(crate) fn marked(text: String, mark: String) -> Self {
+        Self { text, mark }
+    }
+}
+
 /// What `mise activate` found out about the selected shell.
 #[derive(Debug, Default)]
 pub struct Activation {
     /// The shell's environment, if it was prepared.
     pub env: Option<Arc<FlakeEnv>>,
-    /// What the user should know, each a sentence.
-    pub notices: Vec<String>,
+    /// What the user should know.
+    pub notices: Vec<Notice>,
     pub watch: Option<Watch>,
 }
 
@@ -196,13 +220,13 @@ impl Watch {
     }
 
     /// Record `notices` as seen. Returns those that `previous` had not seen.
-    pub fn show<'a>(&mut self, notices: &'a [String], previous: Option<&Self>) -> Vec<&'a str> {
-        self.notices = notices.iter().map(crate::hash::hash_to_str).collect();
+    pub fn show<'a>(&mut self, notices: &'a [Notice], previous: Option<&Self>) -> Vec<&'a str> {
+        self.notices = notices.iter().map(|notice| notice.mark.clone()).collect();
         notices
             .iter()
             .zip(&self.notices)
             .filter(|(_, seen)| previous.is_none_or(|previous| !previous.notices.contains(seen)))
-            .map(|(notice, _)| notice.as_str())
+            .map(|(notice, _)| notice.text.as_str())
             .collect()
     }
 }
@@ -223,10 +247,10 @@ pub fn activation(config: &Config, can_warn: bool) -> Activation {
     let _ = can_warn;
     #[cfg(not(nix_store))]
     Activation {
-        notices: vec![format!(
+        notices: vec![Notice::from(format!(
             "{FLAKE_ENV}={} needs mise's Nix backend, on Linux or macOS",
             selection.reference
-        )],
+        ))],
         ..Default::default()
     }
 }
@@ -234,11 +258,11 @@ pub fn activation(config: &Config, can_warn: bool) -> Activation {
 /// Whether the activated shell that started this process already printed
 /// `notice`, so a command in it need not repeat it.
 #[cfg(nix_store)]
-pub(crate) fn already_shown(notice: &String) -> bool {
+pub(crate) fn already_shown(notice: &Notice) -> bool {
     crate::hook_env::PREV_SESSION
         .flake
         .as_ref()
-        .is_some_and(|watch| watch.notices.contains(&crate::hash::hash_to_str(notice)))
+        .is_some_and(|watch| watch.notices.contains(&notice.mark))
 }
 
 #[cfg(nix_store)]
@@ -305,13 +329,7 @@ pub async fn selected_layer(
             Err(err) => return Err(err).wrap_err_with(|| unusable(selection)),
         };
         let (layer, notices) = match last {
-            Ok(last) if last.exact || !may_prepare => {
-                // Not once for a terminal, as the notices: every command says it.
-                for warning in &last.separate {
-                    warn_once!("{warning}");
-                }
-                (Some(last.layer), last.notices)
-            }
+            Ok(last) if last.exact || !may_prepare => (Some(last.layer), last.notices),
             _ if may_prepare => {
                 return prepare_and_record(config, selection, false)
                     .await
@@ -319,10 +337,10 @@ pub async fn selected_layer(
                     .wrap_err_with(|| unusable(selection));
             }
             Ok(_) => unreachable!("one of the two applies"),
-            Err(missing) => (None, vec![missing]),
+            Err(missing) => (None, vec![missing.into()]),
         };
         for notice in notices.iter().filter(|notice| !already_shown(notice)) {
-            warn!("{notice}");
+            warn_once!("{}", notice.text);
         }
         Ok(layer)
     }
@@ -487,14 +505,19 @@ mod tests {
 
     #[test]
     fn a_notice_shows_once_until_it_is_resolved() {
-        let stale = ["out of date".to_string()];
-        let both = [stale[0].clone(), "sets PAGER".to_string()];
+        let stale = [Notice::from("out of date".to_string())];
+        let both = [stale[0].clone(), "sets PAGER".to_string().into()];
         let watch = || Watch::new(None, vec![]);
         let (mut first, mut second, mut third) = (watch(), watch(), watch());
         assert_eq!(first.show(&stale, None), ["out of date"]);
         assert_eq!(second.show(&both, Some(&first)), ["sets PAGER"]);
         assert!(third.show(&[], Some(&second)).is_empty());
         assert_eq!(first.show(&stale, Some(&third)), ["out of date"]);
+        // The same text about something else.
+        let marked = |mark: &str| [Notice::marked("a pin".into(), mark.into())];
+        assert_eq!(second.show(&marked("a"), Some(&first)), ["a pin"]);
+        assert!(third.show(&marked("a"), Some(&second)).is_empty());
+        assert_eq!(first.show(&marked("b"), Some(&third)), ["a pin"]);
     }
 
     #[test]

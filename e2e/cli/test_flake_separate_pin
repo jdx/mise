@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # A flake.lock can pin an input that the flake.nix of a dependency has follow
-# another one. mise uses the pin where it can warn about it, once per command,
+# another one. mise uses the pin where it can warn about it, once per command here,
 # and refuses such a lock where the warning would be hidden. test_flake_activate
 # has the prompt, and test_flake_activate_slow a real shell.
 
