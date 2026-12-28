@@ -1,12 +1,28 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { miseEnv } from "./environment.js";
+import { miseEnv, newNotices } from "./environment.js";
 
 export default {
   id: "mise",
   async setup(ctx) {
-    await ctx.shell.hook("create.before", async ({ cwd, env }) => {
-      Object.assign(env, await miseEnv(cwd, { ...process.env, ...env }));
+    const unseen = newNotices();
+    // The shell hook does not say which tool call it is for, but both hooks get
+    // the command.
+    const pending = new Map();
+    await ctx.shell.hook("create.before", async ({ command, cwd, env }) => {
+      const project = await miseEnv(cwd, { ...process.env, ...env });
+      Object.assign(env, project.env);
+      pending.set(command, { cwd, notice: project.notice });
+      // A shell that no tool call started is never taken out again.
+      if (pending.size > 100) pending.delete(pending.keys().next().value);
+    });
+    await ctx.tool?.hook?.("execute.after", (call) => {
+      const shell = pending.get(call.input?.command);
+      if (!shell || call.status !== "completed") return;
+      pending.delete(call.input.command);
+      const key = JSON.stringify([call.sessionID, shell.cwd]);
+      const notice = unseen(key, shell.notice);
+      if (notice) call.result = withNotice(call.result, notice);
     });
 
     const path = fileURLToPath(
@@ -21,3 +37,18 @@ export default {
     });
   },
 };
+
+// The model reads `content`, or `output` where a tool has no content.
+function withNotice(result, notice) {
+  const { content, output } = result;
+  if (typeof content === "string") {
+    return { ...result, content: notice + content };
+  }
+  if (Array.isArray(content)) {
+    return { ...result, content: [{ type: "text", text: notice }, ...content] };
+  }
+  if (content === undefined && typeof output === "string") {
+    return { ...result, output: notice + output };
+  }
+  return result;
+}
