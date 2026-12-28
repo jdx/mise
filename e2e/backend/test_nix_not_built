@@ -29,6 +29,9 @@ in {
   julia_112 = mk "julia" "1.12.5";
   julia_111 = mk "julia" "1.11.9";
   julia_110 = throw "julia_110 is end of life";
+  python3 = mk "python" "3.13.1";
+  python312 = mk "python" "3.12.9";
+  python310 = mk "python" "3.10.16";
   odin = mk "odin" "2.0.0";
   odin_1 = mk "synth" "1.0.0";
 }"""
@@ -91,6 +94,14 @@ assert_fail_contains "mise install nix:julia" "$message Use nix:julia_111, which
 # A page with another content is no build.
 echo "<html>Log in to this network</html>" >"proxy/files/$older"
 assert_fail_contains "mise install nix:julia" "$message Use another backend for it"
+# The name without a version comes up first here, and has a newer release than the one wanted.
+newer=$(narinfo python3)
+echo "StorePath: /nix/store/${newer%.narinfo}-python-3.13.1" >"proxy/files/$newer"
+none_older="nix:python312@3.12.9 for $MISE_PLATFORM, and mise does not build it. Use"
+assert_fail_contains "mise install nix:python312" "$none_older another backend for it"
+older=$(narinfo python310)
+echo "StorePath: /nix/store/${older%.narinfo}-python-3.10.16" >"proxy/files/$older"
+assert_fail_contains "mise install nix:python312" "$none_older nix:python310, which provides 3.10.16, or another backend for it"
 # Nor is another program with a similar name.
 odin=$(narinfo odin_1)
 echo "StorePath: /nix/store/${odin%.narinfo}-synth-1.0.0" >"proxy/files/$odin"
@@ -111,9 +122,20 @@ for status in 401 403 410 500 503; do
   refuses nix:julia "$status"
 done
 echo 404 >proxy/status
-printf 'StorePath: /nix/store/%s-julia-1.13.0\n' "${wanted%.narinfo}" >"proxy/files/$wanted"
-refuses nix:julia "nix:julia"
+hash=$(printf '1%.0s' {1..52})
+cat >"proxy/files/$wanted" <<EOF
+StorePath: /nix/store/${wanted%.narinfo}-julia-1.13.0
+URL: nar/$hash.nar
+Compression: none
+FileHash: sha256:$hash
+FileSize: 120
+NarHash: sha256:$hash
+NarSize: 120
+References: 
+Sig: cache.nixos.org-1:$(printf 'A%.0s' {1..86})==
+EOF
+refuses nix:julia "no valid trusted signature"
 rm "proxy/files/$wanted"
-HTTPS_PROXY=http://127.0.0.1:1 refuses nix:julia "nix:julia"
+HTTPS_PROXY=http://127.0.0.1:1 refuses nix:julia "tcp connect error"
 MISE_EXTRA_CA_CERTS='' refuses nix:julia "certificate"
 MISE_OFFLINE=1 refuses nix:julia "offline"

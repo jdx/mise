@@ -257,7 +257,8 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     };
     let install =
         gc::install(&registry, &client, path, indexed, &mut infos, fetch).map_err(|err| {
-            if missed.load(Ordering::Relaxed) && is_cache(&cache) {
+            // Only the catalog of native pins explains this. An indexed package keeps its error.
+            if matches!(pin, Pin::Native(_)) && missed.load(Ordering::Relaxed) && is_cache(&cache) {
                 return err.wrap_err(NotBuilt(path.clone()));
             }
             err

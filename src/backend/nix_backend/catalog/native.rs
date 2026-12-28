@@ -341,6 +341,19 @@ fn older_names(attr: &str, version: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `found` is surely an older version than `selected`: the first of their numbers that
+/// differs is smaller. An unversioned name can have a newer release, as python3 for python312.
+/// No other text has an order, so this says no there.
+fn is_older(found: &str, selected: &str) -> bool {
+    let number = |part: &str| part.parse::<u64>().ok();
+    found
+        .split('.')
+        .zip(selected.split('.'))
+        .map_while(|(found, selected)| Some((number(found)?, number(selected)?)))
+        .find(|(found, selected)| found != selected)
+        .is_some_and(|(found, selected)| found < selected)
+}
+
 /// Whether two packages have the same program in different versions. A name with a number
 /// says nothing: odin is a compiler and odin2 a synthesizer.
 fn same_program(a: &Tool, b: &Tool) -> bool {
@@ -533,7 +546,7 @@ async fn older_build(tool: Arc<Tool>, platform: &'static str) -> Result<Option<(
                 .filter_map(|attr| select(source, &attr))
                 .find(|found| {
                     let record = found.output().record();
-                    record.version != selected.version
+                    is_older(&record.version, &selected.version)
                         && same_program(&tool, found)
                         && install::has_build(&cache, &record.store_path)
                 })
@@ -671,6 +684,28 @@ mod tests {
         assert_eq!(older_names("sample", "24.15.0").len(), 15);
         for version in ["", "unstable", "2026-12", "0", "1"] {
             assert_eq!(older_names("sample", version), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn only_a_smaller_number_makes_a_version_older() {
+        for (found, selected) in [
+            ("1.12.5", "1.13.0"),
+            ("1.9", "1.10"),
+            ("3.12.9", "3.12.10"),
+            ("1.12.5", "1.13.0-rc1"),
+            ("2025.12", "2026.1"),
+        ] {
+            assert!(is_older(found, selected), "{found} {selected}");
+            assert!(!is_older(selected, found), "{selected} {found}");
+        }
+        for (a, b) in [
+            ("1.2", "1.2"),
+            ("1.2", "1.2.3"),
+            ("1.2-a", "1.2-b"),
+            ("a", "1"),
+        ] {
+            assert!(!is_older(a, b) && !is_older(b, a), "{a} {b}");
         }
     }
 
