@@ -207,14 +207,43 @@ fn model(h: &History) -> Model {
     }
 }
 
+/// Whether `t` is `owner`'s cleanup or something that cleanup depends on.
+fn is_cleanup_of(h: &History, t: usize, owner: usize) -> bool {
+    h.tasks[owner]
+        .depends_post
+        .iter()
+        .any(|&p| p == t || depends_closure(h, p).contains(&t))
+}
+
+/// Whether, in a stopping run, a run of `t` that is not cleanup may have passed
+/// before the event at `at`.
+///
+/// The stop kills only a run that is not cleanup, so a start with no end is that
+/// run, and it did not pass. A task runs at most once as cleanup, after all its
+/// owners, so when an owner started, one of the logged runs is that cleanup.
+fn may_have_passed_before(
+    h: &History,
+    starts: &[Vec<usize>],
+    ends: &[Vec<usize>],
+    t: usize,
+    at: usize,
+) -> bool {
+    let owed_as_cleanup = dependencies_pass(h, t)
+        && (0..h.tasks.len()).any(|o| !starts[o].is_empty() && is_cleanup_of(h, t, o));
+    !h.tasks[t].fail
+        && starts[t].len() == ends[t].len()
+        && ends[t].len() > usize::from(owed_as_cleanup)
+        && ends[t].iter().any(|&e| e < at)
+}
+
 /// Whether the stop may have killed a run of `owner` that mise had started but
 /// whose shell had not logged its start yet, seen from the event at `at`.
 ///
 /// Such a run was ready before mise noticed the first failure: all it depends on
-/// or waits for had ended, and none of that had failed, or the stop would have
-/// come first. It ran beside the task that failed, so there were two jobs. And it
-/// was not cleanup, which the stop leaves running. A task reached only through
-/// `depends` runs once, so that run is also its only one.
+/// or waits for had passed, or the stop would have come first. It ran beside the
+/// task that failed, so there were two jobs. And it was not cleanup, which the
+/// stop leaves running. An owner that did log a start is judged by the log: its
+/// cleanup waits for every run of it.
 fn may_have_started_unlogged(
     h: &History,
     m: &Model,
@@ -226,13 +255,13 @@ fn may_have_started_unlogged(
     let spec = &h.tasks[owner];
     let waited_for = spec.wait_for.iter().filter(|&&w| m.reached[w]);
     m.reached_directly[owner]
-        && (m.reached_as_cleanup[owner] || starts[owner].is_empty())
+        && starts[owner].is_empty()
         && h.jobs > 1
         && spec
             .depends
             .iter()
             .chain(waited_for)
-            .all(|&d| !h.tasks[d].fail && ends[d].iter().any(|&e| e < at))
+            .all(|&d| may_have_passed_before(h, starts, ends, d, at))
 }
 
 // ---------------------------------------------------------------------------
@@ -356,10 +385,7 @@ fn check(h: &History, obs: &Observation) -> Result<(), Violation> {
         for &s in &starts[t] {
             let stopped = stopping && first_failure_end.is_some_and(|f| f < s);
             let owned = (0..n).any(|owner| {
-                h.tasks[owner]
-                    .depends_post
-                    .iter()
-                    .any(|&p| p == t || depends_closure(h, p).contains(&t))
+                is_cleanup_of(h, t, owner)
                     && (starts[owner].iter().any(|&o| {
                         o < s
                             && match ends[owner].iter().find(|&&e| e > o) {
@@ -1251,6 +1277,44 @@ fn calibration_accepts_an_unlogged_owner_only_when_the_stop_can_have_killed_it()
         false,
     );
     assert_eq!(rejected_by(&after_failure, "St0 Et0 St2 Et2", false), LAW4);
+
+    // t1 is named, and is also t3's cleanup. The log shows that run of t1, and
+    // its cleanup t2 started before it ended.
+    let both_ways = graph(
+        &[
+            (true, 0, NONE, NONE, NONE),
+            (false, 0, NONE, &[2], NONE),
+            (false, 0, NONE, NONE, NONE),
+            (false, 0, NONE, &[1], NONE),
+        ],
+        &[0, 1, 3],
+        false,
+    );
+    accepts(&both_ways, "St0 St3 Et3 Et0 St1 Et1 St2 Et2");
+    assert_eq!(
+        rejected_by(&both_ways, "St0 Et0 St1 St2 Et1 St2 Et2", false),
+        LAW4
+    );
+
+    // t2 depends on t0, which is also the cleanup of t1; t3 is t2's cleanup.
+    let dependency_is_cleanup = graph(
+        &[
+            (false, 0, NONE, NONE, NONE),
+            (true, 0, NONE, &[0], NONE),
+            (false, 0, &[0], &[3], NONE),
+            (false, 0, NONE, NONE, NONE),
+        ],
+        &[1, 2],
+        false,
+    );
+    accepts(&dependency_is_cleanup, "St0 St1 Et0 Et1 St3 Et3 St0 Et0");
+    // t0 passed after t1 ended, but before mise noticed.
+    accepts(&dependency_is_cleanup, "St0 St1 Et1 Et0 St3 Et3 St0 Et0");
+    // The only end of t0 is that of t1's cleanup: the stop killed the run t2
+    // needs, after or before it logged its start.
+    for killed in ["St0 St1 Et1 St0 Et0 St3 Et3", "St1 Et1 St0 Et0 St3 Et3"] {
+        assert_eq!(rejected_by(&dependency_is_cleanup, killed, false), LAW4);
+    }
 
     // t1 is t0's cleanup, which the stop does not kill, so it logs its start.
     let chain = failing_owner_with_a_cleanup_chain();
