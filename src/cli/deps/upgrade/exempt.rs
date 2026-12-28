@@ -272,13 +272,14 @@ impl ProjectLock {
             {
                 continue;
             }
-            let before = std::fs::read_to_string(copy)?;
+            let mut before = std::fs::read_to_string(copy)?;
             let current = all_packages(copy, &before)?
                 .into_iter()
                 .filter(|(gem, _)| gem == name)
                 .filter_map(|(_, version)| self.release(&version))
                 .min();
             let mut left = None;
+            let mut vulnerable = vec![];
             for fix in fixes
                 .iter()
                 .filter(|fix| current.as_ref().is_some_and(|at| *fix > at))
@@ -286,7 +287,15 @@ impl ProjectLock {
                 let reason = match gems.take(name, fix, &before, &execute).await {
                     Ok(Taken::Yes) => {
                         left = None;
+                        vulnerable.clear();
                         break;
+                    }
+                    // Another fix can be for the others.
+                    Ok(Taken::Partly(others)) => {
+                        left = None;
+                        vulnerable = others;
+                        before = std::fs::read_to_string(copy)?;
+                        continue;
                     }
                     // Its age did not hold it back, so nothing here can move it.
                     Ok(Taken::IsOld) => continue,
@@ -296,7 +305,12 @@ impl ProjectLock {
                 crate::file::write(copy, &before)?;
                 left = Some((fix, reason));
             }
-            if let Some((fix, reason)) = left {
+            if !vulnerable.is_empty() {
+                warn!(
+                    "{name} moved to a release that fixes an advisory, but {} stays locked for another platform and has one",
+                    vulnerable.join(", ")
+                );
+            } else if let Some((fix, reason)) = left {
                 warn!(
                     "{name} {fix} fixes an advisory, but is not taken before the release age: {reason}"
                 );
@@ -307,8 +321,11 @@ impl ProjectLock {
 }
 
 /// Whether Bundler took a fix.
+#[derive(Debug, PartialEq, Eq)]
 enum Taken {
     Yes,
+    /// It did, but these versions for other platforms still have an advisory.
+    Partly(Vec<String>),
     No,
     /// It has reached the release age, so an ordinary update could take it.
     IsOld,
@@ -341,6 +358,7 @@ impl Gems<'_> {
         let days = Timestamp::now().duration_since(published).as_hours() / 24;
         // The first keeps to the locked version's own line where it can. Several
         // lines often get a fix on the same day.
+        let mut partly: Option<(String, Vec<String>)> = None;
         for level in ["--patch", "--minor", "--major"] {
             crate::file::write(self.copy, before)?;
             if let Err(err) = execute(&gem_update(self.cmd, name, level, days)) {
@@ -348,22 +366,43 @@ impl Gems<'_> {
                 continue;
             }
             let after = std::fs::read_to_string(self.copy)?;
-            if self.is_taken(name, before, &after).await? {
+            let Some(left) = self.left(name, before, &after).await? else {
+                continue;
+            };
+            if left.is_empty() {
                 return Ok(Taken::Yes);
             }
+            if partly.as_ref().is_none_or(|(_, l)| left.len() < l.len()) {
+                partly = Some((after, left));
+            }
         }
-        Ok(Taken::No)
+        let Some((after, left)) = partly else {
+            return Ok(Taken::No);
+        };
+        crate::file::write(self.copy, after)?;
+        Ok(Taken::Partly(left))
     }
 
-    /// Whether `name` moved to a fix, with no version left that has an advisory, and
-    /// nothing moved that is neither a fix nor old enough. A gem can be locked at
-    /// another version for another platform. That can be a fix too, though it has an
-    /// advisory that nothing fixes.
-    async fn is_taken(&mut self, name: &str, before: &str, after: &str) -> Result<bool> {
+    /// The versions of `name` in `public` that have an advisory. A fix does not count,
+    /// though it can have one that nothing fixes.
+    fn vulnerable(&self, public: &[(String, String, Source)], name: &str) -> Vec<String> {
+        let is_vulnerable = |package: &&(String, String, Source)| {
+            !self.lock.is_fix(&package.0, &package.1)
+                && self.lock.is_affected(std::slice::from_ref(*package), name)
+        };
+        let vulnerable = public.iter().filter(is_vulnerable);
+        vulnerable.map(|(_, version, _)| version.clone()).collect()
+    }
+
+    /// The versions of `name` that still have an advisory `after` it moved to a fix.
+    /// None when it did not, or something moved that is neither a fix nor old enough.
+    /// A gem can be locked at another version for another platform.
+    async fn left(&mut self, name: &str, before: &str, after: &str) -> Result<Option<Vec<String>>> {
         if let Err(err) = self.lock.limits.check(self.copy, before, after) {
             debug!("{err:#}");
-            return Ok(false);
+            return Ok(None);
         }
+        let had = self.vulnerable(&public_packages(self.copy, before)?, name);
         let before = all_packages(self.copy, before)?;
         let public = public_packages(self.copy, after)?;
         let after = all_packages(self.copy, after)?;
@@ -375,7 +414,7 @@ impl Gems<'_> {
                 .iter()
                 .any(|(n, v, source)| (n, v) == (gem, version) && *source == Source::RubyGems);
             if !is_public {
-                return Ok(false);
+                return Ok(None);
             }
             if self.lock.is_fix(gem, version) {
                 taken |= gem == name;
@@ -384,16 +423,15 @@ impl Gems<'_> {
             let version = version.split('-').next().unwrap_or_default();
             match self.published(gem, version).await {
                 Ok(published) if published <= self.cutoff => {}
-                Ok(_) => return Ok(false),
+                Ok(_) => return Ok(None),
                 Err(err) => {
                     debug!("{err:#}");
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
-        let mut others = public;
-        others.retain(|(gem, version, _)| !self.lock.is_fix(gem, version));
-        Ok(taken && !self.lock.is_affected(&others, name))
+        let left = self.vulnerable(&public, name);
+        Ok((taken && left.len() < had.len()).then_some(left))
     }
 
     async fn published(&mut self, name: &str, version: &str) -> Result<Timestamp> {
@@ -784,7 +822,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_gem_is_not_fixed_while_a_vulnerable_version_stays() {
+    async fn a_gem_moves_to_the_fixes_bundler_can_take() {
         let dir = tempfile::tempdir().unwrap();
         let mut lock = lock(dir.path(), &[]);
         lock.provider = "bundler";
@@ -796,37 +834,51 @@ mod tests {
             releases.insert(Release::parse("RubyGems", fix).unwrap());
         }
         lock.fixes = fixes.into();
-        let contents = |versions: [&str; 2]| {
-            let specs = versions
-                .map(|version| format!("    a ({version})\n"))
-                .concat();
-            format!("GEM\n  remote: https://rubygems.org/\n  specs:\n{specs}")
+        let contents = |[ruby, java]: [&str; 2]| {
+            format!(
+                "GEM\n  remote: https://rubygems.org/\n  specs:\n    a ({ruby})\n    a ({java}-java)\n"
+            )
         };
-        let before = contents(["1.0.0", "2.0.0-java"]);
-        let mut gems = Gems {
-            lock: &lock,
-            cmd: &lock.command,
-            copy: &lock.lockfile,
-            cutoff: lock.cutoff.unwrap(),
-            dates: Default::default(),
+        // What Bundler leaves with --patch, and with the other levels.
+        let take = async |lock: &ProjectLock, before, patch, other| {
+            let published = "2026-01-12T00:00:00Z".parse().unwrap();
+            let dates = BTreeMap::from([("1.0.1".to_string(), published)]);
+            let mut gems = Gems {
+                lock,
+                cmd: &lock.command,
+                copy: &lock.lockfile,
+                cutoff: lock.cutoff.unwrap(),
+                dates: BTreeMap::from([("a".to_string(), dates)]),
+            };
+            let fix = Release::parse("RubyGems", "1.0.1").unwrap();
+            let execute = |cmd: &DepsCommand| {
+                let is_patch = cmd.args.iter().any(|arg| arg == "--patch");
+                let after = contents(if is_patch { patch } else { other });
+                Ok(std::fs::write(&lock.lockfile, after)?)
+            };
+            let taken = gems.take("a", &fix, &contents(before), execute).await;
+            (
+                taken.unwrap(),
+                std::fs::read_to_string(&lock.lockfile).unwrap(),
+            )
         };
-        let one = contents(["1.0.0", "2.0.1-java"]);
-        assert!(!gems.is_taken("a", &before, &one).await.unwrap());
-        let both = contents(["1.0.1", "2.0.1-java"]);
-        assert!(gems.is_taken("a", &before, &both).await.unwrap());
-        // The fix for the first is locked already, with another advisory.
+        let before = ["1.0.0", "2.0.0"];
+        let (one, both) = (["1.0.1", "2.0.0"], ["1.0.1", "2.0.1"]);
+        // A level that fixes both platforms goes before one that fixes one.
+        let taken = take(&lock, before, one, both).await;
+        assert_eq!(taken, (Taken::Yes, contents(both)));
+        // Better one than none.
+        let taken = take(&lock, before, one, before).await;
+        assert_eq!(
+            taken,
+            (Taken::Partly(vec!["2.0.0-java".into()]), contents(one))
+        );
+        assert_eq!(take(&lock, before, before, before).await.0, Taken::No);
+        // One that is locked already can have an advisory that nothing fixes.
         let mut fixes = Fixes::clone(&lock.fixes);
         fixes.affected.insert(("a".into(), "1.0.1".into()));
         lock.fixes = fixes.into();
-        let mut gems = Gems {
-            lock: &lock,
-            cmd: &lock.command,
-            copy: &lock.lockfile,
-            cutoff: lock.cutoff.unwrap(),
-            dates: Default::default(),
-        };
-        let before = contents(["1.0.1", "2.0.0-java"]);
-        assert!(gems.is_taken("a", &before, &both).await.unwrap());
+        assert_eq!(take(&lock, one, both, both).await.0, Taken::Yes);
     }
 
     #[test]
