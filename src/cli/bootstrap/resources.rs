@@ -2,6 +2,7 @@
 //! `ssh`, `services`, `firewall`, `compose`, and `secrets`.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use eyre::{Result, bail};
 
@@ -203,8 +204,34 @@ pub(super) struct BootstrapSsh {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub(super) enum BootstrapSshCommands {
+    Agent(BootstrapSshAgent),
     Apply(BootstrapSshApply),
     Status(BootstrapSshStatus),
+}
+
+/// Serve this machine's TPM keys to ssh
+///
+/// ssh can only use a key that a TPM holds through an agent. This one serves
+/// every key in your `~/.ssh` that `[bootstrap.ssh.hardware_keys]` created on
+/// Linux, until you stop it. Point ssh at its socket with
+/// `identity_agent = "~/.ssh/tpm-agent.sock"` in `[bootstrap.ssh.config]`.
+///
+/// It reads the keys anew for each request, so a key that is added later needs
+/// no restart. It holds no secrets and refuses to add or remove keys.
+///
+/// On macOS ssh reaches the Secure Enclave without an agent.
+#[derive(Debug, usage_rs::Args)]
+#[usage(
+    verbatim_doc_comment,
+    example(
+        "mise bootstrap ssh agent",
+        help = "Listen on ~/.ssh/tpm-agent.sock until stopped"
+    )
+)]
+pub(super) struct BootstrapSshAgent {
+    /// The socket to listen on, ~/.ssh/tpm-agent.sock by default
+    #[usage(long, value_name = "PATH", value_hint = usage_rs::ValueHint::FilePath)]
+    socket: Option<PathBuf>,
 }
 
 /// Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys
@@ -565,9 +592,18 @@ struct BootstrapSecretsStatus {
 impl BootstrapSsh {
     pub(super) async fn run(self) -> Result<()> {
         match self.command {
+            BootstrapSshCommands::Agent(command) => command.run().await,
             BootstrapSshCommands::Apply(command) => command.run().await,
             BootstrapSshCommands::Status(command) => command.run().await,
         }
+    }
+}
+
+impl BootstrapSshAgent {
+    async fn run(self) -> Result<()> {
+        // it only ever waits for connections, each on its own thread
+        tokio::task::spawn_blocking(move || system::ssh::hardware_keys::serve_agent(self.socket))
+            .await?
     }
 }
 

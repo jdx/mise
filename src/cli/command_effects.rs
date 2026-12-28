@@ -88,6 +88,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap services remove", Destructive),
     ("bootstrap services status", Read),
     ("bootstrap ssh", Read),
+    // Listens on a socket in ~/.ssh and signs with the keys there.
+    ("bootstrap ssh agent", Write),
     ("bootstrap ssh apply", Destructive),
     ("bootstrap ssh status", Read),
     // Hidden compatibility spellings of the nested macos/linux subcommands.

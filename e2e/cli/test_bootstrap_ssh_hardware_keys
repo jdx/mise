@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
 # [bootstrap.ssh.hardware_keys] creates a key in the TPM (Linux) or the Secure
-# Enclave (macOS). Neither is here, so on Linux a stand-in ssh-tpm-keygen
-# writes files shaped like the real ones; see docs/bootstrap/ssh.md for what
-# the real tools do. On macOS only the parts that create nothing run.
+# Enclave (macOS). Neither is here, so this starts from a file shaped like a
+# real TPM key, with nothing sealed in it. The unit tests of mise-system create
+# and sign with a stand-in TPM. On macOS only the parts that create nothing run.
 
 ME="$(id -un)"
 name=id_hardware
@@ -39,39 +39,6 @@ fi
 
 # --- create -----------------------------------------------------------------
 
-mkdir -p "$HOME/bin"
-export PATH="$HOME/bin:$PATH"
-cat <<EOF >"$HOME/bin/ssh-tpm-keygen"
-#!/usr/bin/env bash
-# the public key in the clear, in the TPM key file, and a sealed private half
-echo "\$*" >>"$HOME/keygen.log"
-env >"$HOME/keygen.env"
-if [[ "\$1" == --print-pubkey ]]; then
-  echo "$PUB"
-  exit
-fi
-while [[ \$# -gt 0 ]]; do
-  case "\$1" in
-  -f) file="\$2" ;;
-  -C) comment="\$2" ;;
-  esac
-  shift
-done
-umask 077
-{
-  echo "-----BEGIN TSS2 PRIVATE KEY-----"
-  # a whole key file, which mise checks, with nothing real sealed in it
-  {
-    printf '\x30\x5c\x06\x06\x67\x81\x05\x0a\x01\x03\x02\x04\x40\x00\x00\x01\x04\x42\x00\x40'
-    cut -d' ' -f2 <<<"$PUB" | base64 -d | tail -c 64
-    printf '\x04\x08\x00\x06sealed'
-  } | base64
-  echo "-----END TSS2 PRIVATE KEY-----"
-} >"\$file.tpm"
-echo "$PUB \$comment" >"\$file.pub"
-EOF
-chmod +x "$HOME/bin/ssh-tpm-keygen"
-
 cat <<EOF >mise.toml
 [bootstrap.ssh.hardware_keys.$ME]
 EOF
@@ -83,17 +50,42 @@ assert_fail "mise bootstrap ssh status --missing"
 assert_contains "mise bootstrap ssh apply --dry-run" "would create a hardware-held SSH key for $ME, $key.pub"
 assert_not_contains "mise bootstrap ssh apply --dry-run 2>&1" "already converged"
 assert_fail "test -e '$HOME/.ssh'"
-assert_fail "test -e '$HOME/keygen.log'"
 
-# a software TPM named in the environment does not reach the tool
-assert_contains "SSH_TPM_AGENT_SWTPM=1 mise bootstrap ssh apply --yes" "$PUB $ME@"
-assert_not_contains "cat '$HOME/keygen.env'" "SWTPM"
+# never a key on disk instead, and nothing left behind
+if [[ ! -e /dev/tpmrm0 ]]; then
+  assert_contains "mise bootstrap ssh status" "absent; this machine has no TPM 2.0"
+  assert_fail_contains "mise bootstrap ssh apply --yes" "mise does not fall back to a key on disk"
+  assert "ls -A '$HOME/.ssh'" ""
+  assert_fail_contains "mise bootstrap ssh agent" "this machine has no TPM 2.0"
+fi
+
+# --- a lost public half is written again, from the same key -----------------
+
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+(
+  umask 077
+  echo "-----BEGIN TSS2 PRIVATE KEY-----"
+  {
+    # the kind of key, no password, the parent, and the public half
+    printf '\x30\x77\x06\x06\x67\x81\x05\x0a\x01\x03\xa0\x03\x01\x01\xff\x02\x04\x40\x00\x00\x01'
+    printf '\x04\x58\x00\x56\x00\x23\x00\x0b\x00\x04\x04\x72\x00\x00\x00\x10\x00\x10\x00\x03\x00\x10'
+    point="$(cut -d' ' -f2 <<<"$PUB" | base64 -d | tail -c 64 | base64 -w0)"
+    printf '\x00\x20'
+    base64 -d <<<"$point" | head -c 32
+    printf '\x00\x20'
+    base64 -d <<<"$point" | tail -c 32
+    # what the TPM would have encrypted
+    printf '\x04\x08\x00\x06sealed'
+  } | base64
+  echo "-----END TSS2 PRIVATE KEY-----"
+) >"$key.tpm"
+assert_contains "mise bootstrap ssh apply --dry-run" "would restore $key.pub"
+assert_contains "mise bootstrap ssh apply --yes" "$PUB $ME@"
 assert_contains "cat '$key.pub'" "$PUB $ME@"
-assert "head -1 '$key.tpm'" "-----BEGIN TSS2 PRIVATE KEY-----"
-assert "stat -c %a '$HOME/.ssh' '$key.tpm' '$key.pub'" "700
-600
+assert "stat -c %a '$HOME/.ssh' '$key.pub'" "700
 644"
-# nothing is left of the directory the key was made in
+# nothing is left of the directory the file was made in
 assert "ls -A '$HOME/.ssh'" "$name.pub
 $name.tpm"
 
@@ -105,15 +97,6 @@ assert_contains "mise bootstrap ssh status" "SHA256:"
 assert_contains "mise bootstrap ssh apply --yes 2>&1" "ssh: already converged"
 assert_succeed "mise bootstrap --only ssh --yes"
 assert "cat '$key.tpm' '$key.pub'" "$before"
-assert "wc -l <'$HOME/keygen.log' | tr -d ' '" "1"
-
-# --- a lost public half is written again, from the same key -----------------
-
-rm "$key.pub"
-assert_contains "mise bootstrap ssh apply --dry-run" "would restore $key.pub"
-assert_succeed "mise bootstrap ssh apply --yes"
-assert_contains "cat '$key.pub'" "$PUB $ME@"
-assert_contains "tail -1 '$HOME/keygen.log'" "--print-pubkey"
 
 # --- what is in the way stays there -----------------------------------------
 
@@ -127,13 +110,6 @@ rm "$key"
 echo "not a TPM key" >"$key.tpm"
 assert_fail_contains "mise bootstrap ssh apply --yes" "is not a TPM key"
 assert "cat '$key.tpm'" "not a TPM key"
-
-# --- a tool that fails leaves nothing behind --------------------------------
-
-rm -rf "$HOME/.ssh"
-printf '#!/usr/bin/env bash\necho "tpm: broken" >&2\nexit 1\n' >"$HOME/bin/ssh-tpm-keygen"
-assert_fail "mise bootstrap ssh apply --yes"
-assert "ls -A '$HOME/.ssh'" ""
 
 # --authorized-keys leaves keys alone
 assert_contains "mise bootstrap ssh apply --authorized-keys --yes 2>&1" "no [bootstrap.ssh] entries configured"

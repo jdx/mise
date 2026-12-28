@@ -26,7 +26,7 @@ use crate::resources::{ResourceAction, ResourceId, ResourceOrigin, ResourcePlan}
 
 #[cfg(any(target_os = "macos", test))]
 mod secure_enclave;
-#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod tpm;
 
 #[cfg(target_os = "macos")]
@@ -200,7 +200,9 @@ impl HardwareKeyRequest {
 const AFTER_CREATE: Option<&str> = if cfg!(target_os = "macos") {
     None
 } else {
-    Some("ssh-tpm-agent loads keys when it starts; restart it if it is already running")
+    Some(
+        "ssh reaches this key through `mise bootstrap ssh agent`, which finds a new key by itself; https://mise.jdx.dev/bootstrap/ssh.html#tpm-agent shows how to keep it running",
+    )
 };
 
 /// Whether an apply creates or restores a key.
@@ -287,6 +289,19 @@ fn parse_public_file(text: &str) -> Option<AuthorizedKey> {
         .filter(|key| key.options.is_none())
 }
 
+/// Run the SSH agent for your own hardware keys until it is stopped.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn serve_agent(socket: Option<PathBuf>) -> Result<()> {
+    tpm::agent::serve(&mise_util::dirs::HOME.join(".ssh"), socket)
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+pub fn serve_agent(_socket: Option<PathBuf>) -> Result<()> {
+    bail!(
+        "`mise bootstrap ssh agent` serves keys that a TPM holds, which mise only uses on Linux; on a Mac, set security_key_provider and ssh needs no agent"
+    )
+}
+
 // --- running as the account -------------------------------------------------
 
 #[cfg(not(unix))]
@@ -308,14 +323,18 @@ pub use account::run_privileged_plan_from_stdin;
 mod account {
     use std::io::{Read, Write};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    #[cfg(target_os = "macos")]
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Output, Stdio};
+    #[cfg(target_os = "macos")]
+    use std::process::Output;
+    use std::process::{Command, Stdio};
 
     use nix::unistd::geteuid;
 
     use super::*;
 
     /// The search path for another account, whose own is not known.
+    #[cfg(target_os = "macos")]
     const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
     /// The arguments that make mise the helper.
@@ -339,9 +358,9 @@ mod account {
         /// Set once the helper has entered the account's login session.
         #[serde(default)]
         in_session: bool,
-        /// The `PATH` to find tools in; unset for another account, which gets
-        /// the system's.
-        search_path: Option<String>,
+        /// Your own `PATH`, or the system's for another account.
+        #[cfg(target_os = "macos")]
+        search_path: String,
     }
 
     /// The helper's answer. A failure is part of it, so that it reaches the user
@@ -355,6 +374,8 @@ mod account {
     pub(super) struct Account {
         pub(super) name: String,
         pub(super) home: PathBuf,
+        /// The `PATH` to find Apple's tools in.
+        #[cfg(target_os = "macos")]
         pub(super) search_path: String,
     }
 
@@ -364,13 +385,16 @@ mod account {
                 bail!("user '{}' does not exist", self.user);
             };
             let own = user.uid == geteuid();
+            #[cfg(target_os = "macos")]
+            let search_path = own
+                .then(|| std::env::var("PATH").ok())
+                .flatten()
+                .unwrap_or_else(|| DEFAULT_PATH.to_string());
             let account = Account {
                 name: user.name,
                 home: self.home.clone(),
-                search_path: own
-                    .then(|| std::env::var("PATH").ok())
-                    .flatten()
-                    .unwrap_or_else(|| DEFAULT_PATH.to_string()),
+                #[cfg(target_os = "macos")]
+                search_path: search_path.clone(),
             };
             hardware::check_account(user.uid)?;
             let elevate = if own {
@@ -387,7 +411,8 @@ mod account {
                 name: self.name.clone(),
                 home: self.home.clone(),
                 in_session: false,
-                search_path: own.then(|| account.search_path.clone()),
+                #[cfg(target_os = "macos")]
+                search_path,
             };
             let executable = std::env::current_exe()?.to_string_lossy().to_string();
             let output = crate::sudo::run_with_input_output(
@@ -461,10 +486,8 @@ mod account {
         Account {
             name: user.name,
             home: plan.home.clone(),
-            search_path: plan
-                .search_path
-                .clone()
-                .unwrap_or_else(|| DEFAULT_PATH.to_string()),
+            #[cfg(target_os = "macos")]
+            search_path: plan.search_path.clone(),
         }
         .run(&plan.name, plan.mode)
     }
@@ -552,22 +575,30 @@ mod account {
             })
         }
 
-        /// Write a new `.pub` file, whole or not at all: part of one would
-        /// be in the way of the next apply. Fails when the name is taken.
+        /// Write a new `.pub` file. Fails when the name is taken.
         pub(super) fn write_public(&self, path: &Path, key: &AuthorizedKey) -> Result<()> {
             let line = AuthorizedKey {
                 comment: self.comment(),
                 ..key.clone()
             }
             .line();
+            self.write_new(path, &format!("{line}\n"), 0o644)
+        }
+
+        /// Write a new file, whole or not at all: part of one would be in the
+        /// way of the next apply. Fails when the name is taken.
+        pub(super) fn write_new(&self, path: &Path, text: &str, mode: u32) -> Result<()> {
             let directory = self.temporary_directory()?;
-            let temporary = directory.path().join("public");
+            let temporary = directory.path().join("new");
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o644)
+                .mode(mode)
                 .open(&temporary)
-                .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
+                .and_then(|mut file| {
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()
+                })
                 .wrap_err_with(|| format!("failed to write {}", path.display()))?;
             self.link(&temporary, path)
         }
@@ -590,14 +621,15 @@ mod account {
 
         /// Run a tool as this account, answering its prompts from `input`.
         ///
-        /// Without a controlling terminal, since both `ssh-keygen` and
-        /// `ssh-tpm-keygen` ask there for a passphrase and before they
-        /// overwrite a file. The environment is built from scratch:
-        /// `SSH_TPM_AGENT_SWTPM`, for one, makes a key in software.
+        /// Without a controlling terminal, since `ssh-keygen` asks there for
+        /// a passphrase and before it overwrites a file. The environment is
+        /// built from scratch.
+        #[cfg(target_os = "macos")]
         pub(super) fn output(&self, program: &Path, args: &[&str], input: &str) -> Result<Output> {
             self.output_in(program, args, input, Path::new("/"))
         }
 
+        #[cfg(target_os = "macos")]
         pub(super) fn output_in(
             &self,
             program: &Path,

@@ -1,0 +1,403 @@
+//! `mise bootstrap ssh agent`: an SSH agent for the keys that the TPM sealed.
+//!
+//! ssh can use a key it cannot read only through an agent, so this lists the
+//! `.tpm` keys in `~/.ssh` and passes what ssh wants signed to the TPM. It
+//! holds no secret and keeps no state: every request reads the files again,
+//! so a new key needs no restart. Adding, removing and locking keys is
+//! refused, as is every other request.
+//!
+//! The messages are those of the SSH agent protocol, draft-ietf-sshm-ssh-agent.
+
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Mutex, PoisonError};
+
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+const FAILURE: u8 = 5;
+const REQUEST_IDENTITIES: u8 = 11;
+const IDENTITIES_ANSWER: u8 = 12;
+const SIGN_REQUEST: u8 = 13;
+const SIGN_RESPONSE: u8 = 14;
+
+/// OpenSSH's own limit for a message to or from an agent.
+const LARGEST_MESSAGE: usize = 256 * 1024;
+
+/// One signature at a time: a TPM does nothing in parallel, and many have
+/// room for only three keys.
+static TPM: Mutex<()> = Mutex::new(());
+
+/// The socket when none is named, in `~/.ssh`.
+const SOCKET: &str = "tpm-agent.sock";
+
+/// A key in `~/.ssh` that this agent can sign with.
+struct Identity {
+    blob: Vec<u8>,
+    key: SealedKey,
+    comment: String,
+}
+
+/// Serve the keys in `directory`, an account's `~/.ssh`, until stopped.
+pub(in super::super) fn serve(directory: &Path, socket: Option<PathBuf>) -> Result<()> {
+    let user = nix::unistd::User::from_uid(nix::unistd::geteuid())?
+        .map_or_else(|| "this user".to_string(), |user| user.name);
+    if let Some(obstacle) = device_obstacle(&user) {
+        bail!(obstacle);
+    }
+    let socket = socket.unwrap_or_else(|| directory.join(SOCKET));
+    let listener = listen(&socket)?;
+    info!("ssh agent: listening on {}", socket.display());
+    let identities = identities(directory, |path, reason| {
+        warn!("ssh agent: not serving {}: {reason}", path.display());
+    })?;
+    if identities.is_empty() {
+        info!(
+            "ssh agent: no keys in {} yet; one that is added later needs no restart",
+            directory.display()
+        );
+    }
+    for identity in &identities {
+        info!("ssh agent: serving {}", identity.comment);
+    }
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                // out of file descriptors, for one, which passes
+                warn!("ssh agent: failed to accept a connection: {error}");
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+        };
+        let directory = directory.to_path_buf();
+        std::thread::Builder::new()
+            .name("ssh-agent".to_string())
+            .spawn(move || {
+                if let Err(error) = converse(stream, |request| answer(&directory, request)) {
+                    debug!("ssh agent: a connection ended: {error:#}");
+                }
+            })?;
+    }
+    Ok(())
+}
+
+/// Bind `socket` for this user only, in place of one that nobody answers.
+fn listen(socket: &Path) -> Result<UnixListener> {
+    match socket.symlink_metadata() {
+        Ok(metadata) if !metadata.file_type().is_socket() => bail!(
+            "{} exists and is not a socket; move it away or set --socket",
+            socket.display()
+        ),
+        Ok(_) if UnixStream::connect(socket).is_ok() => bail!(
+            "another agent already listens on {}; stop it or set --socket",
+            socket.display()
+        ),
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            return Err(error).wrap_err_with(|| format!("failed to look at {}", socket.display()));
+        }
+        _ => {}
+    }
+    let parent = match socket.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    // Made in a directory that only this user can enter and then moved, so
+    // that nobody can connect before the permissions are set.
+    let directory = tempfile::Builder::new()
+        .prefix(".mise-")
+        .tempdir_in(parent)
+        .wrap_err_with(|| format!("failed to write to {}", parent.display()))?;
+    let temporary = directory.path().join("s");
+    let bind = || -> std::io::Result<UnixListener> {
+        let listener = UnixListener::bind(&temporary)?;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&temporary, socket)?;
+        Ok(listener)
+    };
+    bind().wrap_err_with(|| format!("failed to listen on {}", socket.display()))
+}
+
+/// Answer requests until the other side hangs up.
+fn converse(mut stream: UnixStream, answer: impl Fn(&[u8]) -> Vec<u8>) -> Result<()> {
+    loop {
+        let mut length = [0; 4];
+        match stream.read_exact(&mut length) {
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(()),
+            result => result?,
+        }
+        let length = usize::try_from(u32::from_be_bytes(length))?;
+        if length > LARGEST_MESSAGE {
+            bail!("a request of {length} bytes");
+        }
+        let mut request = vec![0; length];
+        stream.read_exact(&mut request)?;
+        let mut response = vec![];
+        put(&mut response, &answer(&request));
+        stream.write_all(&response)?;
+    }
+}
+
+fn answer(directory: &Path, request: &[u8]) -> Vec<u8> {
+    let sign = |identity: &Identity, digest: &[u8; 32]| {
+        let _turn = TPM.lock().unwrap_or_else(PoisonError::into_inner);
+        device::sign(
+            &mut device::open().wrap_err_with(|| format!("failed to open {DEVICE}"))?,
+            identity.key.parent,
+            &identity.key.halves,
+            digest,
+        )
+    };
+    let identities = || identities(directory, |_, _| {});
+    respond(request, identities, sign).unwrap_or_else(|error| {
+        warn!("ssh agent: {error:#}");
+        vec![FAILURE]
+    })
+}
+
+/// The answer to one request, with `sign` making the signature.
+fn respond(
+    request: &[u8],
+    identities: impl Fn() -> Result<Vec<Identity>>,
+    sign: impl Fn(&Identity, &[u8; 32]) -> Result<([u8; 32], [u8; 32])>,
+) -> Result<Vec<u8>> {
+    match request.split_first() {
+        Some((&REQUEST_IDENTITIES, _)) => {
+            let identities = identities()?;
+            let mut response = vec![IDENTITIES_ANSWER];
+            response.extend(u32::try_from(identities.len())?.to_be_bytes());
+            for identity in identities {
+                put(&mut response, &identity.blob);
+                put(&mut response, identity.comment.as_bytes());
+            }
+            Ok(response)
+        }
+        Some((&SIGN_REQUEST, mut rest)) => {
+            let (Some(blob), Some(data)) = (take(&mut rest), take(&mut rest)) else {
+                bail!("a sign request ended too early");
+            };
+            // the flags that follow choose a hash for RSA keys
+            let identities = identities()?;
+            let Some(identity) = identities.iter().find(|identity| identity.blob == blob) else {
+                // ssh asks every agent for the keys it is configured to use
+                return Ok(vec![FAILURE]);
+            };
+            let (r, s) = sign(identity, &Sha256::digest(data).into())
+                .wrap_err_with(|| format!("failed to sign with {}", identity.comment))?;
+            let mut numbers = vec![];
+            put_number(&mut numbers, &r);
+            put_number(&mut numbers, &s);
+            let mut signature = vec![];
+            put(&mut signature, KEY_TYPE.as_bytes());
+            put(&mut signature, &numbers);
+            let mut response = vec![SIGN_RESPONSE];
+            put(&mut response, &signature);
+            Ok(response)
+        }
+        _ => Ok(vec![FAILURE]),
+    }
+}
+
+/// The keys in `directory` this agent can sign with, by file name. `skipped`
+/// hears about the others.
+fn identities(directory: &Path, skipped: impl Fn(&Path, &str)) -> Result<Vec<Identity>> {
+    let entries = match std::fs::read_dir(directory) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        entries => entries.wrap_err_with(|| format!("failed to read {}", directory.display()))?,
+    };
+    let mut paths = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|extension| extension == "tpm"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    let mut identities = vec![];
+    for path in paths {
+        let key = match read(&path) {
+            Ok(text) => text.and_then(|text| SealedKey::from_pem(&text)),
+            Err(error) => {
+                skipped(&path, &format!("{error:#}"));
+                continue;
+            }
+        };
+        let Some(key) = key else {
+            skipped(&path, "it is not a TPM key, or it is damaged");
+            continue;
+        };
+        if let Some(reason) = key.unusable {
+            skipped(&path, reason);
+            continue;
+        }
+        let Some(blob) = key.blob() else { continue };
+        identities.push(Identity {
+            blob,
+            key,
+            comment: path.display().to_string(),
+        });
+    }
+    Ok(identities)
+}
+
+/// Append bytes with their length in front.
+pub(super) fn put(message: &mut Vec<u8>, bytes: &[u8]) {
+    let length = u32::try_from(bytes.len()).expect("a message is far below 4 GiB");
+    message.extend(length.to_be_bytes());
+    message.extend(bytes);
+}
+
+/// Append a positive number: without zeros at its start, but with one where
+/// its first bit would make it negative.
+fn put_number(message: &mut Vec<u8>, number: &[u8]) {
+    let zeros = number.iter().take_while(|byte| **byte == 0).count();
+    let mut number = number[zeros..].to_vec();
+    if number.first().is_some_and(|byte| byte & 0x80 != 0) {
+        number.insert(0, 0);
+    }
+    put(message, &number);
+}
+
+/// Take bytes with their length in front.
+fn take<'a>(message: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (length, rest) = message.split_first_chunk::<4>()?;
+    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+    let (bytes, rest) = rest.split_at_checked(length)?;
+    *message = rest;
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::device::tests::{FakeTpm, verifies};
+    use super::*;
+
+    /// A `~/.ssh` with a key of `FakeTpm::new(7)`, and things to skip.
+    fn directory() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        let (pem, _) = new_key(&mut FakeTpm::new(7), "deploy@host").unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(directory.path().join(name), text).unwrap();
+        };
+        write("id_hardware.tpm", &pem);
+        write("damaged.tpm", "junk");
+        write("id_ed25519", "junk");
+        directory
+    }
+
+    fn ask(directory: &Path, request: &[u8]) -> Vec<u8> {
+        respond(
+            request,
+            || identities(directory, |_, _| {}),
+            |identity, digest| {
+                device::sign(
+                    &mut FakeTpm::new(7),
+                    identity.key.parent,
+                    &identity.key.halves,
+                    digest,
+                )
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_listed_key_signs() {
+        let directory = directory();
+        let response = ask(directory.path(), &[REQUEST_IDENTITIES]);
+        let mut rest = response
+            .strip_prefix(&[IDENTITIES_ANSWER, 0, 0, 0, 1])
+            .unwrap();
+        let blob = take(&mut rest).unwrap();
+        assert!(take(&mut rest).unwrap().ends_with(b"/id_hardware.tpm"));
+        assert!(rest.is_empty());
+
+        let mut request = vec![SIGN_REQUEST];
+        put(&mut request, blob);
+        put(&mut request, b"data");
+        request.extend([0; 4]);
+        let response = ask(directory.path(), &request);
+        let mut rest = response.strip_prefix(&[SIGN_RESPONSE]).unwrap();
+        let mut signature = take(&mut rest).unwrap();
+        assert_eq!(take(&mut signature).unwrap(), KEY_TYPE.as_bytes());
+        let mut numbers = take(&mut signature).unwrap();
+        let mut number = || {
+            let number = take(&mut numbers).unwrap();
+            // back to 32 bytes
+            let padded = [&[0; 32], number].concat();
+            <[u8; 32]>::try_from(&padded[padded.len() - 32..]).unwrap()
+        };
+        let signature = (number(), number());
+        let point = device::p256_point(&FakeTpm::new(7).public()).unwrap();
+        assert!(verifies(point, &Sha256::digest(b"data"), signature));
+    }
+
+    #[test]
+    fn everything_else_is_refused() {
+        let directory = directory();
+        let mut unknown = vec![SIGN_REQUEST];
+        put(&mut unknown, b"another key");
+        put(&mut unknown, b"data");
+        // no message, add a key, remove all, lock, an extension
+        for request in [&[][..], &[17], &[19], &[22], &[27], &unknown] {
+            assert_eq!(ask(directory.path(), request), [FAILURE]);
+        }
+        let cut = &unknown[..unknown.len() - 1];
+        assert!(respond(cut, || Ok(vec![]), |_, _| unreachable!()).is_err());
+        // no ~/.ssh yet
+        let missing = directory.path().join("missing");
+        assert_eq!(
+            ask(&missing, &[REQUEST_IDENTITIES]),
+            [IDENTITIES_ANSWER, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn numbers_are_positive_and_short() {
+        for (number, expected) in [
+            (&[0, 0, 1][..], &[0, 0, 0, 1, 1][..]),
+            (&[0x80, 1], &[0, 0, 0, 3, 0, 0x80, 1]),
+            (&[0, 0], &[0, 0, 0, 0]),
+        ] {
+            let mut message = vec![];
+            put_number(&mut message, number);
+            assert_eq!(message, expected);
+        }
+    }
+
+    #[test]
+    fn the_socket_is_private_and_replaces_only_a_dead_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("agent.sock");
+        let listener = listen(&socket).unwrap();
+        let mode = socket.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let error = listen(&socket).unwrap_err().to_string();
+        assert!(error.contains("another agent"), "{error}");
+        drop(listener);
+        drop(listen(&socket).unwrap());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+
+        let file = directory.path().join("file");
+        std::fs::write(&file, "mine").unwrap();
+        assert!(listen(&file).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_connection_carries_many_requests() {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            converse(theirs, |request| request.iter().rev().copied().collect())
+        });
+        for _ in 0..2 {
+            ours.write_all(b"\0\0\0\x02ab").unwrap();
+            let mut response = [0; 6];
+            ours.read_exact(&mut response).unwrap();
+            assert_eq!(&response, b"\0\0\0\x02ba");
+        }
+        // a length that no request has ends the connection
+        ours.write_all(&[0xff; 4]).unwrap();
+        assert_eq!(ours.read(&mut [0]).unwrap(), 0);
+        assert!(server.join().unwrap().is_err());
+    }
+}

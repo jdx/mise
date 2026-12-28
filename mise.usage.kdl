@@ -3145,6 +3145,27 @@ when the key this session used is not declared), since applying it could
 lock you out. `--force` applies it anyway.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
+        cmd agent help="Serve this machine's TPM keys to ssh" effect=write {
+            long_help #"""
+Serve this machine's TPM keys to ssh
+
+ssh can only use a key that a TPM holds through an agent. This one serves
+every key in your `~/.ssh` that `[bootstrap.ssh.hardware_keys]` created on
+Linux, until you stop it. Point ssh at its socket with
+`identity_agent = "~/.ssh/tpm-agent.sock"` in `[bootstrap.ssh.config]`.
+
+It reads the keys anew for each request, so a key that is added later needs
+no restart. It holds no secrets and refuses to add or remove keys.
+
+On macOS ssh reaches the Secure Enclave without an agent.
+"""#
+            flag --socket help="The socket to listen on, ~/.ssh/tpm-agent.sock by default" {
+                arg <PATH>
+            }
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap ssh agent" help="Listen on ~/.ssh/tpm-agent.sock until stopped"
+            complete path type=path
+        }
         cmd apply help="Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
