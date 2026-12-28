@@ -1043,7 +1043,9 @@ impl Upgrade {
         let (plugins_upgraded, plugins_failed) = self.upgrade_plugins(&config).await?;
         let ts = self
             .toolset_builder()
-            .with_resolution_progress(self.show_resolution_progress())
+            // Report the remote update check below, without listing each
+            // tool a second time while building the current toolset.
+            .with_resolution_progress(self.show_resolution_progress() && Settings::get().verbose)
             .with_args(&self.tool)
             .build(&config)
             .await?;
@@ -1469,6 +1471,14 @@ impl Upgrade {
                 if checked.unchecked.is_empty() && all_named_configured {
                     info!("All tools are up to date");
                 }
+            } else if !bump_outdated.is_empty()
+                && self.tool.is_empty()
+                && !self.is_dry_run()
+                && !Settings::get().verbose
+            {
+                let count = bump_outdated.len();
+                let noun = if count == 1 { "update" } else { "updates" };
+                info!("{count} {noun} outside configured version ranges (mise outdated --bump)");
             } else if !bump_outdated.is_empty() {
                 let hidden = bump_outdated.len().saturating_sub(MAX_OUT_OF_RANGE_UPDATES);
                 let mut updates = bump_outdated

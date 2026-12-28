@@ -28,3 +28,10 @@ assert_not_contains 'cat output.log' '✓ tiny'
 assert_not_contains 'cat output.log' 'resolved 2 tools'
 assert_not_contains 'cat output.log' 'installed 2 tools'
 assert_not_contains 'cat output.log' 'dummy@1.0.0 will be pruned'
+
+# Captured output should show the remote lookup once, even on a no-op upgrade.
+output=$(MISE_FORCE_PROGRESS=0 MISE_VERBOSE=0 MISE_COLOR=0 mise up 2>&1)
+if [[ $(grep -c 'resolving 2 tools' <<<"$output") != 1 ]]; then
+  fail "expected one resolution phase: $output"
+fi
+assert_contains_text "$output" "2 updates outside configured version ranges (mise outdated --bump)"
