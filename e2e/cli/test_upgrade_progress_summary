@@ -35,3 +35,22 @@ if [[ $(grep -c 'resolving 2 tools' <<<"$output") != 1 ]]; then
   fail "expected one resolution phase: $output"
 fi
 assert_contains_text "$output" "2 updates outside configured version ranges (mise outdated --bump)"
+
+# A filtered upgrade must identify the update the unfiltered hint would hide.
+output=$(MISE_VERBOSE=0 mise up --exclude tiny 2>&1)
+assert_contains_text "$output" "dummy 1.1.0 → 2.0.0"
+assert_not_contains_text "$output" "tiny 1.1.0 →"
+
+# The installed version resolves locally, but the remote check can still block.
+plugin="$MISE_DATA_DIR/plugins/slow-update"
+mkdir -p "$plugin/bin" "$MISE_DATA_DIR/installs/slow-update/1.0.0"
+cat >"$plugin/bin/list-all" <<'SCRIPT'
+#!/usr/bin/env bash
+sleep 3
+echo '1.0.0 1.1.0'
+SCRIPT
+chmod +x "$plugin/bin/list-all"
+echo 'slow-update 1.0.0' >.tool-versions
+output=$(MISE_VERBOSE=0 mise up 2>&1)
+assert_contains_text "$output" "waiting for remote versions"
+assert_contains_text "$output" "1 update outside configured version ranges"
