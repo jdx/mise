@@ -336,6 +336,7 @@ impl ToolRequest {
         } else {
             self
         };
+        let backend = backend.with_os_limit_of(request.ba());
         *request.ba_mut() = Arc::new(backend);
         request
     }
@@ -347,7 +348,8 @@ impl ToolRequest {
         let mut options = other.resolved_options().clone();
         options.copy_eligibility(self.resolved_options());
         *self.resolved_options_mut() = options;
-        *self.ba_mut() = Arc::clone(other.ba());
+        let backend = other.ba().with_os_limit_of(self.ba());
+        *self.ba_mut() = Arc::new(backend);
         self
     }
 
@@ -1069,7 +1071,7 @@ impl ToolRequest {
         Ok(opts)
     }
 
-    /// Whether the tool's `os` option and its registry entry's `os` list allow
+    /// Whether the tool's `os` option and the `os` list of its alias or registry entry allow
     /// `platform`, for platforms other than the current one (such as `mise lock`
     /// targets).
     pub fn is_os_supported_on(&self, platform: &crate::platform::Platform) -> bool {
@@ -1078,7 +1080,7 @@ impl ToolRequest {
                 crate::platform::os_selector_matches_target(entry, &platform.os, &platform.arch)
             })
         });
-        allowed_by_option && self.ba().is_os_supported_on(&platform.os)
+        allowed_by_option && self.ba().is_os_supported_on(&platform.os, &platform.arch)
     }
 
     pub fn is_os_supported(&self) -> bool {

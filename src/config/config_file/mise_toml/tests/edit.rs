@@ -187,3 +187,26 @@ async fn test_set_shell_alias_preserves_comments() {
     );
     file::remove_file(&p).unwrap();
 }
+
+#[tokio::test]
+async fn test_edit_alias_in_inline_tables() {
+    let _config = Config::get().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".test.mise.toml");
+    file::write(
+        &path,
+        r#"
+tool_alias = { deploy = { os = ["linux"] }, node = { versions = { lts = "22", old = "18" } } }
+"#,
+    )
+    .unwrap();
+    let mut cf = MiseToml::from_file(&path).unwrap();
+    cf.remove_alias(&"node".into(), "old").unwrap();
+    let toml = cf.dump().unwrap();
+    assert!(toml.contains("lts") && !toml.contains("old"), "{toml}");
+    cf.remove_backend_alias(&"deploy".into()).unwrap();
+    let toml = cf.dump().unwrap();
+    assert!(!toml.contains("deploy"), "{toml}");
+    cf.remove_alias(&"node".into(), "lts").unwrap();
+    assert!(!cf.dump().unwrap().contains("tool_alias"));
+}

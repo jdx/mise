@@ -228,6 +228,7 @@ fn signed_rows_are_bound_to_their_tool_and_platform() -> Result<()> {
     }
     for (name, platform) in [
         ("jq", "linux-arm64"),
+        ("jq", "linux-arm64-musl"),
         ("jq", "macos-x64"),
         ("gum", "macos-arm64"),
         ("../jq", "linux-x64"),

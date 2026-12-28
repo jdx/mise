@@ -353,6 +353,17 @@ pub(crate) struct Upgrade {
     #[usage(long, hide = true, requires = "pr_rebase", value_name = "PATH")]
     pr_rebase_report: Option<PathBuf>,
 
+    /// With --pr, only redo open pull requests that have merge conflicts
+    ///
+    /// Update pull requests can change the same files, so merging one can leave
+    /// another with conflicts. This redoes those from the checkout and leaves
+    /// every other pull request as it is. It opens none. As in any run, a
+    /// branch with commits mise did not make is left alone. The workflow
+    /// `mise generate github-action --upgrade-pr` writes runs this after each
+    /// push to the default branch.
+    #[usage(long, requires = "pr", conflicts = ["pr_rebase"])]
+    pr_conflicts: bool,
+
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
     pr_base: Option<String>,
@@ -717,6 +728,7 @@ impl Upgrade {
                     groups: std::mem::take(&mut self.group),
                     rebase: self.pr_rebase.take(),
                     rebase_report: self.pr_rebase_report.take(),
+                    conflicts: self.pr_conflicts,
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,
@@ -777,6 +789,21 @@ impl Upgrade {
             }
             self.pr_base = Some(request.base.clone());
         }
+        let mut only = None;
+        if self.pr_conflicts {
+            Settings::get().ensure_experimental("mise upgrade --pr")?;
+            let branch = self
+                .pr_branch
+                .as_deref()
+                .unwrap_or(super::upgrade_pr::DEFAULT_BRANCH);
+            let conflicting =
+                super::upgrade_pr::conflicting(self.pr_base.as_deref(), |b| b == branch).await?;
+            only = conflicting.get(branch).copied();
+            if only.is_none() {
+                info!("the pull request of {branch} has no merge conflicts to redo");
+                return Ok(());
+            }
+        }
         let upgrades = if self.deps {
             self.no_global = true;
             deps_upgrade::discover(None, self.minimum_release_age.as_deref()).await?
@@ -804,6 +831,7 @@ impl Upgrade {
                 unplanned: false,
                 group: None,
                 rebase: request.map(|request| request.number),
+                only,
                 fixup_authors: vec![],
                 published: published.clone(),
                 automerge: false,

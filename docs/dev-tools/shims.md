@@ -70,6 +70,11 @@ ls -l ~/.local/share/mise/shims/node
 ~/.local/share/mise/shims/prettier --version
 ```
 
+On Windows, a tool may also provide PowerShell scripts. The shim for a `.ps1`
+runs the script with `pwsh`, or with Windows PowerShell if `pwsh` is not
+installed, so it works from `cmd` and other programs that cannot start a `.ps1`
+themselves. Your PowerShell execution policy still applies.
+
 A shim covers every installed version of its tool. Each time it runs, it reads
 the config for the current directory, picks the version, sets that project's
 `[env]` variables, and runs the real executable.

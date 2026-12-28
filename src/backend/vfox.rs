@@ -1255,7 +1255,10 @@ impl VfoxBackend {
     /// where that plugin comes from.
     fn warn_if_overriding_embedded(&self, config: &Config, err: &vfox::VfoxError) {
         let plugin_path = dirs::PLUGINS.join(&self.pathname);
-        if !matches!(err, vfox::VfoxError::LuaError(_))
+        if !matches!(
+            err,
+            vfox::VfoxError::LuaError(_) | vfox::VfoxError::PluginError(_)
+        )
             || !self.plugin.is_embedded()
             || !plugin_path.exists()
             || self.plugin.has_repo_url_override()

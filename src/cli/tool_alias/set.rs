@@ -8,9 +8,11 @@ use crate::config::config_file::ConfigFile;
 ///
 /// `mise tool-alias set TOOL BACKEND` makes TOOL install from BACKEND, written as
 /// `[tool_alias] TOOL = "BACKEND"`. `mise tool-alias set TOOL ALIAS VERSION` makes
-/// `TOOL@ALIAS` mean VERSION, written under `[tool_alias.TOOL.versions]`. Writes
-/// the global config (~/.config/mise/config.toml by default); add aliases to a
-/// project's mise.toml to share them.
+/// `TOOL@ALIAS` mean VERSION, written under `[tool_alias.TOOL.versions]`. Setting the
+/// backend of an entry that is a table keeps its other keys, such as description and
+/// os; edit them if they no longer fit. Writes the global config
+/// (~/.config/mise/config.toml by default); add aliases to a project's mise.toml to
+/// share them.
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_aliases = ["add", "create"],

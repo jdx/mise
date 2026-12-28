@@ -303,7 +303,7 @@ pub struct Config {
     monorepo_lockfile_root: std::sync::OnceLock<Option<PathBuf>>,
 }
 
-pub use mise_config::alias::Alias;
+pub use mise_config::alias::{Alias, AliasMetadata};
 
 static _CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 use mise_util::redactions::GLOBAL_REDACTOR as _REDACTOR;
@@ -887,6 +887,11 @@ impl Config {
     /// The backend a `[tool_alias]` gives the tool `short`.
     pub fn aliased_backend(&self, short: &str) -> Option<&str> {
         self.all_aliases.get(short)?.backend.as_deref()
+    }
+
+    /// What a `[tool_alias]` says about the tool `short`, besides its backend and versions.
+    pub fn alias_metadata(&self, short: &str) -> Option<&AliasMetadata> {
+        self.all_aliases.get(short).map(|alias| &alias.metadata)
     }
 
     fn has_tool_alias(&self, short: &str) -> bool {
@@ -1834,9 +1839,16 @@ fn load_aliases(config_files: &ConfigMap) -> Result<AliasMap> {
                 );
             }
             let alias = aliases.entry(plugin).or_default();
-            if let Some(full) = plugin_aliases.backend {
-                alias.backend = Some(full);
-            }
+            let farther = std::mem::replace(
+                alias,
+                Alias {
+                    backend: plugin_aliases.backend,
+                    metadata: plugin_aliases.metadata,
+                    versions: Default::default(),
+                },
+            );
+            alias.versions = farther.versions;
+            alias.fill_backend(farther.backend, farther.metadata);
             for (from, to) in plugin_aliases.versions {
                 if ignore_path_versions && config_file::is_path_version(&to) {
                     debug!(

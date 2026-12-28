@@ -13,7 +13,7 @@ Check [platform support](#requirements) and enable experimental features
 below before choosing a path.
 
 - **I need one package.** [Install jq](#install-tools) from nixpkgs on
-  Linux x64 or Apple Silicon macOS. You don't need a flake.
+  Linux x64/arm64 or Apple Silicon macOS. You don't need a flake.
 - **Our repository has a flake.** [Try its development shell](#try-flake)
   for one command before making it part of the project environment.
 - **A binary refers to `/nix/store`.** See how [jdix relocates packages](#private-store)
@@ -35,11 +35,11 @@ mise settings experimental=true
 
 ## Requirements and platform support {#requirements}
 
-| Feature                                                     | Supported platforms              | Extra requirements                                                                                        |
-| ----------------------------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `nix:` tools in `[tools]`                                   | Linux x64, Apple Silicon macOS   | None                                                                                                      |
-| Local flakes (`--flake`, `mise nix`)                        | Linux x64/arm64, macOS x64/arm64 | [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux for dev shells and local builds |
-| Optional `/nix/store` ([`nix.system_store`](#system-store)) | Linux x64/arm64, macOS x64/arm64 | `sudo` during `mise nix store setup`                                                                      |
+| Feature                                                     | Supported platforms                  | Extra requirements                                                                                        |
+| ----------------------------------------------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `nix:` tools in `[tools]`                                   | Linux x64/arm64, Apple Silicon macOS | None                                                                                                      |
+| Local flakes (`--flake`, `mise nix`)                        | Linux x64/arm64, macOS x64/arm64     | [Bubblewrap](https://github.com/containers/bubblewrap) (`bwrap`) on Linux for dev shells and local builds |
+| Optional `/nix/store` ([`nix.system_store`](#system-store)) | Linux x64/arm64, macOS x64/arm64     | `sudo` during `mise nix store setup`                                                                      |
 
 Windows is not supported. On Linux, install Bubblewrap from your distribution's
 package manager (for example, `sudo apt install bubblewrap`) before running
@@ -95,12 +95,15 @@ When you resolve a `nix:` tool, mise checks two sources in order:
 1. The signed hosted catalog at `nix.jdx.dev`, which mise refreshes
    automatically. Catalog lookups are fast and require no local nixpkgs
    evaluation.
-2. For packages outside the catalog, the pinned `nixpkgs` revision embedded in
+2. For packages outside the catalog, and for every package on Linux arm64, which
+   the catalog does not cover yet, the pinned `nixpkgs` revision embedded in
    your mise release. The first lookup evaluates the attribute locally and
    usually provides a single version.
 
 Run `mise ls-remote nix:jq` to list the versions available on your platform.
 Requesting a version that is not available fails and names what is available.
+nixpkgs keeps older releases of some tools in packages of their own. The error names
+such a package if it has the version of the same program, for example `nix:nodejs_22` for `nix:nodejs@22`.
 Set `MISE_NIX_INDEX=nixpkgs` to bypass the hosted catalog and evaluate the
 embedded `nixpkgs` directly; in that mode mise cannot replay a lockfile entry
 recorded from the hosted catalog.
@@ -541,6 +544,14 @@ fail-closed against its signature and hash. After one successful online run,
 the same command works offline with `MISE_OFFLINE=1` (repeat any approval flags
 you used online). Offline mode reuses cached evaluations, signed receipts, and
 earlier local builds, but cannot plan new builds that have not run online yet.
+
+Without `MISE_OFFLINE`, mise asks `cache.nixos.org` whether it has a signed copy
+of a package before it uses your own build of it. If the cache can't be reached
+or can't answer now, `mise nix build` and `mise nix run` verify and use the
+finished build with a warning. They don't start a new build then. A refused
+request, a wrong signature or certificate, or a damaged file is still an error,
+and `--no-build` never uses your own builds.
+
 Flake downloads honor the same [HTTP proxy settings](/faq.html#how-do-i-use-mise-with-http-proxies)
 as other mise downloads and verify each download against its pinned hash.
 

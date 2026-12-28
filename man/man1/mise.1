@@ -1407,9 +1407,11 @@ Set a backend alias or a version alias in the global config
 
 `mise tool\-alias set TOOL BACKEND` makes TOOL install from BACKEND, written as
 `[tool_alias] TOOL = "BACKEND"`. `mise tool\-alias set TOOL ALIAS VERSION` makes
-`TOOL@ALIAS` mean VERSION, written under `[tool_alias.TOOL.versions]`. Writes
-the global config (~/.config/mise/config.toml by default); add aliases to a
-project's mise.toml to share them.
+`TOOL@ALIAS` mean VERSION, written under `[tool_alias.TOOL.versions]`. Setting the
+backend of an entry that is a table keeps its other keys, such as description and
+os; edit them if they no longer fit. Writes the global config
+(~/.config/mise/config.toml by default); add aliases to a project's mise.toml to
+share them.
 .PP
 \fBUsage:\fR mise tool\-alias set [OPTIONS] <TOOL> <ALIAS> [<VALUE>]
 .PP
@@ -1445,9 +1447,9 @@ mise tool\-alias set node project 20
 .SH "MISE TOOL-ALIAS UNSET"
 Remove a backend alias or a version alias from the global config
 
-With only TOOL, removes the tool's backend alias. With TOOL and ALIAS,
-removes that version alias. Edits the global config
-(~/.config/mise/config.toml by default).
+With only TOOL, removes the tool's whole entry: its backend, version aliases,
+description, url and os. With TOOL and ALIAS, removes that version alias.
+Edits the global config (~/.config/mise/config.toml by default).
 .PP
 \fBUsage:\fR mise tool\-alias unset [OPTIONS] <TOOL> [<ALIAS>]
 .PP
@@ -1463,7 +1465,7 @@ Print help
 The tool to remove the alias from
 .TP
 \fB<ALIAS>\fR
-The version alias to remove; omit it to remove the backend alias
+The version alias to remove; omit it to remove the whole entry
 \fBExamples:\fR
 .PP
 Remove ripgrep's backend alias
@@ -15310,6 +15312,11 @@ This is what ticking the rebase box mise comments on an upgrade pull request ask
 .TP
 \fB\-\-pr\-rebase\-report\fR \fI<PATH>\fR
 A file the run in a group's `dir` writes once it has finished the `\-\-pr\-rebase` request, so the parent run leaves the box to it
+.TP
+\fB\-\-pr\-conflicts\fR
+With \-\-pr, only redo open pull requests that have merge conflicts
+
+Update pull requests can change the same files, so merging one can leave another with conflicts. This redoes those from the checkout and leaves every other pull request as it is. It opens none. As in any run, a branch with commits mise did not make is left alone. The workflow `mise generate github\-action \-\-upgrade\-pr` writes runs this after each push to the default branch.
 .TP
 \fB\-\-pr\-base\fR \fI<BRANCH>\fR
 Branch the pull request targets [default: the current branch]
