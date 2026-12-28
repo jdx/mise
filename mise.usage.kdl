@@ -7550,7 +7550,7 @@ Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against 
             long_help #"""
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges.
+Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 """#
         }
         flag --package help="Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
