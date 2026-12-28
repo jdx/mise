@@ -282,24 +282,22 @@ pub(super) fn installed_app_dir(cask: &Cask, receipt: &CaskReceipt) -> Option<Pa
         .ok()?;
     // Removing an app's path below the appdir from its receipt path leaves the
     // appdir. The API spells a plain `app "Foo.app"` as `/Applications/Foo.app`.
-    let below_appdir = names.iter().enumerate().find_map(|(index, name)| {
+    let below_appdir = names.iter().find_map(|name| {
         let below = match Path::new(name).strip_prefix(DEFAULT_APP_DIR) {
             Ok(below) => below,
             Err(_) if !name.contains('/') => Path::new(name),
             Err(_) => return None,
         };
-        Some((index, below))
+        Some(below)
     });
     let appdir = match below_appdir {
-        Some((index, below)) => {
-            let path = receipt.apps.get(index)?;
-            if !path.ends_with(below) {
-                return None;
-            }
-            path.ancestors()
-                .nth(below.components().count())?
-                .to_path_buf()
-        }
+        Some(below) => receipt
+            .apps
+            .iter()
+            .find(|path| path.ends_with(below))?
+            .ancestors()
+            .nth(below.components().count())?
+            .to_path_buf(),
         // These do not depend on the appdir, so the current one is as good as any.
         None if names.iter().all(|name| {
             name.starts_with(INPUT_METHOD_TARGET_PREFIX) || name.starts_with("$HOMEBREW_PREFIX/")
@@ -313,7 +311,10 @@ pub(super) fn installed_app_dir(cask: &Cask, receipt: &CaskReceipt) -> Option<Pa
     installed.appdir = Some(appdir.clone());
     let reproduces_receipt = artifacts
         .app_target_paths_for(&installed)
-        .is_ok_and(|targets| targets == receipt.apps);
+        .is_ok_and(|targets| {
+            // The cask may list its apps in another order than when installed.
+            targets.iter().collect::<BTreeSet<_>>() == receipt.apps.iter().collect()
+        });
     (reproduces_receipt && homebrew_keeps_app_dir(cask, &appdir)).then_some(appdir)
 }
 

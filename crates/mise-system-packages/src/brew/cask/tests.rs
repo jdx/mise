@@ -554,6 +554,7 @@ fn existing_install_is_handed_over_with_the_appdir_in_its_receipt() -> Result<()
     ];
     let sub_app = "/Users/me/Applications/Sub/Bar.app";
     assert_eq!(dir(&cask, &[sub_app, custom_app])?, some(custom));
+    assert_eq!(dir(&cask, &[custom_app, sub_app])?, some(custom));
     assert_eq!(dir(&cask, &[sub_app])?, None);
 
     cask.artifacts = vec![serde_json::json!({
