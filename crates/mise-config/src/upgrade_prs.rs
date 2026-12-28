@@ -39,6 +39,9 @@ pub struct UpgradePrsConfig {
     /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
     #[serde(default)]
     pub automerge_breaking: bool,
+    /// comment the release notes of the new versions on each pull request, copied from the GitHub releases of the tools and packages it updates; set to false to leave them out
+    #[schemars(extend("default" = true))]
+    pub release_notes: Option<bool>,
     /// keep one issue in the repository that lists, for each group, its open pull requests, the releases waiting for minimum_release_age, the pull requests someone closed that are not opened again, and whether its last run failed; needs a token with write access to Issues
     #[serde(default)]
     pub dashboard: bool,
@@ -63,6 +66,11 @@ impl UpgradePrsConfig {
             .as_deref()
             .or(self.commit_message.as_deref())
             .unwrap_or(DEFAULT_COMMIT_MESSAGE)
+    }
+
+    /// Whether pull requests get a comment with release notes.
+    pub fn release_notes(&self) -> bool {
+        self.release_notes.unwrap_or(true)
     }
 
     /// Whether `group`'s pull request merges once its required checks pass.
