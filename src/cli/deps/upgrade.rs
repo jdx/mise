@@ -1397,9 +1397,11 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         }
     }
     let mut owned = BTreeSet::new();
-    for path in locks
-        .iter()
-        .flat_map(|lock| [&lock.manifest, &lock.lockfile])
+    // uv and Poetry have the same manifest, which neither writes here.
+    let manifests: BTreeSet<_> = locks.iter().map(|lock| &lock.manifest).collect();
+    for path in manifests
+        .into_iter()
+        .chain(locks.iter().map(|lock| &lock.lockfile))
         .chain(custom.iter().flat_map(|provider| provider.files.iter()))
     {
         if !owned.insert(dunce::canonicalize(path)?) {
