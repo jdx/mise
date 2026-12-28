@@ -251,8 +251,7 @@ impl DepsUpgrade {
             if !self.age_exclude.is_empty() && !planner.takes().release_age {
                 bail!("--age-exclude does not apply to {}", planner.name());
             }
-            let config = Config::get().await?;
-            custom::warn_unused(&config, planner.name())?;
+            custom::warn_unused(planner.name()).await;
             let planned = planner::run(planner, &self).await?;
             return Ok(planned.map(|planned| Upgrades {
                 planned: vec![planned],
