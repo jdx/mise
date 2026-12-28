@@ -62,6 +62,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
 | `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                       |
 | `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                      |
+| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch             |
 
 With these built-in groups:
 

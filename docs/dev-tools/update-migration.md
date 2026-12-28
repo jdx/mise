@@ -92,32 +92,32 @@ you have seen a successful scheduled run.
 Use the table to translate individual rules. mise reads the policy from
 `mise.toml`. It doesn't import `renovate.json`.
 
-| Renovate                                 | mise                                                                                                                                          |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                                                          |
-| `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                                              |
-| `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                                                   |
-| `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, a custom provider, or `tools`      |
-| `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions, and images                                         |
-| `vulnerabilityAlerts`                    | On by default for Cargo and npm: [a fix skips the release age](/dev-tools/update-groups.html#security-fixes), on the workflow's schedule      |
-| `rangeStrategy: "bump"`                  | `bump = true`                                                                                                                                 |
-| `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                                                          |
-| Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                                            |
-| `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions and images                                                                          |
-| `ignorePaths`                            | `exclude_paths` (Docker)                                                                                                                      |
-| `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                                                   |
-| `branchPrefix`                           | `branch_prefix` under `[upgrade_prs]` (default `"mise/upgrade-"`)                                                                             |
-| `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                                                     |
-| `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as <code v-pre>"chore(deps): {{ summary }}"</code> (the default)                                                       |
-| `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                                  |
-| `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; `automerge_breaking = true` includes split-off breaking updates  |
-| `fetchChangeLogs`                        | `release_notes`, on by default: a [comment](/dev-tools/upgrade-prs.html#release-notes) with the notes from GitHub releases                    |
-| `dependencyDashboard`                    | `dashboard = true` keeps [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                     |
-| The rebase checkbox                      | The [rebase box](/dev-tools/update-automation.html#rebase-a-pull-request) mise comments on each pull request                                  |
-| `rebaseWhen: "conflicted"`               | The generated workflow [redoes pull requests with merge conflicts](/dev-tools/update-automation.html#merge-conflicts) after each push         |
-| Closing a pull request to ignore it      | Closing it: [no run opens another](/dev-tools/upgrade-prs.html#closed-pull-requests) until something in it has a newer version                |
-| `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request) |
-| Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                                           |
+| Renovate                                 | mise                                                                                                                                                                                    |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                                                                                                    |
+| `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                                                                                        |
+| `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                                                                                             |
+| `matchManagers`                          | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule` (Renovate's `git-submodules`), a custom provider, or `tools` |
+| `minimumReleaseAge`                      | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, actions, and images                                                                                   |
+| `vulnerabilityAlerts`                    | On by default for Cargo and npm: [a fix skips the release age](/dev-tools/update-groups.html#security-fixes), on the workflow's schedule                                                |
+| `rangeStrategy: "bump"`                  | `bump = true`                                                                                                                                                                           |
+| `rangeStrategy: "pin"`                   | `pin = true` (tools)                                                                                                                                                                    |
+| Major updates in their own pull requests | `breaking = "separate"` for packages; a second group with `bump = true` for a tool                                                                                                      |
+| `ignoreDeps`                             | `exclude_tools` for tools, `exclude_packages` for actions, images, and submodules                                                                                                       |
+| `ignorePaths`                            | `exclude_paths` (Docker)                                                                                                                                                                |
+| `lockFileMaintenance`                    | A group without `bump` that takes a provider whole, such as `cargo = ["*"]`                                                                                                             |
+| `branchPrefix`                           | `branch_prefix` under `[upgrade_prs]` (default `"mise/upgrade-"`)                                                                                                                       |
+| `schedule`                               | The workflow's `cron`, and `--daily-group` for groups that run more often                                                                                                               |
+| `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as <code v-pre>"chore(deps): {{ summary }}"</code> (the default)                                                                                                 |
+| `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                                                                            |
+| `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; `automerge_breaking = true` includes split-off breaking updates                                            |
+| `fetchChangeLogs`                        | `release_notes`, on by default: a [comment](/dev-tools/upgrade-prs.html#release-notes) with the notes from GitHub releases                                                              |
+| `dependencyDashboard`                    | `dashboard = true` keeps [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                                               |
+| The rebase checkbox                      | The [rebase box](/dev-tools/update-automation.html#rebase-a-pull-request) mise comments on each pull request                                                                            |
+| `rebaseWhen: "conflicted"`               | The generated workflow [redoes pull requests with merge conflicts](/dev-tools/update-automation.html#merge-conflicts) after each push                                                   |
+| Closing a pull request to ignore it      | Closing it: [no run opens another](/dev-tools/upgrade-prs.html#closed-pull-requests) until something in it has a newer version                                                          |
+| `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request)                                           |
+| Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                                                                                     |
 
 ## Coming from Dependabot
 

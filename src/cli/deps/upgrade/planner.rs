@@ -15,6 +15,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 
+use super::submodules::{self, Gitlinks};
 use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, helm};
 
 /// Every planner, in the order mise's own groups run them.
@@ -23,6 +24,7 @@ const PLANNERS: &[&dyn Planner] = &[
     &ci::docker::Docker,
     &ci::docker::Kubernetes,
     &helm::Helm,
+    &submodules::Submodules,
 ];
 
 /// A provider that works out its edits ahead.
@@ -38,8 +40,8 @@ pub(super) trait Planner: Sync {
     fn takes(&self) -> Takes;
 
     /// Whether the project at `root` has anything it updates, which gives the
-    /// project a group of mise's own. It reads files only: nothing is
-    /// downloaded, and no tool is run.
+    /// project a group of mise's own. It only reads the repository: nothing is
+    /// downloaded, and no tool of the project's is run.
     fn used(&self, root: &Path) -> Result<bool>;
 
     /// The files at `root` that hold the versions it moves, if it has files of
@@ -110,6 +112,9 @@ impl Change {
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     edits: BTreeMap<PathBuf, (String, String)>,
+    /// The commits to record for submodules, for a plan at the root of the
+    /// repository.
+    pub gitlinks: Gitlinks,
 }
 
 impl Plan {
@@ -122,7 +127,11 @@ impl Plan {
 
     fn into_planned(self) -> super::Planned {
         let changes = self.changes.into_iter().filter(|change| !change.deferred);
-        super::Planned::files(changes.map(Change::into_planned).collect(), self.edits)
+        super::Planned::files(
+            changes.map(Change::into_planned).collect(),
+            self.edits,
+            self.gitlinks,
+        )
     }
 }
 
@@ -261,6 +270,9 @@ pub(super) async fn run(
         return Ok(Some(plan.into_planned()));
     }
     bump::commit(&plan.edits)?;
+    if !plan.gitlinks.is_empty() {
+        submodules::apply(&dunce::canonicalize(".")?, &plan.gitlinks)?;
+    }
     Ok(None)
 }
 

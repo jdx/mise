@@ -41,6 +41,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "docker",
     "kubernetes",
     "helm",
+    "git-submodule",
 ];
 
 /// Refresh the project's dependencies in a temporary copy of the listed files.
