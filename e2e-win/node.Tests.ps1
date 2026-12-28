@@ -27,7 +27,12 @@ Describe 'node' {
         finally {
             Pop-Location
             Remove-Item $project -Recurse -Force
-            [Environment]::SetEnvironmentVariable('MISE_WINDOWS_SHIM_MODE', $originalShimMode, 'Process')
+            if ($null -ne $originalShimMode) {
+                $env:MISE_WINDOWS_SHIM_MODE = $originalShimMode
+            }
+            else {
+                Remove-Item Env:\MISE_WINDOWS_SHIM_MODE -ErrorAction SilentlyContinue
+            }
             mise reshim --force | Out-Null
         }
     }

@@ -427,15 +427,18 @@ java = { version = "temurin-21", exclude_bins = ["jabswitch", "jaccessinspector"
 ```
 
 List command names without a path; `.exe` and `.cmd` are optional on Windows. A
-comma-separated string works too, and `platforms.<os>-<arch>` can hold a
-different list for one platform. Run `mise reshim` after changing the option.
-Unlike `shims.exclude`, it leaves a command of the same name from another tool
-alone.
+comma-separated string works too, and a name the tool does not have is ignored,
+so one list can serve every platform. Run `mise reshim` after changing the
+option. Unlike `shims.exclude`, it leaves a command of the same name from
+another tool alone.
 
 All your projects share one shims directory, so a command loses its shim only
 when every config that lists the tool, global config included, excludes it. If
 a project lists `java = "21"` without the option, the shims stay. Use
 `shims.exclude` in global config to drop a name whatever each project says.
+While mise cannot read the config of a project it knows, because it is untrusted
+or invalid, shims that already exist stay; `mise --debug reshim` names the file.
+Only system config can exclude a command from a separate system shims directory.
 
 Like `shims.exclude`, this affects only shims. Under `mise activate` without
 `--shims` the commands are still found in the tool's directory. The `github`,

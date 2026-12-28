@@ -198,7 +198,7 @@ const BACKENDS: &[Backend] = &[
 
 /// Options every tool takes that mise also reads per platform, so each platform table
 /// accepts them whatever its backend.
-const SHARED_PLATFORM_KEYS: &[&str] = &["skills", "exclude_bins"];
+const SHARED_PLATFORM_KEYS: &[&str] = &["skills"];
 
 const PLATFORM_TABLES: &[PlatformTable] = &[
     PlatformTable {
@@ -288,6 +288,7 @@ pub(crate) fn defs() -> Vec<(&'static str, Schema)> {
     let mut defs = vec![
         ("tool", tool()),
         ("tool_bool", tool_bool()),
+        ("tool_command_names", tool_command_names()),
         ("tool_bool_text", tool_bool_text()),
         ("tool_platforms", tool_platforms()),
     ];
@@ -508,6 +509,16 @@ fn tool_bool() -> Schema {
                 "pattern": "^\\s*([Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|1|0)\\s*$"
             },
             {"type": "integer", "enum": [0, 1]}
+        ]
+    })
+}
+
+fn tool_command_names() -> Schema {
+    json_schema!({
+        "description": "command names, without a path: a list, or one string",
+        "oneOf": [
+            {"type": "string", "pattern": "^[^/\\\\]*$"},
+            {"type": "array", "items": {"type": "string", "pattern": "^[^/\\\\]*$"}}
         ]
     })
 }

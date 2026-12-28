@@ -51,7 +51,6 @@ dev tools to use.
 - `tools.<github:…>.platforms.<key>.bin_path` (`string`): directory inside the install that contains binaries (tera templated).
 - `tools.<github:…>.platforms.<key>.format` (`string`): force the archive format instead of detecting it from the file name. Choices: `"tar.gz"`, `"tgz"`, `"gz"`, `"tar.xz"`, `"txz"`, `"xz"`, `"tar.bz2"`, `"tbz2"`, `"tbz"`, `"bz2"`, `"tar.zst"`, `"tzst"`, `"zst"`, `"tar"`, `"zip"`, `"vsix"`, `"7z"`, `"tar.br"`, `"tbr"`, `"br"`, `"tar.lz4"`, `"tlz4"`, `"lz4"`, `"tar.sz"`, `"tsz"`, `"sz"`, `"rar"`, `"msi"`, `"dmg"`, `"pkg"`, `"raw"`.
 - `tools.<github:…>.platforms.<key>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
-- `tools.<github:…>.platforms.<key>.exclude_bins` (`string | string[]`): command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH.
 - `tools.<github:…>.platforms.<key>.url` (`string`): direct download url for this platform, tera templated; skips release asset selection.
 - `tools.<github:…>.platform` (`table`): per-platform option overrides (alias of platforms). Same keys as `tools.<github:…>.platforms`.
 - `tools.<github:…>.version_prefix` (`string`): release tag prefix stripped from versions and re-added when resolving tags.
@@ -141,7 +140,6 @@ dev tools to use.
 - `tools.<http:…>.platforms.<key>.filter_bins` (`string | string[]`): only expose these binaries on PATH.
 - `tools.<http:…>.platforms.<key>.windows_script_interpreter` (`string`): windows only: write a .cmd launcher running the raw script with this interpreter.
 - `tools.<http:…>.platforms.<key>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
-- `tools.<http:…>.platforms.<key>.exclude_bins` (`string | string[]`): command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH.
 - `tools.<http:…>.platform` (`table`): per-platform option overrides (alias of platforms). Same keys as `tools.<http:…>.platforms`.
 - `tools.<http:…>.url` (`string`): download url, tera templated, http(s) or file://; required for each platform.
 - `tools.<http:…>.checksum` (`string`): expected artifact digest as algo:hash.
@@ -188,7 +186,6 @@ dev tools to use.
 - `tools.<s3:…>.platforms.<key>.version_json_path` (`string`): jq-like path extracting versions from json, such as .[].version.
 - `tools.<s3:…>.platforms.<key>.version_expr` (`string`): expr-lang expression post-processing versions (variables: body, versions).
 - `tools.<s3:…>.platforms.<key>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
-- `tools.<s3:…>.platforms.<key>.exclude_bins` (`string | string[]`): command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH.
 - `tools.<s3:…>.platform` (`table`): per-platform option overrides (alias of platforms). Same keys as `tools.<s3:…>.platforms`.
 - `tools.<s3:…>.url` (`string`): s3://bucket/key object url, tera templated; required for each platform.
 - `tools.<s3:…>.checksum` (`string`): expected artifact digest as algo:hash.
@@ -222,8 +219,10 @@ dev tools to use.
 - `tools.<cargo:…>.platforms.<key>` (`table`): options for this platform, overriding the same options set for the whole tool.
 - `tools.<cargo:…>.platforms.<key>.bin` (`string`): binary to install when a crate has several (cargo install --bin).
 - `tools.<cargo:…>.platforms.<key>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
-- `tools.<cargo:…>.platforms.<key>.exclude_bins` (`string | string[]`): command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH.
-- `tools.<cargo:…>.platform` (`table`): per-platform option overrides (alias of platforms). Same keys as `tools.<cargo:…>.platforms`.
+- `tools.<cargo:…>.platform` (`table`): per-platform option overrides (alias of platforms).
+- `tools.<cargo:…>.platform.<key>` (`table`): options for this platform, overriding the same options set for the whole tool.
+- `tools.<cargo:…>.platform.<key>.bin` (`string`): binary to install when a crate has several (cargo install --bin).
+- `tools.<cargo:…>.platform.<key>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
 - `tools.<cargo:…>.features` (`string | string[]`): crate features to enable (cargo install --features); skips cargo-binstall.
 - `tools.<cargo:…>.default-features` (`boolean | string | integer`): set to false to pass --no-default-features; skips cargo-binstall. Choices: `0`, `1`.
 - `tools.<cargo:…>.bin` (`string`): binary to install when a crate has several (cargo install --bin).
@@ -277,7 +276,6 @@ dev tools to use.
 - `tools.<spm:…>.platforms.<key>.artifactbundle` (`boolean | string | integer`): true requires an artifactbundle, false forces a source build, unset tries the bundle first. Choices: `0`, `1`.
 - `tools.<spm:…>.platforms.<key>.artifactbundle_asset` (`string`): specific *.artifactbundle.zip release asset to use.
 - `tools.<spm:…>.platforms.<key>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
-- `tools.<spm:…>.platforms.<key>.exclude_bins` (`string | string[]`): command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH.
 - `tools.<spm:…>.platform` (`table`): per-platform option overrides (alias of platforms). Same keys as `tools.<spm:…>.platforms`.
 - `tools.<spm:…>.provider` (`string`): git host used for release info and assets. Choices: `"github"`, `"gitlab"`.
 - `tools.<spm:…>.api_url` (`string`): provider api url, for self-hosted instances.
@@ -827,6 +825,16 @@ version = "1.2.3"
 bin = "cargo-add"
 
 [tools."cargo:cargo-edit".platform.macos-arm64]
+bin = "cargo-add"
+```
+
+### `tools.<cargo:…>.platform.<key>`
+
+```toml
+[tools."cargo:cargo-edit"]
+version = "1.2.3"
+
+[tools."cargo:cargo-edit".platform.linux-x64]
 bin = "cargo-add"
 ```
 

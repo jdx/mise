@@ -2610,7 +2610,7 @@ fn is_platform_scoped_option(key: &str) -> bool {
 /// so setting them for one platform must not move it. Other ephemeral keys
 /// already take part here, and leaving them out now would move the installs
 /// that set them.
-const PLATFORM_NON_IDENTITY_KEYS: &[&str] = &["skills", "exclude_bins"];
+const PLATFORM_NON_IDENTITY_KEYS: &[&str] = &["skills"];
 
 /// The spellings of the platform-scoped options, in the order the option lookups
 /// ([`lookup_platform_value_for_aliases`]) prefer them.

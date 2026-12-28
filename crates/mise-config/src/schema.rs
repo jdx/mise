@@ -398,6 +398,7 @@ pub(crate) mod refs {
         task_run_entry,
         task_watch,
         tool_bool,
+        tool_command_names,
         tool_bool_text,
         tool_platforms,
         tool_config,

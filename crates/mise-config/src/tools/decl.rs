@@ -119,6 +119,8 @@ pub struct ToolOptions {
     #[schemars(schema_with = "refs::tool_bool")]
     pub skills: Option<bool>,
     /// command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH
+    #[serde(default)]
+    #[schemars(schema_with = "refs::tool_command_names")]
     pub exclude_bins: Option<OneOrManyStrings>,
     /// include pre-release versions when listing versions and resolving latest
     #[serde(default)]

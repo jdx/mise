@@ -131,3 +131,57 @@ mise trust -q lazyproject/mise.toml
 mise uninstall --all dummy || true
 mise -C lazyproject reshim
 assert_succeed "test -f '$shim_dir/dummy'"
+assert_contains "mise -C lazyproject ls dummy" "(lazy)"
+# and so does the bootstrap that runs outside reshim
+rm "$shim_dir/dummy"
+mise -C lazyproject env >/dev/null
+assert_succeed "test -f '$shim_dir/dummy'"
+
+# a project this process cannot read may need the command, so its shim stays
+rm "$MISE_CONFIG_DIR/config.toml"
+rm -r lazyproject
+mkdir -p proj-a proj-b
+cat >proj-a/mise.toml <<'TOML'
+[env]
+FROM_PROJECT_A = "1"
+
+[tools]
+dummy = "1.0.0"
+TOML
+cat >proj-b/mise.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", exclude_bins = ["dummy"] }
+TOML
+proj_a="$PWD/proj-a"
+proj_b="$PWD/proj-b"
+(cd proj-a && MISE_TRUSTED_CONFIG_PATHS="$proj_a" mise install && MISE_TRUSTED_CONFIG_PATHS="$proj_a" mise reshim)
+assert_succeed "test -f '$shim_dir/dummy'"
+(cd proj-b && MISE_TRUSTED_CONFIG_PATHS="$proj_b" mise reshim)
+assert_succeed "test -f '$shim_dir/dummy'"
+(cd proj-b && MISE_TRUSTED_CONFIG_PATHS="$proj_b" mise reshim --force)
+assert_succeed "test -f '$shim_dir/dummy'"
+
+# once that project is gone, the shim goes
+rm -r proj-a
+(cd proj-b && MISE_TRUSTED_CONFIG_PATHS="$proj_b" mise reshim)
+assert_fail "test -f '$shim_dir/dummy'"
+
+# the system shims serve every account, so only system config takes one away
+rm -r proj-b
+mise uninstall --all dummy
+export MISE_SYSTEM_CONFIG_FILE="$HOME/system-mise.toml"
+export MISE_SYSTEM_INSTALLS_DIR="$HOME/system-installs"
+export MISE_SYSTEM_SHIMS_DIR="$HOME/system-shims"
+cat >"$MISE_SYSTEM_CONFIG_FILE" <<'TOML'
+[tools]
+dummy = { version = "1.0.0", exclude_bins = ["dummy-exec-tiny"] }
+TOML
+mkdir -p sysproject
+cat >sysproject/mise.toml <<'TOML'
+[tools]
+dummy = { version = "1.0.0", exclude_bins = ["dummy", "dummy-exec-tiny"] }
+TOML
+mise install --system dummy@1.0.0
+mise -C sysproject reshim --system
+assert_succeed "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy'"
+assert_fail "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy-exec-tiny'"

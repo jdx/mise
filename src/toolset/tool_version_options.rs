@@ -788,15 +788,15 @@ impl ToolOptions {
             .is_none_or(|v| bool_value_or_default("skills", v, true))
     }
 
-    /// The commands the tool's `exclude_bins` option names, for this platform or for the
-    /// whole tool, which get no shim: a list, or a comma-separated string.
+    /// The commands the tool's `exclude_bins` option names, which get no shim: a list, or a
+    /// comma-separated string. It has no per-platform form, since a name the tool does not
+    /// have on a platform excludes nothing there.
     pub(crate) fn exclude_bins(&self) -> BTreeSet<String> {
-        use crate::backend::options::BackendOptions;
-        use crate::backend::platform_target::PlatformTarget;
-        let options = BackendOptions::new(self);
-        let names: Vec<&str> = match options
-            .platform_value_for_target("exclude_bins", &PlatformTarget::from_current())
-        {
+        if !self.opts.contains_key("exclude_bins") {
+            return BTreeSet::new();
+        }
+        let options = self.literal();
+        let names: Vec<&str> = match options.opts.get("exclude_bins") {
             Some(toml::Value::String(names)) => names.split(',').collect(),
             Some(toml::Value::Array(names)) => names.iter().filter_map(|v| v.as_str()).collect(),
             _ => vec![],
@@ -1362,9 +1362,7 @@ mod tests {
     use test_log::test;
 
     #[test]
-    fn exclude_bins_reads_lists_strings_and_this_platform() {
-        let platform = crate::backend::platform_target::PlatformTarget::from_current();
-        let key = format!("{}-{}", platform.os_name(), platform.arch_name());
+    fn exclude_bins_reads_lists_and_strings_as_literal_text() {
         let names = |text: &str| {
             let options: ToolVersionOptions = toml::from_str(text).unwrap();
             options.exclude_bins().into_iter().collect::<Vec<_>>()
@@ -1372,12 +1370,8 @@ mod tests {
         assert!(names("").is_empty());
         assert_eq!(names("exclude_bins = [\"b\", \"a\"]"), ["a", "b"]);
         assert_eq!(names("exclude_bins = \"a, b,\""), ["a", "b"]);
-        assert_eq!(
-            names(&format!(
-                "exclude_bins = [\"a\"]\n[platforms.{key}]\nexclude_bins = [\"b\"]"
-            )),
-            ["b"]
-        );
+        let escaped = crate::tera::escape_template_syntax("tool{");
+        assert_eq!(names(&format!("exclude_bins = ['{escaped}']")), ["tool{"]);
     }
 
     #[test]

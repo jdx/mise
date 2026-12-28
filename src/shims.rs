@@ -8,10 +8,14 @@ use crate::args::{BackendArg, ToolArg};
 use crate::backend::Backend;
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::ConfigFile;
-use crate::config::{Config, ConfigMap, Settings, SettingsExt, load_command_wrappers};
+use crate::config::{
+    Config, ConfigMap, Settings, SettingsExt, TrackedConfigFiles, load_command_wrappers,
+};
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path, is_generated_shell_shim};
 use crate::lock_file::LockFile;
-use crate::toolset::{ToolRequestSet, ToolSource, ToolVersion, ToolVersionList, Toolset};
+use crate::toolset::{
+    ToolRequest, ToolRequestSet, ToolSource, ToolVersion, ToolVersionList, Toolset,
+};
 use crate::{backend, dirs, env, fake_asdf, file};
 use color_eyre::eyre::{Result, bail, eyre};
 use eyre::WrapErr;
@@ -277,10 +281,7 @@ pub fn shim_farm_dirs() -> Vec<PathBuf> {
 /// write, and the function returns before locating the mise binary, so that steady
 /// state costs only the option checks.
 pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
-    // Each tool's bins with the names its own `exclude_bins` lists. The other configs that
-    // list the tool have a say too (see [`ExcludedToolBins`]), but reading them all is too
-    // slow here. This only adds shims, so a name they keep is left for the next reshim.
-    let mut bins_by_dir = BTreeMap::<PathBuf, Vec<(Vec<String>, BTreeSet<String>)>>::new();
+    let mut bins_by_dir = BTreeMap::<PathBuf, Vec<(Vec<String>, &ToolRequest)>>::new();
     let mut lazy_bins_error = None;
     for tv in missing {
         if tv.request.options().lazy != Some(true) {
@@ -304,7 +305,7 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
         bins_by_dir
             .entry(shims_dir)
             .or_default()
-            .push((bins, tv.request.options().exclude_bins()));
+            .push((bins, &tv.request));
     }
     if !bins_by_dir.is_empty() {
         // Locating the mise binary walks PATH, so defer it until a declaration
@@ -318,6 +319,27 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
         // that holds it.
         let _in_process_lock = RESHIM_LOCK.lock().await;
         for (shims_dir, tools) in bins_by_dir {
+            // Every config that lists a tool has a say in what it excludes. Reading them all
+            // takes a while, so do it only when a tool here asks to exclude something.
+            let tool_excluded = if tools
+                .iter()
+                .any(|(_, request)| !request.options().exclude_bins().is_empty())
+            {
+                let config = Config::get().await?;
+                let system = dirs::system_shims();
+                let scope = if file::storage_paths_eq(&dirs::shims(), &system) {
+                    ShimScope::Both
+                } else if shims_dir == system {
+                    ShimScope::System
+                } else {
+                    ShimScope::User
+                };
+                Box::pin(ConfiguredTools::load(&config, &shims_dir, &mise_bin, scope))
+                    .await?
+                    .excluded
+            } else {
+                ExcludedToolBins::default()
+            };
             // Bootstrap shims are written outside the reshim path, so they need the
             // same exclusion filter get_desired_shims applies, or a `mise env`/`x`/`run`
             // for a missing lazy tool restores a name reshim had just removed. Filter
@@ -328,10 +350,10 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
             // that unversioned shim through.
             let shims = tools
                 .iter()
-                .flat_map(|(bins, tool_excluded)| {
+                .flat_map(|(bins, request)| {
                     bins.iter()
                         .flat_map(|bin| platform_shim_names(&mise_bin, bin))
-                        .filter(|name| !shim_name_excluded(tool_excluded, name))
+                        .filter(|name| !tool_excluded.excludes(request, name))
                 })
                 .filter(|name| !shim_name_excluded(excluded, name))
                 .collect::<BTreeSet<String>>();
@@ -596,7 +618,7 @@ pub async fn reshim_for(
             let diffs = get_shim_diffs(config, &mise_bin, ts, &shims_dir, scope, false).await?;
             (diffs.desired, diffs.extra.into_iter().collect())
         } else {
-            let configured = ConfiguredTools::load(config).await?;
+            let configured = ConfiguredTools::load(config, &shims_dir, &mise_bin, scope).await?;
             let desired =
                 get_desired_shims(config, &configured, &mise_bin, ts, scope, force).await?;
             (desired.into_iter().collect(), vec![])
@@ -615,7 +637,7 @@ pub async fn reshim_for(
 
     let dedicated = is_dedicated_shims_dir(&shims_dir);
     let (desired, launchers, shims_to_stage, known_owned, prune_entries) = if full_rebuild {
-        let configured = ConfiguredTools::load(config).await?;
+        let configured = ConfiguredTools::load(config, &shims_dir, &mise_bin, scope).await?;
         let desired = get_desired_shims(config, &configured, &mise_bin, ts, scope, force).await?;
         let launchers = plugin_launchers(scope, &desired, &configured.excluded)?;
         let shims_to_stage = desired.iter().cloned().collect();
@@ -2073,7 +2095,7 @@ pub async fn get_shim_diffs(
     strict_lazy_bins: bool,
 ) -> Result<ShimDiffs> {
     let mise_bin = mise_bin.as_ref();
-    let configured = ConfiguredTools::load(config).await?;
+    let configured = ConfiguredTools::load(config, shims_dir, mise_bin, scope).await?;
     let (actual_shims, desired_shims) = tokio::join!(
         get_actual_shims(mise_bin, shims_dir),
         get_desired_shims(
@@ -2267,23 +2289,72 @@ fn shim_scope_contains_request(scope: ShimScope, request: &crate::toolset::ToolR
 /// The directory serves every project, so one project must not take a shim away from
 /// another: a name is excluded only when every config entry for the tool lists it.
 #[derive(Default)]
-struct ExcludedToolBins(HashMap<PathBuf, BTreeSet<String>>);
+struct ExcludedToolBins {
+    by_tool: HashMap<PathBuf, BTreeSet<String>>,
+    /// Names that keep the shim they have although every known entry excludes them.
+    kept: HashSet<String>,
+}
 
 impl ExcludedToolBins {
     /// Take one config entry for a tool into account.
     fn add_entry(&mut self, installs_path: &Path, bins: &BTreeSet<String>) {
         let keys: BTreeSet<String> = bins.iter().map(|bin| shim_name_key(bin)).collect();
-        self.0
+        self.by_tool
             .entry(installs_path.to_path_buf())
             .and_modify(|excluded| excluded.retain(|key| keys.contains(key)))
             .or_insert(keys);
     }
 
-    fn contains(&self, ba: &BackendArg, name: &str) -> bool {
-        self.0
-            .get(ba.installs_path())
-            .is_some_and(|excluded| excluded.contains(&shim_name_key(name)))
+    /// Whether `request`'s tool gets no shim for `name`. A request of a task or the command
+    /// line, for a tool no config lists, decides for itself.
+    fn excludes(&self, request: &ToolRequest, name: &str) -> bool {
+        let ba = installed_as(request);
+        if self.by_tool.contains_key(ba.installs_path()) {
+            self.contains(&ba, name)
+        } else {
+            shim_name_excluded(&request.options().exclude_bins(), name)
+        }
     }
+
+    fn contains(&self, ba: &BackendArg, name: &str) -> bool {
+        let key = shim_name_key(name);
+        !self.kept.contains(&key)
+            && self
+                .by_tool
+                .get(ba.installs_path())
+                .is_some_and(|excluded| excluded.contains(&key))
+    }
+
+    /// Keep the shims `shims_dir` already has for excluded names.
+    fn keep_existing(&mut self, shims_dir: &Path, mise_bin: &Path) -> Result<()> {
+        if !shims_dir.is_dir() || self.by_tool.values().all(|excluded| excluded.is_empty()) {
+            return Ok(());
+        }
+        for name in list_shims_in(shims_dir)? {
+            let key = shim_name_key(&name);
+            let path = shims_dir.join(&name);
+            // The directory can be shared with files that are not mise's.
+            if self
+                .by_tool
+                .values()
+                .any(|excluded| excluded.contains(&key))
+                && (is_mise_shim(&path, mise_bin)?
+                    || symlink_target_names_mise(&path)?
+                    || is_plugin_launcher(&path))
+            {
+                self.kept.insert(key);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The backend `request` is installed under, which is what the installed versions are listed
+/// by. It can differ from the one requested, as with `nix.prefer`.
+fn installed_as(request: &ToolRequest) -> BackendArg {
+    ToolVersion::new(request.clone(), request.version())
+        .ba()
+        .clone()
 }
 
 /// The tools of the loaded configs and of every other tracked one.
@@ -2293,12 +2364,21 @@ struct ConfiguredTools {
 }
 
 impl ConfiguredTools {
-    async fn load(config: &Arc<Config>) -> Result<Self> {
-        let tracked = config
+    /// Read the configs, for the shims in `shims_dir`. Only system config excludes names from
+    /// the system shims, which serve every account.
+    async fn load(
+        config: &Arc<Config>,
+        shims_dir: &Path,
+        mise_bin: &Path,
+        scope: ShimScope,
+    ) -> Result<Self> {
+        let TrackedConfigFiles {
+            files: tracked,
+            unread,
+        } = config
             .get_tracked_config_files_quietly()
             .await
-            .wrap_err("failed to load tracked configs for shims")?
-            .files;
+            .wrap_err("failed to load tracked configs for shims")?;
         let config_files = config.config_files.iter().chain(
             tracked
                 .iter()
@@ -2321,18 +2401,34 @@ impl ConfiguredTools {
                 },
             };
             for request in set.tools.values().flatten() {
-                if request.is_os_supported() {
+                if request.is_os_supported()
+                    && (scope != ShimScope::System || shim_scope_contains_request(scope, request))
+                {
                     excluded.add_entry(
-                        request.ba().installs_path(),
+                        installed_as(request).installs_path(),
                         &request.options().exclude_bins(),
                     );
                 }
             }
             for short in unknown {
                 let ba = BackendArg::from(short.as_str());
+                let ba = ba.with_registry_install().unwrap_or(ba);
                 excluded.add_entry(ba.installs_path(), &BTreeSet::new());
             }
             files.push((path.clone(), cf.clone(), set));
+        }
+        // A project this process cannot read, such as one trusted only through another
+        // process's `MISE_TRUSTED_CONFIG_PATHS`, may be using a command the others exclude.
+        // Take no shim away until it can be read, as `sync_command_wrapper_shims` does.
+        if let Some(path) = unread
+            .keys()
+            .find(|path| !config.config_files.contains_key(*path))
+        {
+            debug!(
+                "keeping the shims exclude_bins names: the tools of {} are unknown",
+                display_path(path)
+            );
+            excluded.keep_existing(shims_dir, mise_bin)?;
         }
         Ok(Self { files, excluded })
     }
@@ -2483,7 +2579,7 @@ async fn get_desired_shims(
             Ok(Some(bins)) => shims.extend(
                 bins.into_iter()
                     .flat_map(|bin| platform_shim_names(_mise_bin, &bin))
-                    .filter(|name| !configured.excluded.contains(request.ba(), name)),
+                    .filter(|name| !configured.excluded.excludes(request, name)),
             ),
             Ok(None) => {}
             Err(err) if strict_lazy_bins => return Err(err),
@@ -2498,14 +2594,11 @@ async fn get_desired_shims(
         .filter(|request| shim_scope_contains_request(scope, request))
     {
         match request.lazy_bins() {
-            Ok(Some(bins)) => {
-                let excluded = request.options().exclude_bins();
-                shims.extend(
-                    bins.into_iter()
-                        .flat_map(|bin| platform_shim_names(_mise_bin, &bin))
-                        .filter(|name| !shim_name_excluded(&excluded, name)),
-                )
-            }
+            Ok(Some(bins)) => shims.extend(
+                bins.into_iter()
+                    .flat_map(|bin| platform_shim_names(_mise_bin, &bin))
+                    .filter(|name| !configured.excluded.excludes(request, name)),
+            ),
             Ok(None) => {}
             Err(err) if strict_lazy_bins => return Err(err),
             Err(err) => warn!("Skipping invalid lazy shim declaration: {err:#}"),
@@ -2567,7 +2660,10 @@ pub(crate) fn lazy_bins_keep_a_shim(bins: &[String], tool_excluded: &BTreeSet<St
     bins.iter()
         .flat_map(|bin| platform_shim_names(&mise_bin, bin))
         .any(|name| {
-            !shim_name_excluded(excluded, &name) && !shim_name_excluded(tool_excluded, &name)
+            // Another config can keep a shim this tool's own entry excludes.
+            !shim_name_excluded(excluded, &name)
+                && (!shim_name_excluded(tool_excluded, &name)
+                    || shim_farm_dirs().iter().any(|dir| dir.join(&name).exists()))
         })
 }
 
