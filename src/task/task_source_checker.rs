@@ -493,7 +493,7 @@ pub(crate) async fn save_checksum(
     dependency_snapshot: Option<&str>,
 ) -> Result<()> {
     if task.sources.is_empty() {
-        remove_superseded_baselines(task, config).await?;
+        remove_superseded_baseline(task, config).await?;
         return Ok(());
     }
     let root = task_cwd(task, config).await?;
@@ -547,10 +547,8 @@ pub(crate) async fn save_checksum(
         }
         // Replaced whole: writing in place could leave the end of an overlapping run's longer
         // list of upstream projects behind this one's hash.
-        file::write_atomic_unsynced(&path, baseline_contents(task, &hash))?;
-        // Again, and only once this baseline is written: of two overlapping runs in different
-        // freshness modes, the later one to get here then always removes the other's.
-        remove_superseded_baselines(task, config).await?;
+        let content_hash = Settings::get().task.source_freshness_hash_contents;
+        file::write_atomic_unsynced(&path, baseline_contents(task, content_hash, &hash))?;
     }
     // This run did all of the task's work.
     let _ = std::fs::remove_file(partial_run_path(task, &root));
@@ -624,15 +622,30 @@ fn task_state_key(task: &Task, root: &Path) -> String {
 }
 
 /// What a baseline file holds: the source hash and, for a task with `^glob` entries, the
-/// expanded `sources` it was taken with. Both are in one file, so that no interrupted or
-/// overlapping run can pair the hash and modification time of one run with the upstream
-/// projects of another.
-fn baseline_contents(task: &Task, source_hash: &str) -> String {
+/// freshness mode it is for and the expanded `sources` it was taken with. All of it is in one
+/// file, which the next complete run replaces whatever its mode or upstream projects, so no
+/// interrupted or overlapping run leaves behind a baseline for outputs that are gone.
+fn baseline_contents(task: &Task, content_hash: bool, source_hash: &str) -> String {
     if task.tracks_upstream_sources() {
-        format!("{source_hash}\n{}", task.sources.join("\n"))
+        let mode = baseline_mode(content_hash);
+        format!("{mode} {source_hash}\n{}", task.sources.join("\n"))
     } else {
         source_hash.to_string()
     }
+}
+
+fn baseline_mode(content_hash: bool) -> &'static str {
+    if content_hash { "content" } else { "metadata" }
+}
+
+/// The source hash in the contents of a baseline file, see [`baseline_contents`]. `None` for
+/// one that is for the other freshness mode.
+fn hash_in_baseline<'a>(task: &Task, content_hash: bool, baseline: &'a str) -> Option<&'a str> {
+    if !task.tracks_upstream_sources() {
+        return Some(baseline);
+    }
+    let (mode, source_hash) = baseline.split('\n').next()?.split_once(' ')?;
+    (mode == baseline_mode(content_hash)).then_some(source_hash)
 }
 
 /// Advances the baseline of a task whose check found nothing to do. Returns whether the task
@@ -650,42 +663,45 @@ fn refresh_baseline(
         return Ok(true);
     }
     let baseline = file::read_to_string(&path)?;
-    if hash_in_baseline(&baseline) != source_hash {
+    if hash_in_baseline(task, content_hash, &baseline) != Some(source_hash) {
         debug!("another run replaced {}", path.display());
         return Ok(false);
     }
     // Never written here, which could undo the baseline of a run finishing now. One taken with
     // other upstream projects stays as it is, since its time tells what changed for those.
-    if baseline == baseline_contents(task, source_hash) {
+    if baseline == baseline_contents(task, content_hash, source_hash) {
         file::touch_file(&path)?;
     }
     Ok(true)
 }
 
-/// Removes the baselines of a task with `^glob` entries that this run does not replace. They
-/// can be from other upstream projects, and once those are back they would match, although
-/// the outputs are from this run. Called before the outputs change, by a run or by a restore
-/// from the artifact cache, so that one which is then interrupted leaves none behind.
-///
-/// That is the other freshness mode's baseline, and this mode's too when the last upstream
-/// project left and took every source with it.
-pub(crate) async fn remove_superseded_baselines(task: &Task, config: &Arc<Config>) -> Result<()> {
+/// Removes the baseline of a task with `^glob` entries when it is for the other freshness mode,
+/// or when the last upstream project left and took every source with it. Once that mode or
+/// project is back it would match, although the outputs are from this run. Called before the
+/// outputs change, by a run or by a restore from the artifact cache, so that one which is then
+/// interrupted does not leave it behind.
+pub(crate) async fn remove_superseded_baseline(task: &Task, config: &Arc<Config>) -> Result<()> {
     if !task.tracks_upstream_sources() {
         return Ok(());
     }
     let root = task_cwd(task, config).await?;
-    let current = Settings::get().task.source_freshness_hash_contents;
-    for content_hash in [false, true] {
-        if content_hash != current || task.sources.is_empty() {
-            file::remove_file_if_exists(sources_hash_path(task, &root, content_hash))?;
-        }
+    let content_hash = Settings::get().task.source_freshness_hash_contents;
+    if task.sources.is_empty() || source_existing_hash(task, &root, content_hash).is_none() {
+        file::remove_file_if_exists(sources_hash_path(task, &root, content_hash))?;
     }
     Ok(())
 }
 
-/// Get the path to store source hashes for a task
+/// Get the path to store source hashes for a task. Each freshness mode has its own, except
+/// for a task with `^glob` entries, see [`baseline_contents`].
 fn sources_hash_path(task: &Task, root: &Path, content_hash: bool) -> PathBuf {
-    let suffix = if content_hash { "-content" } else { "" };
+    let suffix = if task.tracks_upstream_sources() {
+        "-upstream"
+    } else if content_hash {
+        "-content"
+    } else {
+        ""
+    };
     dirs::STATE
         .join("task-sources")
         .join(format!("{}{suffix}", task_state_key(task, root)))
@@ -742,7 +758,8 @@ pub(crate) async fn source_baseline(
     let Some((time, baseline)) = read_with_time(&path) else {
         return Ok(None);
     };
-    let covers_these_projects = baseline == baseline_contents(task, hash_in_baseline(&baseline));
+    let covers_these_projects = hash_in_baseline(task, content_hash, &baseline)
+        .is_some_and(|hash| baseline == baseline_contents(task, content_hash, hash));
     Ok(covers_these_projects.then_some(SourceBaseline::Time(time)))
 }
 
@@ -756,17 +773,12 @@ fn read_with_time(path: &Path) -> Option<(SystemTime, String)> {
     Some((time, contents))
 }
 
-/// The source hash in the contents of a baseline file. See [`baseline_contents`].
-fn hash_in_baseline(baseline: &str) -> &str {
-    baseline.split('\n').next().unwrap_or_default()
-}
-
 /// Get the existing source hash for a task, if it exists
 fn source_existing_hash(task: &Task, root: &Path, content_hash: bool) -> Option<String> {
     let path = sources_hash_path(task, root, content_hash);
     if path.exists() {
         let baseline = file::read_to_string(&path).unwrap_or_default();
-        Some(hash_in_baseline(&baseline).to_string())
+        hash_in_baseline(task, content_hash, &baseline).map(str::to_string)
     } else {
         None
     }

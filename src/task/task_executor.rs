@@ -930,7 +930,7 @@ impl TaskExecutor {
                         } else {
                             Self::check_interruption(allow_during_interruption)?;
                             Box::pin(
-                                crate::task::task_source_checker::remove_superseded_baselines(
+                                crate::task::task_source_checker::remove_superseded_baseline(
                                     task, config,
                                 ),
                             )
@@ -1247,7 +1247,7 @@ impl TaskExecutor {
         }
 
         if !parallel_script && !self.dry_run {
-            Box::pin(crate::task::task_source_checker::remove_superseded_baselines(task, config))
+            Box::pin(crate::task::task_source_checker::remove_superseded_baseline(task, config))
                 .await?;
         }
 
