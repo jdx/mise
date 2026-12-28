@@ -275,36 +275,55 @@ impl ProjectLock {
         if names.len() == 1 {
             return Ok(blame(names, along.err().unwrap_or(TAKES_ANOTHER)));
         }
-        // Mostly it is one of them. The others can need each other.
+        // How many exemptions of a package there are without its fixes.
+        let least = |kept: &Exemptions, name: &str| kept.get(name).map_or(0, |known| known.len());
+        // Mostly it is one of them. The others can need each other, or an older fix of it,
+        // which is what is tried next.
         for name in names {
-            let mut others = exemptions.clone();
-            leave_out(&mut others, name);
-            if attempt(&others)?.is_ok_and(|young| young.is_subset(&usual)) {
-                let why = along.err().unwrap_or(TAKES_ANOTHER);
-                return Ok(blame(std::slice::from_ref(name), why));
+            let known = &exemptions[name];
+            for len in (least(&kept, name)..known.len()).rev() {
+                let mut others = exemptions.clone();
+                match len {
+                    0 => others.remove(name),
+                    _ => others.insert(name.clone(), known[..len].to_vec()),
+                };
+                if attempt(&others)?.is_ok_and(|young| young.is_subset(&usual)) {
+                    let why = along.err().unwrap_or(TAKES_ANOTHER);
+                    return Ok(blame(std::slice::from_ref(name), why));
+                }
             }
         }
         // Otherwise add them one by one. One that uv cannot take yet can need a later one.
         let mut blamed = blame(names, "");
         loop {
-            let left = blamed.len();
+            let mut has_added = false;
             for name in names {
                 if !blamed.contains_key(name) {
                     continue;
                 }
-                kept.insert(name.clone(), exemptions[name].clone());
-                let why = match attempt(&kept)? {
-                    Ok(young) if young.is_subset(&usual) => {
-                        blamed.remove(name);
-                        continue;
+                let known = &exemptions[name];
+                for len in (least(&kept, name) + 1..=known.len()).rev() {
+                    let mut more = kept.clone();
+                    more.insert(name.clone(), known[..len].to_vec());
+                    let is_newest = len == known.len();
+                    let why = match attempt(&more)? {
+                        Ok(young) if young.is_subset(&usual) => {
+                            kept = more;
+                            has_added = true;
+                            if is_newest {
+                                blamed.remove(name);
+                            }
+                            break;
+                        }
+                        Ok(_) => TAKES_ANOTHER.to_string(),
+                        Err(why) => why,
+                    };
+                    if is_newest {
+                        blamed.insert(name.clone(), why);
                     }
-                    Ok(_) => TAKES_ANOTHER.to_string(),
-                    Err(why) => why,
-                };
-                leave_out(&mut kept, name);
-                blamed.insert(name.clone(), why);
+                }
             }
-            if blamed.is_empty() || blamed.len() == left {
+            if blamed.is_empty() || !has_added {
                 return Ok(blamed);
             }
         }
@@ -1135,6 +1154,32 @@ mod tests {
             Ok(format!("{}{young}", uv_lock(&[moved])))
         });
         assert_eq!(read(), holds);
+        // A fix can need another package's older one, when uv cannot take the newer.
+        let lock_c = self::lock(
+            dir.path(),
+            &[
+                ("a", "1.0.1"),
+                ("a", "1.0.2"),
+                ("b", "1.0.1"),
+                ("c", "1.0.1"),
+            ],
+        );
+        for bad_c in [false, true] {
+            let mut fixes = Exemptions::from(fixes.clone());
+            let newer = exemption("1.0.2", "2026-01-13");
+            fixes.get_mut("a").unwrap().push(newer);
+            run(&lock_c, &before, fixes, |args| {
+                let has = |name: &&str| args.contains(&format!("-package={name}="));
+                let fixed = ["a", "b", "c"].into_iter().filter(has).collect_vec();
+                let lacks_a = fixed.contains(&"b") && !fixed.contains(&"a");
+                if args.contains("a=2026-01-13") || lacks_a || bad_c && fixed.contains(&"c") {
+                    bail!("no solution");
+                }
+                Ok(locked(&fixed))
+            });
+            let good: &[&str] = if bad_c { &["a", "b"] } else { &["a", "b", "c"] };
+            assert_eq!(read(), locked(good));
+        }
         // When uv fails in any case, it runs once more without them, and says so.
         let runs = run(&lock, &before, fixes.into(), |args| match args {
             "" => Ok(before.clone()),
