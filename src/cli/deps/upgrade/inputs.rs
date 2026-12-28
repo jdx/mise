@@ -124,7 +124,24 @@ impl ProjectLock {
         let repo = run(dir, &["rev-parse", "--show-toplevel"], &[])?;
         let repo = dunce::canonicalize(repo)?;
         let mut files = BTreeSet::new();
-        for file in self.manifests(&repo)? {
+        let mut inputs = self.manifests(&repo)?;
+        match self.provider {
+            "bundler" => {
+                let project = dunce::canonicalize(dir)?;
+                let is_ruby = |path: &&PathBuf| !path.ends_with(".bundle/config");
+                let named = inputs.iter().filter(is_ruby);
+                let named = named.map(|path| ruby_files(path, &project));
+                let named = named.collect::<Result<Vec<_>>>()?;
+                inputs.extend(named.into_iter().flatten());
+            }
+            "uv" => {
+                let names = [".python-version", ".python-versions"].iter();
+                let paths = names.map(|name| dir.join(name));
+                inputs.extend(paths.filter(|path| path.is_file()));
+            }
+            _ => {}
+        }
+        for file in inputs {
             let real = dunce::canonicalize(&file)
                 .wrap_err_with(|| format!("reading {}", file.display()))?;
             let path = real.strip_prefix(&repo);
@@ -200,6 +217,37 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
         files.push(included);
     }
     Ok(())
+}
+
+// The files with a Ruby version that a Gemfile names. Bundler has them next to it,
+// or in older releases next to the project's own. Fails for an include that
+// `gemfiles` does not see.
+fn ruby_files(path: &Path, project: &Path) -> Result<Vec<PathBuf>> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beval_gemfile\b").unwrap());
+    static RUBY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\bruby\b.*(?:\bfile:|:file\s*=>)\s*(?:'([^'\\]+)'|"([^"\\#]+)")"#).unwrap()
+    });
+    let mut files = vec![];
+    for line in std::fs::read_to_string(path)?.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if INCLUDE.find(line).is_some_and(|found| found.start() > 0) {
+            bail!(
+                "expected eval_gemfile at the start of a line in {}",
+                path.display()
+            );
+        }
+        if let Some(found) = RUBY.captures(line) {
+            let name = found.get(1).or_else(|| found.get(2)).expect("a file name");
+            let dirs = path.parent().into_iter().chain([project]);
+            let paths = dirs.map(|dir| dir.join(name.as_str()));
+            files.extend(paths.filter(|path| path.is_file()));
+        }
+    }
+    Ok(files)
 }
 
 // Bundler records local sources in PATH sections. The Gemfile is Ruby,
@@ -580,5 +628,37 @@ fn uv_local_source(path: PathBuf, files: &mut Vec<PathBuf>) {
                 .into_iter()
                 .filter(|file| file.is_file()),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gemfile_names_the_other_files_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let version = nested.join("version.txt");
+        std::fs::write(&version, "3.4.1").unwrap();
+        let gemfile = nested.join("Gemfile");
+        let read = |text: &str| {
+            std::fs::write(&gemfile, text).unwrap();
+            ruby_files(&gemfile, dir.path())
+        };
+        for text in [
+            "ruby file: 'version.txt'",
+            "  ruby(:file => \"version.txt\")",
+            "eval_gemfile 'other'\nruby file: \"version.txt\"",
+        ] {
+            assert_eq!(read(text).unwrap(), [version.clone()], "{text}");
+        }
+        assert!(
+            read("ruby '3.4.1'\n# if true; eval_gemfile 'x'; end")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(read("if true; eval_gemfile 'x'; end").is_err());
     }
 }

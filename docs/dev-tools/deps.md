@@ -596,6 +596,7 @@ mise deps upgrade npm --bump --allowed-version 'typescript=<7'
 providers. If another package's update needs an excluded package to move, or a
 version that is not allowed, mise reports it and keeps the previous lockfile. A
 custom provider is not checked: mise only leaves the package out of what it asks for.
+An excluded package can still leave the lockfile when nothing requires it any more.
 With Cargo, both need version 1.97 or newer. The same limits for scheduled pull
 requests are [group keys](/dev-tools/update-groups.html#hold-packages-back).
 
