@@ -32,7 +32,7 @@ struct Exemption {
     /// when it took one that is too young.
     pinned: bool,
     /// Whether uv may be told that. Not for a fix when uv.lock also has a version
-    /// without an advisory, which a pin would remove.
+    /// that is newer or has no advisory, which a pin would remove.
     can_pin: bool,
     /// Whether uv.lock has the version already.
     is_locked: bool,
@@ -61,11 +61,10 @@ impl ProjectLock {
         });
         let locked = all_packages(&self.lockfile, &before).unwrap_or_default();
         for (name, fixes) in &self.fixes.releases {
-            let mut versions = locked.iter().filter(|(n, _)| n == name);
-            let can_pin = versions.all(|package| self.fixes.affected.contains(package));
             // The newest fix last, to be tried first.
-            for version in fixes {
-                let version = version.to_string();
+            for fix in fixes {
+                let can_pin = self.can_pin(&locked, name, fix);
+                let version = fix.to_string();
                 match pypi_release(name, &version).await {
                     Ok((first, _)) if first <= cutoff => {}
                     Ok((_, published)) => {
@@ -78,6 +77,17 @@ impl ProjectLock {
             }
         }
         self.run_uv(cmd, &before, cutoff, exemptions, execute)
+    }
+
+    /// Whether uv may be told to take no other version of `name` than `fix`, which
+    /// removes every one that is `locked`: they all have an advisory, and none is
+    /// newer.
+    fn can_pin(&self, locked: &BTreeSet<(String, String)>, name: &str, fix: &Release) -> bool {
+        let mut locked = locked.iter().filter(|(n, _)| n == name);
+        locked.all(|package| {
+            let version = Release::parse("PyPI", &package.1);
+            self.fixes.affected.contains(package) && version.is_some_and(|v| v <= *fix)
+        })
     }
 
     /// Runs uv until every version it locks is old enough or one of `exemptions`,
@@ -641,6 +651,33 @@ mod tests {
         });
         assert_eq!(runs.len(), 3);
         assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), fixed);
+    }
+
+    #[test]
+    fn a_fix_is_pinned_only_when_it_replaces_older_vulnerable_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let can_pin = |versions: &[&str], affected: &[&str]| {
+            let named = |versions: &[&str]| -> BTreeSet<_> {
+                let versions = versions.iter();
+                versions.map(|v| ("a".to_string(), v.to_string())).collect()
+            };
+            let fixes = Fixes {
+                affected: named(affected),
+                ..Default::default()
+            };
+            let mut lock = lock(dir.path(), &[]);
+            lock.fixes = fixes.into();
+            lock.can_pin(
+                &named(versions),
+                "a",
+                &Release::parse("PyPI", "1.0.1").unwrap(),
+            )
+        };
+        assert!(can_pin(&["1.0.0"], &["1.0.0"]));
+        assert!(can_pin(&["0.9", "1.0.0"], &["0.9", "1.0.0"]));
+        assert!(!can_pin(&["0.9", "1.0.0"], &["1.0.0"]));
+        // It would move 2.0.0 back.
+        assert!(!can_pin(&["1.0.0", "2.0.0"], &["1.0.0", "2.0.0"]));
     }
 
     #[test]
