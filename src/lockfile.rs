@@ -1771,6 +1771,68 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
     }
 }
 
+/// `existing`, the record a lockfile that vouches for nothing has, with only
+/// the URLs `resolved` names too. Merged with `resolved` by
+/// [`merge_platform_info`], it gives a record whose every URL the resolution
+/// gave, and which keeps the pins `existing` has for them. Also returns what
+/// it left out that the merge would have kept. That names no URL, since a
+/// secret in the path of one would not be redacted.
+fn without_unresolved_urls(
+    existing: &PlatformInfo,
+    resolved: &PlatformInfo,
+) -> (PlatformInfo, Vec<&'static str>) {
+    let mut left_out = Vec::new();
+    let mut kept = existing.clone();
+    if resolved.url.is_none() && existing.url.is_some() {
+        left_out.push("the URL");
+        kept = PlatformInfo {
+            additional_artifacts: existing.additional_artifacts.clone(),
+            nix_record: existing.nix_record.clone(),
+            url_api: existing.url_api.clone(),
+            ..existing.without_artifact_data()
+        };
+    }
+    if resolved.url_api.is_none() && kept.url_api.take().is_some() {
+        left_out.push("the API URL");
+    }
+    // Paired by position when merged, so in the order `resolved` has them.
+    kept.additional_artifacts = resolved
+        .additional_artifacts
+        .iter()
+        .map(|fresh| {
+            let mut artifact = existing
+                .additional_artifacts
+                .iter()
+                .find(|old| old.url == fresh.url)
+                .unwrap_or(fresh)
+                .clone();
+            if fresh.url_api.is_none() && artifact.url_api.take().is_some() {
+                left_out.push("the API URL of an additional artifact");
+            }
+            artifact
+        })
+        .collect();
+    // The ones past those a merge pairs, which it would keep.
+    let unpaired = (existing.additional_artifacts.iter()).skip(resolved.additional_artifacts.len());
+    for artifact in unpaired {
+        let named = |fresh: &ArtifactInfo| fresh.url == artifact.url;
+        if !resolved.additional_artifacts.iter().any(named) {
+            left_out.push("an additional artifact");
+        }
+    }
+    // The tree digest is also of the artifacts left out.
+    if existing.additional_artifacts.len() > resolved.additional_artifacts.len()
+        || additional_artifacts_changed(
+            &existing.additional_artifacts,
+            &resolved.additional_artifacts,
+        )
+    {
+        kept.tree = None;
+        kept.tree_source = None;
+    }
+    (kept, left_out)
+}
+
 /// The tree digest a merge keeps, and where it came from: `ours`, or
 /// `theirs` when that describes the same artifacts. A digest mise computed
 /// itself wins over one from mise-versions ([`ChecksumSource::VersionsHost`])
@@ -4446,6 +4508,29 @@ impl Lockfile {
         }
     }
 
+    /// [`Self::platform_info_to_write`] for a lockfile that does not get to
+    /// name a place to download from ([`names_no_downloads`]): a record that
+    /// changes keeps no URL that `platform_info` does not have, since the pins
+    /// it keeps are checked by downloading. Also returns what was left out.
+    pub(crate) fn resolved_platform_info_to_write(
+        &self,
+        short: &str,
+        version: &str,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+        platform_info: PlatformInfo,
+    ) -> (PlatformInfo, Vec<&'static str>) {
+        let Some(existing) = self.platform_info(short, version, options, platform_key) else {
+            return (platform_info, Vec::new());
+        };
+        let merged = merge_platform_info(existing, platform_info.clone());
+        if existing.same_persisted_data(&merged) {
+            return (merged, Vec::new());
+        }
+        let (existing, left_out) = without_unresolved_urls(existing, &platform_info);
+        (merge_platform_info(&existing, platform_info), left_out)
+    }
+
     /// Write `info`, the record [`Self::platform_info_to_write`] gave, as it is.
     pub(crate) fn put_platform_info(
         &mut self,
@@ -5275,6 +5360,15 @@ pub(crate) fn lockfile_is_trusted(config: &Config, lockfile: &Path) -> bool {
             && (!safe || crate::config::is_global_config(path))
             && crate::config::config_file::is_path_trusted(path)
         })
+}
+
+/// Whether refreshing the lock entry of `request` must send no request to a URL
+/// that only the lockfile names. A project's lockfile vouches for nothing in
+/// safe mode ([`lockfile_is_trusted`]), so there `mise lock` downloads from the
+/// URLs the resolution gives. Only a tool that global or system config alone
+/// declares is locked in a lockfile the operator keeps.
+pub(crate) fn names_no_downloads(request: &ToolRequest) -> bool {
+    Settings::safe_mode() && !request.is_global_config_tool()
 }
 
 /// Whether writing the lockfile symlink `link` may replace `target`, the

@@ -901,6 +901,24 @@ pub(crate) fn old_pin_download<'a>(
     )
 }
 
+/// The API URL to check an old pin through: `old`, the one its entry recorded,
+/// or, for a request that must not go to a URL only the lockfile names
+/// ([`names_no_downloads`](super::names_no_downloads)), the one the resolution
+/// gives, `new`, unless both are the same.
+fn old_pin_api_url<'a>(
+    tr: &crate::toolset::ToolRequest,
+    old: Option<&'a str>,
+    new: Option<&'a str>,
+) -> Option<&'a str> {
+    use crate::backend::static_helpers::is_lock_url;
+    let resolved = || new.is_some_and(|new| is_lock_url(old, new));
+    if !super::names_no_downloads(tr) || resolved() {
+        old
+    } else {
+        new
+    }
+}
+
 /// The md5 or sha1 pins of `old`, an entry whose URLs held a login, replaced in
 /// `new` by the sha256 of each artifact both name. The artifact is downloaded
 /// from `old`'s URLs, with the login, or from the API URL alone the install
@@ -927,14 +945,20 @@ async fn upgrade_weak_pins_recorded_with_a_login(
     {
         let mut expected = vec![(pin.as_str(), LOCKED_CHECKSUM)];
         expected.extend(new.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM)));
+        let old_api = old_pin_api_url(tr, old.url_api.as_deref(), download_url_api(new));
         let (url, url_api, headers) = old_pin_download(
-            (old_url, old.url_api.as_deref()),
+            (old_url, old_api),
             api_only_download_url(new.download_url.as_ref(), new.download_url_api.as_ref()),
             (new.url.as_deref(), new.url_api.as_deref()),
             new.download_headers.as_ref(),
         );
-        new.checksum =
-            Some(artifact_checksum(Some(tr), &url, url_api.as_deref(), headers, &expected).await?);
+        new.checksum = Some(
+            artifact_checksum(Some(tr), &url, url_api.as_deref(), headers, &expected)
+                .await
+                .wrap_err(
+                    "cannot check the md5 or sha1 checksum in mise.lock, so it is not replaced",
+                )?,
+        );
         new.checksum_source = None;
         verified.push(CheckedPin {
             artifact: None,
@@ -952,8 +976,10 @@ async fn upgrade_weak_pins_recorded_with_a_login(
         };
         let mut expected = vec![(pin.as_str(), LOCKED_CHECKSUM)];
         expected.extend(artifact.checksum.as_deref().map(|c| (c, RELEASE_CHECKSUM)));
+        let (_, new_api) = artifact_download_urls(artifact);
+        let old_api = old_pin_api_url(tr, old.url_api.as_deref(), new_api.as_deref());
         let (url, url_api, headers) = old_pin_download(
-            (&old.url, old.url_api.as_deref()),
+            (&old.url, old_api),
             api_only_download_url(
                 artifact.download_url.as_ref(),
                 artifact.download_url_api.as_ref(),
@@ -961,8 +987,13 @@ async fn upgrade_weak_pins_recorded_with_a_login(
             (Some(&artifact.url), artifact.url_api.as_deref()),
             artifact.download_headers.as_ref(),
         );
-        artifact.checksum =
-            Some(artifact_checksum(Some(tr), &url, url_api.as_deref(), headers, &expected).await?);
+        artifact.checksum = Some(
+            artifact_checksum(Some(tr), &url, url_api.as_deref(), headers, &expected)
+                .await
+                .wrap_err(
+                    "cannot check the md5 or sha1 checksum in mise.lock, so it is not replaced",
+                )?,
+        );
         artifact.checksum_source = None;
         verified.push(CheckedPin {
             artifact: Some(index),
@@ -1097,6 +1128,15 @@ pub(super) fn conda_package_conflict(
         other,
         other_package: existing.clone(),
         lockfile: None,
+    })
+}
+
+/// Whether a `[conda-packages]` entry that `info` names is recorded with a login.
+fn conda_deps_have_login(previous: &Lockfile, platform: &str, info: &PlatformInfo) -> bool {
+    info.conda_deps.iter().flatten().any(|key| {
+        previous
+            .get_conda_package(platform, key)
+            .is_some_and(|package| has_login(&package.url))
     })
 }
 
@@ -1504,6 +1544,12 @@ pub async fn generate(
             .as_ref()
             .and_then(|info| reused_resolution(info, &tv.version))
             .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info))
+            // A package recorded with a login is downloaded to check it once the login
+            // is left out, from a URL only the lockfile names if the entry is reused.
+            .filter(|info| {
+                !super::names_no_downloads(&tv.request)
+                    || !conda_deps_have_login(previous, &platform.to_key(), info)
+            })
             .filter(|info| {
                 // As in is_current, resolve Nix through the selected catalog.
                 // Online hosted requests must refresh even a warm shard.
