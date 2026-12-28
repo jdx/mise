@@ -4,6 +4,7 @@
 //! without their files: nothing a submodule contains is
 //! read, and no hook of one runs.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -17,6 +18,7 @@ use super::planner::{Change, Plan, Planner, Takes, cutoff};
 use crate::cli::upgrade_pr::links;
 
 const MODULES: &str = ".gitmodules";
+const NEEDS_GIT: &str = "running git, which the git-submodule provider needs";
 /// The transports a submodule may use, unless `GIT_ALLOW_PROTOCOL` says
 /// otherwise. A repository chooses its submodules' addresses, so ones that
 /// read local files, run a command or skip authentication are left out.
@@ -99,10 +101,9 @@ fn plan(root: &Path, opts: &Options) -> Result<Plan> {
     if !is_repository_root(root)? {
         bail!("git-submodule updates the submodules at the root of a repository; run it there");
     }
-    // The plan is for these addresses and branches. Read first, so a change
-    // while they are parsed is found when the plan is applied.
-    let text = std::fs::read_to_string(root.join(MODULES))?;
-    let modules = Module::read_all(root)?;
+    // The plan is for these addresses and branches.
+    let text = read_modules(root)?.unwrap_or_default();
+    let modules = Module::parse_all(root, &text)?;
     for name in &opts.package {
         if !modules.iter().any(|module| &module.name == name) {
             bail!("no submodule is named {name} in {MODULES}");
@@ -191,22 +192,27 @@ impl Module {
     /// The submodules at `root` that have a gitlink. One with `update = none`
     /// is not for git to update, so it is not for mise either.
     fn read_all(root: &Path) -> Result<Vec<Self>> {
-        let file = root.join(MODULES);
-        let Ok(meta) = file.symlink_metadata() else {
-            return Ok(vec![]);
-        };
-        if !meta.is_file() {
-            bail!("expected a regular file: {}", file.display());
+        match read_modules(root)? {
+            Some(text) => Self::parse_all(root, &text),
+            None => Ok(vec![]),
         }
+    }
+
+    /// The same for the `.gitmodules` in `text`.
+    fn parse_all(root: &Path, text: &str) -> Result<Vec<Self>> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(text.as_bytes())?;
+        file.rewind()?;
         let mut cmd = git(root);
-        cmd.args(["config", "--no-includes", "-z", "--file", MODULES])
-            .args(["--get-regexp", r"^submodule\."]);
+        cmd.args(["config", "--no-includes", "-z", "--file", "-"])
+            .args(["--get-regexp", r"^submodule\."])
+            .stdin(file);
         // It exits with 1 when nothing matches.
-        let output = output(&mut cmd)?;
+        let output = cmd.output().wrap_err(NEEDS_GIT)?;
         if output.status.code() == Some(1) {
             return Ok(vec![]);
         }
-        let config = text(&mut cmd, output)?;
+        let config = self::text(&mut cmd, output)?;
         Ok(modules(&config, &gitlinks(&read_gitlinks(root)?)))
     }
 
@@ -743,6 +749,18 @@ fn short(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
+/// The text of `.gitmodules`, if there is one.
+fn read_modules(root: &Path) -> Result<Option<String>> {
+    let file = root.join(MODULES);
+    let Ok(meta) = file.symlink_metadata() else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        bail!("expected a regular file: {}", file.display());
+    }
+    Ok(Some(std::fs::read_to_string(&file)?))
+}
+
 fn is_repository_root(root: &Path) -> Result<bool> {
     let mut cmd = git(root);
     cmd.args(["rev-parse", "--show-toplevel"]);
@@ -778,9 +796,7 @@ fn remote_git(dir: &Path) -> Command {
 }
 
 fn output(cmd: &mut Command) -> Result<std::process::Output> {
-    cmd.stdin(Stdio::null())
-        .output()
-        .wrap_err("running git, which the git-submodule provider needs")
+    cmd.stdin(Stdio::null()).output().wrap_err(NEEDS_GIT)
 }
 
 /// The output of a command that has to succeed, without its last line break.
@@ -860,7 +876,13 @@ pub(super) fn apply(root: &Path, links: &Gitlinks) -> Result<()> {
     if let Err(err) = checkouts.update() {
         // The index goes back with the checkouts, so a second run starts over.
         let old = links.iter().map(|(path, (from, _))| (path, from));
-        set_index(&mut git(root), old)?;
+        if let Err(back) = set_index(&mut git(root), old) {
+            // The checkouts follow the index, so they stay too.
+            warn!(
+                "the index still has the new commits, since restoring it failed: {back:#}. Run `git submodule update` to finish the update, or `git restore --staged .` before it to undo it"
+            );
+            return Err(err);
+        }
         if let Err(back) = checkouts.move_back() {
             warn!("{back:#}. Run `git submodule update` to put the submodules back");
         }
@@ -1136,9 +1158,8 @@ impl Checkouts {
         {
             return Ok(());
         }
-        self.submodule_update(&["--force", "--no-fetch"], |other| {
-            other.path == module.path
-        })?;
+        // By commit rather than with `git submodule update`, which would follow
+        // an index that could not be restored.
         let nested = module.nested.iter();
         let nested = nested.map(|(path, head)| (self.root.join(path), head));
         for (dir, head) in std::iter::once((dir, head)).chain(nested) {
