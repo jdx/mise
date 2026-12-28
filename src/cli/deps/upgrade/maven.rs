@@ -74,18 +74,18 @@ struct Project {
     used: BTreeMap<Taken, BTreeSet<(PathBuf, Kind)>>,
 }
 
-/// `path` without the `..` in it, or None when that leads out of the project.
-pub(super) fn plain(path: &Path) -> Option<PathBuf> {
+/// `path` with a `..` only at its start, where it leads out of the project.
+fn upward(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for part in path.components() {
+        let is_named = matches!(plain.components().next_back(), Some(Component::Normal(_)));
         match part {
-            Component::Normal(part) => plain.push(part),
             Component::CurDir => {}
-            Component::ParentDir if plain.pop() => {}
-            _ => return None,
+            Component::ParentDir if is_named => drop(plain.pop()),
+            part => plain.push(part),
         }
     }
-    Some(plain)
+    plain
 }
 
 /// The text of the file at `path`, whether mise can edit it, and what it says.
@@ -107,8 +107,8 @@ pub(super) fn local(tools: &Tools) -> Vec<PathBuf> {
 }
 
 impl Project {
-    /// Adds the parents that the search for files leaves out: links, and what Git
-    /// ignores. What they say counts, and mise edits none of them.
+    /// Adds the parents that the search for files leaves out: links, what Git
+    /// ignores, and those above the project. What they say counts, and mise edits none of them.
     fn add_missed(
         &mut self,
         root: &Path,
@@ -121,7 +121,7 @@ impl Project {
                 continue;
             };
             let near = parent.path.as_ref();
-            let near = near.and_then(|near| plain(&path.parent()?.join(near)));
+            let near = near.and_then(|near| Some(upward(&path.parent()?.join(near))));
             let Some(near) = near else { continue };
             for file in [near.clone(), near.join("pom.xml")] {
                 let is_known = paths.contains(&file) || self.poms.contains_key(&file);
@@ -132,6 +132,18 @@ impl Project {
                 let (.., pom) = read.wrap_err_with(|| format!("reading {}", file.display()))?;
                 if pom.package.as_ref() != Some(&parent.package) {
                     continue;
+                }
+                // An edit of the file it leads to would not count what uses the link.
+                let target = root.canonicalize()?;
+                let target = root.join(&file).canonicalize()?.strip_prefix(target);
+                if let Ok(target) = target.map(Path::to_owned)
+                    && self.files.remove(&target).is_some()
+                {
+                    warn_once!(
+                        "not updating {}: {} is a link to it",
+                        target.display(),
+                        file.display()
+                    );
                 }
                 let own = self.own.entry(parent.package.clone());
                 own.or_insert_with(|| file.clone());
@@ -262,9 +274,8 @@ impl Project {
             let own = self.own.get(&parent.package).map(PathBuf::as_path);
             next = own.filter(is_it);
             // Two files can build the same package; the one it points at counts.
-            if let Some(near) = &parent.path
-                && let Some(near) = plain(&path.parent().unwrap_or(Path::new("")).join(near))
-            {
+            if let Some(near) = &parent.path {
+                let near = upward(&path.parent().unwrap_or(Path::new("")).join(near));
                 let files = [near.clone(), near.join("pom.xml")];
                 let mut poms = files
                     .iter()
@@ -797,6 +808,28 @@ mod tests {
         let project = Project::read(dir.path(), &[]).unwrap();
         assert_eq!(project.chain("app/pom.xml".as_ref()).len(), 2);
         assert!(project.pins.is_empty() && project.files.len() == 1);
+        // One above the project counts too.
+        let project = Project::read(&dir.path().join("app"), &[]).unwrap();
+        assert_eq!(project.chain("pom.xml".as_ref()).len(), 2);
+        assert!(project.pins.is_empty());
+        // The file that it leads to stays, for what uses the link.
+        std::fs::create_dir(dir.path().join("shared")).unwrap();
+        std::fs::rename(
+            dir.path().join("shared.xml"),
+            dir.path().join("shared/pom.xml"),
+        )
+        .unwrap();
+        std::fs::remove_file(dir.path().join("pom.xml")).unwrap();
+        std::os::unix::fs::symlink("shared/pom.xml", dir.path().join("pom.xml")).unwrap();
+        let project = Project::read(dir.path(), &[]).unwrap();
+        assert!(!project.files.contains_key(Path::new("shared/pom.xml")));
+    }
+
+    #[test]
+    fn a_property_in_a_name_stays() {
+        let uses = dependency("a:x", "${v}") + &dependency("a:y-${v}", "2.0");
+        let pom = pom("app", &format!("<properties><v>1.0</v></properties>{uses}"));
+        assert_eq!(pins(&[("pom.xml", pom)]), []);
     }
 
     #[test]
@@ -888,10 +921,10 @@ mod tests {
 
     #[test]
     fn paths_stay_in_the_project() {
+        assert_eq!(upward(Path::new("a/b/../../pom.xml")), Path::new("pom.xml"));
         assert_eq!(
-            plain(Path::new("a/b/../../pom.xml")),
-            Some("pom.xml".into())
+            upward(Path::new("a/../../../pom.xml")),
+            Path::new("../../pom.xml")
         );
-        assert_eq!(plain(Path::new("a/../../pom.xml")), None);
     }
 }

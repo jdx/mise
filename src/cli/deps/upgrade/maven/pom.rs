@@ -131,8 +131,10 @@ pub(super) fn repositories(node: Node, expanded: &dyn Fn(&str) -> String) -> Rep
             // One for snapshots alone has no releases.
             let releases = child(repo, "releases").and_then(|node| text(node, "enabled"));
             let off = releases == Some("false");
-            let url = text(repo, "url").or(off.then_some(""))?;
-            let mut repo = Repo::new(text(repo, "id").unwrap_or_default(), &expanded(url));
+            let written = |name: &str| child(repo, name).map(xml::inner);
+            let url = written("url").or(off.then(String::new))?;
+            let id = written("id").unwrap_or_default();
+            let mut repo = Repo::new(id.trim(), &expanded(url.trim()));
             repo.off = off;
             Some(repo)
         });
@@ -206,10 +208,8 @@ impl Pom {
                 }
                 for property in node.children().filter(Node::is_element) {
                     let name = property.tag_name().name().to_string();
-                    if let Some(value) = property.text() {
-                        let values = addresses.entry(name.clone()).or_default();
-                        values.insert(value.trim().to_string());
-                    }
+                    let values = addresses.entry(name.clone()).or_default();
+                    values.insert(xml::inner(property).trim().to_string());
                     // One that is not literal is still another definition.
                     let value = xml::text(source, property).unwrap_or_else(|| {
                         pom.parts.extend(properties_in(&xml::inner(property)));
@@ -256,6 +256,11 @@ impl Pom {
                 continue;
             }
             let group = (name == "plugin").then_some("org.apache.maven.plugins");
+            // These make another package of it.
+            for part in ["groupId", "artifactId", "classifier", "type"] {
+                let text = child(node, part).map(xml::inner).unwrap_or_default();
+                pom.parts.extend(properties_in(&text));
+            }
             let version = child(node, "version");
             let names = version.map(|version| properties_in(&xml::inner(version)));
             let version = version.and_then(|version| xml::text(source, version));

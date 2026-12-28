@@ -198,24 +198,24 @@ fn attribute<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<roxmltree::Attrib
 
 /// The value of a piece of metadata, which can be an attribute or an element.
 fn metadata(text: &str, node: Node, name: &str) -> Option<Value> {
-    if let Some(found) = attribute(node, name) {
-        return xml::attribute(text, found);
+    let mut children = node
+        .children()
+        .filter(|child| child.is_element() && child.tag_name().name().eq_ignore_ascii_case(name));
+    // Which of several counts is for MSBuild to say.
+    match (attribute(node, name), children.next(), children.next()) {
+        (Some(found), None, _) => xml::attribute(text, found),
+        (None, Some(child), None) => xml::text(text, child),
+        _ => None,
     }
-    let mut children = node.children().filter(Node::is_element);
-    let child = children.find(|child| child.tag_name().name().eq_ignore_ascii_case(name))?;
-    xml::text(text, child)
 }
 
-/// The properties in the metadata `name` of `node`, however it is written.
+/// The properties in every metadata `name` of `node`, however it is written.
 fn counted(node: Node, name: &str) -> Vec<String> {
-    let mut children = node.children().filter(Node::is_element);
-    let child = children.find(|child| child.tag_name().name().eq_ignore_ascii_case(name));
-    let text = match (attribute(node, name), child) {
-        (Some(found), _) => found.value().to_string(),
-        (None, Some(child)) => xml::inner(child),
-        (None, None) => String::new(),
-    };
-    properties_in(&text)
+    let children = node.children().filter(Node::is_element);
+    let children = children.filter(|child| child.tag_name().name().eq_ignore_ascii_case(name));
+    let own = attribute(node, name).map(|found| found.value().to_string());
+    let texts = own.into_iter().chain(children.map(xml::inner));
+    texts.flat_map(|text| properties_in(&text)).collect()
 }
 
 /// Reads `text`, of the file at `path`.
@@ -249,7 +249,8 @@ fn read(text: &str, path: &Path) -> Result<Read> {
                     let Some(value) = metadata(text, node, metadata_name) else {
                         continue;
                     };
-                    if let Some(version) = Wanted::read(value) {
+                    // It is not to change for one that is not known.
+                    if let Some(version) = Wanted::read(value).filter(|_| unknown.is_empty()) {
                         any = true;
                         read.items.push((id.to_string(), Some(version)));
                     }
@@ -324,9 +325,14 @@ fn string(text: &str, raw: &RawValue) -> Option<Value> {
 type Reader = fn(&str) -> Result<Vec<(String, Value)>>;
 type Object<'a> = BTreeMap<String, &'a RawValue>;
 
+/// The object in `text`, which can start with a byte order mark.
+fn object(text: &str) -> Result<Object<'_>> {
+    Ok(serde_json::from_str(text.trim_start_matches('\u{feff}'))?)
+}
+
 /// The packages of `msbuild-sdks` in a global.json.
 fn sdks(text: &str) -> Result<Vec<(String, Value)>> {
-    let doc: Object = serde_json::from_str(text)?;
+    let doc = object(text)?;
     let Some(sdks) = doc.get("msbuild-sdks") else {
         return Ok(vec![]);
     };
@@ -339,7 +345,7 @@ fn sdks(text: &str) -> Result<Vec<(String, Value)>> {
 
 /// The packages in a dotnet-tools.json.
 fn tools(text: &str) -> Result<Vec<(String, Value)>> {
-    let doc: Object = serde_json::from_str(text)?;
+    let doc = object(text)?;
     let Some(tools) = doc.get("tools") else {
         return Ok(vec![]);
     };
@@ -923,12 +929,19 @@ mod tests {
             item("$(Other)", "$(V)"),
             r#"<PackageReference Include="B"><Version>$(V)<!-- x --></Version></PackageReference>"#
                 .to_string(),
+            r#"<PackageReference Include="B"><Version>1.0</Version><Version>$(V)</Version></PackageReference>"#
+                .to_string(),
         ];
         let sdk = format!(
             r#"<Project Sdk="A.Sdk/$(V)-rc"><PropertyGroup>{v}</PropertyGroup><ItemGroup>{}</ItemGroup></Project>"#,
             item("A", "$(V)")
         );
         assert_eq!(found(&[("c.csproj", &sdk)]), []);
+        let c = project_with("", &item("A;$(Other)", "1.0.0"));
+        assert_eq!(found(&[("c.csproj", &c)]), []);
+        let json = "\u{feff}{\"msbuild-sdks\": {\"A.Sdk\": \"1.0.0\"}}";
+        let read = sdks(json).unwrap();
+        assert_eq!(&json[read[0].1.span.clone()], "1.0.0");
         for more in more {
             let c = project_with(v, &(item("A", "$(V)") + &more));
             assert_eq!(found(&[("c.csproj", &c)]), [], "{more}");
