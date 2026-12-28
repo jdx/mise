@@ -124,7 +124,8 @@ enum Affected {
     #[default]
     Nowhere,
     Lock(Box<ProjectLock>),
-    /// In these workflows.
+    /// In workflows: these are the ones the update changes. It cannot fix another
+    /// one, which is held back, so neither does it wait for that.
     Actions(Vec<actions::Vulnerable>, BTreeSet<PathBuf>),
 }
 
@@ -142,9 +143,12 @@ impl Security {
             Affected::Lock(lock) => {
                 read(lock.listing()).is_some_and(|text| lock.is_fixed_in(name, &text))
             }
-            Affected::Actions(vulnerable, paths) => paths.iter().all(|path| {
-                read(path).is_some_and(|text| actions::is_fixed_in(name, vulnerable, &text))
-            }),
+            Affected::Actions(vulnerable, paths) => {
+                let is_fixed = |path: &PathBuf| {
+                    read(path).is_some_and(|text| actions::is_fixed_in(name, vulnerable, &text))
+                };
+                !paths.is_empty() && paths.iter().all(is_fixed)
+            }
         }
     }
 }
@@ -1246,6 +1250,18 @@ fn merge_files(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_action_is_not_fixed_when_no_workflow_was_looked_at() {
+        let security = |paths: &[&str]| Security {
+            found: Affected::Actions(vec![], paths.iter().map(PathBuf::from).collect()),
+            ..Default::default()
+        };
+        let read = |_: &Path| Some(String::new());
+        assert!(!security(&[]).is_fixed_in("a/b", read));
+        assert!(security(&["ci.yml"]).is_fixed_in("a/b", read));
+        assert!(!security(&["ci.yml"]).is_fixed_in("a/b", |_| None));
+    }
+
     #[test]
     fn source_urls_drop_git_affixes_in_any_case() {
         for url in [
