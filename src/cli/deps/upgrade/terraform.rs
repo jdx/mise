@@ -592,14 +592,21 @@ fn place<'a>((path, constraint): &(&'a Path, &'a Constraint)) -> (&'a Path, usiz
     (path, constraint.literal.span.start)
 }
 
+/// Whether both tools ignore the file for its name. They read `_x.tf`.
+fn is_hidden(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default();
+    name.as_encoded_bytes().starts_with(b".")
+}
+
 /// Configuration in JSON, which mise does not read.
 fn is_json(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
-    name.is_some_and(|name| name.ends_with(".tf.json") || name.ends_with(".tofu.json"))
+    !is_hidden(path)
+        && name.is_some_and(|name| name.ends_with(".tf.json") || name.ends_with(".tofu.json"))
 }
 
 fn is_config(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "tf" || e == "tofu")
+    !is_hidden(path) && path.extension().is_some_and(|e| e == "tf" || e == "tofu")
 }
 
 fn is_excluded(path: &Path, exclude: &[PathBuf]) -> bool {
@@ -1389,6 +1396,26 @@ mod tests {
         Project::read(root, &[])?;
         lock(REGISTRIES[0])?;
         assert!(Project::read(root, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hidden_files_do_not_count() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let versions = |version: &str| {
+            format!("terraform {{\n  required_providers {{\n    aws = \"{version}\"\n  }}\n}}\n")
+        };
+        write(root, "main.tf", &versions("1.0"))?;
+        write(root, ".old.tf", &versions("2.0"))?;
+        write(root, ".broken.tofu", "resource {")?;
+        write(root, ".more.tf.json", "{}")?;
+        write(root, "_more.tf", &versions("3.0"))?;
+        let project = Project::read(root, &[])?;
+        let (constraints, complete) = project.constraints(Path::new(""), None);
+        let texts = constraints.iter().map(|(_, c)| c.literal.text.as_str());
+        assert_eq!(texts.sorted().collect_vec(), ["1.0", "3.0"]);
+        assert!(complete);
         Ok(())
     }
 
