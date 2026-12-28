@@ -141,3 +141,52 @@ fn test_mirror_is_asked_for_sha1_commits_only() {
     assert!(!mirrors_commit(&"a".repeat(64)));
     assert!(!mirrors_commit("main"));
 }
+
+/// GitHub's listing calls a symlink and a submodule files, which a skill must
+/// not hold.
+#[tokio::test]
+async fn test_sha256_listing_tells_symlinks_and_submodules_from_files() {
+    let commit = "a".repeat(64);
+    let subtree = "b".repeat(64);
+    let mut server = mockito::Server::new_async().await;
+    let url = format!(
+        "{}/repos/o/sha256/contents/skill?ref={commit}",
+        server.url()
+    );
+    let mut mocks = Vec::new();
+    for (path, body) in [
+        (
+            format!("/repos/o/sha256/contents/skill?ref={commit}"),
+            serde_json::json!([
+                {"name": "SKILL.md", "type": "file"},
+                {"name": "link", "type": "file"},
+                {"name": "sub", "type": "file"},
+            ]),
+        ),
+        (
+            format!("/repos/o/sha256/git/trees/{commit}"),
+            serde_json::json!({"tree": [{"path": "skill", "mode": "040000", "sha": subtree}]}),
+        ),
+        (
+            format!("/repos/o/sha256/git/trees/{subtree}"),
+            serde_json::json!({"tree": [
+                {"path": "SKILL.md", "mode": "100644", "sha": "1"},
+                {"path": "link", "mode": "120000", "sha": "2"},
+                {"path": "sub", "mode": "160000", "sha": "3"},
+            ]}),
+        ),
+    ] {
+        mocks.push(
+            server
+                .mock("GET", path.as_str())
+                .with_body(body.to_string())
+                .create_async()
+                .await,
+        );
+    }
+    let dir = typed_repo_dir_from_api(&url, &server.url(), "o/sha256", &commit, "skill")
+        .await
+        .unwrap();
+    let kinds: Vec<_> = dir.entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["file", "symlink", "submodule"]);
+}

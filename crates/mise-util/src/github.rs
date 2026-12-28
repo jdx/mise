@@ -1814,10 +1814,12 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
     );
     // A `url_replacements` rule for this listing makes it the source, with
     // the files fetched as for a private repository.
-    if mirrors_commit(commit)
-        && mirrors_github_metadata(api_url, repo)
+    if mirrors_github_metadata(api_url, repo)
         && !crate::versions_host::github_api_url_is_replaced(&url)
     {
+        if !mirrors_commit(commit) {
+            return typed_repo_dir_from_api(&url, api_url, repo, commit, path).await;
+        }
         let what = match path {
             "" => format!("the root of {repo} at {commit}"),
             _ => format!("{path} in {repo} at {commit}"),
@@ -1838,15 +1840,7 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         // directory is part of the tree a lock digests, so GitHub lists it.
         let mirrored = match mirrored {
             Err(err) if is_github_dir(path) && crate::versions_host::is_mirror_refusal(&err) => {
-                // Without credentials the repository can only be public (a
-                // private one would not have listed), so its files come from
-                // raw.githubusercontent.com as the rest of the tree's do. With
-                // credentials it may be private, which only the contents API
-                // can read.
-                let mut dir = repo_dir_from_api(&url, api_url, repo, path).await?;
-                dir.private = has_github_api_credentials();
-                retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
-                return Ok(dir);
+                return typed_repo_dir_from_api(&url, api_url, repo, commit, path).await;
             }
             other => other,
         };
@@ -1882,6 +1876,25 @@ pub fn is_not_a_directory(err: &eyre::Report) -> bool {
         || err
             .downcast_ref::<crate::versions_host::GithubRetryFailed>()
             .is_some_and(|failed| failed.not_a_directory())
+}
+
+/// [`repo_dir_from_api`] for a listing mise-versions refuses, with the entry
+/// types it would have given.
+async fn typed_repo_dir_from_api(
+    url: &str,
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    path: &str,
+) -> Result<RepoDir> {
+    let mut dir = repo_dir_from_api(url, api_url, repo, path).await?;
+    // Without credentials the repository can only be public (a private one
+    // would not have listed), so its files come from raw.githubusercontent.com
+    // as those of a mirrored listing do. With credentials it may be private,
+    // which only the contents API can read.
+    dir.private = has_github_api_credentials();
+    retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
+    Ok(dir)
 }
 
 /// [`list_repo_dir`] from the contents API `url`. The files are fetched
