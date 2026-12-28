@@ -2104,7 +2104,7 @@ fn package_title(package: &Package) -> String {
     match (&package.to, package.provider.as_str()) {
         // A requirement reads well in a title; what another provider moves to
         // may be a digest.
-        (Some(to), "cargo" | "npm") => format!("Update {} to {to}", package.name),
+        (Some(to), "cargo" | "npm" | "go") => format!("Update {} to {to}", package.name),
         _ => format!("Update {}", package.name),
     }
 }
@@ -2166,6 +2166,7 @@ async fn publish(
     let result = publish_job(ctx, name, group, job, unplanned, retire, carries).await;
     // The publisher read the upgraded config before it put the files back;
     // the next pull request starts from them as they are.
+    crate::lockfile::forget_config_changes();
     let reset = Config::reset().await.map(drop);
     result.and_then(|outcome| reset.map(|()| outcome))
 }

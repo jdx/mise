@@ -58,7 +58,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools |
 | `mise/upgrade-cargo`, `-npm`  | Dependencies, including new major versions, when a manifest and lockfile exist in the project directory            |
-| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, within their major version                                                  |
+| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)      |
 | `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
@@ -77,9 +77,8 @@ With these built-in groups:
   request of its own so the remaining updates can merge without it.
 - Releases must be at least 7 days old, or as old as your
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
-  setting says. `go get` and custom providers with a `run` command run without
-  mise's release-age filter (`go get` takes the newest release, while a custom
-  `run` command chooses its own versions), and so do Nix flake inputs, which
+  setting says. Custom providers with a `run` command run without
+  mise's release-age filter, since the command chooses its own versions, and so do Nix flake inputs, which
   follow the branch `flake.nix` names. Cargo before 1.97 cannot hold back
   releases either: it takes the newest release with a warning unless you set
   `minimum_release_age` explicitly, which it then reports as an error.

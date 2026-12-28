@@ -27,6 +27,7 @@ use crate::env_diff::{
 };
 use crate::hash::hash_to_str;
 use crate::shell::Shell;
+use crate::toolset::certificates;
 use crate::{dirs, duration, env, file, hooks, watch_files};
 
 /// Why the shell hook ran: before a prompt, or after a directory change.
@@ -1033,8 +1034,8 @@ pub(crate) fn get_watch_files(
     Ok(watches)
 }
 
-/// gets a hash of all MISE_ environment variables, and of pitchfork's variables
-/// that the exported daemon URLs are built from
+/// gets a hash of all MISE_ environment variables, of pitchfork's variables that the exported
+/// daemon URLs are built from, and on macOS of what chooses the TLS certificates
 fn get_mise_env_vars_hashed() -> String {
     let env_vars: Vec<(&String, &String)> = env::PRISTINE_ENV
         .deref()
@@ -1045,7 +1046,14 @@ fn get_mise_env_vars_hashed() -> String {
     // Read as the URLs are built, from the process environment: the pristine
     // one leaves out a variable that mise's own `[env]` exported.
     let proxy_env = crate::daemons::urls::PROXY_ENV.map(|key| env::var(key).ok());
-    hash_to_str(&(env_vars, proxy_env))
+    // mise takes back its own choice for programs from nixpkgs once the user makes one.
+    let certificates = cfg!(target_os = "macos").then(|| {
+        (
+            certificates::only_system_file(),
+            certificates::CHOSEN_BY.map(|key| env::PRISTINE_ENV.get(key)),
+        )
+    });
+    hash_to_str(&(env_vars, proxy_env, certificates))
 }
 
 pub fn clear_old_env_patches(shell: &dyn Shell) -> EnvDiffPatches {

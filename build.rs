@@ -363,8 +363,8 @@ fn registry_completions(short: &str, value: Option<&toml::Value>) -> Vec<String>
     registry_completions::parse(value).unwrap_or_else(|error| panic!("[{short}] {error}"))
         .into_iter().map(|entry| {
             let kind = if entry.file { "File" } else { "Run" };
-            format!("RegistryCompletion{{ command: {:?}, source: CompletionSource::{kind}({:?}), shells: &{:?} }}",
-                entry.command, entry.value, entry.shells)
+            format!("RegistryCompletion{{ command: {:?}, source: CompletionSource::{kind}({:?}), shells: &{:?}, env: &{:?} }}",
+                entry.command, entry.value, entry.shells, entry.env)
         }).collect()
 }
 

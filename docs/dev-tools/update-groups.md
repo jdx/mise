@@ -15,7 +15,7 @@ under `[upgrade_prs]` in `mise.toml`. Custom groups replace mise's built-in
 groups, and each opens a pull request on `mise/upgrade-<group>`. A
 `[upgrade_prs]` table without `[upgrade_prs.groups]`, such as setting only
 `automerge = true` or `minimum_release_age = "14d"`, keeps the built-in groups
-and applies those settings to them (`go` and custom `run` providers still get
+and applies those settings to them (custom `run` providers still get
 `minimum_release_age = "0s"`, since they cannot hold releases back).
 
 ```toml [mise.toml]
@@ -257,12 +257,12 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                   |
 | `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                          |
 | `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider |
-| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers       |
+| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `go`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
 | `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                   |
 | `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                   |
 | `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                     |
 | `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                        |
-| `age_exclude`         | Crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                            |
+| `age_exclude`         | Crates, npm packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                |
 | `exclude_paths`       | Project-relative files or directories the `docker`, `kubernetes`, `helm`, and `terraform` providers skip                                                                                                                                   |
 | `exclude_packages`    | Packages, actions, images, Helm charts, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                                    |
 | `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                                               |
@@ -324,6 +324,9 @@ and lists globs of package names:
   release needs it and also refreshes within existing requirements (`cargo`
   refreshes each crate the group takes; `npm` refreshes the lockfile when the
   group takes every npm package).
+- A `go` group with `bump = true` moves modules to
+  [new major versions](/dev-tools/deps.html#go-major-versions), which changes the
+  imports of the project, and updates its other modules within their major version.
 - A custom `plan` provider plans again after the group's tool upgrade when
   applying, commits what it applied then, and applies only the packages the
   group planned (respecting `breaking = "separate"`).
@@ -351,7 +354,8 @@ matches only when every one matches. `source_urls` applies only to `cargo`.
 #### Breaking updates
 
 With `breaking = "separate"`, each package update that its provider marks as
-breaking (such as a new major Cargo or npm requirement) opens its own pull
+breaking (such as a new major Cargo or npm requirement, or a new major version of a Go
+module) opens its own pull
 request on `<branch_prefix><group>--<provider>/<package>`. Names that git does
 not allow directly in a branch, such as `@types/node`, are sanitized with `-`
 and a short hash (`npm/types-node-<hash>`). Tools are never split because
@@ -450,17 +454,20 @@ configured age (such as `"7d"`) or predate an absolute cutoff date:
 
 In [safe mode](/security.html#safe-mode), a project-configured
 `minimum_release_age` shorter than the operator's setting is ignored with a
-warning. Use `age_exclude` on a group to exempt specific crates, npm packages,
+warning. Use `age_exclude` on a group to exempt specific crates, npm packages, Go modules,
 GitHub Actions repositories, Docker images, or Helm charts from the cooldown.
 
 Some package managers have constraints on release-age filtering:
 
-- `go` (`go get`) and custom `[deps.<name>.upgrade]` providers using `run`
+- Custom `[deps.<name>.upgrade]` providers using `run`
   cannot hold back releases. Built-in groups set `minimum_release_age = "0s"`
   for them automatically; in custom groups, set `minimum_release_age = "0s"` on
   the group that takes them. In [single-PR mode](/dev-tools/update-automation.html#single-pull-request), passing
   `--minimum-release-age` with `--deps` stops the run when the project contains
-  one of these providers (for Go, a `go.mod` and `go.sum`).
+  one of these providers.
+- `go` uses [the dates Go gives releases](/dev-tools/deps.html#go-modules),
+  usually those of the tagged commits. A release that needs a younger version
+  of another module waits as well.
 - `nix` cannot either, because a lock does not say when a revision reached its
   branch, and built-in groups set `"0s"` for it too. In a custom group, give
   flake inputs a group of their own with `minimum_release_age = "0s"`.

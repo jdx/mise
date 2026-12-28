@@ -5,6 +5,9 @@ mod cargo_lock;
 mod ci;
 mod custom;
 mod flakes;
+mod go;
+mod go_imports;
+mod go_majors;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod helm;
@@ -82,6 +85,8 @@ pub(super) struct DepsUpgrade {
     ///
     /// Uses uv and embedded aube's age policies. Checks new Cargo.lock entries
     /// against crates.io and retries young releases with cargo update --precise.
+    /// Goes by the dates of Go's module proxy for Go modules, also those that
+    /// other modules require, and holds back a release that needs a younger one.
     #[usage(long)]
     minimum_release_age: Option<String>,
 
@@ -89,7 +94,8 @@ pub(super) struct DepsUpgrade {
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
     /// already accept the new release. Skips path, git and, except for
-    /// Terraform, complex ranges.
+    /// Terraform, complex ranges. Moves Go modules to new major versions,
+    /// which have paths of their own, and changes the imports to match.
     #[usage(long)]
     bump: bool,
 
@@ -125,7 +131,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, npm package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+    /// Exempt a crate, npm package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -323,8 +329,8 @@ impl DepsUpgrade {
             lock.limits = limits.clone();
         }
         if !self.age_exclude.is_empty() {
-            if !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
-                bail!("--age-exclude requires the cargo or npm provider");
+            if !matches!(self.provider.as_deref(), Some("cargo" | "npm" | "go")) {
+                bail!("--age-exclude requires the cargo, npm or go provider");
             }
             locks[0].age_exclude.extend(self.age_exclude);
         }
@@ -366,11 +372,14 @@ impl DepsUpgrade {
             return Ok(self.pr.then(Upgrades::default));
         }
         if self.bump {
-            if !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
-                bail!("--bump requires the cargo or npm provider")
+            if !matches!(self.provider.as_deref(), Some("cargo" | "npm" | "go")) {
+                bail!("--bump requires the cargo, npm or go provider")
             }
             let lock = &mut locks[0];
-            lock.refresh_for_bump();
+            let go = lock.provider == "go";
+            if !go {
+                lock.refresh_for_bump();
+            }
             // The preview must target a lockfile that the same manager
             // can actually refresh. Check before any registry lookup.
             let config = Config::get().await?;
@@ -385,24 +394,31 @@ impl DepsUpgrade {
                 }
             }
             lock.workspace_command(&env, &remove)?;
-            let plan = lock.plan(&self.package, &env, &remove).await?;
+            let (changes, planned) = if go {
+                let plan = lock.plan_majors(&self.package, &env, &remove)?;
+                (plan.changes(), Planned::majors(lock.clone(), plan))
+            } else {
+                let mut plan = lock.plan(&self.package, &env, &remove).await?;
+                let planned = plan.planned_changes();
+                let changes = std::mem::take(&mut plan.changes);
+                (changes, Planned::bump(lock.clone(), plan, planned))
+            };
             if self.json {
-                miseprintln!("{}", serde_json::to_string(&plan.changes)?);
+                miseprintln!("{}", serde_json::to_string(&changes)?);
                 return Ok(None);
             }
-            for change in &plan.changes {
+            for change in &changes {
                 miseprintln!("{change}");
             }
             if self.dry_run {
                 return Ok(None);
             }
-            if plan.changes.is_empty() {
+            if changes.is_empty() {
                 // A pull request run still looks for its stale pull request.
                 return Ok(self.pr.then(Upgrades::default));
             }
-            let lock = upgrades.locks.remove(0);
             return Ok(Some(Upgrades {
-                planned: vec![Planned::bump(lock, plan)],
+                planned: vec![planned],
                 ..Default::default()
             }));
         }
@@ -429,6 +445,13 @@ pub(in crate::cli) struct ProjectLock {
     cutoff: Option<jiff::Timestamp>,
     /// The packages it leaves alone, and the releases it may take of others.
     limits: std::sync::Arc<Limits>,
+    /// The Go modules to update, or none for all of them.
+    selected: Vec<String>,
+    /// Whether Go modules stay within their major version, also those that have
+    /// the next one at the same path.
+    within_major: bool,
+    /// The major versions Go modules move to, in place of the usual update.
+    majors: Option<std::sync::Arc<go_majors::MajorPlan>>,
     command: DepsCommand,
 }
 
@@ -441,6 +464,11 @@ fn install_instead_of_update(cmd: &mut DepsCommand) {
         .description
         .replace("aube update", "aube install")
         .replace(" --no-save", "");
+}
+
+/// What a command's description says of the age its releases need.
+fn release_cutoff(cutoff: jiff::Timestamp) -> String {
+    format!(" (release cutoff {cutoff})")
 }
 
 /// The packages, or releases of them, that aube takes at any age.
@@ -490,6 +518,7 @@ impl ProjectLock {
                 }
                 cmd.description.push_str(&format!(" {package}@upgrade"));
                 cmd.args.push(format!("{package}@upgrade"));
+                self.selected.push(package);
                 continue;
             }
             if self.provider == "bundler" {
@@ -514,6 +543,11 @@ impl ProjectLock {
         if conservative {
             cmd.args.push("--conservative".into());
             cmd.description.push_str(" --conservative");
+        }
+        if self.provider == "go"
+            && let Some(cutoff) = self.cutoff
+        {
+            cmd.description.push_str(&release_cutoff(cutoff));
         }
         Ok(())
     }
@@ -718,6 +752,19 @@ impl ProjectLock {
         std::iter::once(&self.lockfile).chain((self.provider == "go").then_some(&self.manifest))
     }
 
+    /// The files the manager writes, by path: their contents and a copy of each
+    /// in `dir`.
+    fn copies(&self, dir: &Path) -> Result<BTreeMap<PathBuf, (String, PathBuf)>> {
+        let mut files = BTreeMap::new();
+        for path in self.outputs() {
+            let original = std::fs::read_to_string(path)?;
+            let copy = dir.join(path.file_name().unwrap());
+            std::fs::write(&copy, &original)?;
+            files.insert(dunce::canonicalize(path)?, (original, copy));
+        }
+        Ok(files)
+    }
+
     // Run the manager against copies, keeping partial writes out of the checkout.
     fn refresh_isolated(
         &self,
@@ -729,13 +776,7 @@ impl ProjectLock {
     ) -> Result<()> {
         let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
-        let mut files = BTreeMap::new();
-        for path in self.outputs() {
-            let original = std::fs::read_to_string(path)?;
-            let copy = dir.join(path.file_name().unwrap());
-            std::fs::write(&copy, &original)?;
-            files.insert(dunce::canonicalize(path)?, (original, copy));
-        }
+        let files = self.copies(&dir)?;
         // The same contents the update starts from: `commit` refuses to write
         // over an edit made since.
         let tidy = self.provider == "go" && self.is_tidy(&cmd, env, remove, &files)?;
@@ -976,6 +1017,8 @@ pub(in crate::cli) struct Planned {
 enum PlannedEdit {
     /// New manifest requirements, then a lockfile refresh to match them.
     Bump(Box<(ProjectLock, bump::Plan)>),
+    /// New major versions of Go modules, in go.mod and the project's imports.
+    Majors(Box<ProjectLock>),
     /// Whole files, keyed by absolute path, as (before, after). Unchanged
     /// entries are inputs that must still read as they did when planned. With
     /// them, the commits to record for submodules.
@@ -983,10 +1026,20 @@ enum PlannedEdit {
 }
 
 impl Planned {
-    fn bump(lock: ProjectLock, plan: bump::Plan) -> Self {
+    fn bump(lock: ProjectLock, plan: bump::Plan, changes: Vec<PlannedChange>) -> Self {
         Self {
-            changes: plan.planned_changes(),
+            changes,
             edit: PlannedEdit::Bump(Box::new((lock, plan))),
+            links: BTreeMap::new(),
+        }
+    }
+
+    fn majors(mut lock: ProjectLock, plan: go_majors::MajorPlan) -> Self {
+        let changes = plan.planned_changes();
+        lock.majors = Some(std::sync::Arc::new(plan));
+        Self {
+            changes,
+            edit: PlannedEdit::Majors(Box::new(lock)),
             links: BTreeMap::new(),
         }
     }
@@ -1007,7 +1060,7 @@ impl Planned {
     /// of the repository.
     pub(in crate::cli) fn gitlinks(&self) -> Option<&submodules::Gitlinks> {
         match &self.edit {
-            PlannedEdit::Bump(_) => None,
+            PlannedEdit::Bump(_) | PlannedEdit::Majors(_) => None,
             PlannedEdit::Files(_, gitlinks) => Some(gitlinks),
         }
     }
@@ -1015,11 +1068,13 @@ impl Planned {
     /// The absolute paths of the files this update rewrites.
     pub(in crate::cli) fn edited(&self) -> Vec<&PathBuf> {
         let files = match &self.edit {
-            PlannedEdit::Bump(bump) => bump.1.files(),
-            PlannedEdit::Files(files, _) => files,
+            PlannedEdit::Bump(bump) => Some(bump.1.files()),
+            PlannedEdit::Majors(lock) => lock.majors.as_ref().map(|plan| &plan.sources),
+            PlannedEdit::Files(files, _) => Some(files),
         };
         files
-            .iter()
+            .into_iter()
+            .flatten()
             .filter(|(_, (before, after))| before != after)
             .map(|(path, _)| path)
             .collect()
@@ -1028,7 +1083,7 @@ impl Planned {
     /// The absolute paths of the files the update reads but leaves as they are.
     pub(in crate::cli) fn inputs(&self) -> Vec<&PathBuf> {
         match &self.edit {
-            PlannedEdit::Bump(_) => vec![],
+            PlannedEdit::Bump(_) | PlannedEdit::Majors(_) => vec![],
             PlannedEdit::Files(files, _) => files
                 .iter()
                 .filter(|(_, (before, after))| before == after)
@@ -1041,6 +1096,7 @@ impl Planned {
     pub(in crate::cli) fn lock(&self) -> Option<&ProjectLock> {
         match &self.edit {
             PlannedEdit::Bump(bump) => Some(&bump.0),
+            PlannedEdit::Majors(lock) => Some(lock),
             PlannedEdit::Files(..) => None,
         }
     }
@@ -1051,6 +1107,7 @@ impl Planned {
     ) -> Result<Option<(PathBuf, String)>> {
         match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.apply(&bump.0, pr).await,
+            PlannedEdit::Majors(lock) => run_updates(std::slice::from_ref(&**lock), &[], pr).await,
             PlannedEdit::Files(files, gitlinks) => {
                 bump::check_links(&self.links)?;
                 bump::commit(files)?;
@@ -1153,11 +1210,6 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         // points elsewhere. Older uv releases lack --no-frozen/--no-locked.
         let mut env = BTreeMap::new();
         if provider == "go" {
-            if enforced.is_some() {
-                bail!(
-                    "go get cannot enforce --minimum-release-age, select another provider or use --minimum-release-age 0s"
-                );
-            }
             for (key, value) in [("GO111MODULE", "on"), ("GOWORK", "off"), ("GOFLAGS", "")] {
                 env.insert(key.to_owned(), value.to_owned());
             }
@@ -1198,7 +1250,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
                 format!("{provider} {}", args.join(" ")),
             )
         };
-        let cutoff = if provider == "cargo" {
+        let cutoff = if matches!(provider, "cargo" | "go") {
             enforced
         } else {
             cutoff
@@ -1207,6 +1259,9 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
             limits: Default::default(),
+            selected: vec![],
+            within_major: false,
+            majors: None,
             cutoff,
             provider,
             manifest,
@@ -1222,9 +1277,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         };
         lock.check_files()?;
         if let Some(cutoff) = cutoff {
-            lock.command
-                .description
-                .push_str(&format!(" (release cutoff {cutoff})"));
+            lock.command.description.push_str(&release_cutoff(cutoff));
         }
         locks.push(lock);
     }
@@ -1424,7 +1477,9 @@ pub(in crate::cli) async fn run_updates(
             )?;
             lock.check_files()
         };
-        if matches!(lock.provider, "bundler" | "go") {
+        if lock.resolves_go() {
+            lock.update_go(&cmd, &env, &remove, execute)?;
+        } else if matches!(lock.provider, "bundler" | "go") {
             lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())?;
         } else if lock.verifies_cargo() {
             let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;

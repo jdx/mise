@@ -139,6 +139,7 @@ pub(super) fn acquire<T>(
     for _ in 0..3 {
         let existing = slots(&dir)?;
         let mut stale = None;
+        let mut old = false;
         for &n in &existing {
             let slot = Slot::new(&dir, n);
             if slot.id().as_deref() != Some(id.as_str()) {
@@ -150,6 +151,17 @@ pub(super) fn acquire<T>(
                 continue;
             }
             if slot.id().as_deref() != Some(id.as_str()) {
+                continue;
+            }
+            // Not `stale`: open terminals may use it without a lock, and all
+            // but that program works.
+            if has_old_fhs_start(&slot.inputs) {
+                debug!(
+                    "setting up the flake shell inputs in {} again: an earlier version made \
+                     its buildFHSEnv program, which needs a store in /nix",
+                    slot.inputs.display()
+                );
+                old = true;
                 continue;
             }
             match fill(&slot.inputs, Fill::Reusable) {
@@ -173,7 +185,7 @@ pub(super) fn acquire<T>(
             }
         }
         let recorded = kept(&dir);
-        for n in candidates(&dir, &existing, &recorded, stale) {
+        for n in candidates(&dir, &existing, &recorded, stale, old) {
             let slot = Slot::new(&dir, n);
             let lock = open_lock(&slot.lock)?;
             if lock.try_lock().is_err() {
@@ -212,6 +224,26 @@ pub(super) fn acquire<T>(
     )
 }
 
+/// Whether `inputs` has a start script of nixpkgs' `buildFHSEnv` as jdix 1.8.1
+/// and earlier relocated them. Verification accepts it, because it only
+/// notices what changed since, but the program needs a store in `/nix`.
+fn has_old_fhs_start(inputs: &Path) -> bool {
+    // By then, no shell that is still in use was set up by such a version.
+    // Remove this check and what calls it.
+    remove_by!("2027.12.0", "old-fhs-start-scripts");
+    let entries = inputs.read_dir().into_iter().flatten().flatten();
+    let objects: BTreeSet<PathBuf> = entries.map(|entry| entry.path()).collect();
+    let is_object = |path: &str| {
+        let object = objects.get(Path::new(path));
+        object.is_some_and(|object| object.as_os_str() == path)
+    };
+    objects.iter().any(|path| {
+        // nixpkgs names them so since 23.05.
+        path.as_os_str().as_encoded_bytes().ends_with(b"-bwrap")
+            && jdix_relocate::is_old_fhs_start(path, &is_object)
+    })
+}
+
 struct Slot {
     inputs: PathBuf,
     lock: PathBuf,
@@ -243,12 +275,14 @@ impl Slot {
 /// Slots to fill, in order of preference: the one that failed verification,
 /// then any never filled, then a new one while fewer than [KEEP] exist, then
 /// the least recently filled, then new ones up to [MAX] when every kept slot
-/// is in use. The ones that records of prepared shells keep come last.
+/// is in use. The ones that records of prepared shells keep come last, and not
+/// at all if this shell has `old` inputs, which work but for one program.
 fn candidates(
     dir: &Path,
     existing: &[usize],
     recorded: &BTreeSet<usize>,
     stale: Option<usize>,
+    old: bool,
 ) -> Vec<usize> {
     let mut kept: Vec<(Option<std::time::SystemTime>, usize)> = existing
         .iter()
@@ -275,7 +309,9 @@ fn candidates(
     }
     order.extend(filled.iter().map(|(_, n)| n));
     order.extend(fresh);
-    order.extend(recorded.iter().filter(|n| Some(**n) != stale));
+    if !old {
+        order.extend(recorded.iter().filter(|n| Some(**n) != stale));
+    }
     order
 }
 
@@ -532,11 +568,16 @@ mod tests {
         }
         let existing = slots(&dir)?;
         let recorded = [0, 1].into();
-        let order = candidates(&dir, &existing, &recorded, None);
+        let order = candidates(&dir, &existing, &recorded, None, false);
         // Two others are filled, so there is room for new ones first.
         assert_eq!(order[..4], [4, 2, 3, 5]);
         assert_eq!(order[MAX - 2..], [0, 1]);
         assert_eq!(order.len(), MAX);
+        // Terminals may have those open, which old inputs are no reason to break.
+        let order = candidates(&dir, &existing, &recorded, None, true);
+        assert_eq!(order[..4], [4, 2, 3, 5]);
+        assert_eq!(order.len(), MAX - 2);
+        assert!(!order.contains(&0) && !order.contains(&1));
         Ok(())
     }
 
@@ -602,6 +643,47 @@ mod tests {
         let (_, again) = acquire(root.path(), "a", shell("a"))?;
         assert_eq!(again, inputs);
         assert_eq!(fs::read_to_string(again.join("closure"))?, "a");
+        Ok(())
+    }
+
+    /// The start script that nixpkgs 25.11 makes, with one object in place of
+    /// all packages. Taken from jdix's tests, and the text itself from
+    /// `build-fhsenv-bubblewrap` of nixpkgs (MIT).
+    const FHS_START: &str = include_str!("fhs-start.txt");
+
+    #[test]
+    fn a_shell_with_an_old_fhs_program_gets_another_slot_once() -> eyre::Result<()> {
+        let root = root();
+        let path = root.path().canonicalize()?;
+        let mut fills = 0;
+        let mut relocate = |adapted: bool| {
+            acquire(&path, "a", |inputs: &Path, _| {
+                let start = inputs.join("1-demo-bwrap");
+                if !start.exists() {
+                    fills += 1;
+                    let libc = inputs.join("0-glibc-1");
+                    fs::create_dir(&libc)?;
+                    let mut text = FHS_START.replace("@libc@", libc.to_str().unwrap());
+                    if adapted {
+                        text = text
+                            .replace("\n  \"${auto_mounts[@]}\"\n", "\n")
+                            .replace("  --bind /nix", "\"${auto_mounts[@]}\" --bind-try /nix");
+                    }
+                    fs::write(&start, text)?;
+                }
+                Ok(())
+            })
+        };
+        let (old, ()) = relocate(false)?;
+        let (new, ()) = relocate(true)?;
+        assert_ne!(old.slot(), new.slot());
+        // Open terminals can still use it.
+        assert!(is_filled(&path, old.slot(), "a"));
+        drop(old);
+        let kept = new.slot();
+        drop(new);
+        assert_eq!(relocate(true)?.0.slot(), kept);
+        assert_eq!(fills, 2);
         Ok(())
     }
 

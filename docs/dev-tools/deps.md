@@ -486,10 +486,86 @@ Select individual modules with `mise deps upgrade go --package github.com/google
 This uses `go get github.com/google/uuid@upgrade` and allows Go to adjust
 other modules as required. Repeat `--package` for multiple modules.
 
-Go cannot enforce a release cutoff. If a positive minimum release age
-applies, mise stops before refreshing any project dependencies. Select a
-different provider or explicitly disable the cutoff with
-`mise deps upgrade go --minimum-release-age 0s`.
+With a [minimum release age](#limit-release-age), `go get` does not choose the
+versions, because it takes the newest release of any age. mise asks Go which
+releases a module has and when they were made, and requires the newest one that
+is old enough:
+
+```sh
+mise deps upgrade go --minimum-release-age 7d
+```
+
+```text
+mise not old enough to take yet: golang.org/x/net v0.48.0 (2026-12-24T17:02:11Z)
+```
+
+- Go raises other modules to the versions a release requires. mise checks
+  every version that is new in `go.mod`, but not those the project already had.
+  When one is too young, the release that needs
+  it goes to an older one, or stays as it is.
+- A release can also ask for a newer Go, which `go` would download and run. mise
+  keeps `go` at the release your project uses until it has checked that the newer
+  one is old enough too. With `GOTOOLCHAIN=path`, which downloads nothing, `go` can
+  run a newer release you have installed, and mise only checks the one that `go.mod`
+  asks for in the end.
+- A release without a date counts as too young. So does one whose date Go
+  cannot look up. This includes the Go release that `go.mod` starts to ask for, so
+  a proxy without `golang.org/toolchain` holds such updates back.
+  `--age-exclude go` exempts Go.
+- The dates are those `go list -m -json` shows. For most modules that is the date
+  of the tagged commit, which its author sets, and not the date the release was
+  published.
+- `go` makes every request, so `GOPROXY`, `GOPRIVATE`, `GONOPROXY` and `GONOSUMDB`
+  apply as usual, and downloads are checked against `go.sum` and the checksum
+  database.
+- mise does not pick a new version for a module with a `replace`. Another update
+  can still raise the version that `go.mod` requires of it.
+- mise warns about a module whose versions it cannot read, such as a private one
+  without access, and updates the rest. `go get` leaves such a module as it is
+  without a message. When `--package` names the module, mise fails instead.
+
+`--age-exclude example.com/module` exempts a module.
+
+#### New major versions {#go-major-versions}
+
+A new major version of a Go module is another module, whose path ends in the
+version: `example.com/x/v2`, or `gopkg.in/x.v3`. An ordinary update never goes to
+one. `--bump` does, and changes `go.mod`, `go.sum` and the project's imports
+together:
+
+```sh
+mise deps upgrade go --bump --dry-run
+mise deps upgrade go --bump --package github.com/google/go-github/v60
+```
+
+```text
+go.mod: github.com/google/go-github/v60 v60.0.0 -> github.com/google/go-github/v80 v80.0.0
+```
+
+- `--bump` takes only new major versions, the newest one that is old
+  enough and needs nothing that is too young. Updates within a major version stay with `mise deps upgrade go`.
+- Each of them counts as breaking. mise changes the paths, not the code that uses
+  the module, so build and test the result. In pull requests,
+  the [`verify`](/dev-tools/update-groups.html#group-keys) key of a group can do that.
+- mise changes import declarations and `tool` lines, for the packages Go says are
+  from that module. That includes tests and files for other platforms or build
+  tags. Strings, comments and `//go:generate` lines stay as they are, and so do
+  `vendor/`, `testdata/`, files and directories whose name starts with `.` or `_`,
+  and other modules in the repository or its `go.work`. Run `go mod vendor`
+  yourself if you commit `vendor/`.
+- Files that `gofmt` had nothing to change in are formatted again.
+- A release without a `go.mod` keeps its path and is marked `+incompatible`.
+  `--bump` goes to a new major version of that kind as well. So does an ordinary
+  update, as `go get -u` does. Only in an update group with `bump = true` does
+  such a move always count as breaking, so that `breaking = "separate"` gives it a
+  pull request of its own.
+- Moving from v0 to v1 keeps the path, and is an ordinary update as it is to Go.
+
+A module stays where it is, with a warning that says why, when a person has to
+decide or change something else: a generated file imports it, a Go file that names
+it cannot be read, an importing file is a link, `go.mod` replaces it, the project
+already imports two of its major versions, or the new one no longer has a package
+the project imports.
 
 ### Ruby gems
 
@@ -527,6 +603,10 @@ path and workspace references stay untouched. mise skips packages with multiple
 Cargo aliases in one manifest. npm workspace-wide bumps need a shared lockfile.
 npm also checks simple overrides
 and resolutions.
+
+For Go, `--bump` moves to [new major versions](#go-major-versions) and changes the
+imports.
+
 Without `--bump`, `mise deps upgrade cargo --package serde` limits the lockfile
 refresh to that crate and required transitive changes.
 A plain `mise upgrade --deps --bump` still bumps only tool requirements.
@@ -553,7 +633,7 @@ requests are [group keys](/dev-tools/update-groups.html#hold-packages-back).
 
 To give new releases a week to settle, run `mise deps upgrade --minimum-release-age 7d`.
 The same flag works with `mise upgrade --deps`, including in PR mode. Without
-the flag, each package manager keeps its own defaults. For Cargo and npm,
+the flag, each package manager keeps its own defaults. For Cargo, npm and Go,
 `--age-exclude NAME` exempts a package.
 
 A release that fixes a known vulnerability in a locked version does not wait,
@@ -572,6 +652,8 @@ warns and every release waits.
   with an eligible version when necessary. If that fails, a new external
   source is unverifiable or publication data is missing, mise keeps the
   previous Cargo.lock and reports the error. Existing pins can stay in place.
+- For Go modules, mise [picks releases by their date](#go-modules) and checks the
+  versions Go selects.
 
 `cargo update` can switch a crate between versions that are already locked
 without updating any package. If Cargo still accepts the old Cargo.lock, mise
