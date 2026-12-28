@@ -25,7 +25,8 @@ Select terraform explicitly to update .terraform.lock.hcl files here and in
 subdirectories. Add --bump to raise provider and module constraints in *.tf
 files. Neither Terraform nor OpenTofu is run.
 Select pip explicitly to update the versions pinned in requirements files.
-pip finds the releases, and pip-compile or uv write their own files again.
+pip finds the releases for files that you write yourself. pip-compile or uv
+write theirs again, and uv does so without pip.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
