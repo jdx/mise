@@ -12,6 +12,7 @@ use crate::toolset::Toolset;
 use eyre::{Context, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use mise_util::env::env_key_eq;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
 use std::path::{Path, PathBuf};
@@ -781,6 +782,36 @@ fn oci_env_keys(config: &Config) -> BTreeSet<String> {
         .collect()
 }
 
+/// `key` and every other spelling of it in `env`.
+///
+/// On Windows an inherited `TEMP` is the variable that `[env] Temp` names. What uses the
+/// results looks names up exactly, so they have to hold the spelling the environment uses.
+fn env_spellings(env: &IndexMap<String, (String, Option<PathBuf>)>, key: &str) -> Vec<String> {
+    let others = env
+        .keys()
+        .filter(|name| *name != key && env_key_eq(name, key))
+        .cloned();
+    std::iter::once(key.to_string()).chain(others).collect()
+}
+
+/// The value `env` holds for the variable `key`, whatever its spelling. A value a directive
+/// assigned replaces an inherited one, also where the two are spelled differently.
+fn env_value<'a>(
+    env: &'a IndexMap<String, (String, Option<PathBuf>)>,
+    key: &str,
+) -> Option<&'a String> {
+    env.iter()
+        .filter(|(name, _)| env_key_eq(name, key))
+        .max_by_key(|(_, (_, source))| source.is_some())
+        .map(|(_, (value, _))| value)
+}
+
+/// Take `key` out of the variables to unset, whatever its spelling there, because it has been
+/// assigned again.
+pub(crate) fn cancel_removal(env_remove: &mut BTreeSet<String>, key: &str) {
+    env_remove.retain(|name| !env_key_eq(name, key));
+}
+
 pub(crate) struct EnvResolveOptions {
     pub vars: bool,
     pub tools: ToolsFilter,
@@ -991,7 +1022,7 @@ impl EnvResults {
                         }
                         r.vars.insert(k, (v, source.clone()));
                     } else {
-                        r.env_remove.remove(&k);
+                        cancel_removal(&mut r.env_remove, &k);
                         // trace!("resolve: inserting {:?}={:?} from {:?}", &k, &v, &source);
                         if redact.unwrap_or(false) {
                             r.redactions.push(k.clone());
@@ -1024,11 +1055,16 @@ impl EnvResults {
                             r.vars.insert(k, (v.clone(), source.clone()));
                             continue;
                         }
-                    } else if env.get(&k).is_some_and(|(v, _)| !v.is_empty()) {
+                    } else if let Some(v) = env_value(&env, &k).filter(|v| !v.is_empty()) {
+                        let v = v.clone();
+                        let names = env_spellings(&env, &k);
                         if redact.unwrap_or(false) {
-                            r.redactions.push(k.clone());
+                            r.redactions.extend(names.iter().cloned());
                         }
-                        r.caller_env_keys.insert(k.clone());
+                        r.caller_env_keys.extend(names);
+                        // Templates look names up exactly, so `{{ env.Temp }}` needs the name
+                        // written here. With no source it is not assigned to the environment.
+                        env.entry(k).or_insert((v, None));
                         continue;
                     }
 
@@ -1062,7 +1098,7 @@ impl EnvResults {
                             None => r.vars.insert(k, (v, source.clone())),
                         };
                     } else {
-                        r.env_remove.remove(&k);
+                        cancel_removal(&mut r.env_remove, &k);
                         if redact.unwrap_or(false) {
                             r.redactions.push(k.clone());
                         }
@@ -1077,29 +1113,43 @@ impl EnvResults {
                     } else {
                         crate::env::normalize_path_key(k)
                     };
-                    env.shift_remove(&k);
-                    r.redaction_exclusions.remove(&k);
-                    // The key is gone from the environment, so its caller value is no longer
-                    // reachable by the task. Leaving it here would let `redactable_env` resolve
-                    // it anyway and register a pattern that rewrites unrelated output.
-                    r.caller_env_keys.remove(&k);
-                    r.env_remove.insert(k);
+                    let names = if resolve_opts.vars {
+                        vec![k]
+                    } else {
+                        env_spellings(&env, &k)
+                    };
+                    for k in names {
+                        env.shift_remove(&k);
+                        r.redaction_exclusions.remove(&k);
+                        // The key is gone from the environment, so its caller value is no longer
+                        // reachable by the task. Leaving it here would let `redactable_env`
+                        // resolve it anyway and register a pattern that rewrites unrelated output.
+                        r.caller_env_keys.remove(&k);
+                        r.env_remove.insert(k);
+                    }
                 }
                 EnvDirective::Required(k, opts) => {
                     if resolve_opts.vars && opts.prompt.is_some() {
                         prompt::note_declared(&k);
                     }
-                    // Required directives only validate; they never assign. Record the key so
-                    // redaction can resolve it against the caller environment.
-                    r.caller_env_keys.insert(k.clone());
-                    // A directive that assigns nothing expresses no redaction opinion unless
-                    // `redact` is set explicitly, so an exclusion from an earlier assignment
-                    // survives a later bare `required = true`.
-                    if redact.is_some() {
-                        r.track_redaction_override(&k, redact);
-                    }
-                    if redact == Some(true) {
-                        r.redactions.push(k.clone());
+                    let names = if resolve_opts.vars {
+                        vec![k.clone()]
+                    } else {
+                        env_spellings(&env, &k)
+                    };
+                    for name in names {
+                        // A directive that assigns nothing expresses no redaction opinion unless
+                        // `redact` is set explicitly, so an exclusion from an earlier assignment
+                        // survives a later bare `required = true`.
+                        if redact.is_some() {
+                            r.track_redaction_override(&name, redact);
+                        }
+                        if redact == Some(true) {
+                            r.redactions.push(name.clone());
+                        }
+                        // Required directives only validate; they never assign. Record the key so
+                        // redaction can resolve it against the caller environment.
+                        r.caller_env_keys.insert(name);
                     }
                     // Var required directives also surface process environment values so
                     // `{{vars.KEY}}` can render.
@@ -1156,7 +1206,7 @@ impl EnvResults {
                         }
                         r.vars.insert(k.clone(), (decrypted_v, source.clone()));
                     } else {
-                        r.env_remove.remove(k);
+                        cancel_removal(&mut r.env_remove, k);
                         // Handle redaction for age-encrypted values
                         // We're already in the EnvDirective::Age match arm, so we know this is an Age directive
 
@@ -1447,6 +1497,10 @@ impl EnvResults {
         vars_mode: bool,
     ) -> eyre::Result<()> {
         let mut required_vars = Vec::new();
+        // `[vars]` are not environment variables, so their names are always exact.
+        let same_name = |a: &str, b: &str| {
+            if vars_mode { a == b } else { env_key_eq(a, b) }
+        };
 
         // Collect all required variables with their options
         for (directive, source) in input {
@@ -1480,19 +1534,17 @@ impl EnvResults {
             // 1. In the initial environment (before mise runs), OR
             // 2. In a config file processed later than the one declaring it as required, OR
             // 3. In `[oci.env]`, when `mise oci` is building the image
-            let is_predefined = initial.contains_key(&lookup);
+            let is_predefined = initial.keys().any(|k| same_name(k, &lookup));
 
             let resolved_values = if vars_mode {
                 &env_results.vars
             } else {
                 &env_results.env
             };
-            let is_defined_later = if let Some((_, var_source)) = resolved_values.get(&lookup) {
-                // Check if the variable comes from a different config file
-                var_source != &declaring_source
-            } else {
-                false
-            };
+            // Check if the variable comes from a different config file
+            let is_defined_later = resolved_values.iter().any(|(k, (_, var_source))| {
+                same_name(k, &lookup) && var_source != &declaring_source
+            });
             let is_defined_in_context =
                 vars_mode && context_vars.get(&lookup).is_some_and(|v| !v.is_empty());
 
@@ -2925,5 +2977,182 @@ mod tests {
             results.redactable_env(&initial).get("DEF_TOKEN"),
             Some(&"caller_default".to_string())
         );
+    }
+
+    /// Resolve `[env]` directives, each from its own config file, against `initial`.
+    async fn resolve_env(
+        initial: &[(&str, &str)],
+        directives: Vec<EnvDirective>,
+    ) -> eyre::Result<EnvResults> {
+        let config = Config::get().await.unwrap();
+        let initial = initial
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let input = directives
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| (d, PathBuf::from(format!("/config{i}"))))
+            .collect();
+        EnvResults::resolve(
+            &config,
+            BASE_CONTEXT.clone(),
+            &initial,
+            input,
+            EnvResolveOptions {
+                vars: false,
+                tools: ToolsFilter::Both,
+                warn_on_missing_required: false,
+            },
+        )
+        .await
+    }
+
+    fn default_directive(key: &str, redact: Option<bool>) -> EnvDirective {
+        let options = EnvDirectiveOptions {
+            redact,
+            ..Default::default()
+        };
+        EnvDirective::Default(key.into(), "fallback".into(), options)
+    }
+
+    fn val_directive(key: &str, value: &str) -> EnvDirective {
+        EnvDirective::Val(key.into(), value.into(), Default::default())
+    }
+
+    fn required_directive(key: &str) -> EnvDirective {
+        let options = EnvDirectiveOptions {
+            redact: Some(true),
+            required: RequiredValue::True,
+            ..Default::default()
+        };
+        EnvDirective::Required(key.into(), options)
+    }
+
+    /// On Windows `TEMP` is the variable `Temp` names, so a default yields to it. Elsewhere
+    /// they are two variables.
+    #[tokio::test]
+    async fn test_default_yields_to_another_spelling_on_windows() {
+        let results = resolve_env(
+            &[("TEMP", "shell")],
+            vec![
+                default_directive("Temp", Some(true)),
+                val_directive("COPY", "{{ env.Temp }}"),
+            ],
+        )
+        .await
+        .unwrap();
+        if cfg!(windows) {
+            assert!(!results.env.contains_key("Temp"));
+            assert_eq!(results.env["COPY"].0, "shell");
+            // The inherited value is redacted under the name the environment gives it.
+            assert!(results.redactions.contains(&"TEMP".to_string()));
+            assert!(results.caller_env_keys.contains("TEMP"));
+        } else {
+            assert_eq!(results.env["Temp"].0, "fallback");
+            assert_eq!(results.env["COPY"].0, "fallback");
+            assert!(!results.redactions.contains(&"TEMP".to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_default_applies_over_an_empty_value() {
+        // inherited as empty
+        let results = resolve_env(&[("TEMP", "")], vec![default_directive("Temp", None)])
+            .await
+            .unwrap();
+        assert_eq!(results.env["Temp"].0, "fallback");
+
+        // and set to empty by a config, under another spelling than the inherited one
+        let results = resolve_env(
+            &[("Temp", "shell")],
+            vec![val_directive("TEMP", ""), default_directive("temp", None)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.env["temp"].0, "fallback");
+    }
+
+    #[tokio::test]
+    async fn test_required_accepts_another_spelling_on_windows() {
+        let inherited =
+            resolve_env(&[("API_TOKEN", "s")], vec![required_directive("Api_Token")]).await;
+        let later = resolve_env(
+            &[],
+            vec![
+                required_directive("Api_Token"),
+                val_directive("API_TOKEN", "s"),
+            ],
+        )
+        .await;
+        if cfg!(windows) {
+            assert!(
+                inherited
+                    .unwrap()
+                    .redactions
+                    .contains(&"API_TOKEN".to_string())
+            );
+            later.unwrap();
+        } else {
+            for err in [inherited.err(), later.err()] {
+                let err = err.unwrap().to_string();
+                assert!(err.contains("'Api_Token' is not defined"), "{err}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unset_removes_another_spelling_on_windows() {
+        let unset = || EnvDirective::Rm("temp".into(), Default::default());
+        let results = resolve_env(
+            &[("TEMP", "shell")],
+            vec![val_directive("Temp", "config"), unset()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.env.contains_key("Temp"), !cfg!(windows));
+        let expected: &[&str] = if cfg!(windows) {
+            &["TEMP", "Temp", "temp"]
+        } else {
+            &["temp"]
+        };
+        assert!(results.env_remove.iter().eq(expected));
+
+        // Assigning it again leaves nothing to unset that would take the new value away.
+        let results = resolve_env(
+            &[("TEMP", "shell")],
+            vec![unset(), val_directive("Temp", "config")],
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.env["Temp"].0, "config");
+        assert_eq!(results.env_remove.is_empty(), cfg!(windows));
+    }
+
+    /// `[vars]` are not environment variables, so their names are exact on every platform.
+    #[tokio::test]
+    async fn test_vars_names_are_exact() {
+        let config = Config::get().await.unwrap();
+        let input = [
+            val_directive("NAME", "set"),
+            default_directive("Name", None),
+        ]
+        .map(|d| (d, PathBuf::from("/config")))
+        .to_vec();
+        let results = EnvResults::resolve(
+            &config,
+            BASE_CONTEXT.clone(),
+            &EnvMap::new(),
+            input,
+            EnvResolveOptions {
+                vars: true,
+                tools: ToolsFilter::Both,
+                warn_on_missing_required: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.vars["NAME"].0, "set");
+        assert_eq!(results.vars["Name"].0, "fallback");
     }
 }

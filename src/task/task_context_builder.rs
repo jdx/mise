@@ -1333,7 +1333,7 @@ impl TaskContextBuilder {
         // Apply environment variables
         for (k, (v, _)) in &results.env {
             env.insert(k.clone(), v.clone());
-            env_remove.remove(k);
+            crate::config::env_directive::cancel_removal(env_remove, k);
         }
 
         // Remove explicitly unset variables

@@ -436,7 +436,7 @@ impl Task {
         let rendered_defaults = env_results.rendered_defaults.clone();
         let task_env = env_results.env.into_iter().map(|(k, (v, _))| (k, v));
         for (key, _) in task_env.clone() {
-            env_remove.remove(&key);
+            crate::config::env_directive::cancel_removal(&mut env_remove, &key);
             mise_keys.insert(key);
         }
         // Apply the resolved environment variables

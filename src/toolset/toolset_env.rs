@@ -1113,7 +1113,7 @@ impl Toolset {
 
         let mut effective_removals = non_tool_env.env_remove.clone();
         for key in env_results.env.keys() {
-            effective_removals.remove(key);
+            crate::config::env_directive::cancel_removal(&mut effective_removals, key);
         }
         effective_removals.extend(env_results.env_remove.clone());
         env_results.env_remove = effective_removals;

@@ -18,6 +18,7 @@ use crate::dirs;
 use crate::env;
 use crate::env_diff::EnvMap;
 use crate::file;
+use mise_util::env::env_key_eq;
 
 /// A hash of what the caller's environment held, or `None` if unset, for each variable a
 /// cache entry decides. A template or `default` can render the caller's own value, so an
@@ -33,8 +34,9 @@ pub(crate) fn caller_values<'a>(
         .filter(|key| key.as_str() != env::PATH_KEY.as_str())
         .map(|key| {
             let value = caller
-                .get(key)
-                .map(|value| blake3::hash(value.as_bytes()).to_hex().to_string());
+                .iter()
+                .find(|(name, _)| env_key_eq(name, key))
+                .map(|(_, value)| blake3::hash(value.as_bytes()).to_hex().to_string());
             (key.clone(), value)
         })
         .collect()
@@ -584,6 +586,15 @@ pub(crate) fn compute_settings_hash() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cached `default` for `Temp` must not outlive the caller setting `TEMP` on Windows.
+    #[test]
+    fn test_caller_values_match_names_like_the_environment() {
+        let key = "Temp".to_string();
+        let saved = caller_values([&key], &EnvMap::new());
+        let caller = EnvMap::from_iter([("TEMP".to_string(), "shell".to_string())]);
+        assert_eq!(caller_values_match(&saved, &caller), !cfg!(windows));
+    }
 
     #[test]
     fn inherited_secrets_turn_caching_off() {

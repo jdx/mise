@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::config::env_directive::{EnvDirectiveContext, EnvResults};
+use crate::config::env_directive::{EnvDirectiveContext, EnvResults, cancel_removal};
 use crate::env;
 use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvDiffOptions};
 use indexmap::IndexMap;
@@ -64,7 +64,7 @@ impl EnvResults {
                                 }
                             }
                         } else {
-                            ctx.results.env_remove.remove(&k);
+                            cancel_removal(&mut ctx.results.env_remove, &k);
                             env.insert(k.clone(), v.clone());
                         }
                     }
