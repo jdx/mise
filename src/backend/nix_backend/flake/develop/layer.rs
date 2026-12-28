@@ -6,7 +6,9 @@
 use super::super::super::roots::NixRoot;
 use super::super::build::go;
 use super::super::evaluations::Reads;
-use super::super::{Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
+use super::super::{
+    Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, separate,
+};
 use super::{DevelopOptions, GoApprovals, Session, prepared, signed_transport, slots};
 use crate::config::Config;
 use crate::toolset::FlakeEnv;
@@ -77,6 +79,8 @@ pub struct LastLayer {
     pub unchanged: bool,
     /// What the user should know about it, each a sentence.
     pub notices: Vec<String>,
+    /// Warnings about its inputs, which every command that uses it prints.
+    pub separate: Vec<String>,
 }
 
 /// The selected shell as it was last prepared, without evaluating it. The
@@ -94,6 +98,9 @@ pub fn last_layer(
     let Some(record) = prepared::Prepared::load_for(&path, &shell) else {
         return Ok(Err(missing()));
     };
+    if !record.separate.is_empty() && !separate::can_warn() {
+        return Ok(Err(prepared::not_shown(&shell)));
+    }
     let Some(hold) = slots::hold(root.path(), record.slot(), &record.drv) else {
         return Ok(Err(missing()));
     };
@@ -104,6 +111,7 @@ pub fn last_layer(
     let unchanged = record.is_unchanged(&shell);
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
+    let separate = record.separate.clone();
     let env = record.env(shell.position(selection));
     let notices = notices
         .into_iter()
@@ -123,6 +131,7 @@ pub fn last_layer(
         exact,
         unchanged,
         notices,
+        separate,
     }))
 }
 
@@ -236,6 +245,7 @@ pub async fn prepare_layer(
                     &source,
                     (&closure.drv_path, &closure.attribute, hold.slot()),
                     &env.variables,
+                    separate::warnings(project, snapshot),
                 )
                 .save(&shell.record(root.path()), &shell)
                 .wrap_err("recording the flake development shell")?;

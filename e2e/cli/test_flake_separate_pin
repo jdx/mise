@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# A flake.lock can pin an input that the flake.nix of a dependency has follow
+# another one. mise uses the pin where it can warn about it, once per command,
+# and refuses such a lock where the warning would be hidden. test_flake_activate
+# has the prompt, and test_flake_activate_slow a real shell.
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64 | linux-arm64 | macos-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+require_cmd python3
+require_cmd jq
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_CACHE_DIR="$PWD/cache"
+chmod 700 "$HOME" "$MISE_DATA_DIR"
+mkdir project
+cd project
+cat >flake.nix <<'NIX'
+{
+  inputs.dep.url = "github:example/dep";
+  outputs = { self, dep }:
+    let
+      each = f: builtins.listToAttrs (map (system: {
+        name = system;
+        value.default = f (name: derivation {
+          inherit system name;
+          builder = "/never-built";
+        });
+      }) [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]);
+    in {
+      packages = each (named: named dep.label);
+      devShells = each (named: named dep.label);
+      checks = each (_: throw "broken ${dep.label}");
+      apps = each (named: { type = "app"; program = "${named dep.label}/bin/demo"; });
+    };
+}
+NIX
+export MISE_TRUSTED_CONFIG_PATHS="$PWD"
+python3 "$TEST_ROOT/fixtures/nix_separate_pin.py" ../pinned ../followed ../root ../other
+says="input 'dep/overlay/lib' of '~/workdir/project' is locked to 'github:example/old/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', but the flake.nix of 'dep' has it follow 'dep/lib'. Run \`mise nix update dep --flake path:$(pwd -P)\` to update 'dep' and lock its inputs as declared"
+refused='input "dep/overlay/lib" does not match its lock declaration'
+
+# warns COMMAND: it says it once, whether or not it succeeds, and only on stderr.
+warns() {
+  bash -c "$1" >../out 2>../err || true
+  if [[ $(grep -cF "WARN  $says" ../err) != 1 || $(grep -c "has it follow" ../err) != 1 ]] ||
+    grep -q "has it follow" ../out || grep -q "lock declaration" ../err; then
+    cat ../out ../err
+    fail "[$1] expected the warning once on stderr"
+  fi
+  ok "[$1] warns once"
+}
+
+# As declared: no warning, and the evaluation is saved.
+cp ../followed flake.lock
+assert_contains "mise nix eval path:." "overlay-new"
+assert_not_contains "mise nix eval path:. 2>&1" "WARN"
+
+# The pin is used. The warning is there each time, because such an evaluation is
+# never saved.
+cp ../pinned flake.lock
+for _ in 1 2; do
+  warns "mise nix eval path:. --json"
+  assert_contains "cat ../out" "overlay-old"
+done
+# These stop later: offline, nothing can be downloaded or built.
+warns "mise nix build path:."
+warns "mise nix run path:."
+warns "mise nix dev path:. -- true"
+warns "mise x --flake=path:. -- true"
+warns "mise env --flake=path:."
+warns "MISE_FLAKE=path:$PWD mise x -- true"
+printf '[flake]\nshell = "path:."\n\n[tasks.show]\nrun = "true"\n' >mise.toml
+warns "mise install"
+warns "mise env"
+warns "mise run show ::: show"
+rm mise.toml
+# An evaluation that fails says it too.
+sed -i.bak 's/packages = each (named: named/packages = each (_: throw/' flake.nix
+warns "mise nix eval path:."
+assert_contains "cat ../err" "overlay-old"
+mv flake.nix.bak flake.nix
+
+# Locking evaluates no outputs. It keeps the pin, which the lock already has.
+assert_succeed "mise nix lock --check path:."
+assert_succeed "mise nix lock path:."
+assert_succeed "cmp ../pinned flake.lock"
+
+# Nothing is accepted silently. A log file does not show it to anyone.
+for hidden in "mise -q" "MISE_QUIET=1 mise" "MISE_LOG_LEVEL=error mise" "MISE_LOG_FILE=../log MISE_LOG_FILE_LEVEL=debug mise -q"; do
+  for command in "nix eval path:." "nix build path:." "nix run path:." "nix dev path:. -- true" "x --flake=path:. -- true" "env --flake=path:."; do
+    assert_fail_contains "$hidden $command" "$refused"
+  done
+done
+cp ../followed flake.lock
+assert_contains "mise -q nix eval path:." "overlay-new"
+
+# Any other difference is refused as before.
+cp ../root flake.lock
+assert_fail_contains "mise nix eval path:." "but declared as 'github:example/another'"
+assert_not_contains "mise nix eval path:. 2>&1 || true" "has it follow"
+cp ../other flake.lock
+assert_fail_contains "mise nix eval path:." "but declared as 'github:example/another'"
+assert_not_contains "mise nix eval path:. 2>&1 || true" "has it follow"
+assert_succeed "cmp ../other flake.lock"
+
+# So is the same pin if the project itself has the input follow another one.
+sed -i.bak 's|^  outputs|  inputs.overlay.url = "github:example/overlay";\n  inputs.overlay.inputs.lib.follows = "dep/lib";\n&|; s/{ self, dep }/{ self, dep, overlay }/' flake.nix
+own='.nodes.own = .nodes.overlay | .nodes.root.inputs.overlay = "own"'
+jq "$own" ../followed >flake.lock
+assert_contains "mise nix eval path:." "overlay-new"
+jq --slurpfile pinned ../pinned "$own | .nodes.old = \$pinned[0].nodes.old | .nodes.own.inputs.lib = \"old\"" \
+  ../followed >flake.lock
+assert_fail_contains "mise nix eval path:." 'input "overlay/lib" does not match its lock declaration'

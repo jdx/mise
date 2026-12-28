@@ -54,6 +54,8 @@ record = dict(
     variables=dict(NO_PATH='1') if os.environ.get('NO_PATH') else dict(
         PATH=':'.join(filter(None, [str(tools), os.environ.get('EXTRA_PATH')])), MIXED=value, FLAKE_ONLY=value,
                    PAGER='flake-pager', BASH_ENV='/flake-bash-env'))
+if os.environ.get('SEPARATE'):
+    record.update(format=int(os.environ.get('FORMAT', 2)), separate=[os.environ['SEPARATE']])
 key = digest(project.encode() + b'\0\0' + name.encode())[:32]
 shells = root / 'runtime/shells'
 shells.mkdir(mode=0o700, exist_ok=True)
@@ -121,6 +123,39 @@ is "${MIXED-none}" none
 is "$PATH" "$before"
 SH
 in_shells
+
+# A lock with a separate pin comes with a warning. Where nobody sees it, the
+# shell is left out, also if the terminal had the shell before.
+SEPARATE="a separate pin" prepare
+cat >steps.sh <<'SH'
+export MISE_STATE_DIR="$PWD/../separate-state"
+cd ../outside; prompt; quiet
+cd "$project"; prompt; said "WARN.*a separate pin"
+is "$FLAKE_ONLY" flake
+cd sub; prompt; quiet; cd ..
+is "$FLAKE_ONLY" flake
+# Commands say it each time, also here.
+for _ in 1 2; do
+  is "$(mise x -- printenv FLAKE_ONLY 2>"$messages")" flake
+  is "$(grep -c "a separate pin" "$messages")" 1
+done
+eval "$(mise hook-env --force --quiet -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+is "${FLAKE_ONLY-none}" none
+eval "$(mise hook-env --force -s "$MISE_TEST_SHELL" 2>"$messages")"; said "a separate pin"
+is "$FLAKE_ONLY" flake
+export MISE_QUIET=1
+eval "$(mise hook-env --force -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+is "${FLAKE_ONLY-none}" none
+is "$(MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo ${FLAKE_ONLY-none}' 2>&1)" none
+SH
+in_shells
+assert_contains "MISE_STATE_DIR=$PWD/../separate-state mise env -s bash 2>&1" "a separate pin"
+assert_fail_contains "MISE_STATE_DIR=$PWD/../separate-state mise -q env -s bash" "cannot prepare the flake shell"
+# A mise that does not know the warning ignores such a record, and so does this
+# one if the format does not say that there is one.
+SEPARATE="a separate pin" FORMAT=1 prepare
+assert_contains "mise hook-env -s bash 2>&1" "is not prepared"
+prepare
 
 # Programs from nixpkgs find the certificates of macOS, unless the user or the
 # project chooses others. mise exec and mise run record trust, which the checks

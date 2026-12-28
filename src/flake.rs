@@ -210,12 +210,17 @@ impl Watch {
 /// The selected shell as it was last prepared. It never evaluates, downloads,
 /// builds or runs anything, and what goes wrong is a notice: this runs at the
 /// prompt.
-pub fn activation(config: &Config) -> Activation {
+///
+/// `can_warn` says whether the caller prints the notices. A shell that needs a
+/// warning is left out without it.
+pub fn activation(config: &Config, can_warn: bool) -> Activation {
     let Some(selection) = selection(config) else {
         return Activation::default();
     };
     #[cfg(nix_store)]
-    return crate::backend::nix_flake::activate(config, &selection);
+    return crate::backend::nix_flake::activate(config, &selection, can_warn);
+    #[cfg(not(nix_store))]
+    let _ = can_warn;
     #[cfg(not(nix_store))]
     Activation {
         notices: vec![format!(
@@ -300,7 +305,13 @@ pub async fn selected_layer(
             Err(err) => return Err(err).wrap_err_with(|| unusable(selection)),
         };
         let (layer, notices) = match last {
-            Ok(last) if last.exact || !may_prepare => (Some(last.layer), last.notices),
+            Ok(last) if last.exact || !may_prepare => {
+                // Not once for a terminal, as the notices: every command says it.
+                for warning in &last.separate {
+                    warn_once!("{warning}");
+                }
+                (Some(last.layer), last.notices)
+            }
             _ if may_prepare => {
                 return prepare_and_record(config, selection, false)
                     .await

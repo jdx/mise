@@ -12,7 +12,7 @@ use super::super::super::roots::{
 };
 use super::super::evaluations::Reads;
 use super::super::project::{self, Location, Project};
-use super::super::{authorize, ensure_enabled, parse_reference};
+use super::super::{authorize, ensure_enabled, parse_reference, separate};
 use super::slots;
 use crate::config::Config;
 use crate::file::display_path;
@@ -33,6 +33,10 @@ use std::time::{Duration, SystemTime};
 const SHELLS: &str = "runtime/shells";
 /// Records of another format are ignored: the shell is prepared again.
 const FORMAT: u32 = 1;
+/// The format of a record with [Prepared::separate]. A mise that does not know
+/// the field would use the shell without its warnings, so it must ignore the
+/// record.
+const SEPARATE_FORMAT: u32 = 2;
 /// How long a record keeps its slot after it was last used.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Uses closer together than this are not noted, so that the prompt writes
@@ -133,6 +137,10 @@ pub(super) struct Prepared {
     /// The shell also depends on whole directories, the Git revision or the
     /// hash of the source, which only an evaluation compares.
     more: bool,
+    /// Warnings about inputs that `flake.lock` pins separately. The shell is
+    /// used only where the user sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) separate: Vec<String>,
 }
 
 /// What a shell was evaluated from.
@@ -323,6 +331,7 @@ impl Prepared {
         source: &Source,
         (drv, attribute, slot): (&str, &str, usize),
         variables: &BTreeMap<String, String>,
+        separate: Vec<String>,
     ) -> Self {
         let mut entries = source.reads.entries.clone();
         // Whatever evaluation reported, the flake and its lock decide the shell.
@@ -337,7 +346,7 @@ impl Prepared {
         let reads: Vec<Read> = entries.chain(listings).collect();
         let paths = reads.iter().map(|read| read.path.as_str());
         Self {
-            format: FORMAT,
+            format: format_with(&separate),
             mise: env!("CARGO_PKG_VERSION").to_string(),
             drv: drv.to_string(),
             attribute: attribute.to_string(),
@@ -349,6 +358,7 @@ impl Prepared {
             reads,
             // Nor does the record follow the indexes of submodules.
             more: source.reads.more || !source.project.gitlinks.is_empty(),
+            separate,
         }
     }
 
@@ -397,7 +407,7 @@ impl Prepared {
         let bytes = fs::read(path).ok()?;
         serde_json::from_slice::<Self>(&bytes)
             .ok()
-            .filter(|prepared| prepared.format == FORMAT)
+            .filter(|prepared| prepared.format == format_with(&prepared.separate))
     }
 
     /// A file that is not as evaluation read it.
@@ -449,6 +459,14 @@ impl Prepared {
             trusted: false,
             position,
         }
+    }
+}
+
+fn format_with(separate: &[String]) -> u32 {
+    if separate.is_empty() {
+        FORMAT
+    } else {
+        SEPARATE_FORMAT
     }
 }
 
@@ -533,6 +551,13 @@ pub(super) fn not_prepared(shell: &Shell) -> String {
     format!("flake shell {shell} is not prepared. Run `mise install` to build it")
 }
 
+/// Why `shell` is not in the environment where its warnings are hidden.
+pub(super) fn not_shown(shell: &Shell) -> String {
+    format!(
+        "flake shell {shell} is left out: its flake.lock pins an input that a dependency has follow another one, and warnings are turned off"
+    )
+}
+
 /// That the environment has `shell` as it was before `changed`.
 pub(super) fn out_of_date(shell: &Shell, changed: &str) -> String {
     format!(
@@ -553,8 +578,8 @@ pub(super) fn left_out(attribute: &str, variables: &BTreeMap<String, String>) ->
 
 /// The selected shell as last prepared, for the prompt. See
 /// [crate::flake::activation].
-pub(crate) fn activate(config: &Config, selection: &Selection) -> Activation {
-    match last(config, selection) {
+pub(crate) fn activate(config: &Config, selection: &Selection, can_warn: bool) -> Activation {
+    match last(config, selection, can_warn && separate::can_warn()) {
         Ok(activation) => activation,
         Err(err) => {
             let path = selection.reference.split('#').next().unwrap_or_default();
@@ -568,7 +593,7 @@ pub(crate) fn activate(config: &Config, selection: &Selection) -> Activation {
     }
 }
 
-fn last(config: &Config, selection: &Selection) -> Result<Activation> {
+fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activation> {
     let shell = Shell::find(config, selection)?;
     let root = NixRoot::peek()?;
     let record = shell.record(&root);
@@ -584,11 +609,19 @@ fn last(config: &Config, selection: &Selection) -> Result<Activation> {
             watch,
         });
     };
+    if !prepared.separate.is_empty() && !can_warn {
+        return Ok(Activation {
+            env: None,
+            notices: vec![not_shown(&shell)],
+            watch,
+        });
+    }
     let notices = prepared
         .changed()
         .map(|changed| out_of_date(&shell, changed))
         .into_iter()
         .chain(left_out(&prepared.attribute, &prepared.variables))
+        .chain(prepared.separate.iter().cloned())
         .collect();
     let position = shell.position(selection);
     Ok(Activation {
@@ -637,7 +670,8 @@ mod tests {
     fn record(source: &Source) -> Prepared {
         let project = source.project;
         let shell = Shell::new(project.location(), project.explicit_path, "default");
-        Prepared::new(&shell, source, ("a.drv", "default", 3), &BTreeMap::new())
+        let closure = ("a.drv", "default", 3);
+        Prepared::new(&shell, source, closure, &BTreeMap::new(), vec![])
     }
 
     fn prepared(dir: &Path, reads: Reads) -> Prepared {
@@ -876,6 +910,30 @@ mod tests {
         fs::remove_file(project.join("flake.nix")).unwrap();
         assert_eq!(kept_slots(&runtime).len(), 0);
         assert!(!path.exists());
+    }
+
+    /// An older mise reads format 1 and ignores fields it does not know.
+    #[test]
+    fn a_record_with_a_separate_input_is_not_for_an_older_mise() {
+        let (_tmp, dir) = root();
+        write(&dir.join("flake.nix"), "{ }");
+        let path = dir.join("record.json");
+        let mut record = prepared(&dir, reads(&[], &[]));
+        let mut written = |separate: &[&str], format: u32| {
+            record.separate = separate.iter().map(|text| text.to_string()).collect();
+            record.format = format;
+            write(&path, &serde_json::to_string(&record).unwrap());
+            (
+                fs::read_to_string(&path).unwrap().contains("separate"),
+                Prepared::load(&path).map(|record| record.separate),
+            )
+        };
+        assert_eq!(written(&[], 1), (false, Some(vec![])));
+        assert_eq!(written(&["pin"], 2), (true, Some(vec!["pin".into()])));
+        // A record that would hide the warning from one of them is not used.
+        assert_eq!(written(&["pin"], 1), (true, None));
+        assert_eq!(written(&[], 2), (false, None));
+        assert_eq!((format_with(&[]), format_with(&["pin".into()])), (1, 2));
     }
 
     #[test]

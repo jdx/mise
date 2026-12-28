@@ -112,7 +112,7 @@ impl HookEnv {
         time!("should_exit_early false");
         // Only what an earlier command prepared: a prompt evaluates, downloads
         // and builds nothing, and a broken flake is a message.
-        let mut flake = crate::flake::activation(&config);
+        let mut flake = crate::flake::activation(&config, !self.quiet);
         ts.flake = flake.env.take();
         time!("flake shell");
         let old_patches = hook_env::clear_old_env_patches(&*shell);
