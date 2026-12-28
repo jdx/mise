@@ -12,6 +12,7 @@ use extra_bindings::{ExtraBinding, preserve_extra_bindings, task_tool_bindings};
 pub use graph::sidecar_root;
 pub use graph::symlink_below;
 pub(crate) use graph::{GraphRef, NativeGraph};
+pub use superseded::reload_config_after_install;
 use superseded::superseded_tools;
 
 use crate::args::BackendArg;
@@ -6498,8 +6499,13 @@ pub(crate) async fn update_lockfiles(
             bindings.apply(&mut existing_lockfile, &short);
         }
 
-        // Merge conda packages from new_versions into the lockfile
+        // Merge conda packages from new_versions into the lockfile. The entry that stays for a
+        // superseded tool can refer to a package of the same name, so its record stays too.
         for tv in new_versions {
+            let tool = (tv.request.source().clone(), tv.short().to_string());
+            if superseded.contains(&tool) {
+                continue;
+            }
             for ((platform, basename), pkg_info) in &tv.conda_packages {
                 existing_lockfile.set_conda_package(platform, basename, pkg_info.clone());
             }

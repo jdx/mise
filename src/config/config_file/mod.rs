@@ -339,10 +339,18 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn tool_option_templates(&self, _ba: &BackendArg) -> Vec<ToolOptionTemplate> {
         vec![]
     }
-    /// A hash of the text this config was parsed from, for a config that keeps one,
-    /// to tell that its file changed after it was loaded.
-    fn loaded_hash(&self) -> Option<String> {
+    /// The text this config was parsed from, for a config that keeps it, to tell what
+    /// changed in its file after it was loaded. Unlike [`Self::dump`], which reads the file
+    /// when it is first asked.
+    fn loaded_text(&self) -> Option<&str> {
         None
+    }
+    /// A hash of [`Self::loaded_text`].
+    fn loaded_hash(&self) -> Option<String> {
+        let text = self.loaded_text()?;
+        Some(crate::install_layout::snapshots::bytes_hash_of(
+            text.as_bytes(),
+        ))
     }
     /// A top-level field mise does not know, so the config may not mean what mise read.
     fn unknown_field(&self) -> Option<&str> {

@@ -6,14 +6,14 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::path::Path;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PackageJsonData {
     dev_engines: Option<DevEngines>,
     package_manager: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DevEngines {
     #[serde(default, deserialize_with = "deserialize_one_or_first")]
@@ -22,10 +22,21 @@ struct DevEngines {
     package_manager: Option<DevEngine>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 struct DevEngine {
     name: Option<String>,
     version: Option<String>,
+}
+
+/// Whether two texts of a package.json declare the same tools, whatever else they say.
+pub(crate) fn same_tools(a: &str, b: &str) -> bool {
+    match (
+        PackageJsonData::parse_text(a),
+        PackageJsonData::parse_text(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 pub fn is_package_json(path: &Path) -> bool {
@@ -85,11 +96,13 @@ where
 
 impl PackageJsonData {
     fn parse(path: &Path) -> Result<Self> {
-        let contents = file::read_config_to_string(path)?;
+        Self::parse_text(&file::read_config_to_string(path)?)
+    }
+
+    fn parse_text(contents: &str) -> Result<Self> {
         // serde_json rejects a leading byte-order mark outright, which would fail the whole file
         // rather than just the version it declares.
-        let pkg: PackageJsonData = serde_json::from_str(file::strip_utf8_bom(&contents))?;
-        Ok(pkg)
+        Ok(serde_json::from_str(file::strip_utf8_bom(contents))?)
     }
 
     /// Extract a runtime version for the given tool name.
