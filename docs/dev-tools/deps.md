@@ -576,13 +576,17 @@ so a pin whose marker does not match them stays, and so does a file that
 
 Editable installs, paths, Git repositories and URLs stay as they are, and what
 they require limits the update only when another package needs them. pip may then
-run their build code to read that, also for a preview. pip and uv may do the same
-for a package from an index that has no wheel; a line `--only-binary :all:` in the
-file prevents that.
+run their build code to read that, also for a preview. For a file that
+`pip-compile` or uv wrote, they do so whenever its input names such a package, or
+is a `pyproject.toml` with dynamic dependencies. All of them may also run the build
+code of a package from an index that has no wheel; a line `--only-binary :all:` in
+the file prevents that.
 
 A constraints file that no requirements file includes is left alone, because pip
 finds versions only for something to install. When one generated file is made from
 another, such as `dev.in` with `-c requirements.txt`, mise updates them in that order.
+In a group with `breaking = "separate"`, a generated file stays as it is when its
+update would also take a breaking release of a package that the group does not list.
 
 mise's built-in [update pull requests](/dev-tools/upgrade-prs.html) leave these
 files alone, because they wait for releases to age and many systems have an older
