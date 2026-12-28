@@ -101,7 +101,13 @@ assert "diff Gemfile.before Gemfile || true" "7c7
 >   gem 'second', '>= 3', '<4', require: false"
 assert_contains "cat Gemfile.lock" "second (3.1.4)"
 assert_not_contains "cat Gemfile.lock" "first (3.1.4)"
+# An excluded gem stays, also when a release is past its requirement.
+VERSION=4 mise x -- ruby index.rb second
 mise deps upgrade bundler --bump --exclude-package 'sec*'
+assert_contains "cat Gemfile" "gem 'second', '>= 3', '<4'"
+assert_contains "cat Gemfile.lock" "second (3.1.4)"
+rm repo/gems/second-4.gem
+mise x -- ruby index.rb
 assert_contains "cat Gemfile" 'gem "first", "~> 3.1" # keep this'
 assert_contains "cat Gemfile" '  gem "first", "~> 1.0"'
 assert_contains "cat Gemfile.lock" "first (3.1.4)"
