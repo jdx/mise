@@ -199,6 +199,10 @@ pub(super) fn target_from(floor: &str, syntax: Syntax, versions: &[&str]) -> Opt
 /// A glob of package names, as a lockfile has the names.
 pub(super) fn normalize_glob(glob: &str) -> String {
     static CLASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[!^]?\]?[^\]]*\]").unwrap());
+    static SEPARATORS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[(?:-[._]*|[._]+-?)\]").unwrap());
+    // Next to another separator, it is one with that in a name.
+    let glob = &SEPARATORS.replace_all(glob, "-");
     let mut normalized = String::new();
     let mut at = 0;
     for class in CLASS.find_iter(glob) {
@@ -534,8 +538,10 @@ mod tests {
         for (glob, normalized) in [
             ("Acme_*", "acme-*"),
             ("lib[0_9]*", "lib[0_9-]*"),
-            ("foo[._]bar", "foo[._-]bar"),
-            ("foo[._-]bar", "foo[._-]bar"),
+            ("foo[._]bar", "foo-bar"),
+            ("foo[._-]bar", "foo-bar"),
+            ("Acme[._]_*", "acme-*"),
+            ("foo[.-_]bar", "foo[.-_-]bar"),
             ("foo[a-z_]bar", "foo[a-z_-]bar"),
             ("[Dd]jango_[!_]x.y", "[dd]jango-[!_-]x-y"),
         ] {

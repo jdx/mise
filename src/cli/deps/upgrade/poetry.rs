@@ -132,6 +132,33 @@ fn requirement_tables(root: &dyn TableLike) -> Vec<Required<'_>> {
     tables
 }
 
+/// The local packages that Poetry reads for the `pyproject.toml` in `text`, as
+/// its tables have their paths.
+pub(super) fn local_paths(text: &str) -> Result<Vec<String>> {
+    let doc = Document::parse(text)?;
+    let mut paths = vec![];
+    for required in requirement_tables(doc.as_table()) {
+        for (name, dependency) in required.table.iter() {
+            if !required.reads(&normalize(name), dependency) {
+                continue;
+            }
+            let mut dependency = dependency.clone();
+            dependency.make_value();
+            let entries = match dependency.as_value() {
+                Some(Value::Array(entries)) => entries.iter().collect(),
+                Some(entry) => vec![entry],
+                None => vec![],
+            };
+            for entry in entries.into_iter().filter_map(Value::as_inline_table) {
+                let places = ["path", "file", "directory"].into_iter();
+                let places = places.filter_map(|key| entry.get(key)?.as_str());
+                paths.extend(places.map(str::to_string));
+            }
+        }
+    }
+    Ok(paths)
+}
+
 fn poetry_table(root: &dyn TableLike) -> Option<&dyn TableLike> {
     root.get("tool")?.get("poetry")?.as_table_like()
 }
