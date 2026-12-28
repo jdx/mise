@@ -373,7 +373,8 @@ pub(crate) struct Upgrade {
     ///
     /// Each group opens a pull request with the packages that an advisory on
     /// OSV.dev affects and a release fixes, on a branch of its own that ends in
-    /// `--security`. The group's regular pull requests stay as they are, and an
+    /// `--security`, or in `--security--<provider>/<package>` for a breaking
+    /// update that the group separates. The group's regular pull requests stay as they are, and an
     /// update one of them has already is left out. The group's settings apply,
     /// and a fix that one of them holds back is reported. Only cargo, npm, uv,
     /// bundler, go and github-actions packages are looked up; for tools, see

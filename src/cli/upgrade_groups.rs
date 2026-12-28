@@ -2196,7 +2196,7 @@ async fn plan_group(
             .wrap_err_with(|| format!("planning {provider}"))?;
         if let Some(found) = &plan.security {
             ctx.found.borrow_mut().add(provider, found);
-            resolved &= found.ours.is_empty();
+            resolved &= found.ours.is_empty() && !found.is_partial;
             plan = without_carried(ctx, name, &req, plan).await?;
             // Planned again below without the breaking ones.
             let taken = plan.packages.iter().map(|package| package.name.clone());

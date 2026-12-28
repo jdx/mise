@@ -199,7 +199,9 @@ label `security`, which you can use to notify someone or to sort the list.
   again. When the security pull request came first, the next regular run
   includes the fix as well, and drops it once either one merges.
 - A security pull request closes once nothing the group takes has an advisory
-  that a release fixes. A regular run never closes it.
+  that a release fixes. A regular run never closes it, and neither does one from
+  a checkout that differs from the base branch, or one that could not look up
+  every public package.
 - The group's settings apply: `exclude_packages`, `allowed_versions`, `bump`,
   `breaking`, `automerge`, `verify` and the release age, which
   [lets the fix through](/dev-tools/update-groups.html#security-fixes).

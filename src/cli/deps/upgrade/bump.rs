@@ -444,16 +444,15 @@ impl ProjectLock {
         } = self.requirements(selected)?;
         names.retain(|name| !self.limits.excludes(name));
         let (root, registry_root) = (root.as_path(), registry_root.as_path());
-        let targets: BTreeMap<_, _> = stream::iter(names)
+        let eligible: BTreeMap<_, _> = stream::iter(names)
             .map(|name| async move {
                 let eligible = self
                     .eligible_versions(&name, env, removed, registry_root)
                     .await?
                     .into_iter()
                     .filter(|version| self.limits.allows(&name, version))
-                    .filter(|version| self.may_bump_to(&name, version));
-                let target = newest(eligible);
-                Ok::<_, eyre::Report>((name, target))
+                    .collect_vec();
+                Ok::<_, eyre::Report>((name, eligible))
             })
             .buffer_unordered(8)
             .try_collect()
@@ -463,8 +462,11 @@ impl ProjectLock {
             let mut result = text.clone();
             deps.sort_by_key(|dep| std::cmp::Reverse(dep.span.start));
             for dep in deps {
-                if let Some(Some(target)) = targets.get(&dep.name)
-                    && let Some((to, breaking)) = bump(&dep.current, target, cargo)
+                let versions = eligible.get(&dep.name).into_iter().flatten();
+                let versions =
+                    versions.filter(|version| self.may_bump_to(&dep.name, &dep.current, version));
+                if let Some(target) = newest(versions.cloned())
+                    && let Some((to, breaking)) = bump(&dep.current, &target, cargo)
                 {
                     let quote = &text[dep.span.start..dep.span.start + 1];
                     result.replace_range(dep.span, &format!("{quote}{to}{quote}"));

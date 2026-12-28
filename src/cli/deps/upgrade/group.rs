@@ -114,6 +114,8 @@ pub(in crate::cli) struct Security {
     pub ours: BTreeSet<String>,
     /// The ones the update is for.
     pub taken: BTreeSet<String>,
+    /// Whether some packages could not be looked up.
+    pub is_partial: bool,
     /// Why the group leaves the others with a fix out.
     pub limited: BTreeMap<String, &'static str>,
     found: Affected,
@@ -959,7 +961,10 @@ async fn plan_security(
 ) -> Result<ProviderPlan> {
     let provider = req.provider.as_str();
     lock.only_vulnerable().await?;
-    let mut security = Security::default();
+    let mut security = Security {
+        is_partial: !lock.fixes.is_complete,
+        ..Default::default()
+    };
     for name in lock.vulnerable() {
         let fix = lock.fixes_of(&name).next().map(|fix| fix.to_string());
         let has_fix = fix.is_some();

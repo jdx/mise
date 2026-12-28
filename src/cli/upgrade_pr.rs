@@ -1378,7 +1378,9 @@ where
             // With fixups, their files have to be on the base too.
             let landed = !base.is_empty() && git.same_files(&tip_files, tip, &base)?;
             // Fixups another pull request does not carry stay until they land.
-            let close = landed || ((retire || opts.resolved) && fixups == 0);
+            // The checkout can have fixes that the base lacks.
+            let resolved = opts.resolved && start.head.commit == base;
+            let close = landed || ((retire || resolved) && fixups == 0);
             if retire && !landed && fixups > 0 {
                 info!(
                     "{} has fixup commits that are not on {}, so its pull request stays open",
@@ -1459,9 +1461,7 @@ where
                             true => CLOSE_COMMENT
                                 .replace("{base}", &target.base)
                                 .replace("{commit}", &base),
-                            false if opts.resolved => {
-                                RESOLVED_COMMENT.replace("{base}", &target.base)
-                            }
+                            false if resolved => RESOLVED_COMMENT.replace("{base}", &target.base),
                             false => RETIRE_COMMENT.to_string(),
                         };
                         repo.comment(pull.number, &body).await?;

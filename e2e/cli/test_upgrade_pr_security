@@ -281,6 +281,9 @@ rm "$API_LOG.down"
 # base moved on. The one for odd has none.
 gems 1.2.0 1.0.1 1.2.0
 git commit -qam "update gems"
+# Not while only the checkout has that.
+assert_succeed "$security --group gems"
+assert_not_contains "cat $API_LOG" '"state": "closed"'
 git push -q "$REMOTE" HEAD:main
 assert_succeed "$security --group gems"
 assert_contains "cat $API_LOG" '"path": "/api/v3/repos/acme/app/pulls/2", "body": {"state": "closed"'

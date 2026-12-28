@@ -767,13 +767,28 @@ mod tests {
         }
         lock.fixes = fixes.into();
         // A regular update may take anything.
-        assert!(lock.may_bump_to("a", "2.0.1"));
+        assert!(lock.may_bump_to("a", "1", "2.0.1"));
 
         lock.security = Some(Default::default());
-        assert!(lock.may_bump_to("a", "1.2.1"));
-        assert!(!lock.may_bump_to("a", "2.0.1"));
+        assert!(lock.may_bump_to("a", "=1.2.0", "1.2.1"));
+        assert!(!lock.may_bump_to("a", "1", "2.0.1"));
         // Its own line has no fix.
-        assert!(lock.may_bump_to("b", "2.0.1"));
+        assert!(lock.may_bump_to("b", "^1.2", "2.0.1"));
+        // What another package has locked says nothing about the requirement.
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        for version in ["1.0.0", "2.3.0"] {
+            fixes.affected.insert(("a".into(), version.into()));
+        }
+        for fix in ["1.0.1", "3.0.0"] {
+            let fix = crate::audit::Release::parse("crates.io", fix).unwrap();
+            fixes.releases.entry("a".into()).or_default().insert(fix);
+        }
+        let mut other = lock.clone();
+        other.fixes = fixes.into();
+        assert!(other.may_bump_to("a", "2", "3.0.0"));
+        assert!(!other.may_bump_to("a", "1", "3.0.0"));
+        // No version with an advisory is locked for it.
+        assert!(!other.may_bump_to("a", "2.4", "3.0.0"));
 
         let entry = |version: &str| {
             format!(

@@ -10,6 +10,7 @@ use std::sync::{Arc, LazyLock as Lazy, Mutex};
 use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
 use regex::Regex;
+use semver::{Version, VersionReq};
 
 use super::{ProjectLock, group::planning_env};
 use crate::audit::{self, Advisory, OsvPackage, Release};
@@ -34,6 +35,8 @@ pub(super) struct Fixes {
     pub affected: BTreeSet<(String, String)>,
     /// The ones of those that an older version may be better than.
     pub worse: BTreeSet<(String, String)>,
+    /// Whether every public package was looked up.
+    pub is_complete: bool,
 }
 
 impl Fixes {
@@ -63,12 +66,13 @@ type Locked = (OsvPackage, String);
 
 /// The versions the lockfile at `path` holds of packages from public
 /// registries, whose names OSV can be asked about. Only the packages `wanted`
-/// names, if it names any.
+/// names, if it names any. Also whether that is all of them: false when nothing said
+/// whether some are public.
 async fn locked(
     path: &Path,
     contents: &str,
     wanted: Option<&BTreeSet<String>>,
-) -> Result<BTreeSet<(String, String, &'static str)>> {
+) -> Result<(BTreeSet<(String, String, &'static str)>, bool)> {
     let packages = public_packages(path, contents)?
         .into_iter()
         .filter(|(name, ..)| wanted.is_none_or(|wanted| wanted.contains(name)))
@@ -84,12 +88,13 @@ async fn locked(
         false => None,
     };
     let private = private.and_then(|patterns| module_globs(&patterns));
+    let knows_modules = !has(Source::Go) || private.is_some();
     let npm = packages
         .iter()
         .filter(|(.., source)| *source == Source::Npm);
     let npm: BTreeSet<_> = npm.map(|(name, ..)| name.clone()).collect();
-    let npm = match npm.is_empty() {
-        true => npm,
+    let (npm, knows_npm) = match npm.is_empty() {
+        true => (npm, true),
         false => public_npm_names(&env, &removed, path, npm).await?,
     };
     let ecosystem = |name: &str, source| match source {
@@ -106,13 +111,11 @@ async fn locked(
         Source::Npm => npm.contains(name).then_some("npm"),
         Source::GitHub => None,
     };
-    Ok(packages
-        .into_iter()
-        .filter_map(|(name, version, source)| {
-            let ecosystem = ecosystem(&name, source)?;
-            Some((name, version, ecosystem))
-        })
-        .collect())
+    let packages = packages.into_iter().filter_map(|(name, version, source)| {
+        let ecosystem = ecosystem(&name, source)?;
+        Some((name, version, ecosystem))
+    });
+    Ok((packages.collect(), knows_modules && knows_npm))
 }
 
 /// How many elements of a module's path a pattern is for, and what they match.
@@ -219,8 +222,8 @@ pub(in crate::cli) async fn fixed(path: &Path, before: &str, after: &str) -> Res
     let new: BTreeSet<_> = public_packages(path, after)?.into_iter().collect();
     let moved = old.symmetric_difference(&new);
     let moved = moved.map(|(name, ..)| name.clone()).collect();
-    let old = locked(path, before, Some(&moved)).await?;
-    let new = locked(path, after, Some(&moved)).await?;
+    let (old, _) = locked(path, before, Some(&moved)).await?;
+    let (new, _) = locked(path, after, Some(&moved)).await?;
     // One that now comes from elsewhere cannot be looked up, so nothing says that
     // it does not have the advisory too.
     let known: BTreeSet<_> = new
@@ -338,18 +341,33 @@ impl ProjectLock {
         self.fixes.releases.get(name).into_iter().flatten()
     }
 
-    /// Whether a bump may raise a requirement of `name` to `version`. An update for
-    /// an advisory stays with the locked version's own line when that has a fix.
-    pub(super) fn may_bump_to(&self, name: &str, version: &str) -> bool {
+    /// Whether a bump may raise the requirement `current` of `name` to `version`. An
+    /// update for advisories raises only one that a version with an advisory is
+    /// locked for, and stays with that version's own line when it has a fix. What
+    /// else is locked, for other packages, says nothing about it.
+    pub(super) fn may_bump_to(&self, name: &str, current: &str, version: &str) -> bool {
         if self.security.is_none() {
             return true;
         }
+        let Ok(requirement) = VersionReq::parse(current) else {
+            return false;
+        };
+        let is_for = |version: &str| {
+            Version::parse(version)
+                .is_ok_and(|v| requirement.matches(&Version::new(v.major, v.minor, v.patch)))
+        };
         let Some(version) = self.release(version) else {
             return false;
         };
-        let affected = self.fixes.affected.iter().filter(|(n, _)| n == name);
-        let mut fixed = affected
+        let affected = self.fixes.affected.iter();
+        let mut affected = affected
+            .filter(|(n, locked)| n == name && is_for(locked))
             .filter_map(|(_, version)| self.release(version))
+            .peekable();
+        if affected.peek().is_none() {
+            return false;
+        }
+        let mut fixed = affected
             .filter(|locked| self.fixes_of(name).any(|fix| fix.is_same_line(locked)))
             .peekable();
         fixed.peek().is_none() || fixed.any(|locked| locked.is_same_line(&version))
@@ -366,8 +384,8 @@ impl ProjectLock {
         }
         // They can have an advisory that no version in the checkout has.
         let wanted = BTreeSet::from([name.to_string()]);
-        let known = osv(locked(self.listing(), contents, Some(&wanted)).await?);
-        let known = known.into_iter().filter(|(_, v)| others.contains(v));
+        let (known, _) = locked(self.listing(), contents, Some(&wanted)).await?;
+        let known = osv(known).into_iter().filter(|(_, v)| others.contains(v));
         let known = known.collect_vec();
         // One that is not public cannot be looked up.
         let is_public = |version: &String| known.iter().any(|(_, v)| v == version);
@@ -442,7 +460,8 @@ impl ProjectLock {
         if let Some(fixes) = FOUND.lock().unwrap().get(&key) {
             return Ok(fixes.clone());
         }
-        let locked = osv(locked(path, &contents, None).await?);
+        let (locked, is_complete) = locked(path, &contents, None).await?;
+        let locked = osv(locked);
         let ids = audit::advisory_ids(&locked).await?;
         let known = details(&ids).await?;
         let held = |ids: &Vec<String>| -> Vec<Advisory> {
@@ -510,6 +529,7 @@ impl ProjectLock {
             kept,
             affected,
             worse,
+            is_complete,
             ..Default::default()
         };
         for _ in 0..MAX_ROUNDS {
