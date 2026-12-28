@@ -19,12 +19,19 @@ use mise_util::env::PROJECT_TOOLS_ONLY_ENV;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ConfiguredTools, DesiredShims, RESHIM_LOCK, installed_as, shim_dir_lock, shim_name_key,
+    ConfiguredTools, DesiredShims, RESHIM_LOCK, installed_as, same_command_name, shim_dir_lock,
+    shim_name_key,
 };
 use crate::args::{BackendArg, ProjectTools};
+use crate::backend::ABackend;
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::config_root::project_by_name;
-use crate::config::{AliasMap, Config, Settings, is_global_config, load_command_wrappers};
+use crate::config::{
+    AliasMap, Config, Settings, config_path_is_ignored, global_config_files_for_task,
+    is_global_config, is_global_config_for_any_env, load_command_wrappers,
+    load_config_files_from_paths, miserc, skipped_untrusted_configs,
+};
+use crate::env::TaskEnvironments;
 use crate::file::{GENERATED_SHELL_SHIM_HEADER, display_path};
 use crate::toolset::{ToolRequest, ToolRequestSet, ToolVersion, Toolset, tool_env_var_name};
 use crate::{dirs, env, file, hash, runtime_symlinks};
@@ -40,6 +47,10 @@ const TOOL_FILTER_SETTINGS: &[&str] = &[
     "disable_backends",
     "enable_backends",
 ];
+
+/// The option that names the commands of a tool that may not be installed. Where the options of
+/// a tool cannot be read, a config that mentions this one leaves every command to mise as well.
+const LAZY_BINS: &str = "lazy_bins";
 
 /// What one static shim is made from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,8 +84,9 @@ impl StaticShim {
     /// The script, or `None` when a path in it is not UTF-8.
     ///
     /// The variables it checks select another version than the global one: a task that uses
-    /// project tools only, a `MISE_ENV` whose config may pin the tool, and the tool's own
-    /// `MISE_<TOOL>_VERSION`.
+    /// project tools only, a `MISE_ENV` (or an older name of it) whose config may pin the tool,
+    /// and the tool's own `MISE_<TOOL>_VERSION`. An empty `MISE_ENV` counts, as it turns off the
+    /// environments that the global `miserc.toml` selects.
     fn script(&self, shims_dir: &Path, name: &str) -> Option<String> {
         let target = quote(&self.target)?;
         let fallback = quote(&fallback_path(shims_dir, name))?;
@@ -105,7 +117,7 @@ impl StaticShim {
         };
         Some(format!(
             "{GENERATED_SHELL_SHIM_HEADER}{MARKER}\
-             if [ -z \"${{{PROJECT_TOOLS_ONLY_ENV}-}}${{MISE_ENV-}}{version_var}\" ] && [ -x {target} ]; then\n\
+             if [ -z \"${{{PROJECT_TOOLS_ONLY_ENV}-}}${{MISE_ENV+x}}${{MISE_PROFILE+x}}${{MISE_ENVIRONMENT+x}}{version_var}\" ] && [ -x {target} ]; then\n\
              {run}\
              fi\n\
              exec {fallback} \"$@\"\n"
@@ -179,6 +191,12 @@ pub(super) fn is_static_shim(path: &Path) -> bool {
             .is_some_and(|rest| rest == MARKER.as_bytes())
 }
 
+/// Whether the config at `path` is global config, in this environment or another. One of another
+/// environment is no project, wherever it is.
+pub(super) fn is_global(path: &Path) -> bool {
+    is_global_config(path) || is_global_config_for_any_env(path)
+}
+
 /// Whether `request` asks for a static shim.
 fn is_requested(request: &ToolRequest) -> bool {
     request.options().static_shim()
@@ -210,8 +228,9 @@ impl ProjectUse {
         for request in requests {
             let ba = installed_as(request);
             project.add_tool(&ba);
-            if let Ok(Some(bins)) = request.lazy_bins() {
-                project.commands.extend(bins);
+            match request.lazy_bins() {
+                Ok(bins) => project.commands.extend(bins.into_iter().flatten()),
+                Err(_) => project.any = true,
             }
         }
         for short in unknown {
@@ -225,9 +244,10 @@ impl ProjectUse {
             Ok(aliases) => project.aliases.extend(aliases.into_keys()),
             Err(_) => project.any = true,
         }
-        project.any |= cf
-            .loaded_text()
-            .is_some_and(|text| TOOL_FILTER_SETTINGS.iter().any(|name| text.contains(name)));
+        project.any |= cf.loaded_text().is_some_and(|text| {
+            TOOL_FILTER_SETTINGS.iter().any(|name| text.contains(name))
+                || (!unknown.is_empty() && text.contains(LAZY_BINS))
+        });
         project
     }
 
@@ -257,9 +277,13 @@ impl ProjectUse {
     }
 
     fn at(path: &Path) -> Self {
+        Self::in_dir(&project_by_name(path))
+    }
+
+    fn in_dir(dir: &Path) -> Self {
         Self {
             // The shell reports the directory without links in it.
-            dir: file::canonicalize_or_self(&project_by_name(path)),
+            dir: file::canonicalize_or_self(dir),
             ..Default::default()
         }
     }
@@ -277,10 +301,28 @@ impl ProjectUse {
     /// Whether mise has to pick what `name` runs in this project.
     fn needs_mise(&self, name: &str, shim: &StaticShim) -> bool {
         self.any
-            || self.commands.contains(name)
+            || self.commands.iter().any(|own| same_command_name(own, name))
             || self.aliases.contains(&shim.tool)
             || !self.tools.is_disjoint(&shim.providers)
     }
+}
+
+/// Add the directories, of `projects` and the current one, where a `.miserc.toml` selects other
+/// environments than apply elsewhere. The global config of those can say anything about any tool.
+pub(super) fn add_miserc_projects(projects: &mut Vec<ProjectUse>) {
+    let dirs: BTreeSet<&Path> = projects
+        .iter()
+        .map(|project| project.dir.as_path())
+        .chain(dirs::CWD.as_deref())
+        .collect();
+    let selecting: BTreeSet<PathBuf> = dirs
+        .into_iter()
+        .flat_map(miserc::dirs_selecting_environments)
+        .collect();
+    projects.extend(selecting.iter().map(|dir| ProjectUse {
+        any: true,
+        ..ProjectUse::in_dir(dir)
+    }));
 }
 
 /// The names in the text of a config.
@@ -305,7 +347,9 @@ fn written_names(path: &Path, text: &str) -> Option<WrittenNames> {
             .collect();
         return Some(names);
     }
-    if !file_name.ends_with(".toml") || TOOL_FILTER_SETTINGS.iter().any(|name| text.contains(name))
+    if !file_name.ends_with(".toml")
+        || text.contains(LAZY_BINS)
+        || TOOL_FILTER_SETTINGS.iter().any(|name| text.contains(name))
     {
         return None;
     }
@@ -354,7 +398,7 @@ impl StaticShims {
         let mut requested = BTreeSet::new();
         for (path, _, set) in &configured.files {
             for request in set.tools.values().flatten().filter(|r| is_requested(r)) {
-                if is_global_config(path) {
+                if is_global(path) {
                     requested.insert(request.ba().short.clone());
                 } else if config.config_files.contains_key(path) {
                     plan.problems.push(format!(
@@ -365,9 +409,9 @@ impl StaticShims {
                 }
             }
         }
-        if requested.is_empty() {
+        let Some(projects) = &configured.projects else {
             return Ok(plan);
-        }
+        };
         let why_not = if cfg!(windows) {
             Some("is not available on Windows yet".to_string())
         } else if !Settings::get().experimental_enabled(&mise_config::experimental::STATIC_SHIMS) {
@@ -383,23 +427,21 @@ impl StaticShims {
             );
             return Ok(plan);
         }
-        if env::MISE_ENV.is_empty() {
-            Box::pin(plan.find_targets(config, desired)).await?;
-        } else {
-            // The shims serve every process, and this one may have selected other global versions
-            // than one without its `MISE_ENV` does. Go by what was found without it.
-            plan.shims = read_index(shims_dir)
-                .into_iter()
-                .filter(|(_, shim)| requested.contains(&shim.tool) && shim.target.exists())
-                .collect();
+        // The ordinary shims do without any of this, so no error here may stop them.
+        if let Err(err) = Box::pin(plan.find_targets(config, desired)).await {
+            plan.shims.clear();
+            plan.problems.extend(requested.iter().map(|tool| {
+                format!(
+                    "{tool}: `shim = \"static\"` has no effect: global config did not load: {err:#}"
+                )
+            }));
         }
         plan.shims.retain(|name, _| desired.names.contains(name));
         for (name, shim) in &mut plan.shims {
             if let Some(providers) = desired.providers.get(&shim_name_key(name)) {
                 shim.providers.extend(providers.iter().cloned());
             }
-            shim.projects = configured
-                .projects
+            shim.projects = projects
                 .iter()
                 .filter(|project| project.needs_mise(name, shim))
                 .map(|project| project.dir.clone())
@@ -417,6 +459,7 @@ impl StaticShims {
 
     /// Find the executables of the global tools that ask for static shims.
     async fn find_targets(&mut self, config: &Arc<Config>, desired: &DesiredShims) -> Result<()> {
+        let config = &Box::pin(outside_projects(config)).await?;
         let Some(global) =
             runtime_symlinks::global_toolset(config, crate::toolset::ConfigScope::GlobalOnly).await
         else {
@@ -434,26 +477,20 @@ impl StaticShims {
                 continue;
             }
             let tool = tv.ba().short.clone();
-            let mut bins = super::list_tool_bins(config, backend.clone(), &tv).await?;
-            // Not the ones the tool gets no shim for.
-            bins.retain(|bin| desired.names.contains(bin));
-            bins.sort();
-            let mut targets = vec![];
-            for bin in bins {
-                if let Some(target) = backend.which(config, &tv, &bin).await? {
-                    targets.push((bin, target));
+            let found = Box::pin(tool_targets(config, &global, &backend, &tv, desired)).await;
+            let targets = match found.unwrap_or_else(|err| Err(format!("{err:#}"))) {
+                Ok(targets) => targets,
+                Err(reason) => {
+                    self.problems.push(format!(
+                        "{tool}: `shim = \"static\"` has no effect: {reason}"
+                    ));
+                    continue;
                 }
-            }
-            if let Some(reason) = Box::pin(ineligible(config, &global, &tv, &targets)).await? {
-                self.problems.push(format!(
-                    "{tool}: `shim = \"static\"` has no effect: {reason}"
-                ));
-                continue;
-            }
+            };
             for (name, target) in targets {
                 // Another global tool, or another version of this one, can come first.
                 let picked = Box::pin(global.which(config, &name)).await;
-                if wrappers.contains_key(&name)
+                if wrappers.keys().any(|own| same_command_name(own, &name))
                     || !picked.is_some_and(|(_, picked)| {
                         picked.ba() == tv.ba() && picked.version == tv.version
                     })
@@ -556,6 +593,48 @@ impl StaticShims {
     }
 }
 
+/// `config` as a command sees it that selects no environment and runs outside any project. The
+/// shims serve every process, and this one may have selected other global versions.
+async fn outside_projects(config: &Arc<Config>) -> Result<Arc<Config>> {
+    let environments = TaskEnvironments::unselected();
+    if environments.are_current() {
+        return Ok(config.clone());
+    }
+    let (overrides, global, system) = global_config_files_for_task(&environments.with_auto);
+    // These are lowest first, and config files are kept highest first.
+    let paths: Vec<PathBuf> = [overrides, global, system]
+        .into_iter()
+        .flat_map(|files| files.into_iter().rev())
+        .filter(|path| !config_path_is_ignored(path, false))
+        .collect();
+    let files = load_config_files_from_paths(&paths, &BTreeMap::new()).await?;
+    config
+        .seen_with_environments(&dirs::HOME, files, &environments)
+        .await
+}
+
+/// The commands of `tv` that get shims and what they run, or why they cannot be static.
+async fn tool_targets(
+    config: &Arc<Config>,
+    global: &Toolset,
+    backend: &ABackend,
+    tv: &ToolVersion,
+    desired: &DesiredShims,
+) -> Result<std::result::Result<Vec<(String, PathBuf)>, String>> {
+    let mut bins = super::list_tool_bins(config, backend.clone(), tv).await?;
+    // Not the ones the tool gets no shim for.
+    bins.retain(|bin| desired.names.contains(bin));
+    bins.sort();
+    let mut targets = vec![];
+    for bin in bins {
+        if let Some(target) = backend.which(config, tv, &bin).await? {
+            targets.push((bin, target));
+        }
+    }
+    let reason = Box::pin(ineligible(config, global, tv, &targets)).await?;
+    Ok(reason.map_or(Ok(targets), Err))
+}
+
 /// Why `tv` cannot have static shims, given its commands.
 async fn ineligible(
     config: &Arc<Config>,
@@ -643,7 +722,7 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
     if index.is_empty() {
         return Ok(());
     }
-    let projects: Vec<ProjectUse> = config
+    let mut projects: Vec<ProjectUse> = config
         .config_files
         .iter()
         .filter(|(path, _)| !is_global_config(path))
@@ -656,6 +735,18 @@ async fn add_projects(config: &Arc<Config>, shims_dir: &Path) -> Result<()> {
             )
         })
         .collect();
+    // Those this command skipped because they are not trusted.
+    let skipped = skipped_untrusted_configs();
+    if !skipped.is_empty() {
+        let global_aliases = super::global_aliases(config);
+        projects.extend(
+            skipped
+                .iter()
+                .filter(|path| !is_global(path))
+                .map(|path| unread_project(path, &global_aliases)),
+        );
+    }
+    add_miserc_projects(&mut projects);
     let add = |index: &mut BTreeMap<String, StaticShim>| -> BTreeSet<String> {
         let mut changed = BTreeSet::new();
         for (name, shim) in index {
@@ -781,6 +872,8 @@ mod tests {
                 .args(["-c", &script, "rg", "a b", "c"])
                 .current_dir(dir)
                 .env_remove("MISE_ENV")
+                .env_remove("MISE_PROFILE")
+                .env_remove("MISE_ENVIRONMENT")
                 .envs(vars.iter().copied())
                 .output()
                 .unwrap();
@@ -791,6 +884,9 @@ mod tests {
         assert!(!runs_target(&project, &[]));
         assert!(!runs_target(&project.join("sub"), &[]));
         assert!(!runs_target(&root, &[("MISE_ENV", "ci")]));
+        assert!(!runs_target(&root, &[("MISE_ENV", "")]));
+        assert!(!runs_target(&root, &[("MISE_PROFILE", "ci")]));
+        assert!(!runs_target(&root, &[("MISE_ENVIRONMENT", "ci")]));
         assert!(!runs_target(&root, &[("MISE_RIPGREP_VERSION", "14")]));
         assert!(!runs_target(&root, &[(PROJECT_TOOLS_ONLY_ENV, "1")]));
         fs::remove_file(&target).unwrap();
@@ -822,6 +918,28 @@ mod tests {
             None
         );
         assert_eq!(names("/p/.nvmrc", "20\n"), None);
+        assert_eq!(
+            names(
+                "/p/mise.toml",
+                "[tools]\n\"github:a/b\" = { version = '1', lazy_bins = ['rg'] }\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_project_command_matches_as_a_shim_would() {
+        let project = ProjectUse {
+            commands: BTreeSet::from(["RG".to_string()]),
+            ..Default::default()
+        };
+        let shim = shim(Path::new("/t/rg"), &[]);
+        assert!(project.needs_mise("RG", &shim));
+        assert_eq!(
+            project.needs_mise("rg", &shim),
+            same_command_name("RG", "rg")
+        );
+        assert!(!project.needs_mise("fd", &shim));
     }
 
     #[test]

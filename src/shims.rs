@@ -763,6 +763,8 @@ pub async fn reshim_reporting(
     if matches!(requested_scope, ShimScope::User | ShimScope::Both) {
         let mode_marker = shims_dir.join(".mode");
         sync_command_wrapper_shims(config, ts, &mise_bin, full_rebuild, &mode_marker).await?;
+    }
+    if scope != ShimScope::System {
         statics.save(&shims_dir)?;
     }
 
@@ -2566,8 +2568,9 @@ struct ConfiguredTools {
     /// Shims already in the directory that a lazy tool may need whose declaration this
     /// process cannot resolve. They are kept, never created.
     kept_lazy: HashSet<String>,
-    /// What the config of each project says, when global config asks for a static shim.
-    projects: Vec<ProjectUse>,
+    /// What the config of each project says, when these shims can be static and global config
+    /// asks for one.
+    projects: Option<Vec<ProjectUse>>,
 }
 
 /// The tools of `cf`, and when some could not be resolved, the names of those left out.
@@ -2708,16 +2711,17 @@ impl ConfiguredTools {
         // when something needs to know. System shims are never static.
         let global_sets = files
             .iter()
-            .filter(|(path, ..)| crate::config::is_global_config(path))
+            .filter(|(path, ..)| static_shims::is_global(path))
             .map(|(_, _, set)| set);
-        let mut projects = vec![];
+        let mut projects = None;
         if scope != ShimScope::System && static_shims::any_requested(global_sets) {
+            let mut found = vec![];
             for ((path, cf, set), unknown) in files.iter().zip(&left_out) {
-                if crate::config::is_global_config(path) {
+                if static_shims::is_global(path) {
                     continue;
                 }
                 let requests = set.tools.values().flatten();
-                projects.push(if config.config_files.contains_key(path) {
+                found.push(if config.config_files.contains_key(path) {
                     ProjectUse::new(cf.as_ref(), requests, unknown)
                 } else {
                     let aliases =
@@ -2729,12 +2733,16 @@ impl ConfiguredTools {
                     project.scope(|| ProjectUse::new(cf.as_ref(), requests.iter(), unknown))
                 });
             }
-            projects.extend(
+            found.extend(
                 unread
                     .keys()
-                    .filter(|path| !config.config_files.contains_key(*path))
+                    .filter(|path| {
+                        !config.config_files.contains_key(*path) && !static_shims::is_global(path)
+                    })
                     .map(|path| static_shims::unread_project(path, &global_aliases)),
             );
+            static_shims::add_miserc_projects(&mut found);
+            projects = Some(found);
         }
         Ok(Self {
             files,

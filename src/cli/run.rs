@@ -1957,7 +1957,6 @@ impl Run {
                 ts.install_missing_versions(&mut config, &opts),
             )
             .await?;
-            Box::pin(crate::shims::ensure_static_shims(&config)).await;
             // Lazy tools stay uninstalled until a task runs one of their commands, which
             // only works if their bootstrap shims exist. A hand-edited `lazy = true`
             // entry has none until the farm is rebuilt (discussion #12678).
@@ -1970,6 +1969,9 @@ impl Run {
         } else {
             Vec::new()
         };
+        if !self.dry_run {
+            Box::pin(crate::shims::ensure_static_shims(&config)).await;
+        }
 
         // Every task gets the flake shell as the top layer of its
         // environment. Its inputs stay in place until the run ends, and

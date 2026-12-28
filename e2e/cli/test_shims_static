@@ -8,6 +8,9 @@ if [[ "$(uname)" == Darwin ]]; then
   exit 0
 fi
 
+# The harness trusts every config here, and some of these must not be.
+unset MISE_TRUSTED_CONFIG_PATHS CI GITHUB_ACTIONS GITHUB_ACTION
+export MISE_YES=0
 export MISE_EXPERIMENTAL=1
 shim_dir="$MISE_DATA_DIR/shims"
 config="$MISE_CONFIG_DIR/config.toml"
@@ -84,6 +87,22 @@ runs "proj ect" 2.0.0
 runs "proj ect2" 3.0.0
 runs . 1.0.0
 
+# previewing a task changes no shims, and running it does
+mkdir preview
+cat >preview/mise.toml <<'TOML'
+[tools]
+jq = "2.0.0"
+[tasks.which]
+run = "which-one -c 'echo $BASH'"
+TOML
+mise trust -q preview/mise.toml
+mise -C preview run --dry-run which
+assert_fail "grep -q preview '$shim_dir/which-one'"
+mise -C preview run --skip-tools which
+assert_succeed "grep -q preview '$shim_dir/which-one'"
+runs preview 2.0.0
+rm -r preview
+
 # the environment can still select a version
 assert_contains "MISE_JQ_VERSION=3.0.0 which-one -c 'echo \"\$BASH\"'" "/3.0.0/"
 
@@ -99,12 +118,79 @@ mkdir untrusted
 echo '[env]
 A = "{{ exec(command=\"false\") }}"' >untrusted/mise.toml
 runs untrusted 1.0.0
+# one that names the tool goes through mise once the prompt hook has skipped it
+echo '[tools]
+jq = "2.0.0"' >>untrusted/mise.toml
+runs untrusted 1.0.0
+mise -C untrusted hook-env -s bash >/dev/null 2>&1 || true
+assert_fail_contains "cd untrusted && which-one -c true 2>&1" "not trusted"
+runs . 1.0.0
 rm -r untrusted
 
 # changing the global version updates the shim
 mise use -g jq@2.0.0
 assert_contains "cat '$config'" 'shim = "static"'
 assert_succeed "$is_static"
+runs . 2.0.0
+
+# the shims serve processes without this one's MISE_ENV, so a reshim goes by their config
+cat >"$MISE_CONFIG_DIR/config.ci.toml" <<'TOML'
+[tools]
+jq = "3.0.0"
+TOML
+assert_contains "MISE_ENV=ci which-one -c 'echo \"\$BASH\"'" "/3.0.0/"
+assert_contains "MISE_PROFILE=ci which-one -c 'echo \"\$BASH\"'" "/3.0.0/"
+write_global 1.0.0
+MISE_ENV=ci mise reshim
+assert_succeed "$is_static"
+runs . 1.0.0
+rm "$shim_dir/which-one" "$MISE_STATE_DIR"/static-shims/*.json
+write_global 2.0.0
+MISE_ENV=ci mise reshim
+assert_succeed "$is_static"
+runs . 2.0.0
+# a project can select an environment without the variable
+mkdir -p selects/sub
+echo 'env = ["ci"]' >selects/.miserc.toml
+runs selects 2.0.0
+mise -C selects env >/dev/null
+runs selects/sub 3.0.0
+runs . 2.0.0
+assert_succeed "$is_static"
+rm -r selects
+# and so can global config, for every process
+echo 'env = ["ci"]' >"$MISE_CONFIG_DIR/miserc.toml"
+cat >"$MISE_CONFIG_DIR/config.ci.toml" <<'TOML'
+[tools]
+jq = { version = "3.0.0", shim = "static" }
+TOML
+mise reshim
+assert_succeed "$is_static"
+runs . 3.0.0
+MISE_ENV=other mise reshim
+runs . 3.0.0
+assert_contains "MISE_ENV= which-one -c 'echo \"\$BASH\"'" "/2.0.0/"
+rm "$MISE_CONFIG_DIR/miserc.toml" "$MISE_CONFIG_DIR/config.ci.toml"
+mise reshim
+runs . 2.0.0
+
+# system shims serve every account, so they are never static
+export MISE_SYSTEM_DATA_DIR="$PWD/system"
+mkdir -p system/installs/jq/4.0.0
+cp src/jq-2.0.0/bin/which-one system/installs/jq/4.0.0/
+write_global 4.0.0
+mise reshim --system
+assert_succeed "test -L system/shims/which-one"
+mise reshim --system --force
+assert_succeed "test -L system/shims/which-one"
+# the user's own shims can start the system-wide version
+mise reshim
+assert_succeed "$is_static"
+runs . 4.0.0
+unset MISE_SYSTEM_DATA_DIR
+rm -r system
+write_global 2.0.0
+mise reshim
 runs . 2.0.0
 
 # another tool that provides the command counts as well
