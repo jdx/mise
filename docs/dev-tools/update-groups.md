@@ -266,9 +266,9 @@ needs it. mise checks the lockfile, and when an excluded package moved, or a
 package took a version that is not allowed, the group fails, names the package,
 and opens no pull request. Exclude the package that needs the move too, or lift
 the limit. A version that is locked already is never taken back. An excluded
-package that was not in the lockfile can still be added to it. When a package is
-locked at several versions, one that nothing needs any more can leave the
-lockfile, as when its last dependent now uses another locked version.
+package that was not in the lockfile can still be added to it. A locked
+version that nothing needs any more can leave the lockfile, even when it was the
+only one, as after an update of another package that no longer depends on it.
 
 mise cannot read what a custom `plan` provider locks. It leaves the excluded
 packages out of the changes it asks the provider for, and cannot tell when the
