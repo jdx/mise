@@ -177,8 +177,9 @@ use crate::hook_env::WatchFilePattern;
 use crate::hooks::Hook;
 use crate::plugins::PluginType;
 use crate::watch_files::WatchFile;
-use crate::wildcard::Wildcard;
+use crate::wildcard::wildcard_match;
 pub use command_wrapper::{CommandWrapper, CommandWrapperOptions};
+use mise_util::env::env_key_eq;
 
 pub(crate) type AliasMap = IndexMap<String, Alias>;
 pub type ConfigMap = IndexMap<PathBuf, Arc<dyn ConfigFile>>;
@@ -633,7 +634,7 @@ impl Config {
         config.all_aliases = measure!("config::load all_aliases", { config.load_all_aliases() });
 
         measure!("config::load redactions", {
-            config.add_redactions_excluding(
+            config.add_var_redactions_excluding(
                 config
                     .redaction_keys()
                     .into_iter()
@@ -790,7 +791,7 @@ impl Config {
         own.tera_ctx.insert("vars", &vars);
         own.vars = vars;
         // As when a config loads: what is redacted here stays out of output.
-        self.add_redactions_excluding(
+        self.add_var_redactions_excluding(
             self.redaction_keys().into_iter().chain(redactions),
             &self.vars.clone().into_iter().collect(),
             &redaction_exclusions,
@@ -1512,6 +1513,27 @@ impl Config {
         env: &EnvMap,
         exclusions: &BTreeSet<String>,
     ) {
+        self.add_matching_redactions(redactions, env, exclusions, env_name_matches, env_key_eq);
+    }
+
+    /// [`Self::add_redactions_excluding`] for `[vars]`, whose names are exact on every platform.
+    pub(crate) fn add_var_redactions_excluding(
+        &self,
+        redactions: impl IntoIterator<Item = String>,
+        vars: &EnvMap,
+        exclusions: &BTreeSet<String>,
+    ) {
+        self.add_matching_redactions(redactions, vars, exclusions, wildcard_match, |a, b| a == b);
+    }
+
+    fn add_matching_redactions(
+        &self,
+        redactions: impl IntoIterator<Item = String>,
+        env: &EnvMap,
+        exclusions: &BTreeSet<String>,
+        matches: fn(&str, &str) -> bool,
+        same_name: fn(&str, &str) -> bool,
+    ) {
         let mut r = _REDACTOR.lock().unwrap();
         // Redactions are intentionally append-only. An exclusion prevents this key from
         // contributing its value, but removing an already registered value could expose a
@@ -1519,9 +1541,10 @@ impl Config {
         let new_redactions: Vec<String> = redactions
             .into_iter()
             .flat_map(|pattern| {
-                let matcher = Wildcard::new(vec![pattern]);
                 env.iter()
-                    .filter(|(k, _)| !exclusions.contains(*k) && matcher.match_any(k))
+                    .filter(|(k, _)| {
+                        !exclusions.iter().any(|name| same_name(name, k)) && matches(k, &pattern)
+                    })
                     .flat_map(|(_, v)| secret_patterns(v))
                     .collect::<Vec<_>>()
             })
@@ -1541,6 +1564,27 @@ impl Config {
     pub fn redact(&self, input: &str) -> String {
         _REDACTOR.lock().unwrap().redact(input)
     }
+}
+
+/// Whether the redaction `pattern` selects the environment variable `name`. Like the names
+/// themselves, a pattern ignores case on Windows.
+pub fn env_name_matches(name: &str, pattern: &str) -> bool {
+    if !cfg!(windows) || !pattern.contains(['*', '?']) {
+        return wildcard_match(name, pattern) || env_key_eq(name, pattern);
+    }
+    // Windows compares names one character at a time, so `ß` is not `SS`.
+    let fold = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                let mut upper = c.to_uppercase();
+                match (upper.next(), upper.next()) {
+                    (Some(upper), None) => upper,
+                    _ => c,
+                }
+            })
+            .collect()
+    };
+    wildcard_match(&fold(name), &fold(pattern))
 }
 
 fn configs_at_root<'a>(dir: &Path, config_files: &'a ConfigMap) -> Vec<&'a Arc<dyn ConfigFile>> {

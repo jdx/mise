@@ -54,6 +54,30 @@ pub(in crate::backend::nix_backend) fn owned_by_mise(root: &Path, data: &Path) -
         && fs::read(marker).is_ok_and(|bytes| bytes == data.as_os_str().as_bytes())
 }
 
+/// What to do about `root`, which [owned_by_mise] refuses. `rm -rf` on mise's data deletes the
+/// marker but not the read-only packages. mise can't tell that apart from somebody's own
+/// folder, so it never deletes or reuses such a folder itself.
+fn leftover_hint(root: &Path, data: &Path) -> Option<String> {
+    let marker = root.join(".mise-data").symlink_metadata();
+    if !marker.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+    // The data can be in it by way of a link. Without an answer there is no command.
+    if data.starts_with(root)
+        || data
+            .canonicalize()
+            .ok()?
+            .starts_with(root.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let path = shell_words::quote(root.to_str()?);
+    Some(format!(
+        "If it is what is left of mise data that you deleted, remove it with \
+         `chmod -R u+w {path} && rm -rf {path}`"
+    ))
+}
+
 // Another process can retire and recreate the path between open and lock.
 pub(in crate::backend::nix_backend) fn check_locked_directory(
     directory: &File,
@@ -195,8 +219,13 @@ fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
     };
     ensure!(
         (custom && !marked) || owned_by_mise(path, data),
-        "{} is not owned by this mise installation. Set MISE_NIX_ROOT to a dedicated private directory",
-        path.display()
+        "{} is not owned by this mise installation. {}",
+        path.display(),
+        match leftover_hint(path, data) {
+            Some(hint) =>
+                format!("{hint}. Otherwise set MISE_NIX_ROOT to a dedicated private directory"),
+            None => "Set MISE_NIX_ROOT to a dedicated private directory".into(),
+        }
     );
     Ok(())
 }
