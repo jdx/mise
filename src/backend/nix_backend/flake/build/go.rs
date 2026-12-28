@@ -7,7 +7,10 @@ use futures_util::TryStreamExt;
 use jdix_nix_build::{FlakeClosure, GoVendorPackage};
 use jdix_nix_build::{LocalFlake, PublicGoProxy};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Cursor, Read};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
@@ -16,8 +19,11 @@ const MAX_MODULES: usize = 128;
 /// Module versions approved through one reviewed go.sum. Large projects
 /// list hundreds, so this only guards against resource exhaustion.
 const MAX_REVIEWED_MODULES: usize = 10_000;
-const MAX_ZIP: u64 = 32 << 20;
-const MAX_TOTAL: u64 = 128 << 20;
+/// The limits that jdix has when it writes the `vendor` folder of a package. The
+/// first is Go's own limit for a module ZIP.
+const MAX_ZIP: u64 = 500 << 20;
+const MAX_MOD: u64 = 16 << 20;
+const MAX_TOTAL: u64 = 4 << 30;
 
 #[cfg(test)]
 pub(in super::super) type Fixture = fn(&str) -> io::Result<Vec<u8>>;
@@ -36,7 +42,7 @@ pub(in super::super) struct Approvals {
 #[cfg(target_os = "linux")]
 pub(super) struct Vendor<'a> {
     pub(super) request: GoVendorPackage<'a>,
-    pub(super) downloads: Downloads,
+    pub(super) approvals: &'a Approvals,
 }
 
 #[cfg(target_os = "linux")]
@@ -175,17 +181,20 @@ impl Approvals {
         let request = GoVendorPackage::new(root, package, drv, toolchain, &self.policy)?;
         Ok(Some(Vendor {
             request,
-            downloads: self.downloads(),
+            approvals: self,
         }))
     }
 
-    pub(super) fn downloads(&self) -> Downloads {
+    /// What is downloaded is on the disk of `dir` until the build ends.
+    pub(super) fn downloads(&self, dir: &Path) -> Downloads {
         Downloads {
             #[cfg(test)]
             fixture: self.fixture,
             remaining: MAX_TOTAL,
             urls: self.urls.clone(),
             archives: BTreeMap::new(),
+            dir: dir.to_owned(),
+            spool: None,
         }
     }
 }
@@ -195,7 +204,12 @@ pub(super) struct Downloads {
     fixture: Option<Fixture>,
     remaining: u64,
     urls: BTreeSet<String>,
-    archives: BTreeMap<String, Arc<[u8]>>,
+    /// Where each complete file is in `spool`.
+    archives: BTreeMap<String, Archive>,
+    dir: PathBuf,
+    /// All files one after the other. It has no name, so nothing of it is left
+    /// however the build ends.
+    spool: Option<Arc<File>>,
 }
 
 impl Downloads {
@@ -203,10 +217,10 @@ impl Downloads {
         &mut self,
         url: &str,
         get: impl FnOnce(&str) -> io::Result<R>,
-    ) -> io::Result<Cursor<Arc<[u8]>>> {
+    ) -> io::Result<Archive> {
         #[cfg(test)]
         if let Some(fixture) = self.fixture {
-            return self.request_inner(url, |url| fixture(url).map(Cursor::new));
+            return self.request_inner(url, |url| fixture(url).map(io::Cursor::new));
         }
         self.request_inner(url, get)
     }
@@ -215,34 +229,89 @@ impl Downloads {
         &mut self,
         url: &str,
         get: impl FnOnce(&str) -> io::Result<R>,
-    ) -> io::Result<Cursor<Arc<[u8]>>> {
+    ) -> io::Result<Archive> {
         // Different recursive hashes can pin the same module ZIP. Only
         // completed, bounded requests enter this execution's cache. Each
         // consumer gets a new reader and verifies its own fixed output.
-        if let Some(zip) = self.archives.get(url) {
-            return Ok(Cursor::new(Arc::clone(zip)));
+        if let Some(archive) = self.archives.get(url) {
+            return Ok(archive.clone());
         }
-        if self.remaining == 0 || !self.urls.remove(url) {
+        if self.remaining == 0 {
+            return Err(over_total(url));
+        }
+        if !self.urls.remove(url) {
             return Err(io::Error::other(
                 "unapproved or unavailable public Go module download",
             ));
         }
-        let limit = self.remaining.min(if url.ends_with(".mod") {
-            16 << 20
+        let own_limit = if url.ends_with(".mod") {
+            MAX_MOD
         } else {
             MAX_ZIP
-        });
-        let mut bytes = Vec::new();
-        get(url)?.take(limit + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > limit {
-            return Err(io::Error::other(
-                "public Go module download exceeds size limit",
-            ));
+        };
+        let limit = self.remaining.min(own_limit);
+        let body = get(url)?;
+        let file = match &self.spool {
+            Some(file) => file,
+            None => self
+                .spool
+                .insert(Arc::new(tempfile::tempfile_in(&self.dir)?)),
+        };
+        // What an incomplete download left is written over.
+        let start = MAX_TOTAL - self.remaining;
+        let mut spool = file.as_ref();
+        spool.seek(SeekFrom::Start(start))?;
+        let len = io::copy(&mut body.take(limit + 1), &mut spool)?;
+        if len > limit {
+            return Err(if limit < own_limit {
+                over_total(url)
+            } else {
+                io::Error::other(format!(
+                    "{} is over {} MiB, the most that a file of a Go module can have",
+                    file_name(url),
+                    own_limit >> 20
+                ))
+            });
         }
-        self.remaining -= bytes.len() as u64;
-        let bytes: Arc<[u8]> = bytes.into();
-        self.archives.insert(url.to_owned(), Arc::clone(&bytes));
-        Ok(Cursor::new(bytes))
+        self.remaining -= len;
+        let archive = Archive {
+            file: Arc::clone(file),
+            at: start,
+            end: start + len,
+        };
+        self.archives.insert(url.to_owned(), archive.clone());
+        Ok(archive)
+    }
+}
+
+fn over_total(url: &str) -> io::Error {
+    io::Error::other(format!(
+        "with {} the Go modules are over {} GiB, the most that one build can download",
+        file_name(url),
+        MAX_TOTAL >> 30
+    ))
+}
+
+/// The module and version that a file is of, as the proxy writes them.
+fn file_name(url: &str) -> &str {
+    url.strip_prefix("https://proxy.golang.org/").unwrap_or(url)
+}
+
+/// Reads one downloaded file. Others read the same spool at the same time.
+#[derive(Clone)]
+pub(super) struct Archive {
+    file: Arc<File>,
+    at: u64,
+    end: u64,
+}
+
+impl Read for Archive {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = usize::try_from(self.end - self.at).unwrap_or(usize::MAX);
+        let len = buffer.len().min(left);
+        let read = self.file.read_at(&mut buffer[..len], self.at)?;
+        self.at += read as u64;
+        Ok(read)
     }
 }
 
@@ -253,10 +322,11 @@ impl Downloads {
 /// redirect, as [super::super::runtime::download] does.
 pub(in super::super) fn upstream<'a, M: Read>(
     approvals: Option<&Approvals>,
+    dir: &Path,
     mut modules: impl FnMut(&str) -> io::Result<M> + 'a,
     mut other: impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a,
 ) -> impl FnMut(&str) -> io::Result<Box<dyn Read>> + 'a {
-    let mut downloads = approvals.map(Approvals::downloads);
+    let mut downloads = approvals.map(|approvals| approvals.downloads(dir));
     move |url| {
         let parsed = reqwest::Url::parse(url).map_err(io::Error::other)?;
         if !super::super::runtime::is_go_proxy(&parsed) {
@@ -402,6 +472,60 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
+    fn contents(mut archive: Archive) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        archive.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_module_can_be_as_large_as_go_allows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let names = ["a", "b", "c"].map(|name| format!("example.org/{name}@v1.0.0"));
+        let mut downloads = Approvals::new(&names, None)?.unwrap().downloads(dir.path());
+        let url = |name| format!("https://proxy.golang.org/example.org/{name}/@v/v1.0.0.zip");
+        // Larger than the old limit for all modules.
+        let size = 129 << 20;
+        let mut archive = downloads.request(&url("a"), |_| Ok(io::repeat(7).take(size)))?;
+        assert_eq!(io::copy(&mut archive, &mut io::sink())?, size);
+        // It is not in memory, and nobody else sees the file.
+        assert_eq!(downloads.spool.as_ref().unwrap().metadata()?.len(), size);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+        let error = downloads.request(&url("b"), |_| Ok(io::repeat(7).take(MAX_ZIP + 1)));
+        let error = error.err().unwrap().to_string();
+        assert_eq!(
+            error,
+            "example.org/b/@v/v1.0.0.zip is over 500 MiB, the most that a file of a Go module can have"
+        );
+        downloads.remaining = 3;
+        let error = downloads.request(&url("c"), |_| Ok(&b"more"[..]));
+        let error = error.err().unwrap().to_string();
+        assert_eq!(
+            error,
+            "with example.org/c/@v/v1.0.0.zip the Go modules are over 4 GiB, the most that one build can download"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_download_that_stops_is_written_over() -> Result<()> {
+        struct Full;
+        impl Read for Full {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let names = ["a", "b"].map(|name| format!("example.org/{name}@v1.0.0"));
+        let mut downloads = Approvals::new(&names, None)?.unwrap().downloads(dir.path());
+        let url = |name| format!("https://proxy.golang.org/example.org/{name}/@v/v1.0.0.zip");
+        let error = downloads.request(&url("a"), |_| Ok(b"half".chain(Full)));
+        assert_eq!(error.err().unwrap().kind(), io::ErrorKind::StorageFull);
+        let archive = downloads.request(&url("b"), |_| Ok(&b"b"[..]))?;
+        assert_eq!(contents(archive), b"b");
+        Ok(())
+    }
+
     #[test]
     fn custom_privacy_or_proxy_settings_block_requests() {
         assert!(public_proxy_allowed(|_| None));
@@ -419,6 +543,7 @@ mod tests {
 
     #[test]
     fn vendor_files_share_the_approved_download_budget() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         let args = ["example.org/Library@v1.2.3".into()];
         let module = "https://proxy.golang.org/example.org/!library/@v/v1.2.3.mod";
         let zip = "https://proxy.golang.org/example.org/!library/@v/v1.2.3.zip";
@@ -426,13 +551,13 @@ mod tests {
         assert!(
             Approvals::new(&args, None)?
                 .unwrap()
-                .downloads()
+                .downloads(dir.path())
                 .request(module, denied)
                 .is_err()
         );
         let mut vendor = Approvals::new(&args, Some(("vendor".into(), "go".into())))?
             .unwrap()
-            .downloads();
+            .downloads(dir.path());
         assert!(
             vendor
                 .request(&module.replace("1.2.3", "1.2.4"), denied)
@@ -440,16 +565,14 @@ mod tests {
         );
         vendor.remaining = 5;
         vendor.request(module, |_| Ok(&b"mod"[..]))?;
-        assert_eq!(
-            vendor.request(module, denied)?.into_inner().as_ref(),
-            b"mod"
-        );
+        assert_eq!(contents(vendor.request(module, denied)?), b"mod");
         assert!(vendor.request(zip, |_| Ok(&b"zip"[..])).is_err());
         Ok(())
     }
 
     #[test]
     fn exact_cli_approvals_only() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         assert!(Approvals::new(&[], None)?.is_none());
         for invalid in [
             "*",
@@ -467,7 +590,7 @@ mod tests {
             None,
         )?
         .unwrap();
-        let mut downloads = policy.downloads();
+        let mut downloads = policy.downloads(dir.path());
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unauthorized request") };
         let approved = "https://proxy.golang.org/github.com/!org/!repo/@v/v1.0.0.zip";
         for wrong in [
@@ -480,7 +603,7 @@ mod tests {
             assert!(downloads.request(wrong, forbidden).is_err());
         }
         let first = downloads.request(approved, |_| Ok(&b"ZIP"[..]))?;
-        assert_eq!(first.into_inner().as_ref(), b"ZIP");
+        assert_eq!(contents(first), b"ZIP");
         assert!(
             downloads
                 .request(&format!("{approved}?extra"), forbidden)
@@ -491,6 +614,7 @@ mod tests {
 
     #[test]
     fn reuses_only_complete_archives_within_one_execution() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         let policy = Approvals::new(
             &["example.org/a@v1.0.0".into(), "example.org/b@v1.0.0".into()],
             None,
@@ -500,33 +624,33 @@ mod tests {
         let other = "https://proxy.golang.org/example.org/b/@v/v1.0.0.zip";
         let forbidden =
             |url: &str| -> io::Result<io::Empty> { panic!("unexpected request for {url}") };
-        let mut downloads = policy.downloads();
+        let mut downloads = policy.downloads(dir.path());
         downloads.remaining = 5;
         let mut first = downloads.request(url, |_| Ok(&b"ZIP"[..]))?;
         let mut bytes = Vec::new();
         first.read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"ZIP");
         let repeated = downloads.request(url, forbidden)?;
-        assert_eq!(repeated.position(), 0);
-        assert_eq!(repeated.into_inner().as_ref(), b"ZIP");
+        assert_eq!(contents(repeated), b"ZIP");
         assert_eq!(downloads.remaining, 2);
         assert!(downloads.request(other, |_| Ok(&b"BIG"[..])).is_err());
         assert!(downloads.request(other, forbidden).is_err());
 
         // Exhaustion stops new traffic but never blocks an existing reader.
-        let mut next = policy.downloads();
+        let mut next = policy.downloads(dir.path());
         next.remaining = 3;
         let fresh = next.request(url, |_| Ok(&b"NEW"[..]))?;
-        assert_eq!(fresh.into_inner().as_ref(), b"NEW");
+        assert_eq!(contents(fresh), b"NEW");
         assert_eq!(next.remaining, 0);
         assert!(next.request(other, forbidden).is_err());
         let repeated = next.request(url, forbidden)?;
-        assert_eq!(repeated.into_inner().as_ref(), b"NEW");
+        assert_eq!(contents(repeated), b"NEW");
         Ok(())
     }
 
     #[test]
     fn upstream_sends_only_approved_proxy_urls_to_the_go_downloads() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         let approved = Approvals::new(&["example.org/Lib@v1.2.3".into()], None)?.unwrap();
         let zip = "https://proxy.golang.org/example.org/!lib/@v/v1.2.3.zip";
         let tarball = "https://example.invalid/src.tar.gz";
@@ -542,7 +666,7 @@ mod tests {
 
         // Other fixed outputs use the generic downloader with or without
         // approvals. Every spelling of the proxy host goes to the approvals.
-        let mut get = upstream(Some(&approved), |_| Ok(&b"ZIP"[..]), other);
+        let mut get = upstream(Some(&approved), dir.path(), |_| Ok(&b"ZIP"[..]), other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         assert_eq!(read(&mut get, zip)?, b"ZIP");
         for spelling in [
@@ -555,7 +679,7 @@ mod tests {
 
         // Without approvals the proxy is refused before any request.
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
-        let mut get = upstream(None, forbidden, other);
+        let mut get = upstream(None, dir.path(), forbidden, other);
         assert_eq!(read(&mut get, tarball)?, b"tarball");
         let error = read(&mut get, zip).unwrap_err();
         assert!(error.to_string().contains("unapproved"), "{error}");
@@ -564,6 +688,7 @@ mod tests {
 
     #[test]
     fn a_reviewed_go_sum_approves_its_module_zips_without_vendoring() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         use base64::prelude::*;
         use sha2::{Digest, Sha256};
 
@@ -586,7 +711,7 @@ mod tests {
         assert!(approvals.vendor.is_none());
         assert_eq!(approvals.versions, ["example.org/Lib@v1.2.3".into()].into());
         let url = "https://proxy.golang.org/example.org/!lib/@v/v1.2.3";
-        let mut downloads = approvals.downloads();
+        let mut downloads = approvals.downloads(dir.path());
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
         // A shell never vendors, so only the module ZIP is allowed.
         assert!(downloads.request(&format!("{url}.mod"), forbidden).is_err());
@@ -606,12 +731,13 @@ mod tests {
 
     #[test]
     fn single_element_module_paths_are_approvable() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
         // Module paths such as go4.org have no slash. They are valid and
         // common in go.sum, so both approval forms must accept them.
         let version = "go4.org@v0.0.0-20230225012048-214862532bf5";
         let approvals = Approvals::new(&[version.into()], None)?.unwrap();
         let forbidden = |_: &str| -> io::Result<io::Empty> { panic!("unapproved request") };
-        let mut downloads = approvals.downloads();
+        let mut downloads = approvals.downloads(dir.path());
         let url = "https://proxy.golang.org/go4.org/@v/v0.0.0-20230225012048-214862532bf5.zip";
         assert!(
             downloads
