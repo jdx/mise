@@ -4,6 +4,7 @@ pub mod generate;
 mod graph;
 mod native_packages;
 pub mod skills;
+mod superseded;
 pub mod transaction;
 pub mod write;
 
@@ -11,6 +12,8 @@ use extra_bindings::{ExtraBinding, preserve_extra_bindings, task_tool_bindings};
 pub use graph::sidecar_root;
 pub use graph::symlink_below;
 pub(crate) use graph::{GraphRef, NativeGraph};
+use superseded::superseded_tools;
+pub use superseded::{forget_config_changes, reload_config_after_install};
 
 use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;
@@ -6327,6 +6330,7 @@ pub(crate) async fn update_lockfiles(
         let guard = transaction::GuardedLockfile::lock(&lockfile_path, None)?;
 
         let mut existing_lockfile = guard.read()?;
+        let superseded = superseded_tools(config, &tools_by_source, &lockfile_path);
 
         // Collect all tools from all contributing configs. This starts from the
         // resolved toolset, then overlays newly installed versions because a
@@ -6342,6 +6346,9 @@ pub(crate) async fn update_lockfiles(
             if source_lockfile == lockfile_path {
                 contributing_sources += 1;
                 for (short, versions) in tools {
+                    if superseded.contains(&(source.clone(), short.clone())) {
+                        continue;
+                    }
                     tool_versions_by_short
                         .entry(short.clone())
                         .or_default()
@@ -6357,10 +6364,11 @@ pub(crate) async fn update_lockfiles(
         );
 
         for new_version in new_versions {
-            if left_alone.contains(&(
+            let tool = (
                 new_version.request.source().clone(),
                 new_version.short().to_string(),
-            )) {
+            );
+            if left_alone.contains(&tool) || superseded.contains(&tool) {
                 continue;
             }
             if let Some((source_lockfile, _)) =
@@ -6585,8 +6593,13 @@ pub(crate) async fn update_lockfiles(
             bindings.apply(&mut existing_lockfile, &short);
         }
 
-        // Merge conda packages from new_versions into the lockfile
+        // Merge conda packages from new_versions into the lockfile. The entry that stays for a
+        // superseded tool can refer to a package of the same name, so its record stays too.
         for tv in new_versions {
+            let tool = (tv.request.source().clone(), tv.short().to_string());
+            if superseded.contains(&tool) {
+                continue;
+            }
             for ((platform, basename), pkg_info) in &tv.conda_packages {
                 existing_lockfile.set_conda_package(platform, basename, pkg_info.clone());
             }
@@ -7341,8 +7354,9 @@ pub(crate) async fn auto_lock_new_versions(
     // current lockfile under the writer guard before pruning baselines.
     let mut requested_versions_by_lockfile: HashMap<PathBuf, HashMap<String, BTreeSet<String>>> =
         HashMap::new();
-    for (source, tools) in tools_by_source_for_update(ts, new_versions) {
-        let Some((lockfile_path, _)) = lockfile_path_for_tool_source(config, &source) else {
+    let tools_by_source = tools_by_source_for_update(ts, new_versions);
+    for (source, tools) in &tools_by_source {
+        let Some((lockfile_path, _)) = lockfile_path_for_tool_source(config, source) else {
             continue;
         };
         let requested = requested_versions_by_lockfile
@@ -7350,9 +7364,9 @@ pub(crate) async fn auto_lock_new_versions(
             .or_default();
         for (short, versions) in tools {
             requested
-                .entry(crate::toolset::install_state::state_short(&short).into_owned())
+                .entry(crate::toolset::install_state::state_short(short).into_owned())
                 .or_default()
-                .extend(versions.into_iter().map(|tv| tv.version));
+                .extend(versions.iter().map(|tv| tv.version.clone()));
         }
     }
 
@@ -7415,8 +7429,12 @@ pub(crate) async fn auto_lock_new_versions(
         let target_platforms =
             determine_target_platforms_from_lockfile(&lockfile_path, pre_install_keys)?;
 
+        let superseded = superseded_tools(config, &tools_by_source, &lockfile_path);
         let versions: Vec<_> = versions
             .into_iter()
+            .filter(|tv| {
+                !superseded.contains(&(tv.request.source().clone(), tv.ba().short.to_string()))
+            })
             .filter(|tv| {
                 let needs_auto_lock = if deferred_retry_only {
                     tool_version_needs_deferred_provenance_retry(&lockfile, tv, &target_platforms)

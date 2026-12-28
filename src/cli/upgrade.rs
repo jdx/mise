@@ -2132,7 +2132,7 @@ impl Upgrade {
             }
 
             // Reset config after upgrades so tracked configs resolve with new versions
-            *config = Config::reset().await?;
+            crate::lockfile::reload_config_after_install(config, &successful_versions).await?;
 
             // Rebuild symlinks BEFORE getting versions needed by tracked configs
             // This ensures "latest" symlinks point to the new versions, not the old ones

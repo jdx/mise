@@ -339,10 +339,18 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn tool_option_templates(&self, _ba: &BackendArg) -> Vec<ToolOptionTemplate> {
         vec![]
     }
-    /// A hash of the text this config was parsed from, for a config that keeps one,
-    /// to tell that its file changed after it was loaded.
-    fn loaded_hash(&self) -> Option<String> {
+    /// The text this config was parsed from, for a config that keeps it, to tell what
+    /// changed in its file after it was loaded. Unlike [`Self::dump`], which reads the file
+    /// when it is first asked.
+    fn loaded_text(&self) -> Option<&str> {
         None
+    }
+    /// A hash of [`Self::loaded_text`].
+    fn loaded_hash(&self) -> Option<String> {
+        let text = self.loaded_text()?;
+        Some(crate::install_layout::snapshots::bytes_hash_of(
+            text.as_bytes(),
+        ))
     }
     /// A top-level field mise does not know, so the config may not mean what mise read.
     fn unknown_field(&self) -> Option<&str> {
@@ -1157,16 +1165,33 @@ static UNTRUSTED_ENV_FILES: Mutex<Vec<(PathBuf, Option<PathBuf>)>> = Mutex::new(
 
 /// The mise.toml files this process wrote, such as the one `mise use` or
 /// `mise unuse` edited. The lockfiles regenerated after an install include
-/// theirs, wherever they live.
-static SAVED_CONFIGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// theirs, wherever they live. Each with what was written, until
+/// [forget_saved_texts].
+static SAVED_CONFIGS: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
 
-fn note_saved(path: &Path) {
-    SAVED_CONFIGS.lock().unwrap().push(path.to_path_buf());
+fn note_saved(path: &Path, contents: &str) {
+    let saved = (path.to_path_buf(), Some(contents.to_string()));
+    SAVED_CONFIGS.lock().unwrap().push(saved);
 }
 
 /// The mise.toml files this process has written so far.
 pub fn saved_configs() -> Vec<PathBuf> {
-    SAVED_CONFIGS.lock().unwrap().clone()
+    let saved = SAVED_CONFIGS.lock().unwrap();
+    saved.iter().map(|(path, _)| path.clone()).collect()
+}
+
+/// What this process last wrote to the mise.toml file at `path`, if it did.
+pub(crate) fn last_saved(path: &Path) -> Option<String> {
+    let saved = SAVED_CONFIGS.lock().unwrap();
+    let (_, contents) = saved.iter().rfind(|(saved, _)| saved == path)?;
+    contents.clone()
+}
+
+/// For when this process put its files back as they were before it wrote them.
+pub(crate) fn forget_saved_texts() {
+    for (_, contents) in SAVED_CONFIGS.lock().unwrap().iter_mut() {
+        *contents = None;
+    }
 }
 
 /// Makes untrusted config skip instead of load or prompt, even for `mise trust`.
