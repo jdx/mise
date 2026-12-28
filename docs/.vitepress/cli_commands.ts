@@ -73,6 +73,9 @@ export const commands: { [key: string]: Command } = {
       "__service-exec": {
         hide: true,
       },
+      "__ssh-hardware-key": {
+        hide: true,
+      },
       accounts: {
         hide: false,
         subcommands: {

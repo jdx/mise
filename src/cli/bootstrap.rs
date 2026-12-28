@@ -48,7 +48,7 @@ use internal::{
     BootstrapAccountToolsPlan, BootstrapApplyAccountPlan, BootstrapApplyFirewallPlan,
     BootstrapApplyServicePlan, BootstrapApplySystemPlan, BootstrapInspectFirewallPlan,
     BootstrapInspectSystemFiles, BootstrapInstallCommandLineTools, BootstrapReadAuthorizedKeys,
-    BootstrapServiceExec,
+    BootstrapServiceExec, BootstrapSshHardwareKey,
 };
 use linux::{BootstrapLinux, BootstrapSystemdCompat};
 use macos::{
@@ -575,6 +575,8 @@ enum Commands {
     InspectFirewallPlan(BootstrapInspectFirewallPlan),
     #[usage(name = "__read-authorized-keys", hide = true)]
     ReadAuthorizedKeys(BootstrapReadAuthorizedKeys),
+    #[usage(name = "__ssh-hardware-key", hide = true)]
+    SshHardwareKey(BootstrapSshHardwareKey),
     #[usage(name = "__install-command-line-tools", hide = true)]
     InstallCommandLineTools(BootstrapInstallCommandLineTools),
     #[usage(name = "__service-exec", hide = true)]
@@ -2317,6 +2319,7 @@ impl Commands {
             Self::InspectSystemFiles(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectFirewallPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::ReadAuthorizedKeys(cmd) => Box::pin(async move { cmd.run() }),
+            Self::SshHardwareKey(cmd) => Box::pin(async move { cmd.run() }),
             Self::AccountToolsPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::InstallCommandLineTools(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),

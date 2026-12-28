@@ -12788,6 +12788,31 @@
                 "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"
               }
             },
+            "hardware_keys": {
+              "type": "object",
+              "description": "an SSH key each user holds in this machine's hardware, keyed by user name: the Secure Enclave on macOS, the TPM on Linux; created when missing, never replaced or deleted",
+              "additionalProperties": {
+                "type": "object",
+                "description": "an SSH key one user holds in this machine's hardware",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "file name of the key in the user's ~/.ssh; the public key is this name with .pub",
+                    "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                    "default": "id_hardware"
+                  },
+                  "os": {
+                    "description": "OS or OS/arch selectors; entries on other platforms are skipped",
+                    "$ref": "#/$defs/os_filter"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "propertyNames": {
+                "description": "a local user name",
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"
+              }
+            },
             "config": {
               "type": "object",
               "description": "Host entries mise keeps in a marked region of the current user's ~/.ssh/config, keyed by the Host pattern, such as \"*\" or \"ci-* !ci-old\"",
@@ -12821,6 +12846,10 @@
                     "type": "boolean",
                     "description": "IdentitiesOnly: offer only the configured identity, not every key the agent holds"
                   },
+                  "security_key_provider": {
+                    "type": "string",
+                    "description": "SecurityKeyProvider: the library that reaches a security key; /usr/lib/ssh-keychain.dylib is the Mac's Secure Enclave"
+                  },
                   "os": {
                     "description": "OS or OS/arch selectors; entries on other platforms are skipped",
                     "$ref": "#/$defs/os_filter"
@@ -12844,6 +12873,9 @@
                   },
                   {
                     "required": ["identities_only"]
+                  },
+                  {
+                    "required": ["security_key_provider"]
                   }
                 ],
                 "additionalProperties": false

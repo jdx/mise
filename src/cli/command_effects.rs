@@ -67,6 +67,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap __inspect-system-files", Read),
     ("bootstrap __install-command-line-tools", Write),
     ("bootstrap __read-authorized-keys", Read),
+    // Creates a key that is missing; replaces and deletes nothing.
+    ("bootstrap __ssh-hardware-key", Write),
     ("bootstrap accounts", Read),
     ("bootstrap accounts apply", Destructive),
     ("bootstrap accounts status", Read),
