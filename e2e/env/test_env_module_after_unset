@@ -34,7 +34,7 @@ _.test-unset-first = {}
 TEST_UNSET_TOKEN = false
 EOF
 assert_not_contains "mise env --json" "TEST_UNSET_TOKEN"
-assert "mise x -- printenv TEST_UNSET_TOKEN || echo unset" "unset"
+assert "mise x -- sh -c 'printenv TEST_UNSET_TOKEN || echo unset'" "unset"
 
 cat >>mise.toml <<'EOF'
 

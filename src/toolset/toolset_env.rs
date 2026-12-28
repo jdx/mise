@@ -1152,9 +1152,13 @@ impl Toolset {
 
         // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)
         if !env_results.redactions.is_empty() {
+            // `env` has only what mise sets, and a `default` or `required` may have left the
+            // value to the caller.
+            let mut values = env_results.redactable_env(&tera_env);
+            values.extend(env.clone());
             config.add_redactions_excluding(
                 env_results.redactions.iter().cloned(),
-                &env,
+                &values,
                 &env_results.redaction_exclusions,
             );
         }

@@ -1044,10 +1044,14 @@ impl EnvResults {
                 "config_source",
                 &crate::config::config_file::config_root::config_source(&source),
             );
-            let env_vars = env
+            let mut env_vars = env
                 .iter()
                 .map(|(k, (v, _))| (k.clone(), v.clone()))
                 .collect::<EnvMap>();
+            if !resolve_opts.vars {
+                // The names `default` and `required` use, also when the value came later.
+                add_caller_spellings(&mut env_vars, &r.caller_env_keys);
+            }
             ctx.insert("env", &env_vars);
 
             let context_vars = Self::context_vars(&ctx);
@@ -1130,18 +1134,14 @@ impl EnvResults {
                             r.vars.insert(k, (v.clone(), source.clone()));
                             continue;
                         }
-                    } else if let Some((_, (v, _))) = env
+                    } else if env
                         .iter()
-                        .find(|(name, (v, _))| env_key_eq(name, &k) && !v.is_empty())
+                        .any(|(name, (v, _))| env_key_eq(name, &k) && !v.is_empty())
                     {
-                        let v = v.clone();
                         if redact.unwrap_or(false) {
                             r.redactions.push(k.clone());
                         }
                         r.caller_env_keys.extend(env_spellings(&env, &k));
-                        // Templates look names up exactly, so `{{ env.Temp }}` needs the name
-                        // written here. With no source it is not assigned to the environment.
-                        env.entry(k).or_insert((v, None));
                         continue;
                     }
 
@@ -1226,14 +1226,6 @@ impl EnvResults {
                     // Required directives only validate; they never assign. Record the key so
                     // redaction can resolve it against the caller environment.
                     r.caller_env_keys.extend(names);
-                    // As for `Default`: templates need the name written here.
-                    if !resolve_opts.vars
-                        && let Some(v) = env
-                            .iter()
-                            .find_map(|(name, (v, _))| env_key_eq(name, &k).then(|| v.clone()))
-                    {
-                        env.entry(k.clone()).or_insert((v, None));
-                    }
                     // A directive that assigns nothing expresses no redaction opinion unless
                     // `redact` is set explicitly, so an exclusion from an earlier assignment
                     // survives a later bare `required = true`.
@@ -3333,6 +3325,27 @@ mod tests {
         }
         let results = results.unwrap();
         assert_eq!(results.env["COPY"].0, "s");
+        assert!(!results.env.contains_key("Api_Token"));
+    }
+
+    /// The value may also come from a directive after `required`.
+    #[tokio::test]
+    async fn test_required_name_reads_a_later_assignment_on_windows() {
+        let results = resolve_env(
+            &[],
+            vec![
+                EnvDirective::Required("Api_Token".into(), Default::default()),
+                val_directive("API_TOKEN", "new"),
+                val_directive("COPY", "{{ env.Api_Token | default(value='missing') }}"),
+            ],
+        )
+        .await;
+        if !cfg!(windows) {
+            assert!(results.is_err());
+            return;
+        }
+        let results = results.unwrap();
+        assert_eq!(results.env["COPY"].0, "new");
         assert!(!results.env.contains_key("Api_Token"));
     }
 
