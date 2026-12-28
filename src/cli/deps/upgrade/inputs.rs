@@ -138,13 +138,20 @@ impl ProjectLock {
                 let is_ruby = |path: &&PathBuf| !path.ends_with(".bundle/config");
                 let named = inputs.iter().filter(is_ruby);
                 let named = named.map(|path| ruby_files(path, &project));
-                let named = named.collect::<Result<Vec<_>>>()?;
-                inputs.extend(named.into_iter().flatten());
+                let named = named.collect::<Result<Vec<_>>>()?.concat();
+                for path in &named {
+                    check_input_path(path, &repo)?;
+                }
+                inputs.extend(named);
             }
             "uv" => {
                 let names = [".python-version", ".python-versions"].iter();
-                let paths = names.map(|name| dir.join(name));
-                inputs.extend(paths.filter(|path| path.is_file()));
+                let project = dunce::canonicalize(dir)?;
+                let paths = names.map(|name| project.join(name));
+                for path in paths.filter(|path| path.is_file()) {
+                    check_input_path(&path, &repo)?;
+                    inputs.push(path);
+                }
             }
             _ => {}
         }
