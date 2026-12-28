@@ -8,5 +8,10 @@ expression: cf.alias
         versions: {
             "18": "18.0.0",
         },
+        metadata: AliasMetadata {
+            description: None,
+            url: None,
+            os: None,
+        },
     },
 }

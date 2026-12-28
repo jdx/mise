@@ -9,6 +9,9 @@ pub enum VfoxError {
     Error(String),
     #[error(transparent)]
     LuaError(#[from] MLuaError),
+    /// A plugin raised this message with `error(message, 0)`.
+    #[error("{0}")]
+    PluginError(String),
     #[error("serde_json")]
     SerdeJsonError(#[from] serde_json::Error),
     #[error(transparent)]

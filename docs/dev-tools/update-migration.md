@@ -18,7 +18,8 @@ runs on GitHub.com. GitHub Enterprise Server needs its own workflow.
 | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                        |
 | Shared presets or custom extraction rules     | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                   |
-| A dashboard or non-GitHub PRs                 | Keep a service for these. The JSON preview reports groups locally.                                                                                        |
+| A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.         |
+| Non-GitHub PRs                                | Keep a service for these. The JSON preview reports groups locally.                                                                                        |
 | Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for Cargo and npm fixes apply when the workflow runs. |
 | Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                    |
 
@@ -111,6 +112,7 @@ Use the table to translate individual rules. mise reads the policy from
 | `commitMessagePrefix`, `semanticCommits` | `commit_message`, such as <code v-pre>"chore(deps): {{ summary }}"</code> (the default)                                                                                |
 | `postUpgradeTasks`                       | `verify`, a task that must pass before the pull request is opened; it checks the update and cannot add files                                                           |
 | `automerge`                              | `automerge = true`, for all groups or per group, turns on GitHub auto-merge; `automerge_breaking = true` includes split-off breaking updates                           |
+| `dependencyDashboard`                    | `dashboard = true` keeps [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                              |
 | The rebase checkbox                      | The [rebase box](/dev-tools/update-automation.html#rebase-a-pull-request) mise comments on each pull request                                                           |
 | `rebaseWhen: "conflicted"`               | The generated workflow [redoes pull requests with merge conflicts](/dev-tools/update-automation.html#merge-conflicts) after each push                                  |
 | Closing a pull request to ignore it      | Closing it: [no run opens another](/dev-tools/upgrade-prs.html#closed-pull-requests) until something in it has a newer version                                         |

@@ -12,13 +12,13 @@ description: "Remove a backend alias or a version alias from the global config"
 
 Remove a backend alias or a version alias from the global config
 
-With only TOOL, removes the tool's backend alias. With TOOL and ALIAS,
-removes that version alias. Edits the global config
-(~/.config/mise/config.toml by default).
+With only TOOL, removes the tool's whole entry: its backend, version aliases,
+description, url and os. With TOOL and ALIAS, removes that version alias.
+Edits the global config (~/.config/mise/config.toml by default).
 
 ## Arguments
 - **`<TOOL>`** — The tool to remove the alias from
-- **`[ALIAS]`** — The version alias to remove; omit it to remove the backend alias
+- **`[ALIAS]`** — The version alias to remove; omit it to remove the whole entry
 
 ## Flags
 - **`-h --help`** — Print help

@@ -6,9 +6,9 @@ use crate::config::config_file::ConfigFile;
 
 /// Remove a backend alias or a version alias from the global config
 ///
-/// With only TOOL, removes the tool's backend alias. With TOOL and ALIAS,
-/// removes that version alias. Edits the global config
-/// (~/.config/mise/config.toml by default).
+/// With only TOOL, removes the tool's whole entry: its backend, version aliases,
+/// description, url and os. With TOOL and ALIAS, removes that version alias.
+/// Edits the global config (~/.config/mise/config.toml by default).
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     visible_aliases = ["rm", "remove", "delete", "del"],
@@ -26,7 +26,7 @@ pub(super) struct ToolAliasUnset {
     /// The tool to remove the alias from
     #[usage(value_name = "TOOL")]
     pub tool: BackendArg,
-    /// The version alias to remove; omit it to remove the backend alias
+    /// The version alias to remove; omit it to remove the whole entry
     pub alias: Option<String>,
 }
 
