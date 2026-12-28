@@ -866,6 +866,26 @@ pub(crate) fn old_pin_download<'a>(
     )
 }
 
+/// `old` without the API URLs that `new`, the entry resolved again, does not
+/// name: [`old_pin_download`] falls back to them when the artifact's own URL
+/// does not answer.
+fn without_unresolved_api_urls(old: &PlatformInfo, new: &PlatformInfo) -> PlatformInfo {
+    use crate::backend::static_helpers::is_lock_url;
+    let resolved = |old: &Option<String>, new: Option<&str>| {
+        old.clone()
+            .filter(|old| new.is_some_and(|new| is_lock_url(Some(old), new)))
+    };
+    let mut old = old.clone();
+    old.url_api = resolved(&old.url_api, new.url_api.as_deref());
+    for artifact in &mut old.additional_artifacts {
+        let new = (new.additional_artifacts.iter())
+            .find(|new| is_lock_url(Some(&artifact.url), &new.url))
+            .and_then(|new| new.url_api.as_deref());
+        artifact.url_api = resolved(&artifact.url_api, new);
+    }
+    old
+}
+
 /// The md5 or sha1 pins of `old`, an entry whose URLs held a login, replaced in
 /// `new` by the sha256 of each artifact both name. The artifact is downloaded
 /// from `old`'s URLs, with the login, or from the API URL alone the install
@@ -1062,6 +1082,15 @@ pub(super) fn conda_package_conflict(
         other,
         other_package: existing.clone(),
         lockfile: None,
+    })
+}
+
+/// Whether a `[conda-packages]` entry that `info` names is recorded with a login.
+fn conda_deps_have_login(previous: &Lockfile, platform: &str, info: &PlatformInfo) -> bool {
+    info.conda_deps.iter().flatten().any(|key| {
+        previous
+            .get_conda_package(platform, key)
+            .is_some_and(|package| has_login(&package.url))
     })
 }
 
@@ -1469,6 +1498,12 @@ pub async fn generate(
             .as_ref()
             .and_then(|info| reused_resolution(info, &tv.version))
             .filter(|info| conda_deps_reusable(previous, &platform.to_key(), info))
+            // A package recorded with a login is downloaded to check it once the login
+            // is left out, from a URL only the lockfile names if the entry is reused.
+            .filter(|info| {
+                !super::names_no_downloads(&tv.request)
+                    || !conda_deps_have_login(previous, &platform.to_key(), info)
+            })
             .filter(|info| {
                 // As in is_current, resolve Nix through the selected catalog.
                 // Online hosted requests must refresh even a warm shard.
@@ -1525,10 +1560,14 @@ pub async fn generate(
             if resolution.7 == LockResolutionStatus::Unsupported
                 && let Some(old) = &previous_info
                 && (old.nix_record.as_deref()).is_some_and(|r| r.starts_with("nixpkgs-v1-"))
-                && (Settings::safe_mode()
-                    || (tv.backend()?)
+                && if Settings::safe_mode() {
+                    // Anything else is downloaded below, from where only the lockfile says.
+                    has_strong_pins(old)
+                } else {
+                    (tv.backend()?)
                         .locked_entry_error(&tv, &platform_key, Some(old))
-                        .is_none())
+                        .is_none()
+                }
             {
                 resolution.4 = Ok(old.clone());
                 resolution.7 = LockResolutionStatus::Optional;
@@ -1544,6 +1583,11 @@ pub async fn generate(
                     crate::lockfile::check_locked_downloads(&tool.short, &tv.version, info).await?;
                     let mut verified = Vec::new();
                     if let Some(old) = &previous_info {
+                        let old = &if super::names_no_downloads(&tv.request) {
+                            without_unresolved_api_urls(old, info)
+                        } else {
+                            old.clone()
+                        };
                         verified =
                             upgrade_weak_pins_recorded_with_a_login(&tv.request, old, info).await?;
                     }
@@ -2491,6 +2535,16 @@ impl Drop for ProgressGuard<'_> {
     }
 }
 
+/// Whether [`complete_artifact_checksums`] downloads nothing for `info`.
+fn has_strong_pins(info: &PlatformInfo) -> bool {
+    let strong = |checksum: Option<&str>| checksum.is_some_and(is_strong_pin);
+    (strong(info.checksum.as_deref()) || download_url(info).is_none())
+        && info
+            .additional_artifacts
+            .iter()
+            .all(|artifact| strong(artifact.checksum.as_deref()))
+}
+
 /// Gives every artifact a sha256, blake3 or sha512 checksum. One with none is
 /// downloaded and hashed. One with an md5 or sha1 checksum, which the release
 /// publisher chose and could make a second file match, is downloaded, checked
@@ -2964,6 +3018,29 @@ mod tests {
         }
         previous.bind_request("fixture", "1", "1.0", &BTreeMap::new());
         previous
+    }
+
+    /// A record kept without a download needs a strong pin for each artifact.
+    #[test]
+    fn strong_pins_cover_every_artifact() {
+        let sha256 = Some(format!("sha256:{}", "0".repeat(64)));
+        let md5 = Some(format!("md5:{}", "0".repeat(32)));
+        let info = |checksum: &Option<String>, extra: &Option<String>| PlatformInfo {
+            url: Some("https://example.com/a".into()),
+            checksum: checksum.clone(),
+            additional_artifacts: vec![crate::lockfile::ArtifactInfo {
+                url: "https://example.com/b".into(),
+                checksum: extra.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(has_strong_pins(&info(&sha256, &sha256)));
+        for weak in [md5, None] {
+            assert!(!has_strong_pins(&info(&weak, &sha256)));
+            assert!(!has_strong_pins(&info(&sha256, &weak)));
+        }
+        assert!(has_strong_pins(&PlatformInfo::default()));
     }
 
     #[tokio::test]

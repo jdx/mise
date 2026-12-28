@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+
+# In safe mode `mise lock` downloads only from the URLs that resolving a tool
+# gives, never from one that only the project's mise.lock names: not to check a
+# pin it keeps, and not for a dependency package. An entry that is complete is
+# kept as it is, with no request.
+
+export MISE_LOCKFILE=1 MISE_SAFE=1
+unset CI GITHUB_ACTIONS GITHUB_ACTION 2>/dev/null || true
+
+mkdir -p server/dl server/other/chan/linux-64
+echo tool >server/dl/tool-1.0.0
+echo other >server/other/file
+echo other >server/other/chan/linux-64/dep-1.0-0.conda
+SHA="sha256:$(sha256sum server/dl/tool-1.0.0 | cut -d' ' -f1)"
+MD5="md5:$(md5sum server/dl/tool-1.0.0 | cut -d' ' -f1)"
+OTHER_SHA="sha256:$(sha256sum server/other/file | cut -d' ' -f1)"
+NONE_SHA="sha256:$(printf '0%.0s' {1..64})"
+
+# Refuses a login, so that a URL recorded with one falls back to the API URL.
+start_http_server --handler - "$PWD/server" "$PWD/requests" <<'PY'
+import sys
+from http.server import SimpleHTTPRequestHandler
+
+
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=sys.argv[-2], **kwargs)
+
+    def send_head(self):
+        with open(sys.argv[-1], "a") as log:
+            log.write(f"{self.command} {self.path}\n")
+        if self.headers.get("Authorization"):
+            self.send_error(401)
+            return None
+        return super().send_head()
+PY
+HOST="127.0.0.1:$HTTP_PORT"
+
+write_lock() {
+  {
+    echo 'lockfile_version = 5'
+    echo
+    echo '[[tools."http:tool"]]'
+    echo 'version = "1.0.0"'
+    echo 'backend = "http:tool"'
+    echo 'specifiers = ["1.0.0"]'
+    echo
+    echo '[tools."http:tool"."platforms.linux-x64"]'
+    cat
+  } >mise.lock
+  rm -f requests
+  mise cache clear >/dev/null 2>&1
+}
+
+cat <<EOF >mise.toml
+[tools."http:tool"]
+version = "1.0.0"
+url = "http://$HOST/dl/tool-{{ version }}"
+EOF
+
+# An additional artifact the resolution does not name.
+export MISE_LOCKFILE_MODE=merge
+write_lock <<EOF
+
+[[tools."http:tool"."platforms.linux-x64".additional_artifacts]]
+url = "http://$HOST/other/file"
+checksum = "$OTHER_SHA"
+EOF
+assert_contains "mise lock --platform linux-x64 2>&1" "only the lockfile names it"
+assert_contains "cat mise.lock" "http://$HOST/dl/tool-1.0.0"
+assert_not_contains "cat mise.lock" "/other/"
+assert_fail "grep /other/ requests"
+
+# A record that does not change is kept, and nothing is requested for it.
+write_lock <<EOF
+checksum = "$SHA"
+url = "http://$HOST/dl/tool-1.0.0"
+
+[[tools."http:tool"."platforms.linux-x64".additional_artifacts]]
+checksum = "$OTHER_SHA"
+url = "http://$HOST/other/file"
+EOF
+assert_succeed "mise lock --platform linux-x64"
+assert_contains "cat mise.lock" "http://$HOST/other/file"
+assert_fail "test -e requests"
+
+# Generating: the API URL of an entry with a weak pin, recorded with a login
+# that the server refuses. The run fails rather than use it.
+export MISE_LOCKFILE_MODE=generate
+for args in "" "--bump"; do
+  write_lock <<EOF
+checksum = "$MD5"
+url = "http://user:password@$HOST/dl/tool-1.0.0"
+url_api = "http://$HOST/other/file"
+EOF
+  assert_fail "mise lock $args --platform linux-x64"
+  assert_succeed "grep /dl/tool-1.0.0 requests"
+  assert_fail "grep /other/ requests"
+done
+
+# Without the login the weak pin is replaced as usual, and the API URL goes.
+write_lock <<EOF
+checksum = "$MD5"
+url = "http://$HOST/dl/tool-1.0.0"
+url_api = "http://$HOST/other/file"
+EOF
+assert_succeed "mise lock --bump --platform linux-x64"
+assert_contains "cat mise.lock" "$SHA"
+assert_not_contains "cat mise.lock" "/other/"
+assert_fail "grep /other/ requests"
+
+# A conda dependency recorded with a login, in a channel that only the lockfile
+# names. The tool is resolved from its own channel, which does not have it.
+cat <<EOF >mise.toml
+[tools."conda:fixture"]
+version = "1.0"
+channel = "http://$HOST/chan"
+EOF
+tag="$(printf '%s' "http://$HOST/other/chan/linux-64" | sha256sum | cut -c1-32)"
+cat <<EOF >mise.lock
+lockfile_version = 5
+
+[[tools."conda:fixture"]]
+version = "1.0"
+backend = "conda:fixture"
+specifiers = ["1.0"]
+
+[tools."conda:fixture".options]
+channel = "http://$HOST/chan"
+
+[tools."conda:fixture"."platforms.linux-x64"]
+checksum = "$NONE_SHA"
+url = "http://$HOST/other/chan/linux-64/fixture-1.0-0.conda"
+conda_deps = ["dep-1.0-0@$tag"]
+
+[conda-packages.linux-x64."dep-1.0-0@$tag"]
+url = "http://user:password@$HOST/other/chan/linux-64/dep-1.0-0.conda"
+checksum = "$OTHER_SHA"
+EOF
+rm -f requests
+assert_fail "mise lock --platform linux-x64"
+assert_succeed "grep /chan/ requests"
+assert_fail "grep /other/ requests"
