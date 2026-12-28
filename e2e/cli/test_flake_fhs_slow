@@ -45,3 +45,7 @@ fi
 # It can't start inside the sandbox of mise nix dev, and mise says why.
 assert_fail_contains "mise nix dev -- demo" 'Run it with `mise exec --flake` instead'
 assert_not_contains "mise nix dev -- sh -c 'exit 1' 2>&1 || true" "buildFHSEnv"
+
+# An ordinary program of that name, first on PATH, is not such a one.
+perl -0pi -e 's/packages = \[/packages = [ (pkgs.writeShellScriptBin "demo" "exit 1")/' flake.nix
+assert_not_contains "mise nix dev -- demo 2>&1 || true" "buildFHSEnv"

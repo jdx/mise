@@ -299,12 +299,12 @@ impl Session<'_> {
                     return Err(err).wrap_err("running the trusted development command");
                 }
             };
-            running.finish()?;
             // Bubblewrap's own status if it can't start.
-            if status.code() == Some(1)
-                && let inputs = plan.inputs().map(|object| object.path.as_path())
-                && let Some(reason) = nested::explain(&args[0], inputs)
-            {
+            let reason = (status.code() == Some(1))
+                .then(|| nested::explain(&args[0], &plan))
+                .flatten();
+            running.finish()?;
+            if let Some(reason) = reason {
                 warn!("{reason}");
             }
             status

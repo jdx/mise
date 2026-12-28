@@ -125,7 +125,7 @@ fn unsupported(err: &BuildError) -> bool {
 /// Use a slot with these inputs, or fill a free one. `fill` provides them and
 /// returns what the command needs. A populated slot that fails verification is
 /// filled again. Where no slot can be verified, such as in a terminal whose
-/// files macOS labels, each call fills one.
+/// files macOS labels, each call fills another one.
 pub(super) fn acquire<T>(
     root: &Path,
     identity: &str,
@@ -139,6 +139,7 @@ pub(super) fn acquire<T>(
     for _ in 0..3 {
         let existing = slots(&dir)?;
         let mut stale = None;
+        let mut old = BTreeSet::new();
         for &n in &existing {
             let slot = Slot::new(&dir, n);
             if slot.id().as_deref() != Some(id.as_str()) {
@@ -160,6 +161,7 @@ pub(super) fn acquire<T>(
                      its buildFHSEnv program, which needs a store in /nix",
                     slot.inputs.display()
                 );
+                old.insert(n);
                 continue;
             }
             match fill(&slot.inputs, Fill::Reusable) {
@@ -167,13 +169,12 @@ pub(super) fn acquire<T>(
                     trim(&dir, n);
                     return Ok((slot.hold(lock), value));
                 }
-                // Nobody can tell whether they changed. Open terminals can use
-                // the ones that a record names, so those stay.
+                // Nobody can tell whether they changed. Not `stale`: open
+                // terminals can use them without a lock, also for a while after
+                // a record named another slot. So they wait their turn, which
+                // for recorded ones only comes when all [MAX] slots are taken.
                 Err(err) if unsupported(&err) => {
                     debug!("not using flake shell inputs {n:02} again: {err}");
-                    if !kept(&dir).contains(&n) {
-                        stale = Some(n);
-                    }
                 }
                 // An interrupted fill, or inputs that changed on disk.
                 Err(BuildError::Io(err)) => {
@@ -184,7 +185,7 @@ pub(super) fn acquire<T>(
             }
         }
         let recorded = kept(&dir);
-        for n in candidates(&dir, &existing, &recorded, stale) {
+        for n in candidates(&dir, &existing, &recorded, stale, &old) {
             let slot = Slot::new(&dir, n);
             let lock = open_lock(&slot.lock)?;
             if lock.try_lock().is_err() {
@@ -227,6 +228,9 @@ pub(super) fn acquire<T>(
 /// and earlier relocated them. Verification accepts it, because it only
 /// notices what changed since, but the program needs a store in `/nix`.
 fn has_old_fhs_start(inputs: &Path) -> bool {
+    // By then, no shell that is still in use was set up by such a version.
+    // Remove this check and what calls it.
+    remove_by!("2027.12.0", "old-fhs-start-scripts");
     let entries = inputs.read_dir().into_iter().flatten().flatten();
     let objects: BTreeSet<PathBuf> = entries.map(|entry| entry.path()).collect();
     let is_object = |path: &str| {
@@ -271,12 +275,14 @@ impl Slot {
 /// Slots to fill, in order of preference: the one that failed verification,
 /// then any never filled, then a new one while fewer than [KEEP] exist, then
 /// the least recently filled, then new ones up to [MAX] when every kept slot
-/// is in use. The ones that records of prepared shells keep come last.
+/// is in use. The ones that records of prepared shells keep come last, without
+/// those in `old`: this shell's own inputs, which work but for one program.
 fn candidates(
     dir: &Path,
     existing: &[usize],
     recorded: &BTreeSet<usize>,
     stale: Option<usize>,
+    old: &BTreeSet<usize>,
 ) -> Vec<usize> {
     let mut kept: Vec<(Option<std::time::SystemTime>, usize)> = existing
         .iter()
@@ -303,7 +309,8 @@ fn candidates(
     }
     order.extend(filled.iter().map(|(_, n)| n));
     order.extend(fresh);
-    order.extend(recorded.iter().filter(|n| Some(**n) != stale));
+    let last = recorded.difference(old);
+    order.extend(last.filter(|n| Some(**n) != stale));
     order
 }
 
@@ -466,14 +473,21 @@ mod tests {
         assert_eq!(calls[1..], new);
         assert_ne!(first.inputs(), second.inputs());
         assert!(first.inputs().join("closure").is_file());
-        // An idle one is filled again.
+        // An idle one too: a terminal may use it until its next prompt, also if
+        // the record that named it has another by now.
         let idle = second.inputs().to_owned();
         drop(second);
         let (third, calls) = open()?;
         assert_eq!(calls[calls.len() - 2..], new);
-        assert_eq!(third.inputs(), idle);
+        assert_ne!(third.inputs(), idle);
+        assert!(idle.join("closure").is_file());
+        // It is filled again after the others.
+        let (fourth, _) = open()?;
+        assert_ne!(fourth.inputs(), idle);
+        let (fifth, _) = open()?;
+        assert_eq!(fifth.inputs(), idle);
         // Any other error still counts.
-        drop((first, third));
+        drop((first, third, fourth, fifth));
         let failed = acquire(root.path(), "b", |_, _| -> Result<(), _> {
             Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
         });
@@ -553,11 +567,16 @@ mod tests {
         }
         let existing = slots(&dir)?;
         let recorded = [0, 1].into();
-        let order = candidates(&dir, &existing, &recorded, None);
+        let order = candidates(&dir, &existing, &recorded, None, &BTreeSet::new());
         // Two others are filled, so there is room for new ones first.
         assert_eq!(order[..4], [4, 2, 3, 5]);
         assert_eq!(order[MAX - 2..], [0, 1]);
         assert_eq!(order.len(), MAX);
+        // Terminals may have this one's inputs open, so not even then. Without
+        // a record, it is like any other.
+        let order = candidates(&dir, &existing, &recorded, None, &[1, 2].into());
+        assert_eq!(order[..3], [4, 2, 3]);
+        assert_eq!(order[MAX - 2..], [99, 0]);
         Ok(())
     }
 
