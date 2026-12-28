@@ -10,7 +10,7 @@ use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;
 use crate::backend::platform_target::PlatformTarget;
 use crate::backend::{Backend, OptionSpec, VersionInfo};
-use crate::config::{Config, Settings};
+use crate::config::{Config, Settings, SettingsExt};
 use crate::install_context::InstallContext;
 use crate::lockfile::PlatformInfo;
 use crate::toolset::{ToolVersion, ToolVersionOptions};
@@ -145,6 +145,16 @@ impl NixBackend {
     }
 }
 
+/// The locked entry of `platform`, if it is from a pinned nixpkgs and not the hosted catalog.
+fn locked_from_nixpkgs<'a>(
+    platforms: &'a std::collections::BTreeMap<String, PlatformInfo>,
+    platform: &str,
+) -> Option<&'a PlatformInfo> {
+    platforms
+        .get(platform)
+        .filter(|info| (info.nix_record.as_deref()).is_some_and(|r| r.starts_with("nixpkgs-v1-")))
+}
+
 #[async_trait]
 impl Backend for NixBackend {
     fn option_spec(&self) -> Option<OptionSpec> {
@@ -243,12 +253,40 @@ impl Backend for NixBackend {
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
         let platform = target.to_key();
+        let own = locked_from_nixpkgs(&tv.lock_platforms, &platform);
+        if let Some(info) = own
+            && Settings::safe_mode()
+        {
+            // Safe mode does not evaluate nixpkgs, and an install checks the entry anyway.
+            return Ok(info.clone());
+        }
+        // The version stays on the nixpkgs revision it was locked from. A platform that is
+        // missing from the entry comes from the revision of the others.
+        let usable = |platform: &str, info: &PlatformInfo| {
+            catalog::check_entry(&self.tool_name(), platform, Some(info))
+        };
+        let pinned = match own.map(|info| usable(&platform, info)) {
+            Some(Err(error)) => {
+                warn_once!(
+                    "locking nix:{}@{} again, since mise cannot use its lockfile entry: {error:#}",
+                    self.tool_name(),
+                    tv.version
+                );
+                None
+            }
+            Some(Ok(())) => own,
+            None if tv.lock_platforms.contains_key(&platform) => None,
+            None => (tv.lock_platforms.keys())
+                .filter_map(|key| Some((key, locked_from_nixpkgs(&tv.lock_platforms, key)?)))
+                .find(|(key, info)| usable(key, info).is_ok())
+                .map(|(_, info)| info),
+        };
         // This runs for every platform, so don't also look for another package on each.
-        let output = self.fetch(&platform, &tv.version, None, false).await;
+        let output = self.fetch(&platform, &tv.version, pinned, false).await;
         #[cfg(nix_store)]
         if let Err(error) = &output
             && let Some(message) =
-                catalog::left_out(error, &self.tool_name(), &platform, &tv.version).await
+                catalog::left_out(error, &self.tool_name(), &platform, &tv.version, pinned).await
         {
             // Lock the platforms that have this version, instead of none.
             warn_once!("{message}");

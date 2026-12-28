@@ -259,13 +259,19 @@ fn resolution_key(ba: &crate::args::BackendArg, tv: &ToolVersion, platform: &Pla
     // Safe mode treats a global config's local artifact differently from a
     // project's, so the two never share a cached result.
     format!(
-        "{}\n{}\n{:?}\n{:?}\n{}\n{}",
+        "{}\n{}\n{:?}\n{:?}\n{}\n{}\n{:?}",
         ba.full(),
         tv.version,
         options,
         install_env,
         platform.to_key(),
         tv.request.is_global_config_tool(),
+        // Two lockfiles can have a `nix:` tool from different nixpkgs revisions.
+        tv.lock_platforms
+            .values()
+            .map(|info| (&info.nix_record, &info.checksum))
+            .filter(|(record, _)| record.is_some())
+            .collect_vec(),
     )
 }
 
@@ -301,6 +307,32 @@ async fn resolve(
 }
 
 pub(crate) type Tool = (crate::args::BackendArg, ToolVersion);
+
+/// Give a `nix:` tool the platforms `previous` has for its version, so that they are locked
+/// again from the nixpkgs revision they came from. A newer mise pins another revision, which
+/// has another build of the version or only another version. Writing the lockfile does not
+/// install that build, so the tool would be missing.
+pub fn use_locked_nixpkgs(
+    previous: &Lockfile,
+    ba: &crate::args::BackendArg,
+    tv: &mut ToolVersion,
+    options: &BTreeMap<String, String>,
+) {
+    if ba.backend_type() != BackendType::Nix {
+        return;
+    }
+    tv.lock_platforms = previous
+        .tools_for(&ba.short)
+        .into_iter()
+        .flatten()
+        .find(|entry| {
+            entry.version == tv.version
+                && entry.options == *options
+                && entry.backend.as_deref() == Some(ba.stored_full().as_str())
+        })
+        .map(|entry| entry.platforms.clone().into())
+        .unwrap_or_default();
+}
 
 /// A conservative check for a complete, unfiltered warm install. Compare the
 /// resolved inputs, not file timestamps: environment-dependent options and
@@ -1398,7 +1430,7 @@ pub async fn generate(
     let semaphore = Arc::new(Semaphore::new(crate::jobs::normalize(jobs)));
     let mut tasks = JoinSet::new();
     let mut resolved = Vec::new();
-    for (ordinal, (ba, tv, platform, options)) in targets.into_iter().enumerate() {
+    for (ordinal, (ba, mut tv, platform, options)) in targets.into_iter().enumerate() {
         let actual = installed
             .iter()
             .find(|actual| {
@@ -1489,12 +1521,12 @@ pub async fn generate(
             ));
             continue;
         }
+        use_locked_nixpkgs(previous, &ba, &mut tv, &options);
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await?;
             let tool = ba.clone();
             let resolved = actual.is_none();
-            let platform_key = platform.to_key();
             let mut resolution = if let Some((info, conda)) = actual {
                 (
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
@@ -1509,22 +1541,6 @@ pub async fn generate(
             } else {
                 resolve(ba, tv.clone(), platform).await?
             };
-            // The pinned nixpkgs can have another version on that platform by now. The old
-            // record names its own nixpkgs, so it still installs the version of the entry if
-            // mise can still use that nixpkgs. One from the hosted catalog needs the version
-            // to be there. Safe mode does not evaluate nixpkgs, so it learned nothing about the
-            // old record, and an install checks it anyway.
-            if resolution.7 == LockResolutionStatus::Unsupported
-                && let Some(old) = &previous_info
-                && (old.nix_record.as_deref()).is_some_and(|r| r.starts_with("nixpkgs-v1-"))
-                && (Settings::safe_mode()
-                    || (tv.backend()?)
-                        .locked_entry_error(&tv, &platform_key, Some(old))
-                        .is_none())
-            {
-                resolution.4 = Ok(old.clone());
-                resolution.7 = LockResolutionStatus::Optional;
-            }
             if let Ok(info) = &mut resolution.4 {
                 // They all download the tool's artifacts, so they run in its
                 // safe mode scope, as its install does: a project tool's
@@ -3039,6 +3055,39 @@ mod tests {
             resolution_key(&ba, &version(["a", "b"]), &Platform::current()),
             resolution_key(&ba, &version(["b", "a"]), &Platform::current()),
         );
+    }
+
+    #[test]
+    fn a_nix_tool_is_locked_again_from_the_nixpkgs_of_its_version() {
+        let none = BTreeMap::new();
+        let locked = |backend: &str, wanted: &str| {
+            let ba = BackendArg::new(backend.into(), Some(backend.into()));
+            let mut previous = Lockfile::default();
+            previous.set_platform_info(
+                backend,
+                "1.0",
+                Some(backend),
+                &none,
+                "linux-x64",
+                PlatformInfo {
+                    checksum: Some("sha256:old".into()),
+                    nix_record: Some("nixpkgs-v1-sha256:old".into()),
+                    ..Default::default()
+                },
+            );
+            let request =
+                ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument).unwrap();
+            let mut tv = ToolVersion::new(request, wanted.into());
+            let platform = Platform::current();
+            let before = resolution_key(&ba, &tv, &platform);
+            use_locked_nixpkgs(&previous, &ba, &mut tv, &none);
+            let shared = before == resolution_key(&ba, &tv, &platform);
+            (tv.lock_platforms.contains_key("linux-x64"), shared)
+        };
+        // Two lockfiles can have different builds of the version, so they share no result.
+        assert_eq!(locked("nix:sample", "1.0"), (true, false));
+        assert_eq!(locked("nix:sample", "2.0"), (false, true));
+        assert_eq!(locked("aqua:owner/sample", "1.0"), (false, true));
     }
 
     #[tokio::test]

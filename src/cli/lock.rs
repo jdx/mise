@@ -4667,7 +4667,7 @@ impl Lock {
         pr.set_length(total_tasks as u64);
 
         // Spawn tasks for each tool/platform variant combination
-        for (ba, tv, platform) in all_tasks {
+        for (ba, mut tv, platform) in all_tasks {
             let semaphore = semaphore.clone();
             let backend = crate::backend::get(&ba);
 
@@ -4677,6 +4677,9 @@ impl Lock {
             let options = backend
                 .as_ref()
                 .and_then(|backend| backend.lockfile_options(&tv.request, &target).ok());
+            if let Some(options) = &options {
+                lockfile::generate::use_locked_nixpkgs(lockfile, &ba, &mut tv, options);
+            }
             jset.spawn(async move {
                 let _permit = semaphore.acquire().await;
                 let request = tv.request.clone();

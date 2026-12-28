@@ -123,10 +123,16 @@ Teammates and CI then install the exact locked outputs with
 One `nixpkgs` revision can give a package a different version on each platform, such as
 `openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. `mise lock` then locks the platforms
 that have the version of the entry. It warns about the others and leaves them out, so the
-tool does not install there from this lockfile. A platform that was already locked at that
-version stays locked while mise can still use the `nixpkgs` revision it came from. A new
-entry gets the version of the platform that runs `mise lock`. Later runs keep it, also on
-the other platform.
+tool does not install there from this lockfile. A new entry gets the version of the
+platform that runs `mise lock`. Later runs keep it, also on the other platform.
+
+A tool from the pinned `nixpkgs` keeps its locked build while its version stays the same,
+also after a newer mise release pins another `nixpkgs` revision. So one lockfile can name
+several revisions, and mise downloads each one it needs. A platform that is missing from an
+entry is added from the revision of that entry. If your mise does not know a locked
+revision, `mise lock` says so and locks the tool from its own revision, or fails if that has
+another version. To take a newer build of the same version, remove the tool's entry from
+`mise.lock` and run `mise lock` and `mise install`.
 
 ### Prefer nix for registry tools {#prefer-nix}
 
