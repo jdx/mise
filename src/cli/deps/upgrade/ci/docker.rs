@@ -773,7 +773,7 @@ fn image_files(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<(PathBuf, Ki
 pub(super) fn used(root: &Path) -> Result<bool> {
     let files = image_files(root, &[])?;
     for (path, kind) in &files {
-        let text = std::fs::read_to_string(root.join(&path))?;
+        let text = std::fs::read_to_string(root.join(path))?;
         let mut references = kind.images(root, &files, path, &text)?.into_iter();
         if references.any(|image| image.reference.moves()) {
             return Ok(true);
@@ -787,7 +787,7 @@ pub(super) fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>>
     let mut names = BTreeSet::new();
     let files = image_files(root, &opts.exclude_path)?;
     for (path, kind) in &files {
-        let text = std::fs::read_to_string(root.join(&path))?;
+        let text = std::fs::read_to_string(root.join(path))?;
         let references = kind.images(root, &files, path, &text)?;
         names.extend(references.into_iter().map(|image| image.reference.name));
     }
@@ -808,7 +808,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let cutoff = cutoff(opts)?;
     let files = image_files(root, &opts.exclude_path)?;
     for (path, kind) in &files {
-        let text = std::fs::read_to_string(root.join(&path))?;
+        let text = std::fs::read_to_string(root.join(path))?;
         let mut next = text.clone();
         for image in kind.images(root, &files, path, &text)?.into_iter().rev() {
             let r = image.reference;
@@ -883,7 +883,7 @@ pub(super) async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 release: None,
             });
         }
-        plan.edit(root, &path, text, next);
+        plan.edit(root, path, text, next);
     }
     Ok(plan)
 }
