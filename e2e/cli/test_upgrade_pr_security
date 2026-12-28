@@ -314,6 +314,18 @@ $security --group python >../out 2>&1 || fail "the security run failed: $(cat ..
 assert_contains "cat ../out" "pull request #1 already moves demo to a version without the advisory"
 cd ../project || exit 1
 
+# Not when it conflicts with the base, though it does not with an older checkout.
+base=$(git rev-parse HEAD)
+sed 's/^version = "1.0.0"/version = "0.9.0"/' uv.lock >../older.lock
+mv ../older.lock uv.lock
+git commit -qam "move demo back"
+git push -q "$REMOTE" HEAD:main
+git checkout -q -B main "$base"
+$security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert_not_contains "cat ../out" "already moves demo"
+git push -q -f "$REMOTE" "$base:main"
+git push -q "$REMOTE" :mise/upgrade-python--security
+
 # The release in the regular pull request got an advisory of its own since, so that
 # no longer counts as the fix.
 touch "$API_LOG.later"

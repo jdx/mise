@@ -864,6 +864,9 @@ pub(super) async fn conflicting(
 /// Open pull requests of mise, to read files as they have them.
 pub(super) struct OpenPulls {
     git: GitRepo,
+    /// The commit the remote has for the branch they go to, which the checkout can
+    /// differ from.
+    base: String,
     pulls: Vec<PullTip>,
 }
 
@@ -878,6 +881,7 @@ struct PullTip {
 /// One of [`OpenPulls`].
 pub(super) struct OpenPull<'a> {
     git: &'a GitRepo,
+    base: &'a str,
     pull: &'a PullTip,
 }
 
@@ -892,13 +896,18 @@ impl OpenPulls {
         let (git, repo, base) = remote_repo(base, "--pr-security")?;
         git.check_push_urls(&*repo)?;
         let mut pulls = vec![];
-        for (number, branch) in repo.open_mise_pulls(&base).await? {
+        let open = repo.open_mise_pulls(&base).await?;
+        let base = match git.remote_tip(&*repo, &base)? {
+            Some(tip) => git.fetch_tip(&*repo, &base, &tip)?,
+            None => bail!("the remote has no branch {base}"),
+        };
+        for (number, branch) in open {
             if !wanted(&branch) {
                 continue;
             }
             if let Some(tip) = git.remote_tip(&*repo, &branch)? {
                 let commit = git.fetch_tip(&*repo, &branch, &tip)?;
-                let start = match git.git(&["merge-base", "HEAD", &commit]) {
+                let start = match git.git(&["merge-base", &base, &commit]) {
                     Ok(start) => Some(start),
                     // A shallow checkout can lack it, but not mise's commit.
                     Err(_) => git
@@ -913,12 +922,13 @@ impl OpenPulls {
                 });
             }
         }
-        Ok(Self { git, pulls })
+        Ok(Self { git, base, pulls })
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = OpenPull<'_>> {
-        let git = &self.git;
-        self.pulls.iter().map(move |pull| OpenPull { git, pull })
+        let (git, base) = (&self.git, self.base.as_str());
+        let pulls = self.pulls.iter();
+        pulls.map(move |pull| OpenPull { git, base, pull })
     }
 }
 
@@ -936,11 +946,11 @@ impl OpenPull<'_> {
         self.file_at(&self.pull.commit, path)
     }
 
-    /// The file at `path` in the checkout, as merging the pull request would leave it.
-    /// None when it conflicts with the checkout.
+    /// The file at `path` in the checkout, as merging the pull request would leave it on
+    /// the branch it goes to. None when it conflicts with that.
     pub(super) fn merged(&self, path: &Path) -> Option<String> {
         let start = self.file_at(self.pull.start.as_ref()?, path)?;
-        let ours = self.file_at("HEAD", path)?;
+        let ours = self.file_at(self.base, path)?;
         let theirs = self.file(path)?;
         if ours == start || ours == theirs {
             return Some(theirs);
