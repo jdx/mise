@@ -504,6 +504,7 @@ impl Manifests {
                     name: found.name.clone(),
                     from: specifier.to_string(),
                     to,
+                    to_name: None,
                     breaking: locked.is_none_or(|old| clauses::is_breaking(&old.text, target)),
                 });
                 edits.extend(raised.into_iter().map(|(c, v)| (c.span.clone(), v)));

@@ -527,6 +527,47 @@ mise not old enough to take yet: golang.org/x/net v0.48.0 (2026-12-24T17:02:11Z)
 
 `--age-exclude example.com/module` exempts a module.
 
+#### New major versions {#go-major-versions}
+
+A new major version of a Go module is another module, whose path ends in the
+version: `example.com/x/v2`, or `gopkg.in/x.v3`. An ordinary update never goes to
+one. `--bump` does, and changes `go.mod`, `go.sum` and the project's imports
+together:
+
+```sh
+mise deps upgrade go --bump --dry-run
+mise deps upgrade go --bump --package github.com/google/go-github/v60
+```
+
+```text
+go.mod: github.com/google/go-github/v60 v60.0.0 -> github.com/google/go-github/v80 v80.0.0
+```
+
+- `--bump` takes only new major versions, the newest one that is old
+  enough and needs nothing that is too young. Updates within a major version stay with `mise deps upgrade go`.
+- Each of them counts as breaking. mise changes the paths, not the code that uses
+  the module, so build and test the result. In pull requests,
+  the [`verify`](/dev-tools/update-groups.html#group-keys) key of a group can do that.
+- mise changes import declarations and `tool` lines, for the packages Go says are
+  from that module. That includes tests and files for other platforms or build
+  tags. Strings, comments and `//go:generate` lines stay as they are, and so do
+  `vendor/`, `testdata/`, files and directories whose name starts with `.` or `_`,
+  and other modules in the repository or its `go.work`. Run `go mod vendor`
+  yourself if you commit `vendor/`.
+- Files that `gofmt` had nothing to change in are formatted again.
+- A release without a `go.mod` keeps its path and is marked `+incompatible`.
+  `--bump` goes to a new major version of that kind as well. So does an ordinary
+  update, as `go get -u` does. Only in an update group with `bump = true` does
+  such a move always count as breaking, so that `breaking = "separate"` gives it a
+  pull request of its own.
+- Moving from v0 to v1 keeps the path, and is an ordinary update as it is to Go.
+
+A module stays where it is, with a warning that says why, when a person has to
+decide or change something else: a generated file imports it, a Go file that names
+it cannot be read, an importing file is a link, `go.mod` replaces it, the project
+already imports two of its major versions, or the new one no longer has a package
+the project imports.
+
 ### Ruby gems
 
 Run `mise deps upgrade bundler` to refresh `Gemfile.lock` without installing
@@ -639,6 +680,9 @@ the first one that is not zero.
   or those in a file loaded with `eval_gemfile`, and leaves them alone.
   A `Gemfile` is Ruby code, and Bundler runs it to find the releases, also with
   `--dry-run`.
+
+For Go, `--bump` moves to [new major versions](#go-major-versions) and changes the
+imports.
 
 Without `--bump`, `mise deps upgrade cargo --package serde` limits the lockfile
 refresh to that crate and required transitive changes.

@@ -56,7 +56,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools                                      |
 | `mise/upgrade-<manager>`      | Dependencies of `cargo`, `npm`, `bundler`, `poetry` and `uv`, including new major versions, when a manifest and lockfile exist in the project directory |
-| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, within their major version                                                                                       |
+| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)                                           |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                                                    |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                                                              |
 | `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                                                            |

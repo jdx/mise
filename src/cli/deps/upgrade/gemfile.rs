@@ -257,6 +257,7 @@ impl ProjectLock {
                 name: gem.name.clone(),
                 from,
                 to: to.collect_vec().join(", "),
+                to_name: None,
                 breaking: locked(&before, &gem.name)
                     .is_none_or(|old| clauses::is_breaking(&old.text, &target)),
             });

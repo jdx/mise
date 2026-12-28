@@ -753,6 +753,8 @@ mod tests {
             fixes: Default::default(),
             limits: Default::default(),
             selected: vec![],
+            within_major: false,
+            majors: None,
             cutoff: None,
             command: crate::deps::DepsCommand {
                 inline: false,
