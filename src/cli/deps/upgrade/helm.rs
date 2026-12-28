@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use async_trait::async_trait;
 use eyre::{OptionExt, Result, WrapErr, bail};
 use jiff::Timestamp;
+use mise_util::redactions::strip_credentials_in_value;
 use regex::Regex;
 use semver::{Comparator, Op, Version, VersionReq};
 use serde::{Deserialize, Serialize};
@@ -93,8 +94,11 @@ impl Dependency {
     fn source(&self) -> Option<Source> {
         let repository = self.repository.trim_end_matches('/');
         if let Some(path) = repository.strip_prefix("oci://") {
-            let (host, path) = path.split_once('/')?;
-            return Some(Source::Oci(host.into(), format!("{path}/{}", self.name)));
+            // A chart can sit at the root of its registry.
+            return Some(match path.split_once('/') {
+                Some((host, path)) => Source::Oci(host.into(), format!("{path}/{}", self.name)),
+                None => Source::Oci(path.into(), self.name.clone()),
+            });
         }
         (repository.starts_with("https://") || repository.starts_with("http://"))
             .then(|| Source::Index(format!("{repository}/index.yaml")))
@@ -418,6 +422,10 @@ fn charts(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<Chart>> {
                 return Ok(None);
             }
             let lock = dir.join("Chart.lock");
+            // One that mise may not write would no longer fit the chart.
+            if !files.contains(&lock) && root.join(&lock).symlink_metadata().is_ok() {
+                bail!("its Chart.lock is excluded, ignored by Git or a symbolic link");
+            }
             let lock = files.contains(&lock).then(|| Listed::read(root, lock));
             Ok(Some(Chart {
                 manifest,
@@ -630,7 +638,10 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             if !listings.contains_key(&source) {
                 let listing = Listing::read(&source)
                     .await
-                    .wrap_err_with(|| format!("listing releases in {}", dep.repository))
+                    .wrap_err_with(|| {
+                        let repository = strip_credentials_in_value(&dep.repository);
+                        format!("listing releases in {repository}")
+                    })
                     .inspect_err(keep);
                 listings.insert(source.clone(), listing.ok());
             }
@@ -849,6 +860,10 @@ generated: "2026-12-27T17:33:13.464545313-06:00"
         assert_eq!(
             source("oci://ghcr.io/org/charts"),
             Some(Source::Oci("ghcr.io".into(), "org/charts/app".into()))
+        );
+        assert_eq!(
+            source("oci://localhost:5000"),
+            Some(Source::Oci("localhost:5000".into(), "app".into()))
         );
         for local in ["", "file://../app", "@bitnami", "alias:bitnami"] {
             assert_eq!(source(local), None, "{local}");

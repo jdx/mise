@@ -112,6 +112,9 @@ reset
 assert "$upgrade --bump --dry-run --json --package db | jq -c '.[] | [.path, .from, .to, .breaking]'" '["app/Chart.yaml","5.0.0","6.0.0",true]'
 assert "$upgrade --bump --dry-run --json --exclude-package db | jq -r '.[].name'" "cache"
 assert "$upgrade --bump --dry-run --json --exclude-path app" "[]"
+# Without its lock a chart cannot move, since the lock would no longer fit.
+assert_contains "$upgrade --bump --exclude-path app/Chart.lock 2>&1" "its Chart.lock is excluded"
+assert "cat app/Chart.yaml" "$(chart "^1.0.0" 5.0.0)"
 $upgrade --bump
 assert "cat app/Chart.yaml" "$(chart "^2.1.0" 6.0.0)"
 assert "cat app/Chart.lock" "$(lock "^2.1.0" 6.0.0 2.1.0 6.0.0)"
@@ -154,6 +157,10 @@ dependencies:
 YAML
 assert "$upgrade --bump --minimum-release-age 7d --package undated --package gone --package alias --dry-run --json | jq -c '.[] | [.name, .deferred]'" '["undated",true]
 ["gone",true]'
+# A login in the repository's address stays out of the output.
+sed -i.bak "s|$http/gone|http://me:hunter2@127.0.0.1:$HTTP_PORT/gone|" other/Chart.yaml
+assert_contains "$upgrade --bump --package gone 2>&1" "keeping gone 1.0.0: listing releases in http"
+assert_not_contains "$upgrade --bump --package gone 2>&1" "hunter2"
 rm -r other
 
 # mise's own group splits off a new major version.

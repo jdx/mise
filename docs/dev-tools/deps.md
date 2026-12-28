@@ -750,6 +750,7 @@ latter. It leaves these alone:
 - charts with the packages they depend on committed in `charts/`, and charts
   whose `Chart.lock` does not match `Chart.yaml`. mise prints a warning; run
   `helm dependency update` for these
+- charts whose `Chart.lock` is ignored by Git, excluded or a symbolic link
 - images in `values.yaml`, since which values are images is up to each chart
 
 With a release cutoff, mise uses the `created` date in the index of an HTTP

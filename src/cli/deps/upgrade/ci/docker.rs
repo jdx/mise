@@ -1152,7 +1152,10 @@ mod tests {
     fn compose_services_that_build_an_image() {
         let pulled = |input: &str| {
             let images = compose_images(input).unwrap();
-            images.iter().map(|i| i.text.to_string()).collect::<Vec<_>>()
+            images
+                .iter()
+                .map(|i| i.text.to_string())
+                .collect::<Vec<_>>()
         };
         for own in [
             // The built service names the image by an alias.
