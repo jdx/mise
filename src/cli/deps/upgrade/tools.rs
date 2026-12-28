@@ -1,6 +1,7 @@
 //! The project's own tools, for the planners that need a package manager to
 //! resolve a lockfile.
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
 
@@ -111,4 +112,32 @@ pub(super) fn run(cmd: &mut Command, what: &str) -> Result<Output> {
         });
     }
     Ok(output)
+}
+
+/// Whether there is anything at `path`. An error when that cannot be told, which is
+/// no reason to go on as if there were nothing.
+pub(super) fn is_there(path: &Path) -> Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(err) => Err(err).wrap_err_with(|| format!("looking for {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_cannot_be_looked_for_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        std::fs::write(&file, "").unwrap();
+        assert!(is_there(&file).unwrap());
+        assert!(!is_there(&file.join("b")).unwrap());
+        assert!(!is_there(&dir.path().join("b")).unwrap());
+        assert!(is_there(Path::new("a\0b")).is_err());
+    }
 }

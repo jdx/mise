@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, WrapErr, bail};
 use roxmltree::Node;
 
-use super::super::tools::Tools;
+use super::super::tools::{Tools, is_there};
 use super::super::xml;
 use super::pom;
 use super::repo::{Login, Place, Repo};
@@ -187,11 +187,11 @@ impl Settings {
         let config = [words(&args), self::args(&config(root)?)].concat();
         let user = match named(&config, ["-s", "--settings"]) {
             Some(path) => Some(root.join(path)),
-            None => Some(crate::dirs::HOME.join(".m2/settings.xml")).filter(|p| p.is_file()),
+            None => own()?,
         };
         let global = match named(&config, ["-gs", "--global-settings"]) {
             Some(path) => Some(root.join(path)),
-            None => installed(tools),
+            None => installed(tools)?,
         };
         let env = |name: &str| tools.var(name);
         let mut active = profiles(&config);
@@ -232,8 +232,7 @@ impl Settings {
 pub(super) fn local(tools: &Tools) -> Result<Vec<PathBuf>> {
     let home = &*crate::dirs::HOME;
     let mut found = vec![home.join(".m2/repository")];
-    let user = Some(home.join(".m2/settings.xml")).filter(|path| path.is_file());
-    for path in [user, installed(tools)].into_iter().flatten() {
+    for path in [own()?, installed(tools)?].into_iter().flatten() {
         let what = || format!("reading {}", path.display());
         let (text, _) = xml::decoded(std::fs::read(&path).wrap_err_with(what)?);
         let named = local_in(&text, home, &|name| tools.var(name));
@@ -260,8 +259,14 @@ fn local_in(text: &str, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Re
     Ok(found)
 }
 
+/// The settings of the user.
+fn own() -> Result<Option<PathBuf>> {
+    let path = crate::dirs::HOME.join(".m2/settings.xml");
+    Ok(is_there(&path)?.then_some(path))
+}
+
 /// The settings that came with the Maven the project would run.
-fn installed(tools: &Tools) -> Option<PathBuf> {
+fn installed(tools: &Tools) -> Result<Option<PathBuf>> {
     let program = tools.program("mvn");
     let program = program.and_then(|path| dunce::canonicalize(path).ok());
     let home = program.and_then(|path| Some(path.parent()?.parent()?.to_owned()));
@@ -271,7 +276,12 @@ fn installed(tools: &Tools) -> Option<PathBuf> {
     let files = homes.flat_map(|home| {
         ["conf/settings.xml", "libexec/conf/settings.xml"].map(|file| home.join(file))
     });
-    files.into_iter().find(|file| file.is_file())
+    for file in files {
+        if is_there(&file)? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
 }
 
 /// The text of the maven.config for the project at `root`. Maven looks for its

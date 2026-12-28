@@ -11,6 +11,7 @@ use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use roxmltree::Node;
 use url::Url;
 
+use super::super::tools::is_there;
 use super::super::xml;
 use crate::http::same_server;
 
@@ -424,9 +425,10 @@ fn user_files(env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<PathBuf>> {
 
 /// The settings for the projects in `dir`, which is absolute.
 pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Settings> {
-    let user = user_files(env)?;
+    let mut user = user_files(env)?;
     let mut merged = Merged::default();
-    if user.first().is_none_or(|file| !file.is_file()) {
+    if !is_there(&user[0])? {
+        user.remove(0);
         merged.sources.push((
             "nuget.org".into(),
             "nuget.org".into(),
@@ -434,7 +436,7 @@ pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<S
         ));
     }
     let mut files: Vec<_> = dir.ancestors().filter_map(file_in).collect();
-    files.extend(user.into_iter().filter(|file| file.is_file()));
+    files.extend(user);
     files.extend(machine_files()?);
     // One closer to the project changes what the ones before it say.
     for file in files.iter().rev() {
