@@ -80,15 +80,21 @@ fn is_built_in(name: &str) -> bool {
 }
 
 /// Says so when the project has its own provider with the name of one of
-/// mise's, which runs instead of it.
-pub(super) fn warn_unused(config: &Config, name: &str) -> Result<()> {
-    let root = dunce::canonicalize(std::env::current_dir()?)?;
-    if !definitions(config, &root, Some(name))?.is_empty() {
-        warn!(
+/// mise's, which runs instead of it. That one does not need the project's
+/// config, so config that cannot be read does not stop it.
+pub(super) async fn warn_unused(name: &str) {
+    let unused = async {
+        let root = dunce::canonicalize(std::env::current_dir()?)?;
+        let config = Config::get().await?;
+        eyre::Ok(!definitions(&config, &root, Some(name))?.is_empty())
+    };
+    match unused.await {
+        Ok(true) => warn!(
             "[deps.{name}.upgrade] is not used: {name} is one of mise's own providers now. Give yours another name to run it"
-        );
+        ),
+        Ok(false) => {}
+        Err(err) => debug!("looking for [deps.{name}.upgrade]: {err:#}"),
     }
-    Ok(())
 }
 
 /// Each of the project's providers by name, with its files and whether it plans
