@@ -177,6 +177,29 @@ fn reaches(path: &Path, user: &Path) -> bool {
     !of_project(path) || !of_project(user) || user.starts_with(dir)
 }
 
+/// The catalog `name` that the script at `user` has, out of `paths`, or None when mise
+/// cannot tell.
+fn nearest<'a>(paths: impl Iterator<Item = &'a Path>, name: &str, user: &Path) -> Option<&'a Path> {
+    let file = format!("{name}.versions.toml");
+    let mut near = vec![];
+    for path in paths.filter(|path| path.ends_with(&file)) {
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let build = match dir.ends_with("gradle") {
+            true => dir.parent().unwrap_or(dir),
+            false => dir,
+        };
+        if user.starts_with(build) {
+            near.push((build.components().count(), path));
+        }
+    }
+    let most = near.iter().map(|(depth, _)| *depth).max();
+    let mut near = near.into_iter().filter(|(depth, _)| Some(*depth) == most);
+    match (near.next(), near.next()) {
+        (Some((_, path)), None) => Some(path),
+        _ => None,
+    }
+}
+
 impl Project {
     fn read(root: &Path, exclude: &[PathBuf]) -> Result<Self> {
         let paths = super::ci::included(root, &[])?;
@@ -233,7 +256,8 @@ impl Project {
             } else {
                 let script = Script::read(path, &text);
                 found = script.found;
-                catalog_uses.extend(script.catalog);
+                let uses = script.catalog.into_iter();
+                catalog_uses.extend(uses.map(|(name, used)| (path.clone(), name, used)));
                 let uses = script.named.into_iter();
                 named.extend(uses.map(|named| (path.clone(), named)));
                 loose.extend(script.parts.into_iter().map(|name| (path.clone(), name)));
@@ -271,10 +295,16 @@ impl Project {
         }
         // A version of a catalog that a script puts in something else stays.
         let mut held = BTreeSet::new();
-        for (name, accessor) in catalog_uses {
-            let versions = shared_versions.iter();
-            for (path, shared) in versions.filter(|(_, v)| v.accessor == accessor) {
-                match &name {
+        for (user, name, used) in catalog_uses {
+            let known = shared_versions.iter();
+            let known = known.filter(|(_, v)| v.accessor == used.version);
+            let known = known.collect_vec();
+            let paths = known.iter().map(|(path, _)| path.as_path());
+            let nearest = nearest(paths, &used.catalog, &user);
+            // When it can be one of several, all of them stay.
+            let known = known.into_iter();
+            for (path, shared) in known.filter(|(path, _)| nearest.is_none_or(|n| n == path)) {
+                match name.as_ref().filter(|_| nearest.is_some()) {
                     Some(name) => pins.push(Pin {
                         path: path.clone(),
                         span: shared.span.clone(),
@@ -693,6 +723,37 @@ log = { module = "a:log", version.ref = "my-log" }"#;
         assert_eq!(pins(&used("${libs.versions.other.get()}")), [log]);
         let plugin = "plugins { id(\"b\") version libs.versions.my.log.get() }";
         assert_eq!(pins(plugin), ["gradle/libs.versions.toml a:log,b 1.0"]);
+        let applied = "plugins {\nid(\"b\") version libs.versions.my.log.get() apply false\n}";
+        assert_eq!(pins(applied), ["gradle/libs.versions.toml a:log,b 1.0"]);
+        let joined = "plugins {\nid(\"b\") version libs.versions.my.log.get() + \"-jre\"\n}";
+        assert_eq!(pins(joined), [""; 0]);
+    }
+
+    #[test]
+    fn a_script_has_the_catalogs_of_its_build() {
+        let catalog = "[versions]\nlog = \"1.0\"\n[libraries]\nlog = { module = \"a:log\", version.ref = \"log\" }";
+        let script = "dependencies { api(\"a:y:${libs.versions.log.get()}\") }";
+        let project = read(&[
+            ("gradle/libs.versions.toml", catalog),
+            ("gradle/test.versions.toml", catalog),
+            ("other/gradle/libs.versions.toml", catalog),
+            ("other/app/build.gradle.kts", script),
+        ]);
+        assert_eq!(
+            pins(&project),
+            [
+                "gradle/libs.versions.toml a:log 1.0",
+                "gradle/test.versions.toml a:log 1.0",
+                "other/gradle/libs.versions.toml a:log,a:y 1.0",
+            ]
+        );
+        // One with a name that is set elsewhere can be any.
+        let project = read(&[
+            ("gradle/a.versions.toml", catalog),
+            ("gradle/b.versions.toml", catalog),
+            ("build.gradle.kts", script),
+        ]);
+        assert_eq!(pins(&project), [""; 0]);
     }
 
     #[cfg(unix)]

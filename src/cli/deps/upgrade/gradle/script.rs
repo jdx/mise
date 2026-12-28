@@ -354,23 +354,33 @@ pub(super) struct Script {
     /// The other scripts it takes something from, empty when that is worked out.
     pub applied: Vec<String>,
     /// The versions of a catalog in it, with what has them. None is for something else.
-    pub catalog: Vec<(Option<Name>, String)>,
+    pub catalog: Vec<(Option<Name>, Accessor)>,
 }
 
-/// The names of the versions of a catalog in `text`, such as `log` in
-/// `libs.versions.log.get()`.
-fn accessors(text: &str) -> Vec<String> {
+/// How a script names a version of a catalog: `libs.versions.log.get()` is `log` of the
+/// catalog `libs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Accessor {
+    pub catalog: String,
+    pub version: String,
+}
+
+/// The versions of catalogs in `text`.
+fn accessors(text: &str) -> Vec<Accessor> {
     static ACCESSOR: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b\w+\.versions\.([\w.]+)").unwrap());
+        LazyLock::new(|| Regex::new(r"\b(\w+)\.versions\.([\w.]+)").unwrap());
     let found = ACCESSOR.captures_iter(text).map(|caps| {
-        let name = caps[1].trim_end_matches('.');
-        name.strip_suffix(".get").unwrap_or(name).to_string()
+        let name = caps[2].trim_end_matches('.');
+        Accessor {
+            catalog: caps[1].to_string(),
+            version: name.strip_suffix(".get").unwrap_or(name).to_string(),
+        }
     });
     found.collect()
 }
 
 /// The same when it is all of `text`.
-fn accessor(text: &str) -> Option<String> {
+fn accessor(text: &str) -> Option<Accessor> {
     let text = text.strip_suffix("()").unwrap_or(text);
     let plain = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
     let found = accessors(text).pop();
@@ -685,14 +695,19 @@ impl Script {
             let version = line.next();
             let name = Name::plugin(&format!("{prefix}{id}"));
             // libs.versions.name.get()
-            let words = [version].into_iter().flatten().chain(line.clone());
-            let words = words.map_while(|token| match token {
-                Token::Word(word) => Some(word.as_str()),
+            let rest = [version].into_iter().flatten().chain(line.clone());
+            let words = rest.clone().map_while(|token| match token {
+                Token::Word(word) if word != "apply" => Some(word.as_str()),
                 _ => None,
             });
-            let words = words.collect::<Vec<_>>().join(".");
-            if let (Some(name), Some(accessor)) = (&name, accessor(&words)) {
-                self.catalog.push((Some(name.clone()), accessor));
+            let words = words.collect::<Vec<_>>();
+            if let Some(accessor) = accessor(&words.join(".")) {
+                let next = rest.clone().nth(words.len());
+                let ends = |t: &Token| matches!(t, Token::Word(_) | Token::Mark(';' | '}'));
+                match name.filter(|_| next.is_none_or(ends)) {
+                    Some(name) => self.catalog.push((Some(name), accessor)),
+                    None => self.count_rest(tokens, at),
+                }
                 return;
             }
             match line.next() {
