@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::advisories::ActionAdvisories;
 use super::ci::actions;
+use super::go_majors::MajorPlan;
 use super::limits::Limits;
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, custom, discover,
@@ -996,6 +997,9 @@ async fn plan_security(
         });
     }
     lock.security = Some(security.taken.clone());
+    if provider == "go" && req.bump {
+        return plan_go_security(req, lock, names, security).await;
+    }
     let mut refresh = lock.clone();
     let specs = match provider {
         "cargo" => {
@@ -1006,9 +1010,6 @@ async fn plan_security(
         _ => names.clone(),
     };
     refresh.select(specs)?;
-    // As in the group's regular update, a new major version is a breaking update of
-    // its own. Go modules have no requirement to raise otherwise.
-    refresh.within_major = provider == "go" && req.bump;
     let mut plan = ProviderPlan {
         packages: names.iter().map(|name| refreshed(provider, name)).collect(),
         upgrades: Upgrades {
@@ -1017,7 +1018,7 @@ async fn plan_security(
         },
         security: Some(security),
     };
-    if req.bump && provider != "go" {
+    if req.bump {
         if !matches!(provider, "cargo" | "npm") {
             bail!("bump needs the cargo, npm or go provider, not {provider}");
         }
@@ -1035,6 +1036,35 @@ async fn plan_security(
             .await?;
         }
     }
+    Ok(plan)
+}
+
+/// Moves the modules `names` to the releases that fix their advisories. As in the
+/// group's regular update, one in a new major version is a breaking update.
+async fn plan_go_security(
+    req: &Request,
+    lock: ProjectLock,
+    names: Vec<String>,
+    security: Security,
+) -> Result<ProviderPlan> {
+    let (env, remove) = planning_env().await?;
+    let majors = lock.plan_majors(&names, &env, &remove)?;
+    let mut plan = ProviderPlan {
+        security: Some(security),
+        ..Default::default()
+    };
+    let moves = |name: &String| majors.majors.iter().any(|major| major.old == *name);
+    let names = names.into_iter().filter(|name| !moves(name)).collect_vec();
+    // A pull request of its own for a new major version has nothing else in it.
+    if req.breaking != Some(true) && !names.is_empty() {
+        let mut refresh = lock.clone();
+        refresh.within_major = true;
+        refresh.select(names.clone())?;
+        plan.packages
+            .extend(names.iter().map(|name| refreshed("go", name)));
+        plan.upgrades.locks.push(refresh);
+    }
+    plan.add_go_majors(lock, majors);
     Ok(plan)
 }
 
@@ -1182,7 +1212,7 @@ async fn plan_bump(
 /// others within theirs. As for cargo, `*` in the selection is every module but
 /// the `held` ones, which move in pull requests of their own.
 async fn plan_go_bump(
-    mut lock: ProjectLock,
+    lock: ProjectLock,
     only: Option<Vec<String>>,
     req: &Request,
 ) -> Result<ProviderPlan> {
@@ -1232,8 +1262,18 @@ async fn plan_go_bump(
             }
         }
     }
-    if !changes.is_empty() {
-        plan.packages
+    plan.add_go_majors(lock, majors);
+    Ok(plan)
+}
+
+impl ProviderPlan {
+    /// Adds the new major versions of Go modules that `lock` moves to.
+    fn add_go_majors(&mut self, mut lock: ProjectLock, majors: MajorPlan) {
+        let changes = majors.changes();
+        if changes.is_empty() {
+            return;
+        }
+        self.packages
             .extend(changes.into_iter().map(|change| Package {
                 path: Some(change.path.to_string_lossy().into_owned()),
                 name: change.name,
@@ -1243,9 +1283,8 @@ async fn plan_go_bump(
                 ..whole("go")
             }));
         lock.selected.clear();
-        plan.upgrades.planned.push(Planned::majors(lock, majors));
+        self.upgrades.planned.push(Planned::majors(lock, majors));
     }
-    Ok(plan)
 }
 
 /// A lockfile or provider updated as a whole.
