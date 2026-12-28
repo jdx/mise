@@ -204,21 +204,12 @@ bootstrap: follow-up
 The commit still counts as applied. Once the user manager runs, apply it again
 with `sudo mise bootstrap pull run --force`.
 
-To check the units, log in as the account and run the status commands in its
-copy of the configuration:
+To check the units, log in as the account and ask systemd:
 
 ```sh
-cd ~/.local/state/mise/bootstrap-user/config
-export MISE_CEILING_PATHS=~/.local/state/mise/bootstrap-user
-export MISE_GLOBAL_CONFIG_FILE=/nonexistent
-mise trust
-mise bootstrap linux systemd-units status
-mise bootstrap services status
+systemctl --user list-units --all 'dev.mise.*'
+journalctl --user -u dev.mise.sync
 ```
-
-The two variables leave out the account's own configuration, as a pull run does.
-If you installed with `--env`, set the same environments too, such as
-`export MISE_ENV=production`.
 
 ## Keep mise up to date {#self-update}
 
