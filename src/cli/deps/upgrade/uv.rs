@@ -924,14 +924,13 @@ sibling = { path = "../sibling" }
         let dir = tempfile::tempdir().unwrap();
         let member = dir.path().join("api");
         std::fs::create_dir_all(&member).unwrap();
-        std::fs::write(
-            member.join("pyproject.toml"),
-            "[project]\nname = 'api'\ndependencies = ['internal<2']\n\
-             [tool.uv.sources]\ninternal = { index = 'corp' }\n\
-             [[tool.uv.index]]\nname = 'corp'\nurl = 'https://corp.example/simple'\n\
-             [[tool.uv.index]]\nname = 'unused'\nurl = 'https://unused.example/simple'\n",
-        )
-        .unwrap();
+        let write = |indexes: &str| {
+            let text = format!(
+                "[project]\nname = 'api'\ndependencies = ['internal<2']\n\
+                 [tool.uv.sources]\ninternal = {{ index = 'corp' }}\n{indexes}"
+            );
+            std::fs::write(member.join("pyproject.toml"), text).unwrap();
+        };
         let copy = |index: &str| {
             let manifest = format!(
                 "[project]\nname = 'demo'\n[tool.uv]\nindex = [{index}]\n\
@@ -944,14 +943,18 @@ sibling = { path = "../sibling" }
             Ok::<_, eyre::Report>(copy["tool"]["uv"]["index"].as_array().unwrap().clone())
         };
         let own = "{ name = 'main', url = 'https://main.example/simple' }";
-        let indexes = copy(own).unwrap();
-        let names: Vec<_> = indexes
-            .iter()
-            .map(|i| i["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, ["main", "corp"]);
-        assert_eq!(indexes[1]["explicit"].as_bool(), Some(true));
-        assert!(indexes[0].get("explicit").is_none());
+        for written in [
+            "[[tool.uv.index]]\nname = 'corp'\nurl = 'https://corp.example/simple'\n\
+             [[tool.uv.index]]\nname = 'unused'\nurl = 'https://unused.example/simple'\n",
+            "[tool.uv]\nindex = [{ name = 'corp', url = 'https://corp.example/simple' }]\n",
+        ] {
+            write(written);
+            let indexes = copy(own).unwrap();
+            let names = indexes.iter().map(|index| index["name"].as_str().unwrap());
+            assert_eq!(names.collect::<Vec<_>>(), ["main", "corp"], "{written}");
+            assert_eq!(indexes[1]["explicit"].as_bool(), Some(true));
+            assert!(indexes[0].get("explicit").is_none());
+        }
         let same = "{ name = 'corp', url = 'https://corp.example/simple' }";
         assert_eq!(copy(same).unwrap().len(), 1);
         let other = "{ name = 'corp', url = 'https://other.example/simple' }";
