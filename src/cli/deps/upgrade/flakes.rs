@@ -92,6 +92,10 @@ fn selected(
     if let Some(name) = only.iter().find(|name| !inputs.contains(*name)) {
         bail!("{LOCK} has no input named {name} to update");
     }
+    // Also when the lock has none, since flake.nix can have a first one now.
+    if only.is_empty() && exclude.is_empty() {
+        return Ok(Some(vec![]));
+    }
     let takes =
         |name: &&String| (only.is_empty() || only.contains(name)) && !exclude.contains(name);
     let names: Vec<_> = inputs.iter().filter(takes).cloned().collect();
@@ -289,6 +293,9 @@ mod tests {
         assert_eq!(select(&[], &["utils"])?, Some(names(&["nixpkgs"])));
         assert_eq!(select(&["utils"], &["utils"])?, None);
         assert!(select(&["other"], &[]).is_err());
+        let none = BTreeSet::new();
+        assert_eq!(selected(&none, &[], &[])?, Some(vec![]));
+        assert_eq!(selected(&none, &[], &names(&["utils"]))?, None);
         Ok(())
     }
 
