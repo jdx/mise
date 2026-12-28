@@ -252,21 +252,33 @@ impl Found {
     }
 }
 
-/// Whether the project of `lock` has a lockfile of another tool too, which would no
-/// longer match requirements that are raised for this one. Says so.
-pub(super) fn has_other_lock(lock: &ProjectLock) -> bool {
+/// Whether the project of `lock`, or a member of it that requires one of `names`,
+/// has a lockfile of another tool too, which would no longer match requirements
+/// that are raised for this one. Says so.
+pub(super) fn has_other_lock(
+    lock: &ProjectLock,
+    manifests: &Manifests,
+    names: &BTreeSet<&str>,
+) -> bool {
     let other = match lock.provider {
         "uv" => "poetry.lock",
         _ => "uv.lock",
     };
-    let has_other = lock.lockfile.with_file_name(other).exists();
-    if has_other {
+    let found = manifests.found.iter();
+    let found = found.filter(|found| names.contains(found.name.as_str()));
+    let mut paths = found.map(|found| &found.path).chain([&lock.lockfile]);
+    let path = paths.find_map(|path| {
+        let path = path.with_file_name(other);
+        path.exists().then_some(path)
+    });
+    if let Some(path) = &path {
         warn!(
-            "not raising requirements for {}: {other} would no longer match pyproject.toml",
-            lock.provider
+            "not raising requirements for {}: {} would no longer match pyproject.toml",
+            lock.provider,
+            crate::file::display_path(path)
         );
     }
-    has_other
+    path.is_some()
 }
 
 /// The requirements of a project, as its manifests have them.
