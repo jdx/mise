@@ -59,9 +59,7 @@ SH
 chmod +x bin/go
 echo before >go.mod
 echo original >go.sum
-echo untouched >Gemfile.lock
-assert_fail_contains "mise deps upgrade --minimum-release-age 7d" "go get cannot enforce"
-assert "cat Gemfile.lock" "untouched"
+assert "mise deps upgrade go --package example.org/one --minimum-release-age 2026-01-01T00:00:00Z --dry-run" "go get example.org/one@upgrade (release cutoff 2026-01-01T00:00:00Z)"
 assert_contains "mise deps upgrade go --dry-run" "go get -u -t ./..."
 assert_fail "mise deps upgrade go --package=-exec"
 assert_fail "mise deps upgrade go --package example.com/name@none"
@@ -110,5 +108,35 @@ assert_fail_contains "MOVES=example.org/one mise deps upgrade go --exclude-packa
 assert_empty "cmp go.before go.mod"
 MOVES=example.org/two mise deps upgrade go --exclude-package example.org/one
 assert_contains "cat go.mod" "example.org/two v1.1.0"
+# With GOTOOLCHAIN=path, Go uses a newer release that is installed. One that
+# go.mod then asks for has to be old enough too.
+cat >bin/go <<'SH'
+#!/bin/sh
+for arg; do case "$arg" in -modfile=*) mod=${arg#-modfile=} ;; esac; done
+one='"Path":"example.org/one"'
+case "$*" in
+"env GOVERSION GOTOOLCHAIN") printf '%s\npath\n' "${RUNS:-go1.25.3}" ;;
+"mod edit -json"*) echo "{\"Go\":\"$(sed -n 's/^go //p' "$4")\",\"Require\":[{$one}]}" ;;
+"list "*" golang.org/toolchain@v0.0.1-go1.26.0.linux-amd64") echo "{\"Time\":\"$GO_DATE\"}" ;;
+"list "*" -u "*) echo "{$one,\"Version\":\"v1.0.0\",\"Update\":{\"Version\":\"v1.1.0\",\"Time\":\"2020-01-01T00:00:00Z\"}}" ;;
+"list "*" -versions "*) echo "{$one,\"Versions\":[\"v1.0.0\",\"v1.1.0\"]}" ;;
+"list "*) echo "{$one,\"Version\":\"v1.0.0\"}" ;;
+"mod graph "*) echo "example.org/one@v1.1.0 go@1.26" ;;
+"get "*) sed -i.bak 's/^go .*/go 1.26/' "$mod" ;;
+esac
+SH
+printf 'module example.com/app\n\ngo 1.24\n\nrequire example.org/one v1.0.0\n' >go.mod
+cp go.mod go.before
+aged="mise deps upgrade go --minimum-release-age 2026-01-01T00:00:00Z 2>&1"
+assert_contains "GO_DATE=2026-02-10T00:00:00Z $aged" "holding back example.org/one: Go 1.26.0 is from 2026-02-10T00:00:00Z"
+assert_empty "cmp go.before go.mod"
+assert_contains "GO_DATE=0001-01-01T00:00:00Z $aged" "the release date of Go 1.26.0 is unknown"
+assert_empty "cmp go.before go.mod"
+# That this computer runs a newer one does not make it any older.
+assert_contains "RUNS=go1.27.1 GO_DATE=2026-02-10T00:00:00Z $aged" "holding back example.org/one: Go 1.26.0 is from 2026-02-10T00:00:00Z"
+assert_contains "RUNS=go1.27.1 GO_DATE=0001-01-01T00:00:00Z $aged" "the release date of Go 1.26.0 is unknown"
+assert_empty "cmp go.before go.mod"
+GO_DATE=2025-12-01T00:00:00Z mise deps upgrade go --minimum-release-age 2026-01-01T00:00:00Z
+assert_contains "cat go.mod" "go 1.26"
 printf 'GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.0.0)\n    rake (13.0.0)\n    rails (7.0.0)\n      rack\n\nDEPENDENCIES\n  rails\n' >Gemfile.lock
 assert "mise deps upgrade bundler --dry-run --exclude-package 'rac?'" "bundle lock --update rails rake --conservative"

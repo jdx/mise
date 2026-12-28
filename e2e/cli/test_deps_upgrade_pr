@@ -505,6 +505,61 @@ rm gomod/bin/fails
 assert_contains "mise --cd gomod deps upgrade go --minimum-release-age 0s --pr 2>&1" "https://github.example/acme/app/pull/"
 assert "$asked" "example.com/open@1.0.0"
 
+# A new major version of a Go module has another path, so the pull request also
+# has the files that import it. The real Go finds them.
+mkdir gomajor
+printf '[tools]\ngo = "1.25.5"\n' >gomajor/mise.toml
+mise trust -q gomajor
+cd gomajor || exit 1
+mise install go
+source "$ROOT/e2e/fixtures/go/proxy.sh"
+release example.com/lib v1.0.0 2020-01-01T00:00:00Z
+release example.com/lib/v2 v2.0.0 2020-01-01T00:00:00Z
+printf 'package app\n\nimport _ "example.com/lib"\n' >app.go
+go_mod example.com/lib v1.0.0 >go.mod
+mise x -- go mod tidy
+git add .
+git commit -qm "add go library"
+git push -q "$REMOTE" HEAD:main
+assert_contains "mise deps upgrade go --bump --pr --pr-branch mise/go-major 2>&1" "https://github.example/acme/app/pull/"
+assert "git -C $REMOTE diff --name-only main mise/go-major" "gomajor/app.go
+gomajor/go.mod
+gomajor/go.sum"
+assert_contains "git -C $REMOTE show mise/go-major:gomajor/app.go" '"example.com/lib/v2"'
+assert_contains "grep '\"POST\"' $API_LOG | grep go-major" "example.com/lib/v2"
+assert_empty "git status --porcelain"
+# In a group, the pull request for the other updates stays within their major
+# versions, also where one of them needs a new one of another module. That keeps
+# its path here, as it has no go.mod.
+for version in v1.0.0 v2.0.0+incompatible; do
+  printf '' | NO_GO_MOD=1 "$HOME/mkproxy" "$PROXY" example.com/plain $version 2020-01-01T00:00:00Z
+done
+release example.com/user v1.0.0 2020-01-01T00:00:00Z 'require example.com/plain v1.0.0'
+release example.com/user v1.1.0 2020-01-01T00:00:00Z 'require example.com/plain v1.0.0'
+release example.com/user v1.2.0 2020-01-01T00:00:00Z 'require example.com/plain v2.0.0+incompatible'
+printf 'package app\n\nimport (\n\t_ "example.com/plain"\n\t_ "example.com/user"\n)\n' >app.go
+go_mod example.com/plain v1.0.0 example.com/user v1.0.0 >go.mod
+mise x -- go mod tidy
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.go]
+go = ["*"]
+bump = true
+breaking = "separate"
+TOML
+mise trust -q
+git add .
+git commit -qm "add go group"
+git push -q "$REMOTE" HEAD:main
+assert_contains "mise upgrade --pr --group go 2>&1" "example.com/plain v2.0.0+incompatible is a new major version"
+branches="git -C $REMOTE branch --format='%(refname:short)' --list 'mise/upgrade-go*'"
+assert "$branches | wc -l | tr -d ' '" "2"
+assert_contains "git -C $REMOTE show mise/upgrade-go:gomajor/go.mod" "example.com/user v1.1.0"
+assert_contains "git -C $REMOTE show mise/upgrade-go:gomajor/go.mod" "example.com/plain v1.0.0"
+assert_contains "git -C $REMOTE show \$($branches | grep -e --):gomajor/go.mod" "example.com/plain v2.0.0+incompatible"
+unset GOPROXY GOSUMDB GOFLAGS GOTOOLCHAIN
+cd ..
+
 # A submodule's new commit goes into the pull request as a gitlink, whether or
 # not the submodule is checked out. A verification task sees the new commit in
 # one that is, and the checkout is left as it was.

@@ -1507,7 +1507,7 @@ impl Lock {
 
         let config_bumps = self.compute_config_bumps(&setup, &inputs);
         let argument_versions = self.argument_versions(&config).await?;
-        let run = LockRun {
+        let mut run = LockRun {
             setup,
             settings,
             toolset: ts,
@@ -1558,6 +1558,24 @@ impl Lock {
         } else {
             None
         };
+        // The lockfiles are for the bumped config, so if another command changed it meanwhile,
+        // neither may be written. Atomic runs hold these locks already. Like them, this takes all
+        // of its locks at once and in order: a run that waits for one while it holds another
+        // could wait for a run that does the opposite.
+        let bump_locks = if !self.dry_run && !run.setup.atomic && !run.config_bumps.is_empty() {
+            let lockfiles =
+                PublicationTargets::capture(prepared_targets.iter().map(|t| &t.lockfile_path))?;
+            let locks = crate::toolset::outdated_info::lock_for_all_bumps(
+                &run.config_bumps,
+                lockfiles.lock_paths(),
+            )
+            .await?;
+            lockfiles.verify()?;
+            run.inputs.generation_targets = lockfiles;
+            locks
+        } else {
+            vec![]
+        };
         for target in prepared_targets {
             self.lock_target(&run, &mut outcome, target).await?;
         }
@@ -1568,7 +1586,8 @@ impl Lock {
         {
             self.report_no_lock_targets(&run, &outcome)?;
         }
-        let deferred_config_bumps = self.plan_config_bumps(&run)?;
+        let deferred_config_bumps = self.plan_config_bumps(&run).await?;
+        drop(bump_locks);
 
         let LockOutcome {
             resolution_errors,
@@ -2638,7 +2657,7 @@ impl Lock {
 
     /// Apply (or preview) the planned config bumps.
     /// Returns the bumps that atomic runs apply later with their lockfile writes.
-    fn plan_config_bumps(
+    async fn plan_config_bumps(
         &self,
         run: &LockRun<'_>,
     ) -> Result<Vec<crate::toolset::outdated_info::ConfigBump>> {
@@ -2660,7 +2679,7 @@ impl Lock {
             } else if run.setup.atomic {
                 deferred_config_bumps = bumps.clone();
             } else {
-                crate::toolset::outdated_info::apply_config_bumps(run.setup.config, bumps)?;
+                crate::toolset::outdated_info::write_config_bumps(bumps).await?;
             }
         }
         Ok(deferred_config_bumps)
@@ -2781,7 +2800,10 @@ impl Lock {
         let mut migration = lockfile::MigrationCleanup::default();
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
         publish_or_restore(rollbacks, |rollback| {
-            crate::toolset::outdated_info::apply_config_bumps(config, deferred_config_bumps)?;
+            crate::toolset::outdated_info::apply_config_bumps_already_locked(
+                config,
+                deferred_config_bumps,
+            )?;
             for prepared in prepared_writes.into_iter().flatten() {
                 graph_cleanups.push(prepared.publish_deferred()?);
             }
@@ -4647,8 +4669,12 @@ impl Lock {
                             tool.ba.short, task.name
                         ))
                     })?;
-                if self.bump || resolve_options.before_date.is_some() {
+                if self.bump {
                     resolve_options.use_locked_version = false;
+                }
+                // A release-age cutoff, which applies by default, limits only
+                // the choice of a new version. It does not unlock an entry.
+                if self.bump || resolve_options.before_date.is_some() {
                     resolve_options.latest_versions = true;
                 }
                 let tv = resolve_for_lock(config, &request, &mut resolve_options)

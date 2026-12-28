@@ -40,10 +40,10 @@ make it unreadable by older clients such as npm 6.
 ## Flags
 - **`--minimum-release-age <MINIMUM_RELEASE_AGE>`** — Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
-  Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
+  Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
 - **`--bump`** — Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-  Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges.
+  Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 - **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
 - **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker, kubernetes, helm or terraform (repeatable)
 - **`--exclude-package <NAME>`** — Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
@@ -52,7 +52,7 @@ make it unreadable by older clients such as npm 6.
 - **`--allowed-version <NAME=RANGE>`** — Take only releases of a Cargo or npm package within a range, as in 'typescript=&lt;7' (repeatable)
 
   NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well as updates within the requirement. Cargo needs 1.97 or newer.
-- **`--age-exclude <NAME>`** — Exempt a crate, npm package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+- **`--age-exclude <NAME>`** — Exempt a crate, npm package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
 - **`--json`** — Print proposed changes with --dry-run for a planner or --bump
 - **`-n --dry-run`** — Preview changes from planners and print other commands without running them
 - **`--pr`** — Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea

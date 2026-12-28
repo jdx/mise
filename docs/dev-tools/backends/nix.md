@@ -166,6 +166,40 @@ platform. An explicit backend prefix, a `[tool_alias]`, a
 still takes precedence over `nix.prefer`. If you request a version that nixpkgs
 does not provide, select another backend explicitly.
 
+### HTTPS certificates on macOS {#macos-certificates}
+
+Programs from nixpkgs that use its OpenSSL or GnuTLS, such as Git, curl, Python,
+Node.js, and Cargo, look for a certificate file that a Mac without Nix doesn't
+have. While a `nix:` tool or a flake shell is active, mise therefore sets
+`NIX_SSL_CERT_FILE` to `/private/etc/ssl/cert.pem`, the file you may know as
+`/etc/ssl/cert.pem`. It comes with macOS, and Apple's own `curl`, `git`,
+`openssl`, and `python3` trust it too. Only programs from nixpkgs, and Nix
+itself, read the variable.
+
+mise leaves the variable alone if you set `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`,
+or `SSL_CERT_DIR` yourself, in your shell or in `[env]`, and if
+`/etc/ssl/certs/ca-certificates.crt` or the certificates of Nix's default
+profile exist. A script that sets only `SSL_CERT_FILE` for a program from nixpkgs
+must set `NIX_SSL_CERT_FILE` too, since that one wins.
+
+These programs don't read the keychain. To use your company's own certificate
+authority, make a file with it and the public ones, and name it in `[env]`:
+
+```sh
+mkdir -p ~/.config
+ca=$(security find-certificate -c "Example Corp CA" -p /Library/Keychains/System.keychain) &&
+  { cat /etc/ssl/cert.pem; echo "$ca"; } >~/.config/company-ca.pem
+```
+
+```toml
+[env]
+NIX_SSL_CERT_FILE = "{{ env.HOME }}/.config/company-ca.pem"
+```
+
+Set `NIX_SSL_CERT_FILE = false` there to turn this off.
+
+`mise nix run` doesn't read `[env]`, so set the variable in your shell for it.
+
 ### Packages that do not work {#unsupported-packages}
 
 <span id="tools-that-do-not-work"></span>
@@ -505,6 +539,11 @@ Key behavior differences to keep in mind:
   command a fresh writable copy of the evaluated flake source whose changes are
   discarded on exit. Use `mise exec --flake` for everyday interactive work in
   your checkout.
+- Programs that nixpkgs makes with `buildFHSEnv` start a Bubblewrap sandbox of
+  their own, which does not work inside the one of `mise nix dev`. Run them with
+  `mise exec --flake` or `mise nix run`. Where the system restricts unprivileged
+  user namespaces, as Ubuntu 24.04 and later do by default, such a program may
+  be refused there too, because it brings its own Bubblewrap.
 - `mise nix eval` caches its evaluation result and reuses it until an input
   changes (evaluations that import generated files or fetch extra sources run
   again each time).
@@ -673,6 +712,12 @@ the same 7-day grace period, removing up to 32 objects per store per run.
 `--dry-run` counts reclaimable objects without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 
+A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
+removed as usual, and a warning names it and says [what to do](#repair). The same happens to
+a package that only a newer mise can check. If mise can't tell what is still needed, for example
+because it can't read a file of a damaged package or a record of the store, it removes nothing
+and stops with an error.
+
 ### Repair damaged objects and receipts {#repair}
 
 Tool installs hard-link files that relocation left unchanged directly from
@@ -687,6 +732,9 @@ mise nix store repair /nix/store/...
 Stop other mise commands first. `repair` sets the damaged object aside and
 lists every installed tool that shared its files so you can reinstall each one
 with `mise install --force <tool>@<version>`.
+
+If another package in the store still needs the damaged one, reinstall the tools that use it
+right after the repair. Until then, `mise nix store gc` stops with `missing store object`.
 
 Similarly, when a cached signed flake receipt fails verification, mise leaves
 the receipt untouched and refuses to fall back silently. Clear it explicitly

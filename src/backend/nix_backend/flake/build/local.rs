@@ -1,5 +1,5 @@
 use super::super::asked;
-use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild};
+use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild, from_scratch};
 use super::super::inputs;
 use super::super::runtime::Lease;
 use super::go;
@@ -7,8 +7,8 @@ use super::{Local, output};
 use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
-    BuildDirs, BuildError, FetchedSources, LocalPackage, PlanOptions, ResolvedInstallable,
-    SandboxCheck, check_sandbox,
+    BuildDirs, BuildError, FetchedSources, LocalPackage, MissingOfflineInput, PlanOptions,
+    ResolvedInstallable, SandboxCheck, check_sandbox,
 };
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -47,9 +47,12 @@ impl Earlier {
     /// Use this one if `err`, from making it again, is [Unavailable].
     fn instead(self, logical: &str, err: eyre::Report) -> Result<(output::Prefix, PathBuf)> {
         if !err.is::<Unavailable>() {
+            let hint = match inputs::is_wrong(&err) {
+                true => String::new(),
+                false => from_scratch(&self.pin, &err),
+            };
             return Err(err.wrap_err(format!(
-                "could not relocate {logical} again. To build it from scratch, delete {}. The earlier output is {}",
-                self.pin.display(),
+                "could not relocate {logical} again{hint}. The earlier output is {}",
                 self.selected.display()
             )));
         }
@@ -509,10 +512,12 @@ impl Attempts {
         // jdix goes on after some failed checks: an object from the cache with
         // another hash than the pinned one is built instead, and then it is an
         // input of that build that is missing.
-        let (result, failed) = jdix_core::checks::watch(attempt);
+        let (result, reports) = jdix_core::checks::watch_all(attempt);
         if let Err(err) = &result {
-            // It also says so about what is only missing.
-            let failed = failed.filter(|failed| !is_about(err, failed));
+            // Reports of what is only missing don't count, and don't hide it either.
+            let failed = reports
+                .first_failed()
+                .map(|report| report.text().to_owned());
             let harmless = missing(err) || is_full(err);
             let refused = failed.or_else(|| (!harmless).then(|| format!("{err:#}")));
             let mut first = self.refused.borrow_mut();
@@ -528,14 +533,6 @@ impl Attempts {
             Some(refused) => err.wrap_err(refused),
         })
     }
-}
-
-/// Whether `failed`, from [jdix_core::checks], is the I/O error that `err` is
-/// about.
-fn is_about(err: &eyre::Report, failed: &str) -> bool {
-    err.chain()
-        .filter_map(|cause| cause.downcast_ref::<io::Error>())
-        .any(|cause| failed.ends_with(&format!(": {cause}")))
 }
 
 /// The system refused to write. No check has these errors.
@@ -561,9 +558,9 @@ fn is_missing(err: &eyre::Report, store: &Path) -> bool {
             found.is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         })
     };
-    // What jdix says of a file that the receipt or the store doesn't have. These
-    // errors have no kind of their own, and others can be about a wrong file.
-    let is_miss = |source: &io::Error| source.to_string().starts_with("missing offline input ");
+    // The receipt or the store doesn't have a file. Other errors here can be about a
+    // wrong one.
+    let is_miss = |source: &io::Error| MissingOfflineInput::of(source).is_some();
     err.chain()
         .any(|cause| match cause.downcast_ref::<BuildError>() {
             // The directory of an output that was built here. One that lacks
@@ -583,7 +580,9 @@ fn is_missing(err: &eyre::Report, store: &Path) -> bool {
 mod tests {
     use super::*;
 
-    const MISS: &str = "missing offline input a.narinfo";
+    fn miss() -> io::Error {
+        MissingOfflineInput::new("a.narinfo").into()
+    }
 
     fn fetch(source: impl Into<io::Error>) -> BuildError {
         BuildError::Fetch {
@@ -606,14 +605,13 @@ mod tests {
             );
             attempts.finish(failed).unwrap_err().is::<Unavailable>()
         };
-        let original = |name: &str, said: &str| {
+        let original = |name: &str, source: io::Error| {
             let path = format!("/nix/store/{name}");
-            let source = io::Error::other(said);
             BuildError::from(Store { path, source })
         };
         for err in [
-            original("gone", MISS),
-            fetch(io::Error::other(MISS)),
+            original("gone", miss()),
+            fetch(miss()),
             io::Error::from(io::ErrorKind::NotFound).into(),
             io::Error::from(io::ErrorKind::StorageFull).into(),
             io::Error::from(io::ErrorKind::QuotaExceeded).into(),
@@ -621,9 +619,11 @@ mod tests {
             assert!(unavailable(err));
         }
         for err in [
-            original("there", MISS),
-            original("dangling", MISS),
-            original("gone", "hash mismatch"),
+            original("there", miss()),
+            original("dangling", miss()),
+            original("gone", io::Error::other("hash mismatch")),
+            // Only the text is the same.
+            fetch(io::Error::other(miss().to_string())),
             fetch(io::Error::other("hash mismatch")),
             fetch(io::ErrorKind::InvalidData),
             io::Error::from(io::ErrorKind::InvalidData).into(),
@@ -643,21 +643,23 @@ mod tests {
 
     #[test]
     fn a_failed_check_in_any_attempt_counts() {
-        let missing = |failed_checks: &[&str]| {
-            for failed in failed_checks {
-                jdix_core::checks::refused(failed);
+        use jdix_core::checks::{missing as gone, refused};
+        let missing = |reports: &[fn(&str)]| {
+            for report in reports {
+                report("/nix/store/a: entity not found");
             }
             Err::<(), _>(fetch(io::ErrorKind::NotFound).into())
         };
-        let entry = format!("/nix/store/a: {}", io::Error::from(io::ErrorKind::NotFound));
-        let entry = entry.as_str();
-        let wrong = "/nix/store/b: hash mismatch";
+        let gone: fn(&str) = |what| gone(what);
+        // Something damaged can lack a file, too.
+        let wrong: fn(&str) = |what| refused(what);
         for (attempts, allowed) in [
-            (&[&[][..], &[entry]][..], true),
-            (&[&[entry], &[]], true),
+            (&[&[][..], &[gone]][..], true),
+            (&[&[gone], &[]], true),
             (&[&[], &[wrong]], false),
             (&[&[wrong], &[]], false),
-            (&[&[wrong, entry]], false),
+            (&[&[wrong, gone]], false),
+            (&[&[gone, wrong]], false),
         ] {
             let all = Attempts::default();
             let mut last = Ok(());
@@ -666,13 +668,51 @@ mod tests {
             }
             let err = all.finish(last).unwrap_err();
             assert_eq!(err.is::<Unavailable>(), allowed);
-            assert_eq!(format!("{err:#}").contains(wrong), !allowed);
+            assert_eq!(format!("{err:#}").contains("/nix/store/a"), !allowed);
         }
         // An error that nothing knows is one, too.
         let all = Attempts::default();
         assert!(all.run(|| missing(&[]), |_| false).is_err());
         let last = all.run(|| missing(&[]), |_| true);
         assert!(!all.finish(last).unwrap_err().is::<Unavailable>());
+    }
+
+    #[test]
+    fn only_a_wrong_build_is_to_be_deleted() -> Result<()> {
+        use crate::backend::nix_backend::flake::runtime::Lease;
+        let store = tempfile::tempdir()?;
+        let lease = std::sync::Arc::new(Lease::acquire(store.path())?);
+        let os = |errno: nix::errno::Errno| io::Error::from_raw_os_error(errno as i32);
+        let full = BuildError::Io(os(nix::errno::Errno::ENOSPC));
+        for (err, hint) in [
+            (BuildError::Invalid("hash".into()).into(), true),
+            (
+                BuildError::from(os(nix::errno::Errno::ENOTDIR)).into(),
+                true,
+            ),
+            (
+                BuildError::from(os(nix::errno::Errno::EACCES)).into(),
+                false,
+            ),
+            (BuildError::from(os(nix::errno::Errno::EIO)).into(), false),
+            (eyre::Report::from(full).wrap_err("syncing"), false),
+        ] {
+            let dir = output::Prefix::new(store.path(), &lease)?;
+            let earlier = Earlier {
+                selected: dir.path.join("r/output"),
+                dir,
+                digest: [0; 32],
+                current: false,
+                pin: "/pins/key".into(),
+            };
+            let output = earlier.selected.display().to_string();
+            let err: eyre::Report = err;
+            let err = earlier.instead("output", err).err().unwrap().to_string();
+            assert!(err.ends_with(&format!(". The earlier output is {output}")));
+            let says = err.contains("delete /pins/key and run this again with network access");
+            assert_eq!(says, hint, "{err}");
+        }
+        Ok(())
     }
 
     #[test]

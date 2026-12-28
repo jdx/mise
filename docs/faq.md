@@ -286,7 +286,8 @@ systems except macOS, and only to the rustls release binaries.
 The npm backend always trusts the same bundled roots in addition to the system
 store. Package managers and plugins that mise runs read their own certificate
 settings, for example `NODE_EXTRA_CA_CERTS` for node or `REQUESTS_CA_BUNDLE`
-for Python's requests.
+for Python's requests. For programs from nixpkgs on macOS, see
+[HTTPS certificates on macOS](/dev-tools/backends/nix.html#macos-certificates).
 
 ## Coming from asdf {#migration}
 

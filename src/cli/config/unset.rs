@@ -92,6 +92,7 @@ impl ConfigUnset {
                 display_path(&file)
             );
         }
+        let _lock = crate::config::config_file::lock_for_edit(&file)?;
         let Some(raw) = crate::file::read_config_to_string_if_exists(&file)? else {
             bail!("config file not found: {}", display_path(&file));
         };

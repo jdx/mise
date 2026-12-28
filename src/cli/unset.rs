@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use eyre::Result;
 
 use crate::cli::set::get_mise_toml;
-use crate::config::config_file::ConfigFile;
+use crate::config::config_file::{self, ConfigFile};
 use crate::config::{ConfigPathOptions, resolve_target_config_path};
 
 /// Remove environment variables from mise.toml
@@ -62,6 +62,7 @@ impl Unset {
             ..Default::default()
         })?;
 
+        let _lock = config_file::lock_for_edit(&filename)?;
         let mut config = get_mise_toml(&filename).await?;
 
         for name in self.keys.iter() {

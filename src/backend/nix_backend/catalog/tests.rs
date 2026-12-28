@@ -309,5 +309,6 @@ fn an_unevaluated_entry_has_nothing_left_to_download() {
             ..entry.clone()
         };
         assert_eq!(unevaluated(&weak), None);
+        assert_eq!(unevaluated(&PlatformInfo { url: None, ..weak }), None);
     }
 }

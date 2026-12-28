@@ -5,6 +5,7 @@ use crate::system::BootstrapMerge;
 use eyre::eyre;
 use indexmap::IndexMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::config::config_file::config_root;
 use crate::config::config_file::{
@@ -69,9 +70,9 @@ impl MiseToml {
     pub fn from_file(path: &Path) -> eyre::Result<Self> {
         let body = file::read_config_to_string(path)?;
         let mut rf = Self::from_str(&body, path)?;
-        // Only disk-backed configs record loaded_hash; synthetic configs created via
+        // Only disk-backed configs keep their text; synthetic configs created via
         // from_str (such as daemon provider_tool_config) do not match bytes on disk.
-        rf.loaded_hash = crate::install_layout::snapshots::bytes_hash_of(body.as_bytes());
+        rf.loaded_text = Some(Arc::new(body));
         Ok(rf)
     }
 

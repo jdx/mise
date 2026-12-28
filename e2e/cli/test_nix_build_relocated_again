@@ -36,7 +36,12 @@ cat >flake.nix <<'NIX'
         # The sandbox takes its /bin/sh from here.
         stdenv = derivation (sh "echo > $out" // { name = "mise-e2e-stdenv"; shell = busybox; });
       in
-      derivation (sh "echo $out > $out" // { name = "mise-e2e-relocated-again"; inherit stdenv; });
+      derivation (sh "echo $out > $out" // {
+        name = "mise-e2e-relocated-again";
+        inherit stdenv;
+        # Neither this one nor stdenv needs the other.
+        one = derivation (sh "echo one > $out" // { name = "mise-e2e-one"; });
+      });
   };
 }
 NIX
@@ -66,8 +71,39 @@ mv "$originals"/* ../away
 assert_contains "mise nix build 2>&1 >/dev/null" "could not relocate"
 assert "mise nix build" "$again"
 mv ../away/* "$originals"
+
+# Not if another original was changed, whichever is checked first.
+original() {
+  find "$originals" -type f -name "*-mise-e2e-$1"
+}
+for names in "stdenv one" "one stdenv"; do
+  read -r gone changed <<<"$names"
+  gone=$(dirname "$(original "$gone")")
+  changed=$(original "$changed")
+  mv "$gone" ../away
+  cp -p "$changed" ../unchanged
+  chmod u+w "$changed"
+  echo changed >"$changed"
+  assert_fail_contains "mise nix build" "could not relocate"
+  mv -f ../unchanged "$changed"
+  mv ../away/* "$originals"
+done
 last=$(mise nix build)
 [[ $last != "$again" ]] || fail "the output of another version was reused"
+assert "mise nix build" "$last"
+
+# A finished build that lost its receipt or everything is an error, which says
+# what to delete. That works.
+work=$(echo "$MISE_NIX_ROOT"/runtime/local/*/*)
+pin=$MISE_DATA_DIR/nix-local-pins/$(basename "$(dirname "$work")")
+says="cannot use the finished local build in $work. To build it from scratch, delete $pin and run this again with network access"
+mv "$work/receipt" ../receipt
+assert_fail_contains "mise nix build" "$says"
+mv ../receipt "$work/receipt"
+mv "$work" ../work
+assert_fail_contains "mise nix build" "$says"
+rm "$pin"
+last=$(MISE_OFFLINE=0 mise nix build)
 assert "mise nix build" "$last"
 # Not if it was changed.
 older
