@@ -2093,13 +2093,28 @@ async fn without_carried(
     };
     let mut rest = vec![];
     for package in &found.taken {
-        let has = |security: bool| {
-            pulls.iter().find(|pull| {
-                is_security_branch(&group, pull.branch()) == security
-                    && found.is_fixed_in(package, |path| pull.file(path))
-            })
-        };
-        match has(false).filter(|_| has(true).is_none()) {
+        // The first regular pull request with the fix, unless one for advisories
+        // has it.
+        let mut carrier = None;
+        for pull in pulls.iter() {
+            let is_security = is_security_branch(&group, pull.branch());
+            if !is_security && carrier.is_some() {
+                continue;
+            }
+            match found.is_fixed_in(package, |path| pull.file(path)).await {
+                Ok(true) if is_security => {
+                    carrier = None;
+                    break;
+                }
+                Ok(true) => carrier = Some(pull),
+                Ok(false) => {}
+                Err(err) => warn!(
+                    "could not look up whether pull request #{} fixes the advisory for {package}: {err:#}",
+                    pull.number()
+                ),
+            }
+        }
+        match carrier {
             Some(pull) => info!(
                 "pull request #{} already moves {package} to a version without the advisory",
                 pull.number()

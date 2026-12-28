@@ -1536,7 +1536,7 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
-    advisories.extend(fixed_action_advisories(&changes).await);
+    advisories.extend(fixed_action_advisories(&root, &changes).await);
     let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
     // A planned change names its file relative to the project.
     let project = canonical(&std::env::current_dir()?);
@@ -2701,7 +2701,10 @@ async fn fixed_package_advisories(
 }
 
 /// The advisories for GitHub Actions that the update fixes.
-async fn fixed_action_advisories(changes: &[deps_upgrade::PlannedChange]) -> Vec<FixedAdvisory> {
+async fn fixed_action_advisories(
+    root: &Path,
+    changes: &[deps_upgrade::PlannedChange],
+) -> Vec<FixedAdvisory> {
     let actions = changes
         .iter()
         .filter(|change| change.planner == Some("github-actions"))
@@ -2709,8 +2712,16 @@ async fn fixed_action_advisories(changes: &[deps_upgrade::PlannedChange]) -> Vec
             let (from, to) = change.shown();
             (change.name.as_str(), from, to)
         })
-        .unique();
-    match deps_upgrade::advisories::fixed_actions(actions).await {
+        .unique()
+        .collect_vec();
+    if actions.is_empty() {
+        return vec![];
+    }
+    let fixed = async {
+        let used = deps_upgrade::action_references(root)?;
+        deps_upgrade::advisories::fixed_actions(actions, &used).await
+    };
+    match fixed.await {
         Ok(found) => found
             .into_iter()
             .map(|found| FixedAdvisory {

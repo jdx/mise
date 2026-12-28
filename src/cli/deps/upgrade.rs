@@ -6,6 +6,7 @@ mod ci;
 mod custom;
 mod exempt;
 mod flakes;
+pub(in crate::cli) use ci::actions::references as action_references;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod helm;

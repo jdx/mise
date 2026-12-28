@@ -323,17 +323,17 @@ impl Gems<'_> {
         let after = all_packages(self.copy, after)?;
         let mut taken = false;
         for (gem, version) in after.difference(&before) {
-            if self.lock.is_fix(gem, version) {
-                taken |= gem == name;
-                continue;
-            }
-            // Nothing says how old one from elsewhere is, and rubygems.org is not
-            // told its name.
+            // Nothing says how old one from elsewhere is, or whether it has the fix,
+            // and rubygems.org is not told its name.
             let is_public = public
                 .iter()
                 .any(|(n, v, source)| (n, v) == (gem, version) && *source == Source::RubyGems);
             if !is_public {
                 return Ok(false);
+            }
+            if self.lock.is_fix(gem, version) {
+                taken |= gem == name;
+                continue;
             }
             let version = version.split('-').next().unwrap_or_default();
             match self.published(gem, version).await {

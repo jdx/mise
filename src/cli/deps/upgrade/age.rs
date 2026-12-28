@@ -780,8 +780,12 @@ mod tests {
                 "[[package]]\nname='a'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
             )
         };
-        assert!(lock.is_fixed_in("a", &entry("1.2.1")));
-        assert!(!lock.is_fixed_in("a", &(entry("1.2.0") + &entry("1.2.1"))));
-        assert!(!lock.is_fixed_in("a", "not a lockfile"));
+        let others = |contents: &str| lock.others_in("a", contents);
+        assert_eq!(others(&entry("1.2.1")), Some(Default::default()));
+        assert_eq!(others(&(entry("1.2.0") + &entry("1.2.1"))), None);
+        assert_eq!(others("not a lockfile"), None);
+        // OSV is asked about one that is neither.
+        let asked = BTreeSet::from(["1.2.2".to_string()]);
+        assert_eq!(others(&(entry("1.2.1") + &entry("1.2.2"))), Some(asked));
     }
 }

@@ -9,6 +9,7 @@ use indexmap::IndexMap;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
+use super::advisories::ActionAdvisories;
 use super::ci::actions;
 use super::limits::Limits;
 use super::{
@@ -109,7 +110,7 @@ pub(in crate::cli) struct Security {
     /// The release that fixes each, if one does. All of the provider's, also
     /// those the group does not take.
     pub vulnerable: BTreeMap<String, Option<String>>,
-    /// The ones the group could take, whatever holds them back.
+    /// The ones with a fix that the group could take, whatever holds that back.
     pub ours: BTreeSet<String>,
     /// The ones the update is for.
     pub taken: BTreeSet<String>,
@@ -130,26 +131,34 @@ enum Affected {
 }
 
 impl Security {
-    /// Whether none of the versions of `name` with an advisory are in the files as
-    /// `read` has them, given their absolute paths. One it does not have counts as
-    /// unchanged.
-    pub(in crate::cli) fn is_fixed_in(
+    /// Whether the files as `read` has them, given their absolute paths, have
+    /// `name` only at versions without an advisory or that fix one. One it does not
+    /// have counts as unchanged.
+    pub(in crate::cli) async fn is_fixed_in(
         &self,
         name: &str,
         read: impl Fn(&Path) -> Option<String>,
-    ) -> bool {
-        match &self.found {
+    ) -> Result<bool> {
+        Ok(match &self.found {
             Affected::Nowhere => false,
-            Affected::Lock(lock) => {
-                read(lock.listing()).is_some_and(|text| lock.is_fixed_in(name, &text))
-            }
+            Affected::Actions(_, paths) if paths.is_empty() => false,
+            Affected::Lock(lock) => match read(lock.listing()) {
+                Some(text) => lock.is_fixed_in(name, &text).await?,
+                None => false,
+            },
             Affected::Actions(vulnerable, paths) => {
-                let is_fixed = |path: &PathBuf| {
-                    read(path).is_some_and(|text| actions::is_fixed_in(name, vulnerable, &text))
+                let Some(known) = ActionAdvisories::read().await? else {
+                    return Ok(false);
                 };
-                !paths.is_empty() && paths.iter().all(is_fixed)
+                let is_affected = |version: &str| known.is_affected(name, version);
+                let is_fixed = |path: &PathBuf| {
+                    read(path).is_some_and(|text| {
+                        actions::is_fixed_in(name, vulnerable, is_affected, &text)
+                    })
+                };
+                paths.iter().all(is_fixed)
             }
-        }
+        })
     }
 }
 
@@ -932,8 +941,8 @@ async fn vulnerable_actions(req: &Request, only: Option<&[String]>) -> Result<Se
         if only.is_some_and(|only| !only.contains(name)) {
             continue;
         }
-        found.ours.insert(name.clone());
         if action.fix.is_some() {
+            found.ours.insert(name.clone());
             found.taken.insert(name.clone());
         }
     }
@@ -962,8 +971,8 @@ async fn plan_security(
         if only.as_ref().is_some_and(|only| !only.contains(&name)) {
             continue;
         }
-        security.ours.insert(name.clone());
         if has_fix {
+            security.ours.insert(name.clone());
             security.taken.insert(name);
         }
     }
@@ -1250,16 +1259,14 @@ fn merge_files(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_action_is_not_fixed_when_no_workflow_was_looked_at() {
-        let security = |paths: &[&str]| Security {
-            found: Affected::Actions(vec![], paths.iter().map(PathBuf::from).collect()),
+    #[tokio::test]
+    async fn an_action_is_not_fixed_when_no_workflow_was_looked_at() {
+        let security = Security {
+            found: Affected::Actions(vec![], Default::default()),
             ..Default::default()
         };
         let read = |_: &Path| Some(String::new());
-        assert!(!security(&[]).is_fixed_in("a/b", read));
-        assert!(security(&["ci.yml"]).is_fixed_in("a/b", read));
-        assert!(!security(&["ci.yml"]).is_fixed_in("a/b", |_| None));
+        assert!(!security.is_fixed_in("a/b", read).await.unwrap());
     }
 
     #[test]

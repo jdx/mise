@@ -729,13 +729,19 @@ impl Advisory {
     }
 
     /// Whether it affects every version from `first`, or the very first one there
-    /// is, to `last`.
+    /// is, to `last`. Not when a range has a version that cannot be ordered, which
+    /// may leave some out.
     fn covers(&self, package: &OsvPackage, first: Option<&Release>, last: &Release) -> bool {
         let is_affected = |version: &Release| {
             let mut ranges = self.vuln.ranges(package);
             ranges.any(|r| r.standing(&package.ecosystem, version) != Standing::Unaffected)
         };
         let events = || self.vuln.ranges(package).flat_map(|r| &r.events);
+        let is_known = |event: &OsvEvent| {
+            let versions = [&event.introduced, &event.fixed, &event.last_affected];
+            let mut versions = versions.into_iter().flatten();
+            versions.all(|at| Release::parse(&package.ecosystem, at).is_some())
+        };
         let has_start = match first {
             Some(first) => is_affected(first),
             None => events().any(|e| matches!(e.introduced.as_deref(), Some("0" | "0.0.0"))),
@@ -753,7 +759,7 @@ impl Advisory {
                     None => !is_inside(&end) || end == *last,
                 })
         };
-        has_start && is_affected(last) && events().all(goes_on)
+        events().all(is_known) && has_start && is_affected(last) && events().all(goes_on)
     }
 
     /// Whether it affects any version of `package` from `first` to `last`.
@@ -1192,6 +1198,7 @@ mod tests {
             json!([{"introduced": "0"}, {"last_affected": "1.0.2"}])
         ));
         assert!(!is_kept(json!([{"introduced": "x"}])));
+        assert!(!is_kept(json!([{"introduced": "0"}, {"fixed": "???"}])));
     }
 
     #[test]

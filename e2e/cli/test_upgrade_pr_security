@@ -28,8 +28,17 @@ GIT_ROOT = sys.argv[2]
 PULLS = []
 API = "/api/v3/repos/acme/app/pulls"
 ISSUES = "/api/v3/repos/acme/app/issues/"
-# The release of each package that fixes what its version 1.0.0 has.
-FIXED = {"rack": "1.0.1", "sinatra": "1.1.0", "held": "1.0.1", "demo": "1.0.1", "capped": "2.0.1"}
+# The release of each package that fixes what its version 1.0.0 has, if one does.
+FIXED = {
+    "rack": "1.0.1",
+    "sinatra": "1.1.0",
+    "held": "1.0.1",
+    "demo": "1.0.1",
+    "capped": "2.0.1",
+    "odd": None,
+}
+# What another advisory for demo, which comes later, affects.
+LATER = {"1.0.0", "1.0.1"}
 
 
 def show(pull):
@@ -103,9 +112,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.git()
         if path.startswith("/osv/v1/vulns/"):
             name = path.rsplit("/", 1)[1].removeprefix("GHSA-")
-            ecosystem = {"demo": "PyPI", "capped": "crates.io"}.get(name, "RubyGems")
-            ranges = [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": FIXED[name]}]}]
-            affected = {"package": {"ecosystem": ecosystem, "name": name}, "ranges": ranges}
+            package = name.removesuffix("-later")
+            ecosystem = {"demo": "PyPI", "capped": "crates.io"}.get(package, "RubyGems")
+            fixed = "1.0.2" if package != name else FIXED[name]
+            events = [{"introduced": "0"}, *([{"fixed": fixed}] if fixed else [])]
+            ranges = [{"type": "ECOSYSTEM", "events": events}]
+            affected = {"package": {"ecosystem": ecosystem, "name": package}, "ranges": ranges}
             return self.send(200, {"id": f"GHSA-{name}", "summary": "It is bad", "affected": [affected]})
         if path.startswith(ISSUES):
             return self.send(200, [])
@@ -131,8 +143,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if os.path.exists(LOG + ".down"):
                 return self.send(404, {})
-            names = [q["package"]["name"] if q["version"] == "1.0.0" else "" for q in body["queries"]]
-            found = [{"vulns": [{"id": f"GHSA-{name}"}]} if name in FIXED else {} for name in names]
+            found = []
+            for query in body["queries"]:
+                name, version = query["package"]["name"], query["version"]
+                ids = [f"GHSA-{name}"] if name in FIXED and version == "1.0.0" else []
+                if name == "demo" and version in LATER and os.path.exists(LOG + ".later"):
+                    ids.append("GHSA-demo-later")
+                found.append({"vulns": [{"id": id} for id in ids]} if ids else {})
             return self.send(200, {"results": found})
         body = self.record()
         if self.path.startswith(ISSUES):
@@ -171,7 +188,7 @@ cat >bin/uv <<'SH'
 #!/bin/sh
 [ "$*" != "workspace dir" ] || exec pwd
 echo "$*" >>"$CALLS"
-sed 's/1\.0\.0/1.0.1/' uv.lock >uv.new && mv uv.new uv.lock
+sed "s/1\.0\.0/${UV_TAKES:-1.0.1}/" uv.lock >uv.new && mv uv.new uv.lock
 SH
 chmod +x bin/*
 export CALLS="$PWD/calls"
@@ -197,7 +214,7 @@ uv = ["*"]
 tools = ["*"]
 TOML
 gems() {
-  printf 'GEM\n  remote: https://rubygems.org/\n  specs:\n    held (1.0.0)\n    plain (%s)\n    rack (%s)\n    sinatra (%s)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n' "$1" "$2" "$3" >Gemfile.lock
+  printf 'GEM\n  remote: https://rubygems.org/\n  specs:\n    held (1.0.0)\n    odd (1.0.0)\n    plain (%s)\n    rack (%s)\n    sinatra (%s)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n' "$1" "$2" "$3" >Gemfile.lock
 }
 echo 'source "https://rubygems.org"' >Gemfile
 gems 1.0.0 1.0.0 1.0.0
@@ -227,6 +244,7 @@ assert_contains "cat ../out" "held (bundler) has an advisory that 1.0.1 fixes, b
 assert "branches" "mise/upgrade-gems--security
 mise/upgrade-python"
 assert "locked mise/upgrade-gems--security Gemfile.lock '^    '" "    held (1.0.0)
+    odd (1.0.0)
     plain (1.0.0)
     rack (1.0.1)
     sinatra (1.1.0)"
@@ -260,7 +278,7 @@ assert_not_contains "cat $API_LOG" '"state": "closed"'
 rm "$API_LOG.down"
 
 # Once the base has no advisory with a fix, the pull request closes, also when the
-# base moved on.
+# base moved on. The one for odd has none.
 gems 1.2.0 1.0.1 1.2.0
 git commit -qam "update gems"
 git push -q "$REMOTE" HEAD:main
@@ -268,6 +286,14 @@ assert_succeed "$security --group gems"
 assert_contains "cat $API_LOG" '"path": "/api/v3/repos/acme/app/pulls/2", "body": {"state": "closed"'
 assert_contains "cat $API_LOG" "has a known vulnerability with a fix any more"
 assert_not_contains "cat $API_LOG" '"path": "/api/v3/repos/acme/app/pulls/3", "body": {"state": "closed"'
+
+# The release in the regular pull request got an advisory of its own since, so that
+# no longer counts as the fix.
+touch "$API_LOG.later"
+UV_TAKES=1.0.2 $security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert_not_contains "cat ../out" "already moves demo"
+assert "locked mise/upgrade-python--security uv.lock version" 'version = "1.0.2"'
+assert "locked mise/upgrade-python uv.lock version" 'version = "1.0.1"'
 
 # A release that allowed_versions leaves out is not taken, and the run says so.
 mkdir ../capped

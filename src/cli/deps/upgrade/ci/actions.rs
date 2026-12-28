@@ -208,6 +208,21 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     })
 }
 
+/// The actions that workflows and composite actions at `root` use, each with its
+/// version.
+pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String)>> {
+    let mut used = BTreeSet::new();
+    for path in files(root, false) {
+        let path = path?;
+        if workflow(&path) || is_action(&path) {
+            let text = std::fs::read_to_string(root.join(&path))?;
+            let references = text.lines().filter_map(reference);
+            used.extend(references.map(|(name, version)| (name.to_string(), version.to_string())));
+        }
+    }
+    Ok(used)
+}
+
 /// Whether a workflow or composite action at `root` uses an action of another
 /// repository.
 fn used(root: &Path) -> Result<bool> {
@@ -469,15 +484,24 @@ pub(in super::super) async fn vulnerable(root: &Path) -> Result<Vec<Vulnerable>>
         .collect())
 }
 
-/// Whether `text`, a workflow, uses `name` at none of the versions in `vulnerable`.
-pub(in super::super) fn is_fixed_in(name: &str, vulnerable: &[Vulnerable], text: &str) -> bool {
+/// Whether `text`, a workflow, uses `name` only at versions that fix what is in
+/// `vulnerable`, or that have no advisory, as `is_affected` tells.
+pub(in super::super) fn is_fixed_in(
+    name: &str,
+    vulnerable: &[Vulnerable],
+    is_affected: impl Fn(&str) -> bool,
+    text: &str,
+) -> bool {
+    let release = |version: &str| Release::parse(advisories::ACTIONS, version);
+    let is_bad = |version: &str| {
+        let mut known = vulnerable.iter().filter(|v| v.name == name);
+        let mut fixes = known.clone().filter_map(|v| v.fix.as_ref());
+        let is_fix =
+            || release(version).is_some_and(|v| fixes.any(|fix| release(fix).as_ref() == Some(&v)));
+        known.any(|v| v.version == version) || (is_affected(version) && !is_fix())
+    };
     let mut references = text.lines().filter_map(reference);
-    !references.any(|(used, version)| {
-        used == name
-            && vulnerable
-                .iter()
-                .any(|v| v.name == name && v.version == version)
-    })
+    !references.any(|(used, version)| used == name && is_bad(version))
 }
 
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -852,7 +876,11 @@ mod tests {
             version: "v1.0.0".into(),
             fix: Some("v1.0.1".into()),
         }];
-        let is_fixed = |text: &str| is_fixed_in("a/b", &vulnerable, text);
+        // An advisory came for v1.0.2 since, and v1.0.1 keeps an old one.
+        let is_affected = |version: &str| matches!(version, "v1.0.0" | "v1.0.1" | "v1.0.2");
+        let is_fixed = |text: &str| is_fixed_in("a/b", &vulnerable, is_affected, text);
+        assert!(!is_fixed("      - uses: a/b@v1.0.2\n"));
+        assert!(is_fixed("      - uses: a/b@v1.0.3\n"));
         assert!(!is_fixed(
             "      - uses: a/b@v1.0.1\n      - uses: a/b@v1.0.0\n"
         ));

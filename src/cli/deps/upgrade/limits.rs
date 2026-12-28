@@ -14,6 +14,7 @@ use indexmap::IndexMap;
 use semver::{Version, VersionReq};
 
 use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe};
+use crate::audit::Release;
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
 /// The packages an update leaves as they are, and the releases it may take of
@@ -52,6 +53,27 @@ impl Range {
             Parsed::Cargo(range) => range.matches(&version),
             Parsed::Npm(range) => npm_satisfies(range, &version),
         }
+    }
+
+    /// Versions that tell which part of the order the range takes: each one it is
+    /// written with, and the ones it can start with after that.
+    fn starts(&self) -> Vec<Version> {
+        let words = self.text.split(|c: char| !(c.is_ascii_digit() || c == '.'));
+        let numbers = words.filter_map(|word| {
+            let mut parts = word.trim_matches('.').split('.').map(str::parse::<u64>);
+            let major = parts.next()?.ok()?;
+            let mut next = || parts.next().and_then(|part| part.ok()).unwrap_or(0);
+            Some((major, next(), next()))
+        });
+        let starts = numbers.flat_map(|(major, minor, patch)| {
+            [
+                Version::new(major, minor, patch),
+                Version::new(major, minor, patch.saturating_add(1)),
+                Version::new(major, minor.saturating_add(1), 0),
+                Version::new(major.saturating_add(1), 0, 0),
+            ]
+        });
+        starts.collect()
     }
 
     /// Read from the text: npm's parser adds prereleases of its own to the
@@ -132,6 +154,22 @@ impl Limits {
             .iter()
             .filter(|(glob, _)| glob.is_match(name))
             .all(|(_, range)| range.takes(version))
+    }
+
+    /// Whether the ranges set for `name` take `fix` or a release after it, which
+    /// has the fix too.
+    pub(super) fn allows_from(&self, name: &str, fix: &Release) -> bool {
+        if self.allows(name, &fix.to_string()) {
+            return true;
+        }
+        let ranges = self.allowed.iter().filter(|(glob, _)| glob.is_match(name));
+        let mut starts = ranges.flat_map(|(_, range)| range.starts());
+        // Cargo and npm, which have ranges, order versions alike.
+        starts.any(|start| {
+            let start = start.to_string();
+            Release::parse("crates.io", &start).is_some_and(|start| start > *fix)
+                && self.allows(name, &start)
+        })
     }
 
     /// Fails when the lockfile at `path` went from `before` to `after` with a
@@ -511,6 +549,26 @@ mod tests {
             .map(|(name, range)| (name.to_string(), range.to_string()))
             .collect();
         Limits::new(provider, &exclude, &allowed)
+    }
+
+    #[test]
+    fn a_range_can_leave_out_a_fix_but_not_what_follows_it() {
+        let takes = |provider: &str, range: &str| {
+            let allowed = IndexMap::from([("a".to_string(), range.to_string())]);
+            let limits = Limits::new(provider, &[], &allowed).unwrap();
+            limits.allows_from("a", &Release::parse("npm", "1.0.1").unwrap())
+        };
+        for range in [
+            ">=1.0.0", ">=1.0.2", ">1.0.1", ">1.0", ">1", "^2", "1.1.*", "3",
+        ] {
+            assert!(takes("cargo", range), "{range}");
+            assert!(takes("npm", range), "{range}");
+        }
+        assert!(takes("npm", "<1 || >=2.3"));
+        for range in ["<1", "<=1.0.0", "=1.0.0", "0.9", "<1.0.1"] {
+            assert!(!takes("cargo", range), "{range}");
+            assert!(!takes("npm", range), "{range}");
+        }
     }
 
     #[test]
