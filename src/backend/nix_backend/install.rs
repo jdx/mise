@@ -271,7 +271,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     // link even if the preferred store changed in the meantime.
     in_slot(slot, || Ok(symlink(prefix.path(), slot.join(".mise-nix"))?))?;
     owner.persist(prefix.path().join(".owner"))?.sync_all()?;
-    gc::sync_dir(slot)?;
+    in_slot(slot, || gc::sync_dir(slot))?;
     // Transfer cleanup to the slot before materializing read-only files.
     // TempDir cannot reliably remove those on failure.
     let prefix = prefix.keep();
