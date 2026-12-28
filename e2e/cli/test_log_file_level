@@ -25,3 +25,18 @@ assert_contains "cat trace.log" "TRACE"
 
 # a file that cannot be opened raises nothing
 assert_not_contains "MISE_LOG_FILE=/dev/null/no.log MISE_LOG_FILE_LEVEL=debug mise trust mise.toml 2>&1" "DEBUG"
+
+# after an install, the terminal's level alone decides whether plugin scripts run for the debug
+# log, and their values stay out of it
+cp -RL "$ROOT/test/data/plugins/dummy" "$MISE_DATA_DIR/plugins/loud"
+cat <<'SCRIPT' >"$MISE_DATA_DIR/plugins/loud/bin/exec-env"
+#!/usr/bin/env bash
+export LOUD_TOKEN=hunter2
+SCRIPT
+chmod +x "$MISE_DATA_DIR/plugins/loud/bin/exec-env"
+assert_succeed "MISE_LOG_FILE=install.log MISE_LOG_FILE_LEVEL=debug mise install loud@1.0.0"
+assert_contains "cat install.log" "DEBUG"
+assert_not_contains "cat install.log" "exec_env"
+assert_contains "MISE_LOG_FILE=install-debug.log mise install --debug loud@2.0.0 2>&1" 'exec_env: ["LOUD_TOKEN"]'
+assert_contains "cat install-debug.log" 'exec_env: ["LOUD_TOKEN"]'
+assert_not_contains "cat install-debug.log" "hunter2"
