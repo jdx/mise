@@ -511,7 +511,7 @@ fn existing_install_is_handed_over_with_the_appdir_in_its_receipt() -> Result<()
     let dir = |cask: &Cask, apps: &[&str]| -> Result<Option<PathBuf>> {
         let receipt: CaskReceipt =
             toml::from_str(&format!("version = \"1.0.0\"\napps = {apps:?}"))?;
-        installed_app_dir(cask, &receipt)
+        Ok(installed_app_dir(cask, &receipt))
     };
     let some = |path: &str| Some(PathBuf::from(path));
 
@@ -524,6 +524,22 @@ fn existing_install_is_handed_over_with_the_appdir_in_its_receipt() -> Result<()
     );
     assert_eq!(dir(&cask, &["/Applications/Foo.app", custom_app])?, None);
     assert_eq!(dir(&cask, &[])?, None);
+
+    // An appdir may be the prefix's own Applications directory.
+    let prefix_apps = tmp.path().canonicalize()?.join("Applications");
+    let prefix_app = prefix_apps.join("Foo.app");
+    assert_eq!(
+        dir(&cask, &[prefix_app.to_str().unwrap()])?,
+        Some(prefix_apps)
+    );
+    // An absolute target in a subdirectory is not taken for the appdir.
+    cask.artifacts = vec![
+        serde_json::json!({"app": ["Bar.app", {"target": "/Users/me/Applications/Sub/Bar.app"}]}),
+        serde_json::json!({"app": ["Foo.app"]}),
+    ];
+    let sub_app = "/Users/me/Applications/Sub/Bar.app";
+    assert_eq!(dir(&cask, &[sub_app, custom_app])?, some(custom));
+    assert_eq!(dir(&cask, &[sub_app])?, None);
 
     cask.artifacts = vec![serde_json::json!({
         "app": ["Foo.app", {"target": "/Applications/Sub/Foo.app"}]

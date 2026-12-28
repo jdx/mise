@@ -269,37 +269,28 @@ fn hardcodes_default_app_dir(cask: &Cask) -> bool {
 }
 
 /// The appdir an installed cask's apps went to, from its receipt: the current
-/// setting may have changed since. `None` when the receipt does not settle it or
-/// Homebrew would not keep the apps there.
-pub(super) fn installed_app_dir(cask: &Cask, receipt: &CaskReceipt) -> Result<Option<PathBuf>> {
-    let artifacts = cask_artifacts(cask)?;
-    if hardcodes_default_app_dir(cask) {
-        let mut in_default = cask.clone();
-        in_default.appdir = Some(PathBuf::from(DEFAULT_APP_DIR));
-        return Ok(
-            (artifacts.app_target_paths_for(&in_default)? == receipt.apps)
-                .then(|| PathBuf::from(DEFAULT_APP_DIR)),
-        );
-    }
-    if receipt.apps.is_empty() && !artifacts.apps.is_empty() {
-        return Ok(None);
-    }
-    // These two locations do not depend on the appdir, in Homebrew or in mise.
-    let fixed = [
-        input_method_dir(),
-        super::super::prefix::prefix().join("Applications"),
-    ];
-    let mut dirs = receipt
-        .apps
-        .iter()
-        .filter(|app| !fixed.iter().any(|dir| app.starts_with(dir)))
-        .map(|app| app.parent());
-    match dirs.next() {
-        Some(first) => Ok(first
-            .filter(|_| dirs.all(|dir| dir == first))
-            .map(Path::to_path_buf)),
-        None => cask_target_app_dir(cask).map(Some),
-    }
+/// setting may have changed since. `None`, which leaves the cask with mise, when
+/// installing there would not give the receipt's paths or Homebrew would not
+/// keep the apps there.
+pub(super) fn installed_app_dir(cask: &Cask, receipt: &CaskReceipt) -> Option<PathBuf> {
+    let artifacts = cask_artifacts(cask).ok()?;
+    // Only a relative target sits directly in the appdir. An absolute one may be
+    // in a subdirectory, and an input method is never in the appdir.
+    let relative = artifacts.apps.iter().position(|app| {
+        app.target_name()
+            .is_ok_and(|name| !name.contains('/') && !name.starts_with(INPUT_METHOD_TARGET_PREFIX))
+    });
+    let appdir = match relative {
+        Some(index) => receipt.apps.get(index)?.parent()?.to_path_buf(),
+        None if hardcodes_default_app_dir(cask) => PathBuf::from(DEFAULT_APP_DIR),
+        None => cask_target_app_dir(cask).ok()?,
+    };
+    let mut installed = cask.clone();
+    installed.appdir = Some(appdir.clone());
+    let reproduces_receipt = artifacts
+        .app_target_paths_for(&installed)
+        .is_ok_and(|targets| targets == receipt.apps);
+    (reproduces_receipt && homebrew_keeps_app_dir(cask, &appdir)).then_some(appdir)
 }
 
 /// Oldest Homebrew that loads the signed cask definition when it recovers

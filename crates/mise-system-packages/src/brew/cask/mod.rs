@@ -1497,7 +1497,7 @@ impl SystemPackageManager for BrewCaskManager {
             let Some(receipt) = previous_receipt(&cask)? else {
                 continue;
             };
-            let Some(appdir) = installed_app_dir(&cask, &receipt)? else {
+            let Some(appdir) = installed_app_dir(&cask, &receipt) else {
                 continue;
             };
             if let Some(version) = mise_installed_cask_version(&cask)?
