@@ -11,6 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
@@ -105,6 +106,18 @@ pub(super) fn client() -> Result<reqwest::Client> {
     Ok(mise_tls::build_client(client_builder)?)
 }
 
+/// How long [optional_transport] waits for a connection, and then for more data.
+const OPTIONAL_CONNECT: Duration = Duration::from_secs(3);
+const OPTIONAL_READ: Duration = Duration::from_secs(10);
+
+fn optional_client() -> Result<reqwest::Client> {
+    Ok(mise_tls::build_client(|| {
+        client_builder()
+            .connect_timeout(OPTIONAL_CONNECT.min(Settings::get().http_timeout()))
+            .read_timeout(OPTIONAL_READ)
+    })?)
+}
+
 /// Binary cache requests in flight across every install in this process.
 /// Each install has its own workers, so without a shared limit their requests
 /// and open files would grow with the number of tools installed at once.
@@ -167,13 +180,6 @@ struct NixCache {
 }
 
 impl NixCache {
-    fn new(runtime: Handle) -> Result<Self> {
-        Ok(Self {
-            client: client()?,
-            runtime,
-        })
-    }
-
     fn fetch(&self, origin: &str, key: &str) -> io::Result<Reader> {
         let permit = REQUESTS.acquire();
         // The body keeps its own handle, so only the request needs this.
@@ -191,13 +197,29 @@ pub(crate) fn transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
     transport_from(CACHE)
 }
 
+/// Like [transport], for what a command can do without: it soon gives up if there is no
+/// network.
+pub(super) fn optional_transport() -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    transport_with(CACHE, optional_client)
+}
+
 fn transport_from(origin: &str) -> impl Fn(&str) -> io::Result<Reader> + Sync {
+    transport_with(origin, client)
+}
+
+fn transport_with(
+    origin: &str,
+    client: fn() -> Result<reqwest::Client>,
+) -> impl Fn(&str) -> io::Result<Reader> + Sync {
     let runtime = Handle::try_current();
     let cache = OnceLock::new();
     move |key| {
         let cache = cache.get_or_init(|| {
             let runtime = runtime.as_ref().map_err(|e| e.to_string())?;
-            NixCache::new(runtime.clone()).map_err(|e| format!("{e:#}"))
+            let runtime = runtime.clone();
+            client()
+                .map(|client| NixCache { client, runtime })
+                .map_err(|e| format!("{e:#}"))
         });
         cache
             .as_ref()
@@ -482,6 +504,18 @@ pub(super) mod tests {
             });
             assert!(read("nar/missing").is_err());
         });
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn optional_downloads_give_up_soon() -> Result<()> {
+        // It never answers, so the connection is never complete.
+        let server = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let origin = format!("https://{}", server.local_addr()?);
+        let fetch = transport_with(&origin, optional_client);
+        let started = std::time::Instant::now();
+        assert!(tokio::task::block_in_place(|| fetch("nar/example").is_err()));
+        assert!(started.elapsed() < OPTIONAL_CONNECT + Duration::from_secs(2));
         Ok(())
     }
 

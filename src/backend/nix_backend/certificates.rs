@@ -1,12 +1,13 @@
 //! The certificate authorities that nixpkgs ships, for its programs on macOS.
 //!
-//! [SYSTEM] is what a Mac has without them, and Apple last changed that file years ago. So a
-//! `nix:` install also gets the list from the signed cache, like any package, and keeps it at
+//! [SYSTEM] is what a Mac has without them, and Apple last changed that file years ago. So an
+//! install also gets the list from the signed cache, like any package, and keeps it at
 //! one path outside the store. Cleanup of the store does not see it, and a shell that has the
 //! path in its environment gets the next list too.
 //!
 //! The list is chosen here and never by `mise.lock`, as the file of macOS never was. Without
-//! it mise uses [SYSTEM]. Nothing is downloaded except while a `nix:` tool is installed.
+//! it mise uses [SYSTEM]. It is only downloaded by `mise install`, by `mise nix run`, and by
+//! a command that installs a `nix:` tool or fetches a flake shell.
 use super::gc;
 use super::roots::private;
 use crate::config::{Settings, SettingsExt};
@@ -43,8 +44,8 @@ const BUNDLE: &str = "etc/ssl/certs/ca-bundle.crt";
 const MAX_BUNDLE: u64 = 8 << 20;
 
 /// Gets the list if it is missing, damaged or from another nixpkgs than this mise uses, once
-/// per process. The tools work without it, so a failure is only a warning.
-pub(super) fn update() {
+/// per process. The programs work without it, so a failure is only a warning.
+pub fn update() {
     static ONCE: Once = Once::new();
     if !certificates::only_system_file() {
         return;
@@ -56,18 +57,18 @@ pub(super) fn update() {
                 &PIN,
                 &Client::default(),
                 Settings::get().offline(),
-                super::cache_transport(),
+                super::install::optional_transport(),
             )
         });
         if let Err(error) = updated {
             let instead = if NIX_CERTIFICATES.is_file() {
-                "the ones from an earlier install".into()
+                "the ones it got earlier".into()
             } else {
                 format!("those of macOS in {SYSTEM}, which are older")
             };
             warn!(
-                "cannot get the certificate authorities of nixpkgs, so `nix:` tools use {instead}. \
-                 The next install of a `nix:` tool tries again: {error:#}"
+                "cannot get the certificate authorities of nixpkgs, so programs from nixpkgs use \
+                 {instead}. `mise install` tries again: {error:#}"
             );
         }
     });

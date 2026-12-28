@@ -3,7 +3,7 @@
 //! evaluate, realize the inputs, then keep them in place on the host and
 //! capture what stdenv setup exports, in the sandbox, as data. The command
 //! runs on the host with that environment. Nothing here runs the hook.
-use super::super::super::roots::NixRoot;
+use super::super::super::{certificates, roots::NixRoot};
 use super::super::build::go;
 use super::super::evaluations::Reads;
 use super::super::{Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
@@ -17,6 +17,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A prepared flake layer. Its inputs stay in place until it is dropped and
 /// every child started after [Self::share_with_children] has exited.
@@ -147,7 +148,7 @@ pub async fn prepare_layer(
     let started = std::time::SystemTime::now();
     let build_local = request.downloads;
     let approvals = GoApprovals::default();
-    evaluate_with_trees(
+    let (layer, fetched) = evaluate_with_trees(
         config,
         request,
         Target::DevShell,
@@ -183,11 +184,14 @@ pub async fn prepare_layer(
                 },
             };
             let closure = &resolved.closure;
-            let (plan, lease, _) = session.plan(
-                &client,
-                Settings::get().offline(),
-                signed_transport(closure, build_local),
-            )?;
+            // An installed shell asks the cache for nothing.
+            let fetched = AtomicBool::new(false);
+            let signed = signed_transport(closure, build_local);
+            let (plan, lease, _) =
+                session.plan(&client, Settings::get().offline(), |key: &str| {
+                    fetched.store(true, Ordering::Relaxed);
+                    signed(key)
+                })?;
             let (hold, env) = slots::acquire(root.path(), &closure.drv_path, |inputs, fill| {
                 capture(&plan, root.path(), inputs, fill)
             })
@@ -241,7 +245,7 @@ pub async fn prepare_layer(
                 .wrap_err("recording the flake development shell")?;
             }
             let position = prepared::position(&dir, &selected);
-            Ok(FlakeLayer {
+            let layer = FlakeLayer {
                 env: Arc::new(FlakeEnv {
                     root: dir.clone(),
                     shell: closure.drv_path.clone(),
@@ -256,10 +260,15 @@ pub async fn prepare_layer(
                 dir,
                 hold,
                 _root: root,
-            })
+            };
+            Ok((layer, fetched.into_inner()))
         },
     )
-    .await
+    .await?;
+    if fetched {
+        certificates::update();
+    }
+    Ok(layer)
 }
 
 #[cfg(target_os = "linux")]

@@ -20,6 +20,7 @@ mod run;
 mod runtime;
 mod shallow;
 
+pub use super::certificates::update as update_certificates;
 pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,
 };

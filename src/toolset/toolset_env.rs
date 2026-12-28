@@ -1032,19 +1032,13 @@ impl Toolset {
     /// complete environment of a child.
     pub fn certificates(&self, config: &Arc<Config>) -> certificates::Fallback {
         let programs = || {
-            let tool = self
-                .list_current_installed_versions(config)
-                .iter()
-                .any(|(backend, _)| backend.get_type() == BackendType::Nix);
-            if tool {
-                Some(certificates::Programs::Tools)
-            } else {
-                self.flake
-                    .is_some()
-                    .then_some(certificates::Programs::Flake)
-            }
+            self.flake.is_some()
+                || self
+                    .list_current_installed_versions(config)
+                    .iter()
+                    .any(|(backend, _)| backend.get_type() == BackendType::Nix)
         };
-        certificates::Fallback::new(cfg!(target_os = "macos").then(programs).flatten())
+        certificates::Fallback::new(cfg!(target_os = "macos") && programs())
     }
 
     /// Resolve the complete environment, including tools-aware directives.

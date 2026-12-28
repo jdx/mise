@@ -173,21 +173,22 @@ Node.js, and Cargo, look for a certificate file that a Mac without Nix doesn't
 have. While a `nix:` tool or a flake shell is active, mise therefore sets
 `NIX_SSL_CERT_FILE`. Only programs from nixpkgs, and Nix itself, read it.
 
-- With a `nix:` tool it names `nix-certificates.pem` in
+- It names `nix-certificates.pem` in
   [mise's data directory](/directories.html). That is the list of the `cacert`
   package of nixpkgs, which nixpkgs takes from Mozilla. mise downloads it from
-  the signed Nix cache when it installs a `nix:` tool, also with `--locked`, and
-  replaces it when a new mise has a newer list. It isn't part of `mise.lock`.
-- Without that file, or with only a flake shell, it names
-  `/private/etc/ssl/cert.pem`, the file you may know as `/etc/ssl/cert.pem`. It
-  comes with macOS, and Apple's own `curl`, `git`, `openssl`, and `python3`
-  trust it too. It is from 2021, so programs that use it refuse some websites,
-  such as `https://example.com`.
+  the signed Nix cache, also with `--locked`, and replaces it when a new mise
+  has a newer list. It isn't part of `mise.lock`.
+- Without that file it names `/private/etc/ssl/cert.pem`, the file you may know
+  as `/etc/ssl/cert.pem`. It comes with macOS, and Apple's own `curl`, `git`,
+  `openssl`, and `python3` trust it too. It is from 2021, so programs that use
+  it refuse some websites, such as `https://example.com`.
 
-mise never downloads the list when you activate it or start a program. If the
-download fails, the tool is installed anyway with a warning, and the next
-`nix:` install tries again. For tools that an older mise installed, run
-`mise install nix:<tool>` once. Don't edit the file, as mise replaces it.
+mise downloads the list when it installs a `nix:` tool, fetches or builds a
+flake shell, or runs a flake's app with `mise nix run`. `mise install` also gets
+it for tools and shells that an older mise installed. Activation, shims, and
+commands that install nothing never download it. If the download fails,
+everything else works as before, with a warning, and `mise install` tries again.
+Don't edit the file, as mise replaces it.
 
 mise leaves the variable alone if you set `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`,
 or `SSL_CERT_DIR` yourself, in your shell or in `[env]`, and if

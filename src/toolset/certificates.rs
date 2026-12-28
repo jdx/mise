@@ -3,9 +3,9 @@
 //! OpenSSL from nixpkgs takes `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`, [NIXPKGS]
 //! and [NIX_PROFILE], in this order, and GnuTLS the first and the third. A Mac
 //! without Nix has neither file, so Git, curl, Python and others refuse every
-//! server. macOS has [SYSTEM], which is what a flake shell gets. It is years old and lacks
-//! authorities that websites use now, so with a `nix:` tool they get [NIX_CERTIFICATES], the
-//! list of nixpkgs itself, if an install put it there. This only looks for the file.
+//! server. macOS has [SYSTEM], but it is years old and lacks authorities that
+//! websites use now. So they get [NIX_CERTIFICATES], the list of nixpkgs itself, if an
+//! install put it there. This only looks for the file.
 //!
 //! `NIX_SSL_CERT_FILE` is read by programs from nixpkgs only. Others, such as
 //! those written in Go, stop using the keychain with `SSL_CERT_FILE`.
@@ -47,28 +47,19 @@ fn only_system_file_of(exists: impl Fn(&Path) -> bool) -> bool {
             .any(|path| exists(Path::new(path)))
 }
 
-/// Whose programs a child can run, of those that need mise's certificates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Programs {
-    /// `nix:` tools, maybe with a flake shell.
-    Tools,
-    /// Only those of a flake.
-    Flake,
+/// The file for programs from nixpkgs, where [only_system_file] is true.
+fn best_file() -> &'static str {
+    best_file_if(NIX_CERTIFICATES.is_file())
 }
 
-/// The file for them, where [only_system_file] is true.
-fn file_for(programs: Programs) -> &'static str {
-    file_if(programs, NIX_CERTIFICATES.is_file())
-}
-
-fn file_if(programs: Programs, installed: bool) -> &'static str {
+fn best_file_if(installed: bool) -> &'static str {
     match NIX_CERTIFICATES.to_str() {
-        Some(file) if installed && programs == Programs::Tools => file,
+        Some(file) if installed => file,
         _ => SYSTEM,
     }
 }
 
-/// Whether a `nix:` tool gets the certificates of nixpkgs, for what depends on it.
+/// Whether [NIX_CERTIFICATES] is there, for what depends on it.
 pub(crate) fn has_nixpkgs_list() -> bool {
     cfg!(target_os = "macos") && NIX_CERTIFICATES.is_file()
 }
@@ -97,10 +88,10 @@ struct Inherited<'a> {
 }
 
 impl Fallback {
-    /// `programs`: what the child can run from nixpkgs, if anything.
-    pub(crate) fn new(programs: Option<Programs>) -> Self {
+    /// `programs`: whether the child can run programs from nixpkgs.
+    pub(crate) fn new(programs: bool) -> Self {
         Self {
-            file: programs.filter(|_| only_system_file()).map(file_for),
+            file: (programs && only_system_file()).then(best_file),
             ..Self::default()
         }
     }
@@ -117,12 +108,7 @@ impl Fallback {
             .filter(|value| !is_choice(NIX_SSL_CERT_FILE, value));
         let keep = ours.filter(|_| only_system_file()).map(|value| {
             // jdix names the file of macOS. Another mise may not be in `__MISE_DIFF`.
-            let programs = if value == SYSTEM {
-                Programs::Flake
-            } else {
-                Programs::Tools
-            };
-            file_for(programs)
+            if value == SYSTEM { SYSTEM } else { best_file() }
         });
         self.decide_with(
             env,
@@ -206,7 +192,7 @@ impl Fallback {
             .filter(|(key, _)| !inherited_from_mise(key))
             .collect();
         let mut removed = BTreeSet::new();
-        let mut fallback = Self::new(Some(Programs::Flake));
+        let mut fallback = Self::new(true);
         fallback.decide(&mut env, &mut removed);
         if fallback.supplied {
             command.env(NIX_SSL_CERT_FILE, &env[NIX_SSL_CERT_FILE]);
@@ -352,11 +338,10 @@ mod tests {
     }
 
     #[test]
-    fn nix_tools_use_the_list_of_nixpkgs_once_it_is_there() {
+    fn the_list_of_nixpkgs_is_used_once_it_is_there() {
         let list = NIX_CERTIFICATES.to_str().unwrap();
-        assert_eq!(file_if(Programs::Tools, true), list);
-        assert_eq!(file_if(Programs::Tools, false), SYSTEM);
-        assert_eq!(file_if(Programs::Flake, true), SYSTEM);
+        assert_eq!(best_file_if(true), list);
+        assert_eq!(best_file_if(false), SYSTEM);
         assert!(!is_choice(NIX_SSL_CERT_FILE, list));
         let ours = (NIX_SSL_CERT_FILE, list);
         let decide = |mac: &Mac, env: &[(&str, &str)], removed: &[&str]| {
