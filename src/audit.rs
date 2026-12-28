@@ -719,20 +719,41 @@ impl Advisory {
 
     /// Whether it affects every version of `package` from `first` to `last`.
     pub fn affects_all(&self, package: &OsvPackage, first: &Release, last: &Release) -> bool {
+        self.covers(package, Some(first), last)
+    }
+
+    /// Whether it affects every version of `package` up to `last`, so that no older
+    /// one is better.
+    pub fn affects_all_until(&self, package: &OsvPackage, last: &Release) -> bool {
+        self.covers(package, None, last)
+    }
+
+    /// Whether it affects every version from `first`, or the very first one there
+    /// is, to `last`.
+    fn covers(&self, package: &OsvPackage, first: Option<&Release>, last: &Release) -> bool {
         let is_affected = |version: &Release| {
             let mut ranges = self.vuln.ranges(package);
             ranges.any(|r| r.standing(&package.ecosystem, version) != Standing::Unaffected)
         };
+        let events = || self.vuln.ranges(package).flat_map(|r| &r.events);
+        let has_start = match first {
+            Some(first) => is_affected(first),
+            None => events().any(|e| matches!(e.introduced.as_deref(), Some("0" | "0.0.0"))),
+        };
         // Being affected can only end where a range does.
-        let events = self.vuln.ranges(package).flat_map(|r| &r.events);
-        let mut ends = events.flat_map(|event| {
+        let is_inside = |end: &Release| first.is_none_or(|first| end >= first) && end <= last;
+        let goes_on = |event: &OsvEvent| {
             let parse = |at: &Option<String>| Release::parse(&package.ecosystem, at.as_ref()?);
-            let after = parse(&event.last_affected).and_then(|last| last.next_patch());
-            [parse(&event.fixed), after].into_iter().flatten()
-        });
-        is_affected(first)
-            && is_affected(last)
-            && ends.all(|end| end < *first || end > *last || is_affected(&end))
+            let fixed = parse(&event.fixed);
+            let last_affected = parse(&event.last_affected);
+            fixed.is_none_or(|end| !is_inside(&end) || is_affected(&end))
+                && last_affected.is_none_or(|end| match end.next_patch() {
+                    Some(next) => !is_inside(&next) || is_affected(&next),
+                    // Nothing says which version is next.
+                    None => !is_inside(&end) || end == *last,
+                })
+        };
+        has_start && is_affected(last) && events().all(goes_on)
     }
 
     /// Whether it affects any version of `package` from `first` to `last`.
@@ -745,13 +766,6 @@ impl Advisory {
             .filter_map(|version| Release::parse(&package.ecosystem, version));
         self.affects(package, first)
             || versions.any(|v| *first <= v && v <= *last && self.affects(package, &v))
-    }
-
-    /// Whether it affects `version` of `package` and also a release before it, so
-    /// that an older one is no better. False when it does not say.
-    pub fn is_older_than(&self, package: &OsvPackage, version: &Release) -> bool {
-        let mut ranges = self.vuln.ranges(package);
-        ranges.any(|range| range.starts_before(&package.ecosystem, version))
     }
 
     /// Whether `other` is about the same vulnerability, under any id.
@@ -1005,23 +1019,6 @@ impl OsvRange {
     }
 }
 
-impl OsvRange {
-    /// Whether `version` is in this range, but is not the first one in it.
-    fn starts_before(&self, ecosystem: &str, version: &Release) -> bool {
-        if self.standing(ecosystem, version) == Standing::Unaffected {
-            return false;
-        }
-        let starts = self.events.iter().filter_map(|e| e.introduced.as_ref());
-        let starts = starts.filter_map(|start| match start.as_str() {
-            "0" | "0.0.0" => Some(None),
-            start => Release::parse(ecosystem, start).map(Some),
-        });
-        // The last start up to the version is the one of the part it is in.
-        let start = starts.filter(|start| start.as_ref() <= Some(version)).max();
-        start.is_some_and(|start| start.as_ref() < Some(version))
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct OsvDatabaseSpecific {
     /// Each database decides what goes here, so it need not be a string.
@@ -1170,24 +1167,31 @@ mod tests {
     }
 
     #[test]
-    fn an_advisory_that_began_with_a_version_makes_an_older_one_better() {
-        let range = |events: serde_json::Value| {
-            let range = json!({ "type": "ECOSYSTEM", "events": events });
-            serde_json::from_value::<OsvRange>(range).unwrap()
+    fn no_older_version_is_better_when_all_are_affected() {
+        let package = OsvPackage::new("PyPI", "a");
+        let is_kept = |events: serde_json::Value| {
+            let affected = json!({
+                "package": { "ecosystem": "PyPI", "name": "a" },
+                "ranges": [{ "type": "ECOSYSTEM", "events": events }],
+            });
+            let vuln = json!({ "id": "GHSA-1", "affected": [affected] });
+            let advisory = Advisory::from(serde_json::from_value::<OsvVuln>(vuln).unwrap());
+            advisory.affects_all_until(&package, &Release::parse("PyPI", "1.0.2").unwrap())
         };
-        let before = |events, version| {
-            let version = Release::parse("PyPI", version).unwrap();
-            range(events).starts_before("PyPI", &version)
-        };
-        let events = || json!([{"introduced": "1.2"}, {"fixed": "1.4"}, {"introduced": "2.0"}]);
-        assert!(!before(events(), "1.2"));
-        assert!(before(events(), "1.3"));
-        assert!(!before(events(), "1.4"));
-        assert!(!before(events(), "2.0"));
-        assert!(before(events(), "2.1"));
-        assert!(before(json!([{"introduced": "0"}]), "1.0"));
-        // Nothing says when this one began.
-        assert!(!before(json!([{"introduced": "x"}]), "1.0"));
+        assert!(is_kept(json!([{"introduced": "0"}])));
+        assert!(is_kept(json!([{"introduced": "0"}, {"fixed": "1.0.3"}])));
+        // 1.0.0 does not have it, so the version may move back there.
+        assert!(!is_kept(json!([{"introduced": "1.0.1"}])));
+        assert!(!is_kept(json!([
+            {"introduced": "0"}, {"fixed": "1.0.0"}, {"introduced": "1.0.1"}
+        ])));
+        assert!(!is_kept(json!([
+            {"introduced": "0"}, {"last_affected": "1.0.0"}, {"introduced": "1.0.1"}
+        ])));
+        assert!(is_kept(
+            json!([{"introduced": "0"}, {"last_affected": "1.0.2"}])
+        ));
+        assert!(!is_kept(json!([{"introduced": "x"}])));
     }
 
     #[test]

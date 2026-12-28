@@ -509,7 +509,8 @@ it as vulnerable only when every `v4` release is.
 A fix that has an advisory of its own, one the locked version does not have,
 waits too, unless a later release fixes both. If a lookup fails, mise warns, every
 release waits, and other updates go on. Later runs do not move a fix back while it
-is younger than the release age. The other providers have no advisories on OSV.dev
+is younger than the release age, unless it has an advisory that older releases may
+not have. The other providers have no advisories on OSV.dev
 or no release age.
 
 mise sends OSV.dev the names and versions of the locked packages that come from

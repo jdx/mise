@@ -28,7 +28,7 @@ pub(super) struct Fixes {
     /// lockfile holds.
     pub releases: BTreeMap<String, BTreeSet<Release>>,
     /// For npm, the locked versions of packages with an advisory that an older one
-    /// would not be better than, such as a fix that an earlier run took.
+    /// cannot be better than, such as a fix that an earlier run took.
     kept: BTreeMap<String, BTreeSet<Release>>,
     /// The versions with an advisory that an older one may not have.
     pub worse: BTreeSet<(String, String)>,
@@ -333,7 +333,7 @@ impl ProjectLock {
                     advisories.len() < ids.len()
                         || !advisories
                             .iter()
-                            .all(|a| a.is_older_than(package, &version))
+                            .all(|a| a.affects_all_until(package, &version))
                 })
         };
         let worse = locked.iter().zip(&ids);
