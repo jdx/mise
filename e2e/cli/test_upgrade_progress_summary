@@ -41,6 +41,11 @@ output=$(MISE_VERBOSE=0 mise up --exclude tiny 2>&1)
 assert_contains_text "$output" "dummy 1.1.0 → 2.0.0"
 assert_not_contains_text "$output" "tiny 1.1.0 →"
 
+# The CLI release-age cutoff cannot be passed to mise outdated.
+output=$(MISE_VERBOSE=0 mise up --minimum-release-age 0s 2>&1)
+assert_contains_text "$output" "dummy 1.1.0 → 2.0.0"
+assert_contains_text "$output" "tiny 1.1.0 →"
+
 # The installed version resolves locally, but the remote check can still block.
 plugin="$MISE_DATA_DIR/plugins/slow-update"
 mkdir -p "$plugin/bin" "$MISE_DATA_DIR/installs/slow-update/1.0.0"

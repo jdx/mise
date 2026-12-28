@@ -481,6 +481,18 @@ impl Upgrade {
         result
     }
 
+    // Use a count only when the suggested outdated command can reproduce
+    // the selection. In particular it has no release-age or exclusion flags.
+    fn summarize_out_of_range(&self) -> bool {
+        self.tool.is_empty()
+            && self.exclude.is_empty()
+            && self.minimum_release_age.is_none()
+            && !self.inactive
+            && !self.installed_only
+            && !self.is_dry_run()
+            && !Settings::get().verbose
+    }
+
     /// How versions upgraded away from should be handled. Either flag wins over
     /// the settings, and `overrides_with` makes the later flag win.
     fn prune_mode(&self) -> Result<PruneMode> {
@@ -1495,14 +1507,7 @@ impl Upgrade {
                 if checked.unchecked.is_empty() && all_named_configured {
                     info!("All tools are up to date");
                 }
-            } else if !bump_outdated.is_empty()
-                && self.tool.is_empty()
-                && self.exclude.is_empty()
-                && !self.inactive
-                && !self.installed_only
-                && !self.is_dry_run()
-                && !Settings::get().verbose
-            {
+            } else if !bump_outdated.is_empty() && self.summarize_out_of_range() {
                 let count = bump_outdated.len();
                 let noun = if count == 1 { "update" } else { "updates" };
                 let scope = match self.scope() {
