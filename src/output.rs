@@ -144,7 +144,8 @@ macro_rules! warn {
     }};
 }
 
-pub(crate) static WARNED_ONCE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+pub static WARNED_ONCE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+#[macro_export]
 macro_rules! warn_once {
     ($($arg:tt)*) => {{
         let msg = format!($($arg)*);

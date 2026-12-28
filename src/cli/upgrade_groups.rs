@@ -1529,6 +1529,14 @@ async fn plan_group(
             .map(|(_, name)| name.clone())
             .collect();
         let plan = deps_upgrade::group::plan(&req).await?;
+        // One that a registry did not show in the first plan would land here
+        // without the pull request of its own that the group asks for.
+        if let Some(package) = plan.packages.iter().find(|package| package.breaking) {
+            bail!(
+                "a breaking update of {} appeared while the group was planned; run it again",
+                package.name
+            );
+        }
         main.packages.extend(plan.packages);
         main.upgrades.extend(plan.upgrades)?;
         for (split, packages) in separate {

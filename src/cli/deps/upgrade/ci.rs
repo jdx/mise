@@ -199,7 +199,7 @@ pub(super) async fn run(opts: &DepsUpgrade) -> Result<Option<super::Planned>> {
     for change in &plan.changes {
         if change.deferred {
             info!(
-                "{}: keeping {} pending an eligible release",
+                "{}: keeping {}: no eligible release found",
                 change.path.display(),
                 change.from
             );

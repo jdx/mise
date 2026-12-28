@@ -34,8 +34,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
-/// Select docker explicitly to pin Docker Hub and GHCR images in
-/// Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
+/// Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
+/// Compose files and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
@@ -110,8 +110,8 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, or the workflows and Dockerfiles docker and github-actions
-    /// edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a
+    /// --bump edits, or the workflows, Dockerfiles and Compose files docker and
+    /// github-actions edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a
     /// provider (`--pr-branch`), pushes it to the `origin` remote, and opens or
     /// updates a pull request against the current branch (`--pr-base`). A
     /// change to any other tracked file stops the pull request, and new files
