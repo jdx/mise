@@ -457,7 +457,10 @@ impl Project {
             let place = text.split_once('@')?.1.trim_start();
             // A drive has one letter.
             let scheme = place.split_once(':').map_or("", |(scheme, _)| scheme);
-            let is_absolute = scheme.len() > 1 && !scheme.contains(['/', '\\']);
+            let is_absolute = match place.strip_prefix("file:") {
+                Some(path) => path.strip_prefix("//").unwrap_or(path).starts_with('/'),
+                None => scheme.len() > 1 && !scheme.contains(['/', '\\']),
+            };
             return is_absolute.then_some(text);
         }
         if !relaxed.contains(name) {
@@ -1146,6 +1149,8 @@ sibling = { path = "../sibling" }
         let project = Project::read(&project(dir.path(), "[project]\nname = 'demo'\n")).unwrap();
         for (reference, stays) in [
             ("lib @ file:/src/lib", true),
+            ("lib @ file:../lib", false),
+            ("lib @ file://./lib", false),
             ("lib[x] @ file:///src/lib ; python_version > '3'", true),
             ("lib @ git+ssh://git@example.com/lib", true),
             ("lib @ ../lib", false),
