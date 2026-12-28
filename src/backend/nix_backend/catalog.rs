@@ -42,7 +42,7 @@ impl Source {
 #[cfg(nix_store)]
 mod native;
 #[cfg(nix_store)]
-pub(super) use native::left_out;
+pub(super) use native::{explain_not_built, left_out};
 
 enum Record {
     Indexed(Box<InstallRecord>),
