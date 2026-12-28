@@ -706,7 +706,8 @@ raises the constraints that are in the way, and keeps how they are written:
 | `5.1.0`         | `6.2.3`        | `6.2.3`         |
 | `>= 4.0`        | `6.2.3`        | `>= 4.0`        |
 
-A provider gets the same version in the whole project. Terraform has no lock for
+`--bump` raises every constraint on a provider to one version. Each lock file then
+gets the newest version its own constraints allow. Terraform has no lock for
 modules, so a module changes only with `--bump`. Comments and formatting stay,
 and so does `required_version`. Prereleases are left out.
 
@@ -717,8 +718,9 @@ The new hashes in the lock file are for the platforms it already covers. A lock
 that covers every platform of the old version covers every one of the new. The
 OpenTofu registry has those hashes. For the Terraform registry, mise checks the
 release's signature and downloads the provider for each of those platforms, which
-can take a while for a large provider locked for many. If a hash in the lock is
-of no package in the registry, mise stops and leaves the lock file alone.
+can take a while for a large provider locked for many. If the lock covers only
+some platforms and one of its hashes is of no package in the registry, mise stops
+and leaves the lock file alone.
 
 `--package`, `--exclude-package` and `--age-exclude` take the address without the
 registry's host: `hashicorp/aws` for a provider, or
@@ -733,7 +735,10 @@ Not updated:
 - packages in a registry that needs a login: mise does not use the tokens of
   `terraform login`. Leave those out with `--exclude-package`.
 
-The new version of a module can need other providers, which mise does not look up.
+The lock file also has the constraints of modules that are elsewhere, and mise stays
+inside those. It cannot see one that reads the same as a constraint in your files,
+so with `--bump` such a module can refuse the new version. The new version of a
+module can also need other providers, which mise does not look up.
 Run `terraform init` in a [`verify`](/dev-tools/update-groups.html) task, or in the
 checks of the pull request, to find out.
 

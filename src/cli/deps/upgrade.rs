@@ -75,7 +75,8 @@ pub(super) struct DepsUpgrade {
     /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions updates
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
-    /// already accept the new release. Skips path, git and complex ranges.
+    /// already accept the new release. Skips path, git and, except for
+    /// Terraform, complex ranges.
     #[usage(long)]
     bump: bool,
 
@@ -252,6 +253,8 @@ impl DepsUpgrade {
             if !self.age_exclude.is_empty() && !planner.takes().release_age {
                 bail!("--age-exclude does not apply to {}", planner.name());
             }
+            let config = Config::get().await?;
+            custom::warn_unused(&config, planner.name())?;
             let planned = planner::run(planner, &self).await?;
             return Ok(planned.map(|planned| Upgrades {
                 planned: vec![planned],

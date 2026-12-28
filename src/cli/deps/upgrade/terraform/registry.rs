@@ -1,7 +1,7 @@
 //! Asks the registries of Terraform and OpenTofu for versions, their dates, and
-//! the hashes a lock file holds. A registry's reply can name any host, so no
-//! request has credentials for the registry; mise's own HTTP client sends a
-//! GitHub token or netrc login only to the host it is for.
+//! the hashes a lock file holds. The project names the registry, and its reply
+//! names further hosts, so no request has credentials: each leaves out the ones
+//! mise adds by host, and the planner runs them all without netrc logins.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -12,6 +12,7 @@ use eyre::{Result, WrapErr, bail, ensure, eyre};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
+use reqwest::header::HeaderMap;
 use semver::Version;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -29,6 +30,7 @@ const OPENTOFU: &str = REGISTRIES[1];
 /// A list of every release of one package.
 const MAX_LISTING: usize = 64 << 20;
 const MAX_CHECKSUMS: usize = 1 << 20;
+const MAX_SIGNATURE: usize = 1 << 20;
 const MAX_PACKAGE: u64 = 2 << 30;
 /// What a package unpacks to.
 const MAX_UNPACKED: u64 = 8 << 30;
@@ -371,6 +373,24 @@ impl Registry {
                     .into_iter()
                     .map(|sum| format!("zh:{sum}")),
             );
+            // Without a signed list, each platform's reply has its own only.
+            let platforms = match covered.is_empty() {
+                true => available.iter().collect_vec(),
+                false => covered.iter().collect_vec(),
+            };
+            let others = platforms
+                .into_iter()
+                .filter(|platform| any.keys().is_empty() && !any.packages.contains_key(*platform));
+            let sums: Vec<String> = stream::iter(others)
+                .map(async |platform| {
+                    let sum = self.download(package, new, platform).await?.shasum;
+                    ensure!(is_sha256(&sum), "the registry sent {sum:?} as a checksum");
+                    Ok(format!("zh:{sum}"))
+                })
+                .buffer_unordered(DOWNLOADS)
+                .try_collect()
+                .await?;
+            found.extend(sums);
         }
         let known = |platform: &String| any.hash(platform);
         found.extend(covered.iter().filter_map(known));
@@ -453,7 +473,7 @@ impl Registry {
         info!("downloading {url} for its hash");
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("package.zip");
-        HTTP.download_file_limited(url, &path, MAX_PACKAGE, None)
+        HTTP.download_file_with_headers_limited(url, &path, &HeaderMap::new(), MAX_PACKAGE, None)
             .await?;
         let sum = download.shasum.clone();
         tokio::task::spawn_blocking(move || {
@@ -491,6 +511,12 @@ impl Download {
         hashes.iter().find(valid).cloned()
     }
 
+    fn keys(&self) -> &[SigningKey] {
+        let keys = self.signing_keys.as_ref();
+        let keys = keys.and_then(|keys| keys.gpg_public_keys.as_deref());
+        keys.unwrap_or_default()
+    }
+
     /// The checksums of every file of the release, which its author signed. For
     /// a release without a key, only this package's, as Terraform has it.
     async fn checksums(&self) -> Result<Vec<String>> {
@@ -499,9 +525,7 @@ impl Download {
             "the registry sent {:?} as a checksum",
             self.shasum
         );
-        let keys = self.signing_keys.as_ref();
-        let keys = keys.and_then(|keys| keys.gpg_public_keys.as_deref());
-        let keys = keys.unwrap_or_default();
+        let keys = self.keys();
         if keys.is_empty() {
             let all = self.packages.values().flat_map(|package| &package.hashes);
             let all = all.filter_map(|hash| hash.strip_prefix("zh:"));
@@ -514,9 +538,12 @@ impl Download {
             .max_bytes(MAX_CHECKSUMS)
             .send()
             .await?;
+        let signature = self.follow(&self.shasums_signature_url)?;
         let signature = HTTP
-            .get_bytes(self.follow(&self.shasums_signature_url)?)
+            .get_async_with_headers(signature, &HeaderMap::new())
             .await?;
+        let signature = crate::http::buffer_body_with_limit(signature, MAX_SIGNATURE).await?;
+        let signature = signature.bytes().await?;
         let keys = keys.iter().map(|key| key.ascii_armor.as_str());
         mise_util::gpg::verify_with_armored_keys(keys, sums.as_bytes(), signature.as_ref())
             .wrap_err_with(|| format!("verifying {}", self.shasums_url))?;

@@ -52,7 +52,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         with open(LOG, "a") as log:
-            log.write(f"{self.path} {self.headers.get('Authorization')}\n")
+            log.write(f"{self.headers['Host']} {self.path} {self.headers.get('Authorization')}\n")
+        # A registry can send mise to any host.
+        if "/files/" in self.path and self.headers["Host"].startswith("127."):
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{self.server.server_port}{self.path}")
+            self.end_headers()
+            return
         body = self.answer(self.path.strip("/").split("/"))
         self.send_response(200 if body is not None else 404)
         self.send_header("Content-Type", "application/json")
@@ -269,3 +275,32 @@ assert_contains "$plan" "mise/upgrade-rest acme/vpc/aws,hashicorp/azurerm"
 # No request had a credential.
 assert_not_contains "cat $REQUESTS" "Bearer"
 assert_not_contains "cat $REQUESTS" "Basic"
+
+# Nor does a host that a registry names get a login that is for any host. The
+# one in url_replacements does.
+reset
+echo "default login user password secret" >"$HOME/.netrc"
+chmod 600 "$HOME/.netrc"
+: >"$REQUESTS"
+assert_succeed "mise deps upgrade terraform"
+assert_contains "cat $REQUESTS" "Basic"
+assert_contains "grep localhost $REQUESTS" "/files/"
+assert_not_contains "grep localhost $REQUESTS" "Basic"
+
+# A file that is left out still has constraints, which the lock names.
+reset
+sed -i.bak '/^module "vpc"/,/^}/d' deploy/main.tf
+rm deploy/*.bak
+mv modules/net/versions.tf deploy/versions.tf
+sed -i.bak 's/~> 5.0/>= 5.0/' deploy/main.tf
+rm deploy/*.bak
+assert "mise deps upgrade terraform --dry-run --exclude-path deploy/versions.tf" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+
+# A provider of the project's with this name no longer runs.
+reset
+cat >>mise.toml <<'TOML'
+[deps.terraform.upgrade]
+files = ["deploy/main.tf"]
+run = "touch ran"
+TOML
+assert_contains "mise deps upgrade terraform --dry-run 2>&1" "[deps.terraform.upgrade] is not used"

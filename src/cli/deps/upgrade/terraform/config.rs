@@ -1,5 +1,6 @@
 //! What a project's `*.tf` files and lock files say about versions, with where
 //! they say it, so that an edit replaces those characters and no others.
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
@@ -99,19 +100,31 @@ impl Address {
 /// A version constraint in a `*.tf` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Constraint {
+    /// What the file calls it, which an override file goes by.
+    pub name: String,
     pub address: Address,
     pub literal: Literal,
+}
+
+/// Where the module that a file calls comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Source {
+    /// A directory, as the file writes it.
+    Local(String),
+    Elsewhere,
+    /// An override file can leave it to the file it overrides.
+    Unsaid,
 }
 
 /// What one `*.tf` file says.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Config {
     pub providers: Vec<Constraint>,
+    /// The names of the providers it requires, with or without a version.
+    pub requires: BTreeSet<String>,
     pub modules: Vec<Constraint>,
-    /// The directories of the local modules it calls, as it writes them.
-    pub calls: Vec<String>,
-    /// Whether it calls a module that is not a local one.
-    pub calls_elsewhere: bool,
+    /// The modules it calls, by name.
+    pub calls: Vec<(String, Source)>,
 }
 
 fn parse(text: &str) -> Result<Body> {
@@ -137,19 +150,25 @@ impl Config {
         let settings = body.get_blocks("terraform");
         for block in settings.flat_map(|block| block.body.get_blocks("required_providers")) {
             for provider in block.body.attributes() {
-                let mut source = provider.key.as_str().to_owned();
+                let name = provider.key.as_str().to_owned();
+                config.requires.insert(name.clone());
+                let mut source = name.clone();
                 // `aws = "~> 5.0"` is the older way to write it.
                 let mut version = Literal::new(text, &provider.value);
-                for (name, value) in provider.value.as_object().into_iter().flatten() {
+                for (attribute, value) in provider.value.as_object().into_iter().flatten() {
                     let literal = Literal::new(text, value.expr());
-                    match (key(name), literal) {
+                    match (key(attribute), literal) {
                         (Some("source"), Some(literal)) => source = literal.text,
                         (Some("version"), literal) => version = literal,
                         _ => {}
                     }
                 }
                 if let (Some(address), Some(literal)) = (Address::provider(&source), version) {
-                    config.providers.push(Constraint { address, literal });
+                    config.providers.push(Constraint {
+                        name,
+                        address,
+                        literal,
+                    });
                 }
             }
         }
@@ -158,19 +177,29 @@ impl Config {
                 let attribute = block.body.get_attribute(name)?;
                 Literal::new(text, &attribute.value)
             };
+            let label = block.labels.first().map(|label| label.as_str());
+            let name = label.unwrap_or_default().to_owned();
             let Some(source) = string("source") else {
-                config.calls_elsewhere = true;
+                let source = match block.body.get_attribute("source") {
+                    Some(_) => Source::Elsewhere,
+                    None => Source::Unsaid,
+                };
+                config.calls.push((name, source));
                 continue;
             };
             if source.text.starts_with("./") || source.text.starts_with("../") {
-                config.calls.push(source.text);
+                config.calls.push((name, Source::Local(source.text)));
                 continue;
             }
-            config.calls_elsewhere = true;
+            config.calls.push((name.clone(), Source::Elsewhere));
             if let (Some(address), Some(literal)) =
                 (Address::module(&source.text), string("version"))
             {
-                config.modules.push(Constraint { address, literal });
+                config.modules.push(Constraint {
+                    name,
+                    address,
+                    literal,
+                });
             }
         }
         Ok(config)
@@ -339,7 +368,16 @@ resource "null_resource" "a" {
             read(&config.modules),
             ["terraform-aws-modules/vpc/aws ~> 5.0"]
         );
-        assert_eq!(config.calls, ["./modules/x"]);
+        let local = config
+            .calls
+            .iter()
+            .filter_map(|(name, source)| match source {
+                Source::Local(dir) => Some(format!("{name} {dir}")),
+                _ => None,
+            });
+        assert_eq!(local.collect::<Vec<_>>(), ["local ./modules/x"]);
+        assert_eq!(config.calls.len(), 4);
+        assert!(config.requires.contains("docker"));
         let edits = vec![(config.providers[0].literal.span.clone(), "~> 6.1".into())];
         let edited = apply(MAIN, edits);
         assert_eq!(edited, MAIN.replace("\"~> 5.0\" # and", "\"~> 6.1\" # and"));
