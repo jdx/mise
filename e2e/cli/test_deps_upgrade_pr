@@ -553,7 +553,7 @@ git -C here submodule --quiet update --init late
 run = "git -C here checkout -q main"
 [tasks.checks-out-old]
 run = """
-git submodule --quiet update --init absent
+git submodule --quiet update absent
 git -C absent checkout -q HEAD~1
 """
 [tasks.moved-head]
@@ -584,9 +584,13 @@ mise trust -q
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "the submodule here changed during verification"
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "submodules of submodules, which are not checked out: here/late."
 assert "git -C here branch --show-current" "main"
-# One that the task checks out has to have the new commit too.
+# One that the task checks out has to have the new commit too. It stays
+# registered.
+git submodule --quiet init absent
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify checks-out-old" "the submodule absent changed during verification"
 assert_fail "test -e absent/.git"
+assert "git config submodule.absent.url" "https://git.example/dep"
+git config --remove-section submodule.absent
 # With another commit checked out nothing is put back, but how to do it is said.
 start=$(git rev-parse HEAD)
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify moved-head" "these submodules can still have the new commits: absent, here."

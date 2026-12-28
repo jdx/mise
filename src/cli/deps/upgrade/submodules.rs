@@ -927,6 +927,8 @@ struct Checkout {
     /// Whether an index in it hid changes from `git status` already.
     hides: bool,
     /// The files with its git config and that of `nested`, and what is in them.
+    /// When it is not checked out, that of the repository, which can have it
+    /// registered.
     configs: Vec<(PathBuf, Vec<u8>)>,
 }
 
@@ -987,16 +989,18 @@ impl Checkouts {
             }
             let hides = head.is_some() && hides_changes(root, path)?;
             let mut configs = vec![];
-            if head.is_some() {
-                let nested = nested.iter().map(|(path, _)| path);
-                for path in std::iter::once(path).chain(nested) {
-                    let dir = root.join(path);
-                    let args = ["rev-parse", "--git-path", "config"];
-                    let config = dir.join(read(git(&dir).args(args))?);
-                    let bytes = std::fs::read(&config)
-                        .wrap_err_with(|| format!("reading {}", config.display()))?;
-                    configs.push((config, bytes));
-                }
+            let itself: &Path = match head {
+                Some(_) => path,
+                None => Path::new(""),
+            };
+            let nested_paths = nested.iter().map(|(path, _)| path.as_path());
+            for path in std::iter::once(itself).chain(nested_paths) {
+                let dir = root.join(path);
+                let args = ["rev-parse", "--git-path", "config"];
+                let config = dir.join(read(git(&dir).args(args))?);
+                let bytes = std::fs::read(&config)
+                    .wrap_err_with(|| format!("reading {}", config.display()))?;
+                configs.push((config, bytes));
             }
             Ok(Checkout {
                 path: path_text(path)?.to_owned(),
