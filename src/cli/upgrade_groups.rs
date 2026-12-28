@@ -2039,12 +2039,14 @@ async fn plan_group(
 
 /// What `req` would update to without its release age, next to `planned`, which
 /// it does update. A lockfile that a provider refreshes as a whole does not
-/// say what it moves, so nothing is listed for it.
+/// say what it moves, so nothing is listed for it. Nor for one that could run code
+/// from a release that is still too young.
 async fn waiting(mut req: Request, planned: &[Package]) -> Option<Vec<Waiting>> {
     if req
         .minimum_release_age
         .as_deref()
         .is_none_or(|age| age == "0s")
+        || deps_upgrade::builds_releases(&req.provider)
     {
         return Some(vec![]);
     }
@@ -2474,6 +2476,32 @@ fn canonical(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn releases_that_run_code_are_not_looked_at_early() {
+        for provider in ["uv", "poetry"] {
+            let req = Request {
+                provider: provider.into(),
+                selection: Selection::All,
+                bump: true,
+                minimum_release_age: Some("7d".into()),
+                age_exclude: vec![],
+                exclude_paths: vec![],
+                exclude_packages: vec![],
+                allowed_versions: Default::default(),
+                keep_tags: false,
+                dry_run: true,
+                breaking: None,
+                held: vec![],
+            };
+            // There is no such project here, so looking would fail.
+            let waiting = waiting(req, &[]).await;
+            assert!(
+                waiting.is_some_and(|waiting| waiting.is_empty()),
+                "{provider}"
+            );
+        }
+    }
+
     #[test]
     fn a_commit_message_template_words_the_subject() {
         let subject = |template: &str, breaking| Subject {
