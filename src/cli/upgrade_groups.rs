@@ -861,6 +861,13 @@ async fn run_groups(
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
     mise_util::sandbox::hide_environment_from_children()?;
+    // Found before anything here runs a program of the project's, which could
+    // change the checkout's remote or branch.
+    let dashboard = (declared.dashboard()
+        && !args.dry_run
+        && !declared.inherited
+        && declared.status_report.is_none())
+    .then(|| dashboard::Target::find(args.base.as_deref()));
     let Declared {
         root,
         mut config,
@@ -1035,16 +1042,14 @@ async fn run_groups(
         BTreeMap::new()
     };
 
-    // Found before the groups run programs that could change the checkout's
-    // remote or branch.
-    let dashboard = (config.dashboard && !args.dry_run && !inherited && status_report.is_none())
-        .then(|| dashboard::Target::find(args.base.as_deref()));
     let mut reports = vec![];
     let mut failed = vec![];
     let mut statuses = BTreeMap::new();
+    let mut checks = vec![];
     for name in &selected {
         let group = &config.groups[name];
         let mut status = Status::default();
+        let mut asked = vec![];
         let dir = dir_of(group);
         let result = if dir == cwd {
             let claims = &claims[name.as_str()];
@@ -1054,7 +1059,8 @@ async fn run_groups(
                     if ctx.watch {
                         dashboard::collect_held();
                     }
-                    let result = run_group(&ctx, name, group, claims, &mut status).await;
+                    let result =
+                        run_group(&ctx, name, group, claims, &mut status, &mut asked).await;
                     status.wait(dashboard::take_held());
                     result
                 }
@@ -1080,6 +1086,7 @@ async fn run_groups(
         };
         status.failed = result.is_err();
         statuses.insert(name.clone(), status);
+        checks.push((name, asked));
         match result {
             // A dry run shows each group as it is planned, as a group in
             // another directory does.
@@ -1098,6 +1105,26 @@ async fn run_groups(
     if args.json {
         miseprintln!("{}", serde_json::to_string_pretty(&reports)?);
     }
+    if status_report.is_some() || dashboard.is_some() {
+        // First, so that nothing about the dashboard can leave the box ticked.
+        finish(request, delegated, rebased, args.rebase_report.as_deref()).await;
+    }
+    // After every group, so that no pull request waits for what only the
+    // dashboard shows, or follows a plan that is not its own.
+    for (name, asked) in checks {
+        let Some(status) = statuses.get_mut(name) else {
+            continue;
+        };
+        for (req, planned) in asked {
+            let provider = req.provider.clone();
+            match waiting(req, &planned).await {
+                Some(waiting) => status.wait(waiting),
+                None => {
+                    status.unchecked.insert(provider);
+                }
+            }
+        }
+    }
     if let Some(report) = &status_report {
         // This run is for one group.
         if let Some(status) = statuses.values().next()
@@ -1106,8 +1133,6 @@ async fn run_groups(
             warn!("could not tell the parent run what the dashboard lists: {err}");
         }
     } else if let Some(target) = dashboard {
-        // First, so that nothing about the dashboard can leave the box ticked.
-        finish(request, delegated, rebased, args.rebase_report.as_deref()).await;
         if !ctx.watch {
             statuses.clear();
         }
@@ -1320,16 +1345,19 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
 }
 
 /// Plans `group` and opens its pull requests, or only reports them in a dry run.
+/// `checks` gets what to ask [`waiting`] once every group had its turn.
 async fn run_group(
     ctx: &Context<'_>,
     name: &str,
     group: &UpgradePrGroup,
     claims: &Claims,
     status: &mut Status,
+    checks: &mut Vec<(Request, Vec<Package>)>,
 ) -> Result<Vec<Report>> {
     let branch = group_branch(ctx.config, name);
-    let mut checks = vec![];
-    let jobs = plan_group(ctx, name, group, claims, &branch, &mut checks).await?;
+    let mut asked = vec![];
+    let jobs = plan_group(ctx, name, group, claims, &branch, &mut asked).await?;
+    *checks = asked;
     if ctx.args.dry_run {
         // A group whose updates are all breaking ones has no pull request of
         // its own to show; a real run still checks whether its old one landed.
@@ -1421,16 +1449,6 @@ async fn run_group(
             Err(err) => {
                 error!("{stale}: {err:#}");
                 failed.push(stale);
-            }
-        }
-    }
-    // Last, so that no pull request waits for what only the dashboard shows.
-    for (req, planned) in checks {
-        let provider = req.provider.clone();
-        match waiting(req, &planned).await {
-            Some(waiting) => status.wait(waiting),
-            None => {
-                status.unchecked.insert(provider);
             }
         }
     }

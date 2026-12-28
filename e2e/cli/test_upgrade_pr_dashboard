@@ -168,7 +168,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # LOG.refuse makes issues fail, as for a token without access.
             if os.path.exists(LOG + ".refuse"):
                 return self.send(403, {"message": "Resource not accessible by integration"})
-            return self.send(200, [i for i in ITEMS if first and i["state"] == query["state"]])
+            found = [i for i in ITEMS if first and i["state"] == query["state"]]
+            return self.send(200, found[::-1] if query["direction"] == "desc" else found)
         if path == REPO + "/pulls":
             pulls = [i for i in ITEMS if "pull_request" in i and i["state"] == query["state"]]
             head = query.get("head", "").partition(":")[2]
@@ -275,7 +276,7 @@ apply = 'sh "\$MISE_DEPS_ROOT/apply.sh"'
 
 [deps.hex.upgrade]
 files = ["hex.lock"]
-run = '[ -z "\$FAIL_HEX" ] || exit 1; echo bumped >hex.lock'
+run = 'echo hex >>"$PLANS"; [ -z "\$FAIL_HEX" ] || exit 1; echo bumped >hex.lock'
 
 [upgrade_prs]
 dashboard = true
@@ -322,8 +323,10 @@ assert "row 4 tools" '- Open: #2
 - Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
 assert "row 4 mix" '- Open: #3
 - Waiting for the minimum release age: `plug` `9.0`'
-# What waits is looked up once the pull request is there.
-assert "tail -n 1 $PLANS" "published"
+# What waits is looked up once the pull request is there and the groups after it
+# had their turn.
+assert "tail -n 2 $PLANS" "hex
+published"
 assert "row 4 hex" "- The last run failed. [Its log](http://127.0.0.1:$HTTP_PORT/acme/app/actions/runs/77) says why."
 assert "row 4 sub" '- Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
 assert "curl -fsS http://127.0.0.1:$HTTP_PORT/item/1 | jq -r .body" "<!-- mise dashboard for main -->
@@ -390,11 +393,33 @@ rm "$API_LOG.refuse"
 # A plan that changes the remote does not take the dashboard elsewhere, whether
 # or not the group itself goes through.
 assert_not_contains "row 4 mix" "#6"
+# Naming packages takes a plan before any group runs.
+assert_contains "cat mise.toml" 'mix = ["*"]'
+sed 's/^mix = \["\*"\]$/mix = ["ecto", "plug"]/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+git commit -qam "name the packages"
+git push -q "$REMOTE" HEAD:main
 MOVE_ORIGIN="http://127.0.0.1:$HTTP_PORT/acme/other.git" mise upgrade --pr --group mix || true
 assert "git remote get-url origin" "http://127.0.0.1:$HTTP_PORT/acme/other.git"
 assert_contains "row 4 mix" "- Open: #6"
 assert_not_contains "cat $API_LOG" "/acme/other/issues"
 git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+
+# An old dashboard that someone reopens does not take over from the one that
+# replaced it.
+closes 4
+mise upgrade --pr --group hex
+new=$(curl -fsS "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues?state=open&direction=desc" |
+  jq '[.[] | select(.title == "Dependency dashboard")][0].number')
+for change in '4 {"state":"open"}' "$new {\"body\":\"<!-- mise dashboard for main -->\"}"; do
+  curl -fsS -X PATCH -H 'Content-Type: application/json' -d "${change#* }" \
+    "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/pulls/${change%% *}" >/dev/null
+done
+old=$(writes 4)
+mise upgrade --pr --group hex
+assert "writes 4" "$old"
+assert "writes $new" "1"
+assert_contains "curl -fsS http://127.0.0.1:$HTTP_PORT/item/$new | jq -r .body" "### hex"
 
 # It is off unless the project asks for it.
 sed 's/^dashboard = true$//' mise.toml >mise.toml.new

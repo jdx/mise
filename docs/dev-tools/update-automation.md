@@ -248,7 +248,8 @@ and still publishes its pull requests.
 mise finds the issue by a hidden marker, and only trusts one opened by a bot, or
 by an owner, member or collaborator of the repository. You can rename it, but
 runs overwrite its text. If you close it, the next run opens another: remove
-`dashboard = true` first. Pull requests into another base branch get a dashboard
+`dashboard = true` first. If several are open, for example because you reopened
+an old one, runs edit only the newest. Pull requests into another base branch get a dashboard
 of their own.
 
 The workflow that mise generates runs one update at a time. If you also run

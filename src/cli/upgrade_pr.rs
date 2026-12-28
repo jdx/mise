@@ -3301,9 +3301,10 @@ impl GithubRepo {
     }
 
     /// The number and text of the open issue that is the dependency dashboard,
-    /// which starts with `marker`,
-    /// the oldest if there are several. Anyone can open an issue that looks
-    /// like it, so only one by someone the repository let in counts.
+    /// which starts with `marker`. The newest if there are several: an old one
+    /// that someone reopened does not take over from the one that replaced it.
+    /// Anyone can open an issue that looks like it, so only one by someone the
+    /// repository let in counts.
     async fn dashboard(&self, marker: &str) -> Result<Option<(u64, String)>> {
         #[derive(Deserialize)]
         struct Issue {
@@ -3318,7 +3319,7 @@ impl GithubRepo {
             url.query_pairs_mut()
                 .append_pair("state", "open")
                 .append_pair("sort", "created")
-                .append_pair("direction", "asc")
+                .append_pair("direction", "desc")
                 .append_pair("per_page", "100")
                 .append_pair("page", &page.to_string());
             let issues: Vec<Issue> = self.request(Method::GET, url, None).await?;
