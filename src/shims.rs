@@ -2600,7 +2600,7 @@ fn existing_lazy_shims(
             && !is_plugin_launcher(&path)
         {
             // The shim may be from another Windows shim mode, which names it differently.
-            kept.extend(shim_file_names(mise_bin, &key));
+            kept.extend(shim_file_names(mise_bin, shim_file_stem(&name)));
         }
     }
     Ok(kept)
@@ -2970,6 +2970,20 @@ fn platform_shim_names(mise_bin: &Path, bin: &str) -> Vec<String> {
         shim_file_names(mise_bin, &stem.to_string_lossy())
     } else {
         shim_file_names(mise_bin, bin)
+    }
+}
+
+/// The name [`shim_file_names`] gave a shim file for. Unlike [`shim_name_key`] it drops one
+/// suffix only: `tool.cmd.exe` is the shim called `tool.cmd`.
+fn shim_file_stem(file: &str) -> &str {
+    match file.rsplit_once('.') {
+        Some((stem, ext))
+            if cfg!(windows)
+                && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("cmd")) =>
+        {
+            stem
+        }
+        _ => file,
     }
 }
 
@@ -3851,8 +3865,17 @@ mod tests {
     #[test]
     fn a_kept_shim_keeps_the_dots_in_its_name() {
         let mise_bin = Path::new("mise.exe");
-        for file in shim_file_names(mise_bin, "tool.part") {
-            assert_eq!(shim_name_key(&file), "tool.part");
+        assert_eq!(shim_file_stem("tool"), "tool");
+        assert_eq!(shim_file_stem("tool.part"), "tool.part");
+        for name in ["tool.part", "tool.cmd"] {
+            for file in [format!("{name}.exe"), format!("{name}.cmd")] {
+                assert_eq!(shim_file_stem(&file), name);
+                assert!(
+                    shim_file_names(mise_bin, shim_file_stem(&file))
+                        .iter()
+                        .all(|kept| kept.starts_with(name))
+                );
+            }
         }
         for file in platform_shim_names(mise_bin, "Python3.12") {
             assert_eq!(shim_name_key(&file), "python3");
