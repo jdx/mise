@@ -13,6 +13,7 @@ import hashlib
 import http.server
 import io
 import json
+import os
 import sys
 import zipfile
 
@@ -53,12 +54,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with open(LOG, "a") as log:
             log.write(f"{self.headers['Host']} {self.path} {self.headers.get('Authorization')}\n")
-        # A registry can send mise to any host.
-        if "/files/" in self.path and self.headers["Host"].startswith("127."):
-            self.send_response(302)
-            self.send_header("Location", f"http://localhost:{self.server.server_port}{self.path}")
-            self.end_headers()
-            return
         body = self.answer(self.path.strip("/").split("/"))
         self.send_response(200 if body is not None else 404)
         self.send_header("Content-Type", "application/json")
@@ -91,7 +86,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             platform = "_".join(rest[2:])
             reply = {
                 "filename": f"provider_{version}_{platform}.zip",
-                "download_url": f"/files/{path}/{version}/{platform}",
+                # A registry can name any host.
+                "download_url": f"{elsewhere()}/files/{path}/{version}/{platform}",
                 "shasums_url": "/none",
                 "shasums_signature_url": "/none",
                 "shasum": zip_hash(path, version, platform),
@@ -102,6 +98,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply["packages"] = {p: hashes(p) for p in PLATFORMS}
             return reply
         return None if opentofu else {"published_at": date(known[version])}
+
+
+def elsewhere():
+    return "https://localhost/terraform" if os.path.exists(LOG + ".elsewhere") else ""
 
 
 def date(days):
@@ -276,16 +276,22 @@ assert_contains "$plan" "mise/upgrade-rest acme/vpc/aws,hashicorp/azurerm"
 assert_not_contains "cat $REQUESTS" "Bearer"
 assert_not_contains "cat $REQUESTS" "Basic"
 
-# Nor does a host that a registry names get a login that is for any host. The
-# one in url_replacements does.
+# Nor does a host that a registry names get a login the user has for it.
 reset
-echo "default login user password secret" >"$HOME/.netrc"
-chmod 600 "$HOME/.netrc"
+touch "$REQUESTS.elsewhere"
 : >"$REQUESTS"
+mkdir -p "$HOME/.config/mise"
+cat >"$HOME/.config/mise/config.toml" <<TOML
+[settings.url_replacements]
+"https://registry.terraform.io" = "$url/terraform"
+"https://localhost" = "http://localhost:$HTTP_PORT"
+[settings.http.credentials."localhost:$HTTP_PORT"]
+command = "echo secret"
+TOML
+sed -i.bak '/url_replacements/,/^$/d' mise.toml
 assert_succeed "mise deps upgrade terraform"
-assert_contains "cat $REQUESTS" "Basic"
 assert_contains "grep localhost $REQUESTS" "/files/"
-assert_not_contains "grep localhost $REQUESTS" "Basic"
+assert_not_contains "grep localhost $REQUESTS" "Bearer"
 
 # A file that is left out still has constraints, which the lock names.
 reset
