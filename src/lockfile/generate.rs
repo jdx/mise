@@ -266,12 +266,14 @@ fn resolution_key(ba: &crate::args::BackendArg, tv: &ToolVersion, platform: &Pla
         install_env,
         platform.to_key(),
         tv.request.is_global_config_tool(),
-        // Two lockfiles can have a `nix:` tool from different nixpkgs revisions.
-        tv.lock_platforms
-            .values()
-            .map(|info| (&info.nix_record, &info.checksum))
-            .filter(|(record, _)| record.is_some())
-            .collect_vec(),
+        // Two lockfiles can have a `nix:` tool from different nixpkgs revisions. Which of them
+        // a platform is locked from also depends on the platforms that have an entry.
+        (ba.backend_type() == BackendType::Nix).then(|| {
+            tv.lock_platforms
+                .iter()
+                .map(|(platform, info)| (platform, &info.nix_record, &info.checksum))
+                .collect_vec()
+        }),
     )
 }
 
@@ -3088,6 +3090,27 @@ mod tests {
         assert_eq!(locked("nix:sample", "1.0"), (true, false));
         assert_eq!(locked("nix:sample", "2.0"), (false, true));
         assert_eq!(locked("aqua:owner/sample", "1.0"), (false, true));
+    }
+
+    #[test]
+    fn a_nix_result_is_not_shared_when_other_platforms_have_an_entry() {
+        let ba = BackendArg::new("nix:sample".into(), Some("nix:sample".into()));
+        let request =
+            ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument).unwrap();
+        let mut tv = ToolVersion::new(request, "1.0".into());
+        tv.lock_platforms.insert(
+            "linux-x64".into(),
+            PlatformInfo {
+                nix_record: Some("nixpkgs-v1-sha256:old".into()),
+                ..Default::default()
+            },
+        );
+        let platform = Platform::parse("macos-arm64").unwrap();
+        // macos-arm64 is locked from the build of linux-x64, but not if it has its own entry.
+        let missing = resolution_key(&ba, &tv, &platform);
+        tv.lock_platforms
+            .insert("macos-arm64".into(), PlatformInfo::default());
+        assert_ne!(missing, resolution_key(&ba, &tv, &platform));
     }
 
     #[tokio::test]
