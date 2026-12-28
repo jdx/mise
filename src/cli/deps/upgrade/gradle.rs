@@ -179,7 +179,12 @@ fn reaches(path: &Path, user: &Path) -> bool {
 
 /// The catalog `name` that the script at `user` has, out of `paths`, or None when mise
 /// cannot tell.
-fn nearest<'a>(paths: impl Iterator<Item = &'a Path>, name: &str, user: &Path) -> Option<&'a Path> {
+fn nearest<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+    name: &str,
+    user: &Path,
+    is_build: &dyn Fn(&Path) -> bool,
+) -> Option<&'a Path> {
     let file = format!("{name}.versions.toml");
     let mut near = vec![];
     for path in paths.filter(|path| path.ends_with(&file)) {
@@ -189,13 +194,15 @@ fn nearest<'a>(paths: impl Iterator<Item = &'a Path>, name: &str, user: &Path) -
             false => dir,
         };
         if user.starts_with(build) {
-            near.push((build.components().count(), path));
+            // The projects in a build have its catalogs, whatever is next to them.
+            near.push(((is_build(build), build.components().count()), path));
         }
     }
-    let most = near.iter().map(|(depth, _)| *depth).max();
-    let mut near = near.into_iter().filter(|(depth, _)| Some(*depth) == most);
+    let count = near.len();
+    let most = near.iter().map(|(rank, _)| *rank).max();
+    let mut near = near.into_iter().filter(|(rank, _)| Some(*rank) == most);
     match (near.next(), near.next()) {
-        (Some((_, path)), None) => Some(path),
+        (Some(((is_build, _), path)), None) if is_build || count == 1 => Some(path),
         _ => None,
     }
 }
@@ -299,8 +306,12 @@ impl Project {
             let known = shared_versions.iter();
             let known = known.filter(|(_, v)| v.accessor == used.version);
             let known = known.collect_vec();
-            let paths = known.iter().map(|(path, _)| path.as_path());
-            let nearest = nearest(paths, &used.catalog, &user);
+            let named = known.iter().map(|(path, _)| path.as_path());
+            let is_build = |dir: &Path| {
+                let mut files = paths.iter();
+                files.any(|path| path.parent() == Some(dir) && is_settings(path))
+            };
+            let nearest = nearest(named, &used.catalog, &user, &is_build);
             // When it can be one of several, all of them stay.
             let known = known.into_iter();
             for (path, shared) in known.filter(|(path, _)| nearest.is_none_or(|n| n == path)) {
@@ -736,7 +747,10 @@ log = { module = "a:log", version.ref = "my-log" }"#;
         let project = read(&[
             ("gradle/libs.versions.toml", catalog),
             ("gradle/test.versions.toml", catalog),
+            ("settings.gradle.kts", ""),
+            ("other/settings.gradle.kts", ""),
             ("other/gradle/libs.versions.toml", catalog),
+            ("other/app/gradle/libs.versions.toml", catalog),
             ("other/app/build.gradle.kts", script),
         ]);
         assert_eq!(
@@ -744,6 +758,7 @@ log = { module = "a:log", version.ref = "my-log" }"#;
             [
                 "gradle/libs.versions.toml a:log 1.0",
                 "gradle/test.versions.toml a:log 1.0",
+                "other/app/gradle/libs.versions.toml a:log 1.0",
                 "other/gradle/libs.versions.toml a:log,a:y 1.0",
             ]
         );
