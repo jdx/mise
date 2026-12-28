@@ -139,18 +139,32 @@ fn run_id(repo: &GithubRepo) -> Option<u64> {
     std::env::var("GITHUB_RUN_ID").ok()?.parse().ok()
 }
 
+/// The repository and the branch a dashboard is for.
+pub(in crate::cli) struct Target {
+    repo: GithubRepo,
+    base: String,
+}
+
+impl Target {
+    /// The checkout's remote, and `base` or else its current branch.
+    pub(in crate::cli) fn find(base: Option<&str>) -> Result<Self> {
+        let (_, repo, base) = super::remote_repo(base, "the dependency dashboard")?;
+        Ok(Self { repo, base })
+    }
+}
+
 /// Writes the dashboard issue, or opens it. `groups` are all the project's, in
 /// order, `owner` says which one a branch belongs to, and `found` is what this
 /// run found for those it covered. Only warns when it cannot: the pull
 /// requests are what the run is for.
 pub(in crate::cli) async fn publish(
-    base: Option<&str>,
+    target: Result<Target>,
     groups: &[String],
     owner: impl Fn(&str) -> Option<String>,
     mut found: BTreeMap<String, Status>,
 ) {
     let publish = async {
-        let (_, repo, base) = super::remote_repo(base, "the dependency dashboard")?;
+        let Target { repo, base } = target?;
         let mut open: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for (number, branch) in repo.open_mise_pulls(&base).await? {
             if let Some(group) = owner(&branch) {

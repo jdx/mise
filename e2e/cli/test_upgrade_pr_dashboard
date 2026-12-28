@@ -240,13 +240,23 @@ git remote add origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
 # One old release, and one from just now.
 cat >plan.sh <<'SH'
 cat >/dev/null
+if [ -n "$MOVE_ORIGIN" ]; then git -C CHECKOUT remote set-url origin "$MOVE_ORIGIN"; fi
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 out=
 if grep -q '^ecto 1.0$' mix.exs; then
   out='{"name":"ecto","path":"mix.exs","from":"1.0","to":"2.0","published_at":"2026-01-01T00:00:00Z"},'
 fi
+# Whether the pull request is there already when this plan is made.
+if git --git-dir=REMOTE rev-parse -q --verify mise/upgrade-mix >/dev/null; then
+  echo published >>PLANS
+else
+  echo planning >>PLANS
+fi
 echo "[$out{\"name\":\"plug\",\"path\":\"mix.exs\",\"from\":\"1.0\",\"to\":\"9.0\",\"published_at\":\"$now\"}]"
 SH
+PLANS=$PWD/../plans.log
+sed "s|REMOTE|$REMOTE|; s|PLANS|$PLANS|; s|CHECKOUT|$PWD|" plan.sh >plan.sh.new
+mv plan.sh.new plan.sh
 cat >apply.sh <<'SH'
 cat >/dev/null
 sed 's/^ecto 1.0$/ecto 2.0/' mix.exs >mix.exs.new
@@ -312,6 +322,8 @@ assert "row 4 tools" '- Open: #2
 - Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
 assert "row 4 mix" '- Open: #3
 - Waiting for the minimum release age: `plug` `9.0`'
+# What waits is looked up once the pull request is there.
+assert "tail -n 1 $PLANS" "published"
 assert "row 4 hex" "- The last run failed. [Its log](http://127.0.0.1:$HTTP_PORT/acme/app/actions/runs/77) says why."
 assert "row 4 sub" '- Waiting for the minimum release age: `github:acme/tool` `2.0.0`'
 assert "curl -fsS http://127.0.0.1:$HTTP_PORT/item/1 | jq -r .body" "<!-- mise dashboard for main -->
@@ -374,6 +386,15 @@ assert_contains "mise upgrade --pr --group mix 2>&1" "could not update the depen
 assert "curl -fsS http://127.0.0.1:$HTTP_PORT/item/6 | jq -r .state" "open"
 assert_contains "git -C $REMOTE show mise/upgrade-mix:mix.exs" "ecto 3.0"
 rm "$API_LOG.refuse"
+
+# A plan that changes the remote does not take the dashboard elsewhere, whether
+# or not the group itself goes through.
+assert_not_contains "row 4 mix" "#6"
+MOVE_ORIGIN="http://127.0.0.1:$HTTP_PORT/acme/other.git" mise upgrade --pr --group mix || true
+assert "git remote get-url origin" "http://127.0.0.1:$HTTP_PORT/acme/other.git"
+assert_contains "row 4 mix" "- Open: #6"
+assert_not_contains "cat $API_LOG" "/acme/other/issues"
+git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
 
 # It is off unless the project asks for it.
 sed 's/^dashboard = true$//' mise.toml >mise.toml.new

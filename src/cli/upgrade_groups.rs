@@ -1035,6 +1035,10 @@ async fn run_groups(
         BTreeMap::new()
     };
 
+    // Found before the groups run programs that could change the checkout's
+    // remote or branch.
+    let dashboard = (config.dashboard && !args.dry_run && !inherited && status_report.is_none())
+        .then(|| dashboard::Target::find(args.base.as_deref()));
     let mut reports = vec![];
     let mut failed = vec![];
     let mut statuses = BTreeMap::new();
@@ -1101,7 +1105,7 @@ async fn run_groups(
         {
             warn!("could not tell the parent run what the dashboard lists: {err}");
         }
-    } else if config.dashboard && !args.dry_run && !inherited {
+    } else if let Some(target) = dashboard {
         // First, so that nothing about the dashboard can leave the box ticked.
         finish(request, delegated, rebased, args.rebase_report.as_deref()).await;
         if !ctx.watch {
@@ -1109,13 +1113,7 @@ async fn run_groups(
         }
         let groups = config.groups.keys().cloned().collect_vec();
         let owner = |branch: &str| owning_group(&config, branch).ok();
-        Box::pin(dashboard::publish(
-            args.base.as_deref(),
-            &groups,
-            owner,
-            statuses,
-        ))
-        .await;
+        Box::pin(dashboard::publish(target, &groups, owner, statuses)).await;
     }
     if !failed.is_empty() {
         bail!(
@@ -1330,7 +1328,8 @@ async fn run_group(
     status: &mut Status,
 ) -> Result<Vec<Report>> {
     let branch = group_branch(ctx.config, name);
-    let jobs = plan_group(ctx, name, group, claims, &branch, status).await?;
+    let mut checks = vec![];
+    let jobs = plan_group(ctx, name, group, claims, &branch, &mut checks).await?;
     if ctx.args.dry_run {
         // A group whose updates are all breaking ones has no pull request of
         // its own to show; a real run still checks whether its old one landed.
@@ -1425,6 +1424,16 @@ async fn run_group(
             }
         }
     }
+    // Last, so that no pull request waits for what only the dashboard shows.
+    for (req, planned) in checks {
+        let provider = req.provider.clone();
+        match waiting(req, &planned).await {
+            Some(waiting) => status.wait(waiting),
+            None => {
+                status.unchecked.insert(provider);
+            }
+        }
+    }
     if !failed.is_empty() {
         bail!("could not update {}", failed.join(", "));
     }
@@ -1432,14 +1441,15 @@ async fn run_group(
 }
 
 /// The pull requests `group` opens: its own, and one for each breaking
-/// update it separates.
+/// update it separates. For the dashboard, `checks` gets what to ask
+/// [`waiting`] afterwards.
 async fn plan_group(
     ctx: &Context<'_>,
     name: &str,
     group: &UpgradePrGroup,
     claims: &Claims,
     branch: &str,
-    status: &mut Status,
+    checks: &mut Vec<(Request, Vec<Package>)>,
 ) -> Result<Vec<Job>> {
     // A group that separates breaking updates keeps them apart when it
     // applies, too: its own pull request takes no breaking change, and a
@@ -1483,12 +1493,7 @@ async fn plan_group(
         if ctx.watch {
             let mut req = request(provider, selection.clone(), false);
             req.breaking = None;
-            match waiting(req, &plan.packages).await {
-                Some(waiting) => status.wait(waiting),
-                None => {
-                    status.unchecked.insert(provider.clone());
-                }
-            }
+            checks.push((req, plan.packages.clone()));
         }
         let Split { separate, together } = split_breaking(branch, group.breaking, &plan.packages);
         if separate.is_empty() {
