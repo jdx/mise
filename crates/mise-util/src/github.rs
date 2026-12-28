@@ -1814,12 +1814,13 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
     );
     // A `url_replacements` rule for this listing makes it the source, with
     // the files fetched as for a private repository.
-    if mirrors_github_metadata(api_url, repo)
-        && !crate::versions_host::github_api_url_is_replaced(&url)
-    {
-        if !mirrors_commit(commit) {
-            return typed_repo_dir_from_api(&url, api_url, repo, commit, path).await;
-        }
+    let mirrored = mirrors_github_metadata(api_url, repo)
+        && !crate::versions_host::github_api_url_is_replaced(&url);
+    let source = ListingSource::of(commit, mirrored);
+    if source == ListingSource::TypedApi {
+        return typed_repo_dir_from_api(&url, api_url, repo, commit, path).await;
+    }
+    if source == ListingSource::Mirror {
         let what = match path {
             "" => format!("the root of {repo} at {commit}"),
             _ => format!("{path} in {repo} at {commit}"),
@@ -1854,6 +1855,28 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         }
     }
     repo_dir_from_api(&url, api_url, repo, path).await
+}
+
+/// Where [`list_repo_dir`] asks first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingSource {
+    /// mise-versions.
+    Mirror,
+    /// GitHub in its place, see [`typed_repo_dir_from_api`].
+    TypedApi,
+    /// GitHub, or what stands in for it, as mise-versions is not used.
+    Api,
+}
+
+impl ListingSource {
+    /// `mirrored` is whether mise-versions is asked about the repository.
+    fn of(commit: &str, mirrored: bool) -> Self {
+        match (mirrored, mirrors_commit(commit)) {
+            (true, true) => Self::Mirror,
+            (true, false) => Self::TypedApi,
+            (false, _) => Self::Api,
+        }
+    }
 }
 
 /// Whether `path` is the `.github` directory of a repository or inside it.
