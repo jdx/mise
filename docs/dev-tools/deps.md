@@ -606,7 +606,8 @@ they include with `-r` and `-c`. Files that Git ignores are left out.
 pip, `pip-compile` or uv does every lookup, with its own configuration and the
 options in the files, so private indexes and their credentials work as usual.
 mise never asks an index itself. pip picks versions for the Python and the platform it runs on,
-so a pin whose marker does not match them stays, and so does a file that
+so a pin whose marker does not match them stays. A package that is pinned more than
+once, for different environments, stays in all of them. So does a file that
 `pip-compile` wrote with another version of Python.
 
 Editable installs, paths, Git repositories and URLs stay as they are, and what

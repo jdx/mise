@@ -228,3 +228,14 @@ git -c user.name=t -c user.email=t@example.com commit -qm init
 assert_contains "mise upgrade --pr --dry-run --group python 2>&1" "its update has a breaking one of helper"
 sed -i.bak 's/"separate"/"together"/' mise.toml
 assert_contains "mise upgrade --pr --dry-run --group python 2>&1" "wants-helper"
+
+# pip only knows the versions for its own Python, so a package that has a pin for
+# each stays, and mise says so.
+mkdir "$HOME/several"
+cd "$HOME/several" || exit 1
+cat >requirements.txt <<'TXT'
+django==4.2 ; python_version < "3.12"
+django==5.2 ; python_version >= "3.12"
+TXT
+assert_contains "mise deps upgrade pip --package django 2>&1" "leaving django as it is: it has several requirements"
+assert_contains "mise deps upgrade pip 2>&1" "it has several requirements for different environments"

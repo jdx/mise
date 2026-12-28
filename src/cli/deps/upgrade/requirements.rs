@@ -865,6 +865,12 @@ impl Project {
             manifests.texts.push((run.root.join(path), text));
         }
         manifests.settle(false);
+        // Another file can still have one to update.
+        for name in &run.selected {
+            if let Some(why) = manifests.skipped.get(name) {
+                info!("leaving {name} as it is: {why}");
+            }
+        }
         let names = manifests.names();
         let selected = run.selected.iter().filter(|name| names.contains(*name));
         let selected = selected.cloned().collect_vec();
