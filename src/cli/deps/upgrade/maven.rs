@@ -134,8 +134,8 @@ impl Project {
                     continue;
                 }
                 // An edit of the file it leads to would not count what uses the link.
-                let target = root.canonicalize()?;
-                let target = root.join(&file).canonicalize()?.strip_prefix(target);
+                let target = root.join(&file).canonicalize()?;
+                let target = target.strip_prefix(root.canonicalize()?);
                 if let Ok(target) = target.map(Path::to_owned)
                     && self.files.remove(&target).is_some()
                 {
