@@ -246,7 +246,9 @@ plan.
   you changed the branch's protection.
 
 Store it as a [masked and protected CI/CD variable](https://docs.gitlab.com/ci/variables/#add-a-cicd-variable-to-a-project)
-named `MISE_GITLAB_TOKEN`. The job's own `CI_JOB_TOKEN` cannot open merge
+named `MISE_GITLAB_TOKEN`. A protected variable reaches only protected branches,
+so [protect the default branch](https://docs.gitlab.com/user/project/repository/branches/protected/)
+if it is not. The job's own `CI_JOB_TOKEN` cannot open merge
 requests.
 
 ### Scheduled pipeline {#gitlab-ci}
@@ -325,12 +327,15 @@ To start the pipeline when the box is ticked, let a webhook do it:
        - |
          number=$(mise exec jq -- jq -r '
            select(.object_attributes.noteable_type == "MergeRequest")
-           | select(.object_attributes.note | contains("- [x] <!-- mise rebase -->"))
+           | select(.object_attributes.note | test("- \\[[xX]\\] <!-- mise rebase -->"))
            | .merge_request.iid' "$TRIGGER_PAYLOAD")
          [ -n "$number" ] || exit 0
          git remote set-url origin "$CI_PROJECT_URL.git"
          mise upgrade --pr --pr-rebase "$number"
    ```
+
+4. Keep your other jobs out of these pipelines too, with `rules` that leave out
+   `$CI_PIPELINE_SOURCE == "trigger"`. Anyone who can comment starts one.
 
 The payload decides only which merge request mise looks at. mise reads the
 merge request again and does nothing unless it opened that merge request and the
@@ -349,6 +354,8 @@ a redirect with it:
 - Tokens from [`gitlab_tokens.toml`](/dev-tools/github-tokens.html),
   the glab CLI, a [credential command](/dev-tools/github-tokens.html#credential-command)
   or git's credential helpers belong to a host already.
+- A server with plain `http` gets none of them, unless it is on the same computer or
+  `GITLAB_HOST` names it with `http://`.
 
 mise takes a self-managed server for GitLab when `GITLAB_HOST` names it, when it
 runs the CI job, or when `gitlab_tokens.toml` or glab has a token for it. For any

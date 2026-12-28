@@ -149,8 +149,9 @@ pub(super) struct DepsUpgrade {
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
-    /// are left out. The tools it runs do not see the token variables of GitHub
-    /// or of the service the project is on. The checkout is left as it was.
+    /// are left out. The package managers and commands it runs do not see the
+    /// token variables of GitHub or of the service the project is on. The
+    /// checkout is left as it was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
     /// that changes nothing closes the pull request mise opened once every

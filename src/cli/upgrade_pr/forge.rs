@@ -18,6 +18,25 @@ use super::{
     BODY_MARKER, Target, closed, has_rebase_box, notes, rebase_box, rebase_ticked, untick_rebase,
 };
 
+/// The environment variables that say who a commit is by. None leave it to git.
+pub(super) type Identity = Vec<(&'static str, String)>;
+
+pub(super) fn identity(name: &str, email: &str) -> Identity {
+    vec![
+        ("GIT_AUTHOR_NAME", name.to_string()),
+        ("GIT_AUTHOR_EMAIL", email.to_string()),
+        ("GIT_COMMITTER_NAME", name.to_string()),
+        ("GIT_COMMITTER_EMAIL", email.to_string()),
+    ]
+}
+
+/// [`identity`], without the variables that someone set.
+pub(super) fn missing_identity(name: &str, email: &str) -> Identity {
+    let mut missing = identity(name, email);
+    missing.retain(|(var, _)| std::env::var(var).map_or(true, |value| value.is_empty()));
+    missing
+}
+
 /// The repository a git remote URL names, on the service that hosts it.
 pub(super) fn from_remote_url(remote: &str) -> Result<Box<dyn Forge>> {
     let address = Address::parse(remote);
@@ -182,7 +201,7 @@ pub(super) trait Forge: std::fmt::Debug {
 
     /// The name and email address to commit as in a CI job whose checkout has
     /// none.
-    async fn ci_identity(&self) -> Result<Option<(String, String)>>;
+    async fn ci_identity(&self) -> Result<Identity>;
 
     /// Whether the git remote URL `remote` names this repository.
     fn is_at(&self, remote: &str) -> bool;

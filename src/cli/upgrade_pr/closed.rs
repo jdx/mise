@@ -13,7 +13,7 @@ use crate::hash::hash_sha256_to_str;
 use super::deps_upgrade::PlannedChange;
 use super::forge::{Forge, PullCommit, PullRequest};
 use super::lock_changes::LockChange;
-use super::{GitRepo, Target, ToolChange, has_trailers, is_fixup, names_branch};
+use super::{GitRepo, Target, ToolChange, has_trailers, is_fixup};
 
 /// Starts the line that names the updates in a description.
 const MARKER: &str = "<!-- mise updates:";
@@ -114,16 +114,17 @@ impl Updates {
 
 /// Whether a pull request for `branch` had mise's commit and its fixups alone.
 /// A merge brings in other commits, whoever made it. A commit whose tree is
-/// not known counts by its trailer: at most, an update someone declined
-/// together with their own change to it is not offered again.
+/// not known may be someone's amend of mise's, so it does not count: at worst,
+/// an update someone declined is offered once more.
 fn only_own(commits: &[PullCommit], branch: &str, fixup_authors: &[String]) -> bool {
     !commits.is_empty()
         && commits.iter().all(|commit| {
             commit.parents <= 1
-                && (match &commit.tree {
-                    Some(tree) => has_trailers(&commit.message, branch, tree),
-                    None => names_branch(&commit.message, branch),
-                } || is_fixup(&commit.message, &commit.author, branch, fixup_authors))
+                && (commit
+                    .tree
+                    .as_ref()
+                    .is_some_and(|tree| has_trailers(&commit.message, branch, tree))
+                    || is_fixup(&commit.message, &commit.author, branch, fixup_authors))
         })
 }
 

@@ -1555,14 +1555,14 @@ where
     // Committed before verification, so nothing the task writes can get in.
     git.check_head(&start.head)?;
     let identity = match git.git(&["config", "user.email"]) {
-        Ok(_) => None,
+        Ok(_) => vec![],
         Err(_) => repo.ci_identity().await?,
     };
     let commit = git.commit_paths(
         &start.head.commit,
         (&files, &start.gitlinks),
         &message,
-        (&target.branch, identity.as_ref()),
+        (&target.branch, &identity),
         !opts.upgrades.is_empty() && opts.verify.is_some(),
     )?;
 
@@ -1931,7 +1931,8 @@ pub(super) fn token_vars() -> &'static [&'static str] {
             let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
             Ok(forge::from_remote_url(&git.remote_url(REMOTE)?)?.token_vars())
         };
-        find().unwrap_or_default()
+        // Without a repository to publish to, any of them may be the one.
+        find().unwrap_or(gitlab::TOKEN_VARS)
     })
 }
 
@@ -2752,12 +2753,6 @@ fn is_fixup(message: &str, author: &str, branch: &str, authors: &[String]) -> bo
         .any(|listed| !listed.is_empty() && listed.eq_ignore_ascii_case(author.trim()))
 }
 
-/// Whether `message` carries the trailer mise writes for `branch`.
-fn names_branch(message: &str, branch: &str) -> bool {
-    let branch = format!("{TRAILER}: {branch}");
-    message.lines().any(|line| line.trim_end() == branch)
-}
-
 /// Whether `message` carries the trailers mise writes for `branch` and `tree`.
 fn has_trailers(message: &str, branch: &str, tree: &str) -> bool {
     let branch = format!("{TRAILER}: {branch}");
@@ -3114,7 +3109,7 @@ impl GitRepo {
         head: &str,
         (files, gitlinks): (&[PathBuf], &deps_upgrade::submodules::Gitlinks),
         message: &str,
-        (branch, identity): (&str, Option<&(String, String)>),
+        (branch, identity): (&str, &forge::Identity),
         verify_tree: bool,
     ) -> Result<String> {
         let tmp = tempfile::tempdir()?;
@@ -3165,13 +3160,7 @@ impl GitRepo {
         // Unsigned: a signing prompt has no terminal here, and the commit is
         // replaced by the next run anyway.
         commit.args(["commit-tree", "--no-gpg-sign", &tree, "-p", head, "-F", "-"]);
-        if let Some((name, email)) = identity {
-            commit
-                .env("GIT_AUTHOR_NAME", name)
-                .env("GIT_AUTHOR_EMAIL", email)
-                .env("GIT_COMMITTER_NAME", name)
-                .env("GIT_COMMITTER_EMAIL", email);
-        }
+        commit.envs(identity.iter().map(|(var, value)| (var, value)));
         self.read(commit, Some(&with_trailers(message, branch, &tree)))
     }
 
@@ -3271,7 +3260,9 @@ impl GitRepo {
                 self.read(cmd, None)
             };
             if let Err(err) = fetch() {
-                debug!("could not fetch the commits of a closed pull request: {err:#}");
+                warn!(
+                    "could not fetch the commits of a closed pull request, so it does not count as turned down: {err:#}"
+                );
             }
         }
         for commit in commits.iter_mut().filter(unread) {

@@ -490,10 +490,32 @@ pub fn resolve_token(host: &str) -> Option<(String, TokenSource)> {
 /// The token to write to the GitLab server at `server` with. As
 /// [`resolve_token`], except that the environment variables, which name no
 /// host, count only for the server they are known to be for: the one
-/// [`env_server`] names, or gitlab.com when it names none.
+/// [`env_server`] names, or gitlab.com when it names none. No token goes to a
+/// server where [`is_in_the_clear`].
 pub fn resolve_token_to_write(server: &url::Url) -> Option<(String, TokenSource)> {
     let host = server.host_str()?;
+    if is_in_the_clear(server) {
+        return None;
+    }
     resolve_token_from(host, Some(server), env_tokens_are_for(server))
+}
+
+/// Whether anyone on the way to `server` could read a token: it has plain http,
+/// is not on this computer, and the environment does not name it as such.
+pub fn is_in_the_clear(server: &url::Url) -> bool {
+    sent_in_the_clear(env_server().as_ref(), server)
+}
+
+fn sent_in_the_clear(named: Option<&url::Url>, server: &url::Url) -> bool {
+    let local = match server.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    server.scheme() != "https"
+        && !local
+        && named.is_none_or(|named| named.origin() != server.origin())
 }
 
 /// Whether the token environment variables are for the GitLab server at `server`.
@@ -504,7 +526,7 @@ pub fn env_tokens_are_for(server: &url::Url) -> bool {
 fn tokens_are_for(named: Option<&url::Url>, server: &url::Url) -> bool {
     match named {
         Some(named) => named.origin() == server.origin(),
-        None => server.scheme() == "https" && server.host_str() == Some("gitlab.com"),
+        None => server.origin().ascii_serialization() == "https://gitlab.com",
     }
 }
 
@@ -768,6 +790,8 @@ mod tests {
         for (env, server, expected) in [
             (None, "https://gitlab.com", true),
             (None, "http://gitlab.com", false),
+            (None, "https://gitlab.com:443", true),
+            (None, "https://gitlab.com:8443", false),
             (None, "https://git.example.com", false),
             (Some("git.example.com"), "https://git.example.com", true),
             (Some("git.example.com"), "https://gitlab.com", false),
@@ -793,6 +817,18 @@ mod tests {
             );
         }
         assert!(server_url("ssh://git.example.com").is_none());
+        for (env, server, expected) in [
+            (None, "https://git.example.com", false),
+            (None, "http://git.example.com", true),
+            (Some("git.example.com"), "http://git.example.com", true),
+            (Some("http://git.example.com"), "http://git.example.com", false),
+            (None, "http://127.0.0.1:8080", false),
+            (None, "http://[::1]", false),
+            (None, "http://localhost:3000", false),
+        ] {
+            let env = env.map(named);
+            assert_eq!(sent_in_the_clear(env.as_ref(), &url(server)), expected, "{env:?} {server}");
+        }
     }
 
     #[test]

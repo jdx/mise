@@ -42,6 +42,7 @@ decides how it merges, for example by squashing.
 - Turn on **Settings > Merge requests > Merge checks > Pipelines must succeed**.
   Without it GitLab merges a merge request that has no pipeline yet at once,
   before anything was tested, so mise refuses to turn on auto-merge and warns.
+  It also refuses while **Skipped pipelines are considered successful** is on.
 - Merge requests need a pipeline: with only branch pipelines, that is the one the
   push starts.
 - The token's user must be allowed to merge into the base branch.

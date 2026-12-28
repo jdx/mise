@@ -167,7 +167,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api/v4/user":
             return self.send(200, dict(BOT, commit_email="7-mise-bot@users.noreply.gitlab.example"))
         if path == PROJECT:
-            return self.send(200, {"id": 1, "only_allow_merge_if_pipeline_succeeds": flag("pipelines")})
+            return self.send(200, {"id": 1, "only_allow_merge_if_pipeline_succeeds": flag("pipelines"), "allow_merge_on_skipped_pipeline": flag("skipped")})
         if not path.startswith(PROJECT + "/"):
             return self.send(404, {"message": "404 Project Not Found"})
         for text in (body.get("body"), body.get("description")):
@@ -328,6 +328,10 @@ assert_fail_contains "MISE_UPGRADE_PR_FORGE=gitlab GITLAB_HOST=https://127.0.0.1
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=gitlab GITLAB_CI=true CI_SERVER_URL=https://gitlab.example mise upgrade --pr --group hex" "nothing says that GITLAB_TOKEN is for that server"
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=gitea mise upgrade --pr --group hex" 'upgrade.pr_forge is `gitea`'
 assert_not_contains "cat $API_LOG $API_LOG.git" "test-token"
+# Nor does a server on another computer get a token over plain http.
+git remote set-url origin http://gitlab.example/team/sub/app.git
+assert_fail_contains "MISE_UPGRADE_PR_FORGE=gitlab GITLAB_HOST=gitlab.example mise upgrade --pr --group hex" "http://gitlab.example has no https"
+git remote set-url origin "$ORIGIN"
 export GITLAB_HOST="$SERVER"
 
 # Git in a CI job signs in with the job's token, which may not push.
@@ -426,19 +430,19 @@ assert_contains "cd ../shallow && MISE_LOG_LEVEL=info mise upgrade --pr --group 
 assert "git -C ../shallow cat-file -t $sha" "commit"
 assert "state '.requests | length'" "2"
 # A newer version opens another. A CI job without a git identity commits as the
-# token's user.
+# token's user, unless the environment names someone.
 git -C ../shallow config --unset user.email || true
 mv ~/.gitconfig ../gitconfig 2>/dev/null || true
 (
   cd ../shallow || exit 1
   export GITLAB_CI=true CI_SERVER_URL="$SERVER" HEX=newer GIT_CONFIG_NOSYSTEM=1
-  unset GITLAB_HOST GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL EMAIL
-  mise upgrade --pr --group hex
+  unset GITLAB_HOST GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_EMAIL EMAIL
+  GIT_COMMITTER_NAME=Someone mise upgrade --pr --group hex
 )
 mv ../gitconfig ~/.gitconfig 2>/dev/null || true
 assert "state '.requests[2] | .source_branch, .state'" "mise/upgrade-hex
 opened"
-assert "git -C $REMOTE log -1 --format='%an <%ae>' mise/upgrade-hex" "Mise Bot <7-mise-bot@users.noreply.gitlab.example>"
+assert "git -C $REMOTE log -1 --format='%an <%ae>, %cn <%ce>' mise/upgrade-hex" "Mise Bot <7-mise-bot@users.noreply.gitlab.example>, Someone <7-mise-bot@users.noreply.gitlab.example>"
 
 # When the base gets the update some other way, the merge request closes, and
 # that does not turn it down.
@@ -459,7 +463,10 @@ git push -q "$REMOTE" HEAD:main
 assert_contains "HEX=four mise upgrade --pr --group hex 2>&1" "Pipelines must succeed"
 assert_not_contains "cat $API_LOG" "merge_requests/4/merge"
 assert "state '.requests[3].merge_when_pipeline_succeeds'" "false"
-touch "$API_LOG.pipelines"
+touch "$API_LOG.pipelines" "$API_LOG.skipped"
+assert_contains "HEX=four mise upgrade --pr --group hex 2>&1" "takes a skipped pipeline for a successful one"
+assert_not_contains "cat $API_LOG" "merge_requests/4/merge"
+rm "$API_LOG.skipped"
 assert_contains "HEX=five MISE_LOG_LEVEL=info mise upgrade --pr --group hex 2>&1" "merge request !4 merges once its pipeline succeeds"
 assert "state '.requests[3].merge_when_pipeline_succeeds'" "true"
 assert "state '.requests[3].asked'" "$(git -C "$REMOTE" rev-parse mise/upgrade-hex)"

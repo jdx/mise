@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::api::Api;
 use super::forge::{
-    Address, Comment, Forge, PullBranches, PullCommit, PullEdit, PullRequest, User, is_mise_body,
+    Address, Comment, Forge, Identity, PullBranches, PullCommit, PullEdit, PullRequest, User, is_mise_body, missing_identity,
 };
 use super::{REMOTE, Target, notes, sign_in};
 
@@ -30,6 +30,15 @@ const DEVELOPER: u64 = 30;
 
 /// How many items a page of a list has at most.
 const PAGE: usize = 100;
+
+/// The environment variables that can hold a GitLab token. mise reads the
+/// first three.
+pub(super) const TOKEN_VARS: &[&str] = &[
+    "GITLAB_TOKEN",
+    "MISE_GITLAB_TOKEN",
+    "MISE_GITLAB_ENTERPRISE_TOKEN",
+    "GITLAB_ACCESS_TOKEN",
+];
 
 /// A GitLab project, as named by a git remote URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,6 +317,8 @@ impl GitlabRepo {
         #[derive(Deserialize)]
         struct Project {
             only_allow_merge_if_pipeline_succeeds: Option<bool>,
+            #[serde(default)]
+            allow_merge_on_skipped_pipeline: Option<bool>,
         }
         let project: Project = self.request(Method::GET, self.url("")?, None).await?;
         // Without it GitLab merges a merge request that has no pipeline yet at
@@ -315,6 +326,11 @@ impl GitlabRepo {
         if project.only_allow_merge_if_pipeline_succeeds != Some(true) {
             bail!(
                 "the project does not require a pipeline to succeed before a merge, so GitLab could merge it untested (Settings, Merge requests, Merge checks, Pipelines must succeed)"
+            );
+        }
+        if project.allow_merge_on_skipped_pipeline == Some(true) {
+            bail!(
+                "the project takes a skipped pipeline for a successful one, so GitLab could merge it untested (Settings, Merge requests, Merge checks, Skipped pipelines are considered successful)"
             );
         }
         // GitLab reads a push in the background: until then the merge request
@@ -418,18 +434,13 @@ impl Forge for GitlabRepo {
     }
 
     fn token_vars(&self) -> &'static [&'static str] {
-        &[
-            "GITLAB_TOKEN",
-            "MISE_GITLAB_TOKEN",
-            "MISE_GITLAB_ENTERPRISE_TOKEN",
-            "GITLAB_ACCESS_TOKEN",
-        ]
+        TOKEN_VARS
     }
 
     /// The token's user, whose commits GitLab then shows as theirs.
-    async fn ci_identity(&self) -> Result<Option<(String, String)>> {
+    async fn ci_identity(&self) -> Result<Identity> {
         if std::env::var_os("GITLAB_CI").is_none() {
-            return Ok(None);
+            return Ok(vec![]);
         }
         let user = self.this_user().await?;
         let email = user.commit_email.filter(|email| !email.is_empty());
@@ -441,7 +452,7 @@ impl Forge for GitlabRepo {
             true => user.username,
             false => user.name,
         };
-        Ok(Some((name, email)))
+        Ok(missing_identity(&name, &email))
     }
 
     fn is_at(&self, remote: &str) -> bool {
@@ -461,6 +472,12 @@ impl Forge for GitlabRepo {
             return Ok(());
         }
         let server = self.server()?;
+        if crate::gitlab::is_in_the_clear(&server) {
+            bail!(
+                "{0} has no https, so anyone on the way could read a token that {what} sends there; use an https remote, or set GITLAB_HOST={0} to do it anyway, see {DOCS}",
+                self.address.server
+            );
+        }
         let set = self
             .token_vars()
             .iter()

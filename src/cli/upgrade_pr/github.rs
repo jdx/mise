@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::forge::{
-    Address, Comment, Forge, PullBranches, PullCommit, PullEdit, PullRequest, User, is_mise_body,
+    Address, Comment, Forge, Identity, PullBranches, PullCommit, PullEdit, PullRequest, User, identity, is_mise_body,
 };
 use super::{REMOTE, Target, notes};
 
@@ -431,13 +431,14 @@ impl Forge for GithubRepo {
     }
 
     /// GitHub Actions checks out with no identity; commit as its bot.
-    async fn ci_identity(&self) -> Result<Option<(String, String)>> {
-        Ok(std::env::var_os("GITHUB_ACTIONS").map(|_| {
-            (
-                "github-actions[bot]".to_string(),
-                "41898282+github-actions[bot]@users.noreply.github.com".to_string(),
-            )
-        }))
+    async fn ci_identity(&self) -> Result<Identity> {
+        if std::env::var_os("GITHUB_ACTIONS").is_none() {
+            return Ok(vec![]);
+        }
+        Ok(identity(
+            "github-actions[bot]",
+            "41898282+github-actions[bot]@users.noreply.github.com",
+        ))
     }
 
     fn is_at(&self, remote: &str) -> bool {
