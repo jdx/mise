@@ -638,15 +638,20 @@ pub async fn apply_config_bumps(bumps: &[ConfigBump]) -> Result<()> {
     Ok(())
 }
 
-/// Locks the config files of `bumps`, and fails if another command changed one of the tools. For
-/// a caller that writes something else for the bumped configs before [`write_config_bumps`].
-pub async fn lock_for_all_bumps(bumps: &[ConfigBump]) -> Result<Vec<fslock::LockFile>> {
-    let locks = config_file::lock_all_for_edit(bumps.iter().map(|bump| &bump.config_path))?;
+/// Locks the config files of `bumps` together with `lockfiles`, and fails if another command
+/// changed one of the tools. For a caller that writes these lockfiles for the bumped configs
+/// before [`write_config_bumps`].
+pub async fn lock_for_all_bumps(
+    bumps: &[ConfigBump],
+    lockfiles: BTreeSet<PathBuf>,
+) -> Result<Vec<fslock::LockFile>> {
+    let configs = bumps.iter().map(|bump| bump.config_path.clone());
+    let locks = config_file::lock_all_for_edit(configs.chain(lockfiles))?;
     for bump in bumps {
         let cf = config_file::parse(&bump.config_path).await?;
         if !is_declared_as_loaded(&cf, bump.new_request.ba(), bump.declared.as_ref()).await? {
             eyre::bail!(
-                "{} was changed in {} meanwhile, so nothing was written; run the command again",
+                "{} was changed in {} meanwhile, so its new version was not written; run the command again",
                 bump.tool_name,
                 display_path(&bump.config_path)
             );

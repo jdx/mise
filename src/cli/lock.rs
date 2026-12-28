@@ -1507,7 +1507,7 @@ impl Lock {
 
         let config_bumps = self.compute_config_bumps(&setup, &inputs);
         let argument_versions = self.argument_versions(&config).await?;
-        let run = LockRun {
+        let mut run = LockRun {
             setup,
             settings,
             toolset: ts,
@@ -1559,9 +1559,20 @@ impl Lock {
             None
         };
         // The lockfiles are for the bumped config, so if another command changed it meanwhile,
-        // neither may be written. Atomic runs hold these locks already.
-        let config_locks = if !self.dry_run && !run.setup.atomic {
-            crate::toolset::outdated_info::lock_for_all_bumps(&run.config_bumps).await?
+        // neither may be written. Atomic runs hold these locks already. Like them, this takes all
+        // of its locks at once and in order: a run that waits for one while it holds another
+        // could wait for a run that does the opposite.
+        let bump_locks = if !self.dry_run && !run.setup.atomic && !run.config_bumps.is_empty() {
+            let lockfiles =
+                PublicationTargets::capture(prepared_targets.iter().map(|t| &t.lockfile_path))?;
+            let locks = crate::toolset::outdated_info::lock_for_all_bumps(
+                &run.config_bumps,
+                lockfiles.lock_paths(),
+            )
+            .await?;
+            lockfiles.verify()?;
+            run.inputs.generation_targets = lockfiles;
+            locks
         } else {
             vec![]
         };
@@ -1576,7 +1587,7 @@ impl Lock {
             self.report_no_lock_targets(&run, &outcome)?;
         }
         let deferred_config_bumps = self.plan_config_bumps(&run).await?;
-        drop(config_locks);
+        drop(bump_locks);
 
         let LockOutcome {
             resolution_errors,
