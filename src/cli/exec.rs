@@ -1082,6 +1082,17 @@ impl Drop for ScrubOnDrop<'_> {
     }
 }
 
+/// Takes mise's shim out of the `PATH` this process hands to `proxy` when the proxy would run it in
+/// place of a component its toolchain lacks.
+#[cfg(not(test))]
+fn hide_shim_from_rust_analyzer_proxy(proxy: &std::path::Path) {
+    if let Some(path) = std::env::var_os(&*env::PATH_KEY)
+        && let Some(path) = crate::shims::rust_analyzer_proxy_path(proxy, &path)
+    {
+        env::set_var(&*env::PATH_KEY, path);
+    }
+}
+
 /// What `exec_program` needs besides the command and its environment.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct ExecExtras<'a> {
@@ -1256,11 +1267,11 @@ where
             program.to_string_lossy()
         ));
     }
-    if let Some(path) = std::env::var_os(&*env::PATH_KEY)
-        && let Some(path) =
-            crate::shims::rust_analyzer_proxy_path(std::path::Path::new(&program), &path)
-    {
-        env::set_var(&*env::PATH_KEY, path);
+    let program_path = std::path::Path::new(&program);
+    if crate::shims::is_rust_analyzer_proxy(program_path) {
+        // A replay would not notice the component being added to the toolchain or removed.
+        super::shim::replay::disarm("the rust-analyzer proxy depends on the toolchain");
+        hide_shim_from_rust_analyzer_proxy(program_path);
     }
     env::remove_var(env::MISE_SHIM_PATH_ENV);
     // `exec()` runs no destructors, so the guard in `main` would never delete them. Before
@@ -1515,10 +1526,8 @@ where
     // A `.mise-bins` entry is a copy on Windows. Run the file it was copied from, so the program
     // finds the DLLs and data beside it.
     let program = crate::backend::mise_bins::source_of(&program).unwrap_or(program);
-    if let Some(path) = std::env::var_os(&*env::PATH_KEY)
-        && let Some(path) = crate::shims::rust_analyzer_proxy_path(&program, &path)
-    {
-        env::set_var(&*env::PATH_KEY, path);
+    if crate::shims::is_rust_analyzer_proxy(&program) {
+        hide_shim_from_rust_analyzer_proxy(&program);
     }
     env::remove_var(env::MISE_SHIM_PATH_ENV);
     if is_shim_dispatch {

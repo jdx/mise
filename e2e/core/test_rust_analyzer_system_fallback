@@ -75,3 +75,32 @@ BIN
 chmod +x "$RUSTUP_HOME/rust-analyzer"
 assert_contains "$TEST_SHIMS/rust-analyzer" "component "
 assert_contains "$TEST_SHIMS/rust-analyzer" "$TEST_SHIMS"
+
+# An activated shell remembers what a command wrapper ran. That must not keep the
+# PATH that hides the shims once the toolchain gets the component.
+mv "$RUSTUP_HOME/rust-analyzer" component
+cat >>mise.toml <<'EOF_TOML'
+
+[wrappers.ra]
+command = "rust-analyzer"
+EOF_TOML
+cat >"$TEST_SYSTEM/rust-analyzer" <<'BIN'
+#!/usr/bin/env bash
+echo "system rust-analyzer $*"
+BIN
+chmod +x "$TEST_SYSTEM/rust-analyzer"
+mise reshim
+cat >wrapped.sh <<'SCRIPT'
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash)"
+# activation leaves the shims out while auto-install is off
+export PATH="$PATH:$TEST_SHIMS"
+ra first
+ra second
+mv component "$RUSTUP_HOME/rust-analyzer"
+ra third
+SCRIPT
+output="$(bash wrapped.sh)"
+assert_contains "echo '$output'" "system rust-analyzer second"
+assert_contains "echo '$output' | tail -1" "component "
+assert_contains "echo '$output' | tail -1" "$TEST_SHIMS"
