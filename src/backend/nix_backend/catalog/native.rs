@@ -1,10 +1,11 @@
 //! The source SRI is the artifact checksum. The record also binds the
 //! attribute, system, derivation, output, version and predicted main program.
-use super::super::{admission::admit, hosted, nixpkgs};
+use super::super::{admission::admit, hosted, install, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, ensure, eyre};
+use itertools::Itertools;
 use jdix_lib::nix::nixpkgs::{
     LargeSource, Record as NixpkgsRecord, SelectError, Tool, select_tool,
 };
@@ -302,13 +303,55 @@ fn versioned_names(attr: &str, version: &str) -> Vec<String> {
         .rev()
         .map(|count| &numbers[..count])
         .flat_map(|numbers| {
+            // Such as julia_112 for 1.12, which is the first name again for one number.
+            let joined = format!("{base}_{}", numbers.concat());
             [
-                format!("{base}_{}", numbers.join("_")),
-                format!("{base}{}", numbers.concat()),
+                Some(format!("{base}_{}", numbers.join("_"))),
+                Some(format!("{base}{}", numbers.concat())),
+                (numbers.len() > 1).then_some(joined),
             ]
         })
+        .flatten()
         .filter(|name| !base.is_empty() && name != attr)
         .collect()
+}
+
+/// The attributes that can have an older release than `version` of `attr`, newest first: up
+/// to three minor and two major releases back.
+fn older_names(attr: &str, version: &str) -> Vec<String> {
+    let mut numbers = version
+        .split('.')
+        .map_while(|part| part.parse::<u32>().ok());
+    let Some(major) = numbers.next() else {
+        return Vec::new();
+    };
+    let minors = numbers
+        .next()
+        .into_iter()
+        .flat_map(|minor| (1..=3).filter_map(move |back| minor.checked_sub(back)))
+        .map(|minor| format!("{major}.{minor}"));
+    let majors = (1..=2)
+        .filter_map(|back| major.checked_sub(back))
+        .filter(|major| *major > 0)
+        .map(|major| major.to_string());
+    minors
+        .chain(majors)
+        .flat_map(|older| versioned_names(attr, &older))
+        .unique()
+        .collect()
+}
+
+/// Whether `found` is surely an older version than `selected`: the first of their numbers that
+/// differs is smaller. An unversioned name can have a newer release, as python3 for python312.
+/// No other text has an order, so this says no there.
+fn is_older(found: &str, selected: &str) -> bool {
+    let number = |part: &str| part.parse::<u64>().ok();
+    found
+        .split('.')
+        .zip(selected.split('.'))
+        .map_while(|(found, selected)| Some((number(found)?, number(selected)?)))
+        .find(|(found, selected)| found != selected)
+        .is_some_and(|(found, selected)| found < selected)
 }
 
 /// Whether two packages have the same program in different versions. A name with a number
@@ -412,12 +455,13 @@ pub(super) async fn evaluate(
 /// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. The hosted index can also have a version for
 /// some platforms that the pinned nixpkgs does not have. If no platform has `version`, it is
 /// from another revision instead. While the hosted index can't be reached, it may have
-/// `version`.
+/// `version`. `pinned` is the lockfile entry whose nixpkgs was used instead of the current one.
 pub(in super::super) async fn left_out(
     error: &eyre::Report,
     name: &str,
     platform: &str,
     version: &str,
+    pinned: Option<&PlatformInfo>,
 ) -> Option<String> {
     // Without evaluation, safe mode has only the hosted index to lock from.
     let not_evaluated = error.is::<nixpkgs::SafeMode>();
@@ -429,7 +473,7 @@ pub(in super::super) async fn left_out(
     let mut elsewhere = false;
     for other in ["linux-x64", "linux-arm64", "macos-arm64"] {
         if other != platform
-            && Output::fetch(name, other, version, None, false)
+            && Output::fetch(name, other, version, pinned, false)
                 .await
                 .is_ok()
         {
@@ -442,7 +486,7 @@ pub(in super::super) async fn left_out(
     }
     let reason = if not_evaluated {
         "the hosted Nix index does not have it, and safe mode does not evaluate nixpkgs".into()
-    } else if let Ok(provided) = evaluate(name, platform, None, None, false).await {
+    } else if let Ok(provided) = evaluate(name, platform, None, pinned, false).await {
         format!(
             "pinned nixpkgs provides nix:{name}@{} there",
             provided.version()
@@ -453,6 +497,67 @@ pub(in super::super) async fn left_out(
     Some(format!(
         "nix:{name}@{version} is not available for {platform}: {reason}"
     ))
+}
+
+/// What to say about `error`, from installing `output`. If the cache has no build of it, the
+/// error says that and names an older release that the cache does have.
+pub(in super::super) async fn explain_not_built(
+    output: &Output,
+    error: eyre::Report,
+) -> eyre::Report {
+    let Record::Native(tool) = &output.record else {
+        return error;
+    };
+    if !error.is::<install::NotBuilt>() {
+        return error;
+    }
+    debug!("{error:#}");
+    let instead = older_build(Arc::clone(tool), output.platform)
+        .await
+        .unwrap_or_else(|err| {
+            debug!("cannot look for an older release: {err:#}");
+            None
+        })
+        .map_or_else(String::new, |(attr, version)| {
+            format!("nix:{attr}, which provides {version}, or ")
+        });
+    Refused(format!(
+        "pinned nixpkgs has no prebuilt package of nix:{}@{} for {}, and mise does not build \
+         it. Use {instead}another backend for it",
+        output.name(),
+        output.version(),
+        output.platform,
+    ))
+    .into()
+}
+
+/// The attribute and version of an older release of `tool` that the cache has.
+async fn older_build(tool: Arc<Tool>, platform: &'static str) -> Result<Option<(String, String)>> {
+    let (_, system) = target(tool.output().record().attr.as_str(), platform)?;
+    let cache = install::transport();
+    tokio::task::spawn_blocking(move || {
+        let selected = &tool.record().selection;
+        let select = |source: &LargeSource<'_>, attr: &str| {
+            let _permit = admit();
+            select_tool(source, system, attr).ok()
+        };
+        nixpkgs::locked_source(&selected.source_nar_hash)?.with_source(|source| {
+            Ok(older_names(&selected.attr, &selected.version)
+                .into_iter()
+                .filter_map(|attr| select(source, &attr))
+                .find(|found| {
+                    let record = found.output().record();
+                    is_older(&record.version, &selected.version)
+                        && same_program(&tool, found)
+                        && install::has_build(&cache, &record.store_path)
+                })
+                .map(|found| {
+                    let record = found.output().record();
+                    (record.attr.clone(), record.version.clone())
+                }))
+        })
+    })
+    .await?
 }
 
 fn from_tool(
@@ -565,6 +670,44 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(first.record(), again.record());
         Ok(())
+    }
+
+    #[test]
+    fn older_releases_have_the_names_that_nixpkgs_gives_them() {
+        let names = older_names("julia", "1.13.0");
+        assert_eq!(names[..3], ["julia_1_12", "julia112", "julia_112"]);
+        let has = |names: &[String], name| names.iter().any(|found| found == name);
+        assert!(has(&names, "julia_110"));
+        assert!(!has(&names, "julia_19"));
+        assert!(has(&older_names("nodejs", "24.0.1"), "nodejs_22"));
+        assert!(has(&older_names("python314", "3.14.2"), "python313"));
+        // At most this many packages are evaluated for an error.
+        assert_eq!(older_names("sample", "24.15.0").len(), 15);
+        for version in ["", "unstable", "2026-12", "0", "1"] {
+            assert_eq!(older_names("sample", version), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn only_a_smaller_number_makes_a_version_older() {
+        for (found, selected) in [
+            ("1.12.5", "1.13.0"),
+            ("1.9", "1.10"),
+            ("3.12.9", "3.12.10"),
+            ("1.12.5", "1.13.0-rc1"),
+            ("2025.12", "2026.1"),
+        ] {
+            assert!(is_older(found, selected), "{found} {selected}");
+            assert!(!is_older(selected, found), "{selected} {found}");
+        }
+        for (a, b) in [
+            ("1.2", "1.2"),
+            ("1.2", "1.2.3"),
+            ("1.2-a", "1.2-b"),
+            ("a", "1"),
+        ] {
+            assert!(!is_older(a, b) && !is_older(b, a), "{a} {b}");
+        }
     }
 
     #[test]

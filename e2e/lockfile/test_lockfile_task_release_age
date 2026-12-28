@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+# A release-age cutoff, which applies by default, does not move the locked
+# version of a task's tool. Only `--bump` or a changed request does.
+# https://github.com/jdx/mise/discussions/17705
+
+export MISE_LOCKFILE=1
+unset MISE_MINIMUM_RELEASE_AGE
+
+detect_platform
+
+FIXTURE_DIR="$TMPDIR/task-release-age"
+mkdir -p "$FIXTURE_DIR"
+cat <<'JSON' >"$FIXTURE_DIR/releases.json"
+{"releases":[
+  {"version":"1.0.0","published":"2020-01-01T00:00:00Z"},
+  {"version":"1.1.0","published":"2021-01-01T00:00:00Z"},
+  {"version":"2.0.0","published":"2022-01-01T00:00:00Z"},
+  {"version":"3.0.0","published":"2999-01-01T00:00:00Z"}
+]}
+JSON
+echo "tool" >"$FIXTURE_DIR/tool"
+
+start_http_server --dir "$FIXTURE_DIR"
+BASE="http://localhost:$HTTP_PORT"
+
+write_config() {
+  cat <<TOML >mise.toml
+[tasks.version]
+run = "true"
+
+[tasks.version.tools."http:dated"]
+version = "$1"
+url = "$BASE/tool"
+version_list_url = "$BASE/releases.json"
+version_expr = 'map(fromJSON(body).releases, { #.version })'
+version_date_expr = 'map(fromJSON(body).releases, { [#.version, #.published] })'
+TOML
+}
+locked="grep '^version' mise.lock"
+
+# With no entry yet, the cutoff chooses the version.
+write_config latest
+mise lock --platform "$MISE_PLATFORM" --minimum-release-age 2020-06-01
+assert "$locked" 'version = "1.0.0"'
+
+# The entry stays, with the default cutoff and with one from the command line.
+mise lock --platform "$MISE_PLATFORM"
+assert "$locked" 'version = "1.0.0"'
+mise lock --platform "$MISE_PLATFORM" --minimum-release-age 2021-06-01
+assert "$locked" 'version = "1.0.0"'
+mise install
+assert "$locked" 'version = "1.0.0"'
+
+# `--bump` moves it, as far as the cutoff allows.
+mise lock --bump --platform "$MISE_PLATFORM" --minimum-release-age 2021-06-01
+assert "$locked" 'version = "1.1.0"'
+mise lock --bump --platform "$MISE_PLATFORM"
+assert "$locked" 'version = "2.0.0"'
+
+# An older cutoff does not move it back.
+mise lock --platform "$MISE_PLATFORM" --minimum-release-age 2020-06-01
+assert "$locked" 'version = "2.0.0"'
+
+# An entry that no longer matches the request is replaced.
+write_config 1
+mise lock --platform "$MISE_PLATFORM"
+assert "$locked" 'version = "1.1.0"'

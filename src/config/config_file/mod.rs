@@ -255,6 +255,15 @@ pub struct ToolOptionTemplate {
     pub rendered: ToolVersionOptions,
 }
 
+/// What a config file declares for one tool, to tell whether another command changed it: every
+/// version with its options, as far as possible as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDeclaration {
+    /// The options in the name, as in `"http:tool[url=...]"`.
+    pub name_options: Option<ToolVersionOptions>,
+    pub versions: Vec<(String, Option<ToolVersionOptions>)>,
+}
+
 pub trait ConfigFile: Debug + Send + Sync {
     fn get_path(&self) -> &Path;
     /// The `cwd` and `vars` this file's templates render with, instead of those
@@ -339,14 +348,35 @@ pub trait ConfigFile: Debug + Send + Sync {
     fn tool_option_templates(&self, _ba: &BackendArg) -> Vec<ToolOptionTemplate> {
         vec![]
     }
-    /// A hash of the text this config was parsed from, for a config that keeps one,
-    /// to tell that its file changed after it was loaded.
-    fn loaded_hash(&self) -> Option<String> {
+    /// The text this config was parsed from, for a config that keeps it, to tell what
+    /// changed in its file after it was loaded. Unlike [`Self::dump`], which reads the file
+    /// when it is first asked.
+    fn loaded_text(&self) -> Option<&str> {
         None
+    }
+    /// A hash of [`Self::loaded_text`].
+    fn loaded_hash(&self) -> Option<String> {
+        let text = self.loaded_text()?;
+        Some(crate::install_layout::snapshots::bytes_hash_of(
+            text.as_bytes(),
+        ))
     }
     /// A top-level field mise does not know, so the config may not mean what mise read.
     fn unknown_field(&self) -> Option<&str> {
         None
+    }
+    /// What this config declares for `ba`, or `None` if it doesn't have the tool.
+    fn tool_declaration(&self, ba: &BackendArg) -> Option<ToolDeclaration> {
+        let requests = self.to_tool_request_set().ok()?;
+        let versions = requests
+            .tools
+            .get(ba)?
+            .iter()
+            .map(|tr| (tr.version(), None));
+        Some(ToolDeclaration {
+            name_options: None,
+            versions: versions.collect(),
+        })
     }
     /// Every tool this config sets, templated or not.
     fn tool_backends(&self) -> Vec<String> {
@@ -768,14 +798,60 @@ async fn lock_and_parse_or_init_with_callback<F>(
 where
     F: Fn(&Path) + 'static,
 {
-    // Use the same target as the atomic writer so a symlink and its real path cannot produce
-    // independent lock identities for the same config file.
-    let target = file::atomic_write_target(path)?;
-    let lock = crate::lock_file::LockFile::new(&target)
+    let lock = crate::lock_file::LockFile::new(&edit_lock_target(path)?)
         .with_callback(on_locked)
         .lock()?;
     let cf = parse_or_init(path).await?;
     Ok((lock, cf))
+}
+
+/// [`lock_and_parse_or_init`] for a config that was there before, so one that cannot be read any
+/// more is an error.
+pub async fn lock_and_parse(path: &Path) -> Result<(fslock::LockFile, Arc<dyn ConfigFile>)> {
+    let lock = lock_for_edit(path)?;
+    Ok((lock, parse(path).await?))
+}
+
+/// The lock of [`lock_and_parse_or_init`], for a command that reads the config in its own way.
+/// It has to read the file after this, and hold the lock until it has written it.
+pub fn lock_for_edit(path: &Path) -> Result<fslock::LockFile> {
+    Ok(lock_all_for_edit([path])?.remove(0))
+}
+
+/// [`lock_for_edit`] for a command that edits several files. The locks are taken in the order
+/// `mise lock` takes them, and once for files that are links to the same one.
+pub fn lock_all_for_edit(
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<Vec<fslock::LockFile>> {
+    lock_all_with_lockfiles(paths, BTreeSet::new())
+}
+
+/// Like [`lock_all_for_edit`], and takes the locks on `lockfiles` in the same order. These are
+/// [`PublicationTargets::lock_paths`](crate::lockfile::transaction::PublicationTargets::lock_paths)
+/// and stay as they are: unlike a config, a lockfile that is a link to a missing file is replaced
+/// itself.
+pub fn lock_all_with_lockfiles(
+    configs: impl IntoIterator<Item = impl AsRef<Path>>,
+    lockfiles: BTreeSet<PathBuf>,
+) -> Result<Vec<fslock::LockFile>> {
+    let mut targets = lockfiles;
+    for path in configs {
+        targets.insert(edit_lock_target(path.as_ref())?);
+    }
+    targets
+        .iter()
+        .map(|target| {
+            crate::lock_file::LockFile::new(target)
+                .with_callback(|l| debug!("waiting for config lock on {}", display_path(l)))
+                .lock()
+        })
+        .collect()
+}
+
+/// The file a lock on the config at `path` stands for: the one the atomic writer replaces, so a
+/// symlink and its real path cannot produce independent lock identities for the same config file.
+fn edit_lock_target(path: &Path) -> Result<PathBuf> {
+    file::atomic_write_target(&std::path::absolute(path)?)
 }
 
 pub async fn parse(path: &Path) -> Result<Arc<dyn ConfigFile>> {
@@ -1157,16 +1233,33 @@ static UNTRUSTED_ENV_FILES: Mutex<Vec<(PathBuf, Option<PathBuf>)>> = Mutex::new(
 
 /// The mise.toml files this process wrote, such as the one `mise use` or
 /// `mise unuse` edited. The lockfiles regenerated after an install include
-/// theirs, wherever they live.
-static SAVED_CONFIGS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// theirs, wherever they live. Each with what was written, until
+/// [forget_saved_texts].
+static SAVED_CONFIGS: Mutex<Vec<(PathBuf, Option<String>)>> = Mutex::new(Vec::new());
 
-fn note_saved(path: &Path) {
-    SAVED_CONFIGS.lock().unwrap().push(path.to_path_buf());
+fn note_saved(path: &Path, contents: &str) {
+    let saved = (path.to_path_buf(), Some(contents.to_string()));
+    SAVED_CONFIGS.lock().unwrap().push(saved);
 }
 
 /// The mise.toml files this process has written so far.
 pub fn saved_configs() -> Vec<PathBuf> {
-    SAVED_CONFIGS.lock().unwrap().clone()
+    let saved = SAVED_CONFIGS.lock().unwrap();
+    saved.iter().map(|(path, _)| path.clone()).collect()
+}
+
+/// What this process last wrote to the mise.toml file at `path`, if it did.
+pub(crate) fn last_saved(path: &Path) -> Option<String> {
+    let saved = SAVED_CONFIGS.lock().unwrap();
+    let (_, contents) = saved.iter().rfind(|(saved, _)| saved == path)?;
+    contents.clone()
+}
+
+/// For when this process put its files back as they were before it wrote them.
+pub(crate) fn forget_saved_texts() {
+    for (_, contents) in SAVED_CONFIGS.lock().unwrap().iter_mut() {
+        *contents = None;
+    }
 }
 
 /// Makes untrusted config skip instead of load or prompt, even for `mise trust`.
@@ -4540,6 +4633,59 @@ mod tests {
         acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let contents = reader.join().unwrap()?;
         assert_eq!(contents, "[tools]\ndummy = \"1\"\ntiny = \"2\"\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lockfile_linked_to_a_missing_file_is_locked_as_its_writer_does() -> Result<()> {
+        use crate::lockfile::transaction::PublicationTargets;
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("mise.toml");
+        let lockfile = dir.path().join("mise.lock");
+        file::write(&config, "")?;
+        std::os::unix::fs::symlink("missing.lock", &lockfile)?;
+        let lock_paths = PublicationTargets::capture([&lockfile])?.lock_paths();
+        let writer = lock_paths.first().unwrap();
+        let locks = lock_all_with_lockfiles([&config], lock_paths.clone())?;
+        assert_eq!(locks.len(), 2);
+        assert!(
+            crate::lock_file::LockFile::new(writer)
+                .try_lock()?
+                .is_none()
+        );
+        drop(locks);
+        assert!(
+            crate::lock_file::LockFile::new(writer)
+                .try_lock()?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_all_for_edit_takes_one_lock_for_links_to_one_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let alias = dir.path().join("config.local.toml");
+        file::write(&path, "")?;
+        std::os::unix::fs::symlink(&path, &alias)?;
+
+        assert_eq!(lock_all_for_edit([&path, &alias, &path])?.len(), 1);
+        let held = lock_for_edit(&alias)?;
+        let target = edit_lock_target(&path)?;
+        assert!(
+            crate::lock_file::LockFile::new(&target)
+                .try_lock()?
+                .is_none()
+        );
+        drop(held);
+        assert!(
+            crate::lock_file::LockFile::new(&target)
+                .try_lock()?
+                .is_some()
+        );
         Ok(())
     }
 

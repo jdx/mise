@@ -56,6 +56,7 @@ pub(crate) fn unset(key: &str, local: bool, override_file: bool) -> Result<()> {
     } else {
         vec![config::global_config_path()]
     };
+    let _locks = config::config_file::lock_all_for_edit(&paths)?;
     // Parse and validate every affected layer, and check where each one leads, before changing
     // any of them.
     let updates = paths

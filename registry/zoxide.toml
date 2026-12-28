@@ -9,3 +9,9 @@ backends = [
 description = "A smarter cd command. Supports all major shells"
 test = { cmd = "zoxide --version", expected = "zoxide {{version}}" }
 version_order = "semver"
+
+[completions.zoxide.files]
+bash = "completions/zoxide.bash"
+fish = "completions/zoxide.fish"
+powershell = "completions/_zoxide.ps1"
+zsh = "completions/_zoxide"

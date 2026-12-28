@@ -490,6 +490,9 @@ mod tests {
         use std::process::{Command, Stdio};
 
         const CASE: &str = "__MISE_TEST_BWRAP_INTERRUPTS";
+        // Only ends a hang. This checks what is delivered, not how fast: each
+        // scan of /proc can take seconds on a busy host with many processes.
+        const LIMIT: Duration = Duration::from_secs(20);
         let Ok(case) = std::env::var(CASE) else {
             if let Err(e) = jdix_nix_build::check_sandbox() {
                 eprintln!("skipping Bubblewrap interrupts: {e}");
@@ -579,7 +582,7 @@ mod tests {
             let free = if case == "retry" { 2 } else { 3 };
             files.truncate(files.len() - free);
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + LIMIT;
         if case == "retry" {
             // Even with the reserve, only three slots are available: the
             // wrapper is signalled, but rescanning for its command fails.
@@ -590,7 +593,7 @@ mod tests {
         let delivered = interrupt(child.id(), &mut delivery, deadline);
         drop(files);
         // Do not close stdin until the app has had time to handle SIGINT.
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + LIMIT;
         while delivered && child.try_wait()?.is_none() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -605,10 +608,7 @@ mod tests {
             assert_eq!(signals, "C", "foreground command must trap SIGINT once");
         }
         assert_eq!(status.code(), Some(42), "{case}");
-        assert!(exited(
-            &delivery.pinned.unwrap(),
-            Instant::now() + Duration::from_secs(1)
-        ));
+        assert!(exited(&delivery.pinned.unwrap(), Instant::now() + LIMIT));
         Ok(())
     }
 }

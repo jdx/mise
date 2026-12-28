@@ -4,6 +4,7 @@ pub mod generate;
 mod graph;
 mod native_packages;
 pub mod skills;
+mod superseded;
 pub mod transaction;
 pub mod write;
 
@@ -11,6 +12,8 @@ use extra_bindings::{ExtraBinding, preserve_extra_bindings, task_tool_bindings};
 pub use graph::sidecar_root;
 pub use graph::symlink_below;
 pub(crate) use graph::{GraphRef, NativeGraph};
+use superseded::superseded_tools;
+pub use superseded::{forget_config_changes, reload_config_after_install};
 
 use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;
@@ -1769,6 +1772,68 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
                 .flatten()
         }),
     }
+}
+
+/// `existing`, the record a lockfile that vouches for nothing has, with only
+/// the URLs `resolved` names too. Merged with `resolved` by
+/// [`merge_platform_info`], it gives a record whose every URL the resolution
+/// gave, and which keeps the pins `existing` has for them. Also returns what
+/// it left out that the merge would have kept. That names no URL, since a
+/// secret in the path of one would not be redacted.
+fn without_unresolved_urls(
+    existing: &PlatformInfo,
+    resolved: &PlatformInfo,
+) -> (PlatformInfo, Vec<&'static str>) {
+    let mut left_out = Vec::new();
+    let mut kept = existing.clone();
+    if resolved.url.is_none() && existing.url.is_some() {
+        left_out.push("the URL");
+        kept = PlatformInfo {
+            additional_artifacts: existing.additional_artifacts.clone(),
+            nix_record: existing.nix_record.clone(),
+            url_api: existing.url_api.clone(),
+            ..existing.without_artifact_data()
+        };
+    }
+    if resolved.url_api.is_none() && kept.url_api.take().is_some() {
+        left_out.push("the API URL");
+    }
+    // Paired by position when merged, so in the order `resolved` has them.
+    kept.additional_artifacts = resolved
+        .additional_artifacts
+        .iter()
+        .map(|fresh| {
+            let mut artifact = existing
+                .additional_artifacts
+                .iter()
+                .find(|old| old.url == fresh.url)
+                .unwrap_or(fresh)
+                .clone();
+            if fresh.url_api.is_none() && artifact.url_api.take().is_some() {
+                left_out.push("the API URL of an additional artifact");
+            }
+            artifact
+        })
+        .collect();
+    // The ones past those a merge pairs, which it would keep.
+    let unpaired = (existing.additional_artifacts.iter()).skip(resolved.additional_artifacts.len());
+    for artifact in unpaired {
+        let named = |fresh: &ArtifactInfo| fresh.url == artifact.url;
+        if !resolved.additional_artifacts.iter().any(named) {
+            left_out.push("an additional artifact");
+        }
+    }
+    // The tree digest is also of the artifacts left out.
+    if existing.additional_artifacts.len() > resolved.additional_artifacts.len()
+        || additional_artifacts_changed(
+            &existing.additional_artifacts,
+            &resolved.additional_artifacts,
+        )
+    {
+        kept.tree = None;
+        kept.tree_source = None;
+    }
+    (kept, left_out)
 }
 
 /// The tree digest a merge keeps, and where it came from: `ours`, or
@@ -4446,6 +4511,29 @@ impl Lockfile {
         }
     }
 
+    /// [`Self::platform_info_to_write`] for a lockfile that does not get to
+    /// name a place to download from ([`names_no_downloads`]): a record that
+    /// changes keeps no URL that `platform_info` does not have, since the pins
+    /// it keeps are checked by downloading. Also returns what was left out.
+    pub(crate) fn resolved_platform_info_to_write(
+        &self,
+        short: &str,
+        version: &str,
+        options: &BTreeMap<String, String>,
+        platform_key: &str,
+        platform_info: PlatformInfo,
+    ) -> (PlatformInfo, Vec<&'static str>) {
+        let Some(existing) = self.platform_info(short, version, options, platform_key) else {
+            return (platform_info, Vec::new());
+        };
+        let merged = merge_platform_info(existing, platform_info.clone());
+        if existing.same_persisted_data(&merged) {
+            return (merged, Vec::new());
+        }
+        let (existing, left_out) = without_unresolved_urls(existing, &platform_info);
+        (merge_platform_info(&existing, platform_info), left_out)
+    }
+
     /// Write `info`, the record [`Self::platform_info_to_write`] gave, as it is.
     pub(crate) fn put_platform_info(
         &mut self,
@@ -5275,6 +5363,15 @@ pub(crate) fn lockfile_is_trusted(config: &Config, lockfile: &Path) -> bool {
             && (!safe || crate::config::is_global_config(path))
             && crate::config::config_file::is_path_trusted(path)
         })
+}
+
+/// Whether refreshing the lock entry of `request` must send no request to a URL
+/// that only the lockfile names. A project's lockfile vouches for nothing in
+/// safe mode ([`lockfile_is_trusted`]), so there `mise lock` downloads from the
+/// URLs the resolution gives. Only a tool that global or system config alone
+/// declares is locked in a lockfile the operator keeps.
+pub(crate) fn names_no_downloads(request: &ToolRequest) -> bool {
+    Settings::safe_mode() && !request.is_global_config_tool()
 }
 
 /// Whether writing the lockfile symlink `link` may replace `target`, the
@@ -6233,6 +6330,7 @@ pub(crate) async fn update_lockfiles(
         let guard = transaction::GuardedLockfile::lock(&lockfile_path, None)?;
 
         let mut existing_lockfile = guard.read()?;
+        let superseded = superseded_tools(config, &tools_by_source, &lockfile_path);
 
         // Collect all tools from all contributing configs. This starts from the
         // resolved toolset, then overlays newly installed versions because a
@@ -6248,6 +6346,9 @@ pub(crate) async fn update_lockfiles(
             if source_lockfile == lockfile_path {
                 contributing_sources += 1;
                 for (short, versions) in tools {
+                    if superseded.contains(&(source.clone(), short.clone())) {
+                        continue;
+                    }
                     tool_versions_by_short
                         .entry(short.clone())
                         .or_default()
@@ -6263,10 +6364,11 @@ pub(crate) async fn update_lockfiles(
         );
 
         for new_version in new_versions {
-            if left_alone.contains(&(
+            let tool = (
                 new_version.request.source().clone(),
                 new_version.short().to_string(),
-            )) {
+            );
+            if left_alone.contains(&tool) || superseded.contains(&tool) {
                 continue;
             }
             if let Some((source_lockfile, _)) =
@@ -6491,8 +6593,13 @@ pub(crate) async fn update_lockfiles(
             bindings.apply(&mut existing_lockfile, &short);
         }
 
-        // Merge conda packages from new_versions into the lockfile
+        // Merge conda packages from new_versions into the lockfile. The entry that stays for a
+        // superseded tool can refer to a package of the same name, so its record stays too.
         for tv in new_versions {
+            let tool = (tv.request.source().clone(), tv.short().to_string());
+            if superseded.contains(&tool) {
+                continue;
+            }
             for ((platform, basename), pkg_info) in &tv.conda_packages {
                 existing_lockfile.set_conda_package(platform, basename, pkg_info.clone());
             }
@@ -7247,8 +7354,9 @@ pub(crate) async fn auto_lock_new_versions(
     // current lockfile under the writer guard before pruning baselines.
     let mut requested_versions_by_lockfile: HashMap<PathBuf, HashMap<String, BTreeSet<String>>> =
         HashMap::new();
-    for (source, tools) in tools_by_source_for_update(ts, new_versions) {
-        let Some((lockfile_path, _)) = lockfile_path_for_tool_source(config, &source) else {
+    let tools_by_source = tools_by_source_for_update(ts, new_versions);
+    for (source, tools) in &tools_by_source {
+        let Some((lockfile_path, _)) = lockfile_path_for_tool_source(config, source) else {
             continue;
         };
         let requested = requested_versions_by_lockfile
@@ -7256,9 +7364,9 @@ pub(crate) async fn auto_lock_new_versions(
             .or_default();
         for (short, versions) in tools {
             requested
-                .entry(crate::toolset::install_state::state_short(&short).into_owned())
+                .entry(crate::toolset::install_state::state_short(short).into_owned())
                 .or_default()
-                .extend(versions.into_iter().map(|tv| tv.version));
+                .extend(versions.iter().map(|tv| tv.version.clone()));
         }
     }
 
@@ -7321,8 +7429,12 @@ pub(crate) async fn auto_lock_new_versions(
         let target_platforms =
             determine_target_platforms_from_lockfile(&lockfile_path, pre_install_keys)?;
 
+        let superseded = superseded_tools(config, &tools_by_source, &lockfile_path);
         let versions: Vec<_> = versions
             .into_iter()
+            .filter(|tv| {
+                !superseded.contains(&(tv.request.source().clone(), tv.ba().short.to_string()))
+            })
             .filter(|tv| {
                 let needs_auto_lock = if deferred_retry_only {
                     tool_version_needs_deferred_provenance_retry(&lockfile, tv, &target_platforms)

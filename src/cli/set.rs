@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::args::EnvVarArg;
 use crate::agecrypt;
-use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
+use crate::config::config_file::{self, ConfigFile};
 use crate::config::env_directive::EnvDirective;
 use crate::config::{Config, ConfigPathOptions, Settings, resolve_target_config_path};
 use crate::env::{self};
@@ -160,12 +160,9 @@ impl Set {
         }
 
         let filename = self.filename()?;
-        let mut mise_toml = get_mise_toml(&filename).await?;
-
-        if let Some(env_names) = &self.remove {
-            for name in env_names {
-                mise_toml.remove_env(name)?;
-            }
+        if self.prompt || self.stdin {
+            // A file that can't be edited fails before a value is asked for.
+            get_mise_toml(&filename).await?;
         }
 
         if let Some(env_vars) = &self.env_vars
@@ -187,14 +184,15 @@ impl Set {
             return Ok(());
         }
 
-        if let Some(mut env_vars) = self.env_vars.take() {
+        let mut env_vars = self.env_vars.take();
+        if let Some(env_vars) = &mut env_vars {
             // Prompt for values if requested
             if self.prompt {
                 if mise_util::env::prompts_disabled() {
                     bail!("--prompt needs a prompt, but `prompt` is disabled");
                 }
                 let theme = crate::ui::theme::get_theme();
-                for ev in &mut env_vars {
+                for ev in env_vars.iter_mut() {
                     if ev.value.is_none() {
                         let prompt_msg = format!("Enter value for {}", ev.key);
                         let value = Input::new(&prompt_msg)
@@ -227,7 +225,18 @@ impl Set {
                 }
                 ev.value = Some(value);
             }
+        }
 
+        // Typing or piping a value in can take long, so the file is locked and read after that.
+        let _lock = config_file::lock_for_edit(&filename)?;
+        let mut mise_toml = get_mise_toml(&filename).await?;
+        if let Some(env_names) = &self.remove {
+            for name in env_names {
+                mise_toml.remove_env(name)?;
+            }
+        }
+
+        if let Some(env_vars) = env_vars {
             // Handle age encryption if requested
             if self.age_encrypt {
                 Settings::get().ensure_experimental(mise_config::experimental::AGE.what)?;

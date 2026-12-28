@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+
+# `mise install` and `mise upgrade` don't write mise.toml. One that is still running when
+# another command changes a request there must not replace that command's lockfile entry.
+export MISE_LOCKFILE=1 PAUSES="$PWD/pauses"
+export MISE_IDIOMATIC_VERSION_FILE_ENABLE_TOOLS=dummy
+
+# The env script runs each time the config was read. Once the old version is installed it
+# counts, and the run with PAUSE_AT set stops at that count until the test lets it go on.
+cat >pause.sh <<'SH'
+count=0
+[[ -f $PAUSES/count ]] && count=$(<"$PAUSES/count")
+count=$((count + 1))
+echo "$count" >"$PAUSES/count"
+if [[ $count == "$PAUSE_AT" ]]; then
+  touch "$PAUSES/paused"
+  for _ in {1..600}; do
+    [[ -f $PAUSES/go ]] && break
+    sleep 0.1
+  done
+fi
+SH
+cat >env.sh <<'SH'
+if [[ -n ${PAUSE_AT:-} && -d $MISE_DATA_DIR/installs/dummy/1.0.0 ]]; then
+  source ./pause.sh
+fi
+SH
+reset() {
+  mise uninstall --all dummy >/dev/null 2>&1 || true
+  rm -rf pauses
+  mkdir pauses
+  "$@"
+  printf '[tools]\n' >mise.lock
+}
+wants() {
+  printf '[env]\n_.source = "./env.sh"\n[hooks]\npreinstall = "%s"\n[tools]\n%s\n' "$2" "$1" >mise.toml
+}
+start() {
+  PAUSE_AT="$1" "${@:2}" >slow.log 2>&1 &
+  slow=$!
+  wait_for_file pauses/paused "${*:2}" 60 "$slow"
+}
+finish() {
+  touch pauses/go
+  wait "$slow" || fail "the slow command failed: $(<slow.log)"
+}
+locked() {
+  grep -A1 -F '[[tools.dummy]]' mise.lock | sed -n 's/^version = "\(.*\)"/\1/p' | xargs
+}
+export -f locked
+
+# How often `mise install` reads the config after installing. The last time is the one whose
+# requests it locks.
+old() { wants 'dummy = "1.0.0"' true; }
+reset old
+PAUSE_AT=0 mise install
+assert "locked" "1.0.0"
+last=$(<pauses/count)
+
+reset old
+start "$last" mise install
+assert_succeed "mise use dummy@2.0.0"
+assert "locked" "2.0.0"
+finish
+assert "mise config get tools.dummy" "2.0.0"
+assert "locked" "2.0.0"
+
+# An edit that leaves the request as it is does not keep it out of the lockfile.
+reset old
+start "$last" mise install
+echo '# a note' >>mise.toml
+finish
+assert "locked" "1.0.0"
+
+# `mise x` installs what is missing, and `count` 1 is right after that.
+reset old
+start 1 mise x -- true
+assert_succeed "mise use dummy@2.0.0"
+finish
+assert "locked" "2.0.0"
+
+# The request can also change while a tool installs, before the config is read again.
+held() { wants 'dummy = "1.0.0"' '[ -z \"$PAUSE_AT\" ] || bash ./pause.sh'; }
+reset held
+start 1 mise x -- true
+assert_succeed "mise use dummy@2.0.0"
+finish
+assert "locked" "2.0.0"
+
+# So with an upgrade.
+upgrades() {
+  wants 'dummy = "1"' true
+  mise install dummy@1.0.0
+  printf '[[tools.dummy]]\nversion = "1.0.0"\nbackend = "asdf:dummy"\n' >old.lock
+  wants 'dummy = "1"' '[ -z \"$PAUSE_AT\" ] || bash ./pause.sh'
+  : >env.sh
+}
+reset upgrades
+mv old.lock mise.lock
+start 1 mise upgrade
+assert_succeed "mise use dummy@2.0.0"
+finish
+assert "locked" "2.0.0"
+
+# A version file is locked too, and can change the same way.
+cat >env.sh <<'SH'
+if [[ -n ${PAUSE_AT:-} && -d $MISE_DATA_DIR/installs/dummy/1.0.0 ]]; then
+  source ./pause.sh
+fi
+SH
+version_file() {
+  wants '' true
+  echo 1.0.0 >.dummy-version
+}
+reset version_file
+start 1 mise x -- true
+echo 2.0.0 >.dummy-version
+assert_succeed "mise install"
+assert "locked" "2.0.0"
+finish
+assert "locked" "2.0.0"
