@@ -20,10 +20,11 @@ flake.lock. Other flake commands leave the checkout untouched, and mise.lock
 is separate. In a Git repository, add the new file with `git add flake.lock`:
 a flake sees only files in the index.
 
-Requires a trusted project on Linux or macOS. An input needs an explicit
-URL such as github:NixOS/nixpkgs/nixos-unstable: mise does not look up
-names in the flake registry. It uses HTTPS without credentials and, unless
-a proxy is configured, connects only to public hosts.
+Requires a trusted project, and a mise built with the `nix` feature on Linux
+or macOS. An input needs an explicit URL such as
+github:NixOS/nixpkgs/nixos-unstable: mise does not look up names in the
+flake registry. It uses HTTPS without credentials and, unless a proxy is
+configured, connects only to public hosts.
 
 ## Arguments
 - **`[FLAKE]`** — Local flake directory (defaults to the nearest flake)

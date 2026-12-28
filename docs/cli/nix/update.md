@@ -17,8 +17,8 @@ Creates flake.lock if it is missing.
 
 To open a pull request with the update, use `mise deps upgrade nix --pr`.
 mise.lock is separate: update its tools with `mise upgrade`. Requires a
-trusted project on Linux or macOS, and a network connection for remote
-inputs.
+trusted project, a mise built with the `nix` feature on Linux or macOS, and
+a network connection for remote inputs.
 
 ## Arguments
 - **`[INPUTS]…`** — Inputs to update, or all without any. Name an input of an input as a/b.

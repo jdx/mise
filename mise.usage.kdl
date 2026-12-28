@@ -6533,10 +6533,11 @@ flake.lock. Other flake commands leave the checkout untouched, and mise.lock
 is separate. In a Git repository, add the new file with `git add flake.lock`:
 a flake sees only files in the index.
 
-Requires a trusted project on Linux or macOS. An input needs an explicit
-URL such as github:NixOS/nixpkgs/nixos-unstable: mise does not look up
-names in the flake registry. It uses HTTPS without credentials and, unless
-a proxy is configured, connects only to public hosts.
+Requires a trusted project, and a mise built with the `nix` feature on Linux
+or macOS. An input needs an explicit URL such as
+github:NixOS/nixpkgs/nixos-unstable: mise does not look up names in the
+flake registry. It uses HTTPS without credentials and, unless a proxy is
+configured, connects only to public hosts.
 """#
         flag --check help="Write nothing, and fail if flake.lock is missing or lacks an input that flake.nix declares. Downloads nothing, so it also works offline. It does not look for newer revisions."
         flag "-h --help" help="Print help" action=help builtin=#true
@@ -6694,8 +6695,8 @@ Creates flake.lock if it is missing.
 
 To open a pull request with the update, use `mise deps upgrade nix --pr`.
 mise.lock is separate: update its tools with `mise upgrade`. Requires a
-trusted project on Linux or macOS, and a network connection for remote
-inputs.
+trusted project, a mise built with the `nix` feature on Linux or macOS, and
+a network connection for remote inputs.
 """#
         flag --flake help="Local flake directory (defaults to the nearest flake)" {
             arg <FLAKE>
