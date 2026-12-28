@@ -1031,17 +1031,19 @@ impl EnvResults {
         crate::agecrypt::prefetch_age_directives(filtered_input.iter().map(|(d, _)| d)).await;
 
         // Every name the config gives a variable. Templates may use any of them for the current
-        // value, also after an unset and a new assignment under another spelling.
-        let mut written_names: BTreeSet<String> = BTreeSet::new();
-        for (directive, source) in filtered_input {
-            if cfg!(windows)
-                && !resolve_opts.vars
-                && let EnvDirective::Val(k, ..)
+        // value, also after an unset and a new assignment under another spelling. The names come
+        // from all directives, because `tools = true` ones run in a pass of their own.
+        let written_names: BTreeSet<&String> = input
+            .iter()
+            .filter(|_| cfg!(windows) && !resolve_opts.vars)
+            .filter_map(|(directive, _)| match directive {
+                EnvDirective::Val(k, ..)
                 | EnvDirective::Default(k, ..)
-                | EnvDirective::Required(k, _) = &directive
-            {
-                written_names.insert(k.clone());
-            }
+                | EnvDirective::Required(k, _) => Some(k),
+                _ => None,
+            })
+            .collect();
+        for (directive, source) in filtered_input {
             let mut tera = None;
             // trace!(
             //     "resolve: directive: {:?}, source: {:?}",
@@ -1059,7 +1061,7 @@ impl EnvResults {
                 .iter()
                 .map(|(k, (v, _))| (k.clone(), v.clone()))
                 .collect::<EnvMap>();
-            add_caller_spellings(&mut env_vars, &written_names);
+            add_caller_spellings(&mut env_vars, written_names.iter().copied());
             ctx.insert("env", &env_vars);
 
             let context_vars = Self::context_vars(&ctx);
@@ -1535,10 +1537,15 @@ impl EnvResults {
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect::<HashMap<_, _>>();
         ctx.insert("env", &env_vars);
-        // Task and tool templates find these names through `caller_env_keys`.
+        // Task and tool templates find the names of what this pass assigned through
+        // `caller_env_keys`.
         for name in written_names {
-            if !env.contains_key(&name) && env.keys().any(|k| env_key_eq(k, &name)) {
-                r.caller_env_keys.insert(name);
+            if !env.contains_key(name)
+                && env
+                    .iter()
+                    .any(|(k, (_, source))| source.is_some() && env_key_eq(k, name))
+            {
+                r.caller_env_keys.insert(name.clone());
             }
         }
         for (k, (v, source)) in env {
@@ -3391,6 +3398,43 @@ mod tests {
             assert!(results.caller_env_keys.contains("Api_Token"));
             assert!(!results.env_remove.contains("API_TOKEN"));
         }
+    }
+
+    /// `tools = true` directives run in a pass of their own, which has to know the names that
+    /// the other directives use.
+    #[tokio::test]
+    async fn test_tools_pass_knows_names_of_other_directives_on_windows() {
+        let config = Config::get().await.unwrap();
+        let tools = |key: &str, value: &str| {
+            let options = EnvDirectiveOptions {
+                tools: true,
+                ..Default::default()
+            };
+            EnvDirective::Val(key.into(), value.into(), options)
+        };
+        let input = [
+            val_directive("Api_Token", "old"),
+            EnvDirective::Rm("API_TOKEN".into(), Default::default()),
+            tools("API_TOKEN", "new"),
+            tools("COPY", "{{ env.Api_Token | default(value='missing') }}"),
+        ];
+        let results = EnvResults::resolve(
+            &config,
+            BASE_CONTEXT.clone(),
+            &EnvMap::new(),
+            input.map(|d| (d, PathBuf::from("/config"))).to_vec(),
+            EnvResolveOptions {
+                vars: false,
+                tools: ToolsFilter::ToolsOnly,
+                warn_on_missing_required: false,
+            },
+        )
+        .await
+        .unwrap();
+        let expected = if cfg!(windows) { "new" } else { "missing" };
+        assert_eq!(results.env["COPY"].0, expected);
+        assert_eq!(results.caller_env_keys.contains("Api_Token"), cfg!(windows));
+        assert!(!results.env.contains_key("Api_Token"));
     }
 
     /// The caller's value is out of reach once a directive assigns the variable, so it is not a
