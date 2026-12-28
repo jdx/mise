@@ -2625,6 +2625,7 @@ fn existing_lazy_shims(
             }
         }
     }
+    let scripts = shims_are_scripts(mise_bin);
     for name in list_shims_in(shims_dir)? {
         let key = shim_name_key(&name);
         let path = shims_dir.join(&name);
@@ -2635,7 +2636,12 @@ fn existing_lazy_shims(
             && !is_plugin_launcher(&path)
         {
             // The shim may be from another Windows shim mode, which names it differently.
-            kept.extend(shim_file_names(mise_bin, shim_file_stem(&name)));
+            let names = shim_file_names(mise_bin, shim_file_stem(&name));
+            kept.extend(
+                names
+                    .into_iter()
+                    .filter(|name| can_name_a_shim(name, scripts)),
+            );
         }
     }
     Ok(kept)
@@ -2697,15 +2703,17 @@ fn lazy_bins_in_toml(config: &toml::Table, aliases: &AliasMap) -> Option<BTreeSe
         return Some(bins);
     };
     for (tool, value) in tools.as_table()? {
-        let ba = BackendArg::from(tool.as_str());
+        // Not left to `BackendArg`, which parses the options in brackets and warns about them.
+        let name = crate::args::split_bracketed_opts(tool).map_or(tool.as_str(), |(name, _)| name);
         // An alias can make its tool lazy too. It goes by the short name: `nodejs` and
         // `node[exclude_bins=x]` are both `node`.
         let alias = aliases
-            .get(&ba.short)
+            .get(mise_config::tools::unalias_backend(name).as_ref())
             .and_then(|alias| alias.backend.as_deref());
         if has_inline_lazy_option(tool) || alias.is_some_and(has_inline_lazy_option) {
             return None;
         }
+        let ba = BackendArg::from(name);
         let entries = match value {
             toml::Value::Array(entries) => entries.as_slice(),
             entry => std::slice::from_ref(entry),
@@ -2889,6 +2897,7 @@ async fn get_desired_shims(
     // The directory serves every project, so a lazy tool that only another tracked config
     // declares, or that this project's config overrides, keeps its bootstrap shims too. A
     // mistake in such a declaration is not this toolset's to report.
+    let scripts = shims_are_scripts(mise_bin);
     for request in &configured.lazy {
         if !shim_scope_contains_request(scope, request) {
             continue;
@@ -2896,7 +2905,11 @@ async fn get_desired_shims(
         match request.lazy_bins() {
             Ok(Some(bins)) => {
                 let names = configured.excluded.lazy_shims(request, &bins, mise_bin);
-                shims.extend(names.into_iter().filter(|name| can_name_a_file(name)));
+                shims.extend(
+                    names
+                        .into_iter()
+                        .filter(|name| can_name_a_shim(name, scripts)),
+                );
             }
             Ok(None) => {}
             Err(err) => debug!("skipping lazy shim declaration: {err:#}"),
@@ -3003,13 +3016,32 @@ fn platform_shim_names(mise_bin: &Path, bin: &str) -> Vec<String> {
     }
 }
 
-/// Whether a file can have this name. One that cannot would fail the write of every shim.
-fn can_name_a_file(name: &str) -> bool {
+/// Whether each shim is a script with the command's name in it.
+#[cfg(windows)]
+fn shims_are_scripts(mise_bin: &Path) -> bool {
+    effective_shim_mode(mise_bin) == "file"
+}
+
+#[cfg(not(windows))]
+fn shims_are_scripts(_mise_bin: &Path) -> bool {
+    false
+}
+
+/// Whether to write a shim with this name for another project. One that no file can have would
+/// fail the write of every shim, and a hidden one may be mise's own `.mode`. The `scripts` hold
+/// the name unquoted, so there it may only have characters that mean nothing to Bash and cmd.
+fn can_name_a_shim(name: &str, scripts: bool) -> bool {
     name.len() <= 255
         && !name.contains('\0')
+        && !is_hidden_shim_name(name.as_ref())
         && Path::new(name).file_name() == Some(name.as_ref())
         && (!cfg!(windows)
             || crate::install_tree::ensure_windows_name(name.as_ref(), Path::new(name)).is_ok())
+        && (!scripts
+            || !name.starts_with('-')
+                && name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_.+@".contains(c)))
 }
 
 /// The name [`shim_file_names`] gave a shim file for. Unlike [`shim_name_key`] it drops one
@@ -3876,15 +3908,24 @@ mod tests {
     }
 
     #[test]
-    fn names_no_file_can_have_are_told_apart() {
-        for name in ["a", "tool.part", ".hidden", "a b", "..a"] {
-            assert!(can_name_a_file(name), "{name}");
+    fn names_another_project_cannot_have_are_told_apart() {
+        for name in ["a", "tool.part", "g++", "python3.12", "a_b-c@2", "é"] {
+            assert!(can_name_a_shim(name, false), "{name}");
+            assert!(can_name_a_shim(name, true), "{name}");
         }
-        for name in ["", ".", "..", "a/b", "a\0b", &"a".repeat(256)] {
-            assert!(!can_name_a_file(name), "{name:?}");
+        let long = "a".repeat(256);
+        for name in ["", ".", "..", ".mode", "a/b", "a\0b", &long] {
+            assert!(!can_name_a_shim(name, false), "{name:?}");
         }
         for name in ["a:b", "a\tb", "nul.exe", "COM1.cmd", "con", "a.", "a "] {
-            assert_eq!(can_name_a_file(name), !cfg!(windows), "{name:?}");
+            assert_eq!(can_name_a_shim(name, false), !cfg!(windows), "{name:?}");
+        }
+        // Fine as the name of a file, but not in a script.
+        for name in [
+            "a&b", "a b", "$(a)", "`a`", "a;b", "%a%", "a!b", "a^b", "'a'", "-a",
+        ] {
+            assert!(can_name_a_shim(name, false), "{name:?}");
+            assert!(!can_name_a_shim(name, true), "{name:?}");
         }
     }
 
