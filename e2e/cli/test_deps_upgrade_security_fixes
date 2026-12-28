@@ -114,7 +114,7 @@ echo "$*" >>bundle.calls
 for arg; do case $arg in --lockfile=*) lock=${arg#*=} ;; esac; done
 case "$*" in
   *"--cooldown=3 --update demo --conservative --patch") sed 's/demo (.*/demo (1.0.0.1)/; s/internal (1.0.0)/internal (1.1.0)/' "$lock" >new && cat new >"$lock" ;;
-  *"--cooldown=7 --update") ;;
+  *"--cooldown=7 --update") [ ! -e demo-moves ] || { sed 's/demo (.*/demo (1.0.0.0.1)/' "$lock" >new && cat new >"$lock"; } ;;
   *) exit 1 ;;
 esac
 SH
@@ -172,9 +172,17 @@ PLATFORMS
 DEPENDENCIES
   demo
 LOCK
+cp Gemfile.lock Gemfile.lock.before
 assert_succeed "$upgrade bundler"
 assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
 assert "wc -l <bundle.calls | tr -d ' '" "2"
+
+# Also when the ordinary update moves the gem first, to a release without the fix.
+cp Gemfile.lock.before Gemfile.lock
+touch demo-moves
+assert_succeed "$upgrade bundler"
+assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
+rm demo-moves
 
 # When the fix needs a gem from another source too, that has no date to go by, and
 # rubygems.org is not told its name.
