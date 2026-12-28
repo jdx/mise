@@ -654,6 +654,37 @@ impl Project {
                 }
             }
         }
+        // pip would ask an index for a package that is only somewhere else.
+        for set in project.sets() {
+            let unnamed = set.iter().find_map(|path| {
+                let dir = root.join(path);
+                let dir = dir.parent().expect("a file");
+                let mut lines = project.files.get(path)?.lines.iter();
+                let what = lines.find_map(|line| match line {
+                    Line::Local(what) if local_constraint(what, dir).is_none() => Some(what),
+                    _ => None,
+                })?;
+                // A URL can have credentials.
+                let what = match what.contains("://") {
+                    true => "a URL",
+                    false => what.as_str(),
+                };
+                Some(format!("{what} in {}", path.display()))
+            });
+            let Some(unnamed) = unnamed else {
+                continue;
+            };
+            let why = format!(
+                "mise cannot tell which package {unnamed} is, and pip could take another one of that name from an index"
+            );
+            for path in set
+                .iter()
+                .filter(|path| project.is_edited(path))
+                .collect_vec()
+            {
+                project.left.insert(path.clone(), why.clone());
+            }
+        }
         // pip installs nothing for constraints alone.
         let mut alone = project.sets();
         alone.retain(|set| set.iter().all(|path| is_constraints(path)));
@@ -749,9 +780,10 @@ impl Project {
             let count = plan.changes.len();
             // Without either, some are made from each other.
             let reads = if ready.is_some() || set.is_none() && !compiled.is_empty() {
-                let (path, compile, reads) = compiled.remove(ready.unwrap_or_default());
+                let (path, compile, mut reads) = compiled.remove(ready.unwrap_or_default());
                 self.compile(&path, &compile, &reads, run, &mut plan)
                     .wrap_err_with(|| format!("updating {}", path.display()))?;
+                reads.extend(settings(run.root, &compile.dir));
                 reads
             } else {
                 let set = sets.remove(set.unwrap_or_default());
@@ -1217,11 +1249,8 @@ fn mirrored(
 ) -> Result<()> {
     // The tools would no longer find these from there.
     for dir in root.ancestors().skip(1) {
-        for name in ["uv.toml", ".pip-tools.toml", "pyproject.toml"] {
-            let path = dir.join(name);
-            if path.is_file() && (name != "pyproject.toml" || has_tool_settings(&path)) {
-                bail!("{} can have settings for it", path.display());
-            }
+        if let Some(path) = settings_in(dir).next() {
+            bail!("{} can have settings for it", path.display());
         }
     }
     let changed_dirs = changed.keys().filter_map(|path| path.parent());
@@ -1246,6 +1275,26 @@ fn mirrored(
         std::fs::write(mirror.join(path), text)?;
     }
     Ok(())
+}
+
+/// The files in the repository with settings for uv or pip-compile when that runs
+/// in `dir`, which is relative to `root`. The ones in the project are too.
+fn settings(root: &Path, dir: &Path) -> Vec<PathBuf> {
+    let mut above = root.ancestors();
+    let repo = above.find(|dir| dir.join(".git").exists()).unwrap_or(root);
+    let dir = root.join(dir);
+    let dirs = dir.ancestors().take_while(|dir| dir.starts_with(repo));
+    dirs.flat_map(settings_in)
+        .map(|path| path.strip_prefix(root).map_or(path.clone(), Path::to_owned))
+        .collect()
+}
+
+fn settings_in(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    let names = ["uv.toml", ".pip-tools.toml", "pyproject.toml"];
+    let paths = names.map(|name| dir.join(name)).into_iter();
+    paths.filter(|path| {
+        path.is_file() && (!path.ends_with("pyproject.toml") || has_tool_settings(path))
+    })
 }
 
 /// Whether the `pyproject.toml` at `path` has settings for uv or pip-compile, or
@@ -1367,6 +1416,10 @@ fn local_constraint(what: &str, dir: &Path) -> Option<String> {
     let mut eggs = fragment.split('&');
     let egg = eggs.find_map(|part| part.strip_prefix("egg="));
     let egg = egg.map(|egg| normalize(egg.split('[').next().unwrap_or(egg)));
+    let wheel = |place: &str| {
+        let name = place.rsplit('/').next()?.strip_suffix(".whl")?;
+        Some(normalize(name.split('-').next()?))
+    };
     if place.contains("://") {
         let mut rest = fragment.split('&').filter(|part| !part.starts_with("egg="));
         let rest = rest.by_ref().filter(|part| !part.is_empty()).join("&");
@@ -1375,18 +1428,47 @@ fn local_constraint(what: &str, dir: &Path) -> Option<String> {
         } else {
             format!("#{rest}")
         };
-        return Some(format!("{} @ {place}{fragment}", egg?));
+        let name = egg.or_else(|| wheel(place))?;
+        return Some(format!("{name} @ {place}{fragment}"));
     }
     // A path can have extras after it.
-    let place = dir.join(place.split('[').next().unwrap_or(place).trim());
-    let name = egg.or_else(|| {
-        let text = std::fs::read_to_string(place.join("pyproject.toml")).ok()?;
-        let manifest: toml::Table = text.parse().ok()?;
-        Some(normalize(manifest.get("project")?.get("name")?.as_str()?))
-    })?;
+    let path = place.split('[').next().unwrap_or(place).trim();
+    let place = dir.join(path);
+    let name = egg.or_else(|| wheel(path)).or_else(|| local_name(&place))?;
     let place = dunce::canonicalize(&place).unwrap_or(place);
     let url = url::Url::from_file_path(place).ok()?;
     Some(format!("{name} @ {url}"))
+}
+
+/// The name of the package at `place`, a directory or an sdist, where its files say
+/// it without running any.
+fn local_name(place: &Path) -> Option<String> {
+    static SETUP_CFG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^\[metadata\][^\[]*?^name\s*=[ \t]*([\w.-]+)[ \t]*\r?$").unwrap()
+    });
+    static SETUP_PY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)^(?:setuptools\.)?setup\(\s*name\s*=\s*["']([\w.-]+)["']\s*[,)]"#)
+            .unwrap()
+    });
+    let file = place.file_name()?.to_str()?;
+    if let Some((name, _)) = file
+        .strip_suffix(".tar.gz")
+        .and_then(|f| f.rsplit_once('-'))
+    {
+        return Some(normalize(name));
+    }
+    let read = |name: &str| std::fs::read_to_string(place.join(name)).ok();
+    let manifest = read("pyproject.toml").and_then(|text| text.parse::<toml::Table>().ok());
+    let manifest = manifest.unwrap_or_default();
+    let poetry = manifest.get("tool").and_then(|tool| tool.get("poetry"));
+    let tables = [manifest.get("project"), poetry].into_iter().flatten();
+    let mut names = tables.filter_map(|table| table.get("name")?.as_str().map(str::to_string));
+    let find = |file: &str, regex: &Regex| Some(regex.captures(&read(file)?)?[1].to_string());
+    let name = names
+        .next()
+        .or_else(|| find("setup.cfg", &SETUP_CFG))
+        .or_else(|| find("setup.py", &SETUP_PY))?;
+    Some(normalize(&name))
 }
 
 /// `option`, from a file in `dir`, as it reads from anywhere.
@@ -1567,13 +1649,29 @@ mod tests {
             &root,
             &[
                 ("lib/pyproject.toml", "[project]\nname = 'My_Lib'\n"),
-                ("old/setup.py", ""),
+                ("old/setup.py", "setup(name=NAME)"),
+                ("script/setup.py", "setup(\n    name='A.b',\n)"),
+                ("cfg/setup.cfg", "[metadata]\nversion = 1\nname = c_d\n"),
+                ("poetry/pyproject.toml", "[tool.poetry]\nname = 'e'\n"),
             ],
         );
-        let lib = url::Url::from_file_path(root.join("lib")).unwrap();
+        let url = |path: &str| url::Url::from_file_path(root.join(path)).unwrap();
+        let lib = url("lib");
         for (what, constraint) in [
             ("./lib[extra]", Some(format!("my-lib @ {lib}"))),
             ("./old", None),
+            ("./script", Some(format!("a-b @ {}", url("script")))),
+            ("./cfg", Some(format!("c-d @ {}", url("cfg")))),
+            ("./poetry", Some(format!("e @ {}", url("poetry")))),
+            (
+                "./x_y-1.0-py3-none-any.whl",
+                Some(format!("x-y @ {}", url("x_y-1.0-py3-none-any.whl"))),
+            ),
+            (
+                "./x_y-1.0.tar.gz",
+                Some(format!("x-y @ {}", url("x_y-1.0.tar.gz"))),
+            ),
+            ("git+https://example.com/a.git", None),
             (
                 "Tool[x] @ https://example.com/tool.whl",
                 Some("tool @ https://example.com/tool.whl".into()),
@@ -1585,6 +1683,54 @@ mod tests {
         ] {
             assert_eq!(local_constraint(what, &root), constraint, "{what}");
         }
+    }
+
+    #[test]
+    fn files_with_a_local_package_without_a_name_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        write(
+            &root,
+            &[
+                ("old/setup.py", "setup(name=NAME)"),
+                ("requirements.txt", "-r base-requirements.txt\na==1\n"),
+                ("base-requirements.txt", "-e ./old\nb==1\n"),
+                (
+                    "url-requirements.txt",
+                    "git+https://user:secret@example.com/a.git\nc==1\n",
+                ),
+                ("other-requirements.txt", "d==1\n"),
+            ],
+        );
+        let project = Project::read(&root, &[]).unwrap();
+        assert_eq!(project.names(), ["d".to_string()].into());
+        let why = |path: &str| &project.left[Path::new(path)];
+        for path in ["requirements.txt", "base-requirements.txt"] {
+            assert!(why(path).contains("old in base-requirements.txt"));
+        }
+        assert!(!why("url-requirements.txt").contains("secret"));
+    }
+
+    #[test]
+    fn settings_of_the_tools_are_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dunce::canonicalize(dir.path()).unwrap().join("repo");
+        write(
+            &repo,
+            &[
+                ("../uv.toml", ""),
+                (".git/HEAD", ""),
+                ("uv.toml", ""),
+                ("app/pyproject.toml", "[tool.black]\n"),
+                ("app/sub/pyproject.toml", "[tool.uv]\n"),
+                ("app/other/uv.toml", ""),
+            ],
+        );
+        let found = settings(&repo.join("app"), Path::new("sub"));
+        assert_eq!(
+            found,
+            [PathBuf::from("sub/pyproject.toml"), repo.join("uv.toml")]
+        );
     }
 
     #[test]

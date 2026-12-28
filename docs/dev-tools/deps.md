@@ -611,7 +611,9 @@ so a pin whose marker does not match them stays, and so does a file that
 
 Editable installs, paths, Git repositories and URLs stay as they are, and what
 they require limits the update only when another package needs them. pip may then
-run their build code to read that, also for a preview. For a file that
+run their build code to read that, also for a preview. mise leaves a file, and those it
+includes, alone when it cannot tell what such a package is called, because pip could
+then take one of that name from an index. For a file that
 `pip-compile` or uv wrote, they do so whenever its input names such a package, or
 is a `pyproject.toml` with dynamic dependencies. All of them may also run the build
 code of a package from an index that has no wheel. A line `--only-binary :all:` in the
