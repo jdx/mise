@@ -1422,14 +1422,22 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
         shell: user.shell,
         comment: user.gecos.to_string_lossy().into_owned(),
         hidden,
-        linger: if !lingers_in(Path::new(LINGER_DIR), name) {
-            Lingering::Off
-        } else if user_manager_stopped(uid) {
-            Lingering::Stopped
-        } else {
-            Lingering::On
-        },
+        linger: lingering(uid, lingers_in(Path::new(LINGER_DIR), name), || {
+            user_manager_stopped(uid)
+        }),
     })
+}
+
+/// How a user lingers. mise changes nothing about UID 0, so a manager it would
+/// have to start is no reason to refuse a root that already lingers.
+fn lingering(uid: u32, lingers: bool, manager_stopped: impl FnOnce() -> bool) -> Lingering {
+    if !lingers {
+        Lingering::Off
+    } else if uid != 0 && manager_stopped() {
+        Lingering::Stopped
+    } else {
+        Lingering::On
+    }
 }
 
 /// Whether systemd-logind, which keeps an empty file per lingering user in
@@ -3150,6 +3158,15 @@ mod tests {
         for state in ["active", "reloading", "unknown", ""] {
             assert!(!is_stopped_state(state.as_bytes()), "{state}");
         }
+    }
+
+    #[test]
+    fn a_stopped_manager_counts_except_for_root() {
+        assert_eq!(lingering(1500, true, || true), Lingering::Stopped);
+        assert_eq!(lingering(1500, true, || false), Lingering::On);
+        assert_eq!(lingering(1500, false, || true), Lingering::Off);
+        assert_eq!(lingering(0, true, || true), Lingering::On);
+        assert_eq!(lingering(0, false, || true), Lingering::Off);
     }
 
     #[test]
