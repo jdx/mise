@@ -322,7 +322,7 @@ impl<'a> TaskToolInstaller<'a> {
                 tvl.versions.retain(|tv| !previewed_tools.contains(tv));
             }
         }
-        let (_, missing) = ts
+        let (installed, missing) = ts
             .install_missing_versions(
                 config,
                 &InstallOptions {
@@ -335,6 +335,9 @@ impl<'a> TaskToolInstaller<'a> {
                 },
             )
             .await?;
+        if !dry_run && !installed.is_empty() {
+            self.context_builder.note_env_change();
+        }
         if !dry_run && let Err(err) = crate::shims::ensure_lazy_shims(&missing).await {
             warn!("failed to create shims for lazy tools: {err:#}");
         }
