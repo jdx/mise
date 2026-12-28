@@ -256,9 +256,10 @@ impl Backend for NixBackend {
         let own = locked_from_nixpkgs(&tv.lock_platforms, &platform);
         if let Some(info) = own
             && Settings::safe_mode()
+            && let Some(info) = catalog::unevaluated(info)
         {
             // Safe mode does not evaluate nixpkgs, and an install checks the entry anyway.
-            return Ok(info.clone());
+            return Ok(info);
         }
         // The version stays on the nixpkgs revision it was locked from. A platform that is
         // missing from the entry comes from the revision of the others.

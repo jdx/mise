@@ -287,3 +287,27 @@ fn rejects_changed_root_or_substituted_shard() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn an_unevaluated_entry_has_nothing_left_to_download() {
+    let hex = "0".repeat(64);
+    let entry = PlatformInfo {
+        url: Some("https://example.com/nixpkgs".into()),
+        checksum: Some(format!("sha256:{hex}")),
+        nix_record: Some(format!("nixpkgs-v1-sha256:{hex}")),
+        ..Default::default()
+    };
+    assert_eq!(unevaluated(&entry), Some(entry.clone()));
+    let more = PlatformInfo {
+        additional_artifacts: vec![Default::default()],
+        ..entry.clone()
+    };
+    assert_eq!(unevaluated(&more), Some(entry.clone()));
+    for checksum in [None, Some("md5:00".to_string())] {
+        let weak = PlatformInfo {
+            checksum,
+            ..entry.clone()
+        };
+        assert_eq!(unevaluated(&weak), None);
+    }
+}
