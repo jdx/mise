@@ -186,6 +186,15 @@ enum ReadPolicy {
     AutomaticOffline,
 }
 
+/// Whether the server did not say which index is the newest. For a locked tool this can be wider
+/// than [Unavailable], since no other source is chosen.
+fn no_pointer(error: &eyre::Report) -> bool {
+    error.is::<Unavailable>()
+        || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(outage::got_no_answer)
+}
+
 /// What a lookup may do if the index can't be reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Request {
@@ -226,7 +235,7 @@ fn refresh(tool: &str, system: &str, request: Request) -> Result<ReadPolicy> {
                 return Ok(ReadPolicy::AutomaticOffline);
             }
             // Say why there is no newer index only if the saved one can't be used.
-            Err(error) if request == Request::Locked && error.is::<Unavailable>() => {
+            Err(error) if request == Request::Locked && no_pointer(&error) => {
                 return match with_cached(tool, system, |_| Ok(())) {
                     Ok(()) => Ok(ReadPolicy::Strict),
                     Err(saved) => Err(error.wrap_err(format!(

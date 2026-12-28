@@ -212,3 +212,16 @@ fn only_a_source_without_an_answer_is_unreachable() {
         assert!(!unreachable(error));
     }
 }
+
+#[test]
+fn a_locked_tool_uses_the_saved_index_whenever_the_server_has_no_answer() {
+    let fetch = |code: u16| {
+        let code = reqwest::StatusCode::from_u16(code).unwrap();
+        outage::pointer(|_| Err(io::Error::other(install::HttpStatus(code)))).unwrap_err()
+    };
+    assert!(no_pointer(&fetch(503)) && no_pointer(&fetch(500)));
+    assert!(!fetch(500).is::<Unavailable>());
+    assert!(!no_pointer(&fetch(403)) && !no_pointer(&fetch(404)));
+    let wrong = outage::pointer(|_| Err(io::Error::other("certificate"))).unwrap_err();
+    assert!(!no_pointer(&wrong));
+}

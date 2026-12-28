@@ -59,11 +59,19 @@ pub(in crate::backend::nix_backend) fn owned_by_mise(root: &Path, data: &Path) -
 /// folder, so it never deletes or reuses such a folder itself.
 fn leftover_hint(root: &Path, data: &Path) -> Option<String> {
     let marker = root.join(".mise-data").symlink_metadata();
-    if !marker.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) || data.starts_with(root) {
+    if !marker.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return None;
     }
-    let path = root.display().to_string();
-    let path = shell_words::quote(&path);
+    // The data can be in it by way of a link. Without an answer there is no command.
+    if data.starts_with(root)
+        || data
+            .canonicalize()
+            .ok()?
+            .starts_with(root.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let path = shell_words::quote(root.to_str()?);
     Some(format!(
         "If it is what is left of mise data that you deleted, remove it with \
          `chmod -R u+w {path} && rm -rf {path}`"

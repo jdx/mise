@@ -238,5 +238,11 @@ fn only_a_folder_without_a_marker_can_be_a_leftover() -> Result<()> {
     assert!(hint.contains(&format!("chmod -R u+w {path} && rm -rf {path}")));
     // Never name a folder that has mise's data in it.
     assert_eq!(leftover_hint(&root, &root.join("data")), None);
+    fs::create_dir(root.join("data"))?;
+    let alias = data.join("alias");
+    std::os::unix::fs::symlink(root.join("data"), &alias)?;
+    assert_eq!(leftover_hint(&root, &alias), None);
+    // Nor if that can't be checked.
+    assert_eq!(leftover_hint(&root, &data.join("gone")), None);
     Ok(())
 }
