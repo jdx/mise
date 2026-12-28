@@ -434,7 +434,7 @@ fn charts(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<Chart>> {
     let mut charts: Vec<Chart> = vec![];
     // Chart directories another chart fetched, which are not this project's.
     let mut fetched = BTreeSet::new();
-    let mut paths: Vec<_> = files
+    let mut paths: Vec<_> = committed_files
         .iter()
         .filter(|path| path.ends_with("Chart.yaml"))
         .collect();
@@ -445,33 +445,19 @@ fn charts(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<Chart>> {
         if fetched.iter().any(|fetched| dir.starts_with(fetched)) {
             continue;
         }
-        let read = || -> Result<Option<Chart>> {
-            let manifest = Listed::read(root, path.clone())?;
-            if !manifest.dependencies.iter().any(|d| d.source().is_some()) {
-                return Ok(None);
-            }
-            let lock = dir.join("Chart.lock");
-            // One that mise may not write would no longer fit the chart.
-            if !files.contains(&lock) && root.join(&lock).symlink_metadata().is_ok() {
-                bail!("its Chart.lock is excluded, ignored by Git or a symbolic link");
-            }
-            let lock = files.contains(&lock).then(|| Listed::read(root, lock));
-            Ok(Some(Chart {
-                manifest,
-                lock: lock.transpose()?,
-            }))
-        };
-        let chart = match read() {
-            Ok(Some(chart)) => chart,
-            Ok(None) => continue,
+        let included = files.contains(path);
+        let manifest = match Listed::read(root, path.clone()) {
+            Ok(manifest) => manifest,
             // A template of a chart is not one yet.
             Err(err) => {
-                warn_once!("not updating {}: {err:#}", path.display());
+                if included {
+                    warn_once!("not updating {}: {err:#}", path.display());
+                }
                 continue;
             }
         };
-        let dependencies = &chart.manifest.dependencies;
-        let committed: Vec<PathBuf> = dependencies
+        let committed: Vec<PathBuf> = manifest
+            .dependencies
             .iter()
             .filter(|dep| dep.source().is_some())
             .map(|dep| dir.join("charts").join(&dep.name))
@@ -488,16 +474,36 @@ fn charts(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<Chart>> {
                     })
             })
             .collect();
+        // Those are left alone whatever keeps mise from updating this one.
+        fetched.extend(committed.iter().cloned());
+        if !included || !manifest.dependencies.iter().any(|d| d.source().is_some()) {
+            continue;
+        }
         if !committed.is_empty() {
             warn_once!(
                 "not updating {}: the charts it depends on are committed next to it, so run `helm dependency update` instead",
                 path.display()
             );
-            fetched.extend(committed);
             continue;
         }
-        if let Some(lock) = &chart.lock
-            && let Err(err) = check_lock(&chart.manifest, lock)
+        let read_lock = || -> Result<Option<Listed>> {
+            let lock = dir.join("Chart.lock");
+            // One that mise may not write would no longer fit the chart.
+            if !files.contains(&lock) && root.join(&lock).symlink_metadata().is_ok() {
+                bail!("its Chart.lock is excluded, ignored by Git or a symbolic link");
+            }
+            let lock = files.contains(&lock).then(|| Listed::read(root, lock));
+            lock.transpose()
+        };
+        let lock = match read_lock() {
+            Ok(lock) => lock,
+            Err(err) => {
+                warn_once!("not updating {}: {err:#}", path.display());
+                continue;
+            }
+        };
+        if let Some(lock) = &lock
+            && let Err(err) = check_lock(&manifest, lock)
         {
             warn_once!(
                 "not updating {}: {err:#}; run `helm dependency update` first",
@@ -505,7 +511,7 @@ fn charts(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<Chart>> {
             );
             continue;
         }
-        charts.push(chart);
+        charts.push(Chart { manifest, lock });
     }
     charts.sort_by(|a, b| a.manifest.path.cmp(&b.manifest.path));
     Ok(charts)

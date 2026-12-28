@@ -149,6 +149,14 @@ assert_contains "$upgrade --bump 2>&1" "are committed next to it"
 assert_contains "$upgrade --bump --exclude-path app/charts 2>&1" "are committed next to it"
 assert "cat app/Chart.yaml" "$(chart "^1.0.0" 5.0.0)"
 rm -r app/charts
+# A chart that was downloaded unpacked is not the project's to update, also when
+# the one that depends on it is left alone for another reason.
+mkdir -p app/charts/cache
+chart "^1.0.0" 5.0.0 >app/charts/cache/Chart.yaml
+for path in none app/Chart.lock app/Chart.yaml; do
+  assert "$upgrade --bump --dry-run --json --exclude-path $path" "[]"
+done
+rm -r app/charts
 
 # A repository that cannot be read, or one without dates, holds up no other.
 mkdir other
