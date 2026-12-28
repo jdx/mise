@@ -61,13 +61,14 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
 | `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                       |
+| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                      |
 | `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch             |
 | `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                  |
 | `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions       |
 
 With these built-in groups:
 
-- A provider of your own that lists a lock file, such as `Cargo.lock`, in its
+- A provider of your own that lists a lock file, such as `Cargo.lock` or `Chart.lock`, in its
   `files` updates it instead of the built-in group. `mise/upgrade-github-actions`
   is still there, because it updates workflows as well as `actions.lock`.
 - Each breaking package update, such as a new major version, gets a pull
@@ -80,6 +81,8 @@ With these built-in groups:
   follow the branch `flake.nix` names. Cargo before 1.97 cannot hold back
   releases either: it takes the newest release with a warning unless you set
   `minimum_release_age` explicitly, which it then reports as an error.
+- Images in Kubernetes manifests are left alone; [add a `kubernetes`
+  group](/dev-tools/deps.html#kubernetes) for them.
 - An action or Docker image that names a tag moves to the new tag, and one that
   names a commit or digest moves to the new commit or digest. Nothing gets
   pinned that was not already pinned.
@@ -224,7 +227,8 @@ you supply in your own repository.
 
 If you want to review updates on different schedules or isolate a provider, [define groups and release
 age rules](/dev-tools/update-groups.html). Custom groups replace the built-in
-groups. Preview the plan again after changing them.
+groups. Preview the plan again after changing them. If many repositories use the
+same groups, [share them in one file](/dev-tools/update-groups.html#extends).
 
 Once you've reviewed an update, [configure automation](/dev-tools/update-automation.html)
 to set commit messages, handle follow-up fixes or merge eligible updates.

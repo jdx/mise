@@ -1075,3 +1075,129 @@ assert_contains "cat ../swapped.out" "pull request #$apart_pull was closed durin
 assert "git -C \"$REMOTE\" rev-parse mise/upgrade-apart" "$apart_tip"
 assert "curl -fsS '$PULLS_URL?state=open&base=main' | jq -r '.[] | select(.head.ref == \"mise/upgrade-apart\").title'" "successor"
 assert_empty "git status --porcelain"
+
+# A shared file's verify names a task and never runs a script by its path; the
+# project itself may name one.
+git init -q -b main ../shared
+cat >../shared/groups.toml <<'TOML'
+[upgrade_prs.groups.checked]
+hex = ["*"]
+minimum_release_age = "0s"
+verify = "./check.sh"
+TOML
+git -C ../shared add -A
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qm groups
+git config --global url."file://$PWD/../shared".insteadOf "https://example.test/org/shared.git"
+cat >check.sh <<'SH'
+#!/bin/sh
+echo ran >>../check.out
+SH
+chmod +x check.sh
+cat >mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = "echo checked >mix.lock"
+
+[upgrade_prs]
+extends = "git::https://example.test/org/shared.git//groups.toml"
+TOML
+echo start >mix.lock
+mise trust -q
+git add -A
+git commit -qm "share the groups"
+git push -q "$REMOTE" HEAD:main
+assert_fail_contains "mise upgrade --pr 2>&1" '`mise run ./check.sh` failed'
+assert_fail "test -e ../check.out"
+assert_fail "git -C \"$REMOTE\" rev-parse --verify -q refs/heads/mise/upgrade-checked"
+# Nor does it run a task that only the global config has.
+mkdir -p ~/.config/mise/tasks
+printf '#!/bin/sh\necho global >>"%s"\n' "$PWD/../check.out" >~/.config/mise/tasks/global-check
+chmod +x ~/.config/mise/tasks/global-check
+assert_succeed "mise run global-check"
+rm ../check.out
+sed -i.bak 's|./check.sh|global-check|' ../shared/groups.toml
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qam "a global task"
+assert_fail_contains "mise upgrade --pr 2>&1" '`mise run global-check` failed'
+assert_fail "test -e ../check.out"
+cat >>mise.toml <<'TOML'
+groups.checked.verify = "./check.sh"
+TOML
+git commit -qam "verify with a script of this project"
+git push -q "$REMOTE" HEAD:main
+mise upgrade --pr >/dev/null
+assert "cat ../check.out" "ran"
+assert "git -C \"$REMOTE\" show mise/upgrade-checked:mix.lock" "checked"
+
+# A shared file that cannot be read fails a rebase too, and unticks its box, so
+# that ticking it again retries.
+checked_pull=$(curl -fsS "$PULLS_URL?state=open&base=main" | jq '.[] | select(.head.ref == "mise/upgrade-checked").number')
+tick "$checked_pull"
+git -C ../shared mv groups.toml moved.toml
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qm "move the groups"
+assert_contains "python3 ../box.py $checked_pull show" '- [x] <!-- mise rebase -->'
+assert_fail_contains "mise upgrade --pr --pr-rebase $checked_pull 2>&1" "groups.toml"
+assert_contains "python3 ../box.py $checked_pull show" '- [ ] <!-- mise rebase -->'
+# One that someone ticks again while the file is read is for the next run. The
+# stand-in for git ticks it, so mise must not clone with its own library.
+tick "$checked_pull"
+mkdir ../bin
+cat >../bin/git <<SH
+#!/bin/sh
+case "\$*" in
+*example.test/org/shared.git*) python3 "$PWD/../box.py" "$checked_pull" edit ;;
+esac
+exec "$(command -v git)" "\$@"
+SH
+chmod +x ../bin/git
+assert_fail_contains "MISE_GIX=0 MISE_LIBGIT2=0 PATH=\"$PWD/../bin:\$PATH\" mise upgrade --pr --pr-rebase $checked_pull 2>&1" "groups.toml"
+assert_contains "python3 ../box.py $checked_pull show" "edited during the run"
+assert_contains "python3 ../box.py $checked_pull show" '- [x] <!-- mise rebase -->'
+# Nor does a run in the group's directory, which checks the box later, untick a
+# newer request when it fails. One made before it is unticked.
+cat >../shared/groups.toml <<'TOML'
+[upgrade_prs.groups.low]
+dir = "sub"
+hex = ["*"]
+minimum_release_age = "0s"
+TOML
+git -C ../shared add -A
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qm "a group in a directory"
+cat >mise.toml <<'TOML'
+[upgrade_prs]
+extends = "git::https://example.test/org/shared.git//groups.toml"
+TOML
+cat >sub/mise.toml <<'TOML'
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = '[ -z "$FAIL_HEX" ] || exit 1; echo low >mix.lock'
+TOML
+echo start >sub/mix.lock
+git add -A
+git commit -qm "a group in a directory"
+git push -q "$REMOTE" HEAD:main
+mise upgrade --pr >/dev/null
+low_pull=$(curl -fsS "$PULLS_URL?state=open&base=main" | jq '.[] | select(.head.ref == "mise/upgrade-low").number')
+tick "$low_pull"
+assert_fail "FAIL_HEX=1 mise upgrade --pr --pr-rebase $low_pull"
+assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'
+tick "$low_pull"
+sed -i.bak "s/\"$checked_pull\" edit/\"$low_pull\" edit/" ../bin/git
+assert_fail "FAIL_HEX=1 MISE_GIX=0 MISE_LIBGIT2=0 PATH=\"$PWD/../bin:\$PATH\" mise upgrade --pr --pr-rebase $low_pull"
+assert_contains "python3 ../box.py $low_pull show" "edited during the run"
+assert_contains "python3 ../box.py $low_pull show" '- [x] <!-- mise rebase -->'
+assert_contains "mise upgrade --pr --pr-rebase $low_pull" "pull/$low_pull"
+assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'
+# Once the directory no longer has what the group updates, or the group is turned
+# off, a rebase does nothing, as --group does, and unticks the box.
+echo '[env]' >sub/mise.toml
+git commit -qam "no provider in the directory"
+git push -q "$REMOTE" HEAD:main
+tick "$low_pull"
+assert_contains "mise upgrade --pr --pr-rebase $low_pull 2>&1" "mise/upgrade-low was not rebased"
+assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'
+echo 'groups.low.enabled = false' >>mise.toml
+git commit -qam "turn the group off"
+git push -q "$REMOTE" HEAD:main
+tick "$low_pull"
+assert_contains "mise upgrade --pr --pr-rebase $low_pull 2>&1" "mise/upgrade-low was not rebased"
+assert_contains "python3 ../box.py $low_pull show" '- [ ] <!-- mise rebase -->'

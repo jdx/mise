@@ -1,0 +1,579 @@
+#!/usr/bin/env bash
+
+# `[upgrade_prs] extends` takes the groups and the settings of `mise upgrade --pr`
+# from a file in another repository. The project's own groups come first and it
+# can change the shared ones, a group for something the project lacks is left
+# out, and a file that cannot be read stops the run instead of leaving mise's
+# built-in groups to it.
+
+export MISE_EXPERIMENTAL=1
+# The harness trusts everything here and answers prompts with yes.
+export MISE_TRUSTED_CONFIG_PATHS=""
+unset MISE_YES GITHUB_TOKEN MISE_GITHUB_TOKEN GITHUB_API_TOKEN
+
+# The shared repository. Only https and ssh URLs are accepted, so git finds it
+# through a rewrite.
+SHARED="$PWD/shared"
+git init -q -b main "$SHARED"
+git -C "$SHARED" config user.email e2e@example.com
+git -C "$SHARED" config user.name e2e
+share() {
+  cat >"$SHARED/$1"
+  git -C "$SHARED" add -A
+  git -C "$SHARED" commit -qm "$1"
+}
+share groups.toml <<'TOML'
+[upgrade_prs]
+minimum_release_age = "7d"
+automerge = true
+commit_message = "deps: {{ summary }}"
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+npm = ["*"]
+exclude_packages = ["mise-*"]
+allowed_versions = { typescript = "<7" }
+bump = true
+
+[upgrade_prs.groups.hex]
+hex = ["*"]
+minimum_release_age = "0s"
+verify = "check"
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+
+[upgrade_prs.groups.docs]
+dir = "docs"
+npm = ["*"]
+automerge = false
+
+[upgrade_prs.groups.sub]
+dir = "sub"
+tools = ["*"]
+TOML
+url="git::https://example.test/org/shared.git//groups.toml"
+git config --global url."file://$SHARED".insteadOf "https://example.test/org/shared.git"
+
+mkdir -p project/sub
+cd project || exit 1
+git init -q -b main
+cat >../base.toml <<'TOML'
+[tools]
+dummy = "1.0.0"
+tiny = "1"
+
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = "true"
+
+[deps.elm.upgrade]
+files = ["elm.lock"]
+run = "true"
+
+[tasks.check]
+run = "true"
+
+TOML
+# project_with <<<"the [upgrade_prs] tables"
+project_with() {
+  cat ../base.toml - >mise.toml
+}
+echo '[tools]
+dummy = "1.0.0"' >sub/mise.toml
+echo start >mix.lock
+echo start >elm.lock
+project_with <<<"[upgrade_prs]
+extends = \"$url\""
+
+echo "=== an untrusted project fetches nothing ==="
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "not trusted"
+assert_not_contains "mise upgrade --pr --dry-run 2>&1 || true" "example.test"
+mise trust -q
+mise trust -q sub
+
+plan() {
+  mise upgrade --pr --dry-run --json 2>/dev/null |
+    jq -r '.[] | [.group, .dir, (.tools + [.packages[].provider] | join(",")), (.settings.automerge | tostring), .settings.minimum_release_age] | join(" ")'
+}
+export -f plan
+
+echo "=== the shared groups, without the ones this project has nothing for ==="
+assert "plan" "tools . dummy,tiny true 7d
+hex . hex true 0s
+sub sub dummy true 7d"
+commit="$(git -C "$SHARED" rev-parse HEAD)"
+assert "mise upgrade --pr --dry-run --json | jq -r '.[0].shared | .extends + \" \" + .commit'" "$url $commit"
+assert "mise upgrade --pr --dry-run --json | jq -r '.[1].settings | .commit_message + \" \" + .verify'" "deps: {{ summary }} check"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "[upgrade_prs] extends $url at $commit"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "leaving out the shared group cargo"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "leaving out the shared group docs"
+assert "mise upgrade --pr --dry-run --json --group cargo,docs" "[]"
+
+echo "=== own groups first, changed groups in their shared place ==="
+project_with <<TOML
+[upgrade_prs]
+extends = "$url"
+minimum_release_age = "14d"
+
+[upgrade_prs.groups.sub]
+enabled = false
+
+[upgrade_prs.groups.tools]
+exclude_tools = ["dummy"]
+automerge = false
+
+[upgrade_prs.groups.dummy]
+tools = ["dummy"]
+
+[upgrade_prs.groups.elm]
+elm = ["*"]
+minimum_release_age = "0s"
+TOML
+assert "plan" "dummy . dummy true 14d
+elm . elm true 0s
+tools . tiny false 14d
+hex . hex true 0s"
+# the keys a change leaves out are the shared ones
+assert "mise upgrade --pr --dry-run --json | jq -c '.[2].settings | [.tools, .bump]'" '[["*"],true]'
+
+echo "=== turning auto-merge off reaches every shared group ==="
+project_with <<TOML
+[upgrade_prs]
+extends = "$url"
+automerge = false
+TOML
+assert "plan | cut -d' ' -f1,4" "tools false
+hex false
+sub false"
+
+echo "=== a change to a group the shared file does not have is a mistake ==="
+project_with <<TOML
+[upgrade_prs]
+extends = "$url"
+[upgrade_prs.groups.tool]
+automerge = false
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "has no group of that name to change"
+# Nor may one that was turned off run again under a new name.
+project_with <<TOML
+[upgrade_prs]
+extends = "$url"
+groups.old-tools.enabled = false
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "[upgrade_prs.groups.old-tools] turns off a group that"
+
+# Nor may it limit packages in a group that has none here, as the shared file may.
+project_with <<TOML
+[upgrade_prs]
+extends = "$url"
+groups.tools.allowed_versions = { typescript = "<6" }
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "allowed_versions applies to packages, and this group takes none"
+
+echo "=== with every group left out, mise adds none of its own ==="
+project_with <<TOML
+[upgrade_prs]
+extends = "$url"
+groups.tools.enabled = false
+groups.hex.enabled = false
+groups.sub.enabled = false
+TOML
+assert "mise upgrade --pr --dry-run --json" "[]"
+assert "mise upgrade --pr --dry-run --json --group tools" "[]"
+
+echo "=== a provider that a group's directory does not declare is left out there ==="
+share dirs.toml <<'TOML'
+[upgrade_prs.groups.only]
+dir = "sub"
+hex = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.both]
+dir = "sub"
+tools = ["*"]
+elm = ["*"]
+minimum_release_age = "0s"
+TOML
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/dirs}\""
+assert "plan" "both sub dummy false 0s"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "leaving out the shared group only"
+# Also in a run that starts in that directory.
+assert "cd sub && plan" "both sub dummy false 0s"
+assert "cd sub && mise upgrade --pr --dry-run --json --group both | jq length" "1"
+# Naming a group that is left out selects nothing, wherever the run starts.
+assert "mise upgrade --pr --dry-run --json --group only" "[]"
+assert "cd sub && mise upgrade --pr --dry-run --json --group only" "[]"
+assert_fail_contains "mise upgrade --pr --dry-run --group nope 2>&1" "matches no group"
+cp sub/mise.toml ../sub.toml
+cat >>sub/mise.toml <<'TOML'
+
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = "true"
+TOML
+echo start >sub/mix.lock
+mise trust -q sub
+assert "plan" "only sub hex false 0s
+both sub dummy false 0s"
+mv ../sub.toml sub/mise.toml
+rm sub/mix.lock
+# A provider that the directory declares for a lockfile updates it, not mise's
+# own, as in the project's root.
+share owned.toml <<'TOML'
+[upgrade_prs.groups.npm]
+dir = "sub"
+npm = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.mixed]
+dir = "sub"
+tools = ["*"]
+cargo = ["*"]
+source_urls = ["https://example.test/*"]
+docker = ["*"]
+git-submodule = ["*"]
+nix = ["*"]
+terraform = ["*"]
+exclude_paths = ["vendor"]
+exclude_packages = ["postgres"]
+allowed_versions = { typescript = "<7" }
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.locks]
+dir = "sub"
+locks = ["*"]
+minimum_release_age = "0s"
+TOML
+cp sub/mise.toml ../sub.toml
+cat >>sub/mise.toml <<'TOML'
+
+[deps.locks.upgrade]
+files = ["package-lock.json", "Cargo.lock", "flake.lock", ".terraform.lock.hcl"]
+run = "true"
+TOML
+echo '{}' >sub/package.json
+echo '{}' >sub/package-lock.json
+echo '{}' >sub/flake.nix
+echo '{}' >sub/flake.lock
+cat >sub/.terraform.lock.hcl <<'HCL'
+provider "registry.terraform.io/hashicorp/aws" {
+  version = "5.0.0"
+}
+HCL
+touch sub/Cargo.toml sub/Cargo.lock
+mise trust -q sub
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/owned}\""
+owned="mixed sub dummy false 0s
+locks sub locks false 0s"
+assert "plan" "$owned"
+assert "cd sub && plan" "$owned"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "leaving out the shared group npm"
+# The project's own source_urls is a mistake there, as it is in the root.
+project_with <<TOML
+[upgrade_prs]
+extends = "${url/groups/owned}"
+groups.mixed.source_urls = ["https://example.test/*"]
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "source_urls applies only to cargo"
+mv ../sub.toml sub/mise.toml
+rm sub/package.json sub/package-lock.json sub/Cargo.toml sub/Cargo.lock sub/flake.nix sub/flake.lock sub/.terraform.lock.hcl
+# One the project names itself still has to exist.
+project_with <<TOML
+[upgrade_prs]
+extends = "${url/groups/dirs}"
+groups.only.hex = ["some-package"]
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "unknown dependency upgrade provider"
+
+echo "=== an image that only a declared group moves keeps its shared group ==="
+share images.toml <<'TOML'
+[upgrade_prs.groups.images]
+docker = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.cluster]
+kubernetes = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.sub-images]
+dir = "sub"
+docker = ["*"]
+kubernetes = ["*"]
+minimum_release_age = "0s"
+TOML
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/images}\""
+assert "mise upgrade --pr --dry-run --json" "[]"
+# A registry with one image.
+start_http_server --handler - <<'PY'
+import http.server
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200 if self.path == "/v2/app/manifests/latest" else 404)
+        self.send_header("Docker-Content-Digest", "sha256:" + "a" * 64)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_HEAD = do_GET
+PY
+# Neither a digest nor a numeric tag, so mise's own group leaves it alone. A
+# group that names docker pins it.
+echo "FROM 127.0.0.1:$HTTP_PORT/app:latest" | tee Dockerfile >sub/Dockerfile
+# Mise has no group of its own for kubernetes at all.
+cat >sub/pod.yaml <<YAML
+apiVersion: v1
+kind: Pod
+spec: {containers: [{image: "127.0.0.1:$HTTP_PORT/app:latest"}]}
+YAML
+# The project's group reads both files.
+images="images . docker,docker false 0s
+cluster . kubernetes false 0s
+sub-images sub docker,kubernetes false 0s"
+assert "plan" "$images"
+assert "cd sub && plan" "$images"
+project_with </dev/null
+assert_not_contains "plan" "docker"
+assert_not_contains "plan" "kubernetes"
+# Nor does it read manifests for shared groups that do not name kubernetes.
+printf 'apiVersion: v1\nkind: Pod\nspec: {containers: [{image: a:1}\n' >broken.yaml
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/images}\""
+assert_contains "mise upgrade --pr --dry-run 2>&1" "not updating images in broken.yaml"
+project_with <<<"[upgrade_prs]
+extends = \"$url\""
+assert_not_contains "mise upgrade --pr --dry-run 2>&1" "broken.yaml"
+rm broken.yaml
+rm Dockerfile sub/Dockerfile sub/pod.yaml
+
+echo "=== a shared helm group stays where a chart has dependencies ==="
+share helm.toml <<'TOML'
+[upgrade_prs.groups.charts]
+helm = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.sub-charts]
+dir = "sub"
+helm = ["*"]
+minimum_release_age = "0s"
+TOML
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/helm}\""
+assert "mise upgrade --pr --dry-run --json" "[]"
+mkdir chart sub/chart
+# Nothing answers there, so the groups have no update to list.
+tee chart/Chart.yaml >sub/chart/Chart.yaml <<'YAML'
+apiVersion: v2
+name: app
+version: 1.0.0
+dependencies:
+  - {name: redis, version: ^1.0.0, repository: "http://127.0.0.1:1/charts"}
+YAML
+assert "MISE_HTTP_RETRIES=0 plan | cut -d' ' -f1,2" "charts .
+sub-charts sub"
+rm -r chart sub/chart
+
+echo "=== a tool's plugin cannot read the token while the groups are looked for ==="
+peek="$MISE_DATA_DIR/plugins/peek/bin"
+mkdir -p "$peek"
+printf '#!/bin/sh\necho 1.0.0\n' >"$peek/list-all"
+printf '#!/bin/sh\nmkdir -p "$ASDF_INSTALL_PATH/bin"\ntouch "$ASDF_INSTALL_PATH/bin/peek"\n' >"$peek/install"
+export PEEKED="$PWD/peeked"
+cat >"$peek/exec-env" <<'SH'
+#!/usr/bin/env bash
+if [ -r /proc/self/environ ] && [ "$(id -u)" != 0 ] && cat "/proc/$PPID/environ" >/dev/null 2>&1; then
+  echo read >>"$PEEKED"
+else
+  echo hidden >>"$PEEKED"
+fi
+SH
+chmod +x "$peek"/*
+project_with <<<"[upgrade_prs]
+extends = \"$url\""
+# The first line is [tools].
+printf '[tools]\npeek = "1.0.0"\n' | cat - <(tail -n +2 mise.toml) >with-peek
+mv with-peek mise.toml
+mise install peek
+for command in "mise upgrade --pr --dry-run --json" "mise generate github-action --upgrade-pr"; do
+  # What it set the last time is cached.
+  rm -rf "$PEEKED" "$MISE_CACHE_DIR"
+  assert_succeed "$command"
+  assert "sort -u $PEEKED" "hidden"
+done
+
+echo "=== a branch is read on each run, and a commit stays what it was ==="
+project_with <<<"[upgrade_prs]
+extends = \"$url?ref=main\""
+assert "plan | cut -d' ' -f1 | head -1" "tools"
+share groups.toml <<'TOML'
+[upgrade_prs.groups.renamed]
+tools = ["*"]
+TOML
+assert "plan" "renamed . dummy,tiny false "
+project_with <<<"[upgrade_prs]
+extends = \"$url?ref=$commit\""
+assert "plan | cut -d' ' -f1 | head -1" "tools"
+
+echo "=== a shared file without groups only sets the built-in ones ==="
+share settings.toml <<'TOML'
+[upgrade_prs]
+minimum_release_age = "3d"
+automerge = true
+TOML
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/settings}\""
+assert_contains "plan" "tools . dummy,tiny true 3d"
+assert_contains "plan" "elm . elm true 0s"
+
+echo "=== a shared file holds [upgrade_prs] and nothing else ==="
+for body in 'env = { A = "1" }' 'hooks = { enter = "touch ran" }' 'tools = { tiny = "2" }' \
+  'tasks = { check = "touch ran" }' 'settings = { yes = true }'; do
+  share bad.toml <<<"$body
+[upgrade_prs.groups.tools]
+tools = [\"*\"]"
+  project_with <<<"[upgrade_prs]
+extends = \"${url/groups/bad}\""
+  assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "unknown field \`${body%% *}\`"
+done
+share bad.toml <<<"[upgrade_prs]
+extends = \"$url\""
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "cannot use extends itself"
+share bad.toml <<<'[upgrade_prs.groups.tools]
+tools = ["*"]
+verify = "--tool=node@1"'
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "is not the name of a task"
+assert_fail "test -e ran"
+
+echo "=== a shared branch prefix is only text in the workflow ==="
+for prefix in '${{github.actor}}/' 'two words/'; do
+  share prefix.toml <<<"[upgrade_prs]
+branch_prefix = \"$prefix\""
+  project_with <<<"[upgrade_prs]
+extends = \"${url/groups/prefix}\""
+  assert_fail_contains "mise generate github-action --upgrade-pr 2>&1" "does not start a branch name"
+done
+share prefix.toml <<<'[upgrade_prs]
+branch_prefix = "deps/"'
+assert_contains "mise generate github-action --upgrade-pr" "deps/"
+assert_not_contains "mise generate github-action --upgrade-pr" "issues: write"
+share prefix.toml <<<'[upgrade_prs]
+dashboard = true'
+assert_contains "mise generate github-action --upgrade-pr" "issues: write"
+
+echo "=== a file that cannot be read stops the run ==="
+for extends in "${url/groups/missing}" "$url?ref=nope" "git::https://example.test/org/shared.git//../groups.toml"; do
+  project_with <<<"[upgrade_prs]
+extends = \"$extends\""
+  assert_fail "mise upgrade --pr --dry-run --json"
+  assert_empty "mise upgrade --pr --dry-run --json 2>/dev/null || true"
+  assert_fail "mise generate github-action --upgrade-pr"
+done
+project_with <<<"[upgrade_prs]
+extends = \"$url\""
+assert_fail_contains "MISE_OFFLINE=1 mise upgrade --pr --dry-run 2>&1" "mise is offline"
+assert_fail_contains "MISE_EXPERIMENTAL=0 mise upgrade --pr --dry-run 2>&1" "experimental"
+# Nothing else reads it.
+assert_succeed "MISE_OFFLINE=1 mise ls"
+
+echo "=== paranoid mode needs a commit ==="
+export MISE_PARANOID=config
+mise trust -q
+mise trust -q sub
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "must be pinned to a commit sha"
+project_with <<<"[upgrade_prs]
+extends = \"$url?ref=$commit\""
+mise trust -q
+assert "plan | cut -d' ' -f1 | head -1" "tools"
+# The other categories ask for no pin.
+project_with <<<"[upgrade_prs]
+extends = \"$url\""
+export MISE_PARANOID=provenance
+assert_succeed "mise upgrade --pr --dry-run"
+unset MISE_PARANOID
+
+echo "=== github.com files come from the API ==="
+export REQUEST_LOG="$PWD/../requests.log"
+: >"$REQUEST_LOG"
+start_http_server --handler - <<'PY'
+import json
+import os
+from urllib.parse import unquote
+
+SHA = "a" * 40
+GROUPS = '[upgrade_prs.groups.api]\ntools = ["*"]\n'
+
+
+class Handler(TestHandler):
+    def do_GET(self):
+        with open(os.environ["REQUEST_LOG"], "a") as log:
+            log.write(f"{self.headers.get('Authorization')} {self.path}\n")
+        path, _, query = unquote(self.path).partition("?")
+        if path == "/repos/org/shared/commits/HEAD":
+            return self.reply(200, SHA)
+        if query == "ref=" + SHA:
+            if path == "/repos/org/shared/contents/":
+                names = ["groups.toml", "broken.toml"]
+                return self.reply(200, [{"name": n, "type": "file"} for n in names])
+            if path == "/repos/org/shared/contents/groups.toml":
+                return self.reply(200, GROUPS)
+            if path == "/repos/org/shared/contents/broken.toml":
+                return self.reply(200, "token = s3cr3t\n")
+        return self.reply(404, {"message": "Not Found"})
+
+    def reply(self, status, body):
+        data = (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+PY
+export MISE_URL_REPLACEMENTS="{\"https://api.github.com/repos/org/shared/\": \"http://127.0.0.1:$HTTP_PORT/repos/org/shared/\"}"
+github="git::https://github.com/org/shared.git//groups.toml"
+project_with <<<"[upgrade_prs]
+extends = \"$github\""
+export MISE_GITHUB_TOKEN=test-token
+assert "plan" "api . dummy,tiny false "
+assert_contains "cat \"$REQUEST_LOG\"" "/repos/org/shared/commits/HEAD"
+# GitHub answers 404 for a private repository the token cannot read.
+project_with <<<"[upgrade_prs]
+extends = \"$github?ref=hidden\""
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "with the GitHub token from MISE_GITHUB_TOKEN; if the repository is private"
+assert_fail_contains "MISE_GITHUB_TOKEN= mise upgrade --pr --dry-run 2>&1" "without a GitHub token; a private repository needs one"
+# The token is for github.com, not for the host that stands in for it.
+assert_not_contains "cat \"$REQUEST_LOG\"" "test-token"
+
+echo "=== a repository on another host gets no token ==="
+: >"$REQUEST_LOG"
+git config --global url."http://127.0.0.1:$HTTP_PORT/elsewhere.git".insteadOf "https://git.example.test/org/shared.git"
+project_with <<<'[upgrade_prs]
+extends = "git::https://git.example.test/org/shared.git//groups.toml"'
+assert_fail "GIT_TERMINAL_PROMPT=0 mise upgrade --pr --dry-run"
+assert_contains "cat \"$REQUEST_LOG\"" "None /elsewhere.git/"
+assert_not_contains "cat \"$REQUEST_LOG\"" "test-token"
+
+echo "=== safe mode reads only a github.com file at a commit ==="
+sha="$(printf 'a%.0s' {1..40})"
+for extends in "$github" "$github?ref=main" "$url?ref=$commit"; do
+  project_with <<<"[upgrade_prs]
+extends = \"$extends\""
+  : >"$REQUEST_LOG"
+  assert_fail_contains "MISE_SAFE=1 mise upgrade --pr --dry-run 2>&1" "pinned to a commit sha"
+  assert_empty "cat \"$REQUEST_LOG\""
+done
+project_with <<<"[upgrade_prs]
+extends = \"$github?ref=$sha\""
+assert "MISE_SAFE=1 plan" "api . dummy,tiny false "
+# What the operator's token can read is not quoted to the project.
+project_with <<<"[upgrade_prs]
+extends = \"${github/groups/broken}?ref=$sha\""
+assert_fail_contains "MISE_SAFE=1 mise upgrade --pr --dry-run 2>&1" "not a valid shared file"
+assert_not_contains "MISE_SAFE=1 mise upgrade --pr --dry-run 2>&1 || true" "s3cr3t"

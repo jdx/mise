@@ -19,6 +19,11 @@
 //! sees that directory's config, tools and lockfiles as a run there would. The
 //! child gets the `[upgrade_prs]` table the parent read, not a closer one.
 //!
+//! With `extends`, the table is a shared file's with the project's on top, which
+//! the parent works out once. A shared group stands for what the repositories
+//! that share it have in common, so one that names a directory or a package
+//! manager this project lacks is left out instead of failing.
+//!
 //! Without groups, mise makes its own: one for the tools and one for each
 //! provider the project has files for. They wait [`RELEASE_AGE`], give each
 //! breaking package update its own pull request, and pin nothing.
@@ -36,10 +41,12 @@ use serde::{Deserialize, Serialize};
 
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
+use super::deps::upgrade::limits::Limits;
 use super::upgrade_pr::Outcome;
 use super::upgrade_pr::dashboard::{self, Status, Waiting};
 use crate::args::ToolArg;
 use crate::config::config_file::config_root::spelled_project;
+use crate::config::shared_upgrade_prs::{self, SharedSource};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use crate::toolset::{ConfigScope, ToolsetBuilder};
@@ -60,6 +67,30 @@ pub(super) struct Declared {
     /// for.
     #[serde(default)]
     default_age: bool,
+    /// Whether groups were declared, also when none of them is left here.
+    #[serde(default)]
+    declares_groups: bool,
+    /// The file `extends` named, whose groups are in `config` too.
+    #[serde(default)]
+    shared: Option<SharedSource>,
+    /// The groups whose `verify` the shared file wrote, which may only name a
+    /// task: a script's path would run something this project never offered.
+    #[serde(default)]
+    shared_verify: BTreeSet<String>,
+    /// By group, those of [`FILTERS`] that the project did not write, which go
+    /// when the group turns out to take nothing they apply to.
+    #[serde(default)]
+    shared_filters: BTreeMap<String, Vec<String>>,
+    /// By group, the providers the shared file names for another directory,
+    /// whose config can declare them or take over their lockfile. The run there
+    /// looks for them again.
+    #[serde(default)]
+    shared_providers: BTreeMap<String, Vec<String>>,
+    /// The groups that are turned off, and the shared ones this project has
+    /// nothing for. `--group` can still name one, as the same command can run
+    /// in every project.
+    #[serde(default)]
+    left_out: BTreeSet<String>,
     /// Handed down by the run that started this one in a group's `dir`: the
     /// file to write what the dashboard says about that group to.
     #[serde(default)]
@@ -83,9 +114,20 @@ impl Declared {
             config: Default::default(),
             built_in: false,
             default_age: false,
+            declares_groups: false,
+            shared: None,
+            shared_verify: Default::default(),
+            shared_filters: Default::default(),
+            shared_providers: Default::default(),
+            left_out: Default::default(),
             status_report: None,
             inherited: false,
         })
+    }
+
+    /// Whether pull requests get a comment with release notes.
+    pub(super) fn release_notes(&self) -> bool {
+        self.config.release_notes()
     }
 
     /// Whether grouped runs keep a dependency dashboard.
@@ -94,7 +136,175 @@ impl Declared {
     }
 
     pub(super) fn has_groups(&self) -> bool {
-        !self.config.groups.is_empty()
+        self.declares_groups || !self.config.groups.is_empty()
+    }
+
+    /// Puts the table on top of the shared one `extends` names, if it names one.
+    async fn extend(&mut self) -> Result<()> {
+        let Some(extends) = &self.config.extends else {
+            return Ok(());
+        };
+        Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
+        // Looking for what the shared groups can take reads the environment of
+        // the project's tools, whose plugins can run programs. Those must not
+        // read the token from this process, also when only a workflow is
+        // generated.
+        #[cfg(target_os = "linux")]
+        mise_util::sandbox::hide_environment_from_children()?;
+        let (source, shared) = shared_upgrade_prs::fetch(extends).await?;
+        info!(
+            "[upgrade_prs] extends {} at {}",
+            source.extends, source.commit
+        );
+        let own = std::mem::take(&mut self.config);
+        self.config = own.extending(&shared)?;
+        for (name, group) in &own.groups {
+            if shared.has_group(name) || !group.tools.is_empty() || !group.providers.is_empty() {
+                continue;
+            }
+            // It changes a shared group that is gone or was never there. One it
+            // turns off may only have a new name, and would run under that.
+            if group.enabled == Some(false) {
+                bail!(
+                    "[upgrade_prs.groups.{name}] turns off a group that {} does not have; use its new name if it was renamed, or remove this one",
+                    source.extends
+                );
+            }
+            bail!(
+                "[upgrade_prs.groups.{name}] takes no tools or packages, and {} has no group of that name to change",
+                source.extends
+            );
+        }
+        self.shared = Some(source);
+        // Asked before any group is left out: a file whose groups are all left
+        // out here is not one without groups, which means mise's own.
+        self.declares_groups = !self.config.groups.is_empty();
+        let mut found: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+        let root = canonical(&self.root);
+        let mut absent = vec![];
+        let groups = self.config.groups.iter();
+        let groups =
+            groups.filter(|(name, group)| shared.has_group(name) && group.enabled != Some(false));
+        let named = groups.flat_map(|(_, group)| group.providers.keys().cloned());
+        let named: BTreeSet<String> = named.collect();
+        for (name, group) in &mut self.config.groups {
+            if !shared.has_group(name) || group.enabled == Some(false) {
+                continue;
+            }
+            if group.verify.is_some() && !own.writes(name, "verify") {
+                self.shared_verify.insert(name.clone());
+            }
+            let filters = FILTERS.iter().filter(|key| !own.writes(name, key));
+            let filters = filters.map(|key| key.to_string()).collect_vec();
+            self.shared_filters.insert(name.clone(), filters.clone());
+            let dir = canonical(&root.join(group.dir.as_deref().unwrap_or(".")));
+            if !dir.is_dir() {
+                // A directory the project names itself is a mistake its group
+                // reports.
+                if own.writes(name, "dir") {
+                    continue;
+                }
+                info!(
+                    "leaving out the shared group {name}: there is no {} directory here",
+                    group.dir.as_deref().unwrap_or_default()
+                );
+                absent.push(name.clone());
+                continue;
+            }
+            let mut lacks = vec![];
+            for provider in group.providers.keys() {
+                if own.writes(name, provider) {
+                    continue;
+                }
+                // Only a run there reads the providers another directory declares,
+                // which can also own the lockfile of one of mise's.
+                if dir != root {
+                    let there = self.shared_providers.entry(name.clone()).or_default();
+                    there.push(provider.clone());
+                    if !deps_upgrade::group::is_built_in(provider) {
+                        continue;
+                    }
+                }
+                if !found.contains_key(&dir) {
+                    let here = deps_upgrade::group::found_by_name(&dir, &named).await?;
+                    found.insert(dir.clone(), here);
+                }
+                if !found[&dir].contains(provider) {
+                    lacks.push(provider.clone());
+                }
+            }
+            if lacks.is_empty() {
+                continue;
+            }
+            debug!(
+                "the shared group {name} has nothing here for {}",
+                lacks.join(", ")
+            );
+            for provider in &lacks {
+                group.providers.shift_remove(provider);
+            }
+            if group.tools.is_empty() && group.providers.is_empty() {
+                info!(
+                    "leaving out the shared group {name}: this project has no files for {}",
+                    lacks.join(", ")
+                );
+                absent.push(name.clone());
+                continue;
+            }
+            clear_unused(group, &filters);
+        }
+        self.config.groups.retain(|name, _| !absent.contains(name));
+        self.left_out.extend(absent);
+        Ok(())
+    }
+
+    /// For the groups whose `dir` this run is in, drops the shared providers
+    /// that have nothing to update with the config here, and the groups left with
+    /// nothing.
+    async fn leave_out_here(&mut self) -> Result<()> {
+        if self.shared_providers.is_empty() {
+            return Ok(());
+        }
+        let root = canonical(&self.root);
+        let cwd = canonical(&std::env::current_dir()?);
+        let named = self.shared_providers.values().flatten().cloned().collect();
+        let mut found: Option<BTreeSet<String>> = None;
+        for (name, providers) in &self.shared_providers {
+            let Some(group) = self.config.groups.get_mut(name) else {
+                continue;
+            };
+            if canonical(&root.join(group.dir.as_deref().unwrap_or("."))) != cwd {
+                continue;
+            }
+            if found.is_none() {
+                found = Some(deps_upgrade::group::found_by_name(&cwd, &named).await?);
+            }
+            let lacks = providers
+                .iter()
+                .filter(|provider| !found.as_ref().is_some_and(|here| here.contains(*provider)))
+                .collect_vec();
+            for provider in &lacks {
+                group.providers.shift_remove(*provider);
+            }
+            if !lacks.is_empty()
+                && let Some(filters) = self.shared_filters.get(name)
+            {
+                clear_unused(group, filters);
+            }
+            if !lacks.is_empty() && group.tools.is_empty() && group.providers.is_empty() {
+                info!(
+                    "leaving out the shared group {name}: {} has no files for {}",
+                    display_path(&cwd),
+                    lacks.iter().join(", ")
+                );
+                self.left_out.insert(name.clone());
+            }
+        }
+        let left_out = &self.left_out;
+        self.config
+            .groups
+            .retain(|name, _| !left_out.contains(name));
+        Ok(())
     }
 
     /// Without groups in the table, or without the table, gives the project
@@ -187,10 +397,11 @@ impl Declared {
     }
 }
 
-/// The closest project config's `[upgrade_prs]`, if any has one. Groups are
-/// a repository's pull requests, so global config has none.
-pub(super) fn declared(config: &Config) -> Option<Declared> {
-    config.config_files.values().find_map(|cf| {
+/// The closest project config's `[upgrade_prs]`, if any has one, on top of the
+/// shared one it extends. Groups are a repository's pull requests, so global
+/// config has none.
+pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
+    let closest = config.config_files.values().find_map(|cf| {
         let path = cf.get_path();
         let table = cf.upgrade_prs_config()?;
         if crate::config::is_global_config(path) {
@@ -204,15 +415,37 @@ pub(super) fn declared(config: &Config) -> Option<Declared> {
             root: spelled_project(path),
             built_in: false,
             default_age: false,
+            declares_groups: !table.groups.is_empty(),
+            shared: None,
+            shared_verify: Default::default(),
+            shared_filters: Default::default(),
+            shared_providers: Default::default(),
+            left_out: Default::default(),
             config: table,
             status_report: None,
             inherited: false,
         })
-    })
+    });
+    let Some(mut declared) = closest else {
+        return Ok(None);
+    };
+    Box::pin(declared.extend()).await?;
+    let Declared {
+        config, left_out, ..
+    } = &mut declared;
+    config.groups.retain(|name, group| {
+        let on = group.enabled != Some(false);
+        if !on {
+            left_out.insert(name.clone());
+        }
+        on
+    });
+    Ok(Some(declared))
 }
 
 /// Whether the closest project config wants release notes on its pull
-/// requests, for a run that has no group.
+/// requests, for `mise deps upgrade --pr`, which does not read the file that
+/// config extends.
 pub(super) fn release_notes(config: &Config) -> bool {
     config
         .config_files
@@ -241,7 +474,7 @@ pub(super) struct Args {
     /// belongs to runs, and only that pull request is updated.
     pub rebase: Option<u64>,
     /// Handed down by the run that started this one in a group's `dir`: the
-    /// file to write once this run has finished the request.
+    /// file to write once this run has published the request.
     pub rebase_report: Option<PathBuf>,
     /// `--pr-conflicts`: only update the open pull requests with conflicts.
     pub conflicts: bool,
@@ -260,6 +493,9 @@ struct Claims {
     /// group upgrades them only when it changes their requirement.
     requirement_only: Vec<String>,
     providers: IndexMap<String, Selection>,
+    /// The packages earlier groups excluded, by provider: this group's update
+    /// must not move them either.
+    withheld: BTreeMap<String, Vec<String>>,
     /// Why the group cannot run, such as a glob that does not parse. It still
     /// takes what it matched, so that does not move to a later group.
     error: Option<String>,
@@ -288,6 +524,9 @@ struct Universe {
     /// Providers whose names for a group with `bump` could not be listed,
     /// which fails only the groups with `bump`.
     bump_failed: BTreeMap<String, String>,
+    /// Every package the Cargo and npm lockfiles hold, where `providers` leaves
+    /// some out. Read when a group excludes packages.
+    locked: BTreeMap<String, BTreeSet<String>>,
     /// Each package's source repository URL, by provider, for the providers a
     /// group with `source_urls` takes.
     sources: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
@@ -384,6 +623,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     let mut taken_tools: [BTreeSet<&String>; 2] = Default::default();
     let mut taken: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut taken_whole = BTreeSet::new();
+    let mut withheld: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     // The selectors of earlier, broken groups whose packages could not be
     // listed: a later group takes none of the names one matches, and none of
     // the provider at all after one that is itself broken (None).
@@ -392,16 +632,15 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
     for (name, group) in groups {
         let mut claims = Claims::default();
         let mut errors = vec![];
-        if !group.exclude_packages.is_empty()
-            && !group
-                .providers
-                .keys()
-                .any(|provider| deps_upgrade::group::excludes_packages(provider))
-        {
-            errors.push(format!(
-                "[upgrade_prs.groups.{name}] exclude_packages applies only to {}, and this group takes none of them",
-                deps_upgrade::group::excluding_packages()
-            ));
+        for (key, unused) in [
+            ("exclude_packages", group.exclude_packages.is_empty()),
+            ("allowed_versions", group.allowed_versions.is_empty()),
+        ] {
+            if !unused && group.providers.is_empty() {
+                errors.push(format!(
+                    "[upgrade_prs.groups.{name}] {key} applies to packages, and this group takes none"
+                ));
+            }
         }
         if !group.exclude_paths.is_empty()
             && !group
@@ -414,6 +653,19 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 deps_upgrade::group::excluding_paths()
             ));
         }
+        for provider in group.providers.keys() {
+            // A planner matches excluded names itself.
+            let excluded: &[String] = if deps_upgrade::group::is_planner(provider) {
+                &[]
+            } else {
+                &group.exclude_packages
+            };
+            if let Err(err) = Limits::new(provider, excluded, &group.allowed_versions) {
+                errors.push(format!("[upgrade_prs.groups.{name}] {err:#}"));
+            }
+        }
+        // A mistake in it is an error above.
+        let excluded = globs(name, "exclude_packages", &group.exclude_packages).ok();
         // Packages must also come from one of these repositories.
         let mut sources = None;
         if !group.source_urls.is_empty() {
@@ -526,7 +778,7 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                                     .all(|url| !url.is_empty() && sources.is_match(url))
                             }),
                     };
-                    let matched = names
+                    let mut matched = names
                         .iter()
                         .filter(|name| {
                             set.is_match(name.as_str())
@@ -537,16 +789,45 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         .cloned()
                         .collect_vec();
                     earlier.extend(matched.iter().cloned());
+                    let whole = untouched && matched.len() == names.len();
+                    if !deps_upgrade::group::is_planner(provider)
+                        && let Some(excluded) = &excluded
+                    {
+                        let own = withheld.entry(provider.as_str()).or_default();
+                        if !own.is_empty() {
+                            claims.withheld.insert(provider.clone(), own.clone());
+                        }
+                        // A later group does not get them either, nor those
+                        // this one could not have taken: the ones a bump has
+                        // nothing for, and those only other packages require.
+                        let left_out = |name: &String| {
+                            set.is_match(name.as_str())
+                                && excluded.is_match(name.as_str())
+                                && from_source(name)
+                                && !reserved(name)
+                        };
+                        let own_before = own.len();
+                        own.extend(matched.extract_if(.., |name| excluded.is_match(name.as_str())));
+                        let all = universe.providers.get(provider).and_then(Option::as_ref);
+                        for name in all.into_iter().flatten() {
+                            if left_out(name) && earlier.insert(name.clone()) {
+                                own.push(name.clone());
+                            }
+                        }
+                        for name in universe.locked.get(provider).into_iter().flatten() {
+                            if left_out(name) && !earlier.contains(name) && !own.contains(name) {
+                                own.push(name.clone());
+                            }
+                        }
+                        own[own_before..].sort();
+                    }
                     if matched.is_empty() {
                         continue;
                     }
                     // A group that picks packages by repository names them:
                     // updating the provider whole would also move crates the
                     // listing leaves out, such as git dependencies.
-                    let selection = if untouched
-                        && matched.len() == names.len()
-                        && group.source_urls.is_empty()
-                    {
+                    let selection = if whole && group.source_urls.is_empty() {
                         Selection::All
                     } else {
                         Selection::Only(matched)
@@ -690,7 +971,7 @@ fn split_branch(branch: &str, provider: &str, package: &str) -> String {
 
 /// Whether git takes `name` as a branch name, by the rules of
 /// `git check-ref-format --branch`.
-fn valid_branch(name: &str) -> bool {
+pub(super) fn valid_branch(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && !name.ends_with('.')
@@ -777,6 +1058,24 @@ struct Report {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skills: bool,
     packages: Vec<Package>,
+    /// The group's settings, with the ones `[upgrade_prs]` sets for every group.
+    settings: UpgradePrGroup,
+    /// The shared file that `extends` names, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<SharedSource>,
+}
+
+/// `group` as it applies: each setting it leaves to the top of the table is
+/// filled in from there.
+fn effective(config: &UpgradePrsConfig, group: &UpgradePrGroup) -> UpgradePrGroup {
+    let age = group.minimum_release_age.clone();
+    UpgradePrGroup {
+        minimum_release_age: age.or_else(|| config.minimum_release_age.clone()),
+        commit_message: Some(config.commit_message(group).to_string()),
+        automerge: Some(config.automerge(group)),
+        automerge_breaking: Some(config.automerge_breaking(group)),
+        ..group.clone()
+    }
 }
 
 /// What every group at this directory shares.
@@ -806,6 +1105,9 @@ struct Context<'a> {
     /// Whether the groups are mise's own, which leave actions and images that
     /// name a tag on a tag: pinning them is for the project to choose.
     built_in: bool,
+    shared: Option<&'a SharedSource>,
+    /// The groups whose `verify` may only name a task.
+    shared_verify: &'a BTreeSet<String>,
     /// Whether to look for what the dashboard lists. A run for some of the
     /// open pull requests leaves the rest of a group out.
     watch: bool,
@@ -837,17 +1139,19 @@ fn excluded_actions(groups: &[(&str, &UpgradePrGroup)]) -> Vec<String> {
         .collect()
 }
 
-/// Runs `mise upgrade --pr` once per group of `declared`.
-pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
+/// Runs `mise upgrade --pr` once per group of `declared`. `request` is the
+/// checked `--pr-rebase`, unticked however the run ends, but never by a run in
+/// a group's `dir`: it checked later than the run that started it, so its box
+/// can be a request made since.
+pub(super) async fn run(
+    args: Args,
+    declared: Declared,
+    request: Option<super::upgrade_pr::RebaseRequest>,
+) -> Result<()> {
     Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
-    // Checked before anything is planned, and unticked however the run ends.
-    let request = match args.rebase {
-        Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
-        None => None,
-    };
-    // Set once the request is finished, by this run or by one in a group's dir
-    // that reports it, even if it failed. One that stopped before that leaves
-    // it to this run.
+    // Set once the request is finished: by this run, or by one in a group's dir
+    // that reports it published it, even if it failed afterwards. Otherwise
+    // unticking is up to this run.
     let delegated = std::cell::Cell::new(false);
     // Set once the requested pull request is published, even if the run
     // fails afterwards.
@@ -858,8 +1162,38 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
     result
 }
 
+/// The keys that narrow what a group takes of its providers, each an error in a
+/// group that takes nothing it applies to.
+const FILTERS: [&str; 4] = [
+    "allowed_versions",
+    "exclude_packages",
+    "exclude_paths",
+    "source_urls",
+];
+
+/// Clears those of `filters` that apply to nothing `group` still takes, after it
+/// lost the providers a project lacks. A limit on packages stays while there is
+/// any provider: one that cannot keep it has to fail the group, not to update
+/// what the shared file holds back.
+fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
+    let takes = |applies: fn(&str) -> bool| group.providers.keys().any(|name| applies(name));
+    let any = takes(|_| true);
+    let paths = takes(deps_upgrade::group::excludes_paths);
+    let cargo = takes(|provider| provider == "cargo");
+    for key in filters {
+        match key.as_str() {
+            "allowed_versions" if !any => group.allowed_versions.clear(),
+            "exclude_packages" if !any => group.exclude_packages.clear(),
+            "exclude_paths" if !paths => group.exclude_paths.clear(),
+            "source_urls" if !cargo => group.source_urls.clear(),
+            _ => {}
+        }
+    }
+}
+
 /// Finishes `request` unless that is already `done`, by this run or one in the
-/// group's dir.
+/// group's dir. A run in a group's dir has a `report` to write, and only says
+/// whether it published: the box is for the run that started it to untick.
 async fn finish(
     request: Option<&super::upgrade_pr::RebaseRequest>,
     done: &std::cell::Cell<bool>,
@@ -869,19 +1203,21 @@ async fn finish(
     let Some(request) = request.filter(|_| !done.get()) else {
         return;
     };
-    request.finish(rebased.get()).await;
     done.set(true);
-    if let Some(report) = report
-        && let Err(err) = std::fs::write(report, "finished")
+    let Some(report) = report else {
+        return request.finish(rebased.get()).await;
+    };
+    if rebased.get()
+        && let Err(err) = std::fs::write(report, "published")
     {
-        warn!("could not tell the parent run the rebase request was finished: {err}");
+        warn!("could not tell the parent run the rebase was published: {err}");
     }
 }
 
 /// Runs the selected groups.
 async fn run_groups(
     mut args: Args,
-    declared: Declared,
+    mut declared: Declared,
     request: Option<&super::upgrade_pr::RebaseRequest>,
     delegated: &std::cell::Cell<bool>,
     rebased: &std::rc::Rc<std::cell::Cell<bool>>,
@@ -893,6 +1229,7 @@ async fn run_groups(
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
     mise_util::sandbox::hide_environment_from_children()?;
+    Box::pin(declared.leave_out_here()).await?;
     // Found before anything here runs a program of the project's, which could
     // change the checkout's remote or branch.
     let dashboard = (declared.dashboard()
@@ -905,6 +1242,12 @@ async fn run_groups(
         mut config,
         built_in,
         default_age,
+        declares_groups,
+        shared,
+        shared_verify,
+        shared_filters,
+        shared_providers,
+        left_out,
         status_report,
         inherited,
     } = declared
@@ -925,9 +1268,22 @@ async fn run_groups(
             );
         }
     }
+    if config.groups.is_empty() {
+        info!("no [upgrade_prs] group has anything to update in this project");
+    }
     let mut selected = match request {
-        Some(request) => vec![owning_group(&config, &request.branch)?],
-        None => select(config.groups.keys(), &args.groups)?,
+        // As with --group, one that is left out has nothing to update.
+        Some(request) => match left_out_group(&config, &left_out, &request.branch) {
+            Some(name) => {
+                warn!(
+                    "{} was not rebased: the {name} group is turned off or has nothing to update in this project. Close its pull request if you no longer want it",
+                    request.branch
+                );
+                vec![]
+            }
+            None => vec![owning_group(&config, &request.branch)?],
+        },
+        None => select(config.groups.keys(), &left_out, &args.groups)?,
     };
     let mut conflicting = None;
     if args.conflicts {
@@ -1022,6 +1378,8 @@ async fn run_groups(
         rebased: rebased.clone(),
         excluded_actions: excluded_actions(&here),
         built_in,
+        shared: shared.as_ref(),
+        shared_verify: &shared_verify,
         watch: config.dashboard && !args.dry_run && !args.conflicts && request.is_none(),
     };
     let claims = if here
@@ -1108,8 +1466,20 @@ async fn run_groups(
         } else {
             run_child(
                 &args,
-                &root,
-                (&config, built_in, default_age),
+                Declared {
+                    root: root.clone(),
+                    config: config.clone(),
+                    built_in,
+                    default_age,
+                    declares_groups,
+                    shared: shared.clone(),
+                    shared_verify: shared_verify.clone(),
+                    shared_filters: shared_filters.clone(),
+                    shared_providers: shared_providers.clone(),
+                    left_out: left_out.clone(),
+                    status_report: None,
+                    inherited: true,
+                },
                 name,
                 &dir,
                 delegated,
@@ -1158,10 +1528,10 @@ async fn run_groups(
         }
     }
     if let Some(report) = &status_report {
-        // This run is for one group.
-        if let Some(status) = statuses.values().next()
-            && let Err(err) = std::fs::write(report, serde_json::to_string(status)?)
-        {
+        // This run is for one group, which has nothing to say when it is left
+        // out here.
+        let status = statuses.into_values().next().unwrap_or_default();
+        if let Err(err) = std::fs::write(report, serde_json::to_string(&status)?) {
             warn!("could not tell the parent run what the dashboard lists: {err}");
         }
     } else if let Some(target) = dashboard {
@@ -1185,9 +1555,11 @@ async fn run_groups(
 
 /// The groups whose names match any of `patterns`, in the order they are
 /// written; every group without patterns. A pattern can be a comma-separated
-/// list of globs, as `--group a,b` and a workflow input are written.
+/// list of globs, as `--group a,b` and a workflow input are written. One that
+/// matches only groups in `left_out` selects nothing.
 fn select<'a>(
     names: impl Iterator<Item = &'a String> + Clone,
+    left_out: &'a BTreeSet<String>,
     patterns: &[String],
 ) -> Result<Vec<String>> {
     if patterns.is_empty() {
@@ -1206,7 +1578,7 @@ fn select<'a>(
     for pattern in &patterns {
         let glob = Glob::new(pattern).wrap_err_with(|| format!("--group {pattern:?}"))?;
         let one = glob.compile_matcher();
-        if !names.clone().any(|name| one.is_match(name)) {
+        if !names.clone().chain(left_out).any(|name| one.is_match(name)) {
             bail!(
                 "--group {pattern:?} matches no group in [upgrade_prs]; the groups are {}",
                 names.clone().join(", ")
@@ -1252,12 +1624,7 @@ fn owning_group(config: &UpgradePrsConfig, branch: &str) -> Result<String> {
     config
         .groups
         .keys()
-        .find(|name| {
-            let own = group_branch(config, name);
-            branch
-                .strip_prefix(&own)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
-        })
+        .find(|name| is_branch_of(config, name, branch))
         .cloned()
         .ok_or_else(|| {
             eyre!(
@@ -1265,6 +1632,27 @@ fn owning_group(config: &UpgradePrsConfig, branch: &str) -> Result<String> {
                 config.groups.keys().join(", ")
             )
         })
+}
+
+/// The group in `left_out` that `branch` belongs to, unless it is one of a group
+/// that is still here.
+fn left_out_group<'a>(
+    config: &UpgradePrsConfig,
+    left_out: &'a BTreeSet<String>,
+    branch: &str,
+) -> Option<&'a String> {
+    if owning_group(config, branch).is_ok() {
+        return None;
+    }
+    left_out
+        .iter()
+        .find(|name| is_branch_of(config, name, branch))
+}
+
+fn is_branch_of(config: &UpgradePrsConfig, name: &str, branch: &str) -> bool {
+    branch
+        .strip_prefix(&group_branch(config, name))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("--"))
 }
 
 /// What groups here can take, and every tool the config here resolves.
@@ -1356,6 +1744,19 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
                     .insert(Universe::key(provider, &[]), format!("{err:#}"));
             }
         }
+        if uses.iter().any(|group| !group.exclude_packages.is_empty()) {
+            match deps_upgrade::group::every_locked_name(provider).await {
+                Ok(Some(names)) => {
+                    universe.locked.insert(provider.to_string(), names);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    universe
+                        .failed
+                        .insert(Universe::key(provider, &[]), format!("{err:#}"));
+                }
+            }
+        }
         if uses.iter().any(|group| !group.source_urls.is_empty()) {
             match deps_upgrade::group::source_urls(provider).await {
                 Ok(Some(urls)) => {
@@ -1422,6 +1823,8 @@ async fn run_group(
                 tools: job.tools,
                 skills: job.skills,
                 packages: job.packages,
+                settings: effective(ctx.config, group),
+                shared: ctx.shared.cloned(),
             })
             .collect());
     }
@@ -1528,8 +1931,16 @@ async fn plan_group(
         exclude_packages: if provider == "github-actions" {
             ctx.excluded_actions.clone()
         } else {
-            group.exclude_packages.clone()
+            let earlier = claims.withheld.get(provider).into_iter().flatten();
+            let earlier = earlier.map(|name| globset::escape(name));
+            group
+                .exclude_packages
+                .iter()
+                .cloned()
+                .chain(earlier)
+                .collect()
         },
+        allowed_versions: group.allowed_versions.clone(),
         keep_tags: ctx.built_in,
         dry_run: ctx.args.dry_run,
         breaking: separate.then_some(breaking),
@@ -1788,6 +2199,7 @@ async fn publish_job(
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
         verify: group.verify.clone(),
+        verify_task_only: ctx.shared_verify.contains(name),
         title: job.title,
         subject: Some(Subject {
             template: ctx.config.commit_message(group).to_string(),
@@ -1888,8 +2300,7 @@ impl Drop for GroupReleaseAge {
 /// directory's config as a run there would, but keeps this run's groups.
 fn run_child(
     args: &Args,
-    root: &Path,
-    (config, built_in, default_age): (&UpgradePrsConfig, bool, bool),
+    mut declared: Declared,
     name: &str,
     dir: &Path,
     delegated: &std::cell::Cell<bool>,
@@ -1932,14 +2343,8 @@ fn run_child(
         None => None,
     };
     let status_report = status_dir.as_ref().map(|dir| dir.path().join("status"));
-    let table = serde_json::to_string(&Declared {
-        root: root.to_path_buf(),
-        config: config.clone(),
-        built_in,
-        default_age,
-        status_report: status_report.clone(),
-        inherited: true,
-    })?;
+    declared.status_report.clone_from(&status_report);
+    let table = serde_json::to_string(&declared)?;
     let mut cmd = Command::new(&*crate::env::MISE_BIN);
     cmd.arg("--cd")
         .arg(dir)
@@ -1948,7 +2353,7 @@ fn run_child(
         .envs(crate::env::mise_env_for_child());
     // The pull request names the group and its base; --pr-rebase cannot be
     // given with --group or --pr-base.
-    // The child writes this once it has finished the request.
+    // The child writes this once it has published the request.
     let report_dir = match args.rebase {
         Some(_) => Some(tempfile::tempdir()?),
         None => None,
@@ -2143,6 +2548,7 @@ mod tests {
             )]),
             failed: BTreeMap::new(),
             bump_failed: BTreeMap::new(),
+            locked: BTreeMap::new(),
             sources: BTreeMap::from([(
                 "cargo".into(),
                 [
@@ -2281,6 +2687,121 @@ mod tests {
                 .contains("cargo metadata failed")
         );
         assert!(claims[1].providers.is_empty());
+    }
+
+    #[test]
+    fn excluded_packages_go_to_no_group() {
+        let first = group(
+            r#"
+            cargo = ["aube*"]
+            exclude_packages = ["aube-*", "serde"]
+            "#,
+        );
+        let rest = group(
+            r#"
+            cargo = ["*"]
+            exclude_packages = ["tokio"]
+            "#,
+        );
+        let claims = claim(&[("aube", &first), ("rest", &rest)], &universe());
+        assert_eq!(claims[0].providers["cargo"], only(&["aube"]));
+        assert!(claims[0].withheld.is_empty());
+        // aube-lock was the first group's to leave out; serde never was.
+        assert_eq!(claims[1].providers["cargo"], only(&["serde"]));
+        assert_eq!(claims[1].withheld["cargo"], ["aube-lock"]);
+        // A group that takes the provider whole still does, but for them.
+        let claims = claim(&[("rest", &rest)], &universe());
+        assert_eq!(claims[0].providers["cargo"], Selection::All);
+        // What a bump has nothing for, and what only other packages require,
+        // is left out for the later group too.
+        let bump = group(
+            r#"
+            cargo = ["aube*"]
+            bump = true
+            exclude_packages = ["aube-lock", "once_cell"]
+            "#,
+        );
+        let mut universe = universe();
+        let claims = claim(&[("bump", &bump), ("rest", &rest)], &universe);
+        assert_eq!(claims[1].providers["cargo"], only(&["serde"]));
+        assert_eq!(claims[1].withheld["cargo"], ["aube-lock"]);
+        let npm = [("npm".to_string(), Some(BTreeSet::from(["vue".to_string()])))];
+        universe.providers.extend(npm);
+        let locked = BTreeSet::from(["vue", "vue-core", "csstype"].map(String::from));
+        universe.locked.insert("npm".into(), locked);
+        let first = group("npm = [\"vue*\"]\nexclude_packages = [\"*-core\", \"csstype\"]");
+        let rest = group("npm = [\"*\"]\nbump = true");
+        let claims = claim(&[("vue", &first), ("rest", &rest)], &universe);
+        assert_eq!(claims[1].withheld["npm"], ["vue-core"]);
+        // So is a crate from git, which no group can name but an update of all
+        // crates moves.
+        let locked = BTreeSet::from(["serde", "from-git"].map(String::from));
+        universe.locked.insert("cargo".into(), locked);
+        let first = group("cargo = [\"from-*\"]\nexclude_packages = [\"from-git\"]");
+        let rest = group("cargo = [\"*\"]");
+        let claims = claim(&[("git", &first), ("rest", &rest)], &universe);
+        assert_eq!(claims[1].providers["cargo"], Selection::All);
+        assert_eq!(claims[1].withheld["cargo"], ["from-git"]);
+        // One that leaves out all it matches takes nothing.
+        let none = group(
+            r#"
+            cargo = ["serde"]
+            exclude_packages = ["*"]
+            "#,
+        );
+        let claims = claim(&[("none", &none)], &universe);
+        assert!(claims[0].providers.is_empty() && claims[0].error.is_none());
+    }
+
+    #[test]
+    fn a_limit_a_provider_cannot_keep_fails_the_group() {
+        for (toml, why) in [
+            (
+                r#"
+                uv = ["*"]
+                exclude_packages = ["requests"]
+                "#,
+                "cannot leave packages out",
+            ),
+            (
+                r#"
+                npm = ["*"]
+                docker = ["*"]
+                allowed_versions = { node = "<25" }
+                "#,
+                "not docker",
+            ),
+            (
+                r#"
+                cargo = ["*"]
+                allowed_versions = { serde = "<2 || 3" }
+                "#,
+                "is not a cargo range",
+            ),
+            (
+                r#"
+                tools = ["*"]
+                allowed_versions = { node = "<25" }
+                "#,
+                "this group takes none",
+            ),
+        ] {
+            let claims = claim(&[("limited", &group(toml))], &universe());
+            let err = claims[0].error.as_deref().unwrap_or_default();
+            assert!(err.contains(why), "{err}");
+        }
+        // Names of actions and images are not globs.
+        let docker = group(
+            r#"
+            docker = ["*"]
+            exclude_packages = ["postgres:16"]
+            "#,
+        );
+        assert!(
+            claim(&[("docker", &docker)], &universe())[0]
+                .error
+                .is_none()
+        );
     }
 
     #[test]
@@ -2774,10 +3295,15 @@ mod tests {
     #[test]
     fn groups_are_selected_by_glob_in_written_order() {
         let names = ["tools", "cargo-aube", "cargo-usage", "cargo"].map(String::from);
-        let picked = select(names.iter(), &["cargo-*".into()]).unwrap();
+        let none = BTreeSet::new();
+        let picked = select(names.iter(), &none, &["cargo-*".into()]).unwrap();
         assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
-        assert_eq!(select(names.iter(), &[]).unwrap().len(), 4);
-        assert!(select(names.iter(), &["nope".into()]).is_err());
+        assert_eq!(select(names.iter(), &none, &[]).unwrap().len(), 4);
+        assert!(select(names.iter(), &none, &["nope".into()]).is_err());
+        // A group that was left out can be named, and gives nothing.
+        let left_out = BTreeSet::from(["nope".to_string()]);
+        let picked = select(names.iter(), &left_out, &["nope".into()]).unwrap();
+        assert!(picked.is_empty());
     }
 
     #[test]
@@ -2789,24 +3315,25 @@ mod tests {
     #[test]
     fn a_group_pattern_can_be_a_comma_separated_list() {
         let names = ["tools", "cargo-aube", "cargo-usage", "cargo"].map(String::from);
-        let picked = select(names.iter(), &["cargo, tools".into()]).unwrap();
+        let none = BTreeSet::new();
+        let picked = select(names.iter(), &none, &["cargo, tools".into()]).unwrap();
         assert_eq!(picked, ["tools", "cargo"]);
-        let picked = select(names.iter(), &["cargo-{aube,usage},tools".into()]).unwrap();
+        let picked = select(names.iter(), &none, &["cargo-{aube,usage},tools".into()]).unwrap();
         assert_eq!(picked, ["tools", "cargo-aube", "cargo-usage"]);
-        assert!(select(names.iter(), &["tools,nope".into()]).is_err());
+        assert!(select(names.iter(), &none, &["tools,nope".into()]).is_err());
         assert_eq!(split_globs(" a ,, {b,c} ,"), ["a", "{b,c}"]);
         // A value with no globs in it fails rather than select every group.
-        assert!(select(names.iter(), &[",".into()]).is_err());
-        assert!(select(names.iter(), &["tools".into(), " ".into()]).is_err());
+        assert!(select(names.iter(), &none, &[",".into()]).is_err());
+        assert!(select(names.iter(), &none, &["tools".into(), " ".into()]).is_err());
         // A comma inside a character class belongs to the glob.
         assert_eq!(split_globs("cargo-[a,u]*,tools"), ["cargo-[a,u]*", "tools"]);
-        let picked = select(names.iter(), &["cargo-[a,u]*".into()]).unwrap();
+        let picked = select(names.iter(), &none, &["cargo-[a,u]*".into()]).unwrap();
         assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
         // So does one after a class's literal `]`, and an unfinished glob
         // is kept whole for globset to reject.
         assert_eq!(split_globs("cargo-[]a,]*,tools"), ["cargo-[]a,]*", "tools"]);
         assert_eq!(split_globs("tools,cargo-{a,b"), ["tools", "cargo-{a,b"]);
-        assert!(select(names.iter(), &["tools,cargo-{a,b".into()]).is_err());
+        assert!(select(names.iter(), &none, &["tools,cargo-{a,b".into()]).is_err());
     }
 
     #[test]

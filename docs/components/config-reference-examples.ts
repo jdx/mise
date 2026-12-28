@@ -1127,6 +1127,14 @@ cargo = ["*"]
 bump = true
 breaking = "separate"
 `,
+  "upgrade_prs.extends": toml`
+[upgrade_prs]
+extends = "git::https://github.com/myorg/shared.git//upgrade-prs.toml"
+
+# change one key of a shared group
+[upgrade_prs.groups.tools]
+exclude_tools = ["terraform"]
+`,
   "upgrade_prs.groups": toml`
 # The aube tool and its crates in one pull request, every other crate in another
 [upgrade_prs.groups.aube]
@@ -1211,6 +1219,19 @@ sources = [".github/workflows/*.yml"]
 [deps.docker]
 run = "docker build -t local-app ."
 sources = ["Dockerfile"]
+`,
+  "deps.kubernetes": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.kubernetes]
+run = "kubectl apply -k k8s"
+sources = ["k8s/**/*.yaml", "k8s/**/*.yml"]
+`,
+  "deps.helm": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.helm]
+run = "helm dependency build chart"
+sources = ["chart/Chart.lock"]
+outputs = ["chart/charts/*.tgz"]
 `,
   "deps.nix": toml`
 # Optional installation hook, independent of the built-in upgrade command

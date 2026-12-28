@@ -402,11 +402,19 @@ pub trait ConfigFile: Debug + Send + Sync {
     /// The backend each `[tool_alias]` stands for, by alias name. Unlike [`Self::aliases`]
     /// it does not render version aliases, so one that fails does not hide these.
     fn backend_aliases(&self) -> IndexMap<String, String> {
-        self.aliases()
-            .unwrap_or_default()
+        self.aliases_without_versions()
             .into_iter()
             .filter_map(|(name, alias)| Some((name, alias.backend?)))
             .collect()
+    }
+    /// [`Self::aliases`] with no version aliases, which are not rendered either, so one that
+    /// fails does not hide the rest.
+    fn aliases_without_versions(&self) -> AliasMap {
+        let mut aliases = self.aliases().unwrap_or_default();
+        aliases
+            .values_mut()
+            .for_each(|alias| alias.versions.clear());
+        aliases
     }
 
     fn settings(&self) -> Option<&settings::SettingsPartial> {

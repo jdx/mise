@@ -1,6 +1,8 @@
 //! Resolve literal image references. Never evaluate a file's variables. A
 //! registry gets no credentials but the login saved for that registry.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -12,10 +14,12 @@ use mise_util::yaml::Value;
 use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
+use yaml_edit::YamlNode;
 
 use super::super::DepsUpgrade;
 use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
-use super::{files, workflow};
+use super::kubernetes;
+use super::{included, workflow};
 use crate::config::Settings;
 use crate::http::HTTP;
 
@@ -41,15 +45,57 @@ impl Planner for Docker {
     }
 
     fn used(&self, root: &Path) -> Result<bool> {
-        used(root)
+        used(root, Kind::of, Reference::moves)
+    }
+
+    // Mise's own group keeps tags as they are written, and one that names docker
+    // pins every image to a digest.
+    fn used_by_name(&self, root: &Path) -> Result<bool> {
+        used(root, Kind::of, |_| true)
     }
 
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
-        plan(root, opts).await
+        plan(root, opts, Kind::of).await
     }
 
     async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
-        names(root, opts)
+        names(root, opts, Kind::of)
+    }
+}
+
+/// The images Kubernetes runs. A provider of its own, since the manifests of a
+/// project can be ones it copied from another, whose images are not its to
+/// change: only a command or a group that names it reads them.
+pub(in super::super) struct Kubernetes;
+
+#[async_trait(?Send)]
+impl Planner for Kubernetes {
+    fn name(&self) -> &'static str {
+        "kubernetes"
+    }
+
+    fn title(&self) -> &'static str {
+        "Update Kubernetes images"
+    }
+
+    fn takes(&self) -> Takes {
+        Docker.takes()
+    }
+
+    fn used(&self, _root: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn used_by_name(&self, root: &Path) -> Result<bool> {
+        used(root, Kind::of_kubernetes, |_| true)
+    }
+
+    async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+        plan(root, opts, Kind::of_kubernetes).await
+    }
+
+    async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+        names(root, opts, Kind::of_kubernetes)
     }
 }
 
@@ -200,7 +246,7 @@ impl Registry {
         struct Token {
             token: String,
         }
-        if host != "ghcr.io" {
+        if known(host) != "ghcr.io" {
             return Ok(Self::Oci(Repository::open(host, repo).await?));
         }
         let response: Result<Token> = HTTP
@@ -212,7 +258,12 @@ impl Registry {
             // A private package, which a saved login may be able to read. That
             // reads `ghcr.io` itself, so not where `url_replacements` can
             // name a mirror.
-            Err(err) if unavailable(&err) && !replaces_urls() && Repository::login_saved(host) => {
+            Err(err) if unavailable(&err) && Repository::login_saved(host) => {
+                if replaces_urls() {
+                    return Err(err.wrap_err(
+                        "the saved ghcr.io login is not used while url_replacements is set",
+                    ));
+                }
                 return Ok(Self::Oci(Repository::open(host, repo).await?));
             }
             response => response?,
@@ -266,6 +317,26 @@ fn replaces_urls() -> bool {
         .is_some_and(|urls| !urls.is_empty())
 }
 
+/// `host` without the default port, where that is a registry mise treats in a
+/// way of its own. Only to tell which one it is: a login can be saved under
+/// the name with the port.
+fn known(host: &str) -> &str {
+    match host {
+        "ghcr.io:443" => "ghcr.io",
+        "quay.io:443" => "quay.io",
+        host => host,
+    }
+}
+
+/// The names of Docker Hub's registry. An image on `docker.io` is looked up
+/// without them, but a Helm chart's repository can give any of the three.
+fn docker_hub(host: &str) -> bool {
+    matches!(
+        host,
+        "docker.io" | "registry-1.docker.io" | "index.docker.io"
+    )
+}
+
 /// Google's registries, whose tag listings say when each image was uploaded.
 fn google(host: &str) -> bool {
     let host = host.strip_suffix(":443").unwrap_or(host);
@@ -301,6 +372,69 @@ async fn quay_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp
     HTTP.json::<QuayTags, _>(url).await.ok()?.published(digest)
 }
 
+/// When Docker Hub received the image `tag` names.
+async fn hub_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp> {
+    let url = format!("https://hub.docker.com/v2/repositories/{repo}/tags/{tag}");
+    let tag: Tag = HTTP.json(url).await.ok()?;
+    tag.tag_last_pushed
+        .filter(|_| tag.digest.as_deref() == Some(digest))
+}
+
+/// A repository on a registry other than Docker Hub's own API.
+pub(in super::super) struct Hosted<'a> {
+    host: &'a str,
+    repo: &'a str,
+    registry: Registry,
+    tags: Tags,
+}
+
+impl<'a> Hosted<'a> {
+    pub(in super::super) async fn open(host: &'a str, repo: &'a str) -> Result<Self> {
+        Ok(Self {
+            host,
+            repo,
+            registry: Registry::open(host, repo).await?,
+            tags: Tags::default(),
+        })
+    }
+
+    /// Reads the tags. Google's registries date images there too.
+    pub(in super::super) async fn tags(&mut self) -> Result<Vec<String>> {
+        self.tags = self.registry.tags(self.repo).await?;
+        Ok(self.tags.names().to_vec())
+    }
+
+    async fn digest(&mut self, tag: &str) -> Result<String> {
+        self.registry.digest(self.repo, tag).await
+    }
+
+    /// When the registry received the image with `digest` that `tag` names,
+    /// or None, with a note why nothing moves, if it does not say.
+    async fn published(&self, tag: &str, digest: &str) -> Option<Timestamp> {
+        let (host, repo) = (self.host, self.repo);
+        let date = match known(host) {
+            "ghcr.io" => published(repo, digest).await,
+            "quay.io" => quay_published(repo, tag, digest).await,
+            host if docker_hub(host) => hub_published(repo, tag, digest).await,
+            _ if google(host) => self.tags.uploaded(digest),
+            // Any registry could send such a date, but only known ones count.
+            _ => None,
+        };
+        if date.is_none() {
+            info!(
+                "{host} does not say when it received {repo}:{tag}, so its release age cannot be checked"
+            );
+        }
+        date
+    }
+
+    /// When the registry received what `tag` names.
+    pub(in super::super) async fn dated(&mut self, tag: &str) -> Result<Option<Timestamp>> {
+        let digest = self.digest(tag).await?;
+        Ok(self.published(tag, &digest).await)
+    }
+}
+
 /// Moves `tag` on a registry other than Docker Hub: to the newest one of its
 /// series with `bump`, or else to what it names now. None when that is too
 /// new, or when the registry does not say how old it is.
@@ -312,14 +446,13 @@ async fn oci(
     bump: bool,
     deadline: Option<Timestamp>,
 ) -> Result<Resolution> {
-    let mut registry = Registry::open(host, repo).await?;
+    let mut registry = Hosted::open(host, repo).await?;
     let bump = bump && series(tag).is_some();
-    let tags = match bump || (deadline.is_some() && google(host)) {
-        true => registry.tags(repo).await?,
-        false => Tags::default(),
+    let names = match bump || (deadline.is_some() && google(host)) {
+        true => registry.tags().await?,
+        false => vec![],
     };
-    let mut candidates: Vec<&str> = tags
-        .names()
+    let mut candidates: Vec<&str> = names
         .iter()
         .map(String::as_str)
         .filter(|name| bump && newer(repo, tag, name))
@@ -327,7 +460,7 @@ async fn oci(
     candidates.sort_by_key(|name| std::cmp::Reverse(series(name).map(|(_, parts)| parts)));
     candidates.push(tag);
     for name in candidates {
-        let digest = match registry.digest(repo, name).await {
+        let digest = match registry.digest(name).await {
             // A listed tag can be gone, or its image never finished.
             Err(err) if name != tag && unavailable(&err) => {
                 debug!("passing over {host}/{repo}:{name}: {err:#}");
@@ -340,36 +473,28 @@ async fn oci(
         let Some(cutoff) = deadline.filter(|_| !unchanged) else {
             return Ok(Some((name.to_owned(), digest)));
         };
-        let published = match host {
-            "ghcr.io" => published(repo, &digest).await,
-            "quay.io" => quay_published(repo, name, &digest).await,
-            _ if google(host) => tags.uploaded(&digest),
-            // Any registry could send such a date, but only known ones count.
-            _ => None,
-        };
-        match published {
+        match registry.published(name, &digest).await {
             Some(date) if date <= cutoff => return Ok(Some((name.to_owned(), digest))),
             Some(_) => {}
-            None => {
-                info!(
-                    "{host} does not say when it received {repo}:{name}, so its release age cannot be checked"
-                );
-                return Ok(None);
-            }
+            // The listing has the dates of the others. Elsewhere a missing one
+            // can mean that the lookup failed, which says nothing about them.
+            None if google(host) => debug!("passing over {host}/{repo}:{name}, which has no date"),
+            None => return Ok(None),
         }
     }
     Ok(None)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct Reference {
-    name: String,
+pub(super) struct Reference {
+    pub(super) name: String,
     tag: Option<String>,
     digest: Option<String>,
 }
 
 impl Reference {
-    /// Whether an update can move it without pinning it to a digest.
+    /// Whether an update can move it without pinning it to a digest: it has one,
+    /// or a numeric tag.
     fn moves(&self) -> bool {
         self.digest.is_some() || self.tag.as_deref().is_some_and(|tag| series(tag).is_some())
     }
@@ -423,10 +548,64 @@ fn shown(name: &str, image: &str) -> String {
     }
 }
 
-struct Image<'a> {
-    text: &'a str,
-    span: std::ops::Range<usize>,
-    reference: Reference,
+pub(super) struct Image<'a> {
+    pub(super) text: Cow<'a, str>,
+    /// Where the reference is, or only its tag when `split`.
+    span: Range<usize>,
+    pub(super) reference: Reference,
+    split: Option<Split>,
+}
+
+/// An image whose name, tag and digest are values of their own. It gets no
+/// digest it does not have: that would take a new line.
+struct Split {
+    digest: Option<Range<usize>>,
+}
+
+impl Image<'_> {
+    /// Where it starts, to put images in the order of their file.
+    pub(super) fn start(&self) -> usize {
+        self.span.start
+    }
+
+    /// Writes the reference with `tag` and `digest` over this one in `text`.
+    pub(super) fn replace(&self, text: &mut String, to: &str, tag: &str, digest: &str) {
+        let Some(split) = &self.split else {
+            return text.replace_range(self.span.clone(), to);
+        };
+        let mut edits = vec![(self.span.clone(), tag.to_string())];
+        match &split.digest {
+            Some(span) => edits.push((span.clone(), digest.to_string())),
+            // The tag can carry the digest too.
+            None if self.reference.digest.is_some() => edits[0].1 = format!("{tag}@{digest}"),
+            None => {}
+        }
+        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        for (span, value) in edits {
+            text.replace_range(span, &value);
+        }
+    }
+}
+
+/// An image a Kustomize `images` entry sets: its `name`, or the `newName` it
+/// gives that, with the `newTag` and `digest` at these places in `text`.
+pub(super) fn split_image<'a>(
+    text: &str,
+    name: &str,
+    tag: Range<usize>,
+    digest: Option<Range<usize>>,
+) -> Option<Image<'a>> {
+    let mut full = format!("{name}:{}", &text[tag.clone()]);
+    if let Some(digest) = &digest {
+        full = format!("{full}@{}", &text[digest.clone()]);
+    }
+    let reference = image(&full, 0)?.reference;
+    Some(Image {
+        text: full.into(),
+        span: tag,
+        reference,
+        split: Some(Split { digest }),
+    })
 }
 
 fn image(raw: &str, start: usize) -> Option<Image<'_>> {
@@ -442,8 +621,9 @@ fn image(raw: &str, start: usize) -> Option<Image<'_>> {
         return None;
     }
     Some(Image {
-        text: raw,
+        text: raw.into(),
         span: start..start + raw.len(),
+        split: None,
         reference: Reference {
             name: name.into(),
             tag: caps.name("tag").map(|m| m.as_str().to_owned()),
@@ -455,16 +635,21 @@ fn image(raw: &str, start: usize) -> Option<Image<'_>> {
 /// The image a YAML scalar names, with where it is in `text`.
 // Read only the image scalar's original bytes. Parsing the YAML gives flow
 // mappings and block mappings the same treatment without reformatting either.
-fn scalar_image<'a>(text: &'a str, node: &yaml_edit::YamlNode) -> Option<Image<'a>> {
+pub(super) fn scalar_image<'a>(text: &'a str, node: &YamlNode) -> Option<Image<'a>> {
+    let span = scalar_span(text, node)?;
+    image(&text[span.clone()], span.start)
+}
+
+/// Where the value of a YAML scalar is in `text`, without its quotes.
+pub(in super::super) fn scalar_span(text: &str, node: &YamlNode) -> Option<Range<usize>> {
     if !node.is_scalar() {
         return None;
     }
     let pos = node.byte_range();
-    let start = pos.start as usize;
-    let raw = text.get(start..pos.end as usize)?;
-    match raw.as_bytes() {
-        [b'\'', .., b'\''] | [b'"', .., b'"'] => image(&raw[1..raw.len() - 1], start + 1),
-        _ => image(raw, start),
+    let span = pos.start as usize..pos.end as usize;
+    match text.get(span.clone())?.as_bytes() {
+        [b'\'', .., b'\''] | [b'"', .., b'"'] => Some(span.start + 1..span.end - 1),
+        _ => Some(span),
     }
 }
 
@@ -474,7 +659,7 @@ fn workflow_images(text: &str) -> Result<Vec<Image<'_>>> {
         return Ok(Vec::new());
     };
     let mut results = Vec::new();
-    let mut visit = |node: yaml_edit::YamlNode| results.extend(scalar_image(text, &node));
+    let mut visit = |node: YamlNode| results.extend(scalar_image(text, &node));
     for job in jobs.values() {
         if let Some(container) = job.get("container") {
             visit(container.get("image").unwrap_or(container));
@@ -487,7 +672,7 @@ fn workflow_images(text: &str) -> Result<Vec<Image<'_>>> {
             }
         }
     }
-    results.sort_by_key(|i| i.span.start);
+    results.sort_by_key(Image::start);
     Ok(results)
 }
 
@@ -524,9 +709,9 @@ fn compose_images<'a>(text: &'a str, built: &Built) -> Result<Vec<Image<'a>>> {
         }
     }
     results.retain(|image| !own.contains(&image.reference.key()));
-    results.sort_by_key(|i| i.span.start);
+    results.sort_by_key(Image::start);
     // Services can share one by an anchor.
-    results.dedup_by_key(|i| i.span.start);
+    results.dedup_by_key(|i| i.start());
     Ok(results)
 }
 
@@ -594,7 +779,7 @@ impl Built {
 
 /// The mapping `node` is or names by an alias, with what its merge keys add.
 /// Its values are the nodes where they are written.
-fn merged(
+pub(super) fn merged(
     node: yaml_edit::YamlNode,
     anchors: &yaml_edit::AnchorRegistry,
 ) -> Option<yaml_edit::MergedMapping<'_>> {
@@ -759,6 +944,8 @@ fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
 enum Kind {
     Compose,
     Dockerfile,
+    Kustomization,
+    Manifest,
     Workflow,
 }
 
@@ -779,6 +966,18 @@ impl Kind {
             .then_some(Self::Compose)
     }
 
+    /// The files the `kubernetes` provider reads. Any YAML file can be a
+    /// manifest, which its contents tell.
+    fn of_kubernetes(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?;
+        match name {
+            "kustomization.yaml" | "kustomization.yml" | "Kustomization" => {
+                Some(Self::Kustomization)
+            }
+            _ => (name.ends_with(".yaml") || name.ends_with(".yml")).then_some(Self::Manifest),
+        }
+    }
+
     /// The images `text`, the file at `path`, names. `compose` are all the
     /// Compose files the update reads.
     fn images<'a>(
@@ -787,33 +986,40 @@ impl Kind {
         path: &Path,
         text: &'a str,
     ) -> Result<Vec<Image<'a>>> {
-        match self {
-            Self::Dockerfile => Ok(dockerfile_images(text)),
+        let images = match self {
+            Self::Dockerfile => return Ok(dockerfile_images(text)),
             Self::Workflow => {
-                workflow_images(text).wrap_err_with(|| format!("reading {}", path.display()))
+                return workflow_images(text)
+                    .wrap_err_with(|| format!("reading {}", path.display()));
             }
-            // A project template can have a Compose file that is not YAML yet.
-            Self::Compose => Ok(compose_images(text, &Built::next_to(path, compose))
-                .unwrap_or_else(|err| {
-                    warn_once!("not updating images in {}: {err:#}", path.display());
-                    vec![]
-                })),
-        }
+            Self::Compose => compose_images(text, &Built::next_to(path, compose)),
+            Self::Kustomization => kubernetes::kustomization_images(text),
+            Self::Manifest => kubernetes::manifest_images(text),
+        };
+        // A template, such as a Helm chart's, is not YAML yet.
+        Ok(images.unwrap_or_else(|err| {
+            if self == Self::Manifest && text.contains("{{") {
+                debug!("not updating images in {}: {err:#}", path.display());
+            } else {
+                warn_once!("not updating images in {}: {err:#}", path.display());
+            }
+            vec![]
+        }))
     }
 }
 
+/// Which kind of file, if any, a provider reads a path as.
+type KindOf = fn(&Path) -> Option<Kind>;
+
 /// The files the update reads, and what kind each is.
-fn image_files(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<(PathBuf, Kind)>> {
-    let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
-    paths.sort();
-    Ok(paths
+fn image_files(
+    root: &Path,
+    exclude_path: &[PathBuf],
+    kind: KindOf,
+) -> Result<Vec<(PathBuf, Kind)>> {
+    Ok(included(root, exclude_path)?
         .into_iter()
-        .filter(|path| {
-            !exclude_path
-                .iter()
-                .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
-        })
-        .filter_map(|path| Kind::of(&path).map(|kind| (path, kind)))
+        .filter_map(|path| kind(&path).map(|kind| (path, kind)))
         .collect())
 }
 
@@ -834,15 +1040,14 @@ fn read(root: &Path, path: &Path, compose: &BTreeMap<PathBuf, String>) -> Result
     }
 }
 
-/// Whether a file at `root` references an image an update can move while it
-/// keeps its tag: one with a digest or a numeric tag.
-fn used(root: &Path) -> Result<bool> {
-    let files = image_files(root, &[])?;
+/// Whether a file at `root` references an image that is `wanted`.
+fn used(root: &Path, kind: KindOf, wanted: impl Fn(&Reference) -> bool) -> Result<bool> {
+    let files = image_files(root, &[], kind)?;
     let compose = compose_files(root, &files)?;
     for (path, kind) in &files {
         let text = read(root, path, &compose)?;
         let mut references = kind.images(&compose, path, &text)?.into_iter();
-        if references.any(|image| image.reference.moves()) {
+        if references.any(|image| wanted(&image.reference)) {
             return Ok(true);
         }
     }
@@ -850,9 +1055,9 @@ fn used(root: &Path) -> Result<bool> {
 }
 
 /// The names of the images the files reference, read without resolving any.
-fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+fn names(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    let files = image_files(root, &opts.exclude_path)?;
+    let files = image_files(root, &opts.exclude_path, kind)?;
     let compose = compose_files(root, &files)?;
     for (path, kind) in &files {
         let text = read(root, path, &compose)?;
@@ -864,26 +1069,33 @@ fn names(root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
 
 /// Whether the registry answered that there is no such image, or none it
 /// shows without a login, such as one that is only built on this machine.
-fn unavailable(err: &eyre::Report) -> bool {
+pub(in super::super) fn unavailable(err: &eyre::Report) -> bool {
     err.chain()
         .filter_map(|err| err.downcast_ref::<reqwest::Error>()?.status())
         .any(|status| matches!(status.as_u16(), 401 | 403 | 404))
 }
 
-async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut cache = BTreeMap::<Reference, Resolution>::new();
     let cutoff = cutoff(opts)?;
-    let files = image_files(root, &opts.exclude_path)?;
+    let files = image_files(root, &opts.exclude_path, kind)?;
     let compose = compose_files(root, &files)?;
     for (path, kind) in &files {
         let text = read(root, path, &compose)?;
         let mut next = text.clone();
-        for image in kind.images(&compose, path, &text)?.into_iter().rev() {
-            let r = image.reference;
+        let images = kind.images(&compose, path, &text)?;
+        // A Compose file without one can still say what another builds, so the
+        // plan has to notice when it changes.
+        if images.is_empty() && *kind != Kind::Compose {
+            continue;
+        }
+        for image in images.into_iter().rev() {
+            let r = &image.reference;
+            let keep_tag = opts.keep_tags || image.split.is_some();
             if (!opts.package.is_empty() && !r.matches(&opts.package))
                 || r.matches(&opts.exclude_package)
-                || (opts.keep_tags && !r.moves())
+                || (keep_tag && !r.moves())
             {
                 continue;
             }
@@ -896,7 +1108,8 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                         // nor must a registry this machine cannot reach.
                         Err(err)
                             if unavailable(&err)
-                                || r.registry().is_some_and(|(host, _)| host != "ghcr.io") =>
+                                || r.registry()
+                                    .is_some_and(|(host, _)| known(host) != "ghcr.io") =>
                         {
                             warn!("keeping {}: {err:#}", image.text);
                             None
@@ -920,7 +1133,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 } else {
                     String::new()
                 };
-                let to = match opts.keep_tags && r.digest.is_none() {
+                let to = match keep_tag && r.digest.is_none() {
                     true => format!("{}{suffix}", r.name),
                     false => format!("{}{suffix}@{digest}", r.name),
                 };
@@ -935,16 +1148,16 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                     .is_some_and(|((prefix, old), (_, new))| {
                         matches!(prefix, "" | "v") && old[0] != new[0]
                     });
-                next.replace_range(image.span, &to);
+                image.replace(&mut next, &to, tag, digest);
                 (to, breaking, false)
             } else {
-                (image.text.to_owned(), false, true)
+                (image.text.to_string(), false, true)
             };
-            let shown = (shown(&r.name, image.text), shown(&r.name, &to));
+            let shown = (shown(&r.name, &image.text), shown(&r.name, &to));
             plan.changes.push(Change {
                 path: path.clone(),
-                name: r.name,
-                from: image.text.into(),
+                name: r.name.clone(),
+                from: image.text.to_string(),
                 to,
                 breaking,
                 deferred,
@@ -1034,7 +1247,20 @@ mod tests {
         assert!(image("https://quay.io/app:1", 0).is_none());
         assert!(image("quay.io:$PORT/app:1", 0).is_none());
         assert!(google("us-docker.pkg.dev") && google("eu.gcr.io") && google("gcr.io:443"));
+        assert_eq!(
+            (known("ghcr.io:443"), known("ghcr.io:8443")),
+            ("ghcr.io", "ghcr.io:8443")
+        );
         assert!(!google("evilgcr.io") && !google("gcr.io.example.com"));
+    }
+
+    #[test]
+    fn names_of_docker_hub() {
+        for host in ["docker.io", "registry-1.docker.io", "index.docker.io"] {
+            assert!(docker_hub(host), "{host}");
+        }
+        assert!(!docker_hub("registry.example.com"));
+        assert!(!docker_hub("docker.io.example.com"));
     }
 
     #[test]
@@ -1057,7 +1283,7 @@ mod tests {
             workflow_images(input)
                 .unwrap()
                 .iter()
-                .map(|i| i.text)
+                .map(|i| &*i.text)
                 .collect::<Vec<_>>(),
             ["alpine:edge", "postgres:16", "ghcr.io/org/app:latest"]
         );
@@ -1087,7 +1313,10 @@ mod tests {
     fn compose_services_that_build_an_image() {
         let pulled = |input: &str| {
             let images = compose_images(input, &Built::default()).unwrap();
-            images.iter().map(|i| i.text.to_owned()).collect::<Vec<_>>()
+            images
+                .iter()
+                .map(|i| i.text.to_string())
+                .collect::<Vec<_>>()
         };
         for own in [
             // The built service names the image by an alias.

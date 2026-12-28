@@ -333,6 +333,13 @@ impl MiseToml {
                 return Err(toml_parse_error(&err, body, path));
             }
         };
+        if let Some(upgrade_prs) = rf.upgrade_prs.as_mut()
+            && upgrade_prs.extends.is_some()
+            && let Some(toml::Value::Table(table)) =
+                toml::from_str::<toml::Table>(body)?.remove("upgrade_prs")
+        {
+            upgrade_prs.written = table;
+        }
         if let Some(legacy_monorepo_root) = rf.experimental_monorepo_root.take() {
             deprecated_at!(
                 "2026.7.7",

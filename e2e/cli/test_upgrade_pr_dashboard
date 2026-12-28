@@ -429,3 +429,31 @@ git push -q "$REMOTE" HEAD:main
 listed=$(grep -c '/app/issues?' "$API_LOG")
 mise upgrade --pr --group tools
 assert "grep -c '/app/issues?' $API_LOG" "$listed"
+
+# A shared file can turn it on. A shared group that has nothing to update in its
+# directory is up to date, not one the run could not ask.
+git init -q -b main ../shared
+cat >../shared/groups.toml <<'TOML'
+[upgrade_prs]
+dashboard = true
+
+[upgrade_prs.groups.low]
+dir = "low"
+elm = ["*"]
+minimum_release_age = "0s"
+TOML
+git -C ../shared add -A
+git -C ../shared -c user.name=Test -c user.email=test@example.com commit -qm groups
+git config --global url."file://$PWD/../shared".insteadOf "https://example.test/org/shared.git"
+mkdir low
+echo '[env]' >low/mise.toml
+cat >mise.toml <<'TOML'
+[upgrade_prs]
+extends = "git::https://example.test/org/shared.git//groups.toml"
+TOML
+git add -A
+git commit -qm "share the groups"
+git push -q "$REMOTE" HEAD:main
+mise upgrade --pr
+assert_contains "row $new low" "Up to date."
+assert_not_contains "row $new low" "could not check"

@@ -22,6 +22,8 @@ pub const DEFAULT_COMMIT_MESSAGE: &str = "chore(deps): {{ summary }}";
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UpgradePrsConfig {
+    /// a shared file to take `[upgrade_prs]` from, which this table adds to and overrides: a `git::` URL of a TOML file that holds only `[upgrade_prs]`, such as "git::https://github.com/org/shared.git//upgrade-prs.toml", with `?ref=` for a branch, a tag or a commit other than the default branch. A group here comes before the shared ones, or changes the keys it sets in the shared group of its name
+    pub extends: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own
     pub minimum_release_age: Option<String>,
     /// what each group's branch name starts with; the group's name follows it
@@ -49,6 +51,10 @@ pub struct UpgradePrsConfig {
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": GROUP_NAME_PATTERN}))]
     pub groups: IndexMap<String, UpgradePrGroup>,
+    // The table as the file spells it, which tells a key that was left out from
+    // one set to its default. Kept only with `extends`, for `extending`.
+    #[serde(skip)]
+    pub written: toml::Table,
 }
 
 impl UpgradePrsConfig {
@@ -68,6 +74,59 @@ impl UpgradePrsConfig {
             .unwrap_or(DEFAULT_COMMIT_MESSAGE)
     }
 
+    /// This table on top of the one `shared` declares, which `extends` named.
+    ///
+    /// A key set here replaces the shared one, a list whole. A group only one of
+    /// the two has is taken as it is: this table's come first, so that they
+    /// match before the shared ones, which usually end in a catch-all. A group
+    /// both have stays in its shared place, and its keys are replaced one by one.
+    ///
+    /// Group keys beat top-level ones, except that turning `automerge` or
+    /// `automerge_breaking` off at the top here also turns it off in the shared
+    /// groups: a project that says nothing may merge by itself has to be right.
+    pub fn extending(&self, shared: &SharedUpgradePrs) -> Result<Self, toml::de::Error> {
+        let mut own = self.written.clone();
+        own.remove("extends");
+        let mut own_groups = take_groups(&mut own);
+        let mut merged = shared.table.clone();
+        let shared_groups = take_groups(&mut merged);
+        let vetoed = ["automerge", "automerge_breaking"]
+            .into_iter()
+            .filter(|key| own.get(*key).and_then(toml::Value::as_bool) == Some(false))
+            .collect::<Vec<_>>();
+        merged.extend(own);
+        let mut changes = toml::Table::new();
+        let mut groups = toml::Table::new();
+        for (name, group) in std::mem::take(&mut own_groups) {
+            let into = match shared_groups.contains_key(&name) {
+                true => &mut changes,
+                false => &mut groups,
+            };
+            into.insert(name, group);
+        }
+        for (name, mut group) in shared_groups {
+            if let Some(group) = group.as_table_mut() {
+                for key in &vetoed {
+                    group.remove(*key);
+                }
+                if let Some(toml::Value::Table(change)) = changes.remove(&name) {
+                    group.extend(change);
+                }
+            }
+            groups.insert(name, group);
+        }
+        merged.insert("groups".into(), toml::Value::Table(groups));
+        merged.try_into()
+    }
+
+    /// Whether the file with this table sets `key` in `group` itself.
+    pub fn writes(&self, group: &str, key: &str) -> bool {
+        self.written
+            .get("groups")
+            .and_then(|groups| groups.get(group)?.get(key))
+            .is_some()
+    }
+
     /// Whether pull requests get a comment with release notes.
     pub fn release_notes(&self) -> bool {
         self.release_notes.unwrap_or(true)
@@ -85,10 +144,12 @@ impl UpgradePrsConfig {
     }
 }
 
-/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
+/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
 // No deny_unknown_fields: the provider keys are the flattened map.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct UpgradePrGroup {
+    /// false leaves the group out, such as one a shared file declares; what it would take goes to a later group
+    pub enabled: Option<bool>,
     /// globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement
     #[serde(default)]
     pub tools: Vec<String>,
@@ -108,15 +169,18 @@ pub struct UpgradePrGroup {
     pub dir: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age
     pub minimum_release_age: Option<String>,
-    /// packages exempt from minimum_release_age: crates, GitHub Actions repositories, Docker images, git submodules, or Terraform providers and modules
+    /// packages exempt from minimum_release_age: crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules
     #[serde(default)]
     pub age_exclude: Vec<String>,
-    /// project-relative files or directories the docker and terraform providers skip
+    /// project-relative files or directories the docker, kubernetes, helm and terraform providers skip
     #[serde(default)]
     pub exclude_paths: Vec<String>,
-    /// GitHub Actions, Docker images, git submodules, Nix flake inputs, and Terraform providers and modules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, submodule, input, provider or module); the ones this group's globs match do not go to a later group, and an excluded action is left alone by every group in the same directory
+    /// packages this group leaves as they are: globs of cargo, npm, go, bundler and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it
     #[serde(default)]
     pub exclude_packages: Vec<String>,
+    /// the versions this group may take of cargo or npm packages, by a glob of package names: a range as Cargo or npm writes one, such as typescript = "<7". Newer releases within the range still arrive. Only for groups that take no other provider
+    #[serde(default)]
+    pub allowed_versions: IndexMap<String, String>,
     /// globs of the source repository URLs this group's packages come from, such as "https://github.com/jdx/*"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`
     #[serde(default)]
     pub source_urls: Vec<String>,
@@ -142,6 +206,55 @@ pub enum Breaking {
     Together,
     /// each breaking update gets a pull request of its own
     Separate,
+}
+
+fn take_groups(table: &mut toml::Table) -> toml::Table {
+    match table.remove("groups") {
+        Some(toml::Value::Table(groups)) => groups,
+        _ => Default::default(),
+    }
+}
+
+/// The `[upgrade_prs]` table of a file that `extends` names.
+#[derive(Debug, Clone)]
+pub struct SharedUpgradePrs {
+    table: toml::Table,
+    config: UpgradePrsConfig,
+}
+
+impl SharedUpgradePrs {
+    /// Reads a shared file, which holds an `[upgrade_prs]` table and nothing
+    /// else, so that it brings no tools, env, hooks, tasks or settings.
+    pub fn parse(body: &str) -> eyre::Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct File {
+            upgrade_prs: UpgradePrsConfig,
+        }
+        let config = toml::from_str::<File>(body)?.upgrade_prs;
+        if config.extends.is_some() {
+            eyre::bail!("a shared file cannot use extends itself");
+        }
+        for (name, group) in &config.groups {
+            // It goes on the command line of `mise run`.
+            if let Some(task) = &group.verify
+                && (task.is_empty() || task.starts_with('-'))
+            {
+                eyre::bail!(
+                    "[upgrade_prs.groups.{name}] verify: {task:?} is not the name of a task"
+                );
+            }
+        }
+        let mut file = toml::from_str::<toml::Table>(body)?;
+        let Some(toml::Value::Table(table)) = file.remove("upgrade_prs") else {
+            eyre::bail!("upgrade_prs is not a table");
+        };
+        Ok(Self { table, config })
+    }
+
+    pub fn has_group(&self, name: &str) -> bool {
+        self.config.groups.contains_key(name)
+    }
 }
 
 #[cfg(test)]
@@ -240,6 +353,130 @@ mod tests {
             config(&format!("automerge_breaking = true\n{groups}")),
             [false; 4]
         );
+    }
+
+    fn parse(body: &str) -> UpgradePrsConfig {
+        let table: toml::Table = toml::from_str(body).unwrap();
+        UpgradePrsConfig {
+            written: table.clone(),
+            ..table.try_into().unwrap()
+        }
+    }
+
+    const SHARED: &str = r#"
+        [upgrade_prs]
+        minimum_release_age = "7d"
+        automerge = true
+        [upgrade_prs.groups.tools]
+        tools = ["*"]
+        bump = true
+        [upgrade_prs.groups.cargo]
+        cargo = ["*"]
+        bump = true
+        breaking = "separate"
+        automerge = true
+        [upgrade_prs.groups.docker]
+        docker = ["*"]
+        exclude_packages = ["a", "b"]
+        automerge = false
+        "#;
+
+    fn extend(own: &str) -> UpgradePrsConfig {
+        let shared = SharedUpgradePrs::parse(SHARED).unwrap();
+        parse(own).extending(&shared).unwrap()
+    }
+
+    #[test]
+    fn own_groups_come_first_and_changed_ones_keep_their_place() {
+        let merged = extend(
+            r#"
+            extends = "x"
+            branch_prefix = "deps/"
+            [groups.docker]
+            exclude_packages = ["c"]
+            [groups.wasm]
+            cargo = ["wasm-bindgen"]
+            [groups.tools]
+            bump = false
+            exclude_tools = ["node"]
+            [groups.node]
+            tools = ["node"]
+            "#,
+        );
+        assert_eq!(merged.extends, None);
+        assert_eq!(merged.branch_prefix(), "deps/");
+        assert_eq!(merged.minimum_release_age.as_deref(), Some("7d"));
+        assert!(merged.automerge);
+        let names: Vec<_> = merged.groups.keys().collect();
+        assert_eq!(names, ["wasm", "node", "tools", "cargo", "docker"]);
+        // false is a change too, and the keys left out stay
+        let tools = &merged.groups["tools"];
+        assert!(!tools.bump);
+        assert_eq!(tools.tools, ["*"]);
+        assert_eq!(tools.exclude_tools, ["node"]);
+        // a list is replaced whole
+        let docker = &merged.groups["docker"];
+        assert_eq!(docker.exclude_packages, ["c"]);
+        assert_eq!(docker.providers["docker"], ["*"]);
+        assert_eq!(merged.groups["cargo"].breaking, Breaking::Separate);
+    }
+
+    #[test]
+    fn without_groups_of_its_own_a_table_takes_the_shared_ones() {
+        let merged = extend("extends = \"x\"");
+        let names: Vec<_> = merged.groups.keys().collect();
+        assert_eq!(names, ["tools", "cargo", "docker"]);
+    }
+
+    #[test]
+    fn turning_automerge_off_reaches_the_shared_groups() {
+        let on = |own: &str| -> Vec<bool> {
+            let merged = extend(own);
+            let groups = merged.groups.values();
+            groups.map(|group| merged.automerge(group)).collect()
+        };
+        assert_eq!(on("extends = \"x\""), [true, true, false]);
+        assert_eq!(on("extends = \"x\"\nautomerge = false"), [false; 3]);
+        // except in a group that this file turns it on for
+        assert_eq!(
+            on("extends = \"x\"\nautomerge = false\ngroups.cargo.automerge = true"),
+            [false, true, false]
+        );
+        // and turning it on does not reach a shared group that waits for review
+        assert_eq!(on("extends = \"x\"\nautomerge = true"), [true, true, false]);
+    }
+
+    #[test]
+    fn a_shared_file_holds_only_upgrade_prs() {
+        let error = |body: &str| {
+            let err = SharedUpgradePrs::parse(body).unwrap_err();
+            format!("{err:#}")
+        };
+        for key in ["tools", "env", "hooks", "tasks", "settings", "include"] {
+            let body = format!("{key} = {{}}\n[upgrade_prs]\n");
+            assert!(error(&body).contains(&format!("unknown field `{key}`")));
+        }
+        assert!(error("").contains("upgrade_prs"));
+        assert!(error("[upgrade_prs]\nunknown = 1").contains("unknown field"));
+        assert!(error("[upgrade_prs]\nextends = \"x\"").contains("cannot use extends"));
+        for task in ["--tool=node@1", ""] {
+            let body = format!("[upgrade_prs.groups.a]\nverify = {task:?}");
+            assert!(error(&body).contains("is not the name of a task"));
+        }
+    }
+
+    #[test]
+    fn allowed_versions_are_ranges_by_package() {
+        let group: UpgradePrGroup = toml::from_str(
+            r#"
+            npm = ["*"]
+            allowed_versions = { typescript = "<7", "@types/*" = "<25" }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(group.allowed_versions["typescript"], "<7");
+        assert_eq!(group.allowed_versions["@types/*"], "<25");
+        assert!(!group.providers.contains_key("allowed_versions"));
     }
 
     #[test]
