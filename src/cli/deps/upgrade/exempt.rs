@@ -481,7 +481,7 @@ impl Gems<'_> {
             if self.lock.is_fix(gem, version) {
                 continue;
             }
-            let (release, platform) = split_platform(version);
+            let release = split_platform(version).0;
             if gem == name {
                 // Only what was locked has been looked up, so another release can have
                 // an advisory.
