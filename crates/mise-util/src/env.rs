@@ -1426,21 +1426,23 @@ pub const SECRET_KEYS_MARKER: &str = "__MISE_SECRET_KEYS";
 
 /// Changes `env` as a config does: without the variables `removed` names, and with those of `set`.
 /// Names match as in [`env_key_eq`]. An inherited variable that `set` spells differently gets the
-/// new value under both spellings, as a template looks a name up exactly.
+/// new value under both spellings, as a template looks a name up exactly. A spelling that `set` has
+/// itself keeps the value it has there.
 pub fn overlay<'a>(
     env: &mut EnvMap,
     removed: &BTreeSet<String>,
-    set: impl IntoIterator<Item = (&'a String, &'a String)>,
+    set: impl IntoIterator<Item = (&'a String, &'a String), IntoIter: Clone>,
 ) {
+    let set = set.into_iter();
     env.retain(|key, _| !removed.iter().any(|name| env_key_eq(name, key)));
-    for (name, value) in set {
+    for (name, value) in set.clone() {
         for (key, inherited) in env.iter_mut() {
             if env_key_eq(name, key) {
                 inherited.clone_from(value);
             }
         }
-        env.insert(name.clone(), value.clone());
     }
+    env.extend(set.map(|(name, value)| (name.clone(), value.clone())));
 }
 
 /// Whether two environment variable names are the same variable: exact on
@@ -2930,5 +2932,19 @@ mod overlay_tests {
         overlay(&mut env, &removed, &map(&[("SET", "again")]));
         assert!(!env.contains_key("KEPT"));
         assert_eq!(env["SET"], "again");
+    }
+
+    #[test]
+    fn overlay_keeps_the_value_of_each_spelling_that_is_set() {
+        let (global, project) = (
+            ("FOO".to_string(), "global".to_string()),
+            ("Foo".to_string(), "project".to_string()),
+        );
+        for set in [[&project, &global], [&global, &project]] {
+            let mut env = map(&[("Foo", "shell")]);
+            let set = set.into_iter().map(|(name, value)| (name, value));
+            overlay(&mut env, &BTreeSet::new(), set);
+            assert_eq!(env, map(&[("FOO", "global"), ("Foo", "project")]));
+        }
     }
 }
