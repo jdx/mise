@@ -117,10 +117,14 @@ exit 7
         $env:PATH = $script:OtherDir
         try {
             $ps1 = & $mise x -- invoke-ps1shim 2>&1 | Out-String
+            $ps1Exit = $LASTEXITCODE
             $vbs = & $mise x -- vbsshim hello 2>&1 | Out-String
+            $vbsExit = $LASTEXITCODE
         } finally {
             $env:PATH = $script:OriginalPath
         }
+        $ps1Exit | Should -Not -Be 0
+        $vbsExit | Should -Not -Be 0
         $ps1 | Should -Match 'pwsh or powershell not found on PATH'
         $vbs | Should -Match 'cscript not found on PATH'
         $vbs | Should -Not -Match 'VBS:hello'
