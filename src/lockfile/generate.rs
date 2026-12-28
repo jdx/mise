@@ -1681,7 +1681,9 @@ pub async fn generate(
                 && let Some(info) =
                     Unchecked::keep(&tv, &resolution.3.to_key(), previous_info.as_ref())
             {
+                // Exactly as it was. Nothing confirmed the addresses in it, so none is asked.
                 resolution.4 = Ok(info);
+                return Ok((ordinal, tv.request.clone(), resolution));
             }
             if let Ok(info) = &mut resolution.4 {
                 // They all download the tool's artifacts, so they run in its

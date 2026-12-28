@@ -45,6 +45,12 @@ done
 assert_contains "cat mise.lock" 'unsupported_platforms = ["windows-x64"]'
 cp mise.lock kept.lock
 
+# Nor is another address in a kept entry asked. That would fail here.
+sed "0,/^nix_record = /s|^nix_record = |additional_artifacts = [{ url = \"https://example.com/other\" }]\n&|" kept.lock >mise.lock
+assert_contains "cat mise.lock" "https://example.com/other"
+assert_contains "mise install 2>&1" "kept lockfile entries without checking them"
+cp kept.lock mise.lock
+
 # Offline mode doesn't even try, so there is nothing to say.
 assert_succeed "MISE_OFFLINE=1 mise install >offline.out 2>&1"
 assert_not_contains "cat offline.out" "lockfile"
