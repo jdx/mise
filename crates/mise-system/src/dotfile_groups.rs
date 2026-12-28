@@ -1643,6 +1643,7 @@ mod tests {
         for file in [
             "a.conf",
             "b.bak",
+            "edit.toml",
             "edited.toml",
             "notes",
             "own.bak",
@@ -1656,11 +1657,12 @@ mod tests {
         // `own.bak` matches an exclusion, but has an entry that deploys it.
         // Nothing would bring these back from the source: `notes`, which an
         // entry deploys somewhere else, `rc`, which one deploys from another
-        // file, and `edited.toml`, which an edit changes in place.
+        // file, `edited.toml`, which an edit changes in place, and `edit.toml`,
+        // the source of that edit.
         file::create_dir_all(dir.path().join("root/templates"))?;
         file::write(dir.path().join("root/templates/rc"), "old")?;
         let group: GroupToml = toml::from_str(&format!(
-            "root = {root:?}\ntarget = {target:?}\nexclude = [\"*.bak\"]\n[entries]\n{notes:?} = {{ source = \"app/notes\", mode = \"copy\" }}\n{own:?} = {{ mode = \"copy\" }}\n{sub:?} = {{ exclude = [\"local\"] }}\n{rc:?} = {{ source = \"templates/rc\", mode = \"copy\" }}\n{edited:?} = {{ source = \"edit.toml\", merge = true }}",
+            "root = {root:?}\ntarget = {target:?}\nexclude = [\"*.bak\"]\n[entries]\n{notes:?} = {{ source = \"app/notes\", mode = \"copy\" }}\n{own:?} = {{ source = \"app/../app/own.bak\", mode = \"copy\" }}\n{sub:?} = {{ exclude = [\"local\"] }}\n{rc:?} = {{ source = \"templates/rc\", mode = \"copy\" }}\n{edited:?} = {{ source = \"app/edit.toml\", merge = true }}",
             root = dir.path().join("root"),
             target = dir.path().join("home"),
             notes = dir.path().join("elsewhere/notes"),
@@ -1683,10 +1685,62 @@ mod tests {
         let mut deployed: Vec<_> = deployed.iter().map(|entry| &entry.target).collect();
         deployed.sort();
         assert_eq!(deployed, [&live.join("own.bak"), &live.join("sub")]);
+        assert_eq!(capture.respelled(), vec![]);
         file::rename(&live, &stored)?;
         let excluded = capture.excluded()?;
-        let expected = ["b.bak", "edited.toml", "notes", "rc", "sub/local"].map(PathBuf::from);
+        let expected = [
+            "b.bak",
+            "edit.toml",
+            "edited.toml",
+            "notes",
+            "rc",
+            "sub/local",
+        ]
+        .map(PathBuf::from);
         assert_eq!(excluded, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_renames_what_an_entry_deploys_from_a_dot_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("home/app");
+        file::create_dir_all(live.join(".sub"))?;
+        file::write(live.join(".rc"), "rc")?;
+        file::write(live.join(".sub/.inner"), "inner")?;
+        let group: GroupToml = toml::from_str(&format!(
+            "root = {root:?}\ntarget = {target:?}\ndot_prefix = true\n[entries]\n{rc:?} = {{ mode = \"copy\" }}\n{sub:?} = {{}}\n{inner:?} = {{ mode = \"copy\" }}",
+            root = dir.path().join("root"),
+            target = dir.path().join("home"),
+            rc = live.join(".rc"),
+            sub = live.join(".sub"),
+            inner = live.join(".sub/.inner"),
+        ))?;
+        let origin = ResourceOrigin {
+            config: dir.path().join("mise.toml"),
+            config_root: dir.path().to_path_buf(),
+            environment: vec![],
+            source: None,
+        };
+        let (files, _) = expand_group("common", group, dir.path(), &origin, &None)?;
+        let stored = dir.path().join("root/app");
+        let capture = files::DirectoryCapture::new(&files[0], &files, &live, &stored);
+        assert_eq!(capture.deployed_entries().len(), 3);
+        let mut respelled = capture.respelled();
+        respelled.sort();
+        let mut expected = vec![
+            (stored.join(".rc"), stored.join("dot-rc")),
+            (stored.join(".sub"), stored.join("dot-sub")),
+            (
+                stored.join("dot-sub/.inner"),
+                stored.join("dot-sub/dot-inner"),
+            ),
+        ];
+        expected.sort();
+        assert_eq!(respelled, expected);
+        file::create_dir_all(dir.path().join("root"))?;
+        file::rename(&live, &stored)?;
+        assert_eq!(capture.excluded()?, Vec::<PathBuf>::new());
         Ok(())
     }
 

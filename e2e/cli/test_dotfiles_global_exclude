@@ -133,30 +133,42 @@ assert_contains "mise dot add --yes --mode symlink-each --source $DOTS/again $HO
 assert "cat $DOTS/again/again.conf" "again"
 assert "readlink $HOME/.config/again/again.conf" "$DOTS/again/again.conf"
 assert "cat $HOME/.config/again/node_modules/dep.js" "dep"
+# without a live directory, when it was interrupted right after the move
+rm -rf "$HOME/.config/again"
+assert_contains "mise dot add --yes $HOME/.config/again 2>&1" "also holds excluded files: .DS_Store"
+assert "readlink $HOME/.config/again/again.conf" "$DOTS/again/again.conf"
+mkdir -p "$HOME/.config/again/node_modules"
+echo "dep" >"$HOME/.config/again/node_modules/dep.js"
+# the same when the interrupted add had already written its entry
+rm "$HOME/.config/again/again.conf"
+assert_succeed "mise dot add --yes $HOME/.config/again"
+assert "cat $DOTS/again/again.conf" "again"
+assert "readlink $HOME/.config/again/again.conf" "$DOTS/again/again.conf"
+assert "cat $HOME/.config/again/node_modules/dep.js" "dep"
 
 # Adding without moving leaves the skipped files out of the source too.
 for args in "--mode copy" "--mode symlink-each --no-apply"; do
-  chmod -Rf u+w "$HOME/.config/still" "$DOTS/still" || true
-  rm -rf "$HOME/.config/still" "$DOTS/still"
-  mkdir -p "$HOME/.config/still/node_modules" "$HOME/.config/still/readonly/node_modules"
-  echo "readonly" >"$HOME/.config/still/readonly/readonly.conf"
-  echo "store" >"$HOME/.config/still/readonly/.DS_Store"
-  echo "dep" >"$HOME/.config/still/readonly/node_modules/dep.js"
-  chmod 555 "$HOME/.config/still/readonly/node_modules" "$HOME/.config/still/readonly"
-  echo "still" >"$HOME/.config/still/still.conf"
-  echo "dep" >"$HOME/.config/still/node_modules/dep.js"
+  mode=$(cut -d" " -f2 <<<"$args")
+  mkdir -p "$HOME/.config/still-$mode/node_modules" "$HOME/.config/still-$mode/readonly/node_modules"
+  echo "readonly" >"$HOME/.config/still-$mode/readonly/readonly.conf"
+  echo "store" >"$HOME/.config/still-$mode/readonly/.DS_Store"
+  echo "dep" >"$HOME/.config/still-$mode/readonly/node_modules/dep.js"
+  chmod 555 "$HOME/.config/still-$mode/readonly/node_modules" "$HOME/.config/still-$mode/readonly"
+  echo "still" >"$HOME/.config/still-$mode/still.conf"
+  echo "dep" >"$HOME/.config/still-$mode/node_modules/dep.js"
   config '[".DS_Store", "node_modules"]'
-  assert_succeed "mise dot add --yes $args --source $DOTS/still $HOME/.config/still"
-  assert "cat $DOTS/still/still.conf" "still"
-  assert_fail "test -e $DOTS/still/node_modules"
-  assert "cat $HOME/.config/still/still.conf" "still"
-  assert "cat $HOME/.config/still/node_modules/dep.js" "dep"
-  assert "cat $DOTS/still/readonly/readonly.conf" "readonly"
-  assert "ls -A $DOTS/still/readonly" "readonly.conf"
-  assert_contains "ls -ld $DOTS/still/readonly" "dr-xr-xr-x"
-  assert "cat $HOME/.config/still/readonly/.DS_Store" "store"
+  assert_succeed "mise dot add --yes $args --source $DOTS/still-$mode $HOME/.config/still-$mode"
+  assert "cat $DOTS/still-$mode/still.conf" "still"
+  assert_fail "test -e $DOTS/still-$mode/node_modules"
+  assert "cat $HOME/.config/still-$mode/still.conf" "still"
+  assert "cat $HOME/.config/still-$mode/node_modules/dep.js" "dep"
+  assert "cat $DOTS/still-$mode/readonly/readonly.conf" "readonly"
+  assert "ls -A $DOTS/still-$mode/readonly" "readonly.conf"
+  assert_contains "ls -ld $DOTS/still-$mode/readonly" "dr-xr-xr-x"
+  assert "cat $HOME/.config/still-$mode/readonly/.DS_Store" "store"
+  assert_contains "grep still-$mode ~/.config/mise/config.toml" "mode = \"$mode\""
 done
-chmod -R u+w "$HOME/.config/still" "$DOTS/still"
+chmod -R u+w "$HOME"/.config/still-* "$DOTS"/still-*
 
 # A copy leaves the live files, so when only excluded ones are left there, the
 # others were deleted on purpose and adding again captures that.
@@ -186,6 +198,7 @@ dot_prefix = true
 "~/.config/dotted/own.conf" = { mode = "copy" }
 "~/.config/dotted/node_modules/kept.js" = { mode = "copy" }
 "~/.config/dotted/sub" = { exclude = ["local.conf"] }
+"~/.config/dotted/.hidden" = { mode = "copy" }
 "~/.config/dotted/rc" = { source = "templates/rc", mode = "copy" }
 EOF
 mkdir -p "$DOTS/dotted/templates"
@@ -194,6 +207,7 @@ mkdir -p "$HOME/.config/dotted/node_modules" "$HOME/.config/dotted/sub" "$HOME/.
 echo "dotted" >"$HOME/.config/dotted/dotted.conf"
 echo "own" >"$HOME/.config/dotted/own.conf"
 echo "edited" >"$HOME/.config/dotted/rc"
+echo "hidden" >"$HOME/.config/dotted/.hidden"
 echo "store" >"$HOME/.config/dotted/.DS_Store"
 echo "dep" >"$HOME/.config/dotted/node_modules/dep.js"
 echo "kept" >"$HOME/.config/dotted/node_modules/kept.js"
@@ -216,6 +230,11 @@ assert "cat $HOME/.config/dotted/own.conf" "own"
 assert_fail "test -L $HOME/.config/dotted/own.conf"
 assert "cat $STORED/node_modules/kept.js" "kept"
 assert "cat $HOME/.config/dotted/node_modules/kept.js" "kept"
+# stored under the name its entry deploys from
+assert "cat $STORED/dot-hidden" "hidden"
+assert_fail "test -e $STORED/.hidden"
+assert "cat $HOME/.config/dotted/.hidden" "hidden"
+assert_fail "test -L $HOME/.config/dotted/.hidden"
 # an entry deploys this from another file, so the live edit stays as it is
 assert "cat $HOME/.config/dotted/rc" "edited"
 assert_fail "test -e $STORED/rc"
@@ -230,7 +249,7 @@ assert "cat $HOME/.config/dotted/readonly/node_modules/dep.js" "dep"
 assert_contains "ls -ld $STORED/readonly" "dr-xr-xr-x"
 assert_contains "ls -ld $HOME/.config/dotted/readonly/node_modules" "dr-xr-xr-x"
 echo "old" >"$HOME/.config/dotted/rc"
-assert_succeed "mise dot status --missing"
+assert_succeed "mise dot status --missing $HOME/.config/dotted"
 chmod 755 "$STORED/readonly" "$HOME/.config/dotted/readonly/node_modules"
 
 # A directory that holds nothing excluded is captured whole.
@@ -239,3 +258,19 @@ mkdir -p "$HOME/.config/whole/node_modules"
 echo "dep" >"$HOME/.config/whole/node_modules/dep.js"
 assert_succeed "mise dot add --yes --mode symlink-each --source $DOTS/whole $HOME/.config/whole"
 assert "readlink $HOME/.config/whole/node_modules/dep.js" "$DOTS/whole/node_modules/dep.js"
+
+# Replacing a source keeps the excluded files it holds itself.
+for mode in symlink-each copy; do
+  config '[".DS_Store", "README.md"]'
+  mkdir -p "$HOME/.config/replaced-$mode" "$DOTS/replaced-$mode/docs"
+  echo "new" >"$HOME/.config/replaced-$mode/new.conf"
+  echo "old" >"$DOTS/replaced-$mode/old.conf"
+  echo "doc" >"$DOTS/replaced-$mode/README.md"
+  echo "nested" >"$DOTS/replaced-$mode/docs/README.md"
+  assert_succeed "mise dot add --yes --mode $mode --source $DOTS/replaced-$mode $HOME/.config/replaced-$mode"
+  assert "cat $DOTS/replaced-$mode/new.conf" "new"
+  assert_fail "test -e $DOTS/replaced-$mode/old.conf"
+  assert "cat $DOTS/replaced-$mode/README.md" "doc"
+  assert "cat $DOTS/replaced-$mode/docs/README.md" "nested"
+  assert "ls -A $HOME/.config/replaced-$mode" "new.conf"
+done

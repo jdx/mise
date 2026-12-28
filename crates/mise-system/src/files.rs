@@ -5732,8 +5732,10 @@ impl<'a> DirectoryCapture<'a> {
         }
     }
 
-    /// The excluded paths in the source, once it holds the directory, relative
-    /// to it. An excluded directory stands for everything beneath it.
+    /// The excluded paths the source holds, relative to it: before a capture
+    /// what replacing the source must not lose, and after one what belongs in
+    /// the live directory. An excluded directory stands for everything beneath
+    /// it.
     pub fn excluded(&self) -> Result<Vec<PathBuf>> {
         Ok(self.split(self.stored)?.0)
     }
@@ -5824,12 +5826,61 @@ impl<'a> DirectoryCapture<'a> {
     }
 
     /// Whether capturing the live target of `entry` writes the source it
-    /// deploys from.
+    /// deploys from. In a `dot_prefix` group that source may be `dot-name` for
+    /// a live `.name` (see [`Self::respelled`]).
     fn captures_source_of(&self, entry: &FileRequest) -> bool {
-        let Ok(rel) = entry.target.strip_prefix(self.live) else {
+        // a declared source may be spelled with `..`
+        let source = lexical_normalize(&entry.source);
+        let (Ok(live), Ok(stored)) = (
+            entry.target.strip_prefix(self.live),
+            source.strip_prefix(lexical_normalize(self.stored)),
+        ) else {
             return false;
         };
-        entry.source == self.stored.join(rel)
+        let same_name = |live: &std::ffi::OsStr, stored: &std::ffi::OsStr| {
+            live == stored
+                || self.request.dot_prefix
+                    && live
+                        .to_str()
+                        .and_then(|name| name.strip_prefix('.'))
+                        .zip(stored.to_str().and_then(|name| name.strip_prefix("dot-")))
+                        .is_some_and(|(live, stored)| live == stored)
+        };
+        live.components().count() == stored.components().count()
+            && live
+                .components()
+                .zip(stored.components())
+                .all(|(live, stored)| same_name(live.as_os_str(), stored.as_os_str()))
+    }
+
+    /// A capture stores names as they are in the live directory. These are the
+    /// paths in the source to rename, in order, for the entries that deploy
+    /// from another spelling of one.
+    pub fn respelled(&self) -> Vec<(PathBuf, PathBuf)> {
+        let captured = self
+            .nested
+            .iter()
+            .filter(|entry| self.captures_source_of(entry))
+            .sorted_by_key(|entry| entry.target.components().count())
+            .collect_vec();
+        captured
+            .iter()
+            .filter_map(|entry| {
+                // an entry around this one was renamed before it
+                let (live, stored) = captured
+                    .iter()
+                    .rfind(|outer| {
+                        outer.target != entry.target && entry.target.starts_with(&outer.target)
+                    })
+                    .map_or((self.live, self.stored), |outer| {
+                        (outer.target.as_path(), outer.source.as_path())
+                    });
+                let stored = lexical_normalize(stored);
+                let to = lexical_normalize(&entry.source);
+                let from = stored.join(entry.target.strip_prefix(live).ok()?);
+                (from != to).then_some((from, to))
+            })
+            .collect()
     }
 }
 
