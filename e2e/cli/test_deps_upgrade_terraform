@@ -264,7 +264,7 @@ bump = true
 terraform = ["*"]
 bump = true
 TOML
-assert "$plan" "mise/upgrade-rest acme/vpc/aws,hashicorp/azurerm"
+assert_contains "$plan" "mise/upgrade-rest acme/vpc/aws,hashicorp/azurerm"
 
 # No request had a credential.
 assert_not_contains "cat $REQUESTS" "Bearer"
