@@ -556,7 +556,7 @@ version before 1.0, counts as breaking. So does any new version of one below 0.1
 
 `mise deps upgrade nuget` updates the versions of NuGet packages in the project
 and its subdirectories. Without `--bump` a package stays within its major
-version.
+version, and before 1.0 within its minor version.
 
 ```sh
 mise deps upgrade nuget --dry-run
@@ -603,6 +603,10 @@ If an update changes what a `packages.lock.json` holds, mise runs
 files from there. This needs the .NET SDK, evaluates the project's MSBuild files,
 and downloads packages. Of the files Git ignores, the copy has only `nuget.config`. `--dry-run`
 skips this step, so it does not check the packages that others need.
+
+mise updates no NuGet packages if `NuGetLockFilePath` puts a lock file in another
+directory, or gives it a name other than `packages.lock.json` or
+`packages.<name>.lock.json`.
 
 With a release cutoff, mise also checks the packages an update brings along. It
 holds an update back if one of those is too new.

@@ -130,6 +130,13 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         );
         return Ok(Plan::default());
     }
+    if let Some(path) = project.far_locks.first() {
+        warn_once!(
+            "not updating NuGet packages: NuGetLockFilePath in {} is not a packages.lock.json next to the project",
+            path.display()
+        );
+        return Ok(Plan::default());
+    }
     let tools = Tools::load(opts.pr).await?;
     let sources = Sources::read(root, &project, &tools)?;
     let (files, pins) = (&project.files, &project.pins);

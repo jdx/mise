@@ -191,6 +191,9 @@ mv nuget.config.old nuget.config
 # Sources that MSBuild sets are not guessed at.
 echo '<Project><PropertyGroup><RestoreSources>x</RestoreSources></PropertyGroup></Project>' >Directory.Build.props
 assert_contains "$upgrade --dry-run 2>&1" "Directory.Build.props sets where they come from"
+# Nor is a lock file that mise does not see.
+echo '<Project><PropertyGroup><NuGetLockFilePath>deps.json</NuGetLockFilePath></PropertyGroup></Project>' >Directory.Build.props
+assert_contains "$upgrade --dry-run 2>&1" "NuGetLockFilePath in Directory.Build.props is not a packages.lock.json"
 
 # packages.lock.json is refreshed by a restore of a copy.
 mkdir -p ../locked/app

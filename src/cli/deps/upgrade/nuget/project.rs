@@ -56,6 +56,8 @@ pub(super) struct Project {
     pub sdks: BTreeSet<String>,
     /// The files that say where packages come from in a way mise cannot follow.
     pub sources: Vec<PathBuf>,
+    /// The files that put a lock file where mise does not look for one.
+    pub far_locks: Vec<PathBuf>,
     pub locks: Vec<PathBuf>,
 }
 
@@ -74,6 +76,20 @@ pub(super) fn is_lock(path: &Path) -> bool {
         let name = name.to_ascii_lowercase();
         name.starts_with("packages.") && name.ends_with("lock.json")
     })
+}
+
+/// Whether `value`, of NuGetLockFilePath, is a lock file next to the project with
+/// a name that says so.
+fn is_near_lock(value: &str) -> bool {
+    let here = "$(MSBuildProjectDirectory)";
+    let value = value.trim();
+    let name = match value.get(..here.len()) {
+        Some(start) if start.eq_ignore_ascii_case(here) => {
+            value[here.len()..].trim_start_matches(['/', '\\'])
+        }
+        _ => value,
+    };
+    !name.contains(['/', '\\']) && is_lock(Path::new(name))
 }
 
 fn parent(path: &Path) -> &Path {
@@ -132,6 +148,7 @@ struct Read {
     properties: Vec<(String, Value)>,
     sdks: Vec<String>,
     own_sources: bool,
+    far_lock: bool,
 }
 
 fn attribute<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<roxmltree::Attribute<'a, 'i>> {
@@ -185,6 +202,8 @@ fn read(text: &str) -> Result<Read> {
                 text: String::new(),
                 span: node.range(),
             });
+            read.far_lock |=
+                name.eq_ignore_ascii_case("NuGetLockFilePath") && !is_near_lock(&value.text);
             read.properties.push((name.to_ascii_lowercase(), value));
         } else if name == "Sdk" || name == "Import" {
             let id = attribute(node, if name == "Sdk" { "Name" } else { "Sdk" });
@@ -269,6 +288,7 @@ impl Project {
             used: BTreeMap::new(),
             sdks: BTreeSet::new(),
             sources: vec![],
+            far_locks: vec![],
             locks: vec![],
         };
         // The spelling of an id that comes first is the one for all of them.
@@ -304,6 +324,9 @@ impl Project {
             for (name, value) in read.properties {
                 let known = properties.entry(name).or_default();
                 known.push((path.clone(), value));
+            }
+            if read.far_lock {
+                project.far_locks.push(path.clone());
             }
             if read.own_sources {
                 project.sources.push(path);
@@ -368,8 +391,13 @@ impl Project {
                 dirs.insert(parent(&path).to_owned());
             }
             // What an excluded project does with its own packages is up to it.
-            if read.own_sources && !(is_project(&path) && excluded(&path)) {
-                project.sources.push(path.clone());
+            if !(is_project(&path) && excluded(&path)) {
+                if read.own_sources {
+                    project.sources.push(path.clone());
+                }
+                if read.far_lock {
+                    project.far_locks.push(path.clone());
+                }
             }
             for (name, value) in read.properties {
                 let known = properties.entry(name).or_default();
@@ -637,6 +665,24 @@ mod tests {
         std::fs::write(dir.path().join(IMPORTED[0]), text).unwrap();
         let below = Project::read(&dir.path().join("old"), &["old.csproj".into()]).unwrap();
         assert_eq!(below.sources, [dir.path().join(IMPORTED[0])]);
+    }
+
+    #[test]
+    fn a_lock_file_can_have_a_place_of_its_own() {
+        for (value, near) in [
+            ("packages.lock.json", true),
+            ("packages.$(MSBuildProjectName).lock.json", true),
+            (r"$(MSBuildProjectDirectory)\packages.lock.json", true),
+            ("$(msbuildprojectdirectory)/packages.a.lock.json", true),
+            ("deps.json", false),
+            ("locks/packages.lock.json", false),
+            ("$(LockFile)", false),
+        ] {
+            let text = format!(
+                "<Project><PropertyGroup><NuGetLockFilePath>{value}</NuGetLockFilePath></PropertyGroup></Project>"
+            );
+            assert_eq!(read(&text).unwrap().far_lock, !near, "{value}");
+        }
     }
 
     #[test]
