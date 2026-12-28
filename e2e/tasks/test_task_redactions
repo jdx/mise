@@ -101,6 +101,26 @@ run = 'echo secret: $SECRET_WITH_TOOLS'
 TOML
 assert "mise run a" "secret: [redacted]"
 
+# A `tools = true` default that leaves the value to the caller masks that value too, also when
+# the task takes it from a `mise_env` profile
+cat <<'TOML' >mise.toml
+[env]
+CALLER_SECRET = { default = "x", tools = true, redact = true }
+
+[tasks.a]
+run = 'echo secret: $CALLER_SECRET'
+
+[tasks.profile]
+mise_env = "prof"
+run = 'echo secret: $PROFILE_SECRET'
+TOML
+cat <<'TOML' >mise.prof.toml
+[env]
+PROFILE_SECRET = { default = "x", tools = true, redact = true }
+TOML
+assert "CALLER_SECRET=caller_secret mise run a" "secret: [redacted]"
+assert "PROFILE_SECRET=caller_secret mise run profile" "secret: [redacted]"
+
 # Test task-specific env._.file with redactions pattern
 echo '{ "NOTIFY_AVATAR": "task_file_secret" }' >.env.json
 cat <<'TOML' >mise.toml
