@@ -108,15 +108,18 @@ pub struct UpgradePrGroup {
     pub dir: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age
     pub minimum_release_age: Option<String>,
-    /// packages exempt from minimum_release_age: crates, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules
+    /// packages exempt from minimum_release_age: crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules
     #[serde(default)]
     pub age_exclude: Vec<String>,
     /// project-relative files or directories the docker, kubernetes, helm and terraform providers skip
     #[serde(default)]
     pub exclude_paths: Vec<String>,
-    /// GitHub Actions, Docker images, Helm charts, git submodules, Nix flake inputs, and Terraform providers and modules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, chart, submodule, input, provider or module); the ones this group's globs match do not go to a later group, and an excluded action is left alone by every group in the same directory
+    /// packages this group leaves as they are: globs of cargo, npm, go, bundler and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it
     #[serde(default)]
     pub exclude_packages: Vec<String>,
+    /// the versions this group may take of cargo or npm packages, by a glob of package names: a range as Cargo or npm writes one, such as typescript = "<7". Newer releases within the range still arrive. Only for groups that take no other provider
+    #[serde(default)]
+    pub allowed_versions: IndexMap<String, String>,
     /// globs of the source repository URLs this group's packages come from, such as "https://github.com/jdx/*"; a package must match one as well as its provider's globs. Only cargo packages have one, read from each crate's `repository` with `cargo metadata`
     #[serde(default)]
     pub source_urls: Vec<String>,
@@ -240,6 +243,20 @@ mod tests {
             config(&format!("automerge_breaking = true\n{groups}")),
             [false; 4]
         );
+    }
+
+    #[test]
+    fn allowed_versions_are_ranges_by_package() {
+        let group: UpgradePrGroup = toml::from_str(
+            r#"
+            npm = ["*"]
+            allowed_versions = { typescript = "<7", "@types/*" = "<25" }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(group.allowed_versions["typescript"], "<7");
+        assert_eq!(group.allowed_versions["@types/*"], "<25");
+        assert!(!group.providers.contains_key("allowed_versions"));
     }
 
     #[test]

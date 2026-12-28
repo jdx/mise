@@ -16,10 +16,11 @@ use crate::backend::{crates_io_versions, npm_package_versions};
 use crate::task::workspace::{WorkspaceProvider, cargo::CargoWorkspaceProvider};
 
 #[derive(Debug)]
-struct Requirement {
-    name: String,
-    current: String,
-    span: Range<usize>,
+pub(super) struct Requirement {
+    pub name: String,
+    pub current: String,
+    /// Where the manifest has it, quotes included.
+    pub span: Range<usize>,
 }
 
 fn workspace_aliases(text: &str) -> Result<BTreeMap<String, String>> {
@@ -308,12 +309,12 @@ fn bump_manifests(root: &Path, cargo: bool) -> Result<BTreeSet<PathBuf>> {
 
 /// The requirements a bump could raise, read from the manifests without
 /// looking anything up.
-struct Requirements {
+pub(super) struct Requirements {
     /// Each manifest's path, text and requirements.
-    inputs: Vec<(PathBuf, String, Vec<Requirement>)>,
+    pub inputs: Vec<(PathBuf, String, Vec<Requirement>)>,
     names: BTreeSet<String>,
     root: PathBuf,
-    registry_root: PathBuf,
+    pub registry_root: PathBuf,
 }
 
 impl ProjectLock {
@@ -325,7 +326,12 @@ impl ProjectLock {
     /// Every package the manifests require from a registry, whatever its
     /// range: the ones a lockfile refresh can move.
     pub(in crate::cli) fn dependency_names(&self) -> Result<BTreeSet<String>> {
-        Ok(self.requirements_matching(&[], false)?.names)
+        Ok(self.dependencies()?.names)
+    }
+
+    /// What the manifests require from a registry, whatever its range.
+    pub(super) fn dependencies(&self) -> Result<Requirements> {
+        self.requirements_matching(&[], false)
     }
 
     fn requirements(&self, selected: &[String]) -> Result<Requirements> {
@@ -392,6 +398,37 @@ impl ProjectLock {
         })
     }
 
+    /// The releases of `name` old enough to take.
+    pub(super) async fn eligible_versions(
+        &self,
+        name: &str,
+        env: &BTreeMap<String, String>,
+        removed: &BTreeSet<String>,
+        registry_root: &Path,
+    ) -> Result<Vec<String>> {
+        let versions = if self.provider == "cargo" {
+            crates_io_versions(name).await
+        } else {
+            npm_package_versions(env, removed, registry_root, name).await
+        }
+        .wrap_err_with(|| format!("looking up {name}"))?;
+        Ok(versions
+            .into_iter()
+            .filter(|v| {
+                self.cutoff.is_none_or(|cutoff| {
+                    cutoff >= jiff::Timestamp::now()
+                        || self.age_exclude.contains(name)
+                        || self.is_fix(name, &v.version)
+                        || v.created_at
+                            .as_ref()
+                            .and_then(|d| d.parse::<jiff::Timestamp>().ok())
+                            .is_some_and(|d| d <= cutoff)
+                })
+            })
+            .map(|v| v.version)
+            .collect())
+    }
+
     pub(super) async fn plan(
         &self,
         selected: &[String],
@@ -401,33 +438,19 @@ impl ProjectLock {
         let cargo = self.provider == "cargo";
         let Requirements {
             inputs,
-            names,
+            mut names,
             root,
             registry_root,
         } = self.requirements(selected)?;
+        names.retain(|name| !self.limits.excludes(name));
         let (root, registry_root) = (root.as_path(), registry_root.as_path());
         let targets: BTreeMap<_, _> = stream::iter(names)
             .map(|name| async move {
-                let versions = if cargo {
-                    crates_io_versions(&name).await
-                } else {
-                    npm_package_versions(env, removed, registry_root, &name).await
-                }
-                .wrap_err_with(|| format!("looking up {name}"))?;
-                let eligible = versions
+                let eligible = self
+                    .eligible_versions(&name, env, removed, registry_root)
+                    .await?
                     .into_iter()
-                    .filter(|v| {
-                        self.cutoff.is_none_or(|cutoff| {
-                            cutoff >= jiff::Timestamp::now()
-                                || self.age_exclude.contains(&name)
-                                || self.is_fix(&name, &v.version)
-                                || v.created_at
-                                    .as_ref()
-                                    .and_then(|d| d.parse::<jiff::Timestamp>().ok())
-                                    .is_some_and(|d| d <= cutoff)
-                        })
-                    })
-                    .map(|v| v.version);
+                    .filter(|version| self.limits.allows(&name, version));
                 let target = newest(eligible);
                 Ok::<_, eyre::Report>((name, target))
             })
@@ -439,7 +462,7 @@ impl ProjectLock {
             let mut result = text.clone();
             deps.sort_by_key(|dep| std::cmp::Reverse(dep.span.start));
             for dep in deps {
-                if let Some(target) = &targets[&dep.name]
+                if let Some(Some(target)) = targets.get(&dep.name)
                     && let Some((to, breaking)) = bump(&dep.current, target, cargo)
                 {
                     let quote = &text[dep.span.start..dep.span.start + 1];
@@ -513,6 +536,22 @@ pub(super) fn commit(files: &BTreeMap<PathBuf, (String, String)>) -> Result<()> 
     Ok(())
 }
 
+/// Runs `f` while `files` read as they do after their edits, and puts them
+/// back.
+pub(super) fn with_edits(
+    files: &BTreeMap<PathBuf, (String, String)>,
+    f: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let edited = Edits::apply(files)?;
+    let result = f();
+    drop(edited);
+    result?;
+    for (path, (old, _)) in files {
+        check_unchanged(path, old)?;
+    }
+    Ok(())
+}
+
 impl Drop for Edits<'_> {
     fn drop(&mut self) {
         for (path, old, new) in self.0.drain(..).rev() {
@@ -553,7 +592,7 @@ impl Plan {
         pr: Option<(&Path, &BTreeSet<PathBuf>)>,
     ) -> Result<Option<(PathBuf, String)>> {
         lock.check_files()?;
-        let isolated = lock.provider == "cargo" && lock.cutoff.is_some();
+        let isolated = lock.verifies_cargo();
         let original = if isolated {
             None
         } else {
