@@ -67,10 +67,12 @@ hint: Run `mise lock` to add it
 
 `mise exec` and `mise env` check every tool of the current config, and
 `mise run` checks the tools of the tasks you name and of their dependencies
-before the first one starts. A task that another one starts from its `run` list
-is checked when its turn comes. `mise exec TOOL` checks only the tools you name, and a shim only the tool it runs; they warn
-about the others. A tool that [`os`](/dev-tools/tool-options.html#os-specific-tools) excludes on
-this machine or that [`locked_scopes`](#locking-selected-scopes) exempts needs
+before the first one starts. With `--on`, each task is checked when its turn
+comes, and so is a task that another one starts from its `run` list.
+`mise exec TOOL` checks only the tools you name, and a shim only the tool it
+runs; they warn about the others. A tool that
+[`os`](/dev-tools/tool-options.html#os-specific-tools) excludes on this machine
+or that [`locked_scopes`](#locking-selected-scopes) exempts needs
 no entry. `mise activate` only warns, so your shell keeps working.
 
 ### Locking selected scopes
