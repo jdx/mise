@@ -1443,7 +1443,10 @@ fn lingers_in(dir: &Path, name: &str) -> bool {
 /// ask. Without an answer, as where systemd does not run, it is not known to
 /// have stopped.
 fn user_manager_stopped(uid: u32) -> bool {
-    Command::new("systemctl")
+    let Some(systemctl) = account_program("systemctl") else {
+        return false;
+    };
+    Command::new(systemctl)
         .args(["is-active", &format!("user@{uid}.service")])
         .output()
         .is_ok_and(|output| matches!(output.stdout.trim_ascii(), b"inactive" | b"failed"))
@@ -1710,15 +1713,20 @@ impl HeldLinger {
         self.users.is_empty()
     }
 
-    /// Turn lingering off for the held users, except those removed since.
+    /// Turn lingering off for the held users, except those removed since. They
+    /// stay held until that is done, so that an error still names those left.
     pub fn turn_off(mut self, yes: bool) -> Result<()> {
         let mut actions = vec![];
-        for LingerOff { name, uid } in std::mem::take(&mut self.users) {
-            if mise_util::unix_accounts::user_by_name(&name)?.is_some() {
-                actions.push(AccountAction::DisableLinger { name, uid });
+        for LingerOff { name, uid } in &self.users {
+            if mise_util::unix_accounts::user_by_name(name)?.is_some() {
+                actions.push(AccountAction::DisableLinger {
+                    name: name.clone(),
+                    uid: *uid,
+                });
             }
         }
         if actions.is_empty() {
+            self.users.clear();
             return Ok(());
         }
         if mise_ui::prompt::should_ask(yes)
@@ -1729,14 +1737,23 @@ impl HeldLinger {
             .is_yes()
         {
             info!("accounts: lingering left on");
+            self.users.clear();
             return Ok(());
         }
-        run_privileged(actions)
+        run_privileged(actions)?;
+        self.users.clear();
+        Ok(())
     }
 
-    fn still_on(&self) -> Option<String> {
-        (!self.is_empty()).then(|| {
-            let names: Vec<_> = self.users.iter().map(|user| user.name.as_str()).collect();
+    /// What to say about the held users that `linger_dir` still lists.
+    fn still_on(&self, linger_dir: &Path) -> Option<String> {
+        let names: Vec<_> = self
+            .users
+            .iter()
+            .map(|user| user.name.as_str())
+            .filter(|name| lingers_in(linger_dir, name))
+            .collect();
+        (!names.is_empty()).then(|| {
             format!(
                 "accounts: lingering is still on for {}; a `mise bootstrap` that completes turns it off",
                 names.join(", ")
@@ -1748,7 +1765,7 @@ impl HeldLinger {
 /// The run ended early, so say what it left undone.
 impl Drop for HeldLinger {
     fn drop(&mut self) {
-        if let Some(message) = self.still_on() {
+        if let Some(message) = self.still_on(Path::new(LINGER_DIR)) {
             warn!("{message}");
         }
     }
@@ -2799,11 +2816,16 @@ fn parse_dscl_search(output: &str) -> Vec<String> {
         .collect()
 }
 
-fn run_account_command(program: &str, args: &[String]) -> Result<()> {
-    let path = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+/// Where the system keeps `program`, whatever `PATH` says.
+fn account_program(program: &str) -> Option<PathBuf> {
+    ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
         .iter()
         .map(|dir| PathBuf::from(dir).join(program))
         .find(|path| path.is_file())
+}
+
+fn run_account_command(program: &str, args: &[String]) -> Result<()> {
+    let path = account_program(program)
         .ok_or_else(|| eyre!("required account command '{program}' was not found"))?;
     info!("$ {} {}", path.display(), args.join(" "));
     let status = Command::new(&path).args(args).status()?;
@@ -3136,8 +3158,14 @@ mod tests {
         };
         let held = requests.hold_linger_off();
         // A run that ends early names the user it did not get to.
-        assert!(held.still_on().unwrap().contains("still on for off;"));
-        assert!(HeldLinger::default().still_on().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(held.still_on(dir.path()).is_none());
+        std::fs::write(dir.path().join("off"), "").unwrap();
+        assert!(
+            held.still_on(dir.path())
+                .unwrap()
+                .contains("still on for off;")
+        );
         assert_eq!(
             held.users,
             [LingerOff {
