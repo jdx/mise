@@ -208,6 +208,8 @@ needs trust when the version of such a tool is:
   (`v1.0.0-3-g5a457dc`), which Git can read as that commit
 - a ref outside `refs/heads/` and `refs/tags/`, such as `refs/pull/1/head`,
   `pull/1/head` or `merge-requests/1/head`
+- a ref with a `.` or `..` path segment, such as `refs/heads/../pull/1/head`,
+  which a URL parser reads as `refs/pull/1/head`
 - anything with a character other than letters, digits, `.`, `_`, `-`, `+`, `/`
   and `@`, which can be a Git revision expression (`5a457dc^0`) or a selector
   the package manager reads (`commit=5a457dc`). `semver:` ranges and
