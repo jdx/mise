@@ -178,20 +178,27 @@ for hash_contents in 0 1; do
   assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
 
   # `only_changed` lists the old files of a project that joins together with an edit.
-  sleep 1
+  sleep 0.1
   echo "$hash_contents edit" >packages/lib/src/index.js
   echo "$with_config" >packages/app/package.json
   assert_contains "mise run //packages/app:unmatched" "../config/src/index.js"
 
-  # So does a run after one that was interrupted between writing the baseline and the record
-  # of the projects it covers: the record left behind belongs to another baseline.
-  for record in "$MISE_STATE_DIR"/task-sources/*.upstream; do
-    { echo other && tail -n +2 "$record"; } >other-record && mv other-record "$record"
-  done
-  sleep 1
+  # It lists them too when the last run, without that project, selected the same files as the
+  # run before it: the project's file is older than that run, which did not have it.
+  rm -r packages/config/src
+  assert_contains "mise run //packages/app:unmatched" "files:"
+  echo "$without_config" >packages/app/package.json
+  mkdir packages/config/src
+  echo two >packages/config/src/index.js
+  sleep 0.1
+  assert_contains "mise run --force //packages/app:unmatched" "files:"
+  sleep 0.1
+  echo "$with_config" >packages/app/package.json
   echo "$hash_contents again" >packages/lib/src/index.js
   assert_contains "mise run //packages/app:unmatched" "../config/src/index.js"
-  sleep 1
+
+  # With the same projects as the last run, it lists only what changed.
+  sleep 0.1
   echo "$hash_contents last" >packages/lib/src/index.js
   assert_not_contains "mise run //packages/app:unmatched" "../config/src/index.js"
   rm -r packages/config/src

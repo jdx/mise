@@ -551,12 +551,11 @@ pub(crate) async fn save_checksum(
         if let Some(dir) = path.parent() {
             file::create_dir_all(dir)?;
         }
-        file::write(&path, &hash)?;
+        file::write(&path, baseline_contents(task, &hash))?;
         if task.tracks_upstream_sources() {
-            let content_hash = Settings::get().task.source_freshness_hash_contents;
-            save_upstream_record(task, &root, content_hash, &hash)?;
             // The other freshness mode's baseline can be from other upstream projects. If they
             // came back it would match, although the outputs are from this run.
+            let content_hash = Settings::get().task.source_freshness_hash_contents;
             remove_baseline(task, &root, !content_hash)?;
         }
     }
@@ -631,30 +630,16 @@ fn task_state_key(task: &Task, root: &Path) -> String {
     format!("{:x}", hasher.finish())
 }
 
-/// Which upstream projects a baseline covers: its source hash and the expanded `sources` of a
-/// task with `^glob` entries. The hash ties the record to that baseline, so one left by an
-/// interrupted run, or by another run that finished at the same time, does not vouch for it.
-fn upstream_record(task: &Task, source_hash: &str) -> String {
-    format!("{source_hash}\n{}", task.sources.join("\n"))
-}
-
-/// Where [`upstream_record`] is stored, next to the baseline.
-fn upstream_record_path(task: &Task, root: &Path, content_hash: bool) -> PathBuf {
-    sources_hash_path(task, root, content_hash).with_extension("upstream")
-}
-
-/// Records which upstream projects the baseline just written covers. It does not decide
-/// freshness, only whether [`source_baseline_path`] can offer that baseline.
-fn save_upstream_record(
-    task: &Task,
-    root: &Path,
-    content_hash: bool,
-    source_hash: &str,
-) -> Result<()> {
-    file::write(
-        upstream_record_path(task, root, content_hash),
-        upstream_record(task, source_hash),
-    )
+/// What a baseline file holds: the source hash and, for a task with `^glob` entries, the
+/// expanded `sources` it was taken with. Both are in one file, so that no interrupted or
+/// overlapping run can pair the hash and modification time of one run with the upstream
+/// projects of another.
+fn baseline_contents(task: &Task, source_hash: &str) -> String {
+    if task.tracks_upstream_sources() {
+        format!("{source_hash}\n{}", task.sources.join("\n"))
+    } else {
+        source_hash.to_string()
+    }
 }
 
 /// Advances the baseline of a task whose check found nothing to do. Returns whether the task
@@ -671,13 +656,16 @@ fn refresh_baseline(
         file::write(&path, source_hash)?;
         return Ok(true);
     }
-    if source_existing_hash(task, root, content_hash).as_deref() != Some(source_hash) {
+    let baseline = file::read_to_string(&path)?;
+    if hash_in_baseline(&baseline) != source_hash {
         debug!("another run replaced {}", path.display());
         return Ok(false);
     }
-    // The hash is already there. Writing it again could undo that of a run finishing now.
-    file::touch_file(&path)?;
-    save_upstream_record(task, root, content_hash, source_hash)?;
+    // Never written here, which could undo the baseline of a run finishing now. One taken with
+    // other upstream projects stays as it is, since its time tells what changed for those.
+    if baseline == baseline_contents(task, source_hash) {
+        file::touch_file(&path)?;
+    }
     Ok(true)
 }
 
@@ -717,21 +705,28 @@ pub(crate) async fn source_baseline_path(
 ) -> Result<Option<PathBuf>> {
     let root = task_cwd(task, config).await?;
     let content_hash = Settings::get().task.source_freshness_hash_contents;
+    let path = sources_hash_path(task, &root, content_hash);
     if task.tracks_upstream_sources() {
-        let baseline = source_existing_hash(task, &root, content_hash);
-        let record = file::read_to_string(upstream_record_path(task, &root, content_hash)).ok();
-        if record.is_none() || record != baseline.map(|hash| upstream_record(task, &hash)) {
+        let covers_these_projects = file::read_to_string(&path)
+            .is_ok_and(|baseline| baseline == baseline_contents(task, hash_in_baseline(&baseline)));
+        if !covers_these_projects {
             return Ok(None);
         }
     }
-    Ok(Some(sources_hash_path(task, &root, content_hash)))
+    Ok(Some(path))
+}
+
+/// The source hash in the contents of a baseline file. See [`baseline_contents`].
+fn hash_in_baseline(baseline: &str) -> &str {
+    baseline.split('\n').next().unwrap_or_default()
 }
 
 /// Get the existing source hash for a task, if it exists
 fn source_existing_hash(task: &Task, root: &Path, content_hash: bool) -> Option<String> {
     let path = sources_hash_path(task, root, content_hash);
     if path.exists() {
-        Some(file::read_to_string(&path).unwrap_or_default())
+        let baseline = file::read_to_string(&path).unwrap_or_default();
+        Some(hash_in_baseline(&baseline).to_string())
     } else {
         None
     }
