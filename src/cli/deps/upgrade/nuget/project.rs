@@ -500,7 +500,10 @@ impl Project {
             imports.extend(above.find(|path| path.is_file()));
             let near = dirs.iter().flat_map(|dir| dir.ancestors());
             let near: BTreeSet<_> = near.map(|dir| dir.join(name)).collect();
-            let missed = |path: &PathBuf| !paths.contains(path) && root.join(path).is_file();
+            // Some file systems find it in any case.
+            let is_same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+            let seen = |path: &PathBuf| paths.iter().any(|known| is_same(known, path));
+            let missed = |path: &PathBuf| !seen(path) && root.join(path).is_file();
             project.ignored.extend(near.into_iter().filter(missed));
         }
         for path in imports.iter().chain(&project.ignored) {
