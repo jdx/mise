@@ -189,7 +189,7 @@ new=(5.2.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.2.0 darwin_arm6
 lock registry.terraform.io "${new[@]}" >../expected
 assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
 assert_succeed "diff $HOME/deploy/main.tf deploy/main.tf"
-assert_contains "mise deps upgrade terraform --minimum-release-age 7d 2>&1" "keeping 5.2.0 pending an eligible release"
+assert_contains "mise deps upgrade terraform --minimum-release-age 7d 2>&1" "keeping 5.2.0: no eligible release found"
 assert "mise deps upgrade terraform --minimum-release-age 7d --age-exclude hashicorp/azurerm --dry-run" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.2.0 -> 5.3.0"
 
 # --bump raises every constraint in the way, and nothing else in the files.
