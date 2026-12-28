@@ -226,45 +226,38 @@ pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String
 
 /// The actions that the jobs and steps of a workflow or composite action use, such
 /// as `- {uses: a/b@v1}`, each with its version. For a commit, that is in the comment
-/// next to it. A script can have such a line too, so the comments count only when the
-/// text has the commit no more often than the YAML uses it.
+/// next to it, which the YAML does not have. A script can have such a line too, so
+/// each one gets a mark in place of its commit, and the YAML tells which are uses.
 fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
-    let file = yaml::from_str::<Option<yaml::Value>>(text)?.unwrap_or(yaml::Value::Null);
+    const MARK: &str = "mise-line-";
+    let mut versions = vec![];
+    let lines = text.lines().map(|line| {
+        let uses = USE.captures(line);
+        let Some((at, version)) = uses.and_then(|uses| Some((uses.get(3)?, version(&uses)?)))
+        else {
+            return line.to_string();
+        };
+        versions.push(version);
+        let index = versions.len() - 1;
+        format!("{}{MARK}{index}{}", &line[..at.start()], &line[at.end()..])
+    });
+    let marked = lines.collect_vec().join("\n");
+    let file = yaml::from_str::<Option<yaml::Value>>(&marked)?.unwrap_or(yaml::Value::Null);
     let jobs = file.get("jobs").and_then(|jobs| jobs.as_mapping());
     let jobs = jobs.into_iter().flatten().map(|(_, job)| job).collect_vec();
     let steps = jobs.iter().copied().chain(file.get("runs"));
     let steps = steps.filter_map(|job| job.get("steps")?.as_sequence());
     let users = jobs.iter().copied().chain(steps.flatten());
-    let found = users
+    let used = users
         .filter_map(|user| user.get("uses")?.as_str())
         .filter(|action| !action.starts_with("./") && !action.starts_with("docker://"))
-        .counts();
-    let lines = text
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'));
-    let lines = lines.collect_vec();
-    let mut used = BTreeSet::new();
-    for (action, count) in found {
-        let Some((name, at)) = action.split_once('@') else {
-            continue;
-        };
-        let mut versions = vec![];
-        let mentions = lines.iter().map(|line| line.matches(action).count());
-        if is_commit(at) && mentions.sum::<usize>() == count {
-            let uses = lines.iter().filter_map(|line| USE.captures(line));
-            let uses = uses.filter(|uses| uses[2] == *name && uses[3] == *at);
-            versions.extend(uses.filter_map(|uses| version(&uses)));
-        }
-        if versions.len() < count {
-            versions.push(at);
-        }
-        used.extend(
-            versions
-                .into_iter()
-                .map(|v| (name.to_string(), v.to_string())),
-        );
-    }
-    Ok(used)
+        .filter_map(|action| action.split_once('@'));
+    let used = used.map(|(name, at)| {
+        let index = at.strip_prefix(MARK).and_then(|index| index.parse().ok());
+        let version = index.and_then(|index: usize| versions.get(index).copied());
+        (name.to_string(), version.unwrap_or(at).to_string())
+    });
+    Ok(used.collect())
 }
 
 /// Whether a workflow or composite action at `root` uses an action of another
