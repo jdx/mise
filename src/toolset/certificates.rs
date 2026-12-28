@@ -57,7 +57,9 @@ struct Inherited<'a> {
     caller_has: &'a dyn Fn(&str) -> bool,
     /// This process got [SYSTEM] from another mise, or from jdix.
     supplied: bool,
-    /// jdix set it, whose programs the child can run too.
+    /// The caller has it from jdix.
+    jdix: bool,
+    /// So the child can run programs of jdix too, which need it.
     keep: bool,
 }
 
@@ -88,6 +90,7 @@ impl Fallback {
                         || env::var_os(name).is_some_and(|value| value.to_str().is_none())
                 },
                 supplied: env::var_os(NIX_SSL_CERT_FILE).is_some_and(|value| value == SYSTEM),
+                jdix: ours(NIX_SSL_CERT_FILE),
                 keep: ours(NIX_SSL_CERT_FILE) && only_system_file(),
             },
         );
@@ -99,8 +102,11 @@ impl Fallback {
         removed: &mut BTreeSet<String>,
         inherited: Inherited<'_>,
     ) {
-        // From jdix by way of the pristine environment.
-        if env.get(NIX_SSL_CERT_FILE).is_some_and(|v| v == SYSTEM) {
+        // From jdix by way of the pristine environment, or copied by a sandbox although it was
+        // removed. Otherwise `[env]` or a flake chose this file.
+        let not_chosen =
+            inherited.jdix || (inherited.supplied && removed.contains(NIX_SSL_CERT_FILE));
+        if not_chosen && env.get(NIX_SSL_CERT_FILE).is_some_and(|v| v == SYSTEM) {
             env.remove(NIX_SSL_CERT_FILE);
         }
         let applies = !self.denied && (self.applies || inherited.keep);
@@ -145,7 +151,9 @@ impl Fallback {
         if !cfg!(target_os = "macos") {
             return;
         }
-        let mut env: EnvMap = env::vars_safe().collect();
+        let mut env: EnvMap = env::vars_safe()
+            .filter(|(key, _)| !inherited_from_mise(key))
+            .collect();
         let mut removed = BTreeSet::new();
         let mut fallback = Self::new(true);
         fallback.decide(&mut env, &mut removed);
@@ -161,7 +169,8 @@ impl Fallback {
 /// Whether `key` is the variable and this process got it from another mise: only
 /// what mise set is in the process environment and not in the pristine one.
 pub(crate) fn inherited_from_mise(key: &str) -> bool {
-    key == NIX_SSL_CERT_FILE
+    cfg!(target_os = "macos")
+        && key == NIX_SSL_CERT_FILE
         && !env::PRISTINE_ENV.contains_key(key)
         && env::var_os(key).is_some_and(|value| value == SYSTEM)
 }
@@ -215,6 +224,7 @@ mod tests {
                 Inherited {
                     caller_has: &|name| self.caller.contains(&name),
                     supplied: self.activated,
+                    jdix: self.jdix,
                     keep: self.jdix,
                 },
             );
@@ -293,12 +303,32 @@ mod tests {
     }
 
     #[test]
+    fn the_same_file_from_the_project_is_a_choice() {
+        // With and without programs from nixpkgs, in a plain and in an activated shell.
+        for (applies, activated) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mac = Mac { activated, ..PLAIN };
+            let (mut env, mut removed) = (map(&[OURS, OWN]), names(&[]));
+            let mut fallback = Fallback {
+                applies,
+                ..Default::default()
+            };
+            mac.decide(&mut fallback, &mut env, &mut removed);
+            assert_eq!((env, removed), (map(&[OURS, OWN]), names(&[])));
+            // Also when `SSL_CERT_FILE` comes later, from a secret.
+            let secret = |env: &mut EnvMap, _: &mut BTreeSet<String>| env.extend(map(&[OWN]));
+            let (env, removed) = again(&mac, &[OURS], false, secret);
+            assert_eq!((env, removed), (map(&[OURS, OWN]), names(&[])));
+        }
+    }
+
+    #[test]
     fn what_jdix_set_is_no_choice() {
         let child = |env: &[(&str, &str)]| {
             let (mut env, mut removed) = (map(env), names(&[]));
             let inherited = Inherited {
                 caller_has: &|_| false,
                 supplied: true,
+                jdix: true,
                 keep: true,
             };
             // No tool of mise is from nixpkgs.
