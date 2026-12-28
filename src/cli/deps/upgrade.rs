@@ -7,6 +7,8 @@ mod composer;
 mod custom;
 mod flakes;
 mod go;
+mod go_imports;
+mod go_majors;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod helm;
@@ -104,7 +106,8 @@ pub(super) struct DepsUpgrade {
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
     /// already accept the new release. Skips path, git and, except for
-    /// Terraform, complex ranges.
+    /// Terraform, complex ranges. Moves Go modules to new major versions,
+    /// which have paths of their own, and changes the imports to match.
     #[usage(long)]
     bump: bool,
 
@@ -379,11 +382,14 @@ impl DepsUpgrade {
             return Ok(self.pr.then(Upgrades::default));
         }
         if self.bump {
-            if !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
-                bail!("--bump requires the cargo or npm provider")
+            if !matches!(self.provider.as_deref(), Some("cargo" | "npm" | "go")) {
+                bail!("--bump requires the cargo, npm or go provider")
             }
             let lock = &mut locks[0];
-            lock.refresh_for_bump();
+            let go = lock.provider == "go";
+            if !go {
+                lock.refresh_for_bump();
+            }
             // The preview must target a lockfile that the same manager
             // can actually refresh. Check before any registry lookup.
             let config = Config::get().await?;
@@ -398,24 +404,31 @@ impl DepsUpgrade {
                 }
             }
             lock.workspace_command(&env, &remove)?;
-            let plan = lock.plan(&self.package, &env, &remove).await?;
+            let (changes, planned) = if go {
+                let plan = lock.plan_majors(&self.package, &env, &remove)?;
+                (plan.changes(), Planned::majors(lock.clone(), plan))
+            } else {
+                let mut plan = lock.plan(&self.package, &env, &remove).await?;
+                let planned = plan.planned_changes();
+                let changes = std::mem::take(&mut plan.changes);
+                (changes, Planned::bump(lock.clone(), plan, planned))
+            };
             if self.json {
-                miseprintln!("{}", serde_json::to_string(&plan.changes)?);
+                miseprintln!("{}", serde_json::to_string(&changes)?);
                 return Ok(None);
             }
-            for change in &plan.changes {
+            for change in &changes {
                 miseprintln!("{change}");
             }
             if self.dry_run {
                 return Ok(None);
             }
-            if plan.changes.is_empty() {
+            if changes.is_empty() {
                 // A pull request run still looks for its stale pull request.
                 return Ok(self.pr.then(Upgrades::default));
             }
-            let lock = upgrades.locks.remove(0);
             return Ok(Some(Upgrades {
-                planned: vec![Planned::bump(lock, plan)],
+                planned: vec![planned],
                 ..Default::default()
             }));
         }
@@ -444,6 +457,11 @@ pub(in crate::cli) struct ProjectLock {
     limits: std::sync::Arc<Limits>,
     /// The Go modules to update, or none for all of them.
     selected: Vec<String>,
+    /// Whether Go modules stay within their major version, also those that have
+    /// the next one at the same path.
+    within_major: bool,
+    /// The major versions Go modules move to, in place of the usual update.
+    majors: Option<std::sync::Arc<go_majors::MajorPlan>>,
     command: DepsCommand,
 }
 
@@ -1009,6 +1027,8 @@ pub(in crate::cli) struct Planned {
 enum PlannedEdit {
     /// New manifest requirements, then a lockfile refresh to match them.
     Bump(Box<(ProjectLock, bump::Plan)>),
+    /// New major versions of Go modules, in go.mod and the project's imports.
+    Majors(Box<ProjectLock>),
     /// Whole files, keyed by absolute path, as (before, after). Unchanged
     /// entries are inputs that must still read as they did when planned. With
     /// them, the commits to record for submodules.
@@ -1016,10 +1036,20 @@ enum PlannedEdit {
 }
 
 impl Planned {
-    fn bump(lock: ProjectLock, plan: bump::Plan) -> Self {
+    fn bump(lock: ProjectLock, plan: bump::Plan, changes: Vec<PlannedChange>) -> Self {
         Self {
-            changes: plan.planned_changes(),
+            changes,
             edit: PlannedEdit::Bump(Box::new((lock, plan))),
+            links: BTreeMap::new(),
+        }
+    }
+
+    fn majors(mut lock: ProjectLock, plan: go_majors::MajorPlan) -> Self {
+        let changes = plan.planned_changes();
+        lock.majors = Some(std::sync::Arc::new(plan));
+        Self {
+            changes,
+            edit: PlannedEdit::Majors(Box::new(lock)),
             links: BTreeMap::new(),
         }
     }
@@ -1040,7 +1070,7 @@ impl Planned {
     /// of the repository.
     pub(in crate::cli) fn gitlinks(&self) -> Option<&submodules::Gitlinks> {
         match &self.edit {
-            PlannedEdit::Bump(_) => None,
+            PlannedEdit::Bump(_) | PlannedEdit::Majors(_) => None,
             PlannedEdit::Files(_, gitlinks) => Some(gitlinks),
         }
     }
@@ -1048,11 +1078,13 @@ impl Planned {
     /// The absolute paths of the files this update rewrites.
     pub(in crate::cli) fn edited(&self) -> Vec<&PathBuf> {
         let files = match &self.edit {
-            PlannedEdit::Bump(bump) => bump.1.files(),
-            PlannedEdit::Files(files, _) => files,
+            PlannedEdit::Bump(bump) => Some(bump.1.files()),
+            PlannedEdit::Majors(lock) => lock.majors.as_ref().map(|plan| &plan.sources),
+            PlannedEdit::Files(files, _) => Some(files),
         };
         files
-            .iter()
+            .into_iter()
+            .flatten()
             .filter(|(_, (before, after))| before != after)
             .map(|(path, _)| path)
             .collect()
@@ -1061,7 +1093,7 @@ impl Planned {
     /// The absolute paths of the files the update reads but leaves as they are.
     pub(in crate::cli) fn inputs(&self) -> Vec<&PathBuf> {
         match &self.edit {
-            PlannedEdit::Bump(_) => vec![],
+            PlannedEdit::Bump(_) | PlannedEdit::Majors(_) => vec![],
             PlannedEdit::Files(files, _) => files
                 .iter()
                 .filter(|(_, (before, after))| before == after)
@@ -1074,6 +1106,7 @@ impl Planned {
     pub(in crate::cli) fn lock(&self) -> Option<&ProjectLock> {
         match &self.edit {
             PlannedEdit::Bump(bump) => Some(&bump.0),
+            PlannedEdit::Majors(lock) => Some(lock),
             PlannedEdit::Files(..) => None,
         }
     }
@@ -1084,6 +1117,7 @@ impl Planned {
     ) -> Result<Option<(PathBuf, String)>> {
         match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.apply(&bump.0, pr).await,
+            PlannedEdit::Majors(lock) => run_updates(std::slice::from_ref(&**lock), &[], pr).await,
             PlannedEdit::Files(files, gitlinks) => {
                 bump::check_links(&self.links)?;
                 bump::commit(files)?;
@@ -1236,6 +1270,8 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             fixes: Default::default(),
             limits: Default::default(),
             selected: vec![],
+            within_major: false,
+            majors: None,
             cutoff,
             provider,
             manifest,
