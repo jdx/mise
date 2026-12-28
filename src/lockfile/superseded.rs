@@ -29,6 +29,14 @@ struct Overtaken {
 
 static OVERTAKEN: Mutex<Vec<Overtaken>> = Mutex::new(Vec::new());
 
+/// Starts over after this run put the config files back as they were, as `mise upgrade --pr` does
+/// between two groups. Otherwise what the first one wrote would look like another command's
+/// change to the next.
+pub fn forget_config_changes() {
+    OVERTAKEN.lock().unwrap().clear();
+    config_file::forget_saved_texts();
+}
+
 /// Loads the config again after `installed` were installed as `config` asks. An install can take
 /// long, so this also notes which of them the file no longer asks for in the same way: compared
 /// with the config loaded here, nothing would have changed.

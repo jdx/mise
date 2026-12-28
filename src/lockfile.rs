@@ -12,8 +12,8 @@ use extra_bindings::{ExtraBinding, preserve_extra_bindings, task_tool_bindings};
 pub use graph::sidecar_root;
 pub use graph::symlink_below;
 pub(crate) use graph::{GraphRef, NativeGraph};
-pub use superseded::reload_config_after_install;
 use superseded::superseded_tools;
+pub use superseded::{forget_config_changes, reload_config_after_install};
 
 use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;
