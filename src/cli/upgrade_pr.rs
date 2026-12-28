@@ -1514,6 +1514,19 @@ where
         turned_down.set(Some(pull.number));
         return Ok(None);
     }
+    // An open pull request still gets the update: it may have replaced one that
+    // moved versions, and would be left with that.
+    if opts.rebase.is_none()
+        && open.is_none()
+        && tools.is_empty()
+        && moves_no_versions(git, &start.head.commit, &files, &start.project.locks)
+    {
+        info!(
+            "the update moved no versions in {}, only how it lists them, so there is no pull request to open",
+            files.iter().map(display_path).join(", ")
+        );
+        return Ok(None);
+    }
     let body = pr_body(
         &tools,
         &located,
@@ -2565,6 +2578,22 @@ fn lockfile_changes(
             })
         })
         .collect()
+}
+
+/// Whether all that changed since `base` is lockfiles that hold the same
+/// versions as before, as when Cargo adds or drops an optional dependency's
+/// name. One that is new or cannot be read counts as moving some.
+fn moves_no_versions(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> bool {
+    let changed = changed_lockfiles(git, base, files, locks);
+    changed.len() == files.len()
+        && changed
+            .iter()
+            .all(|(file, before, after)| lock_changes::same_versions(file, before, after))
 }
 
 /// Each lockfile mise can read that changed since `base`, as it was and as it

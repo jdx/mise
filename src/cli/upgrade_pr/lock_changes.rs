@@ -169,6 +169,14 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
         .collect())
 }
 
+/// Whether both versions of the lockfile at `path` hold the same packages at the
+/// same versions. go.mod also states requirements, such as the Go version, that
+/// [`changes`] does not list, so a change to it never counts as the same.
+pub(super) fn same_versions(path: &Path, before: &str, after: &str) -> bool {
+    file_name(path) != "go.mod"
+        && changes(path, before, after).is_ok_and(|changes| changes.is_empty())
+}
+
 /// `version` of a package that came from Git at `commit`: it can move to
 /// another commit and keep its version. [`shown`] shortens it.
 fn at_commit(version: &str, commit: &str) -> String {
@@ -501,6 +509,28 @@ mod tests {
         );
         assert!(table.contains("| `dep` | `7.6.0` | `7.6.1` | `Cargo.lock` |"));
         assert!(!table.contains("`app`"));
+    }
+
+    #[test]
+    fn a_changed_dependency_list_moves_no_versions() {
+        let lock = |version: &str, dependencies: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"ahash\"\nversion = \"{version}\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 dependencies = [{dependencies}]\n"
+            )
+        };
+        let path = Path::new("Cargo.lock");
+        let before = lock("0.8.17", r#""getrandom 0.4.4""#);
+        let listed = lock("0.8.17", r#""getrandom 0.3.4", "getrandom 0.4.4""#);
+        assert!(same_versions(path, &before, &listed));
+        assert!(!same_versions(path, &before, &lock("0.8.18", "")));
+        assert!(!same_versions(path, &before, "not a lockfile"));
+        assert!(!same_versions(
+            Path::new("go.mod"),
+            "module demo\n\ngo 1.25\n",
+            "module demo\n\ngo 1.26\n"
+        ));
     }
 
     #[test]
