@@ -116,7 +116,8 @@ fn upgrade_each_on_failure(
     interrupted: impl Fn() -> bool,
 ) -> Result<()> {
     // Only `port` exiting with an error is worth another try: not a command
-    // that could not start, was killed, or was stopped with Ctrl-C.
+    // that could not start, was killed, or was stopped with Ctrl-C. A refused
+    // sudo password also exits with 1, but it stops the `port sync` before this.
     let port_failed =
         |err: &eyre::Report| ProcessError::get_exit_status(err).is_some() && !interrupted();
     match run(pkgs) {
@@ -127,6 +128,10 @@ fn upgrade_each_on_failure(
     }
     let mut failed = vec![];
     for pkg in pkgs {
+        // The runs block the async Ctrl-C handler, so it cannot stop this loop.
+        if interrupted() {
+            bail!("interrupted before upgrading {}", pkg.name);
+        }
         if let Err(err) = run(std::slice::from_ref(pkg)) {
             if !port_failed(&err) {
                 return Err(err);
@@ -467,18 +472,23 @@ mod tests {
     }
 
     /// Run an upgrade of git, bc and ripgrep in which `port` exits with 1
-    /// whenever its arguments include one of `bad`. Returns the runs it made.
+    /// whenever its arguments include one of `bad`, and Ctrl-C arrives during
+    /// run number `interrupted_in`. Returns the runs it made.
     #[cfg(unix)]
-    fn upgrade_runs(bad: &[&str], interrupted: bool) -> (Vec<String>, Result<()>) {
+    fn upgrade_runs(bad: &[&str], interrupted_in: Option<usize>) -> (Vec<String>, Result<()>) {
         use std::os::unix::process::ExitStatusExt;
 
         let pkgs = ["git", "bc", "ripgrep"].map(|name| req(name, None));
         let mut runs = vec![];
+        let interrupted = std::cell::Cell::new(false);
         let result = upgrade_each_on_failure(
             &pkgs,
             |pkgs| {
                 let names = pkgs.iter().map(|pkg| pkg.name.as_str()).collect::<Vec<_>>();
                 runs.push(names.join(" "));
+                if interrupted_in == Some(runs.len()) {
+                    interrupted.set(true);
+                }
                 if names.iter().any(|name| bad.contains(name)) {
                     let status = std::process::ExitStatus::from_raw(1 << 8);
                     return Err(
@@ -487,7 +497,7 @@ mod tests {
                 }
                 Ok(())
             },
-            || interrupted,
+            || interrupted.get(),
         );
         (runs, result)
     }
@@ -495,11 +505,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failed_port_does_not_hold_back_the_others() {
-        let (runs, result) = upgrade_runs(&[], false);
+        let (runs, result) = upgrade_runs(&[], None);
         assert_eq!(runs, ["git bc ripgrep"]);
         assert!(result.is_ok());
 
-        let (runs, result) = upgrade_runs(&["git", "ripgrep"], false);
+        let (runs, result) = upgrade_runs(&["git", "ripgrep"], None);
         assert_eq!(runs, ["git bc ripgrep", "git", "bc", "ripgrep"]);
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -510,9 +520,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_interrupted_upgrade_is_not_retried() {
-        let (runs, result) = upgrade_runs(&["git"], true);
+        let (runs, result) = upgrade_runs(&["git"], Some(1));
         assert_eq!(runs, ["git bc ripgrep"]);
         assert!(result.is_err());
+
+        // during a retry that fails, then during one that still succeeds
+        let (runs, result) = upgrade_runs(&["git"], Some(2));
+        assert_eq!(runs, ["git bc ripgrep", "git"]);
+        assert!(result.is_err());
+        let (runs, result) = upgrade_runs(&["git"], Some(3));
+        assert_eq!(runs, ["git bc ripgrep", "git", "bc"]);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "interrupted before upgrading ripgrep"
+        );
     }
 
     #[test]
