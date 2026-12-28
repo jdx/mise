@@ -80,7 +80,7 @@ finish
 assert "locked" "2.0.0"
 
 # The request can also change while a tool installs, before the config is read again.
-held() { wants 'dummy = "1.0.0"' "[ -z \\\"\$PAUSE_AT\\\" ] || bash ./pause.sh"; }
+held() { wants 'dummy = "1.0.0"' '[ -z \"$PAUSE_AT\" ] || bash ./pause.sh'; }
 reset held
 start 1 mise x -- true
 assert_succeed "mise use dummy@2.0.0"
@@ -92,7 +92,7 @@ upgrades() {
   wants 'dummy = "1"' true
   mise install dummy@1.0.0
   printf '[[tools.dummy]]\nversion = "1.0.0"\nbackend = "asdf:dummy"\n' >old.lock
-  wants 'dummy = "1"' "[ -z \\\"\$PAUSE_AT\\\" ] || bash ./pause.sh"
+  wants 'dummy = "1"' '[ -z \"$PAUSE_AT\" ] || bash ./pause.sh'
   : >env.sh
 }
 reset upgrades

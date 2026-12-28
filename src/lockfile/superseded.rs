@@ -187,8 +187,13 @@ impl Requests {
                 continue;
             };
             for (name, daemon) in table {
-                let toml::Value::Table(mut daemon) = daemon else {
-                    continue;
+                let mut daemon = match daemon {
+                    toml::Value::Table(daemon) => daemon,
+                    // `postgres = "16"`
+                    version @ toml::Value::String(_) => {
+                        [("version".to_string(), version)].into_iter().collect()
+                    }
+                    _ => continue,
                 };
                 daemon.retain(|key, _| {
                     ["preset", "version", "tool", "extends", "provider"].contains(&key)
@@ -210,7 +215,7 @@ fn changed(source: &ToolSource, known: &Text, now: &Text, short: &str) -> bool {
     if let ToolSource::IdiomaticVersionFile(path) = source {
         // Most of these files have nothing but versions.
         return !(package_json::is_package_json(path)
-            && package_json::same_tools(known.text, now.text));
+            && package_json::same_request(known.text, now.text, short));
     }
     let (Some(known), Some(now)) = (known.requests(), now.requests()) else {
         return true;
@@ -265,6 +270,11 @@ mod tests {
         ));
         // `mise use postgres@17` takes the tool over.
         assert!(changed(&format!("{known}[tools]\npostgres = '17'\n")));
+        // Only the version, for the preset of that name.
+        let short = |version| format!("[daemons]\npostgres = '{version}'\n");
+        assert!(changed_in(&daemon, &short("16"), &short("17"), "postgres"));
+        let with_note = format!("# note\n{}", short("16"));
+        assert!(!changed_in(&daemon, &short("16"), &with_note, "postgres"));
         // The version can be in a template.
         let template = |version| {
             format!(
@@ -299,5 +309,18 @@ mod tests {
         let other = r#"{"packageManager": "pnpm@10.0.0"}"#;
         assert!(changed_in(&source, known, other, "pnpm"));
         assert!(changed_in(&source, known, "{", "pnpm"));
+        // Another tool in the file still has the same version.
+        let both = |pnpm| {
+            format!(
+                r#"{{"packageManager": "pnpm@{pnpm}", "devEngines": {{"runtime": {{"name": "node", "version": "20"}}}}}}"#
+            )
+        };
+        assert!(!changed_in(
+            &source,
+            &both("9.0.0"),
+            &both("10.0.0"),
+            "node"
+        ));
+        assert!(changed_in(&source, &both("9.0.0"), &both("10.0.0"), "pnpm"));
     }
 }
