@@ -156,6 +156,9 @@ reset
 touch uv.lock
 assert_contains "mise deps upgrade poetry --bump --dry-run 2>&1" "uv.lock would no longer match"
 assert "mise deps upgrade poetry --bump --dry-run --json" "[]"
+# Without a provider, both lockfiles are refreshed.
+assert_contains "mise deps upgrade --dry-run 2>&1" "uv lock --upgrade"
+assert_contains "mise deps upgrade --dry-run 2>&1" "poetry update --lock"
 rm uv.lock
 
 # Poetry reads the file of a license whenever it loads the project.
