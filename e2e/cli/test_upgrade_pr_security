@@ -314,6 +314,22 @@ $security --group python >../out 2>&1 || fail "the security run failed: $(cat ..
 assert_contains "cat ../out" "pull request #1 already moves demo to a version without the advisory"
 cd ../project || exit 1
 
+# Not when it conflicts in another file, which keeps it from being merged.
+base=$(git rev-parse HEAD)
+git clone -q "$REMOTE" -b mise/upgrade-python ../conflict
+echo "# theirs" >>../conflict/pyproject.toml
+git -C ../conflict -c user.name=Test -c user.email=test@example.com commit -qam "edit it" -m "Mise-Upgrade-Fixup: mise/upgrade-python"
+git -C ../conflict push -q origin HEAD
+echo "# ours" >>pyproject.toml
+git commit -qam "edit the manifest"
+git push -q "$REMOTE" HEAD:main
+$security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert_not_contains "cat ../out" "already moves demo"
+git -C ../conflict push -q -f origin HEAD^:mise/upgrade-python
+git reset -q --hard "$base"
+git push -q -f "$REMOTE" HEAD:main
+git push -q "$REMOTE" :mise/upgrade-python--security
+
 # Not when it conflicts with the base, though it does not with an older checkout.
 base=$(git rev-parse HEAD)
 sed 's/^version = "1.0.0"/version = "0.9.0"/' uv.lock >../older.lock

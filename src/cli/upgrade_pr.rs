@@ -864,9 +864,6 @@ pub(super) async fn conflicting(
 /// Open pull requests of mise, to read files as they have them.
 pub(super) struct OpenPulls {
     git: GitRepo,
-    /// The commit the remote has for the branch they go to, which the checkout can
-    /// differ from.
-    base: String,
     pulls: Vec<PullTip>,
 }
 
@@ -874,14 +871,14 @@ struct PullTip {
     number: u64,
     branch: String,
     commit: String,
-    /// The commit its changes started from, when that can be told.
-    start: Option<String>,
+    /// The tree that merging it leaves. None when it has conflicts, or when it cannot
+    /// be told where its changes started.
+    merged: Option<String>,
 }
 
 /// One of [`OpenPulls`].
 pub(super) struct OpenPull<'a> {
     git: &'a GitRepo,
-    base: &'a str,
     pull: &'a PullTip,
 }
 
@@ -897,6 +894,7 @@ impl OpenPulls {
         git.check_push_urls(&*repo)?;
         let mut pulls = vec![];
         let open = repo.open_mise_pulls(&base).await?;
+        // The checkout can differ from the branch they go to.
         let base = match git.remote_tip(&*repo, &base)? {
             Some(tip) => git.fetch_tip(&*repo, &base, &tip)?,
             None => bail!("the remote has no branch {base}"),
@@ -914,21 +912,21 @@ impl OpenPulls {
                         .own_commit(&*repo, &branch, &commit, authors)?
                         .map(|own| format!("{}^", own.commit)),
                 };
+                let merged = start.and_then(|start| git.merge(&start, &base, &commit));
                 pulls.push(PullTip {
                     number,
                     branch,
                     commit,
-                    start,
+                    merged,
                 });
             }
         }
-        Ok(Self { git, base, pulls })
+        Ok(Self { git, pulls })
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = OpenPull<'_>> {
-        let (git, base) = (&self.git, self.base.as_str());
-        let pulls = self.pulls.iter();
-        pulls.map(move |pull| OpenPull { git, base, pull })
+        let git = &self.git;
+        self.pulls.iter().map(move |pull| OpenPull { git, pull })
     }
 }
 
@@ -947,24 +945,9 @@ impl OpenPull<'_> {
     }
 
     /// The file at `path` in the checkout, as merging the pull request would leave it on
-    /// the branch it goes to. None when it conflicts with that.
+    /// the branch it goes to. None when it cannot be merged, for whatever file.
     pub(super) fn merged(&self, path: &Path) -> Option<String> {
-        let start = self.file_at(self.pull.start.as_ref()?, path)?;
-        let ours = self.file_at(self.base, path)?;
-        let theirs = self.file(path)?;
-        if ours == start || ours == theirs {
-            return Some(theirs);
-        }
-        let dir = tempfile::tempdir().ok()?;
-        let mut cmd = self.git.cmd();
-        cmd.args(["merge-file", "-p"]);
-        for (name, text) in [("ours", ours), ("start", start), ("theirs", theirs)] {
-            let file = dir.path().join(name);
-            std::fs::write(&file, text + "\n").ok()?;
-            cmd.arg(file);
-        }
-        // It fails when there are conflicts.
-        self.git.read(cmd, None).ok()
+        self.file_at(self.pull.merged.as_ref()?, path)
     }
 
     fn file_at(&self, commit: &str, path: &Path) -> Option<String> {
@@ -3430,6 +3413,20 @@ impl GitRepo {
             fixups.push(std::mem::replace(&mut commit, parent));
         }
         Ok(None)
+    }
+
+    /// The tree that merging `theirs`, which started from `start`, into `ours` leaves.
+    /// None when there are conflicts, or with a Git before 2.40, which cannot say.
+    fn merge(&self, start: &str, ours: &str, theirs: &str) -> Option<String> {
+        let start = format!("--merge-base={start}");
+        let args = ["merge-tree", "--write-tree", &start, ours, theirs];
+        match self.git(&args) {
+            Ok(tree) => Some(tree),
+            Err(err) => {
+                debug!("{theirs} does not merge into {ours}: {err:#}");
+                None
+            }
+        }
     }
 
     /// Whether `files` are the same in commits `a` and `b`.

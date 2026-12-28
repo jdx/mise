@@ -911,7 +911,7 @@ impl Security {
             if planned(&name) {
                 self.taken.insert(name);
             } else {
-                let why = "a breaking update needs `bump = true`, and arbitre needs a tag with the full version";
+                let why = "a breaking update needs `bump = true`, and arbitre needs a tag with the full version and a `uses` on a line of its own";
                 self.limited.insert(name, why);
             }
         }
