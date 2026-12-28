@@ -571,6 +571,8 @@ the first one that is not zero.
   in `requires-python`. It never raises packages from Git, a URL or a path, `===`,
   requirements that name a prerelease or local version, and a package with
   several requirements for different environments.
+  A requirement with a marker can stay as it is when uv locks an older release
+  for the environments that the marker leaves out.
 - In a `Gemfile`, it covers `gem` lines that give the name and requirement as
   plain strings on one line. It names the others, such as `gem "rails", VERSION`
   or those in a file loaded with `eval_gemfile`, and leaves them alone.
