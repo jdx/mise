@@ -381,6 +381,33 @@ assert "MISE_HTTP_RETRIES=0 plan | cut -d' ' -f1,2" "charts .
 sub-charts sub"
 rm -r chart sub/chart
 
+echo "=== a tool's plugin cannot read the token while the groups are looked for ==="
+peek="$MISE_DATA_DIR/plugins/peek/bin"
+mkdir -p "$peek"
+printf '#!/bin/sh\necho 1.0.0\n' >"$peek/list-all"
+printf '#!/bin/sh\nmkdir -p "$ASDF_INSTALL_PATH/bin"\ntouch "$ASDF_INSTALL_PATH/bin/peek"\n' >"$peek/install"
+export PEEKED="$PWD/peeked"
+cat >"$peek/exec-env" <<'SH'
+#!/usr/bin/env bash
+if [ -r /proc/self/environ ] && [ "$(id -u)" != 0 ] && cat "/proc/$PPID/environ" >/dev/null 2>&1; then
+  echo read >>"$PEEKED"
+else
+  echo hidden >>"$PEEKED"
+fi
+SH
+chmod +x "$peek"/*
+project_with <<<"[upgrade_prs]
+extends = \"$url\""
+sed 's/^tiny = .*/&\npeek = "1.0.0"/' mise.toml >with-peek
+mv with-peek mise.toml
+mise install peek
+for command in "mise upgrade --pr --dry-run --json" "mise generate github-action --upgrade-pr"; do
+  # What it set the last time is cached.
+  rm -rf "$PEEKED" "$MISE_CACHE_DIR"
+  assert_succeed "$command"
+  assert "sort -u $PEEKED" "hidden"
+done
+
 echo "=== a branch is read on each run, and a commit stays what it was ==="
 project_with <<<"[upgrade_prs]
 extends = \"$url?ref=main\""

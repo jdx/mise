@@ -145,6 +145,12 @@ impl Declared {
             return Ok(());
         };
         Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
+        // Looking for what the shared groups can take reads the environment of
+        // the project's tools, whose plugins can run programs. Those must not
+        // read the token from this process, also when only a workflow is
+        // generated.
+        #[cfg(target_os = "linux")]
+        mise_util::sandbox::hide_environment_from_children()?;
         let (source, shared) = shared_upgrade_prs::fetch(extends).await?;
         info!(
             "[upgrade_prs] extends {} at {}",
