@@ -101,7 +101,6 @@ fn stored_neighbor(
     }
     let dir = dunce::canonicalize(link.parent()?).ok()?;
     let mut first = without_parents(&dir.join(&text))?;
-    std::fs::symlink_metadata(&first).ok()?;
     // the names behind a link to a directory are only stored under other ones
     // when it leads back into the live directory
     let mut beyond = PathBuf::new();
@@ -409,11 +408,58 @@ impl DirCapture {
         for file in &self.files {
             store_file(file)?;
         }
+        self.retype_links()?;
         // last, so that a read-only directory can be filled first
         for (live, stored) in self.dirs.iter().rev() {
             std::fs::set_permissions(stored, std::fs::metadata(live)?.permissions())?;
         }
         Ok(())
+    }
+
+    /// Windows links are typed, and one that was written before the directory it
+    /// leads to is of the wrong type. Fixing it can let another one resolve.
+    fn retype_links(&self) -> Result<()> {
+        let links: Vec<_> = self
+            .files
+            .iter()
+            .filter(|file| matches!(file.form, StoredForm::Link(_)))
+            .map(|file| &file.stored)
+            .collect();
+        for _ in &links {
+            let wrong: Vec<_> = links
+                .iter()
+                .filter(|link| file::symlink_needs_retype(link))
+                .collect();
+            if wrong.is_empty() {
+                break;
+            }
+            for link in wrong {
+                file::retype_symlink(link)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What tells two spellings of one directory entry apart from two entries, as
+/// on a filesystem that ignores case.
+#[cfg(unix)]
+type EntryId = (u64, u64);
+#[cfg(not(unix))]
+type EntryId = String;
+
+/// The identity of the entry at `path`, not of what a link there leads to.
+fn entry_id(path: &Path) -> Option<EntryId> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some(path.to_string_lossy().to_lowercase())
     }
 }
 
@@ -421,7 +467,11 @@ impl DirCapture {
 /// it holds. Entries can share a source, and a later one must not replace what
 /// an earlier one put there: it can be the only copy.
 #[derive(Default)]
-pub(super) struct Captured(HashMap<PathBuf, PathBuf>);
+pub(super) struct Captured {
+    live: HashMap<PathBuf, PathBuf>,
+    /// the key in `live` of each entry
+    ids: HashMap<EntryId, PathBuf>,
+}
 
 impl Captured {
     /// Fail when capturing `live` replaces or removes an earlier capture. It
@@ -434,7 +484,7 @@ impl Captured {
         capture: Option<&DirCapture>,
         moves: bool,
     ) -> Result<()> {
-        if self.0.is_empty() {
+        if self.live.is_empty() {
             return Ok(());
         }
         let replaced: Vec<(Option<&Path>, PathBuf)> = match capture {
@@ -477,7 +527,7 @@ impl Captured {
         // nothing is there to replace
         let meta = std::fs::symlink_metadata(stored).ok()?;
         for path in stored.ancestors() {
-            if let Some(first) = self.0.get(path) {
+            if let Some(first) = self.at(path) {
                 // `components` drops the slash that joining an empty path leaves
                 let held: PathBuf = first
                     .join(stored.strip_prefix(path).ok()?)
@@ -491,33 +541,48 @@ impl Captured {
         if !meta.is_dir() {
             return None;
         }
-        self.0
+        let id = entry_id(stored);
+        self.live
             .iter()
-            .filter(|(path, _)| path.as_path() != stored)
             .find(|(path, first)| {
-                path.strip_prefix(stored).is_ok_and(|rel| {
-                    // `live` can hold the same path, which then goes along
-                    !(live.is_some_and(|live| live.join(rel) == **first)
-                        && std::fs::symlink_metadata(first).is_ok())
-                })
+                path.ancestors()
+                    .skip(1)
+                    .find(|dir| *dir == stored || entry_id(dir) == id)
+                    .and_then(|dir| path.strip_prefix(dir).ok())
+                    .is_some_and(|rel| {
+                        // `live` can hold the same path, which then goes along
+                        !(live.is_some_and(|live| live.join(rel) == **first)
+                            && std::fs::symlink_metadata(first).is_ok())
+                    })
             })
             .map(|(_, first)| first.clone())
     }
 
+    /// The live path whose capture is at `stored`, however that is spelled.
+    fn at(&self, stored: &Path) -> Option<&PathBuf> {
+        self.live
+            .get(stored)
+            .or_else(|| self.live.get(self.ids.get(&entry_id(stored)?)?))
+    }
+
     /// Remember what capturing `live` put into the source.
     pub(super) fn record(&mut self, live: &Path, source: &Path, capture: Option<&DirCapture>) {
-        match capture {
-            None => self.0.extend(
-                whole_paths(source)
-                    .into_iter()
-                    .map(|path| (path, live.to_path_buf())),
-            ),
-            Some(capture) => self.0.extend(
-                capture
-                    .files
-                    .iter()
-                    .map(|file| (capture.physical(&file.stored), file.live.clone())),
-            ),
+        let captured: Vec<_> = match capture {
+            None => whole_paths(source)
+                .into_iter()
+                .map(|path| (path, live.to_path_buf()))
+                .collect(),
+            Some(capture) => capture
+                .files
+                .iter()
+                .map(|file| (capture.physical(&file.stored), file.live.clone()))
+                .collect(),
+        };
+        for (stored, live) in captured {
+            if let Some(id) = entry_id(&stored) {
+                self.ids.insert(id, stored.clone());
+            }
+            self.live.insert(stored, live);
         }
     }
 }
@@ -605,4 +670,34 @@ fn stale_paths(
         }
     }
     Ok(stale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_captured_file_is_found_by_another_spelling() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let [one, two] = ["one", "two"].map(|name| root.path().join(name));
+        file::create_dir_all(&source)?;
+        file::write(source.join("x.conf"), "first")?;
+        file::write(source.join("other.conf"), "other")?;
+        let mut captured = Captured::default();
+        captured.record(&one.join("x.conf"), &source.join("x.conf"), None);
+
+        // a second name of the file, where the filesystem does not ignore case
+        if !source.join("X.conf").exists() {
+            std::fs::hard_link(source.join("x.conf"), source.join("X.conf"))?;
+        }
+        let check = |name: &str| captured.check(&two.join(name), &source.join(name), None, true);
+        assert!(check("x.conf").is_err());
+        assert!(check("X.conf").is_err());
+        assert!(check("other.conf").is_ok());
+        assert!(check("missing.conf").is_ok());
+        // the whole directory would go with it
+        assert!(captured.check(&two, &source, None, true).is_err());
+        Ok(())
+    }
 }

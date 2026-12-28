@@ -164,6 +164,14 @@ assert "readlink $DOT_TREE/far" "external/.rc"
 assert "cat $APP/far" "outside"
 assert "readlink $DOT_TREE/near" "dot-d/dot-n"
 assert "cat $APP/near" "edited"
+# also when the file is only in the source
+rm "$APP/.rc"
+ln -s .rc "$APP/late"
+assert_succeed "mise dot add --yes --no-apply --group foo $APP"
+assert "readlink $DOT_TREE/late" "dot-rc"
+rm "$APP/late"
+assert_succeed "mise dot apply --yes"
+assert "cat $APP/late" "rc"
 assert_deployed "$APP/.rc" "$DOT_TREE/dot-rc" rc
 assert_deployed "$APP/.new" "$DOT_TREE/dot-new" new
 assert_deployed "$APP/.d/.n" "$DOT_TREE/dot-d/dot-n" edited
@@ -379,6 +387,17 @@ assert "cat $HOME/shared/x.conf" "first"
 rm "$HOME/one/y.conf" "$HOME/two/y.conf"
 echo second >"$HOME/two/x.conf"
 mv mise.toml.bak mise.toml
+# where case is ignored, another spelling is the same source file
+if [ -e "$HOME/SHARED" ]; then
+  echo old >"$HOME/shared/x.conf"
+  mv "$HOME/two/x.conf" "$HOME/two/X.conf"
+  assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+  assert_fail_contains "mise dot add --yes --no-apply ~/one ~/two" "share the source"
+  assert "cat $HOME/one/x.conf" "first"
+  assert "cat $HOME/two/X.conf" "second"
+  assert "cat $HOME/shared/x.conf" "old"
+  mv "$HOME/two/X.conf" "$HOME/two/x.conf"
+fi
 # the first directory can also be the one that creates the source
 rm -rf "$HOME/shared"
 assert_fail "mise dot add --yes ~/one ~/two"
