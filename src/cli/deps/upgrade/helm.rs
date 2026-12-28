@@ -402,6 +402,8 @@ struct Chart {
 /// The charts under `root` whose dependencies mise can update.
 fn charts(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<Chart>> {
     let files: BTreeSet<PathBuf> = included(root, exclude_path)?.into_iter().collect();
+    // Packages that are committed stay so when they are excluded.
+    let committed_files = included(root, &[])?;
     let mut charts: Vec<Chart> = vec![];
     // Chart directories another chart fetched, which are not this project's.
     let mut fetched = BTreeSet::new();
@@ -447,8 +449,9 @@ fn charts(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<Chart>> {
             .filter(|dep| dep.source().is_some())
             .map(|dep| dir.join("charts").join(&dep.name))
             .filter(|dep| {
-                files.contains(&dep.join("Chart.yaml"))
-                    || files.iter().any(|file| {
+                let manifest = dep.join("Chart.yaml");
+                committed_files.contains(&manifest)
+                    || committed_files.iter().any(|file| {
                         let (Some(file), Some(name)) = (file.to_str(), dep.to_str()) else {
                             return false;
                         };
