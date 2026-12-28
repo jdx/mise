@@ -1,8 +1,11 @@
 //! Only command-line approvals can authorize traffic. A flake, receipt,
-//! proxy environment variable or fixed-output URL cannot add a destination.
+//! `GOPROXY` or fixed-output URL cannot add a destination. An HTTP proxy of the user
+//! only carries the connections, as for other downloads.
+use super::super::fetches;
 use super::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 #[cfg(target_os = "linux")]
 use jdix_nix_build::{FlakeClosure, GoVendorPackage};
 use jdix_nix_build::{LocalFlake, PublicGoProxy};
@@ -364,42 +367,108 @@ pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
         ));
     }
 
-    let client = mise_tls::build_client(|| {
-        reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_gzip()
-            .no_zstd()
-            .timeout(Settings::get().http_download_timeout())
-    })
-    .map_err(io::Error::other)?;
-    let send = |url: reqwest::Url| {
+    Http::default().get(url)
+}
+
+/// How to reach the Go proxy and its storage: directly, or through the HTTP proxy that
+/// other downloads use. That one learns the host, not the module: everything else is in
+/// a TLS connection to the host, whose certificate is checked as always.
+struct Http {
+    routes: Matcher,
+    #[cfg(test)]
+    root: Option<reqwest::Certificate>,
+}
+
+impl Default for Http {
+    fn default() -> Self {
+        Self {
+            routes: Matcher::from_system(),
+            #[cfg(test)]
+            root: None,
+        }
+    }
+}
+
+impl Http {
+    fn get(&self, url: &str) -> io::Result<impl Read + use<>> {
+        let proxy = reqwest::Url::parse(url).map_err(io::Error::other)?;
+        let mut response = self.send(proxy.clone())?;
+        // The proxy serves large modules from its storage bucket. Follow that
+        // one hop only. The bytes are still size-capped and checked against
+        // the pinned hash, so the redirect cannot change what is accepted.
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| io::Error::other("public Go proxy redirect without a location"))?;
+            response = self.send(storage_redirect(&proxy, location)?)?;
+        }
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(io::Error::other(format!(
+                "public Go proxy returned {}",
+                response.status()
+            )));
+        }
+        let stream = response.bytes_stream().map_err(io::Error::other);
+        Ok(SyncIoBridge::new(StreamReader::new(stream)))
+    }
+
+    fn send(&self, url: reqwest::Url) -> io::Result<reqwest::Response> {
+        // Each host has its own route, since `no_proxy` can name one of them.
+        let route = fetches::route(&self.routes, &url);
+        let proxy = (route.as_ref())
+            .map(fetches::reqwest_proxy)
+            .transpose()
+            .map_err(|_| io::Error::other("the HTTP proxy setting can't be used"))?;
+        let client = mise_tls::build_client(|| {
+            let builder = reqwest::Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_gzip()
+                .no_zstd()
+                .timeout(Settings::get().http_download_timeout());
+            #[cfg(test)]
+            let builder = match &self.root {
+                Some(root) => builder.tls_certs_merge([root.clone()]),
+                None => builder,
+            };
+            match &proxy {
+                Some(proxy) => builder.proxy(proxy.clone()),
+                None => builder.no_proxy(),
+            }
+        })
+        .map_err(io::Error::other)?;
+        let host = url.host_str().unwrap_or_default().to_owned();
         tokio::runtime::Handle::current()
             .block_on(client.get(url).header("Accept-Encoding", "identity").send())
-            .map_err(|_| io::Error::other("public Go proxy request failed"))
+            .map_err(|error| unreachable_host(&host, route.as_ref(), error))
+    }
+}
+
+/// Why `host` gave no answer. This names neither the URL, since that of the storage is
+/// signed, nor the credentials of the HTTP proxy.
+fn unreachable_host(host: &str, route: Option<&Intercept>, error: reqwest::Error) -> io::Error {
+    let through = match route.map(Intercept::uri) {
+        Some(proxy) => {
+            let scheme = proxy.scheme_str().unwrap_or("http");
+            let port = proxy.port().map(|port| format!(":{port}"));
+            format!(
+                " through the proxy {scheme}://{}{}",
+                proxy.host().unwrap_or_default(),
+                port.unwrap_or_default()
+            )
+        }
+        None => String::new(),
     };
-    let proxy = reqwest::Url::parse(url).map_err(io::Error::other)?;
-    let mut response = send(proxy.clone())?;
-    // The proxy serves large modules from its storage bucket. Follow that
-    // one hop only. The bytes are still size-capped and checked against
-    // the pinned hash, so the redirect cannot change what is accepted.
-    if response.status().is_redirection() {
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| io::Error::other("public Go proxy redirect without a location"))?;
-        response = send(storage_redirect(&proxy, location)?)?;
+    let error = error.without_url();
+    let causes = std::iter::successors(std::error::Error::source(&error), |e| e.source());
+    let mut reason = causes.last().map_or(error.to_string(), ToString::to_string);
+    if reason == "tunnel error: unsuccessful" {
+        // Any answer but 200 and 407.
+        reason = "the proxy did not connect to it".into();
     }
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(io::Error::other(format!(
-            "public Go proxy returned {}",
-            response.status()
-        )));
-    }
-    let stream = response.bytes_stream().map_err(io::Error::other);
-    Ok(SyncIoBridge::new(StreamReader::new(stream)))
+    io::Error::other(format!("can't reach {host}{through}: {reason}"))
 }
 
 /// The host and bucket proxy.golang.org redirects large module ZIPs to.
@@ -471,6 +540,8 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::sync::Mutex;
 
     fn contents(mut archive: Archive) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -746,6 +817,166 @@ mod tests {
         );
         downloads.request(url, |_| Ok(&b"ZIP"[..]))?;
         Ok(())
+    }
+
+    /// An HTTP proxy that answers each CONNECT itself, as the host that was asked for.
+    /// A request gets a redirect to the storage, or there a body. Returns its port, its
+    /// certificate, and what it saw outside of TLS.
+    fn connect_proxy(names: &[&str]) -> (u16, reqwest::Certificate, Arc<Mutex<Vec<String>>>) {
+        let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+        let certified = rcgen::generate_simple_self_signed(names).unwrap();
+        let root = reqwest::Certificate::from_der(certified.cert.der()).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certified.cert.der().clone()], key.unwrap())
+            .unwrap();
+        let config = Arc::new(config);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::clone(&seen);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let head = read_head(&mut stream);
+                let storage = head.starts_with("CONNECT storage.googleapis.com:443 ");
+                heads.lock().unwrap().push(head);
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let session = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
+                let mut tls = rustls::StreamOwned::new(session, stream);
+                let path = read_head(&mut tls);
+                let answer = if storage && path.starts_with("GET /proxy-golang-org-prod/x?Sig=s ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nZIP".to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: https://{GO_PROXY_STORAGE}{GO_PROXY_BUCKET}x?Sig=s\r\nContent-Length: 0\r\n\r\n"
+                    )
+                };
+                // The client is gone if it refused the certificate.
+                let _ = tls.write_all(answer.as_bytes()).and_then(|()| tls.flush());
+            }
+        });
+        (port, root, seen)
+    }
+
+    /// A request up to its empty line, byte by byte, as TLS can follow.
+    fn read_head(stream: &mut impl Read) -> String {
+        let (mut head, mut byte) = (Vec::new(), [0]);
+        while !head.ends_with(b"\r\n\r\n") && stream.read_exact(&mut byte).is_ok() {
+            head.extend(byte);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    const MODULE: &str = "https://proxy.golang.org/example.org/secret/@v/v1.0.0.zip";
+
+    /// As in a build, which runs on a thread that may block.
+    fn get_module(http: &Http) -> io::Result<Vec<u8>> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let _entered = runtime.enter();
+        let mut body = Vec::new();
+        http.get(MODULE)?.read_to_end(&mut body)?;
+        Ok(body)
+    }
+
+    #[test]
+    fn an_http_proxy_carries_modules_without_learning_them() {
+        let names = ["proxy.golang.org", GO_PROXY_STORAGE];
+        let (port, root, seen) = connect_proxy(&names);
+        let routes = |user: &str| {
+            let proxy = format!("http://{user}localhost:{port}");
+            Matcher::builder().all(proxy).build()
+        };
+        let http = Http {
+            routes: routes("me:pass%40word@"),
+            root: Some(root),
+        };
+        assert_eq!(get_module(&http).unwrap(), b"ZIP");
+        let heads = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(heads.len(), 2);
+        for (head, host) in heads.iter().zip(names) {
+            assert!(head.starts_with(&format!("CONNECT {host}:443 ")), "{head}");
+            // me:pass@word
+            assert!(head.contains("Basic bWU6cGFzc0B3b3Jk"), "{head}");
+            assert!(!head.contains("secret"), "{head}");
+        }
+
+        // The proxy can't answer for the host itself.
+        for names in [&["other.example"][..], &names] {
+            let (port, root, _) = connect_proxy(names);
+            let proxy = format!("http://localhost:{port}");
+            let http = Http {
+                routes: Matcher::builder().all(proxy).build(),
+                // Of another authority for the right names.
+                root: Some(match names.len() {
+                    1 => root,
+                    _ => http.root.clone().unwrap(),
+                }),
+            };
+            let error = get_module(&http).unwrap_err().to_string();
+            assert!(error.contains("certificate"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_http_proxy_that_fails_is_named_without_its_credentials() {
+        // One that refuses, one that wants other credentials, and one that isn't there.
+        for (answer, reason) in [
+            (Some("403 Forbidden"), "the proxy did not connect to it"),
+            (Some("407 Proxy Authentication Required"), "authorization"),
+            (None, "refused"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = answer.map(|answer| {
+                std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_head(&mut stream);
+                    let _ = write!(stream, "HTTP/1.1 {answer}\r\n\r\n");
+                })
+            });
+            let proxy = format!("http://user:hunter2@127.0.0.1:{port}");
+            let http = Http {
+                routes: Matcher::builder().all(proxy).build(),
+                root: None,
+            };
+            let error = get_module(&http).unwrap_err();
+            let text = format!("{error} {error:?}");
+            let start =
+                format!("can't reach proxy.golang.org through the proxy http://127.0.0.1:{port}: ");
+            assert!(text.starts_with(&start) && text.contains(reason), "{text}");
+            for hidden in ["user", "hunter2", "secret"] {
+                assert!(!text.contains(hidden), "{text}");
+            }
+            if let Some(server) = server {
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn no_proxy_counts_for_each_host() {
+        let storage = format!("https://{GO_PROXY_STORAGE}{GO_PROXY_BUCKET}x");
+        for (no, module, zip) in [
+            ("", true, true),
+            ("proxy.golang.org", false, true),
+            ("example.org,.googleapis.com", true, false),
+            ("*", false, false),
+        ] {
+            let routes = Matcher::builder().all("http://localhost:9").no(no).build();
+            let routed = |url: &str| {
+                let url = reqwest::Url::parse(url).unwrap();
+                fetches::route(&routes, &url).is_some()
+            };
+            assert_eq!((routed(MODULE), routed(&storage)), (module, zip), "{no}");
+        }
     }
 
     #[test]
