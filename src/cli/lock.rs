@@ -4647,8 +4647,12 @@ impl Lock {
                             tool.ba.short, task.name
                         ))
                     })?;
-                if self.bump || resolve_options.before_date.is_some() {
+                if self.bump {
                     resolve_options.use_locked_version = false;
+                }
+                // A release-age cutoff, which applies by default, limits only
+                // the choice of a new version. It does not unlock an entry.
+                if self.bump || resolve_options.before_date.is_some() {
                     resolve_options.latest_versions = true;
                 }
                 let tv = resolve_for_lock(config, &request, &mut resolve_options)
