@@ -133,6 +133,16 @@ assert "cat $APP/.twice" "first"
 assert "cat $APP/dot-twice" "second"
 assert_deployed "$APP/.rc" "$DOT_TREE/dot-rc" rc
 
+# --- a directory that contains its own source ---
+reset_group
+echo one >"$APP/a.conf"
+printf '[dotfile_groups.foo]\nroot = "%s"\n' "$APP/dots" >mise.toml
+mkdir -p "$APP/dots/.config/app"
+echo kept >"$APP/dots/.config/app/kept.conf"
+assert_fail_contains "mise dot add --yes --group foo $APP" "contains its own source"
+assert "cat $APP/a.conf" "one"
+assert "cat $APP/dots/.config/app/kept.conf" "kept"
+
 # --- relative links ---
 reset_group
 echo one >"$APP/a.conf"
