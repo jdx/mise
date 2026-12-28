@@ -14,15 +14,15 @@ runs on GitHub.com. GitHub Enterprise Server needs its own workflow.
 
 ## Decide what to hand over
 
-| What you rely on today                        | What to check before switching                                                                                                                                                            |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                                                        |
-| Shared presets                                | Translate the preset once into a [shared file](#shared-presets) that every repository extends.                                                                                            |
-| Custom extraction rules                       | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                                                   |
-| A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.                                         |
-| Non-GitHub PRs                                | Keep a service for these. The JSON preview reports groups locally.                                                                                                                        |
-| Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for fixes in Cargo, npm, uv, Bundler and GitHub Actions apply when the workflow runs. |
-| Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                                                    |
+| What you rely on today                        | What to check before switching                                                                                                                                                                |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                                                            |
+| Shared presets                                | Translate the preset once into a [shared file](#shared-presets) that every repository extends.                                                                                                |
+| Custom extraction rules                       | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                                                       |
+| A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.                                             |
+| Non-GitHub PRs                                | Keep a service for these. The JSON preview reports groups locally.                                                                                                                            |
+| Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for fixes in Cargo, npm, uv, Bundler, Go and GitHub Actions apply when the workflow runs. |
+| Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                                                        |
 
 ## Try one group without publishing {#pilot}
 

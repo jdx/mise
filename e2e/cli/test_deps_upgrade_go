@@ -239,6 +239,11 @@ assert_contains "cat output.txt" "example.com/stuck v1.0.1 fixes an advisory, bu
 assert_contains "cat go.mod" "example.com/flawed v1.0.1"
 assert_contains "cat go.mod" "example.com/stuck v1.0.0"
 assert_contains "cat go.mod" "example.com/b v1.0.0"
+# An update for advisories names the modules.
+cp go.mod.before go.mod
+cp go.sum.before go.sum
+$upgrade --package example.com/flawed
+assert_contains "cat go.mod" "example.com/flawed v1.0.1"
 cd ..
 
 # Update groups wait as well, also mise's own.
