@@ -672,7 +672,7 @@ nuget.org is never offered.
   in a local folder are not supported, and those packages stay as they are.
 - mise updates no NuGet packages in a project that sets `RestoreSources`,
   `RestoreAdditionalProjectSources` or `RestoreConfigFile` in MSBuild.
-- In a pull request run, a login cannot use the GitHub token variables. Give the
+- In a pull request run, a login cannot use the token variables of GitHub or of the service the project is on. Give the
   source a variable of its own.
 
 #### packages.lock.json {#nuget-lock}
