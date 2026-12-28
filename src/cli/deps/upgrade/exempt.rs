@@ -38,6 +38,10 @@ struct Exemption {
 /// Why a fix is not taken that uv could lock.
 const TAKES_ANOTHER: &str = "uv cannot take it without another release that is too young";
 
+/// A version in uv.lock and the index it is from. Another version of a package, or the
+/// same one from another index, is another release.
+type LockedRelease = (String, String, Option<String>);
+
 /// For each package, what to try, the last one first.
 type Exemptions = BTreeMap<String, Vec<Exemption>>;
 
@@ -155,7 +159,8 @@ impl ProjectLock {
                     // else that of a package it is not known to belong to.
                     let (own, other): (BTreeSet<_>, BTreeSet<_>) = young
                         .into_iter()
-                        .partition(|name| exemptions.contains_key(name));
+                        .partition(|(name, ..)| exemptions.contains_key(name));
+                    let own: BTreeSet<_> = own.into_iter().map(|(name, ..)| name).collect();
                     let mut dropped = BTreeMap::new();
                     let mut has_new_pin = false;
                     for name in own {
@@ -219,7 +224,7 @@ impl ProjectLock {
     fn blamed(
         &self,
         names: &[String],
-        along: Result<&BTreeSet<String>, &str>,
+        along: Result<&BTreeSet<LockedRelease>, &str>,
         exemptions: &Exemptions,
         before: &str,
         cutoff: Timestamp,
@@ -235,12 +240,12 @@ impl ProjectLock {
             Ok(())
         };
         // The young releases that come along with some exemptions, or why uv failed.
-        let attempt = |exemptions: &Exemptions| -> Result<Result<BTreeSet<String>, String>> {
+        let attempt = |exemptions: &Exemptions| -> Result<Result<BTreeSet<LockedRelease>, String>> {
             let result = match run(exemptions) {
                 Ok(()) => {
                     let after = std::fs::read_to_string(&self.lockfile)?;
                     let mut young = self.too_young(before, &after, cutoff)?;
-                    young.retain(|name| !exemptions.contains_key(name));
+                    young.retain(|(name, ..)| !exemptions.contains_key(name));
                     Ok(young)
                 }
                 Err(err) => Err(format!("uv failed with it: {err:#}")),
@@ -332,11 +337,15 @@ impl ProjectLock {
         Ok(exemptions)
     }
 
-    /// The packages with a version in uv.lock that is neither old enough, nor a
-    /// fix, nor was there `before`. An advisory is about the release on PyPI, so one
-    /// from another index is not known to have the fix. One without a date is not
-    /// known to be old enough.
-    fn too_young(&self, before: &str, after: &str, cutoff: Timestamp) -> Result<BTreeSet<String>> {
+    /// The versions in uv.lock that are neither old enough, nor a fix, nor were there
+    /// `before`. An advisory is about the release on PyPI, so one from another index is
+    /// not known to have the fix. One without a date is not known to be old enough.
+    fn too_young(
+        &self,
+        before: &str,
+        after: &str,
+        cutoff: Timestamp,
+    ) -> Result<BTreeSet<LockedRelease>> {
         let before = uv_packages(before)?;
         // The same version from another index is another release.
         let before: BTreeSet<_> = before.iter().map(UvPackage::id).collect();
@@ -352,7 +361,7 @@ impl ProjectLock {
         };
         let young = uv_packages(after)?.into_iter().filter(is_young);
         let young = young.filter(|package| !before.contains(&package.id()) && !is_fix(package));
-        Ok(young.map(|package| package.name).collect())
+        Ok(young.map(|p| (p.name, p.version, p.registry)).collect())
     }
 
     /// Moves the gems with a fix that `cmd`, an ordinary Bundler update, left at
@@ -1078,6 +1087,18 @@ mod tests {
             let good = names.into_iter().filter(|name| !bad.contains(name));
             assert_eq!(read(), locked(&good.collect_vec()));
         }
+        // The fix brings another version of what comes along anyway, which nothing vetted.
+        let fix = Exemptions::from([("a".into(), vec![exemption("1.0.1", "2026-01-12")])]);
+        let old = format!("{before}{young}");
+        run(&lock, &before, fix, |args| match args {
+            "" => Ok(old.clone()),
+            _ => Ok(format!(
+                "{}{}",
+                locked(&["a"]),
+                young.replace("1.0.0", "2.0.0")
+            )),
+        });
+        assert_eq!(read(), old);
         // When uv fails in any case, it runs once more without them, and says so.
         let runs = run(&lock, &before, fixes.into(), |args| match args {
             "" => Ok(before.clone()),
@@ -1098,7 +1119,9 @@ mod tests {
                 .unwrap()
         };
         assert!(young(&after).is_empty());
-        assert_eq!(young(&before), BTreeSet::from(["a".to_string()]));
+        let pypi = Some("https://pypi.org/simple".to_string());
+        let release = ("a".to_string(), "1.0.0".to_string(), pypi);
+        assert_eq!(young(&before), BTreeSet::from([release]));
     }
 
     #[test]
