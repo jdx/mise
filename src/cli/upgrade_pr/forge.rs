@@ -65,6 +65,9 @@ fn service(address: &Address) -> Result<Service> {
     if host == "gitlab.com" {
         return Ok(Service::GitLab);
     }
+    let server = url::Url::parse(&address.server)?;
+    // An ssh remote does not say the port of the web server.
+    let any_port = !address.web;
     let settings = Settings::get();
     let chosen = settings.upgrade.pr_forge.as_deref();
     if chosen.is_none() {
@@ -77,7 +80,7 @@ fn service(address: &Address) -> Result<Service> {
         Some("github") => Ok(Service::GitHub),
         Some("gitlab") => Ok(Service::GitLab),
         Some(other) => bail!("upgrade.pr_forge is `{other}`, not `github` or `gitlab`"),
-        None if crate::gitlab::is_known_host(host) => Ok(Service::GitLab),
+        None if crate::gitlab::is_known_server(&server, any_port) => Ok(Service::GitLab),
         None => Ok(Service::GitHub),
     }
 }
