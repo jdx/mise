@@ -84,6 +84,7 @@ impl Module {
 #[serde(rename_all = "PascalCase", default)]
 struct GoMod {
     go: String,
+    toolchain: String,
     require: Option<Vec<Module>>,
 }
 
@@ -340,7 +341,7 @@ impl ProjectLock {
                 execute(&run)
             };
             let refused = match steps.iter().try_for_each(run) {
-                Ok(()) => self.refused(&go, &before)?,
+                Ok(()) => self.refused(&go, &before_mod, &before)?,
                 Err(err) => match self.newer_go(&go, &steps)? {
                     NewerGo::No => return Err(err),
                     NewerGo::Refused(refused) => refused,
@@ -509,7 +510,7 @@ impl ProjectLock {
     }
 
     /// What the update selects that the project does not allow.
-    fn refused(&self, go: &Go, before: &[Module]) -> Result<Vec<Refused>> {
+    fn refused(&self, go: &Go, before_mod: &GoMod, before: &[Module]) -> Result<Vec<Refused>> {
         let had: BTreeSet<_> = before.iter().map(Module::id).collect();
         let names: BTreeSet<_> = before.iter().map(|module| module.path.as_str()).collect();
         let after_mod = go.read_mod()?;
@@ -545,6 +546,25 @@ impl ProjectLock {
                 node: module.node(),
                 reason,
             });
+        }
+        // Go can have used an installed release that is newer than the project's,
+        // and go.mod then asks everyone for it.
+        let toolchain = after_mod.toolchain.trim_start_matches("go");
+        let asked = [
+            (after_mod.go != before_mod.go).then_some(after_mod.go.as_str()),
+            (after_mod.toolchain != before_mod.toolchain).then_some(toolchain),
+        ];
+        let running = go.toolchain.as_ref().and_then(|t| t.running.as_ref());
+        for (number, release) in asked.into_iter().flatten().filter_map(go_release) {
+            if running.is_none_or(|running| number > running.0)
+                && let Some(reason) = self.young_go(go, &release)?
+            {
+                refused.push(Refused {
+                    node: format!("go@{}", after_mod.go),
+                    reason,
+                });
+                break;
+            }
         }
         Ok(refused)
     }
@@ -606,6 +626,11 @@ impl ProjectLock {
                 "it needs Go {release}, which GOTOOLCHAIN={setting} does not download"
             )));
         }
+        self.young_go(go, release)
+    }
+
+    /// Why this Go release is not old enough, if so.
+    fn young_go(&self, go: &Go, release: &str) -> Result<Option<String>> {
         // Every release has this one, and all of them the same date.
         let query = format!("golang.org/toolchain@v0.0.1-go{release}.linux-amd64");
         let found = go.list(&[], &[query])?;
@@ -679,7 +704,7 @@ fn between(versions: &[String], from: &str, to: &str) -> Vec<String> {
 /// The modules in Go's `error` that ask for a newer release than the one that
 /// runs, and the release each asks for.
 fn go_requirements(error: &str) -> Vec<(String, String)> {
-    xx::regex!(r"(\S+@\S+) requires go >= (\S+) \(running go")
+    xx::regex!(r"(\S+@[^\s:]+)(?:: module \S+)? requires go >= (\S+) \(running go")
         .captures_iter(error)
         .map(|found| (found[1].to_string(), found[2].to_string()))
         .collect()
@@ -810,6 +835,13 @@ mod tests {
                 "go get failed: go: example.com/a@v1.1.0: module example.com/a@v1.1.0 requires go >= 1.99.0 (running go 1.27.5; GOTOOLCHAIN=go1.27.5)"
             ),
             [("example.com/a@v1.1.0".to_string(), "1.99.0".to_string())]
+        );
+        // One that go.mod replaces with a directory.
+        assert_eq!(
+            go_requirements(
+                "go: example.com/a@v1.0.0: module ../a requires go >= 1.99 (running go 1.27.5)"
+            ),
+            [("example.com/a@v1.0.0".to_string(), "1.99".to_string())]
         );
         assert!(go_requirements("go: example.com/a@v1.1.0: checksum mismatch").is_empty());
     }
