@@ -210,6 +210,25 @@ assert_contains "cat deploy/main.tf" 'version = "~> 6.2"'
 assert_contains "cat deploy/.terraform/modules/x/main.tf" '~> 1.0'
 assert_empty "mise deps upgrade terraform --bump"
 
+# A lock file that is left out keeps its version, so its constraints stay.
+reset
+assert_empty "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm --exclude-path deploy/.terraform.lock.hcl"
+
+# One lock can have a provider from both registries, each with its constraints.
+cat >deploy/main.tf <<'HCL'
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "5.1.0" }
+    other   = { source = "registry.opentofu.org/hashicorp/azurerm", version = "~> 5.0" }
+  }
+}
+HCL
+{
+  lock registry.opentofu.org 5.1.0 "~> 5.0" "${old[@]:2}"
+  lock registry.terraform.io 5.1.0 "5.1.0" "${old[@]:2}"
+} >deploy/.terraform.lock.hcl
+assert "mise deps upgrade terraform --dry-run" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+
 # A constraint of a module that is elsewhere is in the lock alone, and holds.
 reset
 sed -i.bak 's/constraints = "/constraints = "< 5.3.0, /' deploy/.terraform.lock.hcl

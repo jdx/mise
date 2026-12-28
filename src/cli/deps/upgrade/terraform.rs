@@ -122,6 +122,11 @@ struct Project {
     /// The directories with configuration that is not read: a `*.tf.json` file,
     /// an excluded one, or a symlink to something that is not in `configs`.
     unread: BTreeSet<PathBuf>,
+    /// The lock files that are left out. They still say which versions some of
+    /// the constraints have to accept.
+    kept: BTreeMap<PathBuf, Vec<Locked>>,
+    /// Whether each of `locks` is OpenTofu's, or None when it can be either's.
+    tools: BTreeMap<PathBuf, Option<bool>>,
     /// The registry an address without a host means.
     default_host: &'static str,
 }
@@ -133,20 +138,32 @@ impl Project {
             locks: BTreeMap::new(),
             links: BTreeMap::new(),
             unread: BTreeSet::new(),
+            kept: BTreeMap::new(),
+            tools: BTreeMap::new(),
             default_host: REGISTRIES[0],
         };
         let mut opentofu = false;
         let mut links = vec![];
+        let mut seen = BTreeSet::new();
         for path in paths(root) {
             let (path, is_link) = path?;
             let excluded = is_excluded(&path, exclude);
             let name = path.file_name().and_then(|name| name.to_str());
             let is_lock = name == Some(LOCK);
-            let json = |name: &str| name.ends_with(".tf.json") || name.ends_with(".tofu.json");
-            if name.is_some_and(json) || excluded && is_config(&path) {
+            if is_json(&path) || excluded && is_config(&path) {
                 project.unread.insert(parent(&path).to_owned());
             }
+            if is_json(&path) || is_config(&path) {
+                seen.insert(path.clone());
+            }
             if excluded {
+                if is_lock
+                    && !is_link
+                    && let Ok(text) = std::fs::read_to_string(root.join(&path))
+                    && let Ok(locked) = Locked::read_all(&text)
+                {
+                    project.kept.insert(path, locked);
+                }
                 continue;
             }
             let tofu = path
@@ -190,6 +207,29 @@ impl Project {
                 }
             }
         }
+        // Git ignoring a file does not keep Terraform from reading it.
+        let files = project.configs.keys().chain(project.links.keys());
+        let dirs: BTreeSet<&Path> = files
+            .chain(project.locks.keys())
+            .map(|p| parent(p))
+            .collect();
+        for dir in dirs {
+            for entry in std::fs::read_dir(root.join(dir))? {
+                let entry = entry?;
+                let path = dir.join(entry.file_name());
+                if (is_json(&path) || is_config(&path))
+                    && !seen.contains(&path)
+                    && !entry.file_type()?.is_dir()
+                {
+                    project.unread.insert(dir.to_owned());
+                }
+            }
+        }
+        let tools = project
+            .locks
+            .keys()
+            .map(|path| (path.clone(), project.tool(path)));
+        project.tools = tools.collect();
         let locked = project.locks.values().flat_map(|lock| &lock.says);
         let hosts: BTreeSet<&str> = locked.map(|locked| locked.host.as_str()).collect();
         if !hosts.contains(REGISTRIES[0]) && (hosts.contains(REGISTRIES[1]) || opentofu) {
@@ -198,11 +238,29 @@ impl Project {
         Ok(project)
     }
 
-    /// Whether the lock file with `locked` is OpenTofu's.
-    fn is_opentofu(&self, locked: &Locked) -> bool {
-        match REGISTRIES.contains(&locked.host.as_str()) {
-            true => locked.host == REGISTRIES[1],
-            false => self.default_host == REGISTRIES[1],
+    /// Whether the lock file at `path` is OpenTofu's. Each tool has its own
+    /// registry for the providers that the configuration gives none for, and the
+    /// lock has them from there. None when that leaves both.
+    fn tool(&self, path: &Path) -> Option<bool> {
+        let dir = parent(path);
+        let fits = |opentofu: &bool| {
+            let own = REGISTRIES[usize::from(*opentofu)];
+            let (known, _) = self.constraints(dir, Some(*opentofu));
+            let mut locked = self.locks[path].says.iter();
+            self.settled(dir, *opentofu).any
+                && locked.all(|locked| {
+                    let name = locked.address.name();
+                    let asked = known.iter().filter(|(_, c)| c.address.name() == name);
+                    let mut hosts = asked.map(|(_, c)| c.address.host.as_deref().unwrap_or(own));
+                    let first = hosts.next();
+                    first.is_none_or(|first| first == locked.host)
+                        || hosts.any(|host| host == locked.host)
+                })
+        };
+        let tools = [false, true].into_iter().filter(fits).collect_vec();
+        match tools[..] {
+            [tool] => Some(tool),
+            _ => None,
         }
     }
 
@@ -270,8 +328,8 @@ impl Project {
     /// Every constraint on a provider and on a module that one of the project's
     /// tools uses. Another file can override one, or take the place of its own.
     fn asked(&self) -> (Vec<(&Path, &Constraint)>, Vec<Module<'_>>) {
-        let locked = self.locks.values().flat_map(|lock| &lock.says);
-        let mut tools: BTreeSet<bool> = locked.map(|locked| self.is_opentofu(locked)).collect();
+        let known: Option<BTreeSet<bool>> = self.tools.values().copied().collect();
+        let mut tools = known.unwrap_or_default();
         if tools.is_empty() {
             tools.extend([false, true]);
         }
@@ -295,8 +353,8 @@ impl Project {
             }));
         }
         // A file can count in several directories, and for both tools.
-        providers.sort_by_key(|(path, c)| (*path, c.literal.span.start));
-        providers.dedup_by_key(|(path, c)| (*path, c.literal.span.start));
+        providers.sort_by_key(place);
+        providers.dedup_by_key(|provider| place(provider));
         modules.sort_by_key(|module| (module.path, module.literal.span.start));
         modules.dedup_by_key(|module| (module.path, module.literal.span.start));
         (providers, modules)
@@ -315,8 +373,18 @@ impl Project {
     /// modules it calls have, with the file each is in, as Terraform or OpenTofu
     /// reads them. The lock file in `dir` is for all of them. Also whether that
     /// is every constraint there is, which it is not when one of them calls a
-    /// module that is elsewhere.
-    fn constraints(&self, dir: &Path, opentofu: bool) -> (Vec<(&Path, &Constraint)>, bool) {
+    /// module that is elsewhere. When either tool can be the one, it has the
+    /// constraints of both.
+    fn constraints(&self, dir: &Path, tool: Option<bool>) -> (Vec<(&Path, &Constraint)>, bool) {
+        let Some(opentofu) = tool else {
+            let (mut found, complete) = self.constraints(dir, Some(false));
+            let (others, also) = self.constraints(dir, Some(true));
+            let places = |found: &[_]| found.iter().map(place).collect::<BTreeSet<_>>();
+            let same = places(&found) == places(&others);
+            found.extend(others);
+            let found = found.into_iter().unique_by(place).collect();
+            return (found, complete && also && same);
+        };
         let (mut found, mut seen) = (vec![], BTreeSet::new());
         let mut complete = true;
         let mut left = vec![dir.to_owned()];
@@ -344,6 +412,17 @@ impl Project {
 
 fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new(""))
+}
+
+/// Which constraint of the project it is.
+fn place<'a>((path, constraint): &(&'a Path, &'a Constraint)) -> (&'a Path, usize) {
+    (path, constraint.literal.span.start)
+}
+
+/// Configuration in JSON, which mise does not read.
+fn is_json(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| name.ends_with(".tf.json") || name.ends_with(".tofu.json"))
 }
 
 fn is_config(path: &Path) -> bool {
@@ -425,9 +504,11 @@ async fn newest_in_all(searches: &[Search<'_>], fits: impl Fn(&Version) -> bool)
                 && listed.iter().all(|versions| versions.contains(version))
                 && fits(version)
         };
-        let found = first.newest(None, fits).await?;
-        let Found::Move(version) = found else {
-            return Ok(found);
+        let version = match first.newest(None, fits).await? {
+            Found::Move(version) => version,
+            // Another registry has newer ones, which are not old enough.
+            Found::Current if below.is_some() => return Ok(Found::Wait),
+            found => return Ok(found),
         };
         for other in others {
             if !other.is_old_enough(&version).await? {
@@ -538,17 +619,27 @@ impl Updates<'_> {
         let asked = self.providers.iter().copied();
         let asked = asked.filter(|(_, c)| is_it(&c.address)).collect_vec();
         let locks = project.locks.iter().flat_map(|(path, file)| {
-            let locked = file.says.iter().map(move |locked| (path, locked));
-            locked.filter(|(_, locked)| is_it(&locked.address))
+            let locked = file
+                .says
+                .iter()
+                .map(move |locked| (path, &file.says, locked));
+            locked.filter(|(.., locked)| is_it(&locked.address))
         });
         // Each lock, with the constraints it has for the provider in files
         // here, and the ones it has from modules that are elsewhere.
         let locks = locks
-            .map(|(path, locked)| {
-                let opentofu = project.is_opentofu(locked);
-                let (known, complete) = project.constraints(parent(path), opentofu);
+            .map(|(path, all, locked)| {
+                let tool = project.tools[path];
+                let (known, complete) = project.constraints(parent(path), tool);
                 let known = known.into_iter().filter(|(_, c)| is_it(&c.address));
-                let known = known.collect_vec();
+                let mut known = known.collect_vec();
+                // The two public registries can each have it in one lock, with
+                // constraints of its own.
+                if all.iter().filter(|other| is_it(&other.address)).count() > 1 {
+                    let own =
+                        tool.map_or(project.default_host, |tool| REGISTRIES[usize::from(tool)]);
+                    known.retain(|(_, c)| c.address.host.as_deref().unwrap_or(own) == locked.host);
+                }
                 let here = known
                     .iter()
                     .map(|(path, c)| parts(path, c, &BTreeMap::new()));
@@ -574,9 +665,20 @@ impl Updates<'_> {
             && let Some((_, first)) = asked.first()
         {
             let elsewhere = locks.iter().flat_map(|(.., elsewhere, _)| elsewhere);
-            let elsewhere: Vec<Part> = elsewhere.cloned().collect();
+            let mut elsewhere: Vec<Part> = elsewhere.cloned().collect();
             let all = asked.iter().map(|(path, c)| parts(path, c, &raised));
             let all = all.collect::<Result<Vec<_>>>()?;
+            // Raising what a lock file that stays is for would leave its version
+            // outside the constraint.
+            let kept = project.kept.iter();
+            let kept = kept.filter(|(_, locked)| locked.iter().any(|l| is_it(&l.address)));
+            let kept = kept.flat_map(|(path, _)| project.constraints(parent(path), None).0);
+            let kept: BTreeSet<_> = kept.map(|constraint| place(&constraint)).collect();
+            for (asked, parts) in asked.iter().zip(&all) {
+                if kept.contains(&place(asked)) {
+                    elsewhere.extend(parts.iter().cloned());
+                }
+            }
             let address = locks
                 .first()
                 .map_or(&first.address, |(_, l, ..)| &l.address);
@@ -779,18 +881,18 @@ mod tests {
             ["hashicorp/aws", "hashicorp/random"]
         );
         // A lock is for the local modules its directory calls, too.
-        let (constraints, complete) = project.constraints(Path::new("env"), false);
+        let (constraints, complete) = project.constraints(Path::new("env"), Some(false));
         let texts = constraints.iter().map(|(_, c)| c.literal.text.as_str());
         assert_eq!(texts.collect_vec(), ["~> 5.0", ">= 4.0"]);
         assert!(complete);
         let call = "module \"g\" {\n  source = \"git::https://git.example/m\"\n}\n";
         write(root, "modules/x/calls.tf", call)?;
         let project = Project::read(root, &["broken".into()])?;
-        assert!(!project.constraints(Path::new("env"), false).1);
+        assert!(!project.constraints(Path::new("env"), Some(false)).1);
         std::fs::remove_file(root.join("modules/x/calls.tf"))?;
         // Leaving a file out leaves what it asks for unknown.
         let project = Project::read(root, &["broken".into(), "modules/x".into()])?;
-        assert!(!project.constraints(Path::new("env"), false).1);
+        assert!(!project.constraints(Path::new("env"), Some(false)).1);
 
         write(
             root,
@@ -827,7 +929,7 @@ mod tests {
         )?;
         let said = |exclude: &[PathBuf], opentofu: bool| -> Result<(String, bool)> {
             let project = Project::read(root, exclude)?;
-            let (found, complete) = project.constraints(Path::new(""), opentofu);
+            let (found, complete) = project.constraints(Path::new(""), Some(opentofu));
             Ok((
                 found.iter().map(|(_, c)| &c.literal.text).join(" "),
                 complete,
@@ -909,6 +1011,53 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn keeps_what_a_lock_says_when_either_tool_can_have_written_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let versions = |source: &str, version: &str| {
+            format!(
+                "terraform {{\n  required_providers {{\n    aws = {{\n      source = \"{source}\"\n      version = \"{version}\"\n    }}\n  }}\n}}\n"
+            )
+        };
+        let hosted = "registry.terraform.io/hashicorp/aws";
+        write(root, "main.tf", &versions(hosted, ">= 5.0"))?;
+        let lock = format!("provider \"{hosted}\" {{\n  version = \"5.1.0\"\n}}\n");
+        write(root, LOCK, &lock)?;
+        let read = || -> Result<(Option<bool>, String, bool)> {
+            let project = Project::read(root, &[])?;
+            let tool = project.tools[Path::new(LOCK)];
+            let (found, complete) = project.constraints(Path::new(""), tool);
+            let found = found.iter().map(|(_, c)| &c.literal.text).join(" ");
+            Ok((tool, found, complete))
+        };
+        // It makes no difference as long as both read the same files.
+        assert_eq!(read()?, (None, ">= 5.0".into(), true));
+        write(root, "main.tofu", &versions(hosted, "~> 5.0"))?;
+        assert_eq!(read()?, (None, ">= 5.0 ~> 5.0".into(), false));
+        // OpenTofu has a provider without a host from another registry.
+        write(root, "main.tofu", &versions("hashicorp/aws", "~> 5.0"))?;
+        assert_eq!(read()?, (Some(false), ">= 5.0".into(), true));
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_git_ignores_is_not_read_but_known() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git"))?;
+        write(root, ".gitignore", "*override.tf\n")?;
+        write(root, "main.tf", "")?;
+        let complete = || -> Result<bool> {
+            let project = Project::read(root, &[])?;
+            Ok(project.constraints(Path::new(""), None).1)
+        };
+        assert!(complete()?);
+        write(root, "override.tf", "")?;
+        assert!(!complete()?);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_symlink_counts_where_it_is() -> Result<()> {
@@ -921,7 +1070,7 @@ mod tests {
         symlink("../shared/versions.tf", root.join("env/versions.tf"))?;
         let constraints = |exclude: &[PathBuf]| -> Result<(Vec<PathBuf>, bool)> {
             let project = Project::read(root, exclude)?;
-            let (found, complete) = project.constraints(Path::new("env"), false);
+            let (found, complete) = project.constraints(Path::new("env"), Some(false));
             Ok((
                 found.iter().map(|(path, _)| path.to_path_buf()).collect(),
                 complete,
@@ -934,7 +1083,7 @@ mod tests {
         std::fs::create_dir(root.join("links"))?;
         symlink("../shared/versions.tf", root.join("links/versions.tf"))?;
         let project = Project::read(root, &[])?;
-        let (found, complete) = project.constraints(Path::new("links"), false);
+        let (found, complete) = project.constraints(Path::new("links"), Some(false));
         assert_eq!((found.len(), complete), (1, true));
         symlink("missing.tf", root.join("env/other.tf"))?;
         assert!(!constraints(&[])?.1);
