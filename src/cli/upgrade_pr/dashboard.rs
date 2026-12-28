@@ -26,7 +26,8 @@ const TITLE: &str = "Dependency dashboard";
 const STATE: &str = "<!-- mise dashboard state: ";
 const STATE_END: &str = " -->";
 
-/// A release that is too young for its group.
+/// A release that is too young for its group, or that has no build yet for a
+/// platform the lockfile has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::cli) struct Waiting {
     pub name: String,
@@ -34,6 +35,9 @@ pub(in crate::cli) struct Waiting {
     /// Whose package it is, since two providers can have one of the same name.
     /// None for a tool of mise's.
     pub provider: Option<String>,
+    /// The locked platforms it has no build for. None for one that is too young.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub platforms: BTreeSet<String>,
 }
 
 /// What the last run of a group found.
@@ -126,6 +130,19 @@ pub(in crate::cli) fn note_held(name: &str, version: &str) {
             name: name.into(),
             version: version.into(),
             provider: None,
+            platforms: BTreeSet::new(),
+        });
+    }
+}
+
+/// Notes that a tool's release waits for builds for `platforms`.
+pub(in crate::cli) fn note_missing_builds(name: &str, version: &str, platforms: BTreeSet<String>) {
+    if let Some(held) = HELD.lock().unwrap().as_mut() {
+        held.push(Waiting {
+            name: name.into(),
+            version: version.into(),
+            provider: None,
+            platforms,
         });
     }
 }
@@ -279,16 +296,32 @@ fn render(
             );
         }
         if status.waits() {
-            let shown = status.waiting.iter().take(limit);
-            let shown = shown.map(|w| format!("{} {}", code(&w.name), code(&w.version)));
-            let more = match status.more_waiting + status.waiting.len().saturating_sub(limit) {
-                0 => None,
-                more => Some(format!("{more} more")),
-            };
-            body.push_str(&format!(
-                "- Waiting for the minimum release age: {}\n",
-                shown.chain(more).join(", ")
-            ));
+            let mut young = vec![];
+            let mut unbuilt: BTreeMap<_, Vec<String>> = BTreeMap::new();
+            for w in status.waiting.iter().take(limit) {
+                let release = format!("{} {}", code(&w.name), code(&w.version));
+                match w.platforms.is_empty() {
+                    true => young.push(release),
+                    false => unbuilt.entry(&w.platforms).or_default().push(release),
+                }
+            }
+            let more = status.more_waiting + status.waiting.len().saturating_sub(limit);
+            if more > 0 {
+                young.push(format!("{more} more"));
+            }
+            if !young.is_empty() {
+                body.push_str(&format!(
+                    "- Waiting for the minimum release age: {}\n",
+                    young.join(", ")
+                ));
+            }
+            for (platforms, releases) in unbuilt {
+                body.push_str(&format!(
+                    "- Waiting for a build for {}: {}\n",
+                    platforms.iter().map(|platform| code(platform)).join(", "),
+                    releases.join(", ")
+                ));
+            }
         }
         if !status.closed.is_empty() {
             body.push_str(&format!(
@@ -349,6 +382,7 @@ mod tests {
                 name: name.into(),
                 version: version.into(),
                 provider: Some("npm".into()),
+                platforms: BTreeSet::new(),
             }],
             ..Default::default()
         }
@@ -383,6 +417,7 @@ mod tests {
             name: name.into(),
             version: version.into(),
             provider: (provider != "tool").then(|| provider.into()),
+            platforms: BTreeSet::new(),
         };
         // A tool and packages with one name.
         let before = Status {
@@ -501,6 +536,34 @@ mod tests {
     }
 
     #[test]
+    fn a_release_without_a_build_waits_for_it() {
+        let groups = names(&["tools"]);
+        let open = BTreeMap::new();
+        let mut status = waiting("node", "26.0.0");
+        for (name, platforms) in [
+            ("lychee", &["macos-arm64"][..]),
+            ("jq", &["macos-arm64"]),
+            ("fd", &["linux-arm64", "macos-arm64"]),
+        ] {
+            status.waiting.push(Waiting {
+                name: name.into(),
+                version: "2.0".into(),
+                provider: None,
+                platforms: platforms.iter().map(|p| p.to_string()).collect(),
+            });
+        }
+        let body = write("", &groups, &open, [("tools".into(), status)].into()).unwrap();
+        assert_eq!(
+            section(&body, "tools"),
+            "- Waiting for the minimum release age: `node` `26.0.0`\n\
+            - Waiting for a build for `linux-arm64`, `macos-arm64`: `fd` `2.0`\n\
+            - Waiting for a build for `macos-arm64`: `lychee` `2.0`, `jq` `2.0`"
+        );
+        // It outlives a run of other groups.
+        assert_eq!(write(&body, &groups, &open, Statuses::new()).unwrap(), body);
+    }
+
+    #[test]
     fn a_run_keeps_what_others_found() {
         let groups = names(&["tools", "cargo", "npm"]);
         let first = Statuses::from([
@@ -576,6 +639,7 @@ mod tests {
                     name: format!("package-{i}"),
                     version: "1.0.0".into(),
                     provider: Some("npm".into()),
+                    platforms: BTreeSet::new(),
                 })
                 .collect(),
             ..Default::default()

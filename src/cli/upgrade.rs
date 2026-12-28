@@ -878,7 +878,7 @@ impl Upgrade {
                 automerge: false,
                 release_notes: self.release_notes,
             };
-            return super::upgrade_pr::run(opts, Box::pin(self.run_tools()))
+            return super::upgrade_pr::run(&opts, Box::pin(self.run_tools()))
                 .await
                 .map(drop);
         }

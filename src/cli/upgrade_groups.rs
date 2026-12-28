@@ -42,6 +42,7 @@ use serde::{Deserialize, Serialize};
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
 use super::deps::upgrade::limits::Limits;
+use super::lock::LostPlatforms;
 use super::upgrade_pr::Outcome;
 use super::upgrade_pr::dashboard::{self, Status, Waiting};
 use crate::args::ToolArg;
@@ -49,6 +50,7 @@ use crate::config::config_file::config_root::spelled_project;
 use crate::config::shared_upgrade_prs::{self, SharedSource};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
+use crate::toolset::install_state::state_short;
 use crate::toolset::{ConfigScope, ToolsetBuilder};
 
 /// How old a release has to be for mise's own groups.
@@ -2074,6 +2076,7 @@ async fn waiting(mut req: Request, planned: &[Package]) -> Option<Vec<Waiting>> 
                 name: package.name,
                 version: to,
                 provider: Some(req.provider.clone()),
+                platforms: BTreeSet::new(),
             })
         })
         .collect();
@@ -2164,11 +2167,52 @@ async fn publish(
     carries: Vec<String>,
 ) -> Result<Outcome> {
     let result = publish_job(ctx, name, group, job, unplanned, retire, carries).await;
-    // The publisher read the upgraded config before it put the files back;
-    // the next pull request starts from them as they are.
-    crate::lockfile::forget_config_changes();
-    let reset = Config::reset().await.map(drop);
+    let reset = forget_upgrade().await;
     result.and_then(|outcome| reset.map(|()| outcome))
+}
+
+/// The publisher read the upgraded config before it put the files back; the
+/// next pull request starts from them as they are.
+async fn forget_upgrade() -> Result<()> {
+    crate::lockfile::forget_config_changes();
+    Config::reset().await.map(drop)
+}
+
+/// The tools among `tools`, by the names the config gives them, whose updates
+/// `err` says would drop a locked platform.
+fn losing_platforms(err: &eyre::Report, tools: &[String]) -> Result<Vec<HeldTool>> {
+    let Some(LostPlatforms(lost)) = err.downcast_ref() else {
+        return Ok(vec![]);
+    };
+    let mut held = vec![];
+    for name in tools {
+        let tool = name.parse::<ToolArg>()?;
+        let short = state_short(&tool.ba.short);
+        let mut releases: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for lost in lost.iter().filter(|lost| lost.short == short) {
+            let platforms = releases.entry(&lost.version).or_default();
+            platforms.insert(lost.platform.clone());
+        }
+        held.extend(releases.into_iter().map(|(version, platforms)| HeldTool {
+            name: name.clone(),
+            short: short.to_string(),
+            version: version.to_string(),
+            platforms,
+        }));
+    }
+    Ok(held)
+}
+
+/// A tool a group leaves at its locked version, because the version it would
+/// move to has no build for a platform the lockfile has.
+#[derive(Debug, PartialEq, Eq)]
+struct HeldTool {
+    /// Its name in the config.
+    name: String,
+    /// Its name in the lockfile, which is the one shown.
+    short: String,
+    version: String,
+    platforms: BTreeSet<String>,
 }
 
 async fn publish_job(
@@ -2228,14 +2272,8 @@ async fn publish_job(
         release_notes: Some(ctx.config.release_notes()),
     };
     if !tools {
-        return super::upgrade_pr::run(opts, async { Ok(()) }).await;
+        return super::upgrade_pr::run(&opts, async { Ok(()) }).await;
     }
-    let exclude = ctx
-        .all_tools
-        .iter()
-        .filter(|tool| !job.tools.contains(tool))
-        .map(|tool| tool.parse::<ToolArg>())
-        .collect::<Result<Vec<_>>>()?;
     // The group's release age is the project's word, which safe mode does not
     // let shorten the operator's.
     let minimum_release_age = group
@@ -2256,25 +2294,57 @@ async fn publish_job(
         .iter()
         .map(|tool| tool.parse::<ToolArg>())
         .collect::<Result<Vec<_>>>()?;
-    let upgrade = super::upgrade::Upgrade::for_group(super::upgrade::GroupUpgrade {
-        exclude,
-        bump: group.bump || group.pin,
-        pin: group.pin,
-        requirement_only,
-        skills: job.skills,
-        skill_names: ctx.skill_names.clone(),
-        jobs: ctx.args.jobs,
-        raw: ctx.args.raw,
-    });
-    // The group's age applies below a tool's own minimum_release_age, not as
-    // --minimum-release-age does, which would override it. It is set only
-    // while the group's tools upgrade, not while the publisher reads the
-    // versions before and after, which may include tools of other groups.
-    let tools = async move {
-        let _age = minimum_release_age.map(GroupReleaseAge::set);
-        upgrade.run_tools().await
-    };
-    super::upgrade_pr::run(opts, Box::pin(tools)).await
+    let mut take = job.tools;
+    loop {
+        let exclude = ctx
+            .all_tools
+            .iter()
+            .filter(|tool| !take.contains(tool))
+            .map(|tool| tool.parse::<ToolArg>())
+            .collect::<Result<Vec<_>>>()?;
+        let upgrade = super::upgrade::Upgrade::for_group(super::upgrade::GroupUpgrade {
+            exclude,
+            bump: group.bump || group.pin,
+            pin: group.pin,
+            requirement_only: requirement_only.clone(),
+            skills: job.skills,
+            skill_names: ctx.skill_names.clone(),
+            jobs: ctx.args.jobs,
+            raw: ctx.args.raw,
+        });
+        // The group's age applies below a tool's own minimum_release_age, not as
+        // --minimum-release-age does, which would override it. It is set only
+        // while the group's tools upgrade, not while the publisher reads the
+        // versions before and after, which may include tools of other groups.
+        let age = minimum_release_age.clone();
+        let tools = async move {
+            let _age = age.map(GroupReleaseAge::set);
+            upgrade.run_tools().await
+        };
+        let err = match super::upgrade_pr::run(&opts, Box::pin(tools)).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => err,
+        };
+        // A release can come out before all of its builds. Its tool waits for
+        // them at the version it has, and the group updates the others.
+        let held = losing_platforms(&err, &take)?;
+        if held.is_empty() {
+            return Err(err);
+        }
+        for tool in &held {
+            warn!(
+                "upgrade group {name} leaves {} as it is: {} has no build for {}, which the lockfile has",
+                tool.short,
+                tool.version,
+                tool.platforms.iter().join(", ")
+            );
+            dashboard::note_missing_builds(&tool.short, &tool.version, tool.platforms.clone());
+        }
+        // Every round leaves out at least one more tool.
+        take.retain(|tool| !held.iter().any(|held| held.name == *tool));
+        // The checkout is back as it was.
+        forget_upgrade().await?;
+    }
 }
 
 /// The release age a group gives its tools while they upgrade, put back as
@@ -2514,6 +2584,7 @@ mod tests {
         assert!(subject(breaking_only, true).render("x").is_err());
     }
 
+    use super::super::lock::LostPlatform;
     use super::*;
 
     fn group(toml: &str) -> UpgradePrGroup {
@@ -2803,6 +2874,35 @@ mod tests {
                 .error
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_a_lost_platform_of_the_groups_own_tools_holds_them_back() {
+        let lost = |short: &str, platform: &str| LostPlatform {
+            short: short.into(),
+            version: "2.0".into(),
+            platform: platform.into(),
+            locked: vec!["1.0".into()],
+        };
+        let err: eyre::Report = LostPlatforms(vec![
+            lost("lychee", "macos-arm64"),
+            lost("lychee", "linux-arm64"),
+            lost("other", "macos-arm64"),
+        ])
+        .into();
+        let err = err.wrap_err("while locking");
+        let tools = ["jq".to_string(), "lychee".to_string()];
+        assert_eq!(
+            losing_platforms(&err, &tools).unwrap(),
+            [HeldTool {
+                name: "lychee".into(),
+                short: "lychee".into(),
+                version: "2.0".into(),
+                platforms: ["linux-arm64".to_string(), "macos-arm64".to_string()].into(),
+            }]
+        );
+        assert_eq!(losing_platforms(&err, &tools[..1]).unwrap(), []);
+        assert_eq!(losing_platforms(&eyre!("{err}"), &tools).unwrap(), []);
     }
 
     #[test]

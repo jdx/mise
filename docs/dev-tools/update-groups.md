@@ -297,6 +297,9 @@ Groups are matched in the order they appear in `mise.toml`:
   including for a group's `dir`, even when that subdirectory has a table of its
   own. Global config cannot declare groups. With [`extends`](#extends), the
   shared groups match after the ones that file adds.
+- A tool stays at its locked version, with a warning, while its new release has
+  no build for a platform that `mise.lock` has. The group updates its other
+  tools, and the next run tries again.
 - If a group fails, mise reports the error, runs the remaining groups, and
   exits non-zero at the end.
 

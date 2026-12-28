@@ -480,7 +480,7 @@ pub(super) enum Outcome {
     LeftAlone,
 }
 
-pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<Outcome>
+pub(super) async fn run<F>(opts: &PrOptions, run: F) -> Result<Outcome>
 where
     F: std::future::Future<Output = Result<()>>,
 {
@@ -535,7 +535,7 @@ where
     git.check_unflagged(command)?;
 
     let config = Config::get().await?;
-    let before = Snapshot::take(&config, &opts, &git.root).await?;
+    let before = Snapshot::take(&config, opts, &git.root).await?;
     let mut known = before.source_paths(&config);
     known.extend(config_paths(&config, &git.root));
     let project = opts.project_files(&git)?;
@@ -637,7 +637,7 @@ where
     let named = std::cell::RefCell::new(vec![]);
     let notes = std::cell::RefCell::new(None);
     let result = publish(
-        &opts,
+        opts,
         &git,
         repo,
         &target,

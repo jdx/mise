@@ -2,7 +2,7 @@
 
 # With `dashboard = true`, `mise upgrade --pr` keeps one issue that lists, for
 # each group, its open pull requests, the releases that wait for their release
-# age, the updates someone closed, and whether its last run failed. A run of
+# age or for a build, the updates someone closed, and whether its last run failed. A run of
 # some groups keeps what the others found. A stand-in for GitHub answers on
 # loopback: the API, the releases of a tool, and git's smart HTTP protocol for
 # a local bare repository.
@@ -33,6 +33,8 @@ GIT_ROOT = sys.argv[2]
 BOT = {"login": "mise-bot", "type": "Bot"}
 REPO = "/api/v3/repos/acme/app"
 RELEASES = "/api/v3/repos/acme/tool/releases"
+# Its 1.1.0 has no build for LOG.lost, a platform, while that file exists.
+PARTIAL = "/api/v3/repos/acme/partial/releases"
 NOW = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 TAGS = {"v2.0.0": NOW, "v1.1.0": "2026-01-02T00:00:00Z", "v1.0.0": "2026-01-01T00:00:00Z"}
 COMMENTS = []
@@ -51,7 +53,14 @@ ITEMS = [
 ]
 
 
-def release(host, tag):
+def lost(tag):
+    if tag != "v1.1.0" or not os.path.exists(LOG + ".lost"):
+        return ""
+    with open(LOG + ".lost") as f:
+        return f.read().strip()
+
+
+def release(host, tag, lost=""):
     url = f"http://{host}/dl/{tag}/tool-"
     return {
         "tag_name": tag,
@@ -62,6 +71,7 @@ def release(host, tag):
         "assets": [
             {"name": f"tool-{name}", "browser_download_url": url + name, "url": url + name}
             for name in ("linux-x64", "linux-arm64", "macos-x64", "macos-arm64")
+            if name != lost
         ],
     }
 
@@ -163,6 +173,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, [release(host, tag) for tag in TAGS if first])
         if path.removeprefix(RELEASES + "/tags/") in TAGS:
             return self.send(200, release(host, path.rsplit("/", 1)[1]))
+        if path == PARTIAL:
+            return self.send(200, [release(host, tag, lost(tag)) for tag in TAGS if first])
+        if path.removeprefix(PARTIAL + "/tags/") in TAGS:
+            tag = path.rsplit("/", 1)[1]
+            return self.send(200, release(host, tag, lost(tag)))
         self.record()
         if path == REPO + "/issues":
             # LOG.refuse makes issues fail, as for a token without access.
@@ -420,6 +435,52 @@ mise upgrade --pr --group hex
 assert "writes 4" "$old"
 assert "writes $new" "1"
 assert_contains "curl -fsS http://127.0.0.1:$HTTP_PORT/item/$new | jq -r .body" "### hex"
+
+# A release without a build for a locked platform waits for it: the group updates
+# its other tools and does not fail, and the next run tries again. The default
+# lockfile mode refuses such a release, so this leaves the harness's merge mode.
+case "$(uname -s)" in
+  Darwin) other=linux-x64 ;;
+  *) other=macos-arm64 ;;
+esac
+echo "$other" >"$API_LOG.lost"
+cat >partial.toml <<EOF
+[tools]
+"github:acme/partial" = { version = "1.0.0", api_url = "http://127.0.0.1:$HTTP_PORT/api/v3" }
+EOF
+mkdir held
+sed "s|\[tools\]|&\n\"github:acme/tool\" = { version = \"1.0.0\", api_url = \"http://127.0.0.1:$HTTP_PORT/api/v3\" }|" partial.toml >held/mise.toml
+rm partial.toml
+cat >>mise.toml <<'EOF'
+
+[upgrade_prs.groups.held]
+dir = "held"
+tools = ["*"]
+bump = true
+EOF
+mise trust -q held
+(cd held && mise install && mise lock)
+assert_contains "cat held/mise.lock" "$other"
+git add -A
+git commit -qm "a tool whose next release lacks a build"
+git push -q "$REMOTE" HEAD:main
+out=$(MISE_LOCKFILE_MODE=generate mise upgrade --pr --group held 2>&1) || fail "the group failed: $out"
+[[ $out == *"upgrade group held leaves github:acme/partial as it is: 1.1.0 has no build for $other, which the lockfile has"* ]] ||
+  fail "no warning: $out"
+assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/tool" = { version = "1.1.0"'
+assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/partial" = { version = "1.0.0"'
+assert "git -C $REMOTE show mise/upgrade-held:held/mise.lock | grep '^version = ' | sort" 'version = "1.0.0"
+version = "1.1.0"'
+assert "git status --porcelain" ""
+assert_contains "row $new held" "- Waiting for a build for \`$other\`: \`github:acme/partial\` \`1.1.0\`"
+assert_not_contains "row $new held" "failed"
+
+# Once the build is there, so is the update.
+rm "$API_LOG.lost"
+MISE_LOCKFILE_MODE=generate mise upgrade --pr --group held
+assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.toml" '"github:acme/partial" = { version = "1.1.0"'
+assert_contains "git -C $REMOTE show mise/upgrade-held:held/mise.lock" "$other"
+assert_not_contains "row $new held" "Waiting for a build"
 
 # It is off unless the project asks for it.
 sed 's/^dashboard = true$//' mise.toml >mise.toml.new

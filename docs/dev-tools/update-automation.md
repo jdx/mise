@@ -208,6 +208,7 @@ groups or use the built-in ones:
 
 - Open: #12
 - Waiting for the minimum release age: `node` `26.1.0`
+- Waiting for a build for `macos-arm64`: `lychee` `0.25.0`
 
 ### cargo
 
@@ -223,6 +224,9 @@ groups or use the built-in ones:
   `minimum_release_age`. A provider that refreshes its lockfile as a whole does
   not say which releases it held back, so only tools, actions, images, `bump`
   updates and custom providers with a `plan` command are listed.
+- **Waiting for a build** lists tools whose newer release has no build for a
+  platform that `mise.lock` has. The group leaves those tools at their locked
+  version and updates the others.
 - **Closed** lists [pull requests someone closed](/dev-tools/upgrade-prs.html#closed-pull-requests)
   whose updates are still the newest ones.
 - **Failed** links to the workflow run. The error itself stays in the log, since
