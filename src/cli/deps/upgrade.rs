@@ -4,6 +4,7 @@ mod bump;
 mod cargo_lock;
 mod ci;
 mod custom;
+mod flakes;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod inputs;
@@ -43,6 +44,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
 /// Select git-submodule explicitly to move submodules to newer commits of
 /// their branch, or from one version tag to the next.
+/// Select nix explicitly to update the inputs in flake.lock, without Nix.
 /// Select terraform explicitly to update .terraform.lock.hcl files here and in
 /// subdirectories. Add --bump to raise provider and module constraints in *.tf
 /// files. Neither Terraform nor OpenTofu is run.
@@ -84,7 +86,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, submodules, Terraform, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -92,7 +94,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Skip a named GitHub Action, Docker image, git submodule, or Terraform provider or module (repeatable)
+    /// Skip a named GitHub Action, Docker image, git submodule, Nix flake input, or Terraform provider or module (repeatable)
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
@@ -120,9 +122,9 @@ pub(super) struct DepsUpgrade {
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, the workflows, Dockerfiles and Compose files docker and
-    /// github-actions edit, the files terraform edits, or the commits
-    /// git-submodule records) to the
-    /// `mise/deps-<provider>` branch, or `mise/deps` without a provider
+    /// github-actions edit, flake.lock, the files terraform edits, or the commits
+    /// git-submodule records) to the `mise/deps-<provider>` branch, or
+    /// `mise/deps` without a provider
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own

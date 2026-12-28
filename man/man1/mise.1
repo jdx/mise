@@ -9923,15 +9923,16 @@ Pins each input that flake.nix declares, as `nix flake lock` does, without
 Nix. Inputs that are already locked and still match flake.nix keep their
 revision. Use `mise nix update` to move them.
 
-Only this command and `mise nix update` write flake.lock. Other flake
-commands leave the checkout untouched, and mise.lock is separate. In a Git
-repository, add the new file with `git add flake.lock`: a flake sees only
-files in the index.
+Only this command, `mise nix update` and `mise deps upgrade nix` write
+flake.lock. Other flake commands leave the checkout untouched, and mise.lock
+is separate. In a Git repository, add the new file with `git add flake.lock`:
+a flake sees only files in the index.
 
-Requires a trusted project on Linux or macOS. An input needs an explicit
-URL such as github:NixOS/nixpkgs/nixos\-unstable: mise does not look up
-names in the flake registry. It uses HTTPS without credentials and, unless
-a proxy is configured, connects only to public hosts.
+Requires a trusted project, and a mise built with the `nix` feature on Linux
+or macOS. An input needs an explicit URL such as
+github:NixOS/nixpkgs/nixos\-unstable: mise does not look up names in the
+flake registry. It uses HTTPS without credentials and, unless a proxy is
+configured, connects only to public hosts.
 .PP
 \fBUsage:\fR mise nix lock [OPTIONS] [<FLAKE>]
 .PP
@@ -10188,9 +10189,10 @@ Locks each input to the newest revision of what flake.nix declares, as
 `nix flake update` does, without Nix. Name inputs to update only those.
 Creates flake.lock if it is missing.
 
-Only this command and `mise nix lock` write flake.lock. mise.lock is
-separate: update its tools with `mise upgrade`. Requires a trusted project
-on Linux or macOS, and a network connection for remote inputs.
+To open a pull request with the update, use `mise deps upgrade nix \-\-pr`.
+mise.lock is separate: update its tools with `mise upgrade`. Requires a
+trusted project, a mise built with the `nix` feature on Linux or macOS, and
+a network connection for remote inputs.
 .PP
 \fBUsage:\fR mise nix update [OPTIONS] [<INPUTS>] ...
 .PP
@@ -11520,9 +11522,7 @@ Select github\-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh\-actions\-lock.
 Select git\-submodule explicitly to move submodules to newer commits of
 their branch, or from one version tag to the next.
-Select terraform explicitly to update .terraform.lock.hcl files here and in
-subdirectories. Add \-\-bump to raise provider and module constraints in *.tf
-files. Neither Terraform nor OpenTofu is run.
+Select nix explicitly to update the inputs in flake.lock, without Nix.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -11544,21 +11544,21 @@ Limit updates to releases older than a duration (7d) or published by a date (202
 Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update \-\-precise.
 .TP
 \fB\-\-bump\fR
-Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
+Raise requirements, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges.
+Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
-Select packages for Bundler, Cargo, Go, submodules, Terraform, planners or \-\-bump (repeatable)
+Select packages for Bundler, Cargo, Go, submodules, Nix inputs, planners or \-\-bump (repeatable)
 .TP
 \fB\-\-exclude\-path\fR \fI<PATH>\fR
-Skip this project\-relative file or directory with docker or terraform (repeatable)
+Skip this project\-relative file or directory with docker (repeatable)
 .TP
 \fB\-\-exclude\-package\fR \fI<NAME>\fR
-Skip a named GitHub Action, Docker image, git submodule, or Terraform provider or module (repeatable)
+Skip a named GitHub Action, Docker image, git submodule or Nix flake input (repeatable)
 .TP
 \fB\-\-age\-exclude\fR \fI<NAME>\fR
-Exempt a crate, GitHub Actions repository, Docker image, git submodule, or Terraform provider or module from \-\-minimum\-release\-age (repeatable)
+Exempt a crate, GitHub Actions repository, Docker image or git submodule from \-\-minimum\-release\-age (repeatable)
 .TP
 \fB\-\-json\fR
 Print proposed changes with \-\-dry\-run for a planner or \-\-bump
@@ -11569,7 +11569,7 @@ Preview changes from planners and print other commands without running them
 \fB\-\-pr\fR
 Commit the update to a branch and open a GitHub pull request for it
 
-Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, the workflows, Dockerfiles and Compose files docker and github\-actions edit, the files terraform edits, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, the workflows, Dockerfiles and Compose files docker and github\-actions edit, flake.lock, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
 
 A later run force\-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 

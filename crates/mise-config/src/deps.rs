@@ -40,6 +40,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "github-actions",
     "docker",
     "git-submodule",
+    "nix",
     "terraform",
 ];
 
