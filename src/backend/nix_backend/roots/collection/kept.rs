@@ -93,14 +93,15 @@ impl<'a> State<'a> {
         // One that stays itself is no use to wait for, and can hide one that a tool uses.
         let user = users.clone().find(|user| !stays(user));
         if let Some(user) = user {
-            let otherwise = if self.repairable {
+            // A repair only helps if a tool is reinstalled then, which restores this package.
+            let used = if self.repairable {
                 format!("run `mise nix store repair {path}` and reinstall the tools that use it")
             } else {
                 "leave it, as this older store can't set it aside".to_string()
             };
             return format!(
-                "{} still needs it. If no tool or damaged package uses that, a later cleanup \
-                 removes it, and then says how to remove this one. Otherwise {otherwise}",
+                "{} still needs it. If a tool uses that, {used}. Otherwise a later cleanup removes \
+                 it, unless another damaged package needs it, and then says how to remove this one",
                 name(&user.store_path)
             );
         }

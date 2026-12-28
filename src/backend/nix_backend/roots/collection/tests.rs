@@ -786,10 +786,7 @@ fn a_package_that_stays_itself_is_not_one_to_wait_for() -> Result<()> {
     let stores = f.lock()?;
     let store = &stores.managed[0];
     let text = warning(store, &f.client, &store.preview(&f.client, 1)?)?;
-    let expected = format!(
-        "{} still needs it. If no tool or damaged package uses that",
-        name(&user)
-    );
+    let expected = format!("{} still needs it. If a tool uses that", name(&user));
     assert!(text.contains(&expected), "{text}");
     Ok(())
 }

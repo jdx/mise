@@ -226,8 +226,8 @@ where
         {
             let text = text.replace(&format!(". {FIX}"), "");
             return eyre!(
-                "{text}. Nothing was removed, because it could name something that is still \
-                 needed. Run `mise nix store repair {path}`, then reinstall the tools that use it"
+                "{text}. Nothing was removed from this store, because it could name something that is \
+                 still needed. Run `mise nix store repair {path}`, then reinstall the tools that use it"
             );
         }
         if let Some((before, _)) = text.split_once(DAMAGED)
