@@ -430,7 +430,8 @@ fn written_homebrew_metadata_hands_the_cask_to_homebrew() -> Result<()> {
     file::create_dir_all(token_dir.join("2.40.0"))?;
     assert_eq!(homebrew_installed_version("example")?, None);
 
-    write_homebrew_metadata(&token_dir, "example", "2.40.0", true)?;
+    let appdir = Path::new("/Users/me/Applications");
+    write_homebrew_metadata(&token_dir, "example", "2.40.0", true, appdir)?;
 
     let versions = token_dir.join(".metadata/2.40.0");
     let stamps = std::fs::read_dir(&versions)?.collect::<Result<Vec<_>, _>>()?;
@@ -450,6 +451,11 @@ fn written_homebrew_metadata_hands_the_cask_to_homebrew() -> Result<()> {
     assert_eq!(receipt["arch"], "arm64");
     assert_eq!(receipt["source"]["tap"], "homebrew/cask");
     assert_eq!(receipt["source"]["version"], "2.40.0");
+    let config = mise_util::file::read_to_string(token_dir.join(".metadata/config.json"))?;
+    assert_eq!(
+        config,
+        r#"{"explicit":{"appdir":"/Users/me/Applications"}}"#
+    );
     // The install time is the version directory's, not the handoff time.
     let meta = token_dir.join("2.40.0").metadata()?;
     let created = meta.created().or_else(|_| meta.modified())?;
@@ -460,6 +466,75 @@ fn written_homebrew_metadata_hands_the_cask_to_homebrew() -> Result<()> {
         homebrew_installed_version("example")?.as_deref(),
         Some("2.40.0")
     );
+    Ok(())
+}
+
+#[test]
+fn homebrew_keeps_custom_appdir_unless_the_cask_hardcodes_applications() {
+    let default = Path::new("/Applications");
+    let custom = Path::new("/Users/me/Applications");
+    let keeps = |artifacts: serde_json::Value| {
+        let mut cask = test_cask("example", "1.0.0");
+        cask.artifacts = artifacts.as_array().unwrap().clone();
+        assert!(homebrew_keeps_app_dir(&cask, default));
+        homebrew_keeps_app_dir(&cask, custom)
+    };
+    // The API adds the default location beside every app stanza.
+    assert!(keeps(serde_json::json!([
+        {"app": ["Foo.app"], "target": "/Applications/Foo.app"},
+        {"binary": ["$APPDIR/Foo.app/Contents/MacOS/foo"]},
+        {"uninstall": [{"delete": "/Applications/Foo.app"}]},
+    ])));
+    assert!(!keeps(serde_json::json!([
+        {"app": ["Foo.app", {"target": "/Applications/Foo.app"}]},
+    ])));
+    assert!(!keeps(serde_json::json!([
+        {"app": ["Foo.app"]},
+        {"binary": ["/Applications/Foo.app/Contents/MacOS/foo"]},
+    ])));
+    // The pkg puts the app there itself, so the appdir does not matter.
+    assert!(keeps(serde_json::json!([
+        {"pkg": ["Foo.pkg"]},
+        {"binary": ["/Applications/Foo.app/Contents/MacOS/foo"]},
+    ])));
+}
+
+#[test]
+fn existing_install_is_handed_over_with_the_appdir_in_its_receipt() -> Result<()> {
+    let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+    let tmp = tempfile::tempdir()?;
+    let _guard = BrewPrefixGuard::set(tmp.path());
+    let mut cask = test_cask("example", "2.0.0");
+    // The setting moved since the install; the receipt still decides.
+    cask.appdir = Some(PathBuf::from("/Users/me/Elsewhere"));
+    cask.artifacts = vec![serde_json::json!({"app": ["Foo.app"]})];
+    let dir = |cask: &Cask, apps: &[&str]| -> Result<Option<PathBuf>> {
+        let receipt: CaskReceipt =
+            toml::from_str(&format!("version = \"1.0.0\"\napps = {apps:?}"))?;
+        installed_app_dir(cask, &receipt)
+    };
+    let some = |path: &str| Some(PathBuf::from(path));
+
+    let custom = "/Users/me/Applications";
+    let custom_app = "/Users/me/Applications/Foo.app";
+    assert_eq!(dir(&cask, &[custom_app])?, some(custom));
+    assert_eq!(
+        dir(&cask, &["/Applications/Foo.app"])?,
+        some("/Applications")
+    );
+    assert_eq!(dir(&cask, &["/Applications/Foo.app", custom_app])?, None);
+    assert_eq!(dir(&cask, &[])?, None);
+
+    cask.artifacts = vec![serde_json::json!({
+        "app": ["Foo.app", {"target": "/Applications/Sub/Foo.app"}]
+    })];
+    let default_app = "/Applications/Sub/Foo.app";
+    assert_eq!(dir(&cask, &[default_app])?, some("/Applications"));
+    assert_eq!(dir(&cask, &["/Users/me/Applications/Sub/Foo.app"])?, None);
+
+    // Nothing was placed in an appdir, so the current one is recorded.
+    cask.artifacts = vec![serde_json::json!({"font": ["Foo.ttf"]})];
+    assert_eq!(dir(&cask, &[])?, some("/Users/me/Elsewhere"));
     Ok(())
 }
 

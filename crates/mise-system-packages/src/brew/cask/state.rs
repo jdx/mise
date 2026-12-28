@@ -130,7 +130,9 @@ pub(super) fn ensure_homebrew_did_not_take_ownership(token: &str, stage: &Path) 
 /// `INSTALL_RECEIPT.json` (Homebrew's `Cask::Tab`), which `brew info` reads for
 /// the install time and whether the cask was installed on request. The receipt
 /// omits `uninstall_artifacts`, so `brew uninstall` still reads the cask
-/// definition, as it does for a cask without that key. Once this exists mise
+/// definition, as it does for a cask without that key. `config.json` records
+/// `appdir`, the directory mise installed apps into, the way Homebrew records
+/// `--appdir`, so `brew upgrade` puts the app back there. Once this exists mise
 /// treats the cask as Homebrew's (see [`homebrew_metadata_present`]), so
 /// `brew upgrade` takes over.
 pub(super) fn write_homebrew_metadata(
@@ -138,6 +140,7 @@ pub(super) fn write_homebrew_metadata(
     token: &str,
     version: &str,
     on_request: bool,
+    appdir: &Path,
 ) -> Result<()> {
     let timestamp = jiff::Timestamp::now()
         .strftime("%Y%m%d%H%M%S%.3f")
@@ -159,8 +162,12 @@ pub(super) fn write_homebrew_metadata(
         on_request,
         install_time(&token_dir.join(version)),
     ))?;
+    let config = serde_json::to_vec(&serde_json::json!({
+        "explicit": { "appdir": appdir.to_string_lossy() },
+    }))?;
     let published = write_durable_file(&record, b"{}")
         .and_then(|()| write_durable_file(&stage.join("INSTALL_RECEIPT.json"), &receipt))
+        .and_then(|()| write_durable_file(&stage.join("config.json"), &config))
         .and_then(|()| file::rename(&stage, token_dir.join(".metadata")));
     if published.is_err() {
         let _ = file::remove_all(&stage);
@@ -216,17 +223,83 @@ pub(super) fn is_official_cask_request(name: &str) -> bool {
 /// Whether the Homebrew metadata handoff applies to this cask.
 ///
 /// Homebrew only reads a Caskroom that is its own, and mise records casks under
-/// `/opt/homebrew`, which is a real Homebrew prefix only on Apple Silicon. A
-/// cask installed outside the default application directory is excluded
-/// because `brew upgrade` would reinstall it into `/Applications`.
+/// `/opt/homebrew`, which is a real Homebrew prefix only on Apple Silicon.
+/// Whether Homebrew would keep the cask's apps where they are is a separate
+/// question: see [`homebrew_keeps_app_dir`].
 pub(super) fn homebrew_handoff_applies(cask: &Cask, request: &PackageRequest) -> bool {
     cfg!(all(target_os = "macos", target_arch = "aarch64"))
         && cask.manager.uses_homebrew_caskroom()
         && request.tap_url.is_none()
         && is_official_cask_request(&request.name)
-        && cask.appdir.is_none()
-        && mise_util::env::var(APP_DIR_ENV).map_or(true, |dir| dir.is_empty())
         && homebrew_recovers_uninstall_safely()
+}
+
+/// Whether `brew upgrade` leaves the cask's apps in `appdir` once the handoff
+/// records it.
+///
+/// Homebrew applies its appdir only to relative targets. mise also relocates a
+/// literal `/Applications/...` path, so a cask that has one would move back, or
+/// fail to upgrade when the path names the app that was relocated.
+pub(super) fn homebrew_keeps_app_dir(cask: &Cask, appdir: &Path) -> bool {
+    appdir == Path::new(DEFAULT_APP_DIR) || !hardcodes_default_app_dir(cask)
+}
+
+/// Whether a cask that installs an app names a literal `/Applications/...` path
+/// in an install artifact. A pkg cask may too, but its pkg chooses where the app
+/// goes, whatever the appdir is.
+fn hardcodes_default_app_dir(cask: &Cask) -> bool {
+    fn names_default_app_dir(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(value) => Path::new(value).starts_with(DEFAULT_APP_DIR),
+            serde_json::Value::Array(values) => values.iter().any(names_default_app_dir),
+            serde_json::Value::Object(values) => values.values().any(names_default_app_dir),
+            _ => false,
+        }
+    }
+    (has_artifact_type(cask, "app") || is_suite_cask(cask))
+        && cask
+            .artifacts
+            .iter()
+            .filter_map(serde_json::Value::as_object)
+            .flatten()
+            // A `target` beside the stanza is the API's rendering of the default
+            // location, not something the cask declares.
+            .filter(|(kind, _)| !matches!(kind.as_str(), "target" | "uninstall" | "zap"))
+            .any(|(_, value)| names_default_app_dir(value))
+}
+
+/// The appdir an installed cask's apps went to, from its receipt: the current
+/// setting may have changed since. `None` when the receipt does not settle it or
+/// Homebrew would not keep the apps there.
+pub(super) fn installed_app_dir(cask: &Cask, receipt: &CaskReceipt) -> Result<Option<PathBuf>> {
+    let artifacts = cask_artifacts(cask)?;
+    if hardcodes_default_app_dir(cask) {
+        let mut in_default = cask.clone();
+        in_default.appdir = Some(PathBuf::from(DEFAULT_APP_DIR));
+        return Ok(
+            (artifacts.app_target_paths_for(&in_default)? == receipt.apps)
+                .then(|| PathBuf::from(DEFAULT_APP_DIR)),
+        );
+    }
+    if receipt.apps.is_empty() && !artifacts.apps.is_empty() {
+        return Ok(None);
+    }
+    // These two locations do not depend on the appdir, in Homebrew or in mise.
+    let fixed = [
+        input_method_dir(),
+        super::super::prefix::prefix().join("Applications"),
+    ];
+    let mut dirs = receipt
+        .apps
+        .iter()
+        .filter(|app| !fixed.iter().any(|dir| app.starts_with(dir)))
+        .map(|app| app.parent());
+    match dirs.next() {
+        Some(first) => Ok(first
+            .filter(|_| dirs.all(|dir| dir == first))
+            .map(Path::to_path_buf)),
+        None => cask_target_app_dir(cask).map(Some),
+    }
 }
 
 /// Oldest Homebrew that loads the signed cask definition when it recovers

@@ -1179,11 +1179,14 @@ impl BrewCaskManager {
         file::remove_all(stage)?;
         if manager_options.brew_cask_homebrew_metadata()
             && homebrew_handoff_applies(&cask, req)
+            && let Ok(appdir) = cask_target_app_dir(&cask)
+            && homebrew_keeps_app_dir(&cask, &appdir)
             && let Err(err) = write_homebrew_metadata(
                 &caskroom_token,
                 &cask.token,
                 &cask.version,
                 ancestry.tokens.is_empty() || ancestry.requested.contains(&cask.token),
+                &appdir,
             )
         {
             warn!(
@@ -1491,21 +1494,19 @@ impl SystemPackageManager for BrewCaskManager {
             if !matches!(homebrew_metadata_present(&cask.token), Ok(false)) {
                 continue;
             }
-            // The current appdir setting says nothing about where an existing install
-            // went; its receipt does. Homebrew would reinstall into /Applications.
-            if previous_receipt(&cask)?.is_some_and(|receipt| {
-                receipt.apps.iter().any(|app| {
-                    !app.starts_with(DEFAULT_APP_DIR) && !app.starts_with(input_method_dir())
-                })
-            }) {
+            let Some(receipt) = previous_receipt(&cask)? else {
                 continue;
-            }
+            };
+            let Some(appdir) = installed_app_dir(&cask, &receipt)? else {
+                continue;
+            };
             if let Some(version) = mise_installed_cask_version(&cask)?
                 && let Err(err) = write_homebrew_metadata(
                     &caskroom_token_dir(cask.manager, &cask.token),
                     &cask.token,
                     &version,
                     true,
+                    &appdir,
                 )
             {
                 warn!(

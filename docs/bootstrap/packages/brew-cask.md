@@ -258,12 +258,18 @@ Homebrew](#casks-installed-by-homebrew) describes: mise leaves it alone from the
 on, and `apply`, `upgrade` and `prune` skip it. A cask mise installed earlier
 gets the metadata on the next `apply`. Casks from third-party taps stay with
 mise, because Homebrew's record names only the token and would look it up in
-`homebrew/cask`. So do casks installed outside the default application
-directory (an `appdir` entry or `MISE_BREW_CASK_OPT_APPDIR`), which
-`brew upgrade` would reinstall into `/Applications`. The setting applies on
-Apple Silicon Macs only, where mise's Caskroom is Homebrew's, and only when
-Homebrew is 6.0.22 or newer: older releases recover a cask's uninstall steps
-from an unsigned endpoint when the receipt has none
+`homebrew/cask`.
+
+The [application directory](#overriding-the-application-directory) carries over.
+mise records where it put the app in `.metadata/config.json`, as
+`brew install --cask --appdir` does, so `brew upgrade` keeps an app in
+`~/Applications` there. Homebrew does not relocate a cask that spells out an
+`/Applications/...` path, so if mise installed such a cask somewhere else, it
+stays with mise.
+
+The setting applies on Apple Silicon Macs only, where mise's Caskroom is
+Homebrew's, and only when Homebrew is 6.0.22 or newer: older releases recover a
+cask's uninstall steps from an unsigned endpoint when the receipt has none
 ([GHSA-rg9r-ppxp-87hm](https://github.com/Homebrew/brew/security/advisories/GHSA-rg9r-ppxp-87hm)),
 so mise leaves the cask alone there.
 
