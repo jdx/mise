@@ -208,6 +208,8 @@ pub(super) fn recorded_entry<'a>(
 /// ([`CondaBackend::locked_download_url`]). An md5 or sha1 pin is replaced by
 /// the sha256 of the artifact it matched. A record the lockfile already has
 /// exactly as it would be written is not checked: nothing in it changes.
+/// In safe mode a record that changes keeps no URL that only a project's
+/// lockfile names, so none is requested ([`names_no_downloads`]).
 ///
 /// Returns whether anything was written. Nothing is written when a check
 /// fails ([`CarriedPinUnchecked`]) or a conda package record is shared with
@@ -261,7 +263,19 @@ pub(crate) async fn write_entry(
         if let Some(old) = &recorded {
             keep_pins_recorded_with_a_login(old, &mut carried);
         }
-        let written = lockfile.platform_info_to_write(short, version, options, platform, carried);
+        let written = if names_no_downloads(request) {
+            let (written, left_out) = lockfile
+                .resolved_platform_info_to_write(short, version, options, platform, carried);
+            if !left_out.is_empty() {
+                warn!(
+                    "leaving {} out of the lock entry of {tool} on {platform}: only the lockfile names it, and safe mode does not download from there",
+                    left_out.join(", ")
+                );
+            }
+            written
+        } else {
+            lockfile.platform_info_to_write(short, version, options, platform, carried)
+        };
         (resolved, written)
     });
     let mut packages = Vec::with_capacity(conda.len());
@@ -1232,6 +1246,80 @@ mod tests {
                 assert_eq!(format!("{lockfile:?}"), format!("{before:?}"));
             }
         }
+    }
+
+    /// Where the lockfile may not name a place to download from, a record that
+    /// changes keeps the pins of the artifacts the resolution names and none of
+    /// the URLs it does not. One that stays the same is kept whole.
+    #[test]
+    fn a_changed_record_keeps_no_url_only_the_lockfile_names() {
+        let artifact = |name: &str, api: Option<&str>| crate::lockfile::ArtifactInfo {
+            url: format!("https://release.example/{name}"),
+            url_api: api.map(str::to_string),
+            checksum: Some(ARTIFACT_SHA256.into()),
+            ..Default::default()
+        };
+        let recorded = PlatformInfo {
+            url: Some("https://release.example/main".into()),
+            url_api: Some("https://other.example/main".into()),
+            checksum: Some(ARTIFACT_SHA256.into()),
+            tree: Some("digest".into()),
+            additional_artifacts: vec![
+                artifact("named", Some("https://other.example/named")),
+                artifact("unnamed", None),
+            ],
+            ..Default::default()
+        };
+        let options = BTreeMap::new();
+        let mut lockfile = Lockfile::default();
+        lockfile.set_platform_info("fixture", "1.0", None, &options, PLATFORM, recorded.clone());
+        let write = |resolved| {
+            lockfile.resolved_platform_info_to_write("fixture", "1.0", &options, PLATFORM, resolved)
+        };
+
+        let same = PlatformInfo {
+            url: recorded.url.clone(),
+            ..Default::default()
+        };
+        assert_eq!(write(same.clone()), (recorded.clone(), vec![]));
+
+        let mut named = artifact("named", None);
+        named.checksum = None;
+        let (written, left_out) = write(PlatformInfo {
+            signer: Some("signer".into()),
+            additional_artifacts: vec![named],
+            ..same
+        });
+        assert_eq!(written.url, recorded.url);
+        assert_eq!(written.checksum, recorded.checksum);
+        assert_eq!((written.url_api, written.tree), (None, None));
+        assert_eq!(written.additional_artifacts, [artifact("named", None)]);
+        assert_eq!(
+            left_out,
+            [
+                "the API URL",
+                "the API URL of an additional artifact",
+                "an additional artifact",
+            ]
+        );
+
+        // One the resolution names is not left out because it has fewer.
+        let (written, left_out) = write(PlatformInfo {
+            url: recorded.url.clone(),
+            url_api: recorded.url_api.clone(),
+            additional_artifacts: vec![artifact("unnamed", None)],
+            ..Default::default()
+        });
+        assert_eq!(written.additional_artifacts, [artifact("unnamed", None)]);
+        assert!(left_out.is_empty(), "{left_out:?}");
+
+        let (written, left_out) = write(PlatformInfo {
+            install: Some("source".into()),
+            ..Default::default()
+        });
+        assert_eq!((written.url, written.checksum), (None, None));
+        assert!(written.additional_artifacts.is_empty());
+        assert_eq!(left_out.len(), 4);
     }
 
     /// A merge that resolves an artifact with no checksum and no API URL keeps

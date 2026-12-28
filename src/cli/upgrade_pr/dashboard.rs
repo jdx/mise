@@ -13,7 +13,8 @@ use eyre::{Result, bail};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 
-use super::{BODY_LIMIT, GithubRepo};
+use super::BODY_LIMIT;
+use super::forge::Forge;
 
 /// Starts the issue that is the dashboard of the pull requests into `base`.
 /// Each base has its own: what one run found says nothing about another base.
@@ -129,19 +130,9 @@ pub(in crate::cli) fn note_held(name: &str, version: &str) {
     }
 }
 
-/// The id of the GitHub Actions run this is, if it is one of `repo`'s.
-fn run_id(repo: &GithubRepo) -> Option<u64> {
-    let ours = format!("{}/{}", repo.owner, repo.name);
-    let of = std::env::var("GITHUB_REPOSITORY").ok()?;
-    if !of.eq_ignore_ascii_case(&ours) {
-        return None;
-    }
-    std::env::var("GITHUB_RUN_ID").ok()?.parse().ok()
-}
-
 /// The repository and the branch a dashboard is for.
 pub(in crate::cli) struct Target {
-    repo: GithubRepo,
+    repo: Box<dyn Forge>,
     base: String,
 }
 
@@ -174,11 +165,11 @@ pub(in crate::cli) async fn publish(
         for numbers in open.values_mut() {
             numbers.sort_unstable();
         }
-        let run = run_id(&repo);
+        let run = repo.ci_run();
         for status in found.values_mut().filter(|status| status.failed) {
             status.run = run;
         }
-        let runs = format!("{}/actions/runs", repo.page());
+        let runs = repo.ci_runs_page();
         let now = repo.dashboard(&marker(&base)).await?;
         let text = now.as_ref().map_or("", |(_, text)| text);
         let body = body(text, &base, groups, &open, found, &runs)?;

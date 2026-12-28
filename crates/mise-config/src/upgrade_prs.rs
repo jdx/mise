@@ -169,7 +169,7 @@ pub struct UpgradePrGroup {
     pub dir: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age
     pub minimum_release_age: Option<String>,
-    /// packages exempt from minimum_release_age: crates, npm, Composer, NuGet and Maven packages, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules
+    /// packages exempt from minimum_release_age: crates, npm, Composer, NuGet and Maven packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules
     #[serde(default)]
     pub age_exclude: Vec<String>,
     /// project-relative files or directories the nuget, maven, docker, kubernetes, helm and terraform providers skip

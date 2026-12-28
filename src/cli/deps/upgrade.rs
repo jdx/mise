@@ -6,6 +6,7 @@ mod ci;
 mod composer;
 mod custom;
 mod flakes;
+mod go;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod helm;
@@ -97,6 +98,8 @@ pub(super) struct DepsUpgrade {
     ///
     /// Uses uv and embedded aube's age policies. Checks new Cargo.lock entries
     /// against crates.io and retries young releases with cargo update --precise.
+    /// Goes by the dates of Go's module proxy for Go modules, also those that
+    /// other modules require, and holds back a release that needs a younger one.
     #[usage(long)]
     minimum_release_age: Option<String>,
 
@@ -140,7 +143,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, npm, Composer, NuGet or Maven package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+    /// Exempt a crate, npm, Composer, NuGet or Maven package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -336,8 +339,8 @@ impl DepsUpgrade {
             lock.limits = limits.clone();
         }
         if !self.age_exclude.is_empty() {
-            if !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
-                bail!("--age-exclude requires the cargo or npm provider");
+            if !matches!(self.provider.as_deref(), Some("cargo" | "npm" | "go")) {
+                bail!("--age-exclude requires the cargo, npm or go provider");
             }
             locks[0].age_exclude.extend(self.age_exclude);
         }
@@ -442,6 +445,8 @@ pub(in crate::cli) struct ProjectLock {
     cutoff: Option<jiff::Timestamp>,
     /// The packages it leaves alone, and the releases it may take of others.
     limits: std::sync::Arc<Limits>,
+    /// The Go modules to update, or none for all of them.
+    selected: Vec<String>,
     command: DepsCommand,
 }
 
@@ -454,6 +459,11 @@ fn install_instead_of_update(cmd: &mut DepsCommand) {
         .description
         .replace("aube update", "aube install")
         .replace(" --no-save", "");
+}
+
+/// What a command's description says of the age its releases need.
+fn release_cutoff(cutoff: jiff::Timestamp) -> String {
+    format!(" (release cutoff {cutoff})")
 }
 
 /// The packages, or releases of them, that aube takes at any age.
@@ -503,6 +513,7 @@ impl ProjectLock {
                 }
                 cmd.description.push_str(&format!(" {package}@upgrade"));
                 cmd.args.push(format!("{package}@upgrade"));
+                self.selected.push(package);
                 continue;
             }
             if self.provider == "bundler" {
@@ -527,6 +538,11 @@ impl ProjectLock {
         if conservative {
             cmd.args.push("--conservative".into());
             cmd.description.push_str(" --conservative");
+        }
+        if self.provider == "go"
+            && let Some(cutoff) = self.cutoff
+        {
+            cmd.description.push_str(&release_cutoff(cutoff));
         }
         Ok(())
     }
@@ -731,6 +747,19 @@ impl ProjectLock {
         std::iter::once(&self.lockfile).chain((self.provider == "go").then_some(&self.manifest))
     }
 
+    /// The files the manager writes, by path: their contents and a copy of each
+    /// in `dir`.
+    fn copies(&self, dir: &Path) -> Result<BTreeMap<PathBuf, (String, PathBuf)>> {
+        let mut files = BTreeMap::new();
+        for path in self.outputs() {
+            let original = std::fs::read_to_string(path)?;
+            let copy = dir.join(path.file_name().unwrap());
+            std::fs::write(&copy, &original)?;
+            files.insert(dunce::canonicalize(path)?, (original, copy));
+        }
+        Ok(files)
+    }
+
     // Run the manager against copies, keeping partial writes out of the checkout.
     fn refresh_isolated(
         &self,
@@ -742,13 +771,7 @@ impl ProjectLock {
     ) -> Result<()> {
         let temp = private_tempdir()?;
         let dir = dunce::canonicalize(temp.path())?;
-        let mut files = BTreeMap::new();
-        for path in self.outputs() {
-            let original = std::fs::read_to_string(path)?;
-            let copy = dir.join(path.file_name().unwrap());
-            std::fs::write(&copy, &original)?;
-            files.insert(dunce::canonicalize(path)?, (original, copy));
-        }
+        let files = self.copies(&dir)?;
         // The same contents the update starts from: `commit` refuses to write
         // over an edit made since.
         let tidy = self.provider == "go" && self.is_tidy(&cmd, env, remove, &files)?;
@@ -1166,11 +1189,6 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         // points elsewhere. Older uv releases lack --no-frozen/--no-locked.
         let mut env = BTreeMap::new();
         if provider == "go" {
-            if enforced.is_some() {
-                bail!(
-                    "go get cannot enforce --minimum-release-age, select another provider or use --minimum-release-age 0s"
-                );
-            }
             for (key, value) in [("GO111MODULE", "on"), ("GOWORK", "off"), ("GOFLAGS", "")] {
                 env.insert(key.to_owned(), value.to_owned());
             }
@@ -1211,7 +1229,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
                 format!("{provider} {}", args.join(" ")),
             )
         };
-        let cutoff = if provider == "cargo" {
+        let cutoff = if matches!(provider, "cargo" | "go") {
             enforced
         } else {
             cutoff
@@ -1220,6 +1238,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
             limits: Default::default(),
+            selected: vec![],
             cutoff,
             provider,
             manifest,
@@ -1235,9 +1254,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         };
         lock.check_files()?;
         if let Some(cutoff) = cutoff {
-            lock.command
-                .description
-                .push_str(&format!(" (release cutoff {cutoff})"));
+            lock.command.description.push_str(&release_cutoff(cutoff));
         }
         locks.push(lock);
     }
@@ -1432,7 +1449,9 @@ pub(in crate::cli) async fn run_updates(
             )?;
             lock.check_files()
         };
-        if matches!(lock.provider, "bundler" | "go") {
+        if lock.resolves_go() {
+            lock.update_go(&cmd, &env, &remove, execute)?;
+        } else if matches!(lock.provider, "bundler" | "go") {
             lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())?;
         } else if lock.verifies_cargo() {
             let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;

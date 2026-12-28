@@ -5,3 +5,10 @@ detect = ["bun.lock", "bun.lockb", "bunfig.toml"]
 idiomatic_files = [".bun-version", "package.json"]
 test = { cmd = "bun --version", expected = "{{version}}" }
 version_order = "semver"
+
+[completions]
+bun = { run = "bun completions", env = { SHELL = "{shell}" }, shells = [
+  "bash",
+  "zsh",
+  "fish",
+] }

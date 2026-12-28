@@ -31,6 +31,7 @@ use tokio::sync::RwLock;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 
 use crate::secrets::{SecretBroker, SecretsDenied, SpawnSecrets};
+use crate::toolset::certificates::Fallback;
 
 mod exec;
 mod preflight;
@@ -91,6 +92,8 @@ struct TaskExecContext<'a> {
     /// The values this task was granted. Added to the child's env only inside `exec_program`,
     /// after every render and after `__MISE_DIFF` was computed.
     secrets: Option<&'a SpawnSecrets>,
+    /// Decided for `env`, and again for what `exec_program` makes of it.
+    certificates: Fallback,
     /// Runs under its locked parent's terminal, so it never takes the runtime lock.
     covered: Cover,
     /// The private temp directory of a task that runs under `cache.sandbox`,
@@ -141,6 +144,8 @@ struct PreparedTaskContext {
     mise_env_keys: BTreeSet<String>,
     /// keys whose task-env `default` rendered
     rendered_defaults: BTreeSet<String>,
+    /// What mise decided about the certificates in `env`.
+    certificates: Fallback,
 }
 
 /// Format a task path for a child process without leaking the mixture of `/` and `\` that
@@ -680,6 +685,7 @@ impl TaskExecutor {
             mise_set_inherited,
             mise_env_keys,
             rendered_defaults,
+            certificates,
         } = self
             .prepare_task_context(
                 config,
@@ -1035,7 +1041,7 @@ impl TaskExecutor {
                     crate::secrets::SpawnRequest {
                         grantee: crate::secrets::Grantee::Task(task),
                         grant: &grant,
-                        base_env: &env,
+                        base_env: &certificates.without(&env),
                         task_env_keys: &task_env_keys,
                         mise_set_inherited: &mise_set_inherited,
                         mise_env_keys: &mise_env_keys,
@@ -1216,6 +1222,7 @@ impl TaskExecutor {
             otel_span_cx: otel_span_cx.as_ref(),
             usage: usage.as_ref(),
             secrets: spawn_secrets.as_ref(),
+            certificates,
             covered,
             sandbox_tmp: sandbox_tmp.as_ref(),
             on_host: false,

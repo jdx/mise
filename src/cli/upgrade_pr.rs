@@ -21,10 +21,6 @@ use std::sync::Arc;
 use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
-use reqwest::Method;
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::json;
 
 use crate::backend::ABackend;
 use crate::config::{Config, Settings};
@@ -35,9 +31,13 @@ use super::deps::upgrade as deps_upgrade;
 
 mod closed;
 pub(super) mod dashboard;
+mod forge;
+mod github;
 pub(super) mod links;
 pub(super) mod lock_changes;
 mod notes;
+
+use forge::{Comment, Forge, PullRequest, User};
 
 impl PrOptions {
     /// Use the same repository-relative paths as git status, even when
@@ -509,14 +509,10 @@ where
     if branch == base {
         bail!("the pull request branch and its base are both {branch}; pass another --pr-branch");
     }
-    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
-    git.check_push_urls(&repo)?;
-    if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
-        bail!(
-            "{command} needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
-            repo.host
-        );
-    }
+    let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
+    let repo = &*repo;
+    git.check_push_urls(repo)?;
+    repo.check_token(command)?;
     let head = git.head()?;
     let status_before = git.changed_paths()?;
     let dirty = status_before
@@ -643,7 +639,7 @@ where
     let result = publish(
         &opts,
         &git,
-        &repo,
+        repo,
         &target,
         &start,
         (&left_alone, &turned_down, &named, &notes),
@@ -702,7 +698,7 @@ where
         // Only now, so that a run stopped while it waits for others leaves the
         // checkout as it was.
         if let Some(pending) = notes.take() {
-            Box::pin(notes::publish(&repo, pr, &git.root, pending)).await;
+            Box::pin(notes::publish(repo, pr, &git.root, pending)).await;
         }
     }
     if !failures.is_empty() {
@@ -730,7 +726,7 @@ pub(super) struct RebaseRequest {
     pub branch: String,
     /// The branch it targets, which the rebase starts from.
     pub base: String,
-    repo: GithubRepo,
+    repo: Box<dyn Forge>,
     /// The description, as this run found it.
     body: String,
     /// The comment whose box is ticked. None when the box is in the
@@ -744,54 +740,24 @@ impl RebaseRequest {
     /// has its rebase box ticked, and that the checkout is at the latest
     /// commit of its base: the redone pull request is built on the checkout.
     pub(super) async fn check(number: u64) -> Result<Self> {
-        #[derive(Deserialize)]
-        struct Ref {
-            #[serde(rename = "ref")]
-            name: String,
-            repo: Option<RefRepo>,
-        }
-        #[derive(Deserialize)]
-        struct RefRepo {
-            full_name: String,
-        }
-        #[derive(Deserialize)]
-        struct Pull {
-            state: String,
-            body: Option<String>,
-            user: Option<User>,
-            head: Ref,
-            base: Ref,
-        }
         let root = crate::git::Git::get_root()
             .wrap_err("`mise upgrade --pr-rebase` runs in a git repository")?;
         // The fetch runs with the token, so no hook in the checkout runs.
         let git = GitRepo::new(root, true)?;
-        let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
-        git.check_push_urls(&repo)?;
-        if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
-            bail!(
-                "--pr-rebase needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
-                repo.host
-            );
-        }
-        let pull: Pull = repo
-            .request(Method::GET, repo.url(&format!("pulls/{number}"))?, None)
-            .await?;
-        let ours = format!("{}/{}", repo.owner, repo.name);
+        let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
+        git.check_push_urls(&*repo)?;
+        repo.check_token("--pr-rebase")?;
+        let pull = repo.pull_branches(number).await?;
         let refuse = |why: &str| eyre!("pull request #{number} {why}, so it was not rebased");
-        if pull.state != "open" {
+        if !pull.open {
             return Err(refuse("is not open"));
         }
-        if !pull
-            .head
-            .repo
-            .as_ref()
-            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&ours))
-        {
+        if !pull.same_repository {
+            let ours = repo.path();
             return Err(refuse(&format!("does not come from a branch of {ours}")));
         }
-        let body = pull.body.unwrap_or_default();
-        if !body.contains(BODY_MARKER) {
+        let body = pull.body;
+        if !forge::is_mise_body(&body) {
             return Err(refuse("was not opened by mise"));
         }
         let mut comments = repo.rebase_comment(number, pull.user.as_ref()).await?.own;
@@ -802,11 +768,11 @@ impl RebaseRequest {
         if comments.is_empty() && !rebase_ticked(&body) {
             return Err(refuse("does not have its rebase box ticked"));
         }
-        let (branch, base) = (pull.head.name, pull.base.name);
+        let (branch, base) = (pull.branch, pull.base);
         let tip = git
-            .remote_tip(&repo, &base)?
+            .remote_tip(&*repo, &base)?
             .ok_or_else(|| refuse(&format!("targets {base}, which is not on the remote")))?;
-        let tip = git.fetch_tip(&repo, &base, &tip)?;
+        let tip = git.fetch_tip(&*repo, &base, &tip)?;
         if git.head()?.commit != tip {
             bail!(
                 "this checkout is not at the latest {base} ({tip}), which the rebase of #{number} starts from; check out {base} and pull first"
@@ -824,27 +790,7 @@ impl RebaseRequest {
 
     /// Whether the pull request changes a file under `.github/workflows`.
     pub(super) async fn changes_workflows(&self) -> Result<bool> {
-        #[derive(Deserialize)]
-        struct File {
-            filename: String,
-        }
-        for page in 1.. {
-            let mut url = self.repo.url(&format!("pulls/{}/files", self.number))?;
-            url.query_pairs_mut()
-                .append_pair("per_page", "100")
-                .append_pair("page", &page.to_string());
-            let files: Vec<File> = self.repo.request(Method::GET, url, None).await?;
-            if files
-                .iter()
-                .any(|file| file.filename.starts_with(".github/workflows/"))
-            {
-                return Ok(true);
-            }
-            if files.len() < 100 {
-                break;
-            }
-        }
-        Ok(false)
+        self.repo.changes_workflows(self.number).await
     }
 
     /// Unticks the box once the run is over, so ticking it again retries. A
@@ -859,7 +805,7 @@ impl RebaseRequest {
             // Every box found ticked, so that none is left to ask again.
             let mut unticked = Ok(());
             for comment in &self.comments {
-                unticked = unticked.and(self.repo.untick_comment(comment).await);
+                unticked = unticked.and(self.repo.untick_comment(self.number, comment).await);
             }
             let description = self.repo.untick_rebase(self.number, &self.body).await;
             unticked.and(description)
@@ -873,9 +819,9 @@ impl RebaseRequest {
     }
 }
 
-/// The checkout, the GitHub repository its remote names, and the branch pull
+/// The checkout, the repository its remote names, and the branch pull
 /// requests target: `base`, or else the current one. `what` needs a token for it.
-fn remote_repo(base: Option<&str>, what: &str) -> Result<(GitRepo, GithubRepo, String)> {
+fn remote_repo(base: Option<&str>, what: &str) -> Result<(GitRepo, Box<dyn Forge>, String)> {
     let root =
         crate::git::Git::get_root().wrap_err_with(|| format!("{what} needs a git repository"))?;
     let git = GitRepo::new(root, true)?;
@@ -885,13 +831,8 @@ fn remote_repo(base: Option<&str>, what: &str) -> Result<(GitRepo, GithubRepo, S
             eyre!("HEAD is not on a branch; pass --pr-base to name the branch the pull requests target")
         })?,
     };
-    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
-    if crate::github::resolve_token_for_api_url(&repo.api_url).is_none() {
-        bail!(
-            "{what} needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
-            repo.host
-        );
-    }
+    let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
+    repo.check_token(what)?;
     Ok((git, repo, base))
 }
 
@@ -903,7 +844,7 @@ pub(super) async fn conflicting(
     wanted: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, u64>> {
     let (git, repo, base) = remote_repo(base, "--pr-conflicts")?;
-    git.check_push_urls(&repo)?;
+    git.check_push_urls(&*repo)?;
     let mut branches = BTreeMap::new();
     for (number, branch) in repo.open_mise_pulls(&base).await? {
         if wanted(&branch) && repo.has_conflicts(number).await? {
@@ -917,8 +858,8 @@ pub(super) async fn conflicting(
 pub(super) fn remote_branches(prefix: &str) -> Result<Vec<String>> {
     let root = crate::git::Git::get_root()?;
     let git = GitRepo::new(root, false)?;
-    let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
-    let mut cmd = git.remote_cmd(&repo)?;
+    let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
+    let mut cmd = git.remote_cmd(&*repo)?;
     let pattern = format!("refs/heads/{prefix}*");
     cmd.args(["ls-remote", "--quiet", "--heads", REMOTE, &pattern]);
     let out = git.read(cmd, None)?;
@@ -1100,7 +1041,7 @@ type Found<'a> = (
 async fn publish<F>(
     opts: &PrOptions,
     git: &GitRepo,
-    repo: &GithubRepo,
+    repo: &dyn Forge,
     target: &Target,
     start: &Start,
     (left_alone, turned_down, named, notes): Found<'_>,
@@ -1476,7 +1417,7 @@ where
             }
             if !closed
                 && fixups > 0
-                && let Some(pull) = open.filter(PullRequest::merges_automatically)
+                && let Some(pull) = open.filter(|pull| pull.merges_automatically)
             {
                 info!(
                     "pull request #{} has fixup commits, so it is left for review rather than merged automatically",
@@ -1770,7 +1711,7 @@ where
         );
         // Fixups are commits besides mise's, which `auto_merge` leaves for
         // review: auto-merge an earlier run turned on goes off.
-        if pull.is_mise() && pull.merges_automatically() {
+        if pull.is_mise() && pull.merges_automatically {
             info!(
                 "pull request #{} has fixup commits, so it is left for review rather than merged automatically",
                 pull.number
@@ -1854,7 +1795,7 @@ where
         );
         return Ok(None);
     }
-    if let Some(open) = last.filter(|pull| pull.is_mise() && pull.merges_automatically()) {
+    if let Some(open) = last.filter(|pull| pull.is_mise() && pull.merges_automatically) {
         let behind = match git.remote_tip(repo, &target.base)? {
             Some(base) if base == start.head.commit => true,
             Some(base) => repo
@@ -1906,7 +1847,7 @@ where
 /// pull request on the branch is theirs to merge, and more commits mean the
 /// checkout it was made in was ahead of the base: those commits are for
 /// review, so auto-merge an earlier run turned on is turned off.
-async fn auto_merge(repo: &GithubRepo, pull: &PullRequest, head: &str) {
+async fn auto_merge(repo: &dyn Forge, pull: &PullRequest, head: &str) {
     if !pull.is_mise() {
         return;
     }
@@ -2711,129 +2652,6 @@ fn untick_rebase(body: &str) -> String {
         .collect()
 }
 
-/// A GitHub repository, as named by a git remote URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct GithubRepo {
-    pub host: String,
-    pub owner: String,
-    pub name: String,
-    pub api_url: String,
-    /// Whether the remote is an http(s) one, whose port is the web server's.
-    web: bool,
-}
-
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-struct User {
-    login: String,
-    #[serde(rename = "type", default)]
-    kind: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Comment {
-    id: u64,
-    body: Option<String>,
-    user: Option<User>,
-    #[serde(default)]
-    author_association: String,
-    updated_at: Option<String>,
-}
-
-impl Comment {
-    /// Whether someone the repository let in wrote it.
-    fn is_trusted(&self) -> bool {
-        matches!(
-            self.author_association.as_str(),
-            "OWNER" | "MEMBER" | "COLLABORATOR"
-        ) || self.user.as_ref().is_some_and(|user| user.kind == "Bot")
-    }
-}
-
-/// The comments on a pull request that hold something mise writes, such as a
-/// rebase box.
-#[derive(Default)]
-struct MiseComments {
-    /// The ones by the pull request's author. Runs that overlapped may each
-    /// have commented one.
-    own: Vec<Comment>,
-    /// Whether someone else the repository let in commented one.
-    other: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct PullRequest {
-    number: u64,
-    user: Option<User>,
-    html_url: String,
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    state: String,
-    #[serde(default)]
-    merged_at: Option<String>,
-    /// The id GitHub's GraphQL API names the pull request by.
-    #[serde(default)]
-    node_id: Option<String>,
-    /// Set while auto-merge is on.
-    #[serde(default)]
-    auto_merge: Option<serde_json::Value>,
-}
-
-impl PullRequest {
-    /// Whether auto-merge is on.
-    fn merges_automatically(&self) -> bool {
-        self.auto_merge.as_ref().is_some_and(|a| !a.is_null())
-    }
-
-    /// Whether mise wrote this pull request's description.
-    fn is_mise(&self) -> bool {
-        self.body
-            .as_deref()
-            .is_some_and(|b| b.contains(BODY_MARKER))
-    }
-}
-
-/// The releases among GraphQL's `nodes` that are published.
-fn published(nodes: impl IntoIterator<Item = serde_json::Value>) -> Vec<notes::Release> {
-    nodes
-        .into_iter()
-        .filter_map(|release| serde_json::from_value::<notes::Release>(release).ok())
-        .filter(|release| !release.is_draft && release.published_at.is_some())
-        .unique_by(|release| release.tag_name.clone())
-        .collect()
-}
-
-/// A commit as GitHub lists it for a pull request.
-#[derive(Debug, Deserialize)]
-struct PullCommit {
-    sha: String,
-    #[serde(default)]
-    commit: PullCommitDetails,
-    #[serde(default)]
-    parents: Vec<serde::de::IgnoredAny>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct PullCommitDetails {
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    author: Option<PullCommitAuthor>,
-    #[serde(default)]
-    tree: Option<PullCommitTree>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PullCommitAuthor {
-    #[serde(default)]
-    email: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct PullCommitTree {
-    sha: String,
-}
-
 /// mise's own commit on a branch, and the fixup commits on top of it, the
 /// branch tip first.
 struct OwnCommit {
@@ -2849,7 +2667,7 @@ pub(super) async fn uses_workflow_token() -> bool {
     }
     let ask = async || -> Result<bool> {
         let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
-        let repo = GithubRepo::from_remote_url(&git.remote_url(REMOTE)?)?;
+        let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
         let bot = User {
             login: "github-actions[bot]".into(),
             kind: "Bot".into(),
@@ -3023,915 +2841,6 @@ fn with_trailers(message: &str, branch: &str, tree: &str) -> String {
         _ => "\n\n",
     };
     format!("{message}{separator}{TRAILER}: {branch}\n{TREE_TRAILER}: {tree}\n")
-}
-
-impl GithubRepo {
-    /// Reads `https://host/owner/repo.git`, `ssh://git@host/owner/repo.git` and
-    /// `git@host:owner/repo.git`. github.com uses api.github.com, a `*.ghe.com`
-    /// host its `api.` subdomain, and any other host is taken for a GitHub
-    /// Enterprise Server, whose API is under `/api/v3`.
-    pub(super) fn from_remote_url(remote: &str) -> Result<Self> {
-        // The URL can carry a token, which must not reach a log.
-        let shown = mise_util::redactions::redact_url_userinfo_in_arg(remote);
-        let invalid =
-            || eyre!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}");
-        let (scheme, authority, path) = if let Some((scheme, rest)) = remote.split_once("://") {
-            let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
-            (
-                scheme.to_ascii_lowercase(),
-                authority.to_string(),
-                path.to_string(),
-            )
-        } else if let Some((authority, path)) = remote.split_once(':') {
-            ("ssh".to_string(), authority.to_string(), path.to_string())
-        } else {
-            return Err(invalid());
-        };
-        // Leave out any user name or credentials in front of the host.
-        let authority = authority.rsplit('@').next().unwrap_or_default();
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => (host, Some(port)),
-            _ => (authority, None),
-        };
-        // A scheme's own port is the same server as no port at all.
-        let port = port
-            .filter(|port| !matches!((scheme.as_str(), *port), ("https", "443") | ("http", "80")));
-        let mut host = host.to_ascii_lowercase();
-        // GitHub's SSH endpoint over port 443.
-        if host == "ssh.github.com" {
-            host = "github.com".to_string();
-        }
-        let path = path.trim_end_matches('/');
-        let path = path.strip_suffix(".git").unwrap_or(path);
-        let (owner, name) = path.split_once('/').ok_or_else(invalid)?;
-        if host.is_empty() || owner.is_empty() || name.is_empty() || name.contains('/') {
-            return Err(invalid());
-        }
-        let api_url = if host == "github.com" {
-            crate::github::API_URL.to_string()
-        } else if host.ends_with(".ghe.com") {
-            format!("https://api.{host}")
-        } else {
-            // An ssh remote's port is the ssh server's; the API is on https.
-            let (scheme, port) = match scheme.as_str() {
-                "http" | "https" => (scheme.as_str(), port),
-                _ => ("https", None),
-            };
-            let port = port.map(|p| format!(":{p}")).unwrap_or_default();
-            format!("{scheme}://{host}{port}{}", crate::github::API_PATH)
-        };
-        Ok(Self {
-            web: matches!(scheme.as_str(), "http" | "https"),
-            host,
-            owner: owner.to_string(),
-            name: name.to_string(),
-            api_url,
-        })
-    }
-
-    /// Whether both name one repository. Two http(s) remotes also have to be
-    /// on the same server, whose port their API URLs keep; an ssh remote's
-    /// port says nothing about the web server's.
-    fn same_repository(&self, other: &Self) -> bool {
-        self.host == other.host
-            && self.owner.eq_ignore_ascii_case(&other.owner)
-            && self.name.eq_ignore_ascii_case(&other.name)
-            && (!(self.web && other.web) || self.api_url == other.api_url)
-    }
-
-    fn url(&self, path: &str) -> Result<url::Url> {
-        let base = self.api_url.trim_end_matches('/');
-        Ok(url::Url::parse(&format!(
-            "{base}/repos/{}/{}/{path}",
-            self.owner, self.name
-        ))?)
-    }
-
-    async fn request<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        url: url::Url,
-        body: Option<serde_json::Value>,
-    ) -> Result<T> {
-        let auth = url.clone();
-        self.request_as(method, url, &auth, body).await
-    }
-
-    /// [`Self::request`], with the token chosen for `auth`, a REST URL of
-    /// the same server. An Enterprise Server gets a token only for its
-    /// `/api/v3` URLs, and its GraphQL endpoint is `/api/graphql`.
-    async fn request_as<T: DeserializeOwned>(
-        &self,
-        method: Method,
-        url: url::Url,
-        auth: &url::Url,
-        body: Option<serde_json::Value>,
-    ) -> Result<T> {
-        let client = crate::http::HTTP.reqwest()?;
-        let headers = crate::github::get_headers(auth.clone(), &self.api_url)?;
-        let mut request = client
-            .request(method.clone(), url.clone())
-            .headers(headers)
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json");
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request
-            .send()
-            .await
-            .wrap_err_with(|| format!("{method} {url}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            bail!("GitHub answered {status} to {method} {url}: {text}");
-        }
-        Ok(response.json::<T>().await?)
-    }
-
-    /// The GraphQL endpoint: `https://api.github.com/graphql`, and
-    /// `/api/graphql` next to a GitHub Enterprise Server's `/api/v3`.
-    fn graphql_url(&self) -> Result<url::Url> {
-        let base = self.api_url.trim_end_matches('/');
-        let url = match base.strip_suffix("/v3") {
-            Some(api) => format!("{api}/graphql"),
-            None => format!("{base}/graphql"),
-        };
-        Ok(url::Url::parse(&url)?)
-    }
-
-    /// Runs a GraphQL `query` and returns its `data`. GitHub reports a
-    /// failed query in `errors` with a successful status.
-    async fn graphql(
-        &self,
-        query: &str,
-        variables: serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        let url = self.graphql_url()?;
-        // The REST base URL, which is on the same server as the GraphQL one.
-        let auth = url::Url::parse(&format!("{}/", self.api_url.trim_end_matches('/')))?;
-        if auth.origin() != url.origin() {
-            bail!("GitHub's GraphQL URL {url} is not on the server of {auth}");
-        }
-        let mut response: serde_json::Value = self
-            .request_as(
-                Method::POST,
-                url,
-                &auth,
-                Some(json!({ "query": query, "variables": variables })),
-            )
-            .await?;
-        if let Some(errors) = response["errors"].as_array().filter(|e| !e.is_empty()) {
-            let messages = errors
-                .iter()
-                .map(|e| e["message"].as_str().unwrap_or("unknown error"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            bail!("GitHub answered: {messages}");
-        }
-        Ok(response["data"].take())
-    }
-
-    /// Turns on auto-merge for `pull`, merging it with the first method of
-    /// squash, merge and rebase that the repository allows. Only warns when
-    /// it cannot: the pull request is published either way.
-    ///
-    /// GitHub refuses auto-merge for a pull request that can already merge,
-    /// such as one in a repository whose branch protection requires no
-    /// checks. mise merges that one itself, as auto-merge would have.
-    async fn enable_auto_merge(&self, pull: &PullRequest, head: &str) {
-        if pull.merges_automatically() {
-            debug!("pull request #{} already merges automatically", pull.number);
-            return;
-        }
-        let Some(id) = pull.node_id.as_deref() else {
-            warn!(
-                "could not turn on auto-merge for pull request #{}: GitHub named no node id for it",
-                pull.number
-            );
-            return;
-        };
-        let method = match self.merge_method().await {
-            Ok(method) => method,
-            Err(err) => {
-                warn!(
-                    "could not turn on auto-merge for pull request #{}: {err:#}",
-                    pull.number
-                );
-                return;
-            }
-        };
-        let enabled = self
-            .graphql(
-                "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: $method, expectedHeadOid: $head }) { clientMutationId } }",
-                json!({ "id": id, "method": method.0, "head": head }),
-            )
-            .await;
-        let Err(err) = enabled else {
-            info!(
-                "pull request #{} merges ({}) once its required checks pass",
-                pull.number, method.1
-            );
-            return;
-        };
-        match self.merge_if_clean(pull.number, id, method.0, head).await {
-            Ok(true) => info!(
-                "merged pull request #{} ({}): nothing branch protection requires was left",
-                pull.number, method.1
-            ),
-            Ok(false) => warn!(
-                "could not turn on auto-merge for pull request #{}: {err:#}",
-                pull.number
-            ),
-            Err(merge_err) => warn!(
-                "could not merge pull request #{}: {merge_err:#} (auto-merge: {err:#})",
-                pull.number
-            ),
-        }
-    }
-
-    /// Merges pull request `number` at `head` when GitHub calls it `CLEAN`:
-    /// mergeable, with everything branch protection requires done. Returns
-    /// whether it merged.
-    async fn merge_if_clean(
-        &self,
-        number: u64,
-        id: &str,
-        method: &str,
-        head: &str,
-    ) -> Result<bool> {
-        let data = self
-            .graphql(
-                "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { mergeStateStatus } } }",
-                json!({ "owner": self.owner, "name": self.name, "number": number }),
-            )
-            .await?;
-        if data["repository"]["pullRequest"]["mergeStateStatus"] != "CLEAN" {
-            return Ok(false);
-        }
-        // GitHub refuses it when the branch has moved past `head`.
-        self.graphql(
-            "mutation($id: ID!, $method: PullRequestMergeMethod!, $head: GitObjectID!) { mergePullRequest(input: { pullRequestId: $id, mergeMethod: $method, expectedHeadOid: $head }) { clientMutationId } }",
-            json!({ "id": id, "method": method, "head": head }),
-        )
-        .await?;
-        Ok(true)
-    }
-
-    /// Turns off auto-merge for `pull`, if it is on. Only warns when it
-    /// cannot.
-    async fn disable_auto_merge(&self, pull: &PullRequest) -> Result<()> {
-        if !pull.merges_automatically() {
-            return Ok(());
-        }
-        let id = pull
-            .node_id
-            .as_deref()
-            .ok_or_else(|| eyre!("GitHub named no node id for pull request #{}", pull.number))?;
-        self.graphql(
-            "mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { clientMutationId } }",
-            json!({ "id": id }),
-        )
-        .await
-        .wrap_err_with(|| format!("turning off auto-merge for pull request #{}", pull.number))?;
-        info!("turned off auto-merge for pull request #{}", pull.number);
-        Ok(())
-    }
-
-    /// The first of squash, merge commit and rebase that the repository
-    /// allows, as GitHub's GraphQL name and a readable one, if the repository
-    /// allows auto-merge.
-    async fn merge_method(&self) -> Result<(&'static str, &'static str)> {
-        let data = self
-            .graphql(
-                "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { autoMergeAllowed squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed } }",
-                json!({ "owner": self.owner, "name": self.name }),
-            )
-            .await?;
-        let settings = &data["repository"];
-        if settings["autoMergeAllowed"] != true {
-            bail!("the repository does not allow auto-merge (Settings, General, Allow auto-merge)");
-        }
-        let (method, name) = [
-            ("squashMergeAllowed", "SQUASH", "squash"),
-            ("mergeCommitAllowed", "MERGE", "merge commit"),
-            ("rebaseMergeAllowed", "REBASE", "rebase"),
-        ]
-        .into_iter()
-        .find(|(setting, _, _)| settings[*setting] == true)
-        .map(|(_, method, name)| (method, name))
-        .ok_or_else(|| eyre!("the repository allows no merge method"))?;
-        Ok((method, name))
-    }
-
-    /// The open pull request from `branch` to `base`, if there is one.
-    async fn open_pull(&self, branch: &str, base: &str) -> Result<Option<PullRequest>> {
-        let mut url = self.url("pulls")?;
-        url.query_pairs_mut()
-            .append_pair("state", "open")
-            .append_pair("head", &format!("{}:{branch}", self.owner))
-            .append_pair("base", base);
-        let open: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
-        Ok(open.into_iter().next())
-    }
-
-    /// The target's open pull request. With `only`, another one than that
-    /// counts as none, so that a run for one leaves its successor alone.
-    async fn open_target_pull(
-        &self,
-        target: &Target,
-        only: Option<u64>,
-    ) -> Result<Option<PullRequest>> {
-        let open = self.open_pull(&target.branch, &target.base).await?;
-        Ok(open.filter(|pull| only.is_none_or(|number| pull.number == number)))
-    }
-
-    /// The number and branch of each open pull request to `base` that mise
-    /// opened from a branch of this repository.
-    async fn open_mise_pulls(&self, base: &str) -> Result<Vec<(u64, String)>> {
-        #[derive(Deserialize)]
-        struct Pull {
-            number: u64,
-            body: Option<String>,
-            head: PullHead,
-        }
-        #[derive(Deserialize)]
-        struct PullHead {
-            #[serde(rename = "ref")]
-            branch: String,
-            /// None once a fork is deleted.
-            repo: Option<HeadRepo>,
-        }
-        #[derive(Deserialize)]
-        struct HeadRepo {
-            full_name: String,
-        }
-        let ours = format!("{}/{}", self.owner, self.name);
-        let mut found = vec![];
-        for page in 1.. {
-            let mut url = self.url("pulls")?;
-            url.query_pairs_mut()
-                .append_pair("state", "open")
-                .append_pair("base", base)
-                .append_pair("per_page", "100")
-                .append_pair("page", &page.to_string());
-            let pulls: Vec<Pull> = self.request(Method::GET, url, None).await?;
-            let last = pulls.len() < 100;
-            found.extend(
-                pulls
-                    .into_iter()
-                    .filter(|pull| {
-                        let repo = pull.head.repo.as_ref();
-                        repo.is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&ours))
-                            && pull
-                                .body
-                                .as_deref()
-                                .is_some_and(|b| b.contains(BODY_MARKER))
-                    })
-                    .map(|pull| (pull.number, pull.head.branch)),
-            );
-            if last {
-                break;
-            }
-        }
-        Ok(found)
-    }
-
-    /// The number and text of the open issue that is the dependency dashboard,
-    /// which starts with `marker`. The newest if there are several: an old one
-    /// that someone reopened does not take over from the one that replaced it.
-    /// Anyone can open an issue that looks like it, so only one by someone the
-    /// repository let in counts.
-    async fn dashboard(&self, marker: &str) -> Result<Option<(u64, String)>> {
-        #[derive(Deserialize)]
-        struct Issue {
-            number: u64,
-            /// Set for a pull request, which GitHub lists as an issue too.
-            pull_request: Option<serde_json::Value>,
-            #[serde(flatten)]
-            text: Comment,
-        }
-        for page in 1.. {
-            let mut url = self.url("issues")?;
-            url.query_pairs_mut()
-                .append_pair("state", "open")
-                .append_pair("sort", "created")
-                .append_pair("direction", "desc")
-                .append_pair("per_page", "100")
-                .append_pair("page", &page.to_string());
-            let issues: Vec<Issue> = self.request(Method::GET, url, None).await?;
-            let last = issues.len() < 100;
-            let found = issues.into_iter().find(|issue| {
-                let body = issue.text.body.as_deref().unwrap_or_default();
-                issue.pull_request.is_none() && body.starts_with(marker) && issue.text.is_trusted()
-            });
-            if let Some(issue) = found {
-                return Ok(Some((issue.number, issue.text.body.unwrap_or_default())));
-            }
-            if last {
-                break;
-            }
-        }
-        Ok(None)
-    }
-
-    /// The address of this repository in a browser.
-    fn page(&self) -> String {
-        // An Enterprise Server has both on one origin; github.com does not.
-        let server = match self.api_url.strip_suffix("/api/v3") {
-            Some(server) => server.to_string(),
-            None => format!("https://{}", self.host),
-        };
-        format!("{server}/{}/{}", self.owner, self.name)
-    }
-
-    async fn open_issue(&self, title: &str, body: &str) -> Result<()> {
-        let url = self.url("issues")?;
-        let _: serde_json::Value = self
-            .request(
-                Method::POST,
-                url,
-                Some(json!({ "title": title, "body": body })),
-            )
-            .await?;
-        Ok(())
-    }
-
-    async fn edit_issue(&self, number: u64, body: &str) -> Result<()> {
-        let url = self.url(&format!("issues/{number}"))?;
-        let _: serde_json::Value = self
-            .request(Method::PATCH, url, Some(json!({ "body": body })))
-            .await?;
-        Ok(())
-    }
-
-    /// Whether pull request `number` has merge conflicts. GitHub works that
-    /// out in the background after a push to either branch and says null
-    /// until then. One it doesn't settle counts as having none: the next run
-    /// looks again.
-    async fn has_conflicts(&self, number: u64) -> Result<bool> {
-        #[derive(Deserialize)]
-        struct Pull {
-            mergeable: Option<bool>,
-        }
-        for wait in [1, 2, 4, 8, 16, 0] {
-            let url = self.url(&format!("pulls/{number}"))?;
-            let pull: Pull = self.request(Method::GET, url, None).await?;
-            if let Some(mergeable) = pull.mergeable {
-                return Ok(!mergeable);
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-        }
-        warn!("GitHub has not worked out whether pull request #{number} has merge conflicts");
-        Ok(false)
-    }
-
-    /// Whether `commit` is `base` or one of its ancestors, as GitHub sees
-    /// them. GitHub can't compare a commit it doesn't have.
-    async fn contains(&self, base: &str, commit: &str) -> Result<bool> {
-        #[derive(Deserialize)]
-        struct Comparison {
-            status: String,
-        }
-        let url = self.url(&format!("compare/{commit}...{base}"))?;
-        let comparison: Comparison = self.request(Method::GET, url, None).await?;
-        Ok(matches!(comparison.status.as_str(), "ahead" | "identical"))
-    }
-
-    /// How many commits pull request `number` has.
-    async fn commit_count(&self, number: u64) -> Result<u64> {
-        #[derive(Deserialize)]
-        struct Commits {
-            commits: u64,
-        }
-        let url = self.url(&format!("pulls/{number}"))?;
-        let pull: Commits = self.request(Method::GET, url, None).await?;
-        Ok(pull.commits)
-    }
-
-    /// A page of the closed pull requests from `branch` to `base`, the latest
-    /// first, without the merged ones, and whether there can be more pages.
-    async fn closed_pulls(
-        &self,
-        branch: &str,
-        base: &str,
-        page: usize,
-    ) -> Result<(Vec<PullRequest>, bool)> {
-        let mut url = self.url("pulls")?;
-        url.query_pairs_mut()
-            .append_pair("state", "closed")
-            .append_pair("head", &format!("{}:{branch}", self.owner))
-            .append_pair("base", base)
-            .append_pair("sort", "created")
-            .append_pair("direction", "desc")
-            .append_pair("per_page", "100")
-            .append_pair("page", &page.to_string());
-        let mut closed: Vec<PullRequest> = self.request(Method::GET, url, None).await?;
-        let more = closed.len() >= 100;
-        closed.retain(|pull| pull.state == "closed" && pull.merged_at.is_none());
-        Ok((closed, more))
-    }
-
-    /// The commits of pull request `number` that its base lacks. None when
-    /// they fill a page, which mise's commit and its fixups cannot.
-    async fn pull_commits(&self, number: u64) -> Result<Option<Vec<PullCommit>>> {
-        let mut url = self.url(&format!("pulls/{number}/commits"))?;
-        url.query_pairs_mut().append_pair("per_page", "100");
-        let commits: Vec<PullCommit> = self.request(Method::GET, url, None).await?;
-        Ok((commits.len() < 100).then_some(commits))
-    }
-
-    /// Unticks the rebase box of pull request `number`, if mise wrote its
-    /// description and the box is ticked.
-    async fn untick_rebase(&self, number: u64, seen: &str) -> Result<()> {
-        let url = self.url(&format!("pulls/{number}"))?;
-        let pull: PullRequest = self.request(Method::GET, url.clone(), None).await?;
-        if !pull.is_mise() {
-            return Ok(());
-        }
-        let Some(body) = pull.body.as_deref().filter(|body| rebase_ticked(body)) else {
-            return Ok(());
-        };
-        if body != seen {
-            debug!(
-                "the description of pull request #{number} changed during the run, so its rebase box was left as it is"
-            );
-            return Ok(());
-        }
-        let _: serde_json::Value = self
-            .request(
-                Method::PATCH,
-                url,
-                Some(json!({ "body": untick_rebase(body) })),
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// The comments of pull request `number` that hold a rebase box. Only one
-    /// by `author`, who opened the pull request, counts: anyone can comment,
-    /// and only they and those with write access can tick theirs.
-    async fn rebase_comment(&self, number: u64, author: Option<&User>) -> Result<MiseComments> {
-        self.comments_with(number, author, has_rebase_box).await
-    }
-
-    /// The comments of pull request `number` whose text `wanted` accepts,
-    /// told apart by whether `author` wrote them.
-    async fn comments_with(
-        &self,
-        number: u64,
-        author: Option<&User>,
-        wanted: impl Fn(&str) -> bool,
-    ) -> Result<MiseComments> {
-        let mut found = MiseComments::default();
-        for page in 1.. {
-            let mut url = self.url(&format!("issues/{number}/comments"))?;
-            url.query_pairs_mut()
-                .append_pair("per_page", "100")
-                .append_pair("page", &page.to_string());
-            let comments: Vec<Comment> = self.request(Method::GET, url, None).await?;
-            let last = comments.len() < 100;
-            for comment in comments {
-                if !comment.body.as_deref().is_some_and(&wanted) {
-                    continue;
-                }
-                if author.is_some() && comment.user.as_ref() == author {
-                    found.own.push(comment);
-                } else {
-                    found.other |= comment.is_trusted();
-                }
-            }
-            if last {
-                break;
-            }
-        }
-        Ok(found)
-    }
-
-    /// The boxes the author commented on the open pull request mise made for
-    /// `branch`.
-    async fn rebase_boxes(&self, branch: &str, base: &str) -> Result<Vec<Comment>> {
-        match self.open_pull(branch, base).await? {
-            Some(pull) if pull.is_mise() => {
-                let found = self.rebase_comment(pull.number, pull.user.as_ref());
-                Ok(found.await?.own)
-            }
-            _ => Ok(Vec::new()),
-        }
-    }
-
-    /// Comments the rebase box on mise's pull request `pull` if it has none.
-    /// Resets those of `answered` that have not changed since they were read,
-    /// once the pull request holds a new commit.
-    /// Only warns when it cannot: the pull request is published either way.
-    async fn offer_rebase(&self, pull: &PullRequest, base: &str, answered: &[Comment]) {
-        if !pull.is_mise() {
-            return;
-        }
-        let offer = async {
-            let found = self.rebase_comment(pull.number, pull.user.as_ref()).await?;
-            let wanted = rebase_box(base);
-            if !found.own.is_empty() {
-                let stale = answered
-                    .iter()
-                    .filter(|comment| comment.body.as_deref() != Some(wanted.as_str()));
-                // One that cannot be reset must not leave the rest ticked.
-                let mut done = Ok(());
-                for comment in stale {
-                    done = done.and(self.replace_comment(comment, &wanted).await);
-                }
-                return done;
-            }
-            // Someone else's box does not count. When this run's token is not
-            // the author's either, another comment from each run would not
-            // count.
-            if found.other && !self.comments_as(pull.user.as_ref()).await? {
-                debug!(
-                    "pull request #{} has a rebase box its author did not comment, and this token is not theirs, so no other was added",
-                    pull.number
-                );
-                return Ok(());
-            }
-            self.comment(pull.number, &wanted).await
-        };
-        if let Err(err) = offer.await {
-            warn!(
-                "could not update the rebase box of pull request #{}: {err:#}",
-                pull.number
-            );
-        }
-    }
-
-    /// Writes the comment on `pull` that holds the release notes, or edits it.
-    /// `body` makes its text from the one it has. Without notes (`empty`) only
-    /// a comment that is there already changes.
-    async fn put_notes(
-        &self,
-        pull: &PullRequest,
-        body: impl Fn(&str) -> String,
-        empty: bool,
-    ) -> Result<()> {
-        let found = self
-            .comments_with(pull.number, pull.user.as_ref(), |body| {
-                body.starts_with(notes::MARKER)
-            })
-            .await?;
-        if let Some(comment) = found.own.first() {
-            let now = comment.body.as_deref().unwrap_or_default();
-            let body = body(now);
-            // GitHub can send a comment back without its last line break.
-            return match now.replace("\r\n", "\n").trim_end() == body.trim_end() {
-                true => Ok(()),
-                false => self.edit_comment(comment.id, &body).await,
-            };
-        }
-        // As with the rebase box, a token that is not the author's would add
-        // another comment on each run.
-        if empty || (found.other && !self.comments_as(pull.user.as_ref()).await?) {
-            return Ok(());
-        }
-        self.comment(pull.number, &body("")).await
-    }
-
-    /// The commit pull request `number` is at.
-    async fn head(&self, number: u64) -> Result<String> {
-        let url = self.url(&format!("pulls/{number}"))?;
-        let pull: serde_json::Value = self.request(Method::GET, url, None).await?;
-        let sha = pull["head"]["sha"].as_str();
-        Ok(sha
-            .ok_or_else(|| eyre!("GitHub did not say what commit it is at"))?
-            .to_string())
-    }
-
-    /// The latest 100 published releases of this repository, and whether there
-    /// may be more.
-    async fn releases(&self) -> Result<(Vec<notes::Release>, bool)> {
-        const LATEST: usize = 100;
-        let fields = format!(
-            "releases(first: {LATEST}, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ ...notes }} }}"
-        );
-        let mut found = self.query_releases("", &fields, json!({})).await?;
-        let nodes = match found["releases"]["nodes"].take() {
-            serde_json::Value::Array(nodes) => nodes,
-            _ => vec![],
-        };
-        let more = nodes.len() == LATEST;
-        Ok((published(nodes), more))
-    }
-
-    /// The published releases of this repository with one of `tags`.
-    async fn tagged_releases(&self, tags: &[String]) -> Result<Vec<notes::Release>> {
-        let mut variables = json!({});
-        let (mut parameters, mut fields) = (String::new(), String::new());
-        for (i, tag) in tags.iter().enumerate() {
-            variables[format!("t{i}")] = tag.as_str().into();
-            let _ = write!(parameters, ", $t{i}: String!");
-            let _ = write!(fields, "t{i}: release(tagName: $t{i}) {{ ...notes }} ");
-        }
-        let mut found = self.query_releases(&parameters, &fields, variables).await?;
-        let nodes = (0..tags.len()).map(|i| found[format!("t{i}")].take());
-        Ok(published(nodes))
-    }
-
-    /// Asks for `fields` of this repository, in one GraphQL request: that has a
-    /// rate limit apart from REST's, which updating needs. Null for a
-    /// repository that is not public: whoever can read the pull request may not
-    /// be allowed to read its releases.
-    async fn query_releases(
-        &self,
-        parameters: &str,
-        fields: &str,
-        mut variables: serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        variables["owner"] = self.owner.as_str().into();
-        variables["name"] = self.name.as_str().into();
-        let query = format!(
-            "query($owner: String!, $name: String!{parameters}) {{ repository(owner: $owner, name: $name) {{ visibility {fields} }} }} fragment notes on Release {{ tagName isDraft isPrerelease publishedAt url description }}"
-        );
-        let mut data = self.graphql(&query, variables).await?;
-        let repository = data["repository"].take();
-        if repository["visibility"] != "PUBLIC" {
-            debug!(
-                "{}/{} is not public, so its release notes are left out",
-                self.owner, self.name
-            );
-            return Ok(serde_json::Value::Null);
-        }
-        Ok(repository)
-    }
-
-    /// Whether this run's token comments as `user`. A token of GitHub Actions
-    /// or of an App cannot ask REST who it is, but GraphQL answers any.
-    async fn comments_as(&self, user: Option<&User>) -> Result<bool> {
-        let data = self
-            .graphql("query { viewer { login } }", json!({}))
-            .await?;
-        let login = data["viewer"]["login"]
-            .as_str()
-            .ok_or_else(|| eyre!("GitHub did not say whose token this is"))?;
-        let name = |login: &str| login.trim_end_matches("[bot]").to_ascii_lowercase();
-        Ok(user.is_some_and(|user| name(&user.login) == name(login)))
-    }
-
-    /// Unticks the box in `seen`, unless the comment changed since.
-    async fn untick_comment(&self, seen: &Comment) -> Result<()> {
-        let body = untick_rebase(seen.body.as_deref().unwrap_or_default());
-        self.replace_comment(seen, &body).await
-    }
-
-    /// Writes `body` over the comment `seen`, unless it changed since it was
-    /// read, as when someone ticks its box in the meantime.
-    async fn replace_comment(&self, seen: &Comment, body: &str) -> Result<()> {
-        let url = self.url(&format!("issues/comments/{}", seen.id))?;
-        let comment: Comment = self.request(Method::GET, url, None).await?;
-        if comment.body != seen.body || comment.updated_at != seen.updated_at {
-            debug!("a rebase box changed during the run, so it was left as it is");
-            return Ok(());
-        }
-        self.edit_comment(seen.id, body).await
-    }
-
-    async fn edit_comment(&self, id: u64, body: &str) -> Result<()> {
-        let url = self.url(&format!("issues/comments/{id}"))?;
-        let _: serde_json::Value = self
-            .request(Method::PATCH, url, Some(json!({ "body": body })))
-            .await?;
-        Ok(())
-    }
-
-    /// Closes pull request `number`, which has nothing left to update. Its
-    /// description no longer names its updates, which would read as someone
-    /// turning them down. Returns the description before and after, or none
-    /// when someone closed it first, which does turn them down.
-    async fn close(&self, number: u64) -> Result<Option<(String, String)>> {
-        let url = self.url(&format!("pulls/{number}"))?;
-        // Read now: another run may have updated it since this one looked. An
-        // edit between the two requests is still lost, as GitHub takes no
-        // condition on one.
-        let pull: PullRequest = self.request(Method::GET, url, None).await?;
-        if pull.state == "closed" {
-            return Ok(None);
-        }
-        let before = pull.body.unwrap_or_default();
-        let after = closed::without_updates(&before);
-        let body = (after != before).then_some(after.as_str());
-        self.set_state(number, "closed", body).await?;
-        Ok(Some((before, after)))
-    }
-
-    /// Reopens pull request `number`, and gives it back the description it had
-    /// before `close`, unless someone changed it since.
-    async fn reopen(&self, number: u64, (before, after): &(String, String)) -> Result<()> {
-        let url = self.url(&format!("pulls/{number}"))?;
-        // Opening it again matters more than its description.
-        let ours = before != after
-            && match self.request::<PullRequest>(Method::GET, url, None).await {
-                Ok(pull) => pull.body.as_ref() == Some(after),
-                Err(err) => {
-                    warn!(
-                        "could not read the description of #{number}, leaving it as it is: {err:#}"
-                    );
-                    false
-                }
-            };
-        self.set_state(number, "open", ours.then_some(before.as_str()))
-            .await
-    }
-
-    async fn set_state(&self, number: u64, state: &str, body: Option<&str>) -> Result<()> {
-        let url = self.url(&format!("pulls/{number}"))?;
-        let mut change = json!({ "state": state });
-        if let Some(body) = body {
-            change["body"] = body.into();
-        }
-        let _: serde_json::Value = self.request(Method::PATCH, url, Some(change)).await?;
-        Ok(())
-    }
-
-    /// Comments on pull request `number`.
-    async fn comment(&self, number: u64, body: &str) -> Result<()> {
-        let url = self.url(&format!("issues/{number}/comments"))?;
-        let _: serde_json::Value = self
-            .request(Method::POST, url, Some(json!({ "body": body })))
-            .await?;
-        Ok(())
-    }
-
-    /// Fails when `branch` is already the head of an open pull request
-    /// against another base: pushing would change what that one shows.
-    async fn check_base(&self, branch: &str, base: &str) -> Result<()> {
-        let mut url = self.url("pulls")?;
-        url.query_pairs_mut()
-            .append_pair("state", "open")
-            .append_pair("head", &format!("{}:{branch}", self.owner));
-        let open: Vec<serde_json::Value> = self.request(Method::GET, url, None).await?;
-        if let Some(other) = open
-            .iter()
-            .filter_map(|pull| pull["base"]["ref"].as_str())
-            .find(|other| *other != base)
-        {
-            bail!(
-                "{branch} already has a pull request against {other}; pass --pr-branch to update {base} from another branch"
-            );
-        }
-        Ok(())
-    }
-
-    /// Updates the target's open pull request, or opens one. None when `known`,
-    /// the one that was open before the push, closed since: it gets no other in
-    /// its place. A `rebase`, which redoes that one, fails then.
-    async fn open_or_update(
-        &self,
-        target: &Target,
-        title: &str,
-        body: &str,
-        known: Option<u64>,
-        rebase: bool,
-    ) -> Result<Option<PullRequest>> {
-        let Target { branch, base } = target;
-        let existing = self.open_pull(branch, base).await?;
-        if let Some(number) = known
-            && existing.as_ref().map(|pr| pr.number) != Some(number)
-        {
-            if rebase {
-                bail!(
-                    "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
-                );
-            }
-            info!(
-                "pull request #{number} was closed while {branch} was pushed, so no other was opened"
-            );
-            return Ok(None);
-        }
-        if let Some(existing) = existing {
-            // A pull request someone else opened keeps its title and
-            // description, so mise never marks one as its own.
-            if !existing.is_mise() {
-                info!(
-                    "pull request #{} was not opened by mise, so its title and description were left as they are",
-                    existing.number
-                );
-                return Ok(Some(existing));
-            }
-            info!("updating pull request #{}", existing.number);
-            let url = self.url(&format!("pulls/{}", existing.number))?;
-            return self
-                .request(
-                    Method::PATCH,
-                    url,
-                    Some(json!({ "title": title, "body": body })),
-                )
-                .await
-                .map(Some);
-        }
-        info!("opening a pull request from {branch} to {base}");
-        self.request(
-            Method::POST,
-            self.url("pulls")?,
-            Some(json!({ "title": title, "body": body, "head": branch, "base": base })),
-        )
-        .await
-        .map(Some)
-    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -4213,29 +3122,27 @@ impl GitRepo {
         self.read(commit, Some(&with_trailers(message, branch, &tree)))
     }
 
-    fn check_push_urls(&self, repo: &GithubRepo) -> Result<()> {
+    fn check_push_urls(&self, repo: &dyn Forge) -> Result<()> {
         // `git push origin` force-pushes to every push URL, so each has to be the
         // repository the pull request is opened in.
         // The fetch URL has to stay the same too: a fetched base decides
         // whether to close a pull request there.
         let fetch = self.git(&["remote", "get-url", REMOTE])?;
-        if !GithubRepo::from_remote_url(&fetch).is_ok_and(|fetched| fetched.same_repository(repo)) {
+        if !repo.is_at(&fetch) {
             bail!(
-                "the {REMOTE} remote now fetches from {}, not {}/{} on {}, so no pull request was changed",
+                "the {REMOTE} remote now fetches from {}, not {} on {}, so no pull request was changed",
                 mise_util::redactions::redact_url_userinfo_in_arg(&fetch),
-                repo.owner,
-                repo.name,
-                repo.host
+                repo.path(),
+                repo.host()
             );
         }
         for url in self.push_urls(REMOTE)? {
-            if !GithubRepo::from_remote_url(&url).is_ok_and(|pushed| pushed.same_repository(repo)) {
+            if !repo.is_at(&url) {
                 bail!(
-                    "the {REMOTE} remote pushes to {}, which is not {}/{} on {}, the repository it fetches from; `mise upgrade --pr` pushes only to the repository it opens the pull request in",
+                    "the {REMOTE} remote pushes to {}, which is not {} on {}, the repository it fetches from; `mise upgrade --pr` pushes only to the repository it opens the pull request in",
                     mise_util::redactions::redact_url_userinfo_in_arg(&url),
-                    repo.owner,
-                    repo.name,
-                    repo.host
+                    repo.path(),
+                    repo.host()
                 );
             }
         }
@@ -4243,27 +3150,20 @@ impl GitRepo {
     }
 
     /// A git command that talks to the remote with mise's credentials.
-    fn remote_cmd(&self, repo: &GithubRepo) -> Result<Command> {
+    fn remote_cmd(&self, repo: &dyn Forge) -> Result<Command> {
         // A package manager or verification task may have changed the remote.
         self.check_push_urls(repo)?;
         let mut cmd = self.cmd();
         // For dependency PRs, reset the helper list before selecting mise.
         // A resolver could have changed user-level Git credential settings.
-        // GitHub Enterprise Server still uses its own Git authentication.
-        if repo.host == "github.com" {
-            if self.empty_hooks_dir.is_some() {
-                cmd.args(["-c", "credential.helper="]);
-            }
-            cmd.arg("-c")
-                .arg(crate::git::github_credential_config("github.com"));
-        }
+        repo.authenticate(&mut cmd, self.empty_hooks_dir.is_some());
         Ok(cmd)
     }
 
     /// Fetches `branch`, which the remote had at `expected`, and returns that
     /// commit. A shallow checkout gets the commit's parent too, to see what
     /// it changed.
-    fn fetch_tip(&self, repo: &GithubRepo, branch: &str, expected: &str) -> Result<String> {
+    fn fetch_tip(&self, repo: &dyn Forge, branch: &str, expected: &str) -> Result<String> {
         self.fetch_tip_with(repo, branch, expected, 2)
     }
 
@@ -4271,7 +3171,7 @@ impl GitRepo {
     /// its history in a shallow checkout.
     fn fetch_tip_with(
         &self,
-        repo: &GithubRepo,
+        repo: &dyn Forge,
         branch: &str,
         expected: &str,
         depth: usize,
@@ -4326,7 +3226,7 @@ impl GitRepo {
     /// anything else is on the branch.
     fn own_commit(
         &self,
-        repo: &GithubRepo,
+        repo: &dyn Forge,
         branch: &str,
         tip: &str,
         authors: &[String],
@@ -4390,7 +3290,7 @@ impl GitRepo {
     }
 
     /// The commit `branch` points at on the remote, if it exists there.
-    fn remote_tip(&self, repo: &GithubRepo, branch: &str) -> Result<Option<String>> {
+    fn remote_tip(&self, repo: &dyn Forge, branch: &str) -> Result<Option<String>> {
         let mut cmd = self.remote_cmd(repo)?;
         let refname = format!("refs/heads/{branch}");
         cmd.args(["ls-remote", "--quiet", REMOTE, &refname]);
@@ -4404,7 +3304,7 @@ impl GitRepo {
 
     /// Force-pushes `commit` to `branch`, which belongs to `mise upgrade --pr`,
     /// as long as the remote branch is still at `tip` (or still missing).
-    fn push(&self, repo: &GithubRepo, commit: &str, branch: &str, tip: Option<&str>) -> Result<()> {
+    fn push(&self, repo: &dyn Forge, commit: &str, branch: &str, tip: Option<&str>) -> Result<()> {
         let mut cmd = self.remote_cmd(repo)?;
         cmd.args([
             "push",
@@ -4523,74 +3423,6 @@ mod tests {
             b"version = 3\npackage = []\n",
             verified
         ));
-    }
-
-    fn repo(remote: &str) -> GithubRepo {
-        GithubRepo::from_remote_url(remote).unwrap()
-    }
-
-    #[test]
-    fn reads_github_remote_urls() {
-        for remote in [
-            "https://github.com/jdx/mise.git",
-            "https://github.com/jdx/mise",
-            "https://x-access-token:secret@github.com/jdx/mise.git",
-            "git@github.com:jdx/mise.git",
-            "ssh://git@github.com/jdx/mise.git",
-            "ssh://git@github.com:22/jdx/mise",
-        ] {
-            let repo = repo(remote);
-            assert_eq!(repo.host, "github.com", "{remote}");
-            assert_eq!((repo.owner.as_str(), repo.name.as_str()), ("jdx", "mise"));
-            assert_eq!(repo.api_url, "https://api.github.com", "{remote}");
-        }
-    }
-
-    #[test]
-    fn reads_enterprise_remote_urls() {
-        assert_eq!(
-            repo("https://git.example.com/team/app.git").api_url,
-            "https://git.example.com/api/v3"
-        );
-        assert_eq!(
-            repo("git@git.example.com:team/app.git").api_url,
-            "https://git.example.com/api/v3"
-        );
-        assert_eq!(
-            repo("https://acme.ghe.com/team/app").api_url,
-            "https://api.acme.ghe.com"
-        );
-        assert_eq!(
-            repo("http://127.0.0.1:8080/team/app.git").api_url,
-            "http://127.0.0.1:8080/api/v3"
-        );
-        assert_eq!(
-            repo("https://git.example.com:8443/team/app.git").api_url,
-            "https://git.example.com:8443/api/v3"
-        );
-        assert_eq!(
-            repo("ssh://git@git.example.com:2222/team/app.git").api_url,
-            "https://git.example.com/api/v3"
-        );
-        assert_eq!(
-            repo("ssh://git@ssh.github.com:443/jdx/mise.git").host,
-            "github.com"
-        );
-    }
-
-    #[test]
-    fn same_repository_compares_web_ports() {
-        let https = repo("https://git.example.com:8443/team/app.git");
-        assert!(https.same_repository(&repo("https://git.example.com:8443/team/App")));
-        assert!(!https.same_repository(&repo("https://git.example.com:9443/team/app.git")));
-        assert!(https.same_repository(&repo("git@git.example.com:team/app.git")));
-        assert!(!https.same_repository(&repo("https://git.example.com:8443/team/other.git")));
-        let default = repo("https://git.example.com/team/app.git");
-        assert!(default.same_repository(&repo("https://git.example.com:443/team/app.git")));
-        assert_eq!(
-            repo("https://git.example.com:443/team/app.git").api_url,
-            "https://git.example.com/api/v3"
-        );
     }
 
     #[test]
@@ -4802,25 +3634,6 @@ mod tests {
             read_file(&tmp.path().join("mise/config.toml")).unwrap(),
             None
         );
-    }
-
-    #[test]
-    fn invalid_remote_errors_hide_credentials() {
-        let err = GithubRepo::from_remote_url("https://user:secret@github.com/jdx")
-            .unwrap_err()
-            .to_string();
-        assert!(!err.contains("secret"), "{err}");
-    }
-
-    #[test]
-    fn rejects_remotes_that_name_no_repository() {
-        for remote in [
-            "/srv/git/app.git",
-            "https://github.com/jdx",
-            "https://github.com/a/b/c",
-        ] {
-            assert!(GithubRepo::from_remote_url(remote).is_err(), "{remote}");
-        }
     }
 
     fn change(name: &str, from: &[&str], to: &[&str]) -> ToolChange {
