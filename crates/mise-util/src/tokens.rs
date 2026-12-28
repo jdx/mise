@@ -738,13 +738,21 @@ mod tests {
             (None, "https://git.example.com", false),
             (None, "http://git.example.com", true),
             (Some("git.example.com"), "http://git.example.com", true),
-            (Some("http://git.example.com"), "http://git.example.com", false),
+            (
+                Some("http://git.example.com"),
+                "http://git.example.com",
+                false,
+            ),
             (None, "http://127.0.0.1:8080", false),
             (None, "http://[::1]", false),
             (None, "http://localhost:3000", false),
         ] {
             let env = env.map(named);
-            assert_eq!(super::sent_in_the_clear(env.as_ref(), &url(server)), expected, "{env:?} {server}");
+            assert_eq!(
+                super::sent_in_the_clear(env.as_ref(), &url(server)),
+                expected,
+                "{env:?} {server}"
+            );
         }
     }
 

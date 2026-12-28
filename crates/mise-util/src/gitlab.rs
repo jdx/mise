@@ -510,7 +510,8 @@ pub fn is_in_the_clear(server: &url::Url) -> bool {
 
 /// Whether the token environment variables are for the GitLab server at `server`.
 pub fn env_tokens_are_for(server: &url::Url) -> bool {
-    misnamed_env_server().is_none() && tokens::env_tokens_are_for(env_server().as_ref(), "gitlab.com", server)
+    misnamed_env_server().is_none()
+        && tokens::env_tokens_are_for(env_server().as_ref(), "gitlab.com", server)
 }
 
 /// The GitLab server the environment names: `GITLAB_HOST`, as the glab CLI
