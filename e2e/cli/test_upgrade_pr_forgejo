@@ -358,7 +358,8 @@ assert_fail_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise
 assert_not_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise upgrade --pr --group hex 2>&1 || true" "job-secret"
 
 # It stops before it reads anything, such as shared groups on GitHub.
-sed -i 's|^\[upgrade_prs.groups.tools\]|[upgrade_prs]\nextends = "git::https://github.com/nobody/none.git//upgrade-prs.toml"\n\n&|' mise.toml
+sed -i.bak 's|^\[upgrade_prs.groups.tools\]|[upgrade_prs]\nextends = "git::https://github.com/nobody/none.git//upgrade-prs.toml"\n\n&|' mise.toml
+rm mise.toml.bak
 assert_fail_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise upgrade --pr --dry-run 2>&1" "GITHUB_TOKEN holds this job's token for $SERVER"
 git checkout -q mise.toml
 assert_fail_contains "env -u MISE_GITHUB_TOKEN $JOB GITHUB_TOKEN=job-secret mise deps upgrade --pr hex 2>&1" "GITHUB_TOKEN holds this job's token for $SERVER"
@@ -527,7 +528,8 @@ git -C "$REMOTE" update-ref -d refs/heads/mise/upgrade-hex
 
 # With automerge, the server merges once the checks of mise's commit pass. That
 # needs a branch protection with checks: the server merges at once otherwise.
-sed -i 's/^hex = \["\*"\]/&\nautomerge = true/' mise.toml
+sed -i.bak 's/^hex = \["\*"\]/&\nautomerge = true/' mise.toml
+rm mise.toml.bak
 git commit -qam automerge
 git push -q "$REMOTE" HEAD:main
 assert_contains "HEX=four mise upgrade --pr --group hex 2>&1" "main has no branch protection with status checks"
@@ -570,7 +572,8 @@ assert "git -C $REMOTE show mise/upgrade-hex:fix.txt" "fix"
 
 # The dashboard is an issue, and one by someone who may not push is not it. It
 # links pull requests, and the job that failed.
-sed -i 's/^\[upgrade_prs.groups.tools\]/[upgrade_prs]\ndashboard = true\n\n&/; s/^run = .*hex.lock.$/run = "exit 1"/' mise.toml
+sed -i.bak 's/^\[upgrade_prs.groups.tools\]/[upgrade_prs]\ndashboard = true\n\n&/; s/^run = .*hex.lock.$/run = "exit 1"/' mise.toml
+rm mise.toml.bak
 git commit -qam dashboard
 git push -q "$REMOTE" HEAD:main
 assert_fail "FORGEJO_ACTIONS=true GITHUB_SERVER_URL=$SERVER GITHUB_REPOSITORY=team/app GITHUB_RUN_NUMBER=77 mise upgrade --pr"

@@ -523,7 +523,8 @@ git -C "$REMOTE" update-ref -d refs/heads/mise/upgrade-hex
 
 # With automerge, GitLab merges once the pipeline of mise's commit passes. That
 # needs a project that requires one: GitLab merges at once otherwise.
-sed -i 's/^hex = \["\*"\]/&\nautomerge = true/' mise.toml
+sed -i.bak 's/^hex = \["\*"\]/&\nautomerge = true/' mise.toml
+rm mise.toml.bak
 git commit -qam automerge
 git push -q "$REMOTE" HEAD:main
 assert_contains "HEX=four mise upgrade --pr --group hex 2>&1" "Pipelines must succeed"
@@ -556,7 +557,8 @@ assert "git -C $REMOTE show mise/upgrade-hex:fix.txt" "fix"
 
 # The dashboard is an issue, and one by someone who may not push is not it. It
 # links merge requests, and the job that failed.
-sed -i 's/^\[upgrade_prs.groups.tools\]/[upgrade_prs]\ndashboard = true\n\n&/; s/^run = .*hex.lock.$/run = "exit 1"/' mise.toml
+sed -i.bak 's/^\[upgrade_prs.groups.tools\]/[upgrade_prs]\ndashboard = true\n\n&/; s/^run = .*hex.lock.$/run = "exit 1"/' mise.toml
+rm mise.toml.bak
 git commit -qam dashboard
 git push -q "$REMOTE" HEAD:main
 assert_fail "GITLAB_CI=true CI_SERVER_URL=$SERVER CI_PROJECT_PATH=team/sub/app CI_JOB_ID=77 mise upgrade --pr"
