@@ -225,46 +225,45 @@ pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String
 }
 
 /// The actions that the jobs and steps of a workflow or composite action use, such
-/// as `- {uses: a/b@v1}`. The version of a commit is in the comment next to it, which
-/// takes a line of its own.
+/// as `- {uses: a/b@v1}`, each with its version. For a commit, that is in the comment
+/// next to it. A script can have such a line too, so the comments count only when the
+/// text has the commit no more often than the YAML uses it.
 fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
-    /// A key whose value is the text in the lines below it, as in `run: |`.
-    static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r##"^( *(?:- +)*)[\w"'.-]+ *:[ \t]+(?:[&!][^ \t]*[ \t]+)*[|>][0-9+-]*[ \t]*(?:#.*)?$"##,
-        )
-        .unwrap()
-    });
     let file = yaml::from_str::<Option<yaml::Value>>(text)?.unwrap_or(yaml::Value::Null);
     let jobs = file.get("jobs").and_then(|jobs| jobs.as_mapping());
     let jobs = jobs.into_iter().flatten().map(|(_, job)| job).collect_vec();
     let steps = jobs.iter().copied().chain(file.get("runs"));
     let steps = steps.filter_map(|job| job.get("steps")?.as_sequence());
     let users = jobs.iter().copied().chain(steps.flatten());
-    let mut found = users
+    let found = users
         .filter_map(|user| user.get("uses")?.as_str())
         .filter(|action| !action.starts_with("./") && !action.starts_with("docker://"))
-        .collect_vec();
+        .counts();
+    let lines = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'));
+    let lines = lines.collect_vec();
     let mut used = BTreeSet::new();
-    // The column of the key whose text, such as a script, the lines are in.
-    let mut block = None;
-    for line in text.lines() {
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        if block.is_some_and(|column| line.trim().is_empty() || indent > column) {
+    for (action, count) in found {
+        let Some((name, at)) = action.split_once('@') else {
             continue;
+        };
+        let mut versions = vec![];
+        let mentions = lines.iter().map(|line| line.matches(action).count());
+        if is_commit(at) && mentions.sum::<usize>() == count {
+            let uses = lines.iter().filter_map(|line| USE.captures(line));
+            let uses = uses.filter(|uses| uses[2] == *name && uses[3] == *at);
+            versions.extend(uses.filter_map(|uses| version(&uses)));
         }
-        block = BLOCK.captures(line).map(|m| m[1].len());
-        let action = USE.captures(line).map(|m| format!("{}@{}", &m[2], &m[3]));
-        let at = found
-            .iter()
-            .position(|found| Some(*found) == action.as_deref());
-        if let (Some(at), Some((name, version))) = (at, reference(line)) {
-            found.swap_remove(at);
-            used.insert((name.to_string(), version.to_string()));
+        if versions.len() < count {
+            versions.push(at);
         }
+        used.extend(
+            versions
+                .into_iter()
+                .map(|v| (name.to_string(), v.to_string())),
+        );
     }
-    let others = found.iter().filter_map(|action| action.split_once('@'));
-    used.extend(others.map(|(name, version)| (name.to_string(), version.to_string())));
     Ok(used)
 }
 
@@ -799,6 +798,25 @@ mod tests {
         assert_eq!(used, [("acme/scan".into(), "v3.28.3".into())].into());
         let both = references_in(&format!("{commented}  - {{uses: acme/scan@{commit}}}\n"));
         assert_eq!(both.unwrap().len(), 2);
+        let disabled = references_in(&format!("{commented}  # - uses: acme/scan@{commit} # v1\n"));
+        assert_eq!(disabled.unwrap(), used);
+        // A script's line is no such comment, however the script is written.
+        for block in [
+            "|",
+            ">-",
+            "&script |",
+            "\n      |",
+            "\n      !!str\n      |2-",
+        ] {
+            let script = format!("  - run: {block}\n        uses: acme/scan@{commit} # v3.28.3\n");
+            let text = format!("runs:\n steps:\n  - {{uses: acme/scan@{commit}}}\n{script}");
+            let used = references_in(&text).unwrap();
+            assert_eq!(
+                used,
+                [("acme/scan".into(), commit.clone())].into(),
+                "{text}"
+            );
+        }
         assert!(references_in("").unwrap().is_empty());
         assert!(references_in("a: [").is_err());
     }
