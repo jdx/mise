@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+# Two `mise use` at the same time: the one that saves mise.toml last also decides what the
+# lockfile has, however long the other one takes to get there.
+export MISE_LOCKFILE=1
+mkdir served
+for version in 1.0.0 2.0.0; do
+  printf '#!/bin/sh\necho %s\n' "$version" >"served/demo-$version"
+done
+start_http_server --dir served
+
+# The project's env script runs again after `mise use` saved its request. The run with WAITS_AFTER
+# set stops there until the test lets it go on.
+cat >env.sh <<'SH'
+if [[ -n ${WAITS_AFTER:-} ]] && grep -qF "$WAITS_AFTER" mise.toml; then
+  touch saved
+  for _ in {1..600}; do
+    [[ -f go ]] && break
+    sleep 0.1
+  done
+fi
+SH
+start() {
+  rm -f saved go
+  WAITS_AFTER="$1" mise use "$2" >slow.log 2>&1 &
+  slow=$!
+  wait_for_file saved "the slow mise use" 60 "$slow"
+}
+finish() {
+  touch go
+  wait "$slow" || fail "the slow mise use failed: $(<slow.log)"
+}
+locked() {
+  grep -A1 -F "[[tools.$1]]" mise.lock | sed -n 's/^version = "\(.*\)"/\1/p' | xargs
+}
+export -f locked
+
+cat >mise.toml <<TOML
+[env]
+_.source = "./env.sh"
+
+[tools]
+"http:demo" = { version = "0.0.0", url = "http://127.0.0.1:$HTTP_PORT/demo-{{ version }}", bin = "demo" }
+TOML
+printf '[tools]\n' >mise.lock
+
+# The same tool. This backend also locks the other platforms in a second step.
+start '"1.0.0"' http:demo@1.0.0
+assert_succeed "mise use http:demo@2.0.0"
+assert "locked '\"http:demo\"'" "2.0.0"
+cp mise.lock expected.lock
+finish
+assert "mise config get 'tools.http:demo.version'" "2.0.0"
+assert "diff expected.lock mise.lock" ""
+
+# Another tool: each run records its own, and nothing old of the other's.
+start 'dummy = "1.0.0"' dummy@1.0.0
+assert_succeed "mise use http:demo@1.0.0"
+finish
+assert "locked '\"http:demo\"'" "1.0.0"
+assert "locked dummy" "1.0.0"
+
+# An edit that leaves the request as it is does not keep it out of the lockfile.
+start 'dummy = "2.0.0"' dummy@2.0.0
+printf '# a note\n' | cat - mise.toml >edited.toml
+mv edited.toml mise.toml
+finish
+assert "locked dummy" "2.0.0"

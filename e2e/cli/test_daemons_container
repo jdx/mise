@@ -70,6 +70,13 @@ restart_supervisor() {
   pitchfork supervisor stop >/dev/null 2>&1 || true
 }
 
+# The old supervisor can outlive `supervisor stop` for a moment, and writing to
+# a running binary fails with "Text file busy", so replace the file instead.
+replace_pitchfork() {
+  rm -f ~/bin/pitchfork
+  cp "$1" ~/bin/pitchfork
+}
+
 mkdir project
 cd project
 git init -q
@@ -215,7 +222,7 @@ if [[ -z $newer_pitchfork ]]; then
   mise install pitchfork@2.30.0 --minimum-release-age 0s
   newer_pitchfork="$(mise which pitchfork --tool pitchfork@2.30.0)"
 fi
-cp "$newer_pitchfork" ~/bin/pitchfork
+replace_pitchfork "$newer_pitchfork"
 cat >mise.local.toml <<'TOML'
 [vars]
 shared_image = "example/shared:1"
@@ -259,7 +266,7 @@ assert "test ! -e '$FAKE/state/init_ran'"
 assert "test ! -e '$FAKE/state/injected'"
 assert_contains "mise daemons logs shared" "characters a shell would read as syntax"
 restart_supervisor
-cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
+replace_pitchfork "$MISE_TEST_PITCHFORK"
 
 cat >mise.local.toml <<'TOML'
 [daemons.bad]

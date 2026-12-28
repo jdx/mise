@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::ABackend;
 use crate::backend::pipx::PIPXBackend;
+use crate::config::config_file::ToolDeclaration;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::errors::split_install_result;
 use crate::file::display_path;
@@ -19,7 +20,10 @@ use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::tool_uninstall_hooks;
 use crate::toolset::is_outdated_version;
-use crate::toolset::outdated_info::prefixed_latest_query;
+use crate::toolset::outdated_info::{
+    ConfigBump, apply_config_bumps, compute_config_bumps, is_declared_as_loaded, lock_for_bump,
+    prefixed_latest_query, warn_changed_meanwhile,
+};
 use crate::toolset::outdated_info::{OutdatedInfo, drop_replaced_inactive};
 use crate::toolset::{
     ConfigScope, InstallOptions, NeededVersions, ResolveOptions, ToolRequest, ToolSource,
@@ -51,6 +55,13 @@ struct ExplicitConfigBump {
     persisted_request: ToolRequest,
     /// The request the config holds now, which the bump replaces.
     configured: ToolRequest,
+    /// What that config declared for the tool when it was loaded.
+    declared: Option<ToolDeclaration>,
+}
+
+/// What the config file at `path` declares for `ba` in `config`, its includes merged in.
+fn loaded_declaration(config: &Config, path: &Path, ba: &BackendArg) -> Option<ToolDeclaration> {
+    config.config_files.get(path)?.tool_declaration(ba)
 }
 
 /// Upgrade outdated tools
@@ -260,8 +271,8 @@ pub(crate) struct Upgrade {
     /// one each for GitHub Actions and Docker images. It moves
     /// past the configured ranges, and gives each breaking package update a
     /// pull request of its own. Releases have to be 7 days old, or as old as
-    /// `minimum_release_age` says when it is set, except for Go modules, a
-    /// `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run`
+    /// `minimum_release_age` says when it is set, except for a `run`
+    /// provider, and Cargo before 1.97, which cannot wait. `--dry-run`
     /// lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take
     /// their place.
     ///
@@ -1032,6 +1043,7 @@ impl Upgrade {
                     configured_request.source().clone(),
                 )?;
                 explicit_config_bumps.push(ExplicitConfigBump {
+                    declared: loaded_declaration(&config, &path, configured_ba),
                     path,
                     persisted_request: request.clone(),
                     request,
@@ -1251,6 +1263,7 @@ impl Upgrade {
                         continue;
                     };
                     explicit_config_bumps.push(ExplicitConfigBump {
+                        declared: loaded_declaration(&config, path, configured.ba()),
                         path: path.to_path_buf(),
                         persisted_request: configured.clone(),
                         request: configured.clone(),
@@ -1798,6 +1811,20 @@ impl Upgrade {
         Ok(())
     }
 
+    /// The config updates for the versions named on the command line.
+    fn named_config_bumps(&self, config: &Config) -> Vec<ConfigBump> {
+        let tool_versions = self
+            .tool
+            .iter()
+            .filter_map(|t| Some((t.ba.short.as_str(), t.tvr.as_ref()?.version())))
+            .collect_vec();
+        let refs = tool_versions
+            .iter()
+            .map(|(name, version)| (*name, version.as_str()))
+            .collect_vec();
+        compute_config_bumps(config, &refs)
+    }
+
     async fn upgrade(
         &self,
         config: &mut Arc<Config>,
@@ -1853,7 +1880,8 @@ impl Upgrade {
                     warn!("upgrading multiple versions with --bump is not yet supported");
                     return None;
                 }
-                Some((*o, Arc::clone(cf)))
+                let declared = loaded_declaration(config, cf.get_path(), o.tool_request.ba());
+                Some((*o, Arc::clone(cf), declared))
             })
             .collect::<Vec<_>>();
 
@@ -1913,7 +1941,7 @@ impl Upgrade {
             for o in &outdated {
                 miseprintln!("Would install {}@{}", o.name, o.latest);
             }
-            for (o, cf) in &config_file_updates {
+            for (o, cf, _) in &config_file_updates {
                 miseprintln!(
                     "Would bump {}@{} in {}",
                     o.name,
@@ -1931,21 +1959,7 @@ impl Upgrade {
             }
             print_explicit_config_bumps(&planned_explicit_config_bumps)?;
             if !self.bump {
-                use crate::toolset::outdated_info::compute_config_bumps;
-                let tool_versions: Vec<(String, String)> = self
-                    .tool
-                    .iter()
-                    .filter_map(|t| {
-                        t.tvr
-                            .as_ref()
-                            .map(|tvr| (t.ba.short.clone(), tvr.version()))
-                    })
-                    .collect();
-                let refs: Vec<(&str, &str)> = tool_versions
-                    .iter()
-                    .map(|(n, v)| (n.as_str(), v.as_str()))
-                    .collect();
-                let bumps = compute_config_bumps(config, &refs);
+                let bumps = self.named_config_bumps(config);
                 for bump in &bumps {
                     miseprintln!(
                         "Would update {} from {} to {} in {}",
@@ -1961,6 +1975,16 @@ impl Upgrade {
             }
             return Ok(());
         }
+
+        // When a specific version is provided via CLI (e.g., `mise upgrade tiny@3.0.1`),
+        // update the config file prefix if the new version doesn't match the current specifier.
+        // Skip if --bump was used since it already handles config updates. Taken from the config
+        // as it is before the install, during which another command may change it.
+        let mut named_config_bumps = if self.bump {
+            vec![]
+        } else {
+            self.named_config_bumps(config)
+        };
 
         let opts = InstallOptions {
             reason: "upgrade".to_string(),
@@ -2058,43 +2082,6 @@ impl Upgrade {
         // Installation has already changed disk state. Always report those results,
         // even if updating config, pruning, or rebuilding links subsequently fails.
         let post_install_result: Result<()> = async {
-            // Only update config files for tools that were successfully installed
-            let mut config_file_updates_by_path = IndexMap::new();
-            for (o, cf) in config_file_updates {
-                if successful_versions
-                    .iter()
-                    .any(|v| v.ba() == o.tool_version.ba())
-                {
-                    config_file_updates_by_path
-                        .entry(cf.get_path().to_path_buf())
-                        .or_insert_with(|| (cf, vec![]))
-                        .1
-                        .push(o);
-                }
-            }
-            let mut config_file_errors = vec![];
-            for (path, (cf, updates)) in config_file_updates_by_path {
-                let mut update_failed = false;
-                for o in updates {
-                    if let Err(e) =
-                        cf.replace_versions(o.tool_request.ba(), vec![o.tool_request.clone()])
-                    {
-                        config_file_errors.push(eyre!("Failed to update config for {}: {}", o.name, e));
-                        update_failed = true;
-                        break;
-                    }
-                }
-                if update_failed {
-                    continue;
-                }
-                if let Err(e) = cf.save() {
-                    config_file_errors.push(eyre!(
-                        "Failed to save config {}: {}",
-                        display_path(&path),
-                        e
-                    ));
-                }
-            }
             let mut eligible_explicit_config_bumps = Vec::new();
             for bump in explicit_config_bumps {
                 let pending = find_explicit_bump_outdated(&outdated, bump);
@@ -2107,6 +2094,71 @@ impl Upgrade {
                 )
                 {
                     eligible_explicit_config_bumps.push(bump.clone());
+                }
+            }
+            // Only update config files for tools that were successfully installed
+            let mut config_file_updates_by_path = IndexMap::new();
+            for (o, cf, declared) in config_file_updates {
+                let is_explicit = eligible_explicit_config_bumps.iter().any(|bump| {
+                    bump.path == cf.get_path() && bump.request.ba() == o.tool_request.ba()
+                });
+                if !is_explicit
+                    && successful_versions
+                        .iter()
+                        .any(|v| v.ba() == o.tool_version.ba())
+                {
+                    config_file_updates_by_path
+                        .entry(cf.get_path().to_path_buf())
+                        .or_insert_with(IndexMap::new)
+                        .insert(o.tool_request.ba(), (o, declared));
+                }
+            }
+            let mut config_file_errors = vec![];
+            for (path, updates) in config_file_updates_by_path {
+                // Installing leaves time for another command to write the file, so read it again
+                // under the lock.
+                let (_lock, latest) = match config_file::lock_and_parse(&path).await {
+                    Ok(locked) => locked,
+                    Err(e) => {
+                        let tools = updates.values().map(|(o, _)| &o.name).join(", ");
+                        config_file_errors.push(eyre!("Failed to update config for {tools}: {e}"));
+                        continue;
+                    }
+                };
+                let mut update_failed = false;
+                let mut updated = false;
+                for (ba, (o, declared)) in updates {
+                    match is_declared_as_loaded(&latest, ba, declared.as_ref()).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            warn_changed_meanwhile(&ba.short, &path);
+                            continue;
+                        }
+                        Err(e) => {
+                            config_file_errors
+                                .push(eyre!("Failed to update config for {}: {e:#}", o.name));
+                            update_failed = true;
+                            break;
+                        }
+                    }
+                    updated = true;
+                    if let Err(e) =
+                        latest.replace_versions(o.tool_request.ba(), vec![o.tool_request.clone()])
+                    {
+                        config_file_errors.push(eyre!("Failed to update config for {}: {}", o.name, e));
+                        update_failed = true;
+                        break;
+                    }
+                }
+                if update_failed || !updated {
+                    continue;
+                }
+                if let Err(e) = latest.save() {
+                    config_file_errors.push(eyre!(
+                        "Failed to save config {}: {}",
+                        display_path(&path),
+                        e
+                    ));
                 }
             }
             if let Err(e) = apply_explicit_config_bumps(&eligible_explicit_config_bumps).await {
@@ -2124,36 +2176,16 @@ impl Upgrade {
                 return Err(eyre!("Failed to update config files:\n{errors}"));
             }
 
-            // When a specific version is provided via CLI (e.g., `mise upgrade tiny@3.0.1`),
-            // update the config file prefix if the new version doesn't match the current specifier.
-            // Skip if --bump was used since it already handles config updates.
-            if !self.bump {
-                use crate::toolset::outdated_info::{apply_config_bumps, compute_config_bumps};
-                let tool_versions: Vec<(String, String)> = self
-                    .tool
+            // Only process tools that were successfully installed
+            named_config_bumps.retain(|bump| {
+                successful_versions
                     .iter()
-                    .filter_map(|t| {
-                        t.tvr.as_ref().and_then(|tvr| {
-                            let name = t.ba.short.clone();
-                            // Only process tools that were successfully installed
-                            if successful_versions.iter().any(|v| v.ba().short == name) {
-                                Some((name, tvr.version()))
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                    .collect();
-                let refs: Vec<(&str, &str)> = tool_versions
-                    .iter()
-                    .map(|(n, v)| (n.as_str(), v.as_str()))
-                    .collect();
-                let bumps = compute_config_bumps(config, &refs);
-                apply_config_bumps(config, &bumps)?;
-            }
+                    .any(|v| v.ba().short == bump.tool_name)
+            });
+            apply_config_bumps(&named_config_bumps).await?;
 
             // Reset config after upgrades so tracked configs resolve with new versions
-            *config = Config::reset().await?;
+            crate::lockfile::reload_config_after_install(config, &successful_versions).await?;
 
             // Rebuild symlinks BEFORE getting versions needed by tracked configs
             // This ensures "latest" symlinks point to the new versions, not the old ones
@@ -2861,10 +2893,18 @@ fn explicit_config_bump_line(bump: &ExplicitConfigBump) -> String {
 }
 
 async fn apply_explicit_config_bumps(bumps: &[ExplicitConfigBump]) -> Result<()> {
-    for bump in bumps {
-        let cf = config_file::parse(&bump.path).await?;
-        cf.replace_versions(bump.request.ba(), vec![bump.persisted_request.clone()])?;
-        cf.save()?;
+    // A tool named with several versions gets the last one.
+    let by_tool: IndexMap<_, _> = bumps
+        .iter()
+        .map(|bump| ((&bump.path, bump.request.ba()), bump))
+        .collect();
+    for bump in by_tool.into_values() {
+        let ba = bump.request.ba();
+        let declared = bump.declared.as_ref();
+        if let Some((_lock, cf)) = lock_for_bump(&bump.path, ba, declared).await? {
+            cf.replace_versions(ba, vec![bump.persisted_request.clone()])?;
+            cf.save()?;
+        }
     }
     Ok(())
 }
@@ -3027,6 +3067,7 @@ mod tests {
             request: request.clone(),
             persisted_request: persisted,
             configured: request,
+            declared: None,
         });
         assert!(!line.contains("secrettoken"), "{line}");
         assert!(

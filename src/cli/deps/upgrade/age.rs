@@ -392,6 +392,7 @@ mod tests {
             fixes: Default::default(),
             security: None,
             limits: Default::default(),
+            selected: vec![],
             cutoff: Some("2026-01-01T00:00:00Z".parse().unwrap()),
             command: DepsCommand {
                 inline: false,

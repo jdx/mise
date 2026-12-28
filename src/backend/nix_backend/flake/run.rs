@@ -222,6 +222,8 @@ impl Staged {
     fn command(&self, args: Vec<String>) -> Command {
         let mut command = workers::command(&self.program);
         command.args(args);
+        // The app gets mise's own environment, without that of the config.
+        crate::toolset::certificates::Fallback::apply_to(&mut command);
         command
     }
 }

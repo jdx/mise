@@ -15,7 +15,7 @@ under `[upgrade_prs]` in `mise.toml`. Custom groups replace mise's built-in
 groups, and each opens a pull request on `mise/upgrade-<group>`. A
 `[upgrade_prs]` table without `[upgrade_prs.groups]`, such as setting only
 `automerge = true` or `minimum_release_age = "14d"`, keeps the built-in groups
-and applies those settings to them (`go` and custom `run` providers still get
+and applies those settings to them (custom `run` providers still get
 `minimum_release_age = "0s"`, since they cannot hold releases back).
 
 ```toml [mise.toml]
@@ -262,7 +262,7 @@ contain letters and digits with a single `.`, `_`, or `-` between them.
 | `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                   |
 | `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                     |
 | `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                        |
-| `age_exclude`         | Crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                            |
+| `age_exclude`         | Crates, npm packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                |
 | `exclude_paths`       | Project-relative files or directories the `docker`, `kubernetes`, `helm`, and `terraform` providers skip                                                                                                                                   |
 | `exclude_packages`    | Packages, actions, images, Helm charts, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                                    |
 | `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                                               |
@@ -450,17 +450,20 @@ configured age (such as `"7d"`) or predate an absolute cutoff date:
 
 In [safe mode](/security.html#safe-mode), a project-configured
 `minimum_release_age` shorter than the operator's setting is ignored with a
-warning. Use `age_exclude` on a group to exempt specific crates, npm packages,
+warning. Use `age_exclude` on a group to exempt specific crates, npm packages, Go modules,
 GitHub Actions repositories, Docker images, or Helm charts from the cooldown.
 
 Some package managers have constraints on release-age filtering:
 
-- `go` (`go get`) and custom `[deps.<name>.upgrade]` providers using `run`
+- Custom `[deps.<name>.upgrade]` providers using `run`
   cannot hold back releases. Built-in groups set `minimum_release_age = "0s"`
   for them automatically; in custom groups, set `minimum_release_age = "0s"` on
   the group that takes them. In [single-PR mode](/dev-tools/update-automation.html#single-pull-request), passing
   `--minimum-release-age` with `--deps` stops the run when the project contains
-  one of these providers (for Go, a `go.mod` and `go.sum`).
+  one of these providers.
+- `go` uses [the dates Go gives releases](/dev-tools/deps.html#go-modules),
+  usually those of the tagged commits. A release that needs a younger version
+  of another module waits as well.
 - `nix` cannot either, because a lock does not say when a revision reached its
   branch, and built-in groups set `"0s"` for it too. In a custom group, give
   flake inputs a group of their own with `minimum_release_age = "0s"`.
@@ -496,6 +499,7 @@ This covers:
 | `npm`            | Public packages in the JavaScript lockfile                            | Only that release                                                                                      |
 | `uv`             | pypi.org packages in `uv.lock`                                        | A later `--exclude-newer-package` date for the package. Needs a uv version that has the option         |
 | `bundler`        | rubygems.org gems in `Gemfile.lock`                                   | A second `bundle lock --update` for the gem, with a shorter cooldown                                   |
+| `go`             | Modules in `go.mod` that `GOPRIVATE` and `GONOPROXY` do not cover     | Only that release, when what it requires is old enough                                                 |
 | `github-actions` | Actions named by a version tag, or by a commit with a version comment | A second arbitre run for the action, which takes only the tag with the full version, such as `v46.0.1` |
 
 uv and Bundler cannot name a single release, so mise checks the lockfile they
@@ -510,8 +514,7 @@ A fix that has an advisory of its own, one the locked version does not have,
 waits too, unless a later release fixes both. If a lookup fails, mise warns, every
 release waits, and other updates go on. Later runs do not move a fix back while it
 is younger than the release age, unless it has an advisory that older releases may
-not have. The other providers have no advisories on OSV.dev
-or no release age.
+not have. The other providers have no advisories on OSV.dev.
 
 mise sends OSV.dev the names and versions of the locked packages that come from
 public registries, and no others. An npm package with a scope can be private, so

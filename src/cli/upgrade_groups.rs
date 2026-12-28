@@ -2445,6 +2445,7 @@ async fn publish(
     let result = publish_job(ctx, name, group, job, kind).await;
     // The publisher read the upgraded config before it put the files back;
     // the next pull request starts from them as they are.
+    crate::lockfile::forget_config_changes();
     let reset = Config::reset().await.map(drop);
     result.and_then(|outcome| reset.map(|()| outcome))
 }

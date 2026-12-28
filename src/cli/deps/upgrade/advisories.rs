@@ -294,8 +294,7 @@ impl ProjectLock {
     /// that fix an advisory for a version the lockfile holds. A failed lookup
     /// only means that they wait.
     pub(super) async fn find_fixes(&mut self) {
-        // Go has no release age that a release could be excepted from.
-        let has_exceptions = matches!(self.provider, "cargo" | "npm" | "uv" | "bundler");
+        let has_exceptions = matches!(self.provider, "cargo" | "npm" | "uv" | "bundler" | "go");
         if self.cutoff.is_none() || !has_exceptions || offline() {
             return;
         }
@@ -1121,6 +1120,7 @@ mod tests {
             cutoff: None,
             security: None,
             limits: Default::default(),
+            selected: vec![],
             command: crate::deps::DepsCommand {
                 program: "aube".into(),
                 args: vec![],

@@ -219,7 +219,7 @@ async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found
         found.push(Found {
             provider: provider.to_string(),
             bump: matches!(*provider, "cargo" | "npm"),
-            release_age: *provider != "go",
+            release_age: true,
         });
     }
     // One with a `run` command does as it likes; a `plan` command is told both.
@@ -787,7 +787,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
     let mut upgrades = discover(Some(provider), req.minimum_release_age.as_deref()).await?;
     for lock in &mut upgrades.locks {
         lock.limits = limits.clone();
-        if matches!(lock.provider, "cargo" | "npm") {
+        if matches!(lock.provider, "cargo" | "npm" | "go") {
             lock.age_exclude.extend(req.age_exclude.iter().cloned());
         }
     }
