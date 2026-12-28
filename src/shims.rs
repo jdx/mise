@@ -3005,11 +3005,11 @@ fn platform_shim_names(mise_bin: &Path, bin: &str) -> Vec<String> {
 
 /// Whether a file can have this name. One that cannot would fail the write of every shim.
 fn can_name_a_file(name: &str) -> bool {
-    let reserved = |c: char| c.is_control() || r#"<>:"|?*"#.contains(c);
     name.len() <= 255
         && !name.contains('\0')
         && Path::new(name).file_name() == Some(name.as_ref())
-        && !(cfg!(windows) && name.contains(reserved))
+        && (!cfg!(windows)
+            || crate::install_tree::ensure_windows_name(name.as_ref(), Path::new(name)).is_ok())
 }
 
 /// The name [`shim_file_names`] gave a shim file for. Unlike [`shim_name_key`] it drops one
@@ -3883,7 +3883,9 @@ mod tests {
         for name in ["", ".", "..", "a/b", "a\0b", &"a".repeat(256)] {
             assert!(!can_name_a_file(name), "{name:?}");
         }
-        assert_eq!(can_name_a_file("a:b"), !cfg!(windows));
+        for name in ["a:b", "a\tb", "nul.exe", "COM1.cmd", "con", "a.", "a "] {
+            assert_eq!(can_name_a_file(name), !cfg!(windows), "{name:?}");
+        }
     }
 
     #[test]
