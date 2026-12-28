@@ -178,3 +178,28 @@ cat >mise.toml <<'TOML'
 TOML
 assert_contains "mise bootstrap settings status" "apps.com.example "
 assert_contains "mise bootstrap settings status" "apps.com.example.overlay"
+
+# `error(message, 0)` shows only the message. The Lua stack trace needs --verbose.
+cat >mise.toml <<'TOML'
+[bootstrap.settings.desk.appearance]
+blur = true
+TOML
+cat >"$plugin/hooks/settings_read.lua" <<'LUA'
+function PLUGIN:SettingsRead(ctx)
+  error("no answer from the desk", 0)
+end
+LUA
+chmod -R go-w system-plugins
+assert_fail_contains "mise bootstrap settings status 2>&1" "no answer from the desk"
+assert_not_contains "mise bootstrap settings status 2>&1 || true" "stack traceback"
+assert_contains "mise --verbose bootstrap settings status 2>&1 || true" "stack traceback"
+
+# An error raised without the 0 keeps its position and trace.
+cat >"$plugin/hooks/settings_read.lua" <<'LUA'
+function PLUGIN:SettingsRead(ctx)
+  error("desk bug")
+end
+LUA
+chmod -R go-w system-plugins
+assert_contains "mise bootstrap settings status 2>&1 || true" "settings_read.lua:2: desk bug"
+assert_contains "mise bootstrap settings status 2>&1 || true" "stack traceback"

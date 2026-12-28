@@ -496,9 +496,7 @@ pub(super) fn is_safe_config_body(body: &str) -> bool {
 fn fill_aliases(own: &mut AliasMap, lower: AliasMap) {
     for (tool, lower) in lower {
         let alias = own.entry(tool).or_default();
-        if alias.backend.is_none() {
-            alias.backend = lower.backend;
-        }
+        alias.fill_backend(lower.backend, lower.metadata);
         for (name, version) in lower.versions {
             alias.versions.entry(name).or_insert(version);
         }

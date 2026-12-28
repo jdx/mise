@@ -264,6 +264,10 @@ done
 share prefix.toml <<<'[upgrade_prs]
 branch_prefix = "deps/"'
 assert_contains "mise generate github-action --upgrade-pr" "deps/"
+assert_not_contains "mise generate github-action --upgrade-pr" "issues: write"
+share prefix.toml <<<'[upgrade_prs]
+dashboard = true'
+assert_contains "mise generate github-action --upgrade-pr" "issues: write"
 
 echo "=== a file that cannot be read stops the run ==="
 for extends in "${url/groups/missing}" "$url?ref=nope" "git::https://example.test/org/shared.git//../groups.toml"; do

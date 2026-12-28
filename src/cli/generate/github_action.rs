@@ -106,12 +106,15 @@ impl GithubAction {
     }
 
     pub(super) async fn run(self) -> eyre::Result<()> {
+        let mut dashboard = false;
         let output = if self.upgrade_pr {
             let config = Config::get().await?;
             let declared = upgrade_groups::declared(&config).await?;
             let prefix = declared.as_ref().map(|d| d.branch_prefix());
             let has_groups = declared.as_ref().is_some_and(|d| d.has_groups());
-            self.generate_upgrade_pr(prefix, has_groups)?
+            // --task asks for one pull request, and only groups are listed.
+            dashboard = self.task.is_none() && declared.as_ref().is_some_and(|d| d.dashboard());
+            self.generate_upgrade_pr(prefix, has_groups, dashboard)?
         } else {
             self.generate()?
         };
@@ -125,7 +128,7 @@ impl GithubAction {
             miseprintln!("{output}");
         }
         if self.upgrade_pr {
-            self.explain_token();
+            self.explain_token(dashboard);
         }
         Ok(())
     }
@@ -139,8 +142,17 @@ impl GithubAction {
 
     /// Says what the workflow's token has to be able to do, while the reader
     /// is setting it up rather than once the first run falls short.
-    fn explain_token(&self) {
-        let access = "read and write access to Contents, Pull requests and Workflows";
+    fn explain_token(&self, dashboard: bool) {
+        let (access, url) = match dashboard {
+            true => (
+                "read and write access to Contents, Issues, Pull requests and Workflows",
+                format!("{TOKEN_URL}&issues=write"),
+            ),
+            false => (
+                "read and write access to Contents, Pull requests and Workflows",
+                TOKEN_URL.to_string(),
+            ),
+        };
         if let Some(secret) = self.own_secret() {
             info!("the {secret} secret needs a token with {access} for this repository");
             return;
@@ -149,7 +161,7 @@ impl GithubAction {
             "the workflow uses its own GITHUB_TOKEN, so CI does not run on the pull requests it opens, and it cannot update GitHub Actions. The repository also has to allow it: Settings > Actions > General > Allow GitHub Actions to create and approve pull requests"
         );
         info!(
-            "for pull requests with CI, use a token of your own:\n  1. Create a fine-grained one with {access}: {TOKEN_URL}\n  2. Save it as a repository secret: gh secret set UPGRADE_TOKEN\n  3. Run this again with --token-secret UPGRADE_TOKEN"
+            "for pull requests with CI, use a token of your own:\n  1. Create a fine-grained one with {access}: {url}\n  2. Save it as a repository secret: gh secret set UPGRADE_TOKEN\n  3. Run this again with --token-secret UPGRADE_TOKEN"
         );
     }
 
@@ -189,8 +201,14 @@ jobs:
     /// --token-secret names another. The shared action does the work, so that a
     /// fix to it needs no new workflow. `prefix` is the branch prefix
     /// `[upgrade_prs]` sets, when mise.toml has that table, and `has_groups`
-    /// whether the table has groups.
-    fn generate_upgrade_pr(&self, prefix: Option<&str>, has_groups: bool) -> eyre::Result<String> {
+    /// whether the table has groups. `dashboard` says whether the runs keep a
+    /// dependency dashboard, which is an issue.
+    fn generate_upgrade_pr(
+        &self,
+        prefix: Option<&str>,
+        has_groups: bool,
+        dashboard: bool,
+    ) -> eyre::Result<String> {
         let name = self.name();
         if has_groups && (self.deps || self.task.is_some()) {
             bail!(
@@ -213,6 +231,10 @@ jobs:
             "read"
         } else {
             "write"
+        };
+        let issues = match dashboard && self.own_secret().is_none() {
+            true => "\n      # For the dependency dashboard.\n      issues: write",
+            false => "",
         };
         let secret = self.token_secret.as_deref().unwrap_or("GITHUB_TOKEN");
         let mut chars = secret.chars();
@@ -327,7 +349,7 @@ jobs:
         contains(github.event.comment.body, '{ticked}') &&
         !contains(github.event.changes.body.from, '{ticked}'))
     permissions:
-      contents: {access}
+      contents: {access}{issues}
       pull-requests: {access}
     runs-on: ubuntu-latest
     timeout-minutes: 30

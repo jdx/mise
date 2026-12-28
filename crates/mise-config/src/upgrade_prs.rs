@@ -41,6 +41,9 @@ pub struct UpgradePrsConfig {
     /// also turn on auto-merge for the pull request of each breaking update that breaking = "separate" splits off, in every group that has automerge and does not set its own automerge_breaking; without it those wait for review
     #[serde(default)]
     pub automerge_breaking: bool,
+    /// keep one issue in the repository that lists, for each group, its open pull requests, the releases waiting for minimum_release_age, the pull requests someone closed that are not opened again, and whether its last run failed; needs a token with write access to Issues
+    #[serde(default)]
+    pub dashboard: bool,
     /// the groups, each opening its own pull request on the branch named after it
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": GROUP_NAME_PATTERN}))]

@@ -1,3 +1,4 @@
+use super::super::asked;
 use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild};
 use super::super::inputs;
 use super::super::runtime::Lease;
@@ -117,12 +118,8 @@ impl Local<'_> {
         }
     }
 
-    fn entry(
-        &self,
-        root: &Path,
-        (resolved, name): (&ResolvedInstallable, &str),
-        offline: bool,
-    ) -> Result<Entry> {
+    /// What a finished build of this package is recorded under.
+    fn key(&self, root: &Path, (resolved, name): (&ResolvedInstallable, &str)) -> Result<[u8; 32]> {
         let closure = &resolved.closure;
         // Bind replay to the original path bytes and independent host approvals.
         let key = Sha256::digest(serde_json::to_vec(&(
@@ -137,11 +134,42 @@ impl Local<'_> {
             &closure.outputs()[name],
             self.go.map(go::Approvals::key),
         ))?);
+        Ok(key.into())
+    }
+
+    /// `no_answer`, the error of asking the cache, if there is a finished build to use
+    /// instead. This does not check that build.
+    pub(super) fn finished(
+        &self,
+        root: &Path,
+        package: (&ResolvedInstallable, &str),
+        no_answer: eyre::Report,
+    ) -> Result<eyre::Report> {
+        let pinned = self
+            .key(root, package)
+            .and_then(|key| Entry::pinned(self.data, key));
+        match pinned {
+            Ok(true) => Ok(no_answer),
+            Ok(false) => Err(no_answer),
+            Err(err) => asked::instead(
+                &package.0.closure.outputs()[package.1],
+                &no_answer,
+                Err(err),
+            ),
+        }
+    }
+
+    fn entry(
+        &self,
+        root: &Path,
+        package: (&ResolvedInstallable, &str),
+        offline: bool,
+    ) -> Result<Entry> {
         Entry::lock(
             self.data,
             self.project,
             root,
-            key.into(),
+            self.key(root, package)?,
             offline.then_some(OFFLINE_MISS),
         )
     }

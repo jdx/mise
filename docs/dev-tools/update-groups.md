@@ -197,6 +197,8 @@ the same change to a repository's own `[upgrade_prs]` does:
 - **A new `branch_prefix`**: generate the workflow again. It holds the prefix it
   was generated with, and ignores the rebase checkbox of pull requests on other
   branches.
+- **`dashboard` turned on**: generate the workflow again, so that it may write
+  issues, or give your own token that access.
 - **A group that is removed, renamed or turned off**: close its open pull
   requests. mise no longer updates or closes them, and one with auto-merge on
   still merges when its checks pass.
@@ -233,6 +235,7 @@ anything. It does not fall back to an earlier version or to the built-in groups.
 | `fixup_authors`       | string[] | `[]`                                            | Commit author emails treated as [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request), matched case-insensitively |
 | `automerge`           | bool     | `false`                                         | Turn on [GitHub auto-merge](/dev-tools/update-automation.html#auto-merge) for every group that does not set its own `automerge`         |
 | `automerge_breaking`  | bool     | `false`                                         | With `automerge`, also turn it on for breaking updates split off by `breaking = "separate"`, in every group that does not set its own   |
+| `dashboard`           | bool     | `false`                                         | Keep [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                   |
 | `groups`              | table    | `{}`                                            | Named groups under `[upgrade_prs.groups.<name>]`, matched in the order written                                                          |
 
 ### Group keys
