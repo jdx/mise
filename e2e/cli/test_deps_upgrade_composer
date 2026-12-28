@@ -60,6 +60,8 @@ def number(version):
 
 
 def allows(requirement, version):
+    if "||" in requirement:
+        return any(allows(part.strip(), version) for part in requirement.split("||"))
     low, new = number(requirement.lstrip("^")), number(version)
     if not requirement.startswith("^"):
         return new[: len(low)] == low
@@ -98,7 +100,8 @@ names = args[args.index("--") + 1 :]
 pins = dict(a[len("--with=") :].split(":") for a in args if a.startswith("--with="))
 others = "--with-all-dependencies" in args
 for name, version in pins.items():
-    if name in required and not allows(required[name], version.replace("*", "0")):
+    parts = version.replace("*", "0").split("||")
+    if name in required and not any(allows(required[name], part.strip()) for part in parts):
         print(f'The temporary constraint "{version}" for "{name}" must be a subset of the constraint in your composer.json ({required[name]})', file=sys.stderr)
         sys.exit(1)
 chosen = {}
@@ -273,6 +276,10 @@ assert_contains "$upgrade --bump --dry-run 2>&1" "keeping symfony/test ^0.1.0: o
 assert "$upgrade --bump --dry-run --json 2>/dev/null | jq -r '.[] | .name + \" \" + .to'" "acme/log ^2.1
 acme/util 2.0.0
 symfony/test 0.1.1"
+# One that composer.json requires against it stays where it is.
+jq '.extra.symfony.require = "0.3.*"' composer.json >json.new && mv json.new composer.json
+assert "$upgrade --dry-run --json 2>/dev/null | jq -r '.[] | .name + \" \" + .to'" "acme/log 1.3.0
+acme/util 1.1.0"
 
 # A failed update changes nothing and shows what Composer said.
 reset

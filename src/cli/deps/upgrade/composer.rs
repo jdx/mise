@@ -392,18 +392,15 @@ impl Project {
         })
     }
 
-    /// The constraints that keep the packages of Symfony to that version in an
-    /// update of `names`.
-    fn with_symfony(&self, names: &BTreeSet<String>) -> Vec<String> {
+    /// The constraints that keep the packages of Symfony to that version.
+    fn with_symfony(&self) -> Vec<String> {
         let Some(symfony) = self.symfony() else {
             return vec![];
         };
-        // One that stays at a version it does not allow would fail the update.
-        let held = self.locked.iter().filter(|(name, locked)| {
-            let allowed = symfony.allows(&locked.version);
-            symfony.holds(name, &locked.version) && (allowed || names.contains(*name))
-        });
-        held.map(|(name, _)| symfony.with(name)).collect()
+        let locked = self.locked.iter();
+        let held = locked.filter(|(name, locked)| symfony.holds(name, &locked.version));
+        held.map(|(name, locked)| symfony.with(name, Some(locked)))
+            .collect()
     }
 
     /// The constraints for packages of Symfony that `resolved` adds or moves to a
@@ -418,7 +415,8 @@ impl Project {
                 && symfony.holds(name, &locked.version)
                 && !symfony.allows(&locked.version)
         });
-        new.map(|(name, _)| symfony.with(name)).collect()
+        new.map(|(name, _)| symfony.with(name, self.locked.get(name)))
+            .collect()
     }
 }
 
@@ -449,8 +447,13 @@ impl Symfony {
         }
     }
 
-    fn with(&self, name: &str) -> String {
-        format!("{name}:{}", self.limit)
+    /// The constraint for a package that is at `locked` now. As with the plugin, it
+    /// can always stay there: composer.json can require one that is not allowed.
+    fn with(&self, name: &str, locked: Option<&Locked>) -> String {
+        match locked.filter(|locked| !self.allows(&locked.version)) {
+            Some(locked) => format!("{name}:{} || {}", self.limit, locked.version),
+            None => format!("{name}:{}", self.limit),
+        }
     }
 }
 
@@ -658,7 +661,7 @@ impl Update<'_> {
         held: &BTreeSet<String>,
         others: bool,
     ) -> Result<Resolved> {
-        let mut with = self.project.with_symfony(names);
+        let mut with = self.project.with_symfony();
         loop {
             let resolved = self.attempt_with(raises, names, held, others, &with)?;
             let mut more = self.project.with_new_symfony(&resolved.locked);
@@ -1278,8 +1281,7 @@ mod tests {
                 package("acme/log", "7.3.0"),
             ]),
         };
-        let none = BTreeSet::new();
-        assert_eq!(project.with_symfony(&none), ["symfony/console:7.3.*"]);
+        assert_eq!(project.with_symfony(), ["symfony/console:7.3.*"]);
         let resolved = BTreeMap::from([
             package("symfony/console", "v7.3.2"),
             package("symfony/string", "v7.4.0"),
@@ -1291,22 +1293,19 @@ mod tests {
             project.with_new_symfony(&resolved),
             ["symfony/string:7.3.*"]
         );
-        // One that is still below it moves to it, when it moves.
+        // One that is not there yet moves to it or stays.
         project
             .locked
             .extend([package("symfony/console", "v7.2.0")]);
-        assert!(project.with_symfony(&none).is_empty());
-        assert_eq!(
-            project.with_symfony(&project.names()),
-            ["symfony/console:7.3.*"]
-        );
+        let with = ["symfony/console:7.3.* || v7.2.0"];
+        assert_eq!(project.with_symfony(), with);
         let moved = BTreeMap::from([package("symfony/console", "v7.4.0")]);
-        assert_eq!(project.with_new_symfony(&moved), ["symfony/console:7.3.*"]);
+        assert_eq!(project.with_new_symfony(&moved), with);
         // Composer reads a limit that mise does not.
         project.manifest = project.manifest.replace("7.3.*", "^6.4 || ^7.0");
         assert_eq!(
-            project.with_symfony(&project.names()),
-            ["symfony/console:^6.4 || ^7.0"]
+            project.with_symfony(),
+            ["symfony/console:^6.4 || ^7.0 || v7.2.0"]
         );
     }
 
