@@ -170,6 +170,62 @@ fn opener(tokens: &[Token]) -> &str {
     ""
 }
 
+/// The marks that are still open after `tokens`, the last one first, with where they
+/// are. It ends at a block.
+fn opened(tokens: &[Token]) -> impl Iterator<Item = (usize, char)> {
+    let mut depth = 0;
+    let marks = tokens.iter().enumerate().rev();
+    let marks = marks.filter_map(move |(at, token)| match token {
+        Token::Mark(')' | ']' | '}') => {
+            depth += 1;
+            None
+        }
+        Token::Mark('(' | '[' | '{') if depth > 0 => {
+            depth -= 1;
+            None
+        }
+        Token::Mark(mark @ ('(' | '[' | '{')) => Some((at, *mark)),
+        _ => None,
+    });
+    marks.take_while(|(_, mark)| *mark != '{')
+}
+
+/// Whether what follows `tokens` is an argument of `apply`, which can be on several
+/// lines.
+fn is_applied(tokens: &[Token]) -> bool {
+    // Where the statement goes on before the brackets it is in.
+    let start = opened(tokens).last().map_or(tokens.len(), |(at, _)| at);
+    let mut next = &Token::Mark(',');
+    for token in tokens[..start].iter().rev() {
+        match token {
+            Token::Word(word) if word == "apply" => return true,
+            Token::Mark('{' | '}' | ';') => return false,
+            // apply plugin: "a",
+            //     from: "b"
+            Token::Mark('\n') if start < tokens.len() => return false,
+            Token::Mark('\n') => next = token,
+            Token::Mark(',' | ':') => next = token,
+            _ if *next == Token::Mark('\n') => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `name`, after `tokens`, is a key of a map that can hold variables.
+fn is_entry(tokens: &[Token], name: &Token) -> bool {
+    let of_package = ["group", "name", "version"];
+    opened(tokens).next().is_some_and(|(_, mark)| mark == '[')
+        && !matches!(name, Token::Word(name) if of_package.contains(&name.as_str()))
+}
+
+/// Whether what follows `tokens` is an argument with a name.
+fn is_argument(tokens: &[Token]) -> bool {
+    let mut before = tokens.iter().rev();
+    let before = before.find(|token| **token != Token::Mark('\n'));
+    matches!(before, Some(Token::Mark('(' | ',')))
+}
+
 /// The place after the block or the arguments that open at `at`.
 fn closing(tokens: &[Token], at: usize) -> usize {
     let mut depth = 0;
@@ -427,26 +483,25 @@ impl Script {
                 continue;
             }
             // From another place, which can add anything.
-            if let Token::Word(word) = token
+            if let Token::Word(word) | Token::Text(word, ..) = token
                 && word == "from"
+                && (is_applied(&tokens[..at]) || within(&["apply"]))
             {
-                let is_end = |token: &&Token| **token == Token::Mark('\n');
-                let mut before = tokens[..at].iter().rev().take_while(|t| !is_end(t));
-                if before.any(|t| *t == Token::Word("apply".into())) || within(&["apply"]) {
-                    let mut line = tokens[at..].iter().take_while(|t| !is_end(t));
-                    let text = line.find_map(|token| match token {
-                        Token::Text(text, ..) => Some(text.clone()),
-                        _ => None,
-                    });
-                    script.applied.push(text.unwrap_or_default());
-                }
+                let value = tokens[at + 1..].iter();
+                let value = value.skip_while(|t| matches!(t, Token::Mark('=' | ':' | '\n')));
+                let value = value.take_while(|t| !matches!(t, Token::Mark('\n' | ',' | ';')));
+                let value: Vec<_> = value.cloned().collect();
+                script
+                    .applied
+                    .push(text(&value).unwrap_or_default().to_string());
             }
-            if within(&[
+            let of_packages = within(&[
                 "dependencies",
                 "constraints",
                 "resolutionStrategy",
                 "imports",
-            ]) {
+            ]);
+            if of_packages {
                 script.dependency(&tokens, at);
             }
             if within(&["plugins"]) {
@@ -462,7 +517,20 @@ impl Script {
             {
                 script.count_rest(&tokens, at + 1);
             }
-            script.variable(&tokens, at);
+            // The parts of a package are no variables.
+            let is_declared = tokens[..at]
+                .last()
+                .is_some_and(|t| matches!(t, Token::Word(word) if word == "val" || word == "var"));
+            let is_part = match tokens.get(at + 1) {
+                // val name: Type = "value"
+                Some(Token::Mark(':')) if is_declared => false,
+                Some(Token::Mark(':')) => of_packages || !is_entry(&tokens[..at], token),
+                Some(Token::Mark('=')) => is_argument(&tokens[..at]),
+                _ => false,
+            };
+            if !is_part {
+                script.variable(&tokens, at);
+            }
             at += 1;
         }
         script
@@ -728,7 +796,7 @@ fn address(tokens: &[Token]) -> Option<&str> {
         Token::Word(word) => PLAIN.contains(&word.as_str()),
         _ => true,
     };
-    text(tokens).filter(|_| tokens.iter().all(plain))
+    text(tokens).filter(|text| !text.contains('\\') && tokens.iter().all(plain))
 }
 
 fn secret(tokens: &[Token]) -> Option<Secret> {
@@ -879,7 +947,13 @@ fn filters(tokens: &[Token], verb: &str) -> Option<Vec<Filter>> {
         let args = tokens[at + 1..].iter();
         let args = args.take_while(|t| !matches!(t, Token::Mark('\n' | ')' | ';' | '}')));
         let plain = |t: &Token| matches!(t, Token::Text(..) | Token::Mark('(' | ','));
-        let is_known = |t: &Token| !matches!(t, Token::Text(text, true, _) if text.contains('$'));
+        let is_known = |t: &Token| match t {
+            // Of the escapes, only that of a backslash.
+            Token::Text(text, dynamic, _) => {
+                !(*dynamic && text.contains('$')) && !text.replace("\\\\", "").contains('\\')
+            }
+            _ => true,
+        };
         if !args.clone().all(|token| plain(token) && is_known(token)) {
             return None;
         }
@@ -1201,6 +1275,42 @@ dependencies {
     }
 
     #[test]
+    fn the_parts_of_a_package_are_no_variables() {
+        let names = |source: &str| {
+            let variables = Script::parse(source).variables.into_iter();
+            variables.map(|variable| variable.name).collect::<Vec<_>>()
+        };
+        let none = [""; 0];
+        let map = "dependencies { api group: 'a', name: 'b', version: '1.0' }";
+        assert_eq!(names(map), none);
+        let map = "dependencies { api([group: 'a', name: 'b', version: '1.0']) }";
+        assert_eq!(names(map), none);
+        let named = "dependencies { api(group = \"a\", name = \"b\",\n version = \"1.0\") }";
+        assert_eq!(names(named), none);
+        assert_eq!(names("def l = [b: [group: 'a', name: 'b']]"), ["l"]);
+        assert_eq!(names("apply plugin: 'java'"), none);
+        assert_eq!(
+            names("ext = [\n  ktor: '1.0',\n  log: '2.0'\n]"),
+            ["ext", "ktor", "log"]
+        );
+        assert_eq!(names("ext { ktor = '1.0' }"), ["ktor"]);
+    }
+
+    #[test]
+    fn an_escape_makes_a_filter_unclear() {
+        let read = |filter: &str| {
+            let source = format!("repositories {{ google {{ content {{ {filter} }} }} }}");
+            let repo = Script::parse(&source).repositories.remove(0);
+            (repo.unclear, repo.only.is_some())
+        };
+        assert_eq!(read(r#"includeGroup("com.corp")"#), (false, true));
+        assert_eq!(read(r#"includeGroupByRegex("com\\.corp")"#), (false, true));
+        assert_eq!(read(r#"includeGroup("com.\u0063orp")"#), (true, false));
+        let source = r#"repositories { maven("https://\u0061.example") }"#;
+        assert_eq!(Script::parse(source).repositories[0].url, None);
+    }
+
+    #[test]
     fn repositories_are_read() {
         let source = r#"
 pluginManagement { repositories { gradlePluginPortal() } }
@@ -1232,6 +1342,26 @@ apply from: 'https://c.example/more.gradle'
 "#;
         let script = Script::parse(source);
         assert_eq!(script.applied, ["https://c.example/more.gradle"]);
+        for source in [
+            "apply from: 'a.gradle'",
+            "apply(from = \"a.gradle\")",
+            "apply(\n    from = \"a.gradle\"\n)",
+            "apply(\n    from =\n        \"a.gradle\",\n)",
+            "apply plugin: 'java',\n    from: 'a.gradle'",
+            "apply([from: 'a.gradle'])",
+            "apply(mapOf(\"from\" to \"a.gradle\"))",
+            "apply {\n    from(\"a.gradle\")\n}",
+        ] {
+            assert_eq!(Script::parse(source).applied, ["a.gradle"], "{source}");
+        }
+        for source in [
+            "apply plugin: 'java'\ncopy(from: 'a')",
+            "apply plugin: 'java'\ntask.from 'a'",
+            "apply(plugin = \"java\")\ntasks.jar { from(\"a\") }",
+        ] {
+            assert_eq!(Script::parse(source).applied, [""; 0], "{source}");
+        }
+        assert_eq!(Script::parse("apply from: 'a' + b").applied, [""]);
         let repos = script.repositories;
         let kinds = repos.iter().map(|repo| repo.kind.as_str());
         assert_eq!(
