@@ -628,8 +628,9 @@ literal images in:
 - Dockerfiles: `FROM` and `# syntax=` lines, except build stages
 - Compose files (`compose.yaml`, `compose.*.yaml`, `docker-compose*.yaml`, and
   the same names with `.yml`): the `image` of each service that Compose pulls.
-  It skips a service with `build` or `pull_policy: never`, and other services in
-  the same file that run its image
+  It skips a service with `build` or `pull_policy: never`, also when it gets them
+  from an alias, a merge key or `extends`, and other services in the same file
+  that run its image. A service that extends one in another file is skipped too
 - GitHub workflows: job containers and services
 
 It skips values with variables and images from other registries.

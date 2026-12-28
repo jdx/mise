@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use jiff::Timestamp;
+use mise_util::yaml::Value;
 use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
@@ -90,7 +91,13 @@ async fn hub(
                 .await;
             let response: Page = match response {
                 // Without a login, Docker Hub shows the 1000 tags pushed last.
-                Err(err) if page > 1 && unavailable(&err) => break,
+                Err(err) if page > 1 && unavailable(&err) => {
+                    debug!(
+                        "choosing from the first {} pages of {repo} tags: {err:#}",
+                        page - 1
+                    );
+                    break;
+                }
                 response => response?,
             };
             for candidate in response.results {
@@ -192,6 +199,14 @@ impl Reference {
     fn moves(&self) -> bool {
         let numeric = self.tag.as_deref().is_some_and(|tag| series(tag).is_some());
         self.digest.is_some() || (numeric && !self.name.starts_with("ghcr.io/"))
+    }
+
+    /// The image and tag, the same for every way to write them.
+    fn key(&self) -> (String, String) {
+        let name = self.name.strip_prefix("docker.io/").unwrap_or(&self.name);
+        let name = name.strip_prefix("library/").unwrap_or(name);
+        let tag = self.tag.as_deref().unwrap_or("latest");
+        (name.to_owned(), tag.to_owned())
     }
 
     fn matches(&self, names: &[String]) -> bool {
@@ -301,35 +316,76 @@ fn workflow_images(text: &str) -> Result<Vec<Image<'_>>> {
 /// The images a Compose file's services pull. One a service builds is the
 /// project's own, also where another service runs it by name.
 fn compose_images(text: &str) -> Result<Vec<Image<'_>>> {
+    // Whether a service builds its image can come from an alias, a merge key or
+    // another service, so that is read with those resolved. The scalars to edit
+    // are then found where they are written.
+    let resolved: Vec<Value> = mise_util::yaml::from_lockfile_str(text)?;
+    let services: Vec<_> = resolved
+        .iter()
+        .filter_map(|doc| doc.get("services")?.as_mapping())
+        .flatten()
+        .filter_map(|(name, service)| Some((name.as_str()?, service)))
+        .collect();
+    let local: BTreeSet<_> = services
+        .iter()
+        .filter(|(_, service)| builds(&services, service))
+        .map(|(name, _)| *name)
+        .collect();
+    let own: BTreeSet<_> = services
+        .iter()
+        .filter(|(name, _)| local.contains(name))
+        .filter_map(|(_, service)| Some(image(service.get("image")?.as_str()?, 0)?.reference.key()))
+        .collect();
     let mut results = Vec::new();
-    let mut built = BTreeSet::new();
-    let file = yaml_edit::YamlFile::parse(text).to_result()?;
-    for doc in file.documents() {
-        let Some(services) = doc.get("services").and_then(|s| s.as_mapping().cloned()) else {
+    for doc in yaml_edit::YamlFile::parse(text).to_result()?.documents() {
+        let Some(written) = doc.get("services") else {
             continue;
         };
-        for service in services.values() {
-            let Some(node) = service.get("image") else {
-                continue;
-            };
-            let local = service.get("build").is_some()
-                || service
-                    .get("pull_policy")
-                    .and_then(|policy| Some(policy.as_scalar()?.as_string()))
-                    .is_some_and(|policy| matches!(policy.as_str(), "build" | "never"));
-            let Some(found) = scalar_image(text, &node) else {
-                continue;
-            };
-            if local {
-                built.insert(found.text);
-            } else {
-                results.push(found);
-            }
+        let pulled = services.iter().filter(|(name, _)| !local.contains(name));
+        let names: BTreeSet<_> = pulled.map(|(name, _)| *name).collect();
+        for name in names {
+            let node = written.get(name).and_then(|service| service.get("image"));
+            results.extend(node.and_then(|node| scalar_image(text, &node)));
         }
     }
-    results.retain(|image| !built.contains(image.text));
+    results.retain(|image| !own.contains(&image.reference.key()));
     results.sort_by_key(|i| i.span.start);
     Ok(results)
+}
+
+/// Whether a Compose `service` runs an image that is built or loaded on the
+/// machine, by its own settings or those of a service it extends.
+fn builds<'a>(services: &[(&str, &'a Value)], mut service: &'a Value) -> bool {
+    // `!reset null` and `!reset []` take away what another file set.
+    fn set<'a>(service: &'a Value, key: &str) -> Option<&'a Value> {
+        service.get(key).filter(|value| {
+            **value != Value::Null && value.as_sequence().is_none_or(|list| !list.is_empty())
+        })
+    }
+    let mut policy = None;
+    let mut seen = BTreeSet::new();
+    loop {
+        if set(service, "build").is_some() {
+            return true;
+        }
+        policy = policy.or_else(|| set(service, "pull_policy")?.as_str());
+        let Some(extends) = set(service, "extends") else {
+            break;
+        };
+        // The other file is not read, so this one could be built there.
+        if extends.get("file").is_some() {
+            return true;
+        }
+        let base = extends
+            .as_str()
+            .or_else(|| extends.get("service")?.as_str())
+            .filter(|base| seen.insert(*base));
+        match services.iter().find(|(name, _)| Some(*name) == base) {
+            Some((_, base)) => service = base,
+            None => break,
+        }
+    }
+    matches!(policy, Some("build" | "never"))
 }
 
 fn dockerfile_images(text: &str) -> Vec<Image<'_>> {
@@ -666,6 +722,40 @@ mod tests {
         assert!(compose_images("volumes: {}\n").unwrap().is_empty());
         assert!(compose_images("").unwrap().is_empty());
         assert!(compose_images("services:\n  a: {{ image }\n  - b\n").is_err());
+    }
+
+    #[test]
+    fn compose_services_that_build_an_image() {
+        let pulled = |input: &str| {
+            let images = compose_images(input).unwrap();
+            images.iter().map(|i| i.text.to_owned()).collect::<Vec<_>>()
+        };
+        for own in [
+            // The built service names the image by an alias.
+            "a: {image: &img postgres:16}\n  b: {build: ., image: *img}",
+            "a: {image: docker.io/library/postgres:16}\n  b: {build: ., image: 'postgres:16'}",
+            "a: {image: 'postgres'}\n  b: {build: ., image: 'postgres:latest'}",
+            "a: &a {build: .}\n  b: {<<: *a, image: 'postgres:16'}",
+            "a: {pull_policy: never}\n  b: {extends: a, image: 'postgres:16'}",
+            "a: {build: .}\n  b: {extends: {service: a}, image: 'postgres:16'}",
+            "a: {build: .}\n  b: {extends: a, pull_policy: missing, image: 'postgres:16'}",
+            "b: {extends: {service: a, file: other.yaml}, image: 'postgres:16'}",
+        ] {
+            assert!(pulled(&format!("services:\n  {own}\n")).is_empty(), "{own}");
+        }
+        for other in [
+            "a: {build: !reset null, image: 'postgres:16'}",
+            "a: {build: !reset [], image: 'postgres:16'}",
+            "a: {pull_policy: always, image: 'postgres:16'}",
+            "a: {pull_policy: never}\n  b: {extends: a, pull_policy: always, image: 'postgres:16'}",
+            "a: {extends: b, image: 'postgres:16'}\n  b: {extends: a}",
+        ] {
+            assert_eq!(
+                pulled(&format!("services:\n  {other}\n")),
+                ["postgres:16"],
+                "{other}"
+            );
+        }
     }
 
     #[test]
