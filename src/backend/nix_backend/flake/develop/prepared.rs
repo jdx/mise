@@ -376,13 +376,14 @@ impl Prepared {
             debug!("keeping the newer record of {shell}");
             return Ok(());
         }
-        temp.persist(path).map_err(|err| err.error)?;
-        // Open terminals use the last inputs until their next prompt.
+        // Open terminals use the last inputs until their next prompt. Before the
+        // new record: from then on, nothing else keeps their slot.
         if let Some(last) = last.filter(|last| last.slot != self.slot || last.drv != self.drv)
             && let Some(runtime) = dir.parent()
         {
             super::slots::note_replaced(runtime, last.slot, &last.drv);
         }
+        temp.persist(path).map_err(|err| err.error)?;
         Ok(())
     }
 
