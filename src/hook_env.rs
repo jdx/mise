@@ -444,6 +444,7 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
     }
     // check the files to see if they've been altered
     let mut modified = false;
+    let known: HashSet<&PathBuf> = PREV_SESSION.files().collect();
     for fp in &watch_files {
         // Gone, as far as safe mode is concerned, and looking at it would contact the server.
         if PREV_SESSION.moved_to_share(fp) {
@@ -458,11 +459,23 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
                 modified = true;
                 watch_files::add_modified_file(fp.clone());
             }
-        } else if !fp.exists() {
+        } else if known.contains(fp) && !fp.exists() {
+            // One the session does not know was not there then either.
             trace!("file deleted: {:?}", fp);
             modified = true;
             watch_files::add_modified_file(fp.clone());
         }
+    }
+    // A file named before it existed counts once it is there, whatever its time is.
+    for fp in PREV_SESSION
+        .watch_patterns
+        .iter()
+        .filter(|pattern| pattern.root.is_none())
+        .flat_map(|pattern| pattern.new_matches(&known))
+    {
+        trace!("file added: {:?}", fp);
+        modified = true;
+        watch_files::add_modified_file(fp);
     }
     if !modified {
         trace!("watch files unmodified");

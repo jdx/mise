@@ -126,8 +126,21 @@ EOT
 settle
 expect "a missing script" full old
 expect "still missing" reused old
-# An activated shell has nothing to do at its next prompt either.
-assert "cd project && bash -c 'eval \"\$(mise hook-env -s bash)\"; mise hook-env -s bash | wc -c | tr -d \" \"'" "0"
+# An activated shell has nothing to do at its next prompt either, until the script is there.
+cat >prompts.sh <<'EOT'
+eval "$(mise hook-env -s bash "$@")"
+mise hook-env -s bash "$@" | wc -c | tr -d ' '
+echo 'export LATER=old' >later.sh
+touch -t 202001010000 later.sh
+eval "$(mise hook-env -s bash "$@")"
+echo "$LATER"
+rm later.sh
+EOT
+assert "cd project && bash ../prompts.sh" "0
+old"
+assert "cd project && bash ../prompts.sh --quiet" "0
+old"
+settle
 echo 'export LATER=1' >project/later.sh
 expect "the script added" full old
 cat >project/mise.local.toml <<'EOT'
