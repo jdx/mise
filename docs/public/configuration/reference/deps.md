@@ -49,7 +49,7 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.poetry` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.uv` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.bundler` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.composer` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.composer` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.dart` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.flutter` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.git-submodule` (`table`): Prepare provider configuration. Same keys as `deps.npm`.

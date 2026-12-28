@@ -58,6 +58,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-cargo`, `-npm`  | Dependencies, including new major versions, when a manifest and lockfile exist in the project directory            |
 | `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, within their major version                                                  |
 | `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
+| `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
 | `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                       |

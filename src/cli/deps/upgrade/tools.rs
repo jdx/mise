@@ -1,0 +1,76 @@
+//! The project's own tools, for the planners that need a package manager to
+//! resolve a lockfile.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use eyre::{Result, WrapErr};
+
+use super::ci::actions::tool_paths;
+use super::github_token_vars;
+use crate::config::Config;
+use crate::toolset::ToolsetBuilder;
+
+/// The environment of the project, and where its tools are.
+pub(super) struct Tools {
+    env: BTreeMap<String, String>,
+    remove: BTreeSet<String>,
+    paths: Vec<PathBuf>,
+}
+
+impl Tools {
+    /// A pull request run keeps the token that publishes it from the tools.
+    pub(super) async fn load(pr: bool) -> Result<Self> {
+        let config = Config::get().await?;
+        let tools = ToolsetBuilder::new().build(&config).await?;
+        let (env, remove, paths) = tools.env_with_path_removals_and_paths(&config).await?;
+        let mut env: BTreeMap<_, _> = env.into_iter().collect();
+        let mut remove: BTreeSet<_> = remove.into_iter().collect();
+        if pr {
+            for key in github_token_vars() {
+                env.remove(&key);
+                remove.insert(key);
+            }
+        }
+        // They would have a tool that asks Git about the project look elsewhere.
+        remove.extend(
+            [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+            ]
+            .map(String::from),
+        );
+        Ok(Self {
+            env,
+            remove,
+            paths: tool_paths(paths),
+        })
+    }
+
+    /// The program `name`, run in `dir`, or None when the project and PATH both
+    /// lack it.
+    pub(super) fn command(&self, name: &str, dir: &Path) -> Option<Command> {
+        let program = crate::file::which_spawnable_in(name, &self.paths)?;
+        let mut cmd = Command::new(program);
+        cmd.envs(&self.env).current_dir(dir).stdin(Stdio::null());
+        for key in &self.remove {
+            cmd.env_remove(key);
+        }
+        Some(cmd)
+    }
+}
+
+/// Runs `cmd` and returns what it printed. A failure has that in its message.
+pub(super) fn run(cmd: &mut Command, what: &str) -> Result<Output> {
+    debug!("$ {cmd:?}");
+    let output = cmd.output().wrap_err_with(|| format!("running {what}"))?;
+    if !output.status.success() {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+        // Some tools report a failure on stdout.
+        let said = [text(&output.stderr), text(&output.stdout)].join("\n");
+        eyre::bail!("{what} failed with {}\n{}", output.status, said.trim());
+    }
+    Ok(output)
+}
