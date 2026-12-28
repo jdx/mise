@@ -4,13 +4,15 @@ use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
 use futures_util::TryStreamExt;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::net::ToSocketAddrs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio_util::io::{StreamReader, SyncIoBridge};
@@ -115,7 +117,25 @@ fn optional_client() -> Result<reqwest::Client> {
         client_builder()
             .connect_timeout(OPTIONAL_CONNECT.min(Settings::get().http_timeout()))
             .read_timeout(OPTIONAL_READ)
+            .dns_resolver(Arc::new(DetachedResolver))
     })?)
+}
+
+/// Looks up names on a thread that nothing waits for. Without a network the system can take
+/// 30 seconds for that, and mise would only exit after it, however soon the request gave up.
+struct DetachedResolver;
+
+impl Resolve for DetachedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let (found, addresses) = tokio::sync::oneshot::channel();
+        let lookup = std::thread::Builder::new().spawn(move || {
+            let _ = found.send((name.as_str(), 0).to_socket_addrs());
+        });
+        Box::pin(async move {
+            lookup?;
+            Ok(Box::new(addresses.await??) as Addrs)
+        })
+    }
 }
 
 /// Binary cache requests in flight across every install in this process.
@@ -516,6 +536,16 @@ pub(super) mod tests {
         let started = std::time::Instant::now();
         assert!(tokio::task::block_in_place(|| fetch("nar/example").is_err()));
         assert!(started.elapsed() < OPTIONAL_CONNECT + Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn optional_downloads_find_their_host() -> Result<()> {
+        let mut addresses = DetachedResolver
+            .resolve("localhost".parse()?)
+            .await
+            .map_err(|err| eyre!(err))?;
+        assert!(addresses.all(|address| address.ip().is_loopback()));
         Ok(())
     }
 
