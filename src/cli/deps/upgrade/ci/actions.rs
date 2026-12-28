@@ -793,16 +793,22 @@ mod tests {
         assert_eq!(both.unwrap().len(), 2);
         let disabled = references_in(&format!("{commented}  # - uses: acme/scan@{commit} # v1\n"));
         assert_eq!(disabled.unwrap(), used);
-        // A script's line is no such comment, however the script is written.
-        for block in [
+        // A script's line is no such comment, however the script and the use are written.
+        let uses = [
+            format!("{{uses: acme/scan@{commit}}}"),
+            format!("uses: \"acme/scan\\x40{commit}\""),
+            format!("uses: \"acme/scan@\\\n      {commit}\""),
+        ];
+        let blocks = [
             "|",
             ">-",
             "&script |",
             "\n      |",
             "\n      !!str\n      |2-",
-        ] {
+        ];
+        for (uses, block) in uses.iter().cartesian_product(blocks) {
             let script = format!("  - run: {block}\n        uses: acme/scan@{commit} # v3.28.3\n");
-            let text = format!("runs:\n steps:\n  - {{uses: acme/scan@{commit}}}\n{script}");
+            let text = format!("runs:\n steps:\n  - {uses}\n{script}");
             let used = references_in(&text).unwrap();
             assert_eq!(
                 used,
