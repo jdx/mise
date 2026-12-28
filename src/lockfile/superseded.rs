@@ -168,7 +168,8 @@ impl<'a> Text<'a> {
 /// What a mise.toml requests, as written: rendering templates could run the user's commands
 /// under the guard.
 struct Requests {
-    tools: HashMap<String, toml::Value>,
+    /// Every entry of a tool, with the options in its key: `"http:a[url=…]"`.
+    tools: HashMap<String, Vec<(Option<String>, toml::Value)>>,
     /// What selects the tools of daemons.
     daemons: Vec<(String, String, toml::Table)>,
 }
@@ -177,13 +178,14 @@ impl Requests {
     /// `None` if `text` is no valid config.
     fn parse(text: &str) -> Option<Self> {
         let mut doc = text.parse::<toml::Table>().ok()?;
-        let mut tools = HashMap::new();
+        let mut tools: HashMap<_, Vec<_>> = HashMap::new();
         match doc.remove("tools") {
             None => {}
             Some(toml::Value::Table(table)) => {
                 for (name, request) in table {
                     if let Ok(ba) = name.parse::<BackendArg>() {
-                        tools.entry(ba.short).or_insert(request);
+                        let options = name.split_once('[').map(|(_, options)| options.to_string());
+                        tools.entry(ba.short).or_default().push((options, request));
                     }
                 }
             }
@@ -260,6 +262,14 @@ mod tests {
         ));
         assert!(changed("", "node"));
         assert!(changed("[tools\n", "node"));
+        // Options in the key.
+        let demo = |url| format!("[tools]\n\"http:demo[url={url},bin=demo]\" = '1'\n");
+        let changed =
+            |now: &str, short| changed_in(&source, &demo("https://example.com/a"), now, short);
+        let same = format!("# note\n{}tiny = '1'\n", demo("https://example.com/a"));
+        assert!(!changed(&same, "http:demo"));
+        assert!(changed(&demo("https://example.com/b"), "http:demo"));
+        assert!(changed("[tools]\n\"http:demo\" = '1'\n", "http:demo"));
     }
 
     #[test]
