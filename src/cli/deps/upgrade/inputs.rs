@@ -249,13 +249,18 @@ static HEREDOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<<[~-]?['\w]").u
 static OPEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"["'`]|%[a-zA-Z]?[^\w\s=]|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap());
 
-// The lines of a Ruby file without its block comments and what follows the code.
+// The lines of a Ruby file, each with where it starts, without its block comments and
+// what follows the code.
 // After a literal that goes on over several lines, these can be part of it, and then
 // all lines count.
-fn ruby_lines(text: &str) -> Vec<&str> {
+pub(super) fn ruby_lines(text: &str) -> Vec<(usize, &str)> {
     let mut lines = vec![];
     let (mut in_comment, mut in_string) = (false, false);
-    for line in text.lines() {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let at = start;
+        start += line.len();
+        let line = line.trim_end_matches(['\n', '\r']);
         if in_comment {
             in_comment = !line.starts_with("=end");
             continue;
@@ -269,7 +274,7 @@ fn ruby_lines(text: &str) -> Vec<&str> {
         }
         let code = CLOSED.replace_all(line, "''");
         in_string |= HEREDOC.is_match(&code) || OPEN.is_match(&code.replace("''", ""));
-        lines.push(line);
+        lines.push((at, line));
     }
     lines
 }
@@ -282,7 +287,7 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
     });
     for line in ruby_lines(&std::fs::read_to_string(path)?)
         .into_iter()
-        .map(str::trim)
+        .map(|(_, line)| line.trim())
     {
         if !line
             .strip_prefix("eval_gemfile")
@@ -329,7 +334,7 @@ fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
     });
     let mut strings = vec![];
     let mut code = String::new();
-    for line in ruby_lines(&std::fs::read_to_string(path)?) {
+    for (_, line) in ruby_lines(&std::fs::read_to_string(path)?) {
         let read = INERT.replace_all(line, |found: &Captures| {
             let Some(string) = found.get(1).or_else(|| found.get(2)) else {
                 return String::new();

@@ -13,7 +13,7 @@ use itertools::Itertools;
 use regex::Regex;
 
 use super::clauses::{self, Clause, Target};
-use super::{ProjectLock, bump};
+use super::{ProjectLock, bump, inputs};
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
 /// The Gemfile Bundler resolves instead of the project's.
@@ -54,32 +54,18 @@ fn read_gems(text: &str) -> (Vec<Gem>, Vec<(usize, String)>) {
         LazyLock::new(|| Regex::new(r"^\s*(~>|!=|<=|>=|=|<|>|)\s*([0-9][0-9.]*)\s*$").unwrap());
     let mut gems = vec![];
     let mut others = vec![];
-    let mut start = 0;
-    let mut in_comment = false;
-    for (i, line) in text.split_inclusive('\n').enumerate() {
-        let at = start;
-        start += line.len();
-        let content = line.trim_end_matches(['\n', '\r']);
-        if content == "__END__" {
-            break;
-        }
-        if content.starts_with("=begin") {
-            in_comment = true;
-        }
-        if in_comment {
-            in_comment = !content.starts_with("=end");
-            continue;
-        }
+    for (at, content) in inputs::ruby_lines(text) {
         let Some(captures) = GEM.captures(content) else {
             continue;
         };
+        let line = text[..at].matches('\n').count() + 1;
         let name = captures[1][1..captures[1].len() - 1].to_string();
         let requirements = captures.get(2).expect("the group can be empty");
         // `gem "rack", VERSION` has a requirement too, only not a plain one.
         let rest = content[requirements.end()..].trim_start();
         let next = rest.strip_prefix(',').map(str::trim_start);
         if requirements.is_empty() && next.is_some_and(|next| !OPTION.is_match(next)) {
-            others.push((i + 1, name));
+            others.push((line, name));
             continue;
         }
         let mut versions = vec![];
@@ -100,11 +86,11 @@ fn read_gems(text: &str) -> (Vec<Gem>, Vec<(usize, String)>) {
         }
         let all_read = versions.len() == VERSION.find_iter(requirements.as_str()).count();
         if !all_read || !clauses::is_supported(&clauses) {
-            others.push((i + 1, name));
+            others.push((line, name));
             continue;
         }
         gems.push(Gem {
-            line: i + 1,
+            line,
             name,
             versions,
             clauses,
@@ -417,6 +403,13 @@ gem "data", "1.0"
             ]
         );
         assert_eq!(gems("gem 'a', '1.0'\r\n").len(), 1);
+        // These can be in a string, where they do not end the code.
+        for marker in ["__END__", "=begin"] {
+            let text = format!("NOTE = <<~TEXT\r\n{marker}\r\nTEXT\r\ngem 'a', '1.0'\r\n");
+            let found = gems(&text);
+            assert_eq!((found.len(), found[0].line), (1, 4), "{marker}");
+            assert_eq!(&text[found[0].clauses[0].span.clone()], "1.0");
+        }
     }
 
     #[test]
