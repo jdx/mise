@@ -70,6 +70,48 @@ struct Requires {
     place: BTreeMap<String, toml::Value>,
 }
 
+/// The alternatives of `marker`, each with the conditions that it consists of.
+fn alternatives(marker: &str) -> Vec<Vec<&str>> {
+    let marker = marker.trim();
+    let choices = split_marker(marker, " or ");
+    if choices.len() > 1 {
+        return choices.into_iter().flat_map(alternatives).collect();
+    }
+    let parts = split_marker(marker, " and ");
+    if parts.len() > 1 {
+        let parts = parts.into_iter().map(alternatives);
+        let products = parts.multi_cartesian_product();
+        return products.map(|conditions| conditions.concat()).collect();
+    }
+    let inner = marker.strip_prefix('(');
+    match inner.and_then(|inner| inner.strip_suffix(')')) {
+        Some(inner) => alternatives(inner),
+        None => vec![vec![marker]],
+    }
+}
+
+/// The parts of `marker` between each `word` that is not in parentheses or quotes.
+fn split_marker<'a>(marker: &'a str, word: &str) -> Vec<&'a str> {
+    let mut parts = vec![];
+    let (mut start, mut depth, mut quote) = (0, 0, None);
+    for (at, c) in marker.char_indices() {
+        match (quote, c) {
+            (Some(open), _) if open == c => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, _) if depth == 0 && marker[at..].starts_with(word) => {
+                parts.push(&marker[start..at]);
+                start = at + word.len();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&marker[start..]);
+    parts
+}
+
 impl Requires {
     /// Whether it is from a place that `requirement` cannot say.
     fn is_elsewhere(&self) -> bool {
@@ -79,11 +121,6 @@ impl Requires {
 
     /// How a manifest would have it, for each extra it is for, or none.
     fn requirements(&self) -> Vec<(Option<String>, String)> {
-        // uv writes a marker as alternatives, each a list of conditions.
-        static ALTERNATIVE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r#"(?:'[^']*'|"[^"]*"|[^'"])+?(?: or |$)"#).unwrap());
-        static CONDITION: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r#"(?:'[^']*'|"[^"]*"|[^'"])+?(?: and |$)"#).unwrap());
         static EXTRA: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r#"^extra (==|!=) ['"]([^'"]*)['"]$"#).unwrap());
         let mut text = self.name.clone();
@@ -97,17 +134,14 @@ impl Requires {
         let Some(marker) = &self.marker else {
             return vec![(None, text)];
         };
-        let alternatives = ALTERNATIVE.find_iter(marker).map(|found| {
-            let alternative = found.as_str().trim_end_matches(" or ").trim();
-            let inner = alternative.strip_prefix('(');
-            let inner = inner.and_then(|inner| inner.strip_suffix(')'));
+        let alternatives = alternatives(marker).into_iter().map(|conditions| {
             let mut extra = None;
             let mut others = vec![];
-            for found in CONDITION.find_iter(inner.unwrap_or(alternative)) {
-                let condition = found.as_str().trim_end_matches(" and ").trim();
+            for condition in conditions {
                 match EXTRA.captures(condition) {
                     Some(found) if &found[1] == "==" => extra = Some(normalize(&found[2])),
-                    // It is a limit whenever that extra is not in use.
+                    // uv applies it with that extra, too, as the project always counts
+                    // without one as well.
                     Some(_) => {}
                     None => others.push(condition),
                 }
@@ -1059,6 +1093,7 @@ sibling = { path = "../sibling" }
             { name = "idna", marker = "extra == 'a' or extra == 'b'", specifier = "<4" },
             { name = "six", marker = "(python_full_version < '3.13' and sys_platform == 'linux') or (sys_platform == 'linux' and extra == 'a')" },
             { name = "toml", marker = "platform_version == ' or ' or (sys_platform != 'win32' and extra == 'b')" },
+            { name = "tomli", marker = "python_full_version < '3.13' and (sys_platform == 'linux' or sys_platform == 'win32') or (sys_platform == 'linux' or sys_platform == 'win32') and extra == 'a'" },
         "#;
         let several = copy(manifest, several).unwrap();
         let project_table = &several["project"];
@@ -1068,12 +1103,19 @@ sibling = { path = "../sibling" }
                 "attrs",
                 "six ; python_full_version < '3.13' and sys_platform == 'linux'",
                 "toml ; platform_version == ' or '",
+                "tomli ; python_full_version < '3.13' and sys_platform == 'linux'",
+                "tomli ; python_full_version < '3.13' and sys_platform == 'win32'",
             ])
         );
         let extras = &project_table["optional-dependencies"];
         assert_eq!(
             extras["a"],
-            toml::Value::from(vec!["idna<4", "six ; sys_platform == 'linux'"])
+            toml::Value::from(vec![
+                "idna<4",
+                "six ; sys_platform == 'linux'",
+                "tomli ; sys_platform == 'linux'",
+                "tomli ; sys_platform == 'win32'",
+            ])
         );
         assert_eq!(
             extras["b"],
