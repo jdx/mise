@@ -152,6 +152,8 @@ pub(super) const REBASE_MARKER: &str = "<!-- mise rebase -->";
 const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
 /// Posted on a pull request that a run of its group no longer plans.
 const RETIRE_COMMENT: &str = "mise no longer plans this update on a branch of its own: it is no longer a breaking update, another pull request of the group or another group now takes it, or there is nothing left to update. A later run opens a new pull request when there is something to update.";
+/// Posted on a pull request for advisories once the base has none of them.
+const RESOLVED_COMMENT: &str = "None of the packages this group may update has a known vulnerability with a fix any more on {base}, so mise closed this. A later run opens a new pull request when there is one.";
 /// The commit trailer that marks a commit as mise's, naming its branch. A
 /// branch whose tip lacks it has someone else's work on it.
 const TRAILER: &str = "Mise-Upgrade-Branch";
@@ -195,6 +197,11 @@ pub(super) struct PrOptions {
     /// when it has nothing to update even if the update has not landed, as
     /// long as mise's commit for `group` is still all it has.
     pub retire: bool,
+    /// Close the branch's pull request, as what it is for has gone from the base:
+    /// nothing in the group has an advisory any more.
+    pub resolved: bool,
+    /// The label a new pull request gets.
+    pub label: Option<&'static str>,
     /// With `retire`, the updates (see `update_id`) the group's other pull
     /// requests published in this run: one closes before it lands only if
     /// they hold every breaking update its commit names (or every update, if
@@ -913,6 +920,63 @@ pub(super) async fn conflicting(
     Ok(branches)
 }
 
+/// Open pull requests of mise, to read files as they have them.
+pub(super) struct OpenPulls {
+    git: GitRepo,
+    /// The number, branch and commit of each.
+    pulls: Vec<(u64, String, String)>,
+}
+
+/// One of [`OpenPulls`].
+pub(super) struct OpenPull<'a> {
+    git: &'a GitRepo,
+    pull: &'a (u64, String, String),
+}
+
+impl OpenPulls {
+    /// The ones on the branches that `wanted` accepts, to `base`, or without one to
+    /// the current branch.
+    pub(super) async fn read(base: Option<&str>, wanted: impl Fn(&str) -> bool) -> Result<Self> {
+        let (git, repo, base) = remote_repo(base, "--pr-security")?;
+        git.check_push_urls(&repo)?;
+        let mut pulls = vec![];
+        for (number, branch) in repo.open_mise_pulls(&base).await? {
+            if !wanted(&branch) {
+                continue;
+            }
+            if let Some(tip) = git.remote_tip(&repo, &branch)? {
+                let tip = git.fetch_tip(&repo, &branch, &tip)?;
+                pulls.push((number, branch, tip));
+            }
+        }
+        Ok(Self { git, pulls })
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = OpenPull<'_>> {
+        let git = &self.git;
+        self.pulls.iter().map(move |pull| OpenPull { git, pull })
+    }
+}
+
+impl OpenPull<'_> {
+    pub(super) fn number(&self) -> u64 {
+        self.pull.0
+    }
+
+    pub(super) fn branch(&self) -> &str {
+        &self.pull.1
+    }
+
+    /// The file at `path` in the checkout, as the pull request has it.
+    pub(super) fn file(&self, path: &Path) -> Option<String> {
+        let path = canonical(path);
+        let path = path.strip_prefix(canonical(&self.git.root)).ok()?;
+        let path = path.to_str()?.replace('\\', "/");
+        let object = format!("{}:{path}", self.pull.2);
+        self.git.git(&["cat-file", "blob", &object]).ok()
+    }
+}
+
 /// The branches on the remote whose names start with `prefix`.
 pub(super) fn remote_branches(prefix: &str) -> Result<Vec<String>> {
     let root = crate::git::Git::get_root()?;
@@ -1373,7 +1437,7 @@ where
             // With fixups, their files have to be on the base too.
             let landed = !base.is_empty() && git.same_files(&tip_files, tip, &base)?;
             // Fixups another pull request does not carry stay until they land.
-            let close = landed || (retire && fixups == 0);
+            let close = landed || ((retire || opts.resolved) && fixups == 0);
             if retire && !landed && fixups > 0 {
                 info!(
                     "{} has fixup commits that are not on {}, so its pull request stays open",
@@ -1454,6 +1518,9 @@ where
                             true => CLOSE_COMMENT
                                 .replace("{base}", &target.base)
                                 .replace("{commit}", &base),
+                            false if opts.resolved => {
+                                RESOLVED_COMMENT.replace("{base}", &target.base)
+                            }
                             false => RETIRE_COMMENT.to_string(),
                         };
                         repo.comment(pull.number, &body).await?;
@@ -1876,6 +1943,9 @@ where
     else {
         return Ok(None);
     };
+    if let Some(label) = opts.label.filter(|_| known.is_none() && pull.is_mise()) {
+        repo.add_label(pull.number, label).await;
+    }
     if opts.rebasable() {
         repo.offer_rebase(&pull, &target.base, &boxes).await;
     }
@@ -3884,6 +3954,20 @@ impl GithubRepo {
             .request(Method::POST, url, Some(json!({ "body": body })))
             .await?;
         Ok(())
+    }
+
+    /// Labels a pull request, which creates the label when there is none. The
+    /// token may not be able to, which is no reason to fail.
+    async fn add_label(&self, number: u64, label: &str) {
+        let added = async {
+            let url = self.url(&format!("issues/{number}/labels"))?;
+            let body = json!({ "labels": [label] });
+            self.request::<serde_json::Value>(Method::POST, url, Some(body))
+                .await
+        };
+        if let Err(err) = added.await {
+            warn!("could not label pull request #{number} {label}: {err:#}");
+        }
     }
 
     /// Fails when `branch` is already the head of an open pull request

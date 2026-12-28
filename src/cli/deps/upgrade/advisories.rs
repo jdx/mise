@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
-use eyre::Result;
+use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
 use regex::Regex;
 
@@ -305,15 +305,116 @@ impl ProjectLock {
         }
     }
 
+    /// The file that names the versions in use.
+    pub(super) fn listing(&self) -> &Path {
+        match self.provider {
+            "go" => &self.manifest,
+            _ => &self.lockfile,
+        }
+    }
+
+    /// Has the update move only packages with an advisory. Unlike for the release
+    /// age, a failed lookup is an error: nothing says there are none.
+    pub(super) async fn only_vulnerable(&mut self) -> Result<()> {
+        if offline() {
+            bail!("mise is offline, so it cannot look up advisories");
+        }
+        self.fixes = self
+            .look_up_fixes()
+            .await
+            .wrap_err_with(|| format!("looking up advisories for {}", self.lockfile.display()))?;
+        self.security = Some(BTreeSet::new());
+        Ok(())
+    }
+
+    /// The names of the packages with an advisory.
+    pub(super) fn vulnerable(&self) -> BTreeSet<String> {
+        let affected = self.fixes.affected.iter();
+        affected.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// The releases of `name` that fix an advisory.
+    pub(super) fn fixes_of(&self, name: &str) -> impl Iterator<Item = &Release> {
+        self.fixes.releases.get(name).into_iter().flatten()
+    }
+
+    /// Whether a bump may raise a requirement of `name` to `version`. An update for
+    /// an advisory stays with the locked version's own line when that has a fix.
+    pub(super) fn may_bump_to(&self, name: &str, version: &str) -> bool {
+        if self.security.is_none() {
+            return true;
+        }
+        let Some(version) = self.release(version) else {
+            return false;
+        };
+        let affected = self.fixes.affected.iter().filter(|(n, _)| n == name);
+        let mut fixed = affected
+            .filter_map(|(_, version)| self.release(version))
+            .filter(|locked| self.fixes_of(name).any(|fix| fix.is_same_line(locked)))
+            .peekable();
+        fixed.peek().is_none() || fixed.any(|locked| locked.is_same_line(&version))
+    }
+
+    /// Whether `contents`, a later version of its lockfile, has none of the
+    /// versions of `name` with an advisory.
+    pub(super) fn is_fixed_in(&self, name: &str, contents: &str) -> bool {
+        all_packages(self.listing(), contents).is_ok_and(|packages| {
+            let mut versions = packages.iter().filter(|(package, _)| package == name);
+            versions.all(|(_, version)| !self.is_vulnerable(name, version))
+        })
+    }
+
+    fn is_vulnerable(&self, name: &str, version: &str) -> bool {
+        let version = osv_version(self.ecosystem(), version);
+        self.fixes
+            .affected
+            .contains(&(name.to_string(), version.to_string()))
+    }
+
+    /// Warns about the fixes that an update for advisories could not take.
+    pub(super) fn report_left(&self) -> Result<()> {
+        let Some(names) = &self.security else {
+            return Ok(());
+        };
+        let path = self.listing();
+        for (name, version) in all_packages(path, &std::fs::read_to_string(path)?)? {
+            if !names.contains(&name) || !self.is_vulnerable(&name, &version) {
+                continue;
+            }
+            let locked = self.release(&version);
+            let fix = self
+                .fixes_of(&name)
+                .find(|fix| Some(*fix) > locked.as_ref());
+            if let Some(fix) = fix {
+                warn!(
+                    "{name} {version} has an advisory that {fix} fixes, but a requirement or the release age holds that back"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the limits hold back every fix of `name`, if they do.
+    pub(super) fn limited(&self, name: &str) -> Option<&'static str> {
+        if self.limits.excludes(name) {
+            return Some("exclude_packages leaves it out");
+        }
+        let mut fixes = self.fixes_of(name).peekable();
+        let is_limited =
+            fixes.peek().is_some() && !fixes.any(|fix| self.limits.allows(name, &fix.to_string()));
+        is_limited.then_some("allowed_versions does not take that release")
+    }
+
     async fn look_up_fixes(&self) -> Result<Arc<Fixes>> {
         // Planning a group reads the same lockfile for each of its pull requests.
         static FOUND: Lazy<Mutex<HashMap<String, Arc<Fixes>>>> = Lazy::new(Default::default);
-        let contents = std::fs::read_to_string(&self.lockfile)?;
-        let key = crate::hash::hash_to_str(&(&self.lockfile, &contents));
+        let path = self.listing();
+        let contents = std::fs::read_to_string(path)?;
+        let key = crate::hash::hash_to_str(&(path, &contents));
         if let Some(fixes) = FOUND.lock().unwrap().get(&key) {
             return Ok(fixes.clone());
         }
-        let locked = osv(locked(&self.lockfile, &contents, None).await?);
+        let locked = osv(locked(path, &contents, None).await?);
         let ids = audit::advisory_ids(&locked).await?;
         let known = details(&ids).await?;
         let held = |ids: &Vec<String>| -> Vec<Advisory> {
@@ -616,6 +717,11 @@ impl ActionAdvisories {
         self.0.iter().filter(affects).cloned().collect()
     }
 
+    /// Whether `version` of the action `name` has an advisory.
+    pub(super) fn is_affected(&self, name: &str, version: &str) -> bool {
+        !self.affecting(&action_package(name), version).is_empty()
+    }
+
     /// For each repository of actions, the release that fixes an advisory for a
     /// version in `used`, and that version.
     pub(super) fn fixes(
@@ -901,6 +1007,7 @@ mod tests {
                 ..Default::default()
             }),
             cutoff: None,
+            security: None,
             limits: Default::default(),
             command: crate::deps::DepsCommand {
                 program: "aube".into(),

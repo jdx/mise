@@ -108,6 +108,9 @@ because later commands never prompt for a password; pass `--prune` or run
 - **`--pr-conflicts`** — With --pr, only redo open pull requests that have merge conflicts
 
   Update pull requests can change the same files, so merging one can leave another with conflicts. This redoes those from the checkout and leaves every other pull request as it is. It opens none. As in any run, a branch with commits mise did not make is left alone. The workflow `mise generate github-action --upgrade-pr` writes runs this after each push to the default branch.
+- **`--pr-security`** — With --pr, only update packages that have a known vulnerability
+
+  Each group opens a pull request with the packages that an advisory on OSV.dev affects and a release fixes, on a branch of its own that ends in `--security`. The group's regular pull requests stay as they are, and an update one of them has already is left out. The group's settings apply, and a fix that one of them holds back is reported. Only cargo, npm, uv, bundler, go and github-actions packages are looked up; for tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr --daily-security` writes runs this every day.
 - **`--pr-base <BRANCH>`** — Branch the pull request targets [default: the current branch]
 - **`--pr-verify <TASK>`** — Run this task after upgrading, and open no pull request if it fails
 

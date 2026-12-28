@@ -203,6 +203,10 @@ name each group instead.
 mise generate github-action --upgrade-pr --daily-group 'aube,cargo-jdx' --token-secret UPGRADE_TOKEN --write
 ```
 
+Pass `--daily-security` to also look for
+[security fixes every day](/dev-tools/update-automation.html#security-only), in
+pull requests of their own.
+
 ### If the first run surprises you
 
 - **No PR appeared.** Compare the unfiltered JSON preview with the workflow

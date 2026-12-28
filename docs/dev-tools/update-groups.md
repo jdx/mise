@@ -521,4 +521,7 @@ itself, so it sends no names. If
 [`url_replacements`](/configuration/settings.html#url_replacements) sends these
 lookups to a mirror, its answers decide which releases skip the wait.
 
+To take fixes more often than other updates, add
+[a daily run for them](/dev-tools/update-automation.html#security-only).
+
 Return to [automated updates](/dev-tools/upgrade-prs.html).

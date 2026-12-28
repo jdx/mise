@@ -162,6 +162,62 @@ change the workflow's publishing token, delete the descriptions of existing open
 pull requests, close them, and let the next run open new ones (and delete any
 branches carrying non-mise commits after moving what you need).
 
+## Security fixes every day {#security-only}
+
+Groups can wait for a weekly run without security fixes waiting too. Generate the
+workflow with `--daily-security`:
+
+```sh
+mise generate github-action --upgrade-pr --daily-security --token-secret UPGRADE_TOKEN --write
+```
+
+It adds a second schedule, every day at 06:30 UTC, that runs:
+
+```sh
+mise upgrade --pr --pr-security
+```
+
+That run takes only packages for which [OSV.dev](https://osv.dev) lists an
+advisory that a release fixes. It covers the `cargo`, `npm`, `uv`, `bundler`,
+`go` and `github-actions` providers of your groups, or of the built-in ones. Add
+`--dry-run` to see what it would open. For tools, run
+[`mise upgrade --vulnerable`](/cli/upgrade.html).
+
+Each group gets one more pull request for these, on its own branch:
+
+| Pull request                  | Branch                                  |
+| ----------------------------- | --------------------------------------- |
+| The group's regular updates   | `mise/upgrade-deps`                     |
+| Its security fixes            | `mise/upgrade-deps--security`           |
+| A breaking fix that was split | `mise/upgrade-deps--security--npm/vite` |
+
+The branch is separate so that a fix can merge without the rest of the group,
+and so that neither run replaces what the other one opened. New ones get the
+label `security`, which you can use to notify someone or to sort the list.
+
+- A fix that an open regular pull request of the group has already is not opened
+  again. When the security pull request came first, the next regular run
+  includes the fix as well, and drops it once either one merges.
+- A security pull request closes once nothing the group takes has an advisory
+  that a release fixes. A regular run never closes it.
+- The group's settings apply: `exclude_packages`, `allowed_versions`, `bump`,
+  `breaking`, `automerge`, `verify` and the release age, which
+  [lets the fix through](/dev-tools/update-groups.html#security-fixes).
+- When a setting holds a fix back, the run warns and names the package, the fix
+  and the reason:
+
+  ```text
+  vite (npm) has an advisory that 7.0.2 fixes, but it is held back: allowed_versions does not take that release
+  ```
+
+- If OSV.dev does not answer, the group fails instead of reporting that there is
+  nothing to fix, and its open pull requests stay.
+
+A package that another one brings in moves only as far as that one allows. When
+that is not far enough, the run warns, and the fix waits for an update of the
+package that needs it. In an npm workspace whose projects each have a lockfile,
+this run fails; its regular updates still take the fixes.
+
 ## Merge conflicts {#merge-conflicts}
 
 Update pull requests often change the same files, such as `mise.lock` or a

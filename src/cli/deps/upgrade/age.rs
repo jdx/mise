@@ -390,6 +390,7 @@ mod tests {
             provider: "cargo",
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
+            security: None,
             limits: Default::default(),
             cutoff: Some("2026-01-01T00:00:00Z".parse().unwrap()),
             command: DepsCommand {
@@ -750,5 +751,37 @@ mod tests {
         );
         assert!(replacements(&filtered, "0.3.0", cutoff, [], |_| false).is_err());
         assert!(replacements(&filtered, "1.0.0", cutoff, [], |_| false).is_err());
+    }
+
+    #[test]
+    fn an_update_for_advisories_stays_in_the_locked_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = test_lock(dir.path());
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        for (name, version) in [("a", "1.2.0"), ("b", "1.2.0")] {
+            fixes.affected.insert((name.into(), version.into()));
+        }
+        for (name, fix) in [("a", "1.2.1"), ("a", "2.0.1"), ("b", "2.0.1")] {
+            let fix = crate::audit::Release::parse("crates.io", fix).unwrap();
+            fixes.releases.entry(name.into()).or_default().insert(fix);
+        }
+        lock.fixes = fixes.into();
+        // A regular update may take anything.
+        assert!(lock.may_bump_to("a", "2.0.1"));
+
+        lock.security = Some(Default::default());
+        assert!(lock.may_bump_to("a", "1.2.1"));
+        assert!(!lock.may_bump_to("a", "2.0.1"));
+        // Its own line has no fix.
+        assert!(lock.may_bump_to("b", "2.0.1"));
+
+        let entry = |version: &str| {
+            format!(
+                "[[package]]\nname='a'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
+        };
+        assert!(lock.is_fixed_in("a", &entry("1.2.1")));
+        assert!(!lock.is_fixed_in("a", &(entry("1.2.0") + &entry("1.2.1"))));
+        assert!(!lock.is_fixed_in("a", "not a lockfile"));
     }
 }

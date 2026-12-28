@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+
+# `mise upgrade --pr --pr-security` updates only packages with an advisory that a
+# release fixes, on branches of their own. It leaves the groups' regular pull
+# requests alone, does not repeat what one of them has, and says which fixes a
+# setting holds back. A stand-in answers for GitHub, git's smart HTTP protocol and
+# OSV.dev, and the package managers are stand-ins too.
+
+export MISE_EXPERIMENTAL=1 MISE_GITHUB_TOKEN=test-token GITHUB_TOKEN=test-token
+unset GITHUB_API_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN
+API_LOG="$PWD/api.log"
+touch "$API_LOG"
+
+git init -q --bare -b main git/acme/app.git
+git -C git/acme/app.git config http.receivepack true
+REMOTE="$PWD/git/acme/app.git"
+
+start_http_server --handler - "$API_LOG" "$PWD/git" <<'PY'
+import http.server
+import json
+import os
+import subprocess
+import sys
+import urllib.parse
+
+LOG = sys.argv[1]
+GIT_ROOT = sys.argv[2]
+PULLS = []
+API = "/api/v3/repos/acme/app/pulls"
+ISSUES = "/api/v3/repos/acme/app/issues/"
+# The release of each package that fixes what its version 1.0.0 has.
+FIXED = {"rack": "1.0.1", "sinatra": "1.1.0", "held": "1.0.1", "demo": "1.0.1", "capped": "2.0.1"}
+
+
+def show(pull):
+    """A pull request as GitHub shows one, with its head and base in full."""
+    base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
+    head = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
+    return dict(pull, head=head, base={"ref": base})
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def git(self):
+        path, _, query = self.path.partition("?")
+        length = int(self.headers.get("Content-Length") or 0)
+        env = dict(
+            os.environ,
+            GIT_PROJECT_ROOT=GIT_ROOT,
+            GIT_HTTP_EXPORT_ALL="1",
+            REQUEST_METHOD=self.command,
+            PATH_INFO=path,
+            QUERY_STRING=query,
+            CONTENT_TYPE=self.headers.get("Content-Type", ""),
+            CONTENT_LENGTH=str(length),
+            HTTP_CONTENT_ENCODING=self.headers.get("Content-Encoding", ""),
+            GIT_PROTOCOL=self.headers.get("Git-Protocol", ""),
+            REMOTE_ADDR="127.0.0.1",
+        )
+        out = subprocess.run(
+            ["git", "http-backend"],
+            input=self.rfile.read(length),
+            env=env,
+            capture_output=True,
+        ).stdout
+        sep = b"\r\n\r\n" if b"\r\n\r\n" in out else b"\n\n"
+        head, _, data = out.partition(sep)
+        status, headers = 200, []
+        for line in head.decode().splitlines():
+            name, _, value = line.partition(":")
+            if name.lower() == "status":
+                status = int(value.split()[0])
+            else:
+                headers.append((name, value.strip()))
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def record(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length)) if length else None
+        with open(LOG, "a") as f:
+            f.write(json.dumps({"method": self.command, "path": self.path, "body": body}) + "\n")
+        return body
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        query = {key: values[0] for key, values in urllib.parse.parse_qs(query).items()}
+        if path.startswith("/acme/app.git/"):
+            return self.git()
+        if path.startswith("/osv/v1/vulns/"):
+            name = path.rsplit("/", 1)[1].removeprefix("GHSA-")
+            ecosystem = {"demo": "PyPI", "capped": "crates.io"}.get(name, "RubyGems")
+            ranges = [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": FIXED[name]}]}]
+            affected = {"package": {"ecosystem": ecosystem, "name": name}, "ranges": ranges}
+            return self.send(200, {"id": f"GHSA-{name}", "summary": "It is bad", "affected": [affected]})
+        if path.startswith(ISSUES):
+            return self.send(200, [])
+        if path == API:
+            pulls = [p for p in PULLS if p["state"] == query.get("state", "open")]
+            if "head" in query:
+                return self.send(200, [p for p in pulls if p["head"] == query["head"].partition(":")[2]])
+            return self.send(200, [show(p) for p in pulls])
+        if path.startswith(API + "/") and path.endswith("/commits"):
+            head = PULLS[int(path.split("/")[-2]) - 1]["head"]
+            revs = ["rev-list", f"refs/heads/main..refs/heads/{head}"]
+            bare = ["git", "-C", f"{GIT_ROOT}/acme/app.git"]
+            shas = subprocess.run([*bare, *revs], capture_output=True, text=True).stdout.split()
+            return self.send(200, [{"sha": sha} for sha in shas])
+        if path.startswith(API + "/"):
+            return self.send(200, dict(show(PULLS[int(path.rsplit("/", 1)[1]) - 1]), commits=1))
+        self.send(404, {"message": "Not Found"})
+
+    def do_POST(self):
+        if self.path.startswith("/acme/app.git/"):
+            return self.git()
+        if self.path == "/osv/v1/querybatch":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if os.path.exists(LOG + ".down"):
+                return self.send(404, {})
+            names = [q["package"]["name"] if q["version"] == "1.0.0" else "" for q in body["queries"]]
+            found = [{"vulns": [{"id": f"GHSA-{name}"}]} if name in FIXED else {} for name in names]
+            return self.send(200, {"results": found})
+        body = self.record()
+        if self.path.startswith(ISSUES):
+            return self.send(201, {"id": 1})
+        number = len(PULLS) + 1
+        pull = dict(body, number=number, state="open", base={"ref": body["base"]}, node_id=f"PR_{number}")
+        pull["user"] = {"login": "mise-bot", "type": "Bot"}
+        pull["html_url"] = f"https://github.example/acme/app/pull/{number}"
+        PULLS.append(pull)
+        self.send(201, pull)
+
+    def do_PATCH(self):
+        body = self.record()
+        number = int(self.path.rsplit("/", 1)[1])
+        PULLS[number - 1].update(body)
+        self.send(200, PULLS[number - 1])
+PY
+server="http://127.0.0.1:$HTTP_PORT"
+export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$server/osv\"}"
+
+mkdir bin
+export PATH="$PWD/bin:$PATH"
+# Updates the packages it is told to, or all of them.
+cat >bin/bundle <<'SH'
+#!/bin/sh
+echo "$*" >>"$CALLS"
+names=${*#*--update}
+for name in rack sinatra held plain; do
+  case "$names" in
+    "" | *" $name"*) sed "s/^    $name (.*/    $name (1.$([ $name = rack ] && echo 0.1 || echo 1.0))/" "$BUNDLE_LOCKFILE" >"$BUNDLE_LOCKFILE.new" && cat "$BUNDLE_LOCKFILE.new" >"$BUNDLE_LOCKFILE" ;;
+  esac
+done
+rm -f "$BUNDLE_LOCKFILE.new"
+SH
+cat >bin/uv <<'SH'
+#!/bin/sh
+[ "$*" != "workspace dir" ] || exec pwd
+echo "$*" >>"$CALLS"
+sed 's/1\.0\.0/1.0.1/' uv.lock >uv.new && mv uv.new uv.lock
+SH
+chmod +x bin/*
+export CALLS="$PWD/calls"
+
+mkdir project
+cd project || exit 1
+git init -q -b main
+git config user.email test@example.com
+git config user.name Test
+git remote add origin "$server/acme/app.git"
+cat >mise.toml <<'TOML'
+[upgrade_prs]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.gems]
+bundler = ["*"]
+exclude_packages = ["held"]
+
+[upgrade_prs.groups.python]
+uv = ["*"]
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+TOML
+gems() {
+  printf 'GEM\n  remote: https://rubygems.org/\n  specs:\n    held (1.0.0)\n    plain (%s)\n    rack (%s)\n    sinatra (%s)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rack\n' "$1" "$2" "$3" >Gemfile.lock
+}
+echo 'source "https://rubygems.org"' >Gemfile
+gems 1.0.0 1.0.0 1.0.0
+printf '[project]\nname = "app"\nversion = "1.0.0"\n' >pyproject.toml
+printf '[[package]]\nname = "demo"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n' >uv.lock
+mise trust -q
+git add -A
+git commit -qm init
+git push -q "$REMOTE" HEAD:main
+security="mise upgrade --pr --pr-security"
+branches() { git -C "$REMOTE" for-each-ref --format='%(refname:short)' refs/heads/mise; }
+locked() { git -C "$REMOTE" show "$1:$2" | grep -E "$3"; }
+export -f branches locked
+export REMOTE
+
+# The groups list only what has an advisory with a fix.
+assert "$security --dry-run --json 2>/dev/null | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | join(\",\"))'" "mise/upgrade-gems--security rack,sinatra
+mise/upgrade-python--security demo"
+assert_fail_contains "mise upgrade --pr --pr-security --pr-conflicts" "pr-conflicts"
+assert_fail_contains "mise upgrade --pr --pr-security --bump" "--bump cannot be combined with --pr"
+
+# A regular pull request has the fix for demo already, so only the gems get one.
+assert_succeed "mise upgrade --pr --group python"
+$security >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert_contains "cat ../out" "pull request #1 already moves demo to a version without the advisory"
+assert_contains "cat ../out" "held (bundler) has an advisory that 1.0.1 fixes, but it is held back: exclude_packages leaves it out"
+assert "branches" "mise/upgrade-gems--security
+mise/upgrade-python"
+assert "locked mise/upgrade-gems--security Gemfile.lock '^    '" "    held (1.0.0)
+    plain (1.0.0)
+    rack (1.0.1)
+    sinatra (1.1.0)"
+assert_contains "cat $CALLS" "--update rack sinatra --conservative"
+assert_contains "cat $API_LOG" '"title": "chore(deps): fix advisories in gems dependencies"'
+assert_contains "cat $API_LOG" '"path": "/api/v3/repos/acme/app/issues/2/labels", "body": {"labels": ["security"]}'
+assert_not_contains "cat $API_LOG" "issues/1/labels"
+
+# The regular run opens the group's own, and leaves the other one alone.
+before=$(git -C "$REMOTE" rev-parse mise/upgrade-gems--security)
+assert_succeed "mise upgrade --pr"
+assert "branches" "mise/upgrade-gems
+mise/upgrade-gems--security
+mise/upgrade-python"
+assert_contains "locked mise/upgrade-gems Gemfile.lock plain" "plain (1.1.0)"
+assert "git -C $REMOTE rev-parse mise/upgrade-gems--security" "$before"
+assert_not_contains "cat $API_LOG" '"state": "closed"'
+
+# Another security run keeps its pull request, though the regular one has the same
+# fixes by now, and does not touch that.
+regular=$(git -C "$REMOTE" rev-parse mise/upgrade-gems)
+assert_succeed "$security"
+assert "git -C $REMOTE rev-parse mise/upgrade-gems" "$regular"
+assert_not_contains "cat $API_LOG" '"state": "closed"'
+assert "grep -c '\"path\": \"/api/v3/repos/acme/app/pulls\"' $API_LOG | tail -1" "3"
+
+# Without an answer from OSV.dev, nothing says that the advisories are gone.
+touch "$API_LOG.down"
+assert_fail_contains "$security --group gems" "looking up advisories"
+assert_not_contains "cat $API_LOG" '"state": "closed"'
+rm "$API_LOG.down"
+
+# Once the base has no advisory with a fix, the pull request closes, also when the
+# base moved on.
+gems 1.2.0 1.0.1 1.2.0
+git commit -qam "update gems"
+git push -q "$REMOTE" HEAD:main
+assert_succeed "$security --group gems"
+assert_contains "cat $API_LOG" '"path": "/api/v3/repos/acme/app/pulls/2", "body": {"state": "closed"'
+assert_contains "cat $API_LOG" "has a known vulnerability with a fix any more"
+assert_not_contains "cat $API_LOG" '"path": "/api/v3/repos/acme/app/pulls/3", "body": {"state": "closed"'
+
+# A release that allowed_versions leaves out is not taken, and the run says so.
+mkdir ../capped
+cd ../capped || exit 1
+git init -q -b main
+cat >mise.toml <<'TOML'
+[upgrade_prs.groups.crates]
+cargo = ["*"]
+bump = true
+allowed_versions = { capped = "<2" }
+TOML
+printf '[package]\nname = "app"\nversion = "1.0.0"\n\n[dependencies]\ncapped = "1"\n' >Cargo.toml
+printf '[[package]]\nname = "capped"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' >Cargo.lock
+mise trust -q
+assert "$security --dry-run --json 2>../out" "[]"
+assert_contains "cat ../out" "capped (cargo) has an advisory that 2.0.1 fixes, but it is held back: allowed_versions does not take that release"

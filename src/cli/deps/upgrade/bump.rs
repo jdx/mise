@@ -450,7 +450,8 @@ impl ProjectLock {
                     .eligible_versions(&name, env, removed, registry_root)
                     .await?
                     .into_iter()
-                    .filter(|version| self.limits.allows(&name, version));
+                    .filter(|version| self.limits.allows(&name, version))
+                    .filter(|version| self.may_bump_to(&name, version));
                 let target = newest(eligible);
                 Ok::<_, eyre::Report>((name, target))
             })

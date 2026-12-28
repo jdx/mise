@@ -517,6 +517,7 @@ mod tests {
             age_exclude: Default::default(),
             fixes: found.into(),
             cutoff: Some(CUTOFF.parse().unwrap()),
+            security: None,
             limits: Default::default(),
             command: DepsCommand {
                 program: "uv".into(),

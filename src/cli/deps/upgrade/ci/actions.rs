@@ -424,6 +424,62 @@ async fn action_fixes(files: &[(PathBuf, String, String)]) -> BTreeSet<(String, 
     }
 }
 
+/// An action in use at a version with an advisory.
+#[derive(Debug)]
+pub(in super::super) struct Vulnerable {
+    pub name: String,
+    pub version: String,
+    /// The release that fixes it, if one does.
+    pub fix: Option<String>,
+}
+
+/// The actions in the workflows at `root` whose version has an advisory.
+pub(in super::super) async fn vulnerable(root: &Path) -> Result<Vec<Vulnerable>> {
+    let mut used = BTreeSet::new();
+    for path in files(root, true) {
+        let path = path?;
+        if !is_config(&path) && (workflow(&path) || is_action(&path)) {
+            let text = std::fs::read_to_string(root.join(&path))?;
+            let references = text.lines().filter_map(reference);
+            used.extend(references.map(|(name, version)| (name.to_string(), version.to_string())));
+        }
+    }
+    if used.is_empty() {
+        return Ok(vec![]);
+    }
+    let known = advisories::ActionAdvisories::read().await;
+    let known = known.wrap_err("looking up advisories for GitHub Actions")?;
+    let Some(known) = known else {
+        bail!("mise is offline, so it cannot look up advisories");
+    };
+    let fixes = known.fixes(&used);
+    let fix = |name: &str, version: &str| {
+        let repo = advisories::action_repo(name);
+        let mut fixes = fixes.iter().filter(|(r, v, _)| r == repo && v == version);
+        fixes.next().map(|(.., fix)| fix.clone())
+    };
+    let used = used.into_iter();
+    let vulnerable = used.filter(|(name, version)| known.is_affected(name, version));
+    Ok(vulnerable
+        .map(|(name, version)| Vulnerable {
+            fix: fix(&name, &version),
+            name,
+            version,
+        })
+        .collect())
+}
+
+/// Whether `text`, a workflow, uses `name` at none of the versions in `vulnerable`.
+pub(in super::super) fn is_fixed_in(name: &str, vulnerable: &[Vulnerable], text: &str) -> bool {
+    let mut references = text.lines().filter_map(reference);
+    !references.any(|(used, version)| {
+        used == name
+            && vulnerable
+                .iter()
+                .any(|v| v.name == name && v.version == version)
+    })
+}
+
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let lock = root.join(LOCK);
     if lock.is_symlink() || (lock.try_exists()? && dunce::canonicalize(&lock)? != lock) {
@@ -550,7 +606,10 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             regex::escape(name)
         ));
     }
-    run(tool, update)?;
+    // An update for advisories takes only what the runs below find.
+    if !opts.security {
+        run(tool, update)?;
+    }
     let takes = |change: &Change| {
         (opts.package.is_empty() || opts.package.contains(&change.name))
             && !opts.exclude_package.contains(&change.name)
@@ -568,7 +627,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     }
     // A release that fixes an advisory does not wait, so each gets a run of its
     // own that takes that release at any age, and no other.
-    if deadline.is_some() {
+    if deadline.is_some() || opts.security {
         let config = policy
             .map(|(path, _)| root.join(path))
             .or_else(global_config);
@@ -784,5 +843,25 @@ mod tests {
         assert_eq!(allowed("broken.yaml"), None);
         write("loop.yaml", "extends: [loop.yaml]\n");
         assert_eq!(allowed("loop.yaml"), None);
+    }
+
+    #[test]
+    fn a_workflow_is_fixed_without_the_versions_that_have_an_advisory() {
+        let vulnerable = [Vulnerable {
+            name: "a/b".into(),
+            version: "v1.0.0".into(),
+            fix: Some("v1.0.1".into()),
+        }];
+        let is_fixed = |text: &str| is_fixed_in("a/b", &vulnerable, text);
+        assert!(!is_fixed(
+            "      - uses: a/b@v1.0.1\n      - uses: a/b@v1.0.0\n"
+        ));
+        assert!(is_fixed(
+            "      - uses: a/b@v1.0.1\n      - uses: a/c@v1.0.0\n"
+        ));
+        // A commit is known by the version in its comment.
+        let pinned = |version| format!("      - uses: a/b@{} # {version}\n", "a".repeat(40));
+        assert!(!is_fixed(&pinned("v1.0.0")));
+        assert!(is_fixed(&pinned("v1.0.1")));
     }
 }
