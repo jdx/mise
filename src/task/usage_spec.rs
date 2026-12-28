@@ -258,7 +258,8 @@ impl Task {
             }
         } else {
             match task_source_checker::source_baseline_path(self, config).await {
-                Ok(baseline) => parser.with_baseline(baseline),
+                Ok(Some(baseline)) => parser.with_baseline(baseline),
+                Ok(None) => parser,
                 Err(err) => {
                     // Without a baseline `only_changed` falls back to reporting
                     // every source, which is the safe direction.

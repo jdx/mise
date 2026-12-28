@@ -144,6 +144,69 @@ assert_contains "mise run //packages/app:mtime" "checked"
 assert_contains "mise run //packages/app:mtime 2>&1" "$skipped"
 unset MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS
 
+# A project that joins or leaves with no file a `^` entry selects changes nothing, whether
+# contents or modification times are compared.
+mkdir -p packages/config
+echo '{ "name": "config", "version": "1.0.0" }' >packages/config/package.json
+cat <<'EOF' >packages/app/mise.toml
+[tasks.unmatched]
+run = "echo 'files:{{ task_source_files(only_changed=true) | join(sep=\" \") }}' && touch out"
+sources = ["src/**", "^src/**"]
+outputs = ["out"]
+EOF
+with_config='{ "name": "app", "version": "1.0.0", "dependencies": { "lib": "*", "config": "*" } }'
+without_config='{ "name": "app", "version": "1.0.0", "dependencies": { "lib": "*" } }'
+for hash_contents in 0 1; do
+  export MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=$hash_contents
+  echo "$without_config" >packages/app/package.json
+  assert_contains "mise run --force //packages/app:unmatched" "files:"
+  echo "$with_config" >packages/app/package.json
+  assert_contains "mise tasks info //packages/app:unmatched --json" "../config/src/**"
+  assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
+  echo "$without_config" >packages/app/package.json
+  assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
+
+  # A file older than the outputs still makes the task run, once it has one that matches.
+  echo "$with_config" >packages/app/package.json
+  mkdir packages/config/src
+  echo one >packages/config/src/index.js
+  touch -t 202001010000 packages/config/src/index.js
+  assert_contains "mise run //packages/app:unmatched" "files:"
+  assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
+  echo "$without_config" >packages/app/package.json
+  assert_contains "mise run //packages/app:unmatched" "files:"
+  assert_contains "mise run //packages/app:unmatched 2>&1" "$skipped"
+
+  # `only_changed` lists the old files of a project that joins together with an edit.
+  sleep 1
+  echo "$hash_contents edit" >packages/lib/src/index.js
+  echo "$with_config" >packages/app/package.json
+  assert_contains "mise run //packages/app:unmatched" "../config/src/index.js"
+  rm -r packages/config/src
+done
+echo "$without_config" >packages/app/package.json
+unset MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS
+
+# With no upstream project left the task has no sources and runs. It runs again when the
+# project is back, although the files are the ones of the last run that had it.
+cat <<'EOF' >packages/app/mise.toml
+[tasks.only-upstream]
+run = "echo checked && touch out"
+sources = ["^src/**"]
+outputs = ["out"]
+EOF
+for hash_contents in 0 1; do
+  export MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS=$hash_contents
+  assert_contains "mise run --force //packages/app:only-upstream" "checked"
+  assert_contains "mise run //packages/app:only-upstream 2>&1" "$skipped"
+  echo '{ "name": "app", "version": "1.0.0" }' >packages/app/package.json
+  assert_contains "mise run //packages/app:only-upstream" "checked"
+  echo "$without_config" >packages/app/package.json
+  assert_contains "mise run //packages/app:only-upstream" "checked"
+  assert_contains "mise run //packages/app:only-upstream 2>&1" "$skipped"
+done
+unset MISE_TASK_SOURCE_FRESHNESS_HASH_CONTENTS
+
 # Glob characters in an upstream directory name stay literal.
 mkdir -p "packages/odd[1]"
 echo '{ "name": "odd", "version": "1.0.0" }' >"packages/odd[1]/package.json"
