@@ -2430,6 +2430,9 @@ fn installed_as(request: &ToolRequest) -> BackendArg {
 struct ConfiguredTools {
     files: Vec<(PathBuf, Arc<dyn ConfigFile>, ToolRequestSet)>,
     excluded: ExcludedToolBins,
+    /// Shims already in the directory that a lazy tool may need whose declaration this
+    /// process cannot resolve. They are kept, never created.
+    kept_lazy: HashSet<String>,
 }
 
 impl ConfiguredTools {
@@ -2465,6 +2468,7 @@ impl ConfiguredTools {
                 .filter(|(path, _)| !config.config_files.contains_key(*path)),
         );
         let mut files = vec![];
+        let mut unresolved = vec![];
         let mut excluded = ExcludedToolBins::default();
         let has_say = |path: &Path| scope != ShimScope::System || is_system_config(path);
         for (path, cf) in config_files {
@@ -2490,6 +2494,9 @@ impl ConfiguredTools {
                     );
                 }
             }
+            if !unknown.is_empty() {
+                unresolved.push(path);
+            }
             for short in unknown.into_iter().filter(|_| has_say(path)) {
                 let ba = BackendArg::from(short.as_str());
                 let ba = ba.with_registry_install().unwrap_or(ba);
@@ -2510,8 +2517,126 @@ impl ConfiguredTools {
             );
             excluded.keep_existing(shims_dir, mise_bin)?;
         }
-        Ok(Self { files, excluded })
+        unresolved.extend(
+            unread
+                .keys()
+                .filter(|path| !config.config_files.contains_key(*path)),
+        );
+        unresolved.retain(|path| {
+            let in_scope = match scope {
+                ShimScope::Both => true,
+                ShimScope::System => is_system_config(path),
+                ShimScope::User => !is_system_config(path),
+            };
+            // Safe mode gives the lazy tools of project config no shims.
+            in_scope && (!Settings::safe_mode() || crate::config::is_global_config(path))
+        });
+        let kept_lazy = existing_lazy_shims(&unresolved, shims_dir, mise_bin)?;
+        Ok(Self {
+            files,
+            excluded,
+            kept_lazy,
+        })
     }
+}
+
+/// The shims `shims_dir` already has that a lazy tool of one of `configs` may need.
+fn existing_lazy_shims(
+    configs: &[&PathBuf],
+    shims_dir: &Path,
+    mise_bin: &Path,
+) -> Result<HashSet<String>> {
+    let mut kept = HashSet::new();
+    if configs.is_empty() || !shims_dir.is_dir() {
+        return Ok(kept);
+    }
+    let mut wanted = Some(HashSet::new());
+    for path in configs {
+        match (written_lazy_bins(path), &mut wanted) {
+            (Some(bins), Some(wanted)) => {
+                wanted.extend(
+                    bins.iter()
+                        .flat_map(|bin| platform_shim_names(mise_bin, bin))
+                        .map(|name| shim_name_key(&name)),
+                );
+            }
+            _ => {
+                debug!(
+                    "keeping every existing shim: the lazy tools of {} are unknown",
+                    display_path(path)
+                );
+                wanted = None;
+                break;
+            }
+        }
+    }
+    for name in list_shims_in(shims_dir)? {
+        let key = shim_name_key(&name);
+        if wanted.as_ref().is_none_or(|wanted| wanted.contains(&key))
+            // The directory can be shared with files that are not mise's.
+            && is_mise_shim(&shims_dir.join(&name), mise_bin).unwrap_or(false)
+        {
+            // The shim may be from another Windows shim mode, which names it differently.
+            kept.extend(platform_shim_names(mise_bin, &key));
+        }
+    }
+    Ok(kept)
+}
+
+/// The commands of the lazy tools written in a config that this process does not trust or
+/// cannot resolve, or `None` when the text does not tell. Nothing in it is rendered or run.
+fn written_lazy_bins(path: &Path) -> Option<BTreeSet<String>> {
+    let text = fs::read_to_string(path).ok()?;
+    lazy_bins_in_toml(&text).or_else(|| {
+        // Formats such as `.tool-versions` cannot declare a lazy tool.
+        (path.extension().is_none_or(|ext| ext != "toml")).then(BTreeSet::new)
+    })
+}
+
+fn lazy_bins_in_toml(text: &str) -> Option<BTreeSet<String>> {
+    let config: toml::Table = toml::from_str(text).ok()?;
+    // An included fragment can declare tools of its own.
+    if config.contains_key("include") {
+        return None;
+    }
+    let mut bins = BTreeSet::new();
+    let Some(tools) = config.get("tools").and_then(|tools| tools.as_table()) else {
+        return Some(bins);
+    };
+    for (tool, value) in tools {
+        let entries = match value {
+            toml::Value::Array(entries) => entries.as_slice(),
+            entry => std::slice::from_ref(entry),
+        };
+        for entry in entries.iter().filter_map(|entry| entry.as_table()) {
+            if entry.get("lazy").and_then(|lazy| lazy.as_bool()) != Some(true) {
+                continue;
+            }
+            match entry.get("lazy_bins") {
+                Some(toml::Value::String(bin)) => {
+                    bins.insert(bin.clone());
+                }
+                Some(toml::Value::Array(names)) => {
+                    bins.extend(
+                        names
+                            .iter()
+                            .filter_map(|bin| bin.as_str())
+                            .map(String::from),
+                    );
+                }
+                _ => {
+                    if let Some(tool) = BackendArg::from(tool.as_str()).registry_tool() {
+                        bins.extend(tool.bins.iter().map(|bin| bin.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    // A templated name is only known to the config's own project.
+    let templated = bins
+        .iter()
+        .any(|bin| bin.contains("{{") || bin.contains("{%"));
+    (!templated).then_some(bins)
 }
 
 async fn get_desired_shims(
@@ -2663,6 +2788,24 @@ async fn get_desired_shims(
             Err(err) => warn!("Skipping invalid lazy shim declaration: {err:#}"),
         }
     }
+    // The directory serves every project, so a lazy tool that only another tracked config
+    // declares, or that this project's config overrides, keeps its bootstrap shims too. A
+    // mistake in such a declaration is not this toolset's to report.
+    for request in configured
+        .files
+        .iter()
+        .flat_map(|(_, _, set)| set.tools.values().flatten())
+        .filter(|request| shim_scope_contains_request(scope, request) && request.is_os_supported())
+    {
+        match request.lazy_bins() {
+            Ok(Some(bins)) => {
+                shims.extend(configured.excluded.lazy_shims(request, &bins, mise_bin));
+            }
+            Ok(None) => {}
+            Err(err) => debug!("skipping lazy shim declaration: {err:#}"),
+        }
+    }
+    shims.extend(configured.kept_lazy.iter().cloned());
     // A task's own lazy tools are not in the config a nested `mise install` reloads,
     // so keep their bootstrap shims instead of pruning them as extra.
     for request in task_tool_args_from_env()?
@@ -3567,6 +3710,33 @@ mod tests {
             excluded.excludes(&request, &["b"]),
             "it has no shim to keep"
         );
+    }
+
+    #[test]
+    fn lazy_bins_are_read_from_unresolved_toml() {
+        let bins = |text| lazy_bins_in_toml(text).map(|bins| bins.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            bins(
+                r#"
+                [tools]
+                a = { version = "{{ vars.v }}", lazy = true, lazy_bins = ["a1", "a2"] }
+                b = [{ version = "1", lazy = true, lazy_bins = "b" }, "2"]
+                c = { version = "1", lazy = false, lazy_bins = ["c"] }
+                tiny = { version = "1", lazy = true }
+                d = "1"
+                "#
+            )
+            .unwrap(),
+            ["a1", "a2", "b", "rtx-tiny"]
+        );
+        assert_eq!(bins("[env]\nA = '1'\n"), Some(vec![]));
+        for unknown in [
+            "[tools\n",
+            "include = ['x']\n",
+            "[tools]\na = { version = '1', lazy = true, lazy_bins = ['{{ x }}'] }\n",
+        ] {
+            assert_eq!(bins(unknown), None, "{unknown}");
+        }
     }
 
     #[cfg(windows)]

@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+
+# The shims directory serves every project, so a reshim in one project must keep
+# the bootstrap shims of lazy tools that only another project declares.
+mkdir -p proj-a proj-b
+cat >proj-a/mise.toml <<'EOF2'
+[tools]
+dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy", "dummy-extra"] }
+EOF2
+cat >proj-b/mise.toml <<'EOF2'
+[env]
+FROM_PROJECT_B = "1"
+EOF2
+mise trust proj-a/mise.toml
+mise trust proj-b/mise.toml
+shim="$MISE_DATA_DIR/shims/dummy"
+
+(cd proj-a && mise reshim)
+assert_succeed "test -e '$shim'"
+assert_fail "test -d '$MISE_DATA_DIR/installs/dummy/1.0.0'"
+
+(cd proj-b && mise reshim)
+assert_succeed "test -e '$shim'"
+
+(cd proj-b && mise reshim --force)
+assert_succeed "test -e '$shim'"
+# `shims.exclude` still applies to another project's lazy tools.
+(cd proj-b && MISE_SHIMS_EXCLUDE=dummy-extra mise reshim)
+assert_succeed "test -e '$shim'"
+assert_fail "test -e '$shim-extra'"
+
+# Safe mode gives a project's lazy tools no bootstrap shims.
+(cd proj-b && MISE_SAFE=1 mise reshim)
+assert_fail "test -e '$shim'"
+
+# The shims come back from any project, and still install the tool in proj-a.
+(cd proj-b && mise reshim)
+assert_succeed "test -e '$shim-extra'"
+assert_contains "cd proj-a && MISE_NOT_FOUND_AUTO_INSTALL=0 '$shim' --version" "This is Dummy 1.0.0"
+mise uninstall --all dummy
+assert_succeed "test -e '$shim'"
+
+# A mistake in another project's lazy declaration does not fail a reshim here,
+# and a tool for another OS gets no shim.
+cat >proj-a/mise.toml <<'EOF2'
+[tools]
+dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] }
+"github:jdx/no-bins" = { version = "1.0.0", lazy = true }
+"github:jdx/other-os" = { version = "1.0.0", lazy = true, lazy_bins = ["other-os"], os = ["windows"] }
+EOF2
+(cd proj-b && mise reshim --force)
+assert_succeed "test -e '$shim'"
+assert_fail "test -e '$shim-extra'"
+assert_fail "test -e '$MISE_DATA_DIR/shims/other-os'"
+
+# A config this process does not trust keeps the shims its lazy tools have, and
+# gets no new ones. Shims nothing asks for are still removed.
+cat >proj-a/mise.toml <<'EOF2'
+[env]
+FROM_PROJECT_A = "1"
+
+[tools]
+dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy", "dummy-new"] }
+EOF2
+mise trust --untrust proj-a/mise.toml
+proj_b="$PWD/proj-b"
+ln -s "$(readlink "$shim")" "$MISE_DATA_DIR/shims/unwanted"
+for args in "" "--force"; do
+  # shellcheck disable=SC2086
+  (cd proj-b && MISE_TRUSTED_CONFIG_PATHS="$proj_b" mise reshim $args)
+  assert_succeed "test -e '$shim'"
+  assert_fail "test -e '$shim-new'"
+  assert_fail "test -e '$MISE_DATA_DIR/shims/unwanted'"
+done
+
+# What a config that does not parse declares is unknown, so nothing is removed.
+cp proj-a/mise.toml proj-a/mise.toml.bak
+printf '[tools\n' >proj-a/mise.toml
+(cd proj-b && mise reshim)
+assert_succeed "test -e '$shim'"
+(cd proj-b && mise reshim --force)
+assert_succeed "test -e '$shim'"
+mv proj-a/mise.toml.bak proj-a/mise.toml
+
+# A tool whose version only its own project can render keeps its shims.
+cp proj-a/mise.toml proj-a/mise.toml.bak
+cat >proj-a/mise.toml <<'EOF2'
+[tools]
+dummy = { version = "{{ env.PROJECT_A_DUMMY }}", lazy = true, lazy_bins = ["dummy"] }
+EOF2
+mise trust proj-a/mise.toml
+(cd proj-b && mise reshim --force)
+assert_succeed "test -e '$shim'"
+mise trust --untrust proj-a/mise.toml
+mv proj-a/mise.toml.bak proj-a/mise.toml
+
+# Dropping the tool removes its shims, trusted or not.
+printf '[env]\nFROM_PROJECT_A = "1"\n' >proj-a/mise.toml
+(cd proj-b && MISE_TRUSTED_CONFIG_PATHS="$proj_b" mise reshim)
+assert_fail "test -e '$shim'"
+
+# So does deleting the project.
+cat >proj-a/mise.toml <<'EOF2'
+[tools]
+dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] }
+EOF2
+mise trust proj-a/mise.toml
+(cd proj-a && mise reshim)
+assert_succeed "test -e '$shim'"
+rm -rf proj-a
+(cd proj-b && mise reshim)
+assert_fail "test -e '$shim'"
