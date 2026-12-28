@@ -2574,7 +2574,8 @@ pub(super) const RELEASE_CHECKSUM: &str = "the checksum its release lists";
 pub(super) const LOCKED_CHECKSUM: &str = "the checksum mise.lock pinned it by";
 
 /// A refreshed entry replaces the md5 or sha1 checksum `old` pinned an
-/// artifact by. When the artifact is still at the same URL, it is downloaded
+/// artifact by. When the artifact is still at the same URL, however it is
+/// spelled ([`is_lock_url`](crate::backend::static_helpers::is_lock_url)), it is downloaded
 /// and checked against that pin as well as the new checksum, so the refresh
 /// cannot move the pin to other bytes the URL now serves. Each artifact is
 /// downloaded through the logins of its configured URL and API URL, which the
@@ -2586,6 +2587,7 @@ async fn check_replaced_weak_pins(
     new: &PlatformInfo,
     verified: &[CheckedPin],
 ) -> Result<()> {
+    use crate::backend::static_helpers::is_lock_url;
     let checked = |artifact: Option<usize>, pin: &str| {
         verified
             .iter()
@@ -2597,8 +2599,8 @@ async fn check_replaced_weak_pins(
             .map(str::to_owned)
     };
     if let Some(url) = download_url(new)
-        && new.url.is_some()
-        && old.url == new.url
+        && let Some(new_url) = new.url.as_deref()
+        && is_lock_url(old.url.as_deref(), new_url)
         && let Some(pin) = replaced(&old.checksum, &new.checksum)
         && !checked(None, &pin)
     {
@@ -2617,8 +2619,8 @@ async fn check_replaced_weak_pins(
         let Some(pin) = old
             .additional_artifacts
             .iter()
-            .find(|old| old.url == artifact.url)
-            .and_then(|old| replaced(&old.checksum, &artifact.checksum))
+            .filter(|old| is_lock_url(Some(&old.url), &artifact.url))
+            .find_map(|old| replaced(&old.checksum, &artifact.checksum))
             .filter(|pin| !checked(Some(index), pin))
         else {
             continue;
@@ -4476,6 +4478,18 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // So do other bytes when mise.lock spells the URL in another way.
+        let spelled = url.replacen("file:", "FILE:", 1);
+        let mut old = entry(&spelled, other);
+        for _ in ["primary", "additional"] {
+            assert!(
+                check_replaced_weak_pins(&tv.request, &old, &refreshed, &[])
+                    .await
+                    .is_err()
+            );
+            old.checksum = Some(sha256.clone());
+        }
 
         // A pin for another URL, or a strong one, says nothing about these bytes.
         let elsewhere = entry("file:///nonexistent/other", other);
