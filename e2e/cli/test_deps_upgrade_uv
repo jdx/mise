@@ -133,7 +133,24 @@ assert "locked helper" "1.0"
 cp pyproject.toml before.toml
 cp uv.lock before.lock
 assert_fail_contains "mise deps upgrade uv --bump --package needs-helper --exclude-package helper" "helper is excluded"
+assert_fail_contains "mise deps upgrade uv --bump --package needs-helper --exclude-package helper --dry-run" "helper is excluded"
 assert "cmp pyproject.toml before.toml && cmp uv.lock before.lock"
+
+# What a package in a directory requires limits the release a bump takes.
+reset
+mkdir lib
+cat >lib/pyproject.toml <<'TOML'
+[project]
+name = "lib"
+version = "1.0"
+dependencies = ["django<6", "pytest<8"]
+TOML
+sed -i.bak 's/^dependencies = \[$/&"lib",/; s/^\[tool.uv.sources\]$/&\nlib = { path = "lib" }/; s/>=3.10/>=3.12/' pyproject.toml
+mise x -- uv lock
+mise deps upgrade uv --bump --package django --package pytest
+assert_contains "cat pyproject.toml" 'Django >=5.2,<6'
+assert_contains "cat pyproject.toml" 'pytest~=7.0'
+rm -r lib
 
 # A group with bump raises them too, and a breaking update gets its own branch.
 reset
@@ -193,6 +210,21 @@ assert_json "mise deps upgrade uv --bump --dry-run --json" '[
   {"path":"pyproject.toml","name":"django","from":"==4.2","to":"==6.1.2","breaking":true},
   {"path":"packages/member/pyproject.toml","name":"helper","from":"~=1.0","to":"~=2.0","breaking":true}
 ]'
+# Extras of a member that uv locks apart are looked up apart.
+cp pyproject.toml plain.toml
+cp packages/member/pyproject.toml member.toml
+cat >>packages/member/pyproject.toml <<'TOML'
+[project.optional-dependencies]
+old = ["numpy==1.26"]
+new = ["numpy==2.3"]
+TOML
+sed -i.bak 's/^package = false$/&\nconflicts = [[{ package = "member", extra = "old" }, { package = "member", extra = "new" }]]/' pyproject.toml
+mise x -- uv lock
+assert "locked numpy" "1.26 2.3"
+assert_contains "mise deps upgrade uv --bump --dry-run" "helper ~=1.0 -> ~=2.0"
+mv plain.toml pyproject.toml
+mv member.toml packages/member/pyproject.toml
+mise x -- uv lock
 mise deps upgrade uv --bump
 assert_contains "cat packages/member/pyproject.toml" 'helper~=2.0'
 assert "locked helper" "2.0"

@@ -27,6 +27,22 @@ struct Found {
     has_marker: bool,
 }
 
+impl Found {
+    /// The release it has to take of those a resolver locked. An older one than
+    /// it takes now is for an environment that it is not for.
+    fn target(&self, versions: &[&str]) -> Option<Target> {
+        let floor = clauses::without_ceiling(&self.clauses).into_iter();
+        let floor = floor
+            .map(|(op, version)| format!("{op}{version}"))
+            .join(",");
+        let versions = versions.iter().copied();
+        python::target(versions.filter(|version| {
+            let version = python::target([*version]);
+            version.is_none_or(|version| python::accepts(&floor, &version))
+        }))
+    }
+}
+
 /// The requirements of a uv project, as its manifests have them.
 struct Project {
     /// Each manifest by canonical path, the project's own one first.
@@ -34,7 +50,10 @@ struct Project {
     found: Vec<Found>,
     /// Packages from the project, a path, a URL or Git, which no index has.
     local: BTreeSet<String>,
-    /// The index `[tool.uv.sources]` takes a package from.
+    /// The ones of those that the copy cannot have: the project's own, and one
+    /// that its members take from different places.
+    left_out: BTreeSet<String>,
+    /// Where `[tool.uv.sources]` takes a package from.
     sources: BTreeMap<String, Item>,
     /// Packages mise cannot raise, with why.
     skipped: BTreeMap<String, &'static str>,
@@ -101,6 +120,30 @@ fn requirement_lists(root: &dyn TableLike) -> Vec<&Array> {
     lists.filter_map(Item::as_array).collect()
 }
 
+/// The arrays of a member's manifest that hold requirements, each with whether it
+/// is of an extra or a group, and its name. None is for the member itself.
+type Named<'a> = (Option<(&'static str, String)>, &'a Array);
+
+fn named_lists(root: &dyn TableLike) -> Vec<Named<'_>> {
+    fn table(item: Option<&Item>) -> impl Iterator<Item = (&str, &Item)> {
+        let table = item.and_then(Item::as_table_like).into_iter();
+        table.flat_map(|table| table.iter())
+    }
+    let project = root.get("project").and_then(Item::as_table_like);
+    let own = project.and_then(|project| project.get("dependencies")?.as_array());
+    let mut lists = vec![];
+    lists.extend(own.map(|list| (None, list)));
+    let extras = table(project.and_then(|project| project.get("optional-dependencies")));
+    let extras = extras.map(|extra| ("extra", extra));
+    let groups = table(root.get("dependency-groups")).map(|group| ("group", group));
+    lists.extend(extras.chain(groups).filter_map(|(kind, (name, list))| {
+        Some((Some((kind, normalize(name))), list.as_array()?))
+    }));
+    let dev = uv_table(root).and_then(|uv| uv.get("dev-dependencies")?.as_array());
+    lists.extend(dev.map(|list| (Some(("group", "uv-dev".to_string())), list)));
+    lists
+}
+
 /// `item` as the index a source names, or None for a source that is not one.
 fn is_index(item: &Item) -> bool {
     let is_index = |source: &dyn TableLike| source.contains_key("index");
@@ -126,6 +169,7 @@ impl Project {
             texts: vec![],
             found: vec![],
             local: BTreeSet::new(),
+            left_out: BTreeSet::new(),
             sources: BTreeMap::new(),
             skipped: BTreeMap::new(),
         };
@@ -164,7 +208,9 @@ impl Project {
         let doc = Document::parse(text)?;
         let root = doc.as_table();
         if let Some(name) = root.get("project").and_then(|project| project.get("name")) {
-            self.local.extend(name.as_str().map(normalize));
+            let name = name.as_str().map(normalize);
+            self.left_out.extend(name.clone());
+            self.local.extend(name);
         }
         let sources = uv_table(root).and_then(|uv| uv.get("sources"));
         let sources = sources.and_then(Item::as_table_like);
@@ -172,12 +218,17 @@ impl Project {
             let name = normalize(name);
             // A list can name extras and groups, which only the member has.
             let is_index = is_index(source) && !(is_member && source.is_array());
-            let source = normal_source(source);
+            let mut source = normal_source(source);
+            absolute_source(&mut source, path.parent().expect("absolute manifest path"));
             let same = |known: &Item| known.to_string() == source.to_string();
-            if is_index && self.sources.get(&name).is_none_or(same) {
-                self.sources.insert(name, source);
+            let is_same = self.sources.get(&name).is_none_or(same);
+            if !is_index || !is_same {
+                self.local.insert(name.clone());
+            }
+            if !is_same || is_workspace(&source) || is_member && source.is_array() {
+                self.left_out.insert(name);
             } else {
-                self.local.insert(name);
+                self.sources.insert(name, source);
             }
         }
         for list in requirement_lists(root) {
@@ -225,8 +276,8 @@ impl Project {
 
     /// The project's `pyproject.toml` for uv to look for releases with. The
     /// packages in `relaxed` have their requirement without a ceiling, and the
-    /// others have it as it is. What is not in an index is left out, since a
-    /// path would lead elsewhere from there.
+    /// others have it as it is, also those from a path, a URL or Git: what they
+    /// require limits the releases that fit.
     fn relaxed(&self, relaxed: &BTreeSet<&str>, lock: &Lock) -> Result<String> {
         let (path, text) = &self.texts[0];
         let root = path.parent().expect("absolute manifest path");
@@ -267,13 +318,33 @@ impl Project {
         project["optional-dependencies"] = Item::Table(extras);
 
         let mut groups = rewrite_all(doc.get("dependency-groups"));
+        // The group the copy has for each list of a member.
+        let mut moved = BTreeMap::new();
         for (i, (_, text)) in self.texts.iter().enumerate().skip(1) {
             let member = Document::parse(text.as_str())?;
-            let lists = requirement_lists(member.as_table()).into_iter();
-            // A group a member includes is a list of its own here already.
-            let lists = lists.flat_map(|list| list.iter().filter_map(Value::as_str));
-            let lists = lists.flat_map(|text| self.relax(text, relaxed, None));
-            groups[&format!("mise-member-{i}")] = toml_edit::value(Array::from_iter(lists));
+            let member = member.as_table();
+            let name = member
+                .get("project")
+                .and_then(|project| project.get("name"));
+            let name = name.and_then(Item::as_str).map(normalize);
+            let own = name.as_deref();
+            for (kind, list) in named_lists(member) {
+                let list = list.iter().filter_map(Value::as_str);
+                // A group a member includes is a list of its own here already.
+                let list = list.filter(|text| {
+                    let requirement = Requirement::parse(text);
+                    own.is_none() || requirement.is_none_or(|r| Some(r.name.as_str()) != own)
+                });
+                let list = list.flat_map(|text| self.relax(text, relaxed, None));
+                let group = match &kind {
+                    None => format!("mise-member-{i}"),
+                    Some((kind, name)) => format!("mise-member-{i}-{kind}-{name}"),
+                };
+                if let Some(own) = own {
+                    moved.insert((own.to_string(), kind), group.clone());
+                }
+                groups[&group] = toml_edit::value(Array::from_iter(list));
+            }
         }
 
         let mut uv = match uv_table(doc.as_table()) {
@@ -290,17 +361,40 @@ impl Project {
             uv["dev-dependencies"] = toml_edit::value(rewrite(dev));
         }
         let sources = self.sources.iter();
-        let sources = sources.filter(|(name, _)| !self.local.contains(*name));
+        let sources = sources.filter(|(name, _)| !self.left_out.contains(*name));
         let sources = sources.map(|(name, source)| (name.as_str(), source.clone()));
         uv["sources"] = Item::Table(sources.collect());
         if let Some(conflicts) = uv.get_mut("conflicts").and_then(Item::as_array_mut) {
-            // The copy has no other package.
-            let names_package = |set: &Value| {
+            // The copy has no other package, but a group for each of its lists.
+            let own_name = own_name.map(normalize);
+            for item in conflicts.iter_mut().filter_map(Value::as_array_mut) {
+                let items = item.iter_mut().filter_map(Value::as_inline_table_mut);
+                for item in items {
+                    let Some(package) = item.get("package").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let package = normalize(package);
+                    if Some(&package) == own_name.as_ref() {
+                        item.remove("package");
+                        continue;
+                    }
+                    let mut kinds = ["extra", "group"].iter();
+                    let kind = kinds.find_map(|kind| {
+                        let name = item.get(kind)?.as_str()?;
+                        Some((*kind, normalize(name)))
+                    });
+                    if let Some(group) = moved.get(&(package, kind)) {
+                        *item = InlineTable::from_iter([("group", group.as_str())]);
+                    }
+                }
+            }
+            // One that names a package as a whole stays without a match.
+            let is_known = |set: &Value| {
                 let items = set.as_array().into_iter().flatten();
                 let mut items = items.filter_map(Value::as_inline_table);
-                items.any(|item| item.contains_key("package"))
+                items.all(|item| !item.contains_key("package") && !item.is_empty())
             };
-            conflicts.retain(|set| !names_package(set));
+            conflicts.retain(is_known);
         }
         absolute_paths(&mut uv, root);
         let mut tool = Table::new();
@@ -321,8 +415,14 @@ impl Project {
         let name = requirement.name.as_str();
         // An extra can take in another extra of the project.
         let is_own = own.is_some_and(|own| normalize(own) == name);
-        if !is_own && (requirement.is_url || self.local.contains(name)) {
+        if !is_own && self.left_out.contains(name) {
             return None;
+        }
+        if requirement.is_url {
+            // A path without a scheme would lead elsewhere from the copy.
+            let root = self.texts[0].0.parent()?.to_string_lossy();
+            let is_absolute = text.contains("://");
+            return is_absolute.then(|| text.replace("${PROJECT_ROOT}", &root));
         }
         if !relaxed.contains(name) {
             return Some(text.to_string());
@@ -348,6 +448,34 @@ fn normal_source(source: &Item) -> Item {
         value.decor_mut().clear();
     }
     source
+}
+
+/// Whether `source` is another member of the project's workspace, whose own
+/// requirements the copy has.
+fn is_workspace(source: &Item) -> bool {
+    let source = source.as_table_like();
+    source.is_some_and(|source| source.contains_key("workspace"))
+}
+
+/// Has a `source` in a directory, which uv looks for from `dir`, be found from
+/// the copy.
+fn absolute_source(source: &mut Item, dir: &Path) {
+    let absolute = |source: &mut InlineTable| {
+        if let Some(path) = source.get_mut("path")
+            && let Some(relative) = path.as_str()
+        {
+            *path = dir.join(relative).to_string_lossy().into_owned().into();
+        }
+    };
+    match source.as_value_mut() {
+        Some(Value::InlineTable(source)) => absolute(source),
+        Some(Value::Array(sources)) => {
+            let sources = sources.iter_mut();
+            let sources = sources.filter_map(Value::as_inline_table_mut);
+            sources.for_each(absolute);
+        }
+        _ => {}
+    }
 }
 
 /// How far into the file the text of a string starts, if it is written there as
@@ -485,17 +613,17 @@ impl ProjectLock {
         }
         let text = std::fs::read_to_string(&self.lockfile)?;
         let before = Lock::parse(&text)?;
-        let after = self.resolve_uv(&project, &relaxed, &text, &before, env, remove)?;
-        let targets: BTreeMap<&str, Target> = relaxed
-            .iter()
-            .filter_map(|name| Some((*name, python::target(after.versions(name))?)))
-            .collect();
+        let resolved = self.resolve_uv(&project, &relaxed, &text, &before, env, remove)?;
+        let after = Lock::parse(&resolved)?;
         let root = project.texts[0].0.parent().expect("absolute manifest path");
         for (path, text) in &project.texts {
             let mut edits = vec![];
             for found in project.found.iter().filter(|found| found.path == *path) {
                 let specifier = &text[found.specifier.clone()];
-                let Some(target) = targets.get(found.name.as_str()) else {
+                if !relaxed.contains(found.name.as_str()) {
+                    continue;
+                }
+                let Some(target) = &found.target(&after.versions(&found.name)) else {
                     continue;
                 };
                 if python::accepts(specifier, target) {
@@ -513,7 +641,7 @@ impl ProjectLock {
                     );
                     continue;
                 }
-                let locked = python::target(before.versions(&found.name));
+                let locked = found.target(&before.versions(&found.name));
                 plan.changes.push(bump::Change {
                     path: path.strip_prefix(root)?.into(),
                     name: found.name.clone(),
@@ -524,6 +652,9 @@ impl ProjectLock {
                 edits.extend(raised.into_iter().map(|(c, v)| (c.span.clone(), v)));
             }
             plan.edit(path, text, edits);
+        }
+        if !plan.changes.is_empty() {
+            self.limits.check(&self.lockfile, &text, &resolved)?;
         }
         Ok(plan)
     }
@@ -538,7 +669,7 @@ impl ProjectLock {
         lock: &Lock,
         env: &BTreeMap<String, String>,
         remove: &BTreeSet<String>,
-    ) -> Result<Lock> {
+    ) -> Result<String> {
         let root = project.texts[0].0.parent().expect("absolute manifest path");
         // The manifest can have the credentials of an index.
         let temp = super::private_tempdir()?;
@@ -583,7 +714,7 @@ impl ProjectLock {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        Lock::parse(&std::fs::read_to_string(dir.join("uv.lock"))?)
+        Ok(std::fs::read_to_string(dir.join("uv.lock"))?)
     }
 }
 
@@ -691,7 +822,7 @@ sibling = { path = "../sibling" }
     }
 
     #[test]
-    fn the_copy_keeps_the_indexes_and_leaves_out_local_packages() {
+    fn the_copy_leads_to_the_same_packages() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
         let project = Project::read(&project(&root, MANIFEST)).unwrap();
@@ -711,6 +842,8 @@ sibling = { path = "../sibling" }
                 "Django[argon2]>=4.2",
                 "packaging==23.0",
                 "internal==1.0",
+                "sibling>=1",
+                "direct @ https://example.com/direct.whl",
                 "numpy<2 ; python_version < '3.12'",
                 "numpy>=2 ; python_version >= '3.12'",
                 "odd===1",
@@ -729,8 +862,54 @@ sibling = { path = "../sibling" }
         );
         assert_eq!(uv["index"][0]["name"].as_str(), Some("corp"));
         let sources = uv["sources"].as_table().unwrap();
-        assert_eq!(sources.keys().collect_vec(), ["internal"]);
+        assert_eq!(sources.keys().collect_vec(), ["internal", "sibling"]);
+        assert_eq!(
+            sources["sibling"]["path"].as_str(),
+            Some(&*root.join("../sibling").to_string_lossy())
+        );
         assert!(!copy.contains_key("build-system"));
+    }
+
+    #[test]
+    fn extras_of_a_member_can_still_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("api");
+        std::fs::create_dir_all(&member).unwrap();
+        let text = "[project]\nname = 'Api'\n[project.optional-dependencies]\n\
+             cpu = ['torch==2.4']\ngpu = ['torch==2.5']\nall = ['api[cpu]', 'rich']\n";
+        std::fs::write(member.join("pyproject.toml"), text).unwrap();
+        let manifest = "[project]\nname = 'demo'\n[project.optional-dependencies]\nx = []\n\
+             [tool.uv]\nconflicts = [[{ package = 'api', extra = 'cpu' }, { package = 'api', extra = 'gpu' }], \
+             [{ package = 'demo', extra = 'x' }, { package = 'api', extra = 'all' }], \
+             [{ package = 'gone' }, { extra = 'x' }]]\n\
+             [tool.uv.workspace]\nmembers = ['api']\n";
+        let project = Project::read(&project(dir.path(), manifest)).unwrap();
+        let copy = project.relaxed(&BTreeSet::new(), &Lock::parse("").unwrap());
+        let copy: toml::Table = copy.unwrap().parse().unwrap();
+        let groups = copy["dependency-groups"].as_table().unwrap();
+        assert_eq!(
+            groups["mise-member-1-extra-all"].as_array().unwrap(),
+            &vec!["rich".into()]
+        );
+        let expected: toml::Table = "conflicts = [\n\
+             [{ group = 'mise-member-1-extra-cpu' }, { group = 'mise-member-1-extra-gpu' }],\n\
+             [{ extra = 'x' }, { group = 'mise-member-1-extra-all' }]]"
+            .parse()
+            .unwrap();
+        assert_eq!(copy["tool"]["uv"]["conflicts"], expected["conflicts"]);
+    }
+
+    #[test]
+    fn a_requirement_never_goes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = "[project]\nname = 'demo'\n\
+             dependencies = [\"django>=5,<6 ; python_version >= '3.12'\"]\n";
+        let project = Project::read(&project(dir.path(), manifest)).unwrap();
+        let target = |versions: &[&str]| project.found[0].target(versions);
+        // Another package has the older one for an older Python.
+        assert_eq!(target(&["4.2.9", "6.1"]), Target::new("6.1"));
+        assert_eq!(target(&["5.2", "6.1"]), Target::new("5.2"));
+        assert_eq!(target(&["4.2.9"]), None);
     }
 
     #[test]

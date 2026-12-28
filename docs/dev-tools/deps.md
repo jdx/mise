@@ -568,7 +568,7 @@ the first one that is not zero.
 - In `pyproject.toml`, `--bump` covers `project.dependencies`,
   `optional-dependencies`, `dependency-groups` and `tool.uv.dev-dependencies`,
   in workspace members too. It takes the newest release that supports every Python version
-  in `requires-python`. It leaves out packages from Git, a URL or a path, `===`,
+  in `requires-python`. It never raises packages from Git, a URL or a path, `===`,
   requirements that name a prerelease or local version, and a package with
   several requirements for different environments.
 - In a `Gemfile`, it covers `gem` lines that give the name and requirement as

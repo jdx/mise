@@ -162,6 +162,7 @@ impl ProjectLock {
         }
         let before = std::fs::read_to_string(&self.lockfile)?;
         let (after, calls) = self.resolve_gems(&path, &gems, &before, env, remove)?;
+        let texts = (before.clone(), after.clone());
         if selected.is_empty() {
             for call in &calls {
                 if self.limits.excludes(&call.name) {
@@ -227,6 +228,9 @@ impl ProjectLock {
             let spans = gem.clauses.iter().map(|clause| clause.span.clone());
             edits.extend(spans.zip(raised));
         }
+        if !plan.changes.is_empty() {
+            self.limits.check(&self.lockfile, &texts.0, &texts.1)?;
+        }
         plan.edit(&path, &text, edits);
         Ok(plan)
     }
@@ -277,6 +281,8 @@ impl ProjectLock {
         cmd.args = vec![
             "lock".into(),
             format!("--lockfile={}", lock.display()),
+            // As the update that follows does.
+            "--conservative".into(),
             "--update".into(),
         ];
         cmd.args
