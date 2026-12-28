@@ -142,7 +142,7 @@ impl HookEnv {
             watch_files: env_watch_files,
         } = ts.env_with_path_and_split(&config).await?;
         caller_env_keys.extend(config.env_results().await?.caller_env_keys.iter().cloned());
-        caller_env_keys.retain(|key| !env_remove.contains(key));
+        drop_unset_names(&mut caller_env_keys, &env_remove);
         let daemon_commands = match crate::daemons::hook_env::emit(
             &config,
             &ts,
@@ -714,6 +714,16 @@ impl HookEnv {
     }
 }
 
+/// Take the variables `[env]` unsets out of those it leaves to the caller, in any spelling the
+/// platform treats as the same name.
+fn drop_unset_names(caller_env_keys: &mut BTreeSet<String>, env_remove: &BTreeSet<String>) {
+    caller_env_keys.retain(|key| {
+        !env_remove
+            .iter()
+            .any(|removed| mise_util::env::env_key_eq(removed, key))
+    });
+}
+
 /// `old_patches` revert every variable the last run set, including one the user has since
 /// changed, while the new environment is computed from the changed value (`pristine`). A
 /// variable the config still declares then needs no patch of its own when it takes that value
@@ -779,4 +789,25 @@ fn in_original_path(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let orig: HashSet<PathBuf> = split_paths(orig.as_ref()).collect();
     paths.retain(|path| orig.contains(path));
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A leftover spelling would let the hook put back a value that `[env]` unset.
+    #[test]
+    fn unset_names_are_dropped_in_any_spelling_on_windows() {
+        let names = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        let mut caller = names(&["Foovar", "FOOVAR", "OTHER"]);
+        drop_unset_names(&mut caller, &names(&["FOOVAR"]));
+        let expected: &[&str] = if cfg!(windows) {
+            &["OTHER"]
+        } else {
+            &["Foovar", "OTHER"]
+        };
+        assert_eq!(caller, names(expected));
+    }
 }
