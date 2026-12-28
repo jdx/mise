@@ -32,6 +32,8 @@ INDEX = {
 args = [a for a in sys.argv[1:] if not re.match(r"--no-(interaction|ansi|plugins|scripts)$", a)]
 with open(os.environ["CALLS"], "a") as log:
     log.write(" ".join(sys.argv[1:]) + "\n")
+with open(os.environ["CALLS"] + ".token", "a") as log:
+    log.write(os.environ.get("GITHUB_TOKEN", "") + "\n")
 if args == ["--version"]:
     print("Composer version " + os.environ.get("FAKE_VERSION", "2.11.4") + " 2026-12-09 16:36:26")
     sys.exit()
@@ -292,9 +294,18 @@ assert "cat composer.lock" "$(cat before.lock)"
 # mise's own group splits off the breaking updates, waits a week for releases, and
 # leaves a lock alone that Git ignores.
 reset
-rm -f -- *.bak before.* calls
+rm -f -- *.bak before.* calls calls.token
 git init -q
 git add .
+# Composer sees the token of the caller, but not when mise opens a pull request.
+export GITHUB_TOKEN=shown
+$upgrade --dry-run
+assert_contains "cat $CALLS.token" "shown"
+rm "$CALLS.token"
+mise upgrade --pr --dry-run --group composer
+assert_not_contains "cat $CALLS.token" "shown"
+unset GITHUB_TOKEN
+rm -f calls calls.token
 assert "mise upgrade --pr --dry-run --json --group composer | jq -r '.[] | (.branch | sub(\"-[0-9a-f]{8}\$\"; \"\")) + \" \" + (.packages | map(.name + \" \" + .to) | join(\", \"))'" "mise/upgrade-composer acme/util 2.0.0
 mise/upgrade-composer--composer/acme-log acme/log ^2.0, acme/util 2.0.0
 mise/upgrade-composer--composer/acme-test acme/test ^0.2.0"
