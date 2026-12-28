@@ -511,7 +511,13 @@ impl ProjectLock {
 
     /// What the update selects that the project does not allow.
     fn refused(&self, go: &Go, before_mod: &GoMod, before: &[Module]) -> Result<Vec<Refused>> {
-        let had: BTreeSet<_> = before.iter().map(Module::id).collect();
+        // One that only took part in choosing versions was not in use yet.
+        let used = before_mod.required();
+        let had: BTreeSet<_> = before
+            .iter()
+            .filter(|module| !before_mod.is_complete() || used.contains(module.path.as_str()))
+            .map(Module::id)
+            .collect();
         let names: BTreeSet<_> = before.iter().map(|module| module.path.as_str()).collect();
         let after_mod = go.read_mod()?;
         let required = after_mod.required();

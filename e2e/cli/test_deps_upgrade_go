@@ -145,6 +145,20 @@ assert_empty "diff go.mod.before go.mod"
 assert_empty "diff go.sum.before go.sum"
 cd ..
 
+# A module that others only name to choose versions is not in go.mod. An update
+# that starts to use its package adds it, and then it has to be old enough.
+release example.com/named v1.0.0 $new
+NO_IMPORTS=1 release example.com/starts v1.0.0 $old 'require example.com/named v1.0.0'
+release example.com/starts v1.1.0 $mid 'require example.com/named v1.0.0'
+mkdir starts && cd starts || exit 1
+printf 'package app\n\nimport _ "example.com/starts"\n' >app.go
+go_mod example.com/starts v1.0.0 >go.mod
+mise x -- go mod tidy
+assert_not_contains "cat go.mod" "example.com/named"
+assert_contains "$upgrade 2>&1" "holding back example.com/starts: example.com/named v1.0.0 is from $new"
+assert_contains "cat go.mod" "example.com/starts v1.0.0"
+cd ..
+
 # Before Go 1.17, go.mod does not name the modules that only others require.
 GO_LINE=1.16 release example.com/under v1.0.0 $old
 GO_LINE=1.16 release example.com/under v1.1.0 $mid
