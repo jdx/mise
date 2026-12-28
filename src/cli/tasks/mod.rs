@@ -88,6 +88,20 @@ impl Commands {
 }
 
 impl Tasks {
+    /// The environment variables given on the command line.
+    pub(crate) fn stored_values(&self) -> Vec<(&str, &str)> {
+        let fields = match &self.command {
+            Some(Commands::Add(cmd)) => &cmd.fields,
+            Some(Commands::Set(cmd)) => &cmd.fields,
+            _ => return vec![],
+        };
+        fields
+            .env_var
+            .iter()
+            .filter_map(|var| super::stored_value(var, None))
+            .collect()
+    }
+
     pub(crate) async fn run(self) -> Result<()> {
         let Self { command, task, ls } = self;
         let cmd = match command {

@@ -111,3 +111,13 @@ assert_fail_contains "$upgrade --daily-group 'cargo-{a,b}'" "name each group ins
 assert_fail_contains "$upgrade --daily-group ','" "names no group"
 assert_fail_contains "$upgrade --task test" "drop --deps and --task"
 assert_fail_contains "$upgrade --deps" "drop --deps and --task"
+
+# A dependency dashboard is an issue, which the token that publishes writes.
+assert_not_contains "$upgrade" "issues:"
+sed 's/^branch_prefix = .*/&\ndashboard = true/' mise.toml >mise.toml.new
+mv mise.toml.new mise.toml
+assert_contains "$upgrade" "      issues: write
+      pull-requests: write"
+assert_contains "$upgrade 2>&1 >/dev/null" "issues=write"
+assert_not_contains "$upgrade --token-secret UPGRADE_TOKEN" "issues:"
+assert_contains "$upgrade --token-secret UPGRADE_TOKEN 2>&1 >/dev/null" "Contents, Issues, Pull requests and Workflows"

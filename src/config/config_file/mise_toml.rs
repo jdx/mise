@@ -514,6 +514,7 @@ impl ConfigFile for MiseToml {
                     Alias {
                         backend: v.backend.clone(),
                         versions,
+                        metadata: v.metadata.clone(),
                     },
                 ))
             })

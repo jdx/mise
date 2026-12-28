@@ -9,6 +9,7 @@ use eyre::{Result, bail, eyre};
 #[cfg(windows)]
 use indoc::formatdoc;
 use itertools::Itertools;
+use mise_util::shells::shell_from_extension;
 use std::iter::once;
 use std::path::Path;
 
@@ -223,35 +224,6 @@ fn check_cmd_pipe_args(task: &Task, script: &str, args: &[String]) -> Result<()>
         );
     }
     Ok(())
-}
-
-/// Determine the shell from a file's extension.
-/// e.g. `.ps1` → `["pwsh", "-File"]`
-///
-/// This covers exactly the extensions [`crate::file::can_execute_directly`] rejects as
-/// interpreter-only, so every file the spawn predicate turns down has an explicit
-/// interpreter here rather than falling through to `windows_default_file_shell_args`.
-///
-/// `.vbs` names `cscript`, the *console* script host, instead of letting `cmd /c` resolve
-/// the file association: the registered handler is whichever host the machine has, and
-/// `wscript` — the Windows-based host — writes its output to message boxes rather than the
-/// pipes mise reads. Naming the console host keeps task output capturable, the same reason
-/// `.ps1` names `pwsh -File`. `//nologo` keeps the banner out of the task's output.
-///
-/// That arm is `cfg(windows)`-only because `cscript` does not exist elsewhere, and this
-/// function is not gated — selecting it on unix would replace the configured default file
-/// shell with a program that cannot be found. `.ps1` needs no gate: `pwsh` is
-/// cross-platform, which is why that arm predates this and was never gated.
-///
-/// Matched case-insensitively because `can_execute_directly` is, so `TASK.PS1` cannot be
-/// rejected there and then miss its interpreter here.
-fn shell_from_extension(path: &Path) -> Option<Vec<String>> {
-    match path.extension()?.to_str()?.to_lowercase().as_str() {
-        "ps1" => Some(vec!["pwsh".to_string(), "-File".to_string()]),
-        #[cfg(windows)]
-        "vbs" => Some(vec!["cscript".to_string(), "//nologo".to_string()]),
-        _ => None,
-    }
 }
 
 /// The shell an inline script runs under when its task sets no `shell`: `mise run --shell`,

@@ -167,6 +167,7 @@ within_isolated_env() {
         RUSTUP_HOME="$RUSTUP_HOME" \
         RUST_BACKTRACE="${RUST_BACKTRACE:-1}" \
         SHELL="$(type -p bash)" \
+        TEST_ALL="${TEST_ALL:-}" \
         TEST_DIR="$(dirname "$TEST_SCRIPT")" \
         TEST_NAME="$TEST" \
         TEST_ROOT="$SCRIPT_DIR" \

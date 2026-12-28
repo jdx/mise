@@ -238,10 +238,7 @@ pub(super) async fn run(
     for change in &plan.changes {
         let path = change.path.display();
         if change.deferred {
-            info!(
-                "{path}: keeping {} pending an eligible release",
-                change.from
-            );
+            info!("{path}: keeping {}: no eligible release found", change.from);
             continue;
         }
         let Change { name, from, to, .. } = change;

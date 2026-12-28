@@ -477,6 +477,8 @@ Run `mise deps upgrade go` at the module root to update dependencies of
 packages and tests. Go can change **both** `go.mod` and `go.sum`, including
 the Go version and toolchain directives. Both files must already exist.
 Mise runs with `GOWORK=off` and clears `GOFLAGS` to keep updates in one module.
+If `go mod tidy` had nothing to change before the update, mise runs it again
+afterwards, so a CI check for tidy files keeps passing.
 For upgrades in pull requests, local `replace` directives must use relative paths
 to modules whose `go.mod` files are committed in the same repository.
 
@@ -597,9 +599,9 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 
 The commit holds only the files that update owns: the lockfile, the files a
 custom provider declares, the manifests `--bump` raises, or the workflows,
-Dockerfiles and `actions.lock` the CI providers edit. A change to any other
-tracked file stops the pull request, and a new file the update does not own is
-left out. Because `git status` cannot show changes to a file the index marks
+Dockerfiles, Compose files and `actions.lock` the CI providers edit. A change to
+any other tracked file stops the pull request, and a new file the update does not
+own is left out. Because `git status` cannot show changes to a file the index marks
 `assume-unchanged` or `skip-worktree`, the command refuses to run while any
 file carries those flags. The tools mise runs for the update do not see GitHub
 token variables, so the token that publishes the pull request stays with mise,
@@ -623,9 +625,20 @@ tools and multiple providers, configure
 
 Run `mise deps upgrade docker` to pin or refresh digests for public Docker
 Hub and GitHub Container Registry images. This explicit provider looks for
-literal `FROM` images and `# syntax=` directives in Dockerfiles, together
-with job containers and services in GitHub workflows. It skips build stages,
-variables and other registries.
+literal images in:
+
+- Dockerfiles: `FROM` and `# syntax=` lines, except build stages
+- Compose files (`compose.yaml`, `compose.*.yaml`, `docker-compose*.yaml`, and
+  the same names with `.yml`): the `image` of each service that Compose pulls.
+  It skips a service with `build` or `pull_policy: never`, also when it gets them
+  from an alias, a merge key or `extends`, and other services in the same file
+  that run its image. A service that extends one in another file is skipped too.
+  mise reads the Compose files of a directory together, so a service that
+  `compose.override.yaml` builds is also skipped in `compose.yaml`. To update
+  it there, leave the file that builds it out with `--exclude-path`
+- GitHub workflows: job containers and services
+
+It skips values with variables and images from other registries.
 
 ```sh
 mise deps upgrade docker --dry-run --json
@@ -643,7 +656,9 @@ With a release cutoff, mise checks the Docker Hub tag push time or the
 GitHub package version creation time. Reading GitHub package versions
 can require a token with package read access. If mise cannot verify the
 date, the preview marks the update as `deferred` and keeps the current
-reference. Use `--age-exclude` to exempt a specific image.
+reference. Use `--age-exclude` to exempt a specific image. An image the
+registry does not have, or does not show without a login, is also kept and
+marked as `deferred`, with a warning, while the others are updated.
 
 ### GitHub Actions
 
