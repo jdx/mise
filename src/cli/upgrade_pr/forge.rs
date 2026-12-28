@@ -72,6 +72,9 @@ fn service(address: &Address) -> Result<Service> {
     if host == "codeberg.org" {
         return Ok(Service::Forgejo);
     }
+    let server = url::Url::parse(&address.server)?;
+    // An ssh remote does not say the port of the web server.
+    let any_port = !address.web;
     let settings = Settings::get();
     let chosen = settings.upgrade.pr_forge.as_deref();
     if chosen.is_none() {
@@ -89,8 +92,8 @@ fn service(address: &Address) -> Result<Service> {
         Some(other) => {
             bail!("upgrade.pr_forge is `{other}`, not `github`, `gitlab` or `forgejo`")
         }
-        None if crate::gitlab::is_known_host(host) => Ok(Service::GitLab),
-        None if crate::forgejo::is_known_host(host) => Ok(Service::Forgejo),
+        None if crate::gitlab::is_known_server(&server, any_port) => Ok(Service::GitLab),
+        None if crate::forgejo::is_known_server(&server, any_port) => Ok(Service::Forgejo),
         None => Ok(Service::GitHub),
     }
 }

@@ -498,7 +498,7 @@ pub fn resolve_token_to_write(server: &url::Url) -> Option<(String, TokenSource)
         return None;
     }
     let key = tokens::server_key(server)?;
-    resolve_token_from(host, &key, Some(server), env_tokens_are_for(server))
+    resolve_token_from(host, &[key], Some(server), env_tokens_are_for(server))
 }
 
 /// Whether anyone on the way to `server` could read a token: it has plain http,
@@ -544,27 +544,35 @@ fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-/// Whether `host` is known to be a GitLab server: the environment names it, or
-/// mise or the glab CLI has a token for it.
-pub fn is_known_host(host: &str) -> bool {
-    env_server().is_some_and(|server| server.host_str() == Some(host))
-        || MISE_GITLAB_TOKENS
-            .keys()
-            .any(|name| tokens::is_on_host(name, host))
-        || (Settings::get().gitlab.glab_cli_tokens
-            && GLAB_HOSTS.keys().any(|name| tokens::is_on_host(name, host)))
+/// Whether `server` is known to be a GitLab server: the environment names it, or
+/// mise or the glab CLI has a token for it. With `any_port`, another port of its
+/// host is enough.
+pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
+    let is_it = |name: &String| tokens::names_server(name, server, any_port);
+    env_server().is_some_and(|named| tokens::is_same_server(&named, server, any_port))
+        || MISE_GITLAB_TOKENS.keys().any(is_it)
+        || (Settings::get().gitlab.glab_cli_tokens && GLAB_HOSTS.keys().any(is_it))
 }
 
 /// [`resolve_token`] for a request to `url`, when the caller has one.
 fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, TokenSource)> {
-    resolve_token_from(host, host, url, true)
+    // The name with the port is the closer one.
+    let mut names = vec![host.to_string()];
+    if let Some(key) = url.and_then(tokens::server_key)
+        && url.and_then(|url| url.host_str()) == Some(host)
+        && key != host
+    {
+        names.insert(0, key);
+    }
+    resolve_token_from(host, &names, url, true)
 }
 
 /// [`resolve_token_inner`], reading the token environment variables only with
-/// `from_env`, and the other places for the server they name `key`.
+/// `from_env`. Files are searched for each of `names` in turn, and a credential
+/// command is asked for the last.
 fn resolve_token_from(
     host: &str,
-    key: &str,
+    names: &[String],
     url: Option<&url::Url>,
     from_env: bool,
 ) -> Option<(String, TokenSource)> {
@@ -577,7 +585,8 @@ fn resolve_token_from(
         return None;
     }
     if crate::testing::in_tests()
-        && let Some(token) = test_support::lookup_tokens_file_override(host)
+        && let Some(token) =
+            (names.iter()).find_map(|name| test_support::lookup_tokens_file_override(name))
     {
         return Some((token, TokenSource::TokensFile));
     }
@@ -603,19 +612,21 @@ fn resolve_token_from(
     // 3. credential_command
     let credential_command = &settings.gitlab.credential_command;
     if !credential_command.is_empty()
-        && let Some(token) = tokens::get_credential_command_token("gitlab", credential_command, key)
+        && let Some(name) = names.last()
+        && let Some(token) =
+            tokens::get_credential_command_token("gitlab", credential_command, name)
     {
         return Some((token, TokenSource::CredentialCommand));
     }
 
     // 4. gitlab_tokens.toml
-    if let Some(token) = MISE_GITLAB_TOKENS.get(key) {
+    if let Some(token) = names.iter().find_map(|name| MISE_GITLAB_TOKENS.get(name)) {
         return Some((token.clone(), TokenSource::TokensFile));
     }
 
     // 5. glab CLI config.yml
     if settings.gitlab.glab_cli_tokens
-        && let Some(token) = GLAB_HOSTS.get(key)
+        && let Some(token) = names.iter().find_map(|name| GLAB_HOSTS.get(name))
     {
         return Some((token.clone(), TokenSource::GlabCli));
     }
@@ -1037,6 +1048,19 @@ hosts:
         let release: GitlabRelease = serde_json::from_value(release_json("v1.0.0")).unwrap();
         assert_eq!(release.created_at, None);
         assert_eq!(release.published_at(), None);
+    }
+
+    #[test]
+    fn get_headers_takes_a_token_stored_for_the_port() {
+        let api_url = "https://git.example.com:8443/api";
+        let sent = |stored| {
+            let _token = TokensFileOverrideGuard::set(stored);
+            let headers = get_headers(api_url, api_url).unwrap();
+            headers.contains_key(reqwest::header::AUTHORIZATION)
+        };
+        assert!(sent("git.example.com:8443"));
+        assert!(sent("git.example.com"));
+        assert!(!sent("git.example.com:9443"));
     }
 
     #[test]
