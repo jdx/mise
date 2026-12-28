@@ -189,8 +189,16 @@ assert_not_contains "cat $REQUESTS" "/org/"
 rm nuget.config
 mkdir -p "$PWD/../machine/NuGet/Config"
 echo "<configuration><packageSources><add key='Corp' value='http://127.0.0.1:$HTTP_PORT/corp/v3/index.json' /></packageSources></configuration>" >../machine/NuGet/Config/corp.Config
-assert_contains "NUGET_COMMON_APPLICATION_DATA='$PWD/../machine' $upgrade --dry-run 2>&1" "keeping Corp.Gone: cannot ask the NuGet source Corp"
-assert_not_contains "cat $REQUESTS" "/org/"
+# Only Linux can have it elsewhere.
+if [[ $(uname) == Linux ]]; then
+  assert_contains "NUGET_COMMON_APPLICATION_DATA='$PWD/../machine' $upgrade --dry-run 2>&1" "keeping Corp.Gone: cannot ask the NuGet source Corp"
+  assert_not_contains "cat $REQUESTS" "/org/"
+  # dotnet gets the environment of the project, which can say so too.
+  printf '[env]\nNUGET_COMMON_APPLICATION_DATA = "%s"\n' "$PWD/../machine" >mise.toml
+  assert_contains "$upgrade --dry-run 2>&1" "keeping Corp.Gone: cannot ask the NuGet source Corp"
+  assert_not_contains "cat $REQUESTS" "/org/"
+  rm mise.toml
+fi
 mv nuget.config.old nuget.config
 # Sources that MSBuild sets are not guessed at.
 echo '<Project><PropertyGroup><RestoreSources>x</RestoreSources></PropertyGroup></Project>' >Directory.Build.props
