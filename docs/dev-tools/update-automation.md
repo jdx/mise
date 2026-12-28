@@ -223,6 +223,7 @@ groups or use the built-in ones:
   `minimum_release_age`. A provider that refreshes its lockfile as a whole does
   not say which releases it held back, so only tools, actions, images, `bump`
   updates and custom providers with a `plan` command are listed. Releases for `uv`
+  and `poetry`
   are not listed, because looking at one that is too young could run its build code.
 - **Closed** lists [pull requests someone closed](/dev-tools/upgrade-prs.html#closed-pull-requests)
   whose updates are still the newest ones.
