@@ -1052,6 +1052,28 @@ mod tests {
         );
         assert_eq!(runs.len(), 2);
         assert_eq!(read(&lock), after);
+
+        // Or it fails only once told to leave `a` alone. What comes along without that
+        // comes in any case, so the fix for b is taken with it.
+        let lock = self::lock(dir.path(), &[("b", "1.0.1")]);
+        let before = uv_lock(&[("a", "1.0.1", "2026-01-11"), ("b", "1.0.0", "2025-01-01")]);
+        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let update = |a, b| format!("{}{UNDATED}", uv_lock(&[a, b]));
+        let (old_a, old_b) = (("a", "1.0.0", "2025-01-01"), ("b", "1.0.0", "2025-01-01"));
+        let (other_a, new_b) = (("a", "1.0.2", "2026-01-11"), ("b", "1.0.1", "2026-01-12"));
+        let fixes = fixes(&[("b", "1.0.1", "2026-01-12")]);
+        run(&lock, &before, held, fixes, |args| {
+            let b = match args.contains("-package=b=2026") {
+                true => new_b,
+                false => old_b,
+            };
+            match args {
+                args if args.contains("--upgrade-package=") => bail!("no solution"),
+                args if args.contains("-package=a=") => Ok(update(other_a, b)),
+                _ => Ok(update(old_a, b)),
+            }
+        });
+        assert_eq!(read(&lock), update(old_a, new_b));
     }
 
     #[test]
