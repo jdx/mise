@@ -189,17 +189,17 @@ async fn ask(
 
 /// Whether the folder at `path` has `package`, in either of the layouts NuGet
 /// reads.
-fn has(path: &Path, package: &str) -> bool {
+fn has(path: &Path, package: &str) -> std::io::Result<bool> {
     let id = package.to_ascii_lowercase();
-    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
-    entries.into_iter().any(|entry| {
+    let entries = std::fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+    Ok(entries.into_iter().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let file = name.strip_suffix(".nupkg");
         name == id
             || file
                 .and_then(|file| file.strip_prefix(&id)?.strip_prefix('.'))
                 .is_some_and(|version| Version::parse(version).is_some())
-    })
+    }))
 }
 
 /// The versions of `package`, or None to leave it as it is. A public source is
@@ -219,14 +219,26 @@ async fn find(settings: &Settings, package: &str, from: &Version) -> Result<Opti
         for source in sources {
             let feed = match &source.place {
                 Place::Feed(feed) => feed,
-                Place::Folder(path) if has(path, package) => {
+                Place::Folder(folder) => {
+                    let path = folder.display();
+                    match has(folder, package) {
+                        Ok(false) => continue,
+                        Ok(true) => warn_once!(
+                            "keeping {package}: it comes from the folder {path}, which mise does not update from"
+                        ),
+                        Err(err) => warn_once!(
+                            "keeping {package}: cannot read the NuGet source {path}: {err}"
+                        ),
+                    }
+                    return Ok(None);
+                }
+                Place::Unknown => {
                     warn_once!(
-                        "keeping {package}: it comes from the folder {}, which mise does not update from",
-                        path.display()
+                        "keeping {package}: the address of the NuGet source {} has a variable that is not set",
+                        source.name
                     );
                     return Ok(None);
                 }
-                Place::Folder(_) => continue,
             };
             match ask(source, feed, package, from).await {
                 Ok(Some(releases)) => found.get_or_insert_default().extend(releases),
@@ -281,10 +293,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Corp.Auth.1.2.0.nupkg"), "").unwrap();
         std::fs::create_dir(dir.path().join("corp.log")).unwrap();
-        assert!(has(dir.path(), "corp.auth"));
-        assert!(has(dir.path(), "Corp.Log"));
-        assert!(!has(dir.path(), "Corp"));
-        assert!(!has(&dir.path().join("none"), "Corp"));
+        assert!(has(dir.path(), "corp.auth").unwrap());
+        assert!(has(dir.path(), "Corp.Log").unwrap());
+        assert!(!has(dir.path(), "Corp").unwrap());
+        assert!(has(&dir.path().join("none"), "Corp").is_err());
     }
 
     #[test]

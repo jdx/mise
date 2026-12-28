@@ -24,6 +24,8 @@ const NAMES: [&str; 3] = ["nuget.config", "NuGet.config", "NuGet.Config"];
 pub(super) enum Place {
     Feed(Url),
     Folder(PathBuf),
+    /// A variable that is not set has it.
+    Unknown,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -58,7 +60,7 @@ impl Source {
             Place::Feed(url) => url
                 .host_str()
                 .is_some_and(|host| host == "nuget.org" || host.ends_with(".nuget.org")),
-            Place::Folder(_) => false,
+            Place::Folder(_) | Place::Unknown => false,
         }
     }
 
@@ -161,13 +163,16 @@ impl Merged {
                 self.sources.clear();
                 continue;
             }
-            let (Some(name), Some(value)) = (attribute(node, "key"), attribute(node, "value"))
-            else {
+            let Some(name) = attribute(node, "key") else {
                 continue;
             };
-            let place = match Url::parse(&value) {
-                Ok(url) if matches!(url.scheme(), "http" | "https") => Place::Feed(url),
-                _ => {
+            // One with a variable that is not set is still a source.
+            let value = attribute(node, "value");
+            let place = match value.as_deref().map(Url::parse) {
+                None => Place::Unknown,
+                Some(Ok(url)) if matches!(url.scheme(), "http" | "https") => Place::Feed(url),
+                Some(_) => {
+                    let value = value.unwrap_or_default();
                     let value = value.strip_prefix("file://").unwrap_or(&value);
                     let dir = path.parent().unwrap_or(Path::new(""));
                     Place::Folder(dir.join(value.replace('\\', "/")))

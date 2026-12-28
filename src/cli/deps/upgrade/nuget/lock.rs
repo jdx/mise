@@ -7,6 +7,7 @@ use eyre::{Result, WrapErr, bail, ensure};
 use itertools::Itertools;
 use serde::Deserialize;
 
+use super::super::DepsUpgrade;
 use super::super::ci::walk;
 use super::super::tools::{self, Tools};
 use super::config;
@@ -110,12 +111,23 @@ pub(super) fn refresh(
     tools: &Tools,
     edits: &BTreeMap<PathBuf, String>,
     packages: &BTreeSet<String>,
+    opts: &DepsUpgrade,
 ) -> Result<BTreeMap<PathBuf, (String, String)>> {
     let mut stale = vec![];
     for path in &project.locks {
         let text = std::fs::read_to_string(root.join(path))?;
         let lock = Lock::parse(&text).wrap_err_with(|| format!("reading {}", path.display()))?;
-        if lock.has(packages) {
+        // A project that is left out has a part in this only through what it shares.
+        let shares = |edited: &PathBuf| {
+            let (dir, name) = (edited.parent(), edited.file_stem());
+            dir.is_some_and(|dir| path.starts_with(dir))
+                || name.is_some_and(|name| {
+                    lock.has(&BTreeSet::from([name
+                        .to_string_lossy()
+                        .to_ascii_lowercase()]))
+                })
+        };
+        if lock.has(packages) && (!super::is_excluded(path, opts) || edits.keys().any(shares)) {
             stale.push(path);
         }
     }

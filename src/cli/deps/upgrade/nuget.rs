@@ -148,8 +148,19 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 locks.clear();
                 break;
             }
-            locks = lock::refresh(root, &project, &tools, &edits, &packages)?;
-            let late = late(&project, &sources, &rules, &packages, &locks).await?;
+            locks = lock::refresh(root, &project, &tools, &edits, &packages, opts)?;
+            let moves = pins.iter().zip(&choices);
+            let checked = moves.flat_map(|(pin, choice)| {
+                let Choice::Move(release) = choice else {
+                    return vec![];
+                };
+                let version = Version::parse(&release.version);
+                let packages = pin.packages.iter();
+                let packages = packages.map(|p| (p.to_ascii_lowercase(), version.clone()));
+                packages.collect::<Vec<_>>()
+            });
+            let checked: Vec<_> = checked.collect();
+            let late = late(&project, &sources, &rules, &packages, &checked, &locks).await?;
             if late.is_empty() {
                 break;
             }
@@ -193,13 +204,16 @@ async fn late(
     sources: &Sources,
     rules: &Rules,
     packages: &BTreeSet<String>,
+    checked: &[(String, Option<Version>)],
     locks: &BTreeMap<PathBuf, (String, String)>,
 ) -> Result<BTreeSet<String>> {
     let mut late = BTreeSet::new();
     for moved in lock::moved(locks)? {
         let package = &moved.package;
-        // The version of one that moved by itself is checked already.
-        if packages.contains(&package.to_ascii_lowercase()) {
+        // What a version moved to is checked already. A range elsewhere can give
+        // the same package another one.
+        let version = Version::parse(&moved.version);
+        if checked.contains(&(package.to_ascii_lowercase(), version.clone())) {
             continue;
         }
         let causes: BTreeSet<_> = moved.needed_by.intersection(packages).cloned().collect();
@@ -219,7 +233,6 @@ async fn late(
             Some(settings) => feed::releases(settings, package, &moved.version).await?,
             None => None,
         };
-        let version = Version::parse(&moved.version);
         let mut releases = releases.unwrap_or_default().into_iter();
         let release = releases.find(|release| Version::parse(&release.version) == version);
         if rules.is_ripe(package, release.and_then(|release| release.published)) {
