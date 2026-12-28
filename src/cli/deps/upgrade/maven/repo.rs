@@ -247,7 +247,7 @@ impl Package {
         Self::new(group, artifact)
     }
 
-    pub(super) fn dir(&self) -> String {
+    pub(in super::super) fn dir(&self) -> String {
         format!("{}/{}", self.group.replace('.', "/"), self.artifact)
     }
 }

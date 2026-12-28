@@ -61,6 +61,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions   |
 | `mise/upgrade-nuget`          | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions |
 | `mise/upgrade-maven`          | [Maven packages](/dev-tools/deps.html#maven), including new major versions                                           |
+| `mise/upgrade-gradle`         | [Gradle packages](/dev-tools/deps.html#gradle) and the Gradle wrapper, including new major versions                  |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                 |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                           |
 | `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                         |

@@ -223,6 +223,27 @@ impl Settings {
     }
 }
 
+/// Where Maven's folder on this machine can be.
+pub(super) fn local(tools: &Tools) -> Vec<PathBuf> {
+    let home = &*crate::dirs::HOME;
+    let mut found = vec![home.join(".m2/repository")];
+    let user = home.join(".m2/settings.xml");
+    for path in [Some(user), installed(tools)].into_iter().flatten() {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let text = xml::decoded(bytes).0;
+        let Ok(doc) = xml::parse(&text) else { continue };
+        let named = xml::children(doc.root_element(), "localRepository");
+        let named = named.filter_map(|node| node.text());
+        found.extend(named.filter_map(|text| {
+            let text = text.trim().replace("${user.home}", &home.to_string_lossy());
+            expand(&text, &|name| tools.var(name)).map(PathBuf::from)
+        }));
+    }
+    found
+}
+
 /// The settings that came with the Maven the project would run.
 fn installed(tools: &Tools) -> Option<PathBuf> {
     let program = tools.program("mvn");

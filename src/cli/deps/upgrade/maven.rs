@@ -75,7 +75,7 @@ struct Project {
 }
 
 /// `path` without the `..` in it, or None when that leads out of the project.
-fn plain(path: &Path) -> Option<PathBuf> {
+pub(super) fn plain(path: &Path) -> Option<PathBuf> {
     let mut plain = PathBuf::new();
     for part in path.components() {
         match part {
@@ -95,6 +95,11 @@ fn read_pom(root: &Path, path: &Path) -> Result<(String, bool, Pom)> {
     let dir = dir.parent().unwrap_or(root).display().to_string();
     let pom = Pom::parse(&text, &dir)?;
     Ok((text, is_editable, pom))
+}
+
+/// Where Maven's folder on this machine can be.
+pub(super) fn local(tools: &Tools) -> Vec<PathBuf> {
+    settings::local(tools)
 }
 
 impl Project {
