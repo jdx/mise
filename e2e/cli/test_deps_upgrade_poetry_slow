@@ -107,11 +107,11 @@ assert_contains "mise deps upgrade poetry --bump --dry-run 2>&1" "leaving the re
 
 # Only the requirements change, and only their packages move.
 mise deps upgrade poetry --bump --package Django --package packaging --minimum-release-age 7d
-assert "diff original.toml pyproject.toml || true" '9c9
+assert "diff original.toml pyproject.toml || true" '10c10
 <     "Django (>=4.2,<5)",  # the framework
 ---
 >     "Django (>=6.1,<7)",  # the framework
-16c16
+17c17
 < packaging = "~23.0"   # keep
 ---
 > packaging = "~26.4"   # keep'
