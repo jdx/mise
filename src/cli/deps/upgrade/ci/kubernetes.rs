@@ -18,11 +18,7 @@ pub(super) fn manifest_images(text: &str) -> Result<Vec<Image<'_>>> {
     }
     let mut images = vec![];
     for doc in YamlFile::parse(text).to_result()?.documents() {
-        let Some(kind) = doc.get_string("kind") else {
-            continue;
-        };
-        // One of these describes objects, and its `containers` are a schema.
-        if kind == "CustomResourceDefinition" || doc.get_string("apiVersion").is_none() {
+        if doc.get_string("kind").is_none() || doc.get_string("apiVersion").is_none() {
             continue;
         }
         if let Some(object) = doc.as_mapping() {
@@ -44,6 +40,12 @@ fn visit<'a>(text: &'a str, node: &YamlNode, images: &mut Vec<Image<'a>>) {
     let Some(mapping) = node.as_mapping() else {
         return;
     };
+    // One of these describes objects, and its `containers` are a schema.
+    let kind = mapping.get("kind");
+    let kind = kind.as_ref().and_then(|kind| kind.as_scalar());
+    if kind.is_some_and(|kind| kind.as_string() == "CustomResourceDefinition") {
+        return;
+    }
     for (key, value) in mapping.keys().zip(mapping.values()) {
         let name = key.as_scalar().map(|key| key.as_string());
         if name.is_some_and(|name| CONTAINERS.contains(&name.as_str()))
@@ -134,6 +136,9 @@ items:
     spec:
       containers:
       - image: redis:7.2
+  - apiVersion: apiextensions.k8s.io/v1
+    kind: CustomResourceDefinition
+    spec: {containers: [{image: ignored:1}]}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
