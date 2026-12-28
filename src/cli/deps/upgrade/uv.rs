@@ -489,6 +489,12 @@ impl Project {
             };
             return is_absolute.then_some(text);
         }
+        if is_own && !requirement.specifier.is_empty() {
+            // The copy has a version of its own.
+            let mut text = text.to_string();
+            text.replace_range(requirement.specifier, ">=0");
+            return Some(text);
+        }
         if !relaxed.contains(name) {
             return Some(text.to_string());
         }
@@ -1006,6 +1012,12 @@ sibling = { path = "../sibling" }
             all["dependency-groups"]["dev"]
                 .to_string()
                 .contains(">=4.2")
+        );
+        // The project always has a release of itself that fits.
+        let own = "[project]\nname = 'My_App'\nversion = '1.2'\n[project.optional-dependencies]\nall = [\"my-app[one]==1.2 ; python_version > '3'\", 'My.App[one]']\none = ['django<5']\n";
+        assert_eq!(
+            copy(own, "").unwrap()["project"]["optional-dependencies"]["all"],
+            toml::Value::from(vec!["my-app[one]>=0 ; python_version > '3'", "My.App[one]"])
         );
         // The manifest has what is not dynamic.
         let own = manifest.replace("'dependencies', ", "");
