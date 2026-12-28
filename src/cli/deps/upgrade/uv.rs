@@ -688,6 +688,8 @@ fn add_indexes(uv: &mut Table, indexes: Vec<Table>) -> Result<()> {
             }
             continue;
         }
+        // As the default one it would be there for every package, instead of PyPI.
+        index.remove("default");
         index["explicit"] = toml_edit::value(true);
         known.push(index);
     }
@@ -1100,13 +1102,14 @@ sibling = { path = "../sibling" }
         for written in [
             "[[tool.uv.index]]\nname = 'corp'\nurl = 'https://corp.example/simple'\n\
              [[tool.uv.index]]\nname = 'unused'\nurl = 'https://unused.example/simple'\n",
-            "[tool.uv]\nindex = [{ name = 'corp', url = 'https://corp.example/simple' }]\n",
+            "[tool.uv]\nindex = [{ name = 'corp', url = 'https://corp.example/simple', default = true }]\n",
         ] {
             write(written);
             let indexes = copy(own).unwrap();
             let names = indexes.iter().map(|index| index["name"].as_str().unwrap());
             assert_eq!(names.collect::<Vec<_>>(), ["main", "corp"], "{written}");
             assert_eq!(indexes[1]["explicit"].as_bool(), Some(true));
+            assert!(indexes[1].get("default").is_none(), "{written}");
             assert!(indexes[0].get("explicit").is_none());
         }
         let same = "{ name = 'corp', url = 'https://corp.example/simple' }";
