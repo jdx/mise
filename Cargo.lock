@@ -5293,6 +5293,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "hcl-edit"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b90ff70648711bc9c1da61147a59f95f6b4649aadf188a30e7589d208b6cdbe9"
+dependencies = [
+ "fnv",
+ "hcl-primitives",
+ "pratt",
+ "vecmap-rs",
+ "winnow 1.0.5",
+]
+
+[[package]]
+name = "hcl-primitives"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f6ff0a128fa0f155637a61857a37bdaea12be65389a69026863528d0ca1371d"
+dependencies = [
+ "itoa",
+ "ryu",
+ "serde",
+ "unicode-ident",
+]
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7263,7 +7288,7 @@ dependencies = [
 
 [[package]]
 name = "mise"
-version = "2026.12.20"
+version = "2026.12.21"
 dependencies = [
  "age 0.13.0",
  "aqua-registry",
@@ -7310,6 +7335,7 @@ dependencies = [
  "gix",
  "glob",
  "globset",
+ "hcl-edit",
  "heck",
  "hex",
  "http",
@@ -7611,6 +7637,7 @@ dependencies = [
  "futures-util",
  "indexmap 2.15.0",
  "jdx-tar",
+ "jiff 1.1.1",
  "log",
  "mise-config",
  "mise-settings",
@@ -7618,6 +7645,7 @@ dependencies = [
  "mise-ui",
  "mise-util",
  "mockito",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -9261,6 +9289,12 @@ checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
 ]
+
+[[package]]
+name = "pratt"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17e0a4425d076f0718b820673a38fbf3747080c61017eeb0dd79bc7e472b8bb8"
 
 [[package]]
 name = "pretty_assertions"
@@ -13184,6 +13218,12 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "vecmap-rs"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a65231726fc2f0da522df4b4f3373793a7c6d96a2903728531bdf38aec1b9f56"
 
 [[package]]
 name = "version_check"

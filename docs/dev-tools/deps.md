@@ -607,8 +607,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 `mise deps upgrade --pr` opens a pull request for any provider, including the
 ones you have to name, such as `docker`, `github-actions`, `git-submodule` and
 `nix`, and `--bump`, which `mise upgrade --deps` does not run. Each provider gets
-its own branch,
-`mise/deps-<provider>`, so separate updates can land separately:
+its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 
 ```sh
 mise deps upgrade github-actions --minimum-release-age 7d --pr
@@ -620,7 +619,7 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 The commit holds only the files that update owns: the lockfile, the files a
 custom provider declares, the manifests `--bump` raises, the workflows,
 Dockerfiles, Compose files and `actions.lock` the CI providers edit, `flake.lock`,
-or the submodules' commits. A change to any other tracked file stops the pull request,
+the Terraform files, or the submodules' commits. A change to any other tracked file stops the pull request,
 and a new file the update does not own is left out. Because `git status` cannot
 show changes to a file the index marks `assume-unchanged` or `skip-worktree`, the
 command refuses to run while any file carries those flags. The tools mise runs
@@ -642,9 +641,11 @@ tools and multiple providers, configure
 
 ### Docker images
 
-Run `mise deps upgrade docker` to pin or refresh digests for public Docker
-Hub and GitHub Container Registry images. This explicit provider looks for
-literal images in:
+Run `mise deps upgrade docker` to pin or refresh the digests of container
+images on Docker Hub, GitHub Container Registry, and any other
+[registry](#image-registries) that speaks the OCI distribution API, such as
+`quay.io`, `registry.k8s.io` or one of your own. This explicit provider looks
+for literal images in:
 
 - Dockerfiles: `FROM` and `# syntax=` lines, except build stages
 - Compose files (`compose.yaml`, `compose.*.yaml`, `docker-compose*.yaml`, and
@@ -657,7 +658,8 @@ literal images in:
   it there, leave the file that builds it out with `--exclude-path`
 - GitHub workflows: job containers and services
 
-It skips values with variables and images from other registries.
+It skips values with variables, and `localhost/` images, which are Podman's name
+for images on this machine.
 
 ```sh
 mise deps upgrade docker --dry-run --json
@@ -665,19 +667,46 @@ mise deps upgrade docker --package alpine --bump --minimum-release-age 7d
 mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
 ```
 
-By default, mise keeps the tag. On Docker Hub, `--bump` can also advance
-numeric tags with the same number of components and date tags with the same
-codename. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
+By default, mise keeps the tag. `--bump` can also advance numeric tags with the
+same number of components, such as `1.27` or `v1.27`, and date tags with the same
+codename. A tag that starts with `v` moves only to others that do, and tags with
+a suffix, such as `3.14-slim`, stay. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
 an image name or `name:tag` to limit the scan. An image without a tag uses
 `latest` to resolve its digest.
 
-With a release cutoff, mise checks the Docker Hub tag push time or the
-GitHub package version creation time. Reading GitHub package versions
-can require a token with package read access. If mise cannot verify the
-date, the preview marks the update as `deferred` and keeps the current
-reference. Use `--age-exclude` to exempt a specific image. An image the
-registry does not have, or does not show without a login, is also kept and
-marked as `deferred`, with a warning, while the others are updated.
+An image the registry does not have, or does not show without a login, is kept
+and marked as `deferred`, with a warning, while the others are updated. So is an
+image on a registry that mise cannot reach, unless that is Docker Hub or GitHub
+Container Registry: then the command fails.
+
+#### Registries and release ages {#image-registries}
+
+With a release cutoff, mise asks the registry when it received the image:
+
+| Registry                                              | Date                                                                                                                 |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Docker Hub                                            | The tag's push time                                                                                                  |
+| `ghcr.io`                                             | The package version's creation time, which can require a token with `read:packages` (`packages: read` in a workflow) |
+| `quay.io`                                             | When the tag was moved to the image, for public repositories                                                         |
+| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                                              |
+| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything                       |
+
+If mise cannot verify the date, the preview marks the update as `deferred` and
+keeps the current reference. Use `--age-exclude` to exempt an image, or
+`age_exclude` in an [`[upgrade_prs]` group](/dev-tools/update-groups.html).
+
+mise reads Docker Hub and `ghcr.io` tags without a login. For another registry,
+or a `ghcr.io` package that is not public, it uses the login that `docker login` or `podman login` saved for that registry,
+if there is one, and reads anonymously otherwise. It looks where
+[`mise oci push`](/cli/oci/push.html) does, including credential helpers, and
+sends the login only to that registry and the token service the registry names.
+A login in a [netrc file](/configuration/settings.html#netrc) is not enough for
+these registries.
+Registries use HTTPS, except loopback addresses and those in
+[`oci.insecure_registries`](/configuration/settings.html#oci.insecure_registries).
+[`url_replacements`](/configuration/settings.html#url_replacements) apply only
+to Docker Hub and `ghcr.io`. A saved login is not used for `ghcr.io` while
+`url_replacements` is set.
 
 ### GitHub Actions
 
@@ -802,6 +831,75 @@ Two options are refused:
   `nixpkgs-unstable`, which moves only after the channel's tests pass.
 
 If the `minimum_release_age` setting is set, pass `--minimum-release-age 0s`.
+
+### Terraform and OpenTofu {#terraform}
+
+Use `mise deps upgrade terraform` to update the providers and modules that
+`*.tf` and `*.tofu` files take from a registry, and the versions in
+`.terraform.lock.hcl`. It looks in every directory of the project.
+
+```sh
+mise deps upgrade terraform --dry-run
+mise deps upgrade terraform --package hashicorp/aws
+mise deps upgrade terraform --bump --minimum-release-age 7d --pr
+```
+
+Without `--bump`, each provider in a lock file moves to the newest version that
+its constraints allow, and `*.tf` files stay as they are. With it, mise also
+raises the constraints that are in the way, and keeps how they are written:
+
+| Before          | Newest version | After           |
+| --------------- | -------------- | --------------- |
+| `~> 5.0`        | `6.2.3`        | `~> 6.2`        |
+| `>= 5.0, < 6.0` | `6.2.3`        | `>= 5.0, < 7.0` |
+| `5.1.0`         | `6.2.3`        | `6.2.3`         |
+| `>= 4.0`        | `6.2.3`        | `>= 4.0`        |
+
+`--bump` raises every constraint on a provider to one version. Each lock file then
+gets the newest version its own constraints allow. Terraform has no lock for
+modules, so a module changes only with `--bump`. Comments and formatting stay,
+and so does `required_version`. Prereleases are left out.
+
+mise edits the files itself. You need neither Terraform nor OpenTofu, and it
+never runs `init`, `plan` or `apply` or reads your backend, state or credentials.
+
+The new hashes in the lock file are for the platforms it already covers. A lock
+that covers every platform of the old version covers every one of the new. The
+OpenTofu registry has those hashes. For the Terraform registry, mise checks the
+release's signature and downloads the provider for each of those platforms, which
+can take a while for a large provider locked for many. If the lock covers only
+some platforms and one of its hashes is of no package in the registry, mise stops
+and leaves the lock file alone. If the new version has no package for one of the
+platforms, mise says so and locks the others.
+
+`--package`, `--exclude-package` and `--age-exclude` take the address without the
+registry's host: `hashicorp/aws` for a provider, or
+`terraform-aws-modules/vpc/aws` for a module. For a registry other than
+`registry.terraform.io` and `registry.opentofu.org`, put its host in front.
+Case makes no difference there, but the globs of an
+[update group](/dev-tools/update-groups.html) have to be in lower case.
+`--exclude-path` skips a directory or file. A `*.tf` file that is left out, or that
+mise cannot read, can still have constraints, so `--bump` then keeps the ones in
+the lock file it is for.
+
+A lock file that Git ignores stays as it is. When `--bump` raises a constraint that
+it is for, mise tells you to run `init -upgrade` in its directory.
+
+Not updated:
+
+- modules from Git or another address that is not a registry
+- a version that is not a plain string, or is in a `*.tf.json` file
+- packages in a registry that needs a login: mise does not use the tokens of
+  `terraform login`. Leave those out with `--exclude-package`.
+
+The lock file also has the constraints of modules that are elsewhere, such as in
+another repository or in a directory that Git ignores, and mise stays inside those.
+With `--bump`, such a module can refuse the new version: mise does not know its
+constraints without a lock file, and cannot tell one from a constraint in your
+files that reads the same. The new version of a module can also need other
+providers, which mise does not look up.
+Run `terraform init` in a [`verify`](/dev-tools/update-groups.html) task, or in the
+checks of the pull request, to find out.
 
 ### Upgrade another ecosystem
 

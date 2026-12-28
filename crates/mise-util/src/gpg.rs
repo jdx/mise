@@ -112,6 +112,18 @@ pub fn verify_swift(tarball_path: &Path, signature: &[u8]) -> Result<()> {
     })
 }
 
+/// Verify a detached signature over `data` with any of the ASCII-armored
+/// `public_keys`, which the caller trusts.
+pub fn verify_with_armored_keys<'a>(
+    public_keys: impl IntoIterator<Item = &'a str>,
+    data: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    let keys = public_keys.into_iter().map(parse_public_keys);
+    let keys = keys.collect::<Result<Vec<_>>>()?.concat();
+    verify_with_keys(&keys, signature, || Ok(Cursor::new(data)))
+}
+
 /// One certificate from an OpenPGP keyring: its primary key fingerprint, as
 /// uppercase hex, and its binary encoding.
 #[derive(Debug, Clone)]

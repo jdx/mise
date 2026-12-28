@@ -241,10 +241,10 @@ assert_fail_contains "mise deps upgrade hex" "installed plugin name"
 
 # One with the name of mise's own does not stop the project's others.
 # schema: invalid
-cat >mise.toml <<'TOML'
+cat >mise.toml <<TOML
 [deps.docker.upgrade]
-files = ["missing"]
-run = "touch ran"
+files = ["mix.exs"]
+run = "touch '$PWD/ran'"
 [deps.hex.upgrade]
 files = ["mix.exs"]
 run = "echo next >mix.exs"

@@ -85,7 +85,7 @@ impl UpgradePrsConfig {
     }
 }
 
-/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, git-submodule, nix, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
+/// one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes
 // No deny_unknown_fields: the provider keys are the flattened map.
 #[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
 pub struct UpgradePrGroup {
@@ -108,13 +108,13 @@ pub struct UpgradePrGroup {
     pub dir: Option<String>,
     /// only upgrade to releases older than this duration (7d) or published before this date; overrides upgrade_prs.minimum_release_age
     pub minimum_release_age: Option<String>,
-    /// packages exempt from minimum_release_age: crates, npm packages, GitHub Actions repositories, Docker images or git submodules
+    /// packages exempt from minimum_release_age: crates, npm packages, GitHub Actions repositories, Docker images, git submodules, or Terraform providers and modules
     #[serde(default)]
     pub age_exclude: Vec<String>,
-    /// project-relative files or directories the docker provider skips
+    /// project-relative files or directories the docker and terraform providers skip
     #[serde(default)]
     pub exclude_paths: Vec<String>,
-    /// packages this group leaves as they are: globs of cargo, npm, go, bundler and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, submodule, or flake input; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it
+    /// packages this group leaves as they are: globs of cargo, npm, go, bundler and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it
     #[serde(default)]
     pub exclude_packages: Vec<String>,
     /// the versions this group may take of cargo or npm packages, by a glob of package names: a range as Cargo or npm writes one, such as typescript = "<7". Newer releases within the range still arrive. Only for groups that take no other provider

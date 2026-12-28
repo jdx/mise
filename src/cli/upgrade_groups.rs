@@ -278,6 +278,9 @@ struct Universe {
     /// The packages a group sees past its `exclude_paths`, by those
     /// paths: a file one group skips is read only for the groups that do not.
     excluding: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
+    /// The packages a group without `bump` takes, by its `exclude_paths`, for
+    /// the providers that have others which only a bump moves.
+    refreshable: BTreeMap<(String, Vec<String>), BTreeSet<String>>,
     /// The cargo requirements a bump can raise, and the packages a `plan`
     /// command updates with a bump, which are all a group with `bump` takes:
     /// it leaves the others to a group that refreshes them.
@@ -336,7 +339,11 @@ impl Universe {
         if bump && let Some(names) = self.bumpable.get(provider) {
             return Some(names);
         }
-        if let Some(names) = self.excluding.get(&Self::key(provider, exclude_paths)) {
+        let key = Self::key(provider, exclude_paths);
+        if !bump && let Some(names) = self.refreshable.get(&key) {
+            return Some(names);
+        }
+        if let Some(names) = self.excluding.get(&key) {
             return Some(names);
         }
         self.providers.get(provider)?.as_ref()
@@ -1368,7 +1375,17 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
                 let key = Universe::key(provider, paths);
                 match deps_upgrade::group::package_names(provider, &skipped, &[]).await {
                     Ok(Some(names)) => {
-                        universe.excluding.insert(key, names);
+                        universe.excluding.insert(key.clone(), names);
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        universe.failed.insert(key, format!("{err:#}"));
+                        continue;
+                    }
+                }
+                match deps_upgrade::group::refreshable_names(provider, &skipped).await {
+                    Ok(Some(names)) => {
+                        universe.refreshable.insert(key, names);
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -2187,6 +2204,7 @@ mod tests {
                 ("docker".into(), vec!["benchmarks".into()]),
                 BTreeSet::from(["node".to_string()]),
             )]),
+            refreshable: BTreeMap::new(),
             // As a provider's `plan` command can list fewer packages with a
             // bump: here aube-lock is not one of them.
             bumpable: BTreeMap::from([(
@@ -2680,6 +2698,24 @@ mod tests {
         let claims = claim(&[("app", &app), ("benchmarks", &benchmarks)], &universe());
         assert_eq!(claims[0].providers["docker"], Selection::All);
         assert_eq!(claims[1].providers["docker"], only(&["postgres"]));
+    }
+
+    #[test]
+    fn a_package_that_only_a_bump_moves_goes_to_a_group_with_bump() {
+        let mut universe = universe();
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let key = Universe::key("terraform", &[]);
+        let all = names(&["acme/vpc/aws", "hashicorp/aws"]);
+        universe.excluding.insert(key.clone(), all);
+        universe.refreshable.insert(key, names(&["hashicorp/aws"]));
+        let refresh = group(r#"terraform = ["*"]"#);
+        let bump = group("terraform = [\"*\"]\nbump = true");
+        let claims = claim(&[("refresh", &refresh), ("bump", &bump)], &universe);
+        assert_eq!(claims[0].providers["terraform"], Selection::All);
+        assert_eq!(claims[1].providers["terraform"], only(&["acme/vpc/aws"]));
+        let claims = claim(&[("bump", &bump), ("refresh", &refresh)], &universe);
+        assert_eq!(claims[0].providers["terraform"], Selection::All);
+        assert!(claims[1].providers.is_empty());
     }
 
     #[test]

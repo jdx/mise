@@ -71,6 +71,119 @@ local function read_file(path)
     return content
 end
 
+-- The PEAR installer php-src's `make install` runs. Most release tags do not
+-- include it and download it from pear.php.net, which can answer with an empty
+-- file. This is the file PHP's release tarballs ship, pinned to a commit of
+-- PEAR's own repository.
+local PEAR_INSTALLER = {
+    url = "https://raw.githubusercontent.com/pear/pearweb_phars/72aa5f771f56aaf826641b21159453f993e44450/install-pear-nozlib.phar",
+    sha256 = "a71349da29f1a6e3f0792695b167e582375a93c70c0e9d35e7c4675697c5f039",
+}
+
+-- Edits that let PHP releases which no longer get updates build with current
+-- compilers and libraries, taken from how later PHP releases fixed the same
+-- thing. `old` is matched literally and an edit is skipped when the file does
+-- not contain it, or contains `unless`.
+local SOURCE_PATCHES = {
+    -- On macOS 27 the linker gives this check's program an entry point of 0
+    -- (it is built with -fvisibility=hidden and has a function before main), so
+    -- running it crashes and configure says "GD build test failed". PHP 8.0
+    -- links the program without running it (PHP 7.4 and older)
+    {
+        file = "build/php.m4",
+        old = 'AC_DEFUN([PHP_TEST_BUILD], [\n  old_LIBS=$LIBS\n  LIBS="$4 $LIBS"\n  AC_RUN_IFELSE(',
+        new = 'AC_DEFUN([PHP_TEST_BUILD], [\n  old_LIBS=$LIBS\n  LIBS="$4 $LIBS"\n  AC_LINK_IFELSE(',
+    },
+    -- ICU 74 and later need C++17 (PHP 8.0 and older)
+    {
+        file = "ext/intl/config.m4",
+        unless = "PHP_CXX_COMPILE_STDCXX(17",
+        old = "PHP_CXX_COMPILE_STDCXX(11, mandatory, PHP_INTL_STDCXX)",
+        new = [[AS_IF([$PKG_CONFIG icu-uc --atleast-version=74],[
+    PHP_CXX_COMPILE_STDCXX(17, mandatory, PHP_INTL_STDCXX)
+  ],[
+    PHP_CXX_COMPILE_STDCXX(11, mandatory, PHP_INTL_STDCXX)
+  ])]],
+    },
+    -- OpenSSL 3 removed RSA_SSLV23_PADDING (PHP 8.0 and older)
+    {
+        file = "ext/openssl/openssl.c",
+        unless = "#ifdef RSA_SSLV23_PADDING",
+        old = '\tREGISTER_LONG_CONSTANT("OPENSSL_SSLV23_PADDING", RSA_SSLV23_PADDING, CONST_CS|CONST_PERSISTENT);\n',
+        new = "#ifdef RSA_SSLV23_PADDING\n"
+            .. '\tREGISTER_LONG_CONSTANT("OPENSSL_SSLV23_PADDING", RSA_SSLV23_PADDING, CONST_CS|CONST_PERSISTENT);\n'
+            .. "#endif\n",
+    },
+    -- libxml2 2.14 no longer reports XML_PARSER_ATTRIBUTE_VALUE, so entities in
+    -- attributes were also passed to the character data handler. PEAR's
+    -- package.xml has some, and PEAR failed to install (PHP 8.1 and older)
+    {
+        file = "ext/xml/compat.c",
+        old = "(parser->parser->instate != XML_PARSER_ENTITY_VALUE && parser->parser->instate != XML_PARSER_ATTRIBUTE_VALUE)",
+        new = "parser->parser->instate == XML_PARSER_CONTENT",
+    },
+    -- libxml2 2.14 removed ATTRIBUTE_UNUSED (PHP 8.0 and older)
+    {
+        file = "ext/libxml/libxml.c",
+        old = "int compression ATTRIBUTE_UNUSED)",
+        new = "int compression)",
+    },
+    -- libxml2 2.12 made the error handler's argument const (PHP 8.0 and older)
+    {
+        file = "ext/libxml/libxml.c",
+        unless = "const xmlError *error",
+        old = "PHP_LIBXML_API void php_libxml_structured_error_handler(void *userData, xmlErrorPtr error)\n",
+        new = "#if LIBXML_VERSION >= 21200\n"
+            .. "PHP_LIBXML_API void php_libxml_structured_error_handler(void *userData, const xmlError *error)\n"
+            .. "#else\n"
+            .. "PHP_LIBXML_API void php_libxml_structured_error_handler(void *userData, xmlErrorPtr error)\n"
+            .. "#endif\n",
+    },
+}
+
+--- Applies SOURCE_PATCHES to the PHP source in `sdkPath`
+local function patch_source(sdkPath)
+    for _, patch in ipairs(SOURCE_PATCHES) do
+        local path = sdkPath .. "/" .. patch.file
+        local content = read_file(path)
+        if content ~= nil and (patch.unless == nil or not string.find(content, patch.unless, 1, true)) then
+            local first, last = string.find(content, patch.old, 1, true)
+            if first ~= nil then
+                print("Patching " .. patch.file .. "...")
+                local f, err = io.open(path, "wb")
+                if f == nil then
+                    error("Failed to write " .. path .. ": " .. tostring(err))
+                end
+                local wrote, write_err =
+                    f:write(string.sub(content, 1, first - 1) .. patch.new .. string.sub(content, last + 1))
+                local closed, close_err = f:close()
+                if not wrote or not closed then
+                    error("Failed to write " .. path .. ": " .. tostring(write_err or close_err))
+                end
+            end
+        end
+    end
+end
+
+--- C flags `version` needs with current compilers, or nil
+local function legacy_cflags(version)
+    local major, minor = string.match(version, "^(%d+)%.(%d+)")
+    major, minor = tonumber(major), tonumber(minor)
+    if major == nil or major > 8 or (major == 8 and minor >= 3) then
+        return nil
+    end
+    -- PHP before 8.3 declares functions in a way C23 removed (bcmath's K&R
+    -- parameter lists), and Autoconf 2.73 and GCC 15 select C23 by default
+    local flags = "-std=gnu17"
+    if major < 8 then
+        -- PHP 7's configure tests omit `int` and includes. Clang 16 and GCC 14
+        -- made those errors, so the tests fail and features go missing (e.g.
+        -- -lresolv is not linked).
+        flags = flags .. " -Wno-error=implicit-int -Wno-error=implicit-function-declaration"
+    end
+    return flags
+end
+
 --- Sets up the official prebuilt Windows binaries extracted to `sdkPath`:
 --- writes a php.ini next to php.exe (where PHP looks for it) and installs
 --- Composer with a composer.bat launcher.
@@ -185,6 +298,13 @@ function PLUGIN:PostInstall(ctx)
         configureOptions = configure_linux(configureOptions)
     end
 
+    patch_source(sdkPath)
+    local cflags = legacy_cflags(version)
+    if cflags ~= nil then
+        -- "-g -O2" is what configure uses when CFLAGS is unset
+        envPrefix = envPrefix .. 'export CFLAGS="${CFLAGS--g -O2} ' .. cflags .. '" && '
+    end
+
     -- Allow user to override configure options
     local extraOptions = os.getenv("PHP_EXTRA_CONFIGURE_OPTIONS")
     if extraOptions ~= nil and extraOptions ~= "" then
@@ -224,6 +344,8 @@ function PLUGIN:PostInstall(ctx)
     if status ~= 0 and status ~= true then
         error("Failed to build PHP")
     end
+
+    provide_pear_installer(sdkPath)
 
     -- Install PHP
     print("Installing PHP...")
@@ -474,6 +596,55 @@ local function download_https_file(url, path)
     end
 
     return true
+end
+
+--- Puts PEAR_INSTALLER where `make install` looks for it before downloading its
+--- own copy. Does nothing when the source includes one or PEAR is disabled.
+function provide_pear_installer(sdkPath)
+    local path = sdkPath .. "/pear/install-pear-nozlib.phar"
+    local makefile = read_file(sdkPath .. "/Makefile") or ""
+    if file_exists(path) or not string.find(makefile, "install-pear-nozlib.phar", 1, true) then
+        return
+    end
+
+    print("Downloading the PEAR installer...")
+    -- Only a verified file gets the name make looks for, so an interrupted
+    -- download is never mistaken for an installer the release includes
+    local download = path .. ".download"
+    -- Like fetch_https_body: mise's try_download_file and standalone vfox's
+    -- download_file return the error
+    local err
+    if http.try_download_file ~= nil then
+        local _
+        _, err = http.try_download_file({ url = PEAR_INSTALLER.url }, download)
+    else
+        err = http.download_file({ url = PEAR_INSTALLER.url }, download)
+    end
+    if err ~= nil then
+        os.remove(download)
+        io.stderr:write("Warning: Failed to download the PEAR installer, leaving it to make: " .. tostring(err) .. "\n")
+        return
+    end
+
+    local status = os.execute(
+        string.format(
+            "cd %s && sapi/cli/php -n -r %s",
+            shell_quote(sdkPath),
+            shell_quote(
+                "exit(hash_file('sha256', 'pear/install-pear-nozlib.phar.download') === '"
+                    .. PEAR_INSTALLER.sha256
+                    .. "' ? 0 : 1);"
+            )
+        )
+    )
+    if status ~= 0 and status ~= true then
+        os.remove(download)
+        error("PEAR installer checksum verification failed")
+    end
+    local renamed, rename_err = os.rename(download, path)
+    if not renamed then
+        error("Failed to write " .. path .. ": " .. tostring(rename_err))
+    end
 end
 
 --- Downloads and verifies the Composer installer, then installs composer

@@ -11,6 +11,7 @@ mod inputs;
 pub(in crate::cli) mod limits;
 pub(in crate::cli) mod planner;
 pub(in crate::cli) mod submodules;
+mod terraform;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -40,13 +41,16 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
-/// Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
-/// Compose files and GitHub workflows. Add --bump for numeric Hub tags.
+/// Select docker explicitly to pin the container images in Dockerfiles,
+/// Compose files and GitHub workflows. Add --bump for numeric tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
 /// Select git-submodule explicitly to move submodules to newer commits of
 /// their branch, or from one version tag to the next.
 /// Select nix explicitly to update the inputs in flake.lock, without Nix.
+/// Select terraform explicitly to update .terraform.lock.hcl files here and in
+/// subdirectories. Add --bump to raise provider and module constraints in *.tf
+/// files. Neither Terraform nor OpenTofu is run.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -77,28 +81,29 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
-    /// Raise requirements, advance Docker tags or allow major GitHub Actions and submodule updates
+    /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
-    /// already accept the new release. Skips path, git and complex ranges.
+    /// already accept the new release. Skips path, git and, except for
+    /// Terraform, complex ranges.
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, submodules, Nix inputs, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with docker (repeatable)
+    /// Skip this project-relative file or directory with docker or terraform (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Leave a package, GitHub Action, Docker image, git submodule or Nix flake input as it is (repeatable)
+    /// Leave a package, GitHub Action, Docker image, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
     ///
     /// A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an
-    /// exact name for github-actions, docker, git-submodule and nix. An update
-    /// that would still move the package, because another one needs a newer
-    /// release of it, fails and leaves the lockfile alone. uv and custom `run`
-    /// commands cannot leave a package out. Cargo needs 1.97 or newer.
+    /// exact name for github-actions, docker, git-submodule, nix and terraform.
+    /// An update that would still move the package, because another one needs a
+    /// newer release of it, fails and leaves the lockfile alone. uv and custom
+    /// `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
@@ -115,7 +120,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, npm package, GitHub Actions repository, Docker image or git submodule from --minimum-release-age (repeatable)
+    /// Exempt a crate, npm package, GitHub Actions repository, Docker image, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -134,8 +139,9 @@ pub(super) struct DepsUpgrade {
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
     /// --bump edits, the workflows, Dockerfiles and Compose files docker and
-    /// github-actions edit, flake.lock, or the commits git-submodule records)
-    /// to the `mise/deps-<provider>` branch, or `mise/deps` without a provider
+    /// github-actions edit, flake.lock, the files terraform edits, or the commits
+    /// git-submodule records) to the `mise/deps-<provider>` branch, or
+    /// `mise/deps` without a provider
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
@@ -954,6 +960,9 @@ impl PlannedChange {
 pub(in crate::cli) struct Planned {
     pub changes: Vec<PlannedChange>,
     edit: PlannedEdit,
+    /// Symlinks the update was planned with, and where each has to lead. All by
+    /// absolute path.
+    links: BTreeMap<PathBuf, PathBuf>,
 }
 
 #[derive(Debug)]
@@ -971,6 +980,7 @@ impl Planned {
         Self {
             changes: plan.planned_changes(),
             edit: PlannedEdit::Bump(Box::new((lock, plan))),
+            links: BTreeMap::new(),
         }
     }
 
@@ -982,6 +992,7 @@ impl Planned {
         Self {
             changes,
             edit: PlannedEdit::Files(files, gitlinks),
+            links: BTreeMap::new(),
         }
     }
 
@@ -1034,6 +1045,7 @@ impl Planned {
         match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.apply(&bump.0, pr).await,
             PlannedEdit::Files(files, gitlinks) => {
+                bump::check_links(&self.links)?;
                 bump::commit(files)?;
                 if let Some((root, _)) = pr {
                     submodules::stage(root, gitlinks)?;
