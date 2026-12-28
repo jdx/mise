@@ -14,6 +14,13 @@ retries = { backoff = "exponential", count = 4, delay = "1s", max-delay = "10s" 
 filter = 'test(backend::nix_backend::flake::run::tests::interrupt::)'
 slow-timeout = { period = "2s", terminate-after = 5 }
 
+# This one scans /proc several times for each of its five sandboxes. On a busy
+# host with thousands of processes that takes seconds. The test has its own
+# limit for a hang.
+[[profile.default.overrides]]
+filter = 'test(=backend::nix_backend::flake::run::sandbox::tests::interrupt_with_adopted_worker_or_three_free_descriptors)'
+slow-timeout = { period = "10s", terminate-after = 6 }
+
 # Exercise both snapshot profiles on a manifest with over a million
 # tokens. Parsing the same input under both limits takes over a second
 # on an idle Apple Silicon runner.
