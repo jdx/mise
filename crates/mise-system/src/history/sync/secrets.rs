@@ -52,9 +52,9 @@ struct Finding {
     offset: usize,
     /// Human-readable description of the rule and key name, never the value.
     reason: String,
-    /// Whether `reason` includes an assignment key name that must be verified as
-    /// a structural key on the full line before displaying.
-    is_assignment: bool,
+    /// Byte length of the matched key name when this is an assignment finding;
+    /// verified against the full line before displaying the key name.
+    assignment_key_len: Option<usize>,
 }
 
 impl Finding {
@@ -68,7 +68,7 @@ impl Finding {
         Self {
             offset,
             reason: format!("assignment to `{shown}`"),
-            is_assignment: true,
+            assignment_key_len: Some(key.len()),
         }
     }
 
@@ -91,7 +91,7 @@ impl Finding {
         Self {
             offset,
             reason: label.to_string(),
-            is_assignment: false,
+            assignment_key_len: None,
         }
     }
 
@@ -101,14 +101,22 @@ impl Finding {
     }
 }
 
-/// Whether `key_start` sits at a structural key position on `line` (outside any
-/// enclosing quoted string and after a line, statement, or object boundary), so
-/// echoing the key name cannot leak text from inside a credential value such as
-/// `DATABASE_URL="postgres://user:secret_password=foo@localhost/db"`.
-fn is_structural_key(line: &str, key_start: usize) -> bool {
+/// Whether `key_start..key_end` sits at a structural key position on `line`
+/// (outside any enclosing quoted string and after a line, statement, or object
+/// boundary), so echoing the key name cannot leak text from inside a credential
+/// value such as `DATABASE_URL="postgres://user:secret_password=foo@localhost/db"`
+/// or `echo "hunter2_password=abcdefghijkl"`.
+fn is_structural_key(line: &str, key_start: usize, key_end: usize) -> bool {
     let mut before = &line[..key_start];
-    if before.ends_with(['"', '\'']) {
-        before = &before[..before.len() - 1];
+    // Only strip a leading quote when the matching closing quote immediately
+    // follows the key name (e.g. `"api_key": ...`), not when the key sits at
+    // the start of a quoted value (e.g. `echo "hunter2_password=..."`).
+    if let Some(q) = before
+        .chars()
+        .next_back()
+        .filter(|&q| matches!(q, '"' | '\'') && line[key_end..].starts_with(q))
+    {
+        before = &before[..before.len() - q.len_utf8()];
     }
     let mut in_quote: Option<char> = None;
     let mut escaped = false;
@@ -151,7 +159,9 @@ fn find_suspicious(line: &str, allowed: &[String], flag_assignments: bool) -> Op
         match scan(&line[offset..], allowed, flag_assignments) {
             Scan::Flagged(finding) => {
                 let mut finding = finding.shift(offset);
-                if finding.is_assignment && !is_structural_key(line, finding.offset) {
+                if let Some(key_len) = finding.assignment_key_len
+                    && !is_structural_key(line, finding.offset, finding.offset + key_len)
+                {
                     finding.reason = "secret-like assignment".to_string();
                 }
                 return Some(finding);
@@ -274,10 +284,21 @@ enum Scan {
 
 fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
     let approved = |found: &str| allowed.iter().any(|value| value == found);
+    // When assignments are not flagged and nothing is allowlisted, no covered
+    // ranges can be produced; skip straight to the high-confidence token scan.
+    if !flag_assignments && allowed.is_empty() {
+        return match TOKEN_FORMATS.find(line) {
+            Some(found) => Scan::Flagged(Finding::token_format(found.start(), found.as_str())),
+            None => Scan::Clean,
+        };
+    }
     // Where approved values sit, so a token format inside one is covered too.
     let mut covered = Vec::new();
     let mut end = line.len();
     let mut next_command = false;
+    // Cached position of the next ` #` or `\t#` comment on `line`, advanced
+    // monotonically so repeated bare structured assignments stay O(N) overall.
+    let mut next_comment: Option<usize> = None;
     for found in ASSIGNMENT.captures_iter(line) {
         let Some(value) = ["dq", "sq", "bare"]
             .iter()
@@ -377,12 +398,20 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
             // a plain scalar may hold spaces and `;` and runs to the end of the
             // line or a ` #` comment; approving it takes the whole scalar
             let rest = &line[value.start()..];
-            // a comment starts at a `#` after a space or tab
-            let comment = rest
-                .match_indices('#')
-                .find(|(at, _)| rest[..*at].ends_with([' ', '\t']))
-                .map_or(rest.len(), |(at, _)| at);
-            let scalar = rest[..comment].trim_end();
+            // a comment starts at a `#` after a space or tab; reuse the cursor
+            // across matches so a long minified line is scanned at most once.
+            let comment_abs = match next_comment {
+                Some(pos) if pos >= value.start() => pos,
+                _ => {
+                    let pos = rest
+                        .match_indices('#')
+                        .find(|(at, _)| rest[..*at].ends_with([' ', '\t']))
+                        .map_or(line.len(), |(at, _)| value.start() + at);
+                    next_comment = Some(pos);
+                    pos
+                }
+            };
+            let scalar = line[value.start()..comment_abs].trim_end();
             if approved(scalar) {
                 covered.push(value.start()..value.start() + scalar.len());
                 continue;
@@ -974,6 +1003,18 @@ mod tests {
             (
                 "DATABASE_URL=postgres://user:hunter2_password=foo@localhost/db",
                 30,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                r#"echo "hunter2_password=abcdefghijkl""#,
+                7,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                r#"foo("hunter2_password=abcdefghijkl")"#,
+                6,
                 "secret-like assignment",
                 "hunter2_password",
             ),
