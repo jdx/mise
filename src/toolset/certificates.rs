@@ -17,17 +17,15 @@ use std::path::Path;
 use crate::env;
 use crate::env_diff::EnvMap;
 
-const NIX_SSL_CERT_FILE: &str = "NIX_SSL_CERT_FILE";
-const SSL_CERT_FILE: &str = "SSL_CERT_FILE";
-const SSL_CERT_DIR: &str = "SSL_CERT_DIR";
-/// The variables with which the user chooses the certificates. OpenSSL uses the
-/// first one before the second and in addition to the third, so mise must not
-/// set it over them.
-pub(crate) const CHOSEN_BY: [&str; 3] = [NIX_SSL_CERT_FILE, SSL_CERT_FILE, SSL_CERT_DIR];
+use mise_util::env::{CERTIFICATES_CHOSEN_BY, MACOS_CERTIFICATES as SYSTEM, NIX_SSL_CERT_FILE};
 
-/// The file that macOS shows as `/etc/ssl/cert.pem`. People write it that way.
-/// jdix uses this spelling too, so each knows the other's value when nested.
-const SYSTEM: &str = "/private/etc/ssl/cert.pem";
+/// The variables with which the user chooses the certificates.
+pub(crate) const CHOSEN_BY: [&str; 3] = [
+    NIX_SSL_CERT_FILE,
+    CERTIFICATES_CHOSEN_BY[0],
+    CERTIFICATES_CHOSEN_BY[1],
+];
+
 const NIXPKGS: &str = "/etc/ssl/certs/ca-certificates.crt";
 const NIX_PROFILE: &str = "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt";
 
@@ -49,6 +47,8 @@ pub struct Fallback {
     applies: bool,
     supplied: bool,
     unset: bool,
+    /// A sandbox took it out.
+    denied: bool,
 }
 
 /// What [Fallback::decide] reads besides the child's environment.
@@ -103,7 +103,7 @@ impl Fallback {
         if env.get(NIX_SSL_CERT_FILE).is_some_and(|v| v == SYSTEM) {
             env.remove(NIX_SSL_CERT_FILE);
         }
-        let applies = self.applies || inherited.keep;
+        let applies = !self.denied && (self.applies || inherited.keep);
         let chosen = CHOSEN_BY.iter().any(|name| {
             env.contains_key(*name) || ((inherited.caller_has)(name) && !removed.contains(*name))
         });
@@ -124,7 +124,8 @@ impl Fallback {
             removed.remove(NIX_SSL_CERT_FILE);
         }
         *self = Self {
-            applies: self.applies && (kept || !filtered),
+            applies: self.applies,
+            denied: self.denied || (filtered && !kept),
             ..Self::default()
         };
     }
@@ -169,6 +170,8 @@ pub(crate) fn inherited_from_mise(key: &str) -> bool {
 mod tests {
     use super::*;
 
+    const SSL_CERT_FILE: &str = CERTIFICATES_CHOSEN_BY[0];
+    const SSL_CERT_DIR: &str = CERTIFICATES_CHOSEN_BY[1];
     const OWN: (&str, &str) = (SSL_CERT_FILE, "/own.pem");
     const OURS: (&str, &str) = (NIX_SSL_CERT_FILE, SYSTEM);
     const EXPLICIT: (&str, &str) = (NIX_SSL_CERT_FILE, "/etc/ssl/cert.pem");
@@ -189,11 +192,14 @@ mod tests {
     struct Mac {
         caller: &'static [&'static str],
         activated: bool,
+        /// In a shell of jdix.
+        jdix: bool,
     }
 
     const PLAIN: Mac = Mac {
         caller: &[],
         activated: false,
+        jdix: false,
     };
 
     impl Mac {
@@ -209,7 +215,7 @@ mod tests {
                 Inherited {
                     caller_has: &|name| self.caller.contains(&name),
                     supplied: self.activated,
-                    keep: false,
+                    keep: self.jdix,
                 },
             );
         }
@@ -253,6 +259,7 @@ mod tests {
             let mac = Mac {
                 caller,
                 activated: false,
+                jdix: false,
             };
             assert_eq!(mac.child(&[], &[]), (map(&[]), names(&[])));
             if caller == [SSL_CERT_FILE] {
@@ -274,6 +281,7 @@ mod tests {
         let mac = Mac {
             caller: &[],
             activated: true,
+            jdix: false,
         };
         let removed = names(&[NIX_SSL_CERT_FILE]);
         assert_eq!(mac.child(&[OWN], &[]), (map(&[OWN]), removed));
@@ -330,6 +338,7 @@ mod tests {
             let mac = Mac {
                 caller: &[],
                 activated,
+                jdix: false,
             };
             assert_eq!(again(&mac, &[], false, nothing).0, map(&[OURS]));
             let (env, removed) = again(&mac, &[], false, secret);
@@ -344,5 +353,12 @@ mod tests {
         // A sandbox that denies the variable keeps it out.
         assert_eq!(again(&PLAIN, &[], true, nothing).0, map(&[]));
         assert_eq!(again(&PLAIN, &[OWN], true, nothing).0, map(&[]));
+        let jdix = Mac {
+            jdix: true,
+            activated: true,
+            ..PLAIN
+        };
+        assert_eq!(again(&jdix, &[OURS], true, nothing).0, map(&[]));
+        assert_eq!(again(&jdix, &[OURS], false, nothing).0, map(&[OURS]));
     }
 }

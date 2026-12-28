@@ -172,7 +172,12 @@ TOML
   mkdir ../fnox
   printf '#!/usr/bin/env bash\nexec python3 "%s" "$@"\n' "$TEST_ROOT/helpers/scripts/fnox_stub.py" >../fnox/fnox
   printf '#!/bin/sh\necho "certs ${NIX_SSL_CERT_FILE-none} ${SSL_CERT_FILE-none}"\n' >certs.sh
-  chmod +x ../fnox/fnox certs.sh
+  cat >../fnox/cargo <<EOF
+$(cat certs.sh) >"$PWD/../cargo.log"
+while [ "\$1" != --root ]; do shift; done
+/bin/mkdir -p "\$2/bin"
+EOF
+  chmod +x ../fnox/fnox ../fnox/cargo certs.sh
   cp mise.toml ../tasks.toml
   cat >steps.sh <<'SH'
 export PATH="$project/../fnox:$PATH" MISE_STATE_DIR="$project/../certs-state"
@@ -189,7 +194,12 @@ for _ in plain activated; do
   is "$(SSL_CERT_FILE=/own.pem mise exec -- ./certs.sh)" "certs none /own.pem"
   # As in a shell of jdix, which uses the same value.
   is "$(env -u __MISE_DIFF NIX_SSL_CERT_FILE=/private/etc/ssl/cert.pem SSL_CERT_FILE=/own.pem mise exec -- ./certs.sh)" "certs none /own.pem"
+  is "$(env -u __MISE_DIFF NIX_SSL_CERT_FILE=/private/etc/ssl/cert.pem mise exec --deny-env -- /bin/sh -c 'echo ${NIX_SSL_CERT_FILE-none}')" none
   is "$(mise exec --secrets NIX_SSL_CERT_FILE -- true 2>&1 | grep -c "mise sets")" 0
+  # An install command inherits mise's environment.
+  rm -f ../cargo.log
+  SSL_CERT_FILE=/own.pem MISE_CARGO_BINSTALL=0 mise install --force cargo:certs-test@1.0.0 >/dev/null 2>&1
+  is "$(cat ../cargo.log)" "certs none /own.pem"
   prompt
   is "$NIX_SSL_CERT_FILE" /private/etc/ssl/cert.pem
 done

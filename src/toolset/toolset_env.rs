@@ -290,6 +290,8 @@ impl Toolset {
             env.remove(key);
         }
         env.extend(self.env_with_path_without_tools(config).await?);
+        let mut removed = config.env_results().await?.env_remove.clone();
+        self.certificates(config).decide(&mut env, &mut removed);
         Ok(env)
     }
 }
