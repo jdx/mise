@@ -49,7 +49,7 @@ impl NixRoot {
                     .preview(&client, now)
                     .wrap_err_with(|| format!("cannot verify Nix inventory at {path}"))?;
                 info!(
-                    "{path} [dryrun] up to {count} unused Nix objects. A cleanup without --dry-run notes them first, and one at least 7 days later removes up to {BATCH} per run"
+                    "{path} [dryrun] up to {count} unused Nix objects. A cleanup without --dry-run removes those that an earlier one saw unused at least 7 days before, up to {BATCH} per run"
                 );
             } else {
                 let count = store
