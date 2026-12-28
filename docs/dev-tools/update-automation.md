@@ -164,7 +164,9 @@ owning group and publishes only that branch. Commits someone else pushed to the
 branch are replaced, so save any you need on another branch before ticking the
 box. When nothing is left to update, existing commits stay as they are.
 
-Publishing unticks the box. A run that publishes nothing, or fails after the
+mise unticks the box right before it pushes. If it cannot, or if someone changed
+the box since the check, it pushes nothing: a box left ticked would let a later
+run replace commits pushed since. A run that publishes nothing, or fails after the
 check, unticks it too so ticking it again retries. A run interrupted before
 finishing can leave the box ticked: untick it and tick it again.
 
