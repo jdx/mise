@@ -289,7 +289,14 @@ fn named(config: &str, flags: [&str; 2]) -> Option<PathBuf> {
         if flags.contains(&arg) {
             return args.next().map(PathBuf::from);
         }
-        let value = |flag: &&str| arg.strip_prefix(*flag)?.strip_prefix('=');
+        // What follows a short one can be attached to it.
+        let value = |flag: &&str| {
+            let rest = arg.strip_prefix(*flag)?;
+            let rest = rest
+                .strip_prefix('=')
+                .or((!flag.starts_with("--")).then_some(rest));
+            rest.filter(|rest| !rest.is_empty())
+        };
         if let Some(path) = flags.iter().find_map(value) {
             return Some(path.into());
         }
@@ -412,5 +419,6 @@ mod tests {
         );
         assert_eq!(user("--settings=x.xml"), Some("x.xml".into()));
         assert_eq!(user("-T4 -gs y.xml"), None);
+        assert_eq!(user("-gsy.xml\n-s/opt/x.xml"), Some("/opt/x.xml".into()));
     }
 }
