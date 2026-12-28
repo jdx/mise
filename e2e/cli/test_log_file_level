@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+# MISE_LOG_FILE_LEVEL sets the log file's level apart from the terminal's.
+touch mise.toml
+
+assert_not_contains "MISE_LOG_FILE=debug.log MISE_LOG_FILE_LEVEL=debug mise trust mise.toml 2>&1" "DEBUG"
+assert_contains "cat debug.log" "DEBUG"
+
+# a level flag is only known once the logger is set up; it moves the terminal alone
+assert_empty "MISE_LOG_FILE=quiet.log MISE_LOG_FILE_LEVEL=debug mise trust --quiet mise.toml 2>&1"
+assert_contains "cat quiet.log" "DEBUG"
+assert_contains "MISE_LOG_FILE=warn.log MISE_LOG_FILE_LEVEL=warn mise ls --debug 2>&1" "DEBUG"
+assert_not_contains "cat warn.log" "DEBUG"
+
+# without a level of its own, the file follows the terminal
+assert_contains "MISE_LOG_FILE=follow-debug.log mise ls --debug 2>&1" "DEBUG"
+assert_contains "cat follow-debug.log" "DEBUG"
+assert_succeed "MISE_LOG_FILE=follow-quiet.log mise trust --quiet mise.toml"
+assert_not_contains "cat follow-quiet.log" "trusted"
+
+# a file at trace leaves the terminal its debug lines
+assert_contains "MISE_LOG_FILE=trace.log MISE_LOG_FILE_LEVEL=trace mise ls --debug 2>&1" "DEBUG config: "
+assert_not_contains "MISE_LOG_FILE=trace.log MISE_LOG_FILE_LEVEL=trace mise ls --debug 2>&1" "TRACE"
+assert_contains "cat trace.log" "TRACE"
+
+# a file that cannot be opened raises nothing
+assert_not_contains "MISE_LOG_FILE=/dev/null/no.log MISE_LOG_FILE_LEVEL=debug mise trust mise.toml 2>&1" "DEBUG"
