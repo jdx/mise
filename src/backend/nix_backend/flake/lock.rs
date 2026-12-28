@@ -6,7 +6,9 @@ use super::{ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
 use eyre::{Result, WrapErr, bail, ensure, eyre};
-use jdix_nix_build::{ClosureProfile, FlakeLocker, LocalFlake, LockOutcome, printable_text};
+use jdix_nix_build::{
+    ClosureProfile, FlakeLocker, LocalFlake, LockChange, LockOutcome, LockTarget, printable_text,
+};
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -46,6 +48,110 @@ pub async fn lock(config: Arc<Config>, request: LockRequest) -> Result<()> {
     .await?
 }
 
+/// What an update of a lock would change, for a caller that writes it.
+pub struct Relock {
+    /// The text of `flake.nix`, which the new lock is for.
+    pub declared: String,
+    pub before: String,
+    pub after: String,
+    pub changes: Vec<InputChange>,
+}
+
+/// An input, by its path such as `dep` or `dep/nixpkgs`, and where the lock has
+/// it before and after. `None` where it has none.
+pub struct InputChange {
+    pub input: String,
+    pub from: Option<LockedAt>,
+    pub to: Option<LockedAt>,
+}
+
+/// Where a lock has an input.
+pub struct LockedAt {
+    /// Its address with its pins, without secrets, or the input it follows.
+    pub address: String,
+    pub last_modified: Option<u64>,
+}
+
+impl LockedAt {
+    fn new(target: &LockTarget) -> Self {
+        match target {
+            LockTarget::Locked { url, last_modified } => Self {
+                address: printable_text(&jdix_core::redact::url(url)),
+                last_modified: *last_modified,
+            },
+            other => Self {
+                address: shown(&other.to_string()),
+                last_modified: None,
+            },
+        }
+    }
+}
+
+/// Resolve `inputs` of the trusted flake in the current directory again, or
+/// all of them without any, and write nothing. The flake needs a lock.
+pub async fn relock(config: Arc<Config>, inputs: Vec<String>) -> Result<Relock> {
+    ensure_enabled()?;
+    tokio::task::spawn_blocking(move || {
+        let (project, _) = open_project(&config, "", false)?;
+        let dir = project.root.join(&project.flake_dir);
+        let path = dir.join("flake.lock");
+        let Some(before) = read(&path)? else {
+            bail!(outdated(&project, &dir, false));
+        };
+        warn_untracked(&project, &dir)?;
+        let source = project.snapshot(ClosureProfile::Nixpkgs)?;
+        let declared = flake_nix(&project, &source)?;
+        let locker = FlakeLocker::new(&declared, Some(&before)).update_inputs(&inputs);
+        let outcome = resolve(&locker, &source, LockMode::Preview)
+            .wrap_err_with(|| cannot_lock(&dir))?
+            .ok_or_else(|| eyre!(outdated(&project, &dir, true)))?;
+        for warning in outcome.warnings() {
+            warn!("{}", shown(warning));
+        }
+        let after = sorted(outcome.lock())?;
+        // Another order of the keys is no update.
+        let unchanged = sorted(&before).is_ok_and(|before| before == after);
+        if unchanged || !outcome.should_write() {
+            return Ok(Relock {
+                declared,
+                after: before.clone(),
+                before,
+                changes: vec![],
+            });
+        }
+        let changes = outcome.changes().iter().filter_map(input_change);
+        Ok(Relock {
+            declared,
+            before,
+            after,
+            changes: changes.collect(),
+        })
+    })
+    .await?
+}
+
+fn input_change(change: &LockChange) -> Option<InputChange> {
+    let (input, from, to) = match change {
+        LockChange::Added { input, to } => (input, None, Some(to)),
+        LockChange::Updated { input, from, to } => (input, Some(from), Some(to)),
+        LockChange::Removed { input } => (input, None, None),
+        // The enum can grow.
+        _ => return None,
+    };
+    Some(InputChange {
+        input: printable_text(input),
+        from: from.map(LockedAt::new),
+        to: to.map(LockedAt::new),
+    })
+}
+
+fn cannot_lock(dir: &Path) -> String {
+    format!(
+        "cannot lock the inputs of the flake in {}",
+        display_path(dir)
+    )
+}
+
 fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
     // Collected again, since joining an empty directory adds a slash.
     let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
@@ -65,12 +171,8 @@ fn lock_project(project: &Project, request: &LockRequest) -> Result<()> {
     if let Some(inputs) = &request.update {
         locker = locker.update_inputs(inputs);
     }
-    let Some(outcome) = resolve(&locker, &source, request.mode).wrap_err_with(|| {
-        format!(
-            "cannot lock the inputs of the flake in {}",
-            display_path(&dir)
-        )
-    })?
+    let Some(outcome) =
+        resolve(&locker, &source, request.mode).wrap_err_with(|| cannot_lock(&dir))?
     else {
         bail!(outdated(project, &dir, old.is_some()));
     };

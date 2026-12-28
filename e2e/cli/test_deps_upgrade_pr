@@ -504,3 +504,156 @@ assert_empty "$asked"
 rm gomod/bin/fails
 assert_contains "mise --cd gomod deps upgrade go --minimum-release-age 0s --pr 2>&1" "https://github.example/acme/app/pull/"
 assert "$asked" "example.com/open@1.0.0"
+
+# A submodule's new commit goes into the pull request as a gitlink, whether or
+# not the submodule is checked out. A verification task sees the new commit in
+# one that is, and the checkout is left as it was.
+cd "$HOME" || exit 1
+git init -q -b main dep
+git -C dep config user.email test@example.com
+git -C dep config user.name Test
+# It has a submodule of its own, which moves with it.
+git init -q -b main inner
+git -C inner -c user.email=test@example.com -c user.name=Test commit -q --allow-empty -m one
+git config --file dep/.gitmodules submodule.inner.path inner
+git config --file dep/.gitmodules submodule.inner.url https://git.example/inner
+# The name of a file does not have to be UTF-8, except on macOS.
+echo one >dep/file
+[ "$(uname -s)" = Darwin ] || echo one >"dep/$(printf '\377')"
+git -C dep add .
+git -C dep update-index --add --cacheinfo "160000,$(git -C inner rev-parse HEAD),inner"
+git -C dep commit -qm one
+old=$(git -C dep rev-parse HEAD)
+git clone -q "$REMOTE" submodules
+cd submodules || exit 1
+git config user.email test@example.com
+git config user.name Test
+git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+git config --global "url.file://$HOME/dep.insteadOf" https://git.example/dep
+git config --global "url.file://$HOME/inner.insteadOf" https://git.example/inner
+export GIT_ALLOW_PROTOCOL=file:http
+for name in here absent; do
+  git config --file .gitmodules submodule.$name.path $name
+  git config --file .gitmodules submodule.$name.url https://git.example/dep
+  git update-index --add --cacheinfo "160000,$old,$name"
+  mkdir $name
+done
+cat >>mise.toml <<'TOML'
+
+[tasks.same-commit]
+run = """
+test "$(git -C here rev-parse HEAD)" = "$(git ls-files --stage here | cut -d' ' -f2)"
+test "$(git -C here log -1 --format=%s)" = two
+test "$(git -C here/inner log -1 --format=%s)" = two
+echo leftover >here/leftover
+echo leftover >here/inner/leftover
+git -C here submodule --quiet update --init late
+"""
+[tasks.old-commit]
+run = "git -C here checkout -q main"
+[tasks.checks-out-old]
+run = """
+git submodule --quiet update absent
+git -C absent checkout -q HEAD~1
+"""
+[tasks.moved-head]
+run = "git commit -q --allow-empty -m moved"
+[tasks.hidden-edit]
+run = """
+git -C here update-index --assume-unchanged file
+echo edited >here/file
+"""
+TOML
+git add mise.toml .gitmodules
+git commit -qm "add submodules"
+git push -q "$REMOTE" HEAD:main
+git submodule --quiet update --init --recursive here
+git -C here switch -q main
+git -C here/inner switch -q main
+inner=$(git -C here/inner rev-parse HEAD)
+git -C "$HOME/inner" -c user.email=test@example.com -c user.name=Test commit -q --allow-empty -m two
+git -C "$HOME/dep" update-index --cacheinfo "160000,$(git -C "$HOME/inner" rev-parse HEAD),inner"
+# One that only the new commit has.
+git config --file "$HOME/dep/.gitmodules" submodule.late.path late
+git config --file "$HOME/dep/.gitmodules" submodule.late.url https://git.example/inner
+git -C "$HOME/dep" add .gitmodules
+git -C "$HOME/dep" update-index --add --cacheinfo "160000,$inner,late"
+git -C "$HOME/dep" commit -qm two
+new=$(git -C "$HOME/dep" rev-parse HEAD)
+mise trust -q
+assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "the submodule here changed during verification"
+assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "submodules of submodules, which are not checked out: here/late."
+assert "git -C here branch --show-current" "main"
+# One that the task checks out has to have the new commit too. It stays
+# registered.
+git submodule --quiet init absent
+assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify checks-out-old" "the submodule absent changed during verification"
+assert_fail "test -e absent/.git"
+assert "git config submodule.absent.url" "https://git.example/dep"
+git config --remove-section submodule.absent
+# With another commit checked out nothing is put back, but how to do it is said.
+start=$(git rev-parse HEAD)
+assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify moved-head" "these submodules can still have the new commits: absent, here."
+git reset -q --soft "$start"
+git update-index --cacheinfo "160000,$old,absent" --cacheinfo "160000,$old,here"
+git submodule --quiet update --checkout --recursive -- ':(literal)here'
+assert_empty "git status --porcelain"
+git -C here switch -q main
+git -C here/inner switch -q main
+assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify hidden-edit" "the submodule here changed during verification"
+assert "cat here/file" "one"
+assert_not_contains "git -C here ls-files -v" "h file"
+assert_contains "mise deps upgrade git-submodule --pr --pr-verify same-commit 2>&1" "without these submodules, which are not checked out: absent"
+assert "git -C $REMOTE diff --raw --no-abbrev --no-renames main mise/deps-git-submodule | cut -d' ' -f1-5" ":160000 160000 $old $new M	absent
+:160000 160000 $old $new M	here"
+assert "git -C $REMOTE log -1 --format=%s mise/deps-git-submodule" "Update git submodules"
+assert_contains "grep '\"POST\"' $API_LOG | tail -1" "| absent | ${old:0:7} | ${new:0:7} |"
+assert_empty "git status --porcelain --ignore-submodules=none"
+assert "git -C here rev-parse HEAD" "$old"
+assert "git -C here branch --show-current" "main"
+assert "git -C here/inner rev-parse HEAD" "$inner"
+assert "git -C here/inner branch --show-current" "main"
+assert_fail "test -e absent/.git"
+assert_fail "test -e here/late/.git"
+assert_fail "git -C here config --local --get-regexp '^submodule.late'"
+
+# Once the base has the commits, the pull request closes.
+for name in here absent; do git update-index --cacheinfo "160000,$new,$name"; done
+git commit -qm "updated"
+git push -q "$REMOTE" HEAD:main
+git submodule --quiet update --recursive here
+assert_contains "mise deps upgrade git-submodule --pr 2>&1" "closing pull request"
+
+# A Nix flake's inputs go into the pull request as an edit of flake.lock.
+case "$(uname -s)" in
+  Linux | Darwin) ;;
+  *) exit 0 ;;
+esac
+cd "$HOME" || exit 1
+git init -q -b main input
+git -C input config user.email test@example.com
+git -C input config user.name Test
+echo '{ outputs = { self }: { }; }' >input/flake.nix
+git -C input add flake.nix
+git -C input commit -qm one
+old=$(git -C input rev-parse HEAD)
+git clone -q "$REMOTE" flake
+cd flake || exit 1
+git config user.email test@example.com
+git config user.name Test
+git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+echo "{ inputs.input.url = \"git+file://$(cd ../input && pwd -P)\"; outputs = { self, input }: { }; }" >flake.nix
+git add flake.nix
+mise trust -q
+mise nix lock
+git add flake.lock
+git commit -qm "add a flake"
+git push -q "$REMOTE" HEAD:main
+git -C ../input commit -q --allow-empty -m two
+new=$(git -C ../input rev-parse HEAD)
+assert_contains "mise deps upgrade nix --pr 2>&1" "https://github.example/acme/app/pull/"
+assert "git -C $REMOTE diff --name-only main mise/deps-nix" "flake.lock"
+assert "git -C $REMOTE show mise/deps-nix:flake.lock | jq -r .nodes.input.locked.rev" "$new"
+assert "git -C $REMOTE log -1 --format=%s mise/deps-nix" "Update Nix flake inputs"
+assert_contains "grep '\"POST\"' $API_LOG | tail -1" "| input | ${old:0:7} ("
+assert_empty "git status --porcelain"

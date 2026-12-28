@@ -15,10 +15,17 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci};
+use super::submodules::{self, Gitlinks};
+use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes, terraform};
 
 /// Every planner, in the order mise's own groups run them.
-const PLANNERS: &[&dyn Planner] = &[&ci::actions::Actions, &ci::docker::Docker];
+const PLANNERS: &[&dyn Planner] = &[
+    &ci::actions::Actions,
+    &ci::docker::Docker,
+    &submodules::Submodules,
+    &flakes::Flake,
+    &terraform::Terraform,
+];
 
 /// A provider that works out its edits ahead.
 #[async_trait(?Send)]
@@ -33,8 +40,8 @@ pub(super) trait Planner: Sync {
     fn takes(&self) -> Takes;
 
     /// Whether the project at `root` has anything it updates, which gives the
-    /// project a group of mise's own. It reads files only: nothing is
-    /// downloaded, and no tool is run.
+    /// project a group of mise's own. It only reads the repository: nothing is
+    /// downloaded, and no tool of the project's is run.
     fn used(&self, root: &Path) -> Result<bool>;
 
     /// The files at `root` that hold the versions it moves, if it has files of
@@ -46,6 +53,12 @@ pub(super) trait Planner: Sync {
 
     /// What to change at `root`, which is canonical. It writes nothing there.
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan>;
+
+    /// Whether there are packages that only move with `--bump`, which `names`
+    /// then leaves out without it.
+    fn has_bump_only(&self) -> bool {
+        false
+    }
 
     /// The names of the packages an update could move, which the globs of a
     /// group match. One that can read them from the files does so here.
@@ -105,6 +118,10 @@ impl Change {
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     edits: BTreeMap<PathBuf, (String, String)>,
+    links: BTreeMap<PathBuf, PathBuf>,
+    /// The commits to record for submodules, for a plan at the root of the
+    /// repository.
+    pub gitlinks: Gitlinks,
 }
 
 impl Plan {
@@ -115,9 +132,19 @@ impl Plan {
         self.edits.insert(root.join(path), (before, after));
     }
 
+    /// Marks the symlink at `path`, relative to `root`, as an input that has to
+    /// lead to `target` when the plan is applied.
+    pub(super) fn link(&mut self, root: &Path, path: &Path, target: &Path) {
+        self.links.insert(root.join(path), root.join(target));
+    }
+
     fn into_planned(self) -> super::Planned {
         let changes = self.changes.into_iter().filter(|change| !change.deferred);
-        super::Planned::files(changes.map(Change::into_planned).collect(), self.edits)
+        let changes = changes.map(Change::into_planned).collect();
+        super::Planned {
+            links: self.links,
+            ..super::Planned::files(changes, self.edits, self.gitlinks)
+        }
     }
 }
 
@@ -130,11 +157,6 @@ pub(super) fn find(name: &str) -> Option<&'static dyn Planner> {
 fn names_of(which: impl Fn(Takes) -> bool, or: &str) -> String {
     let names = PLANNERS.iter().filter(|p| which(p.takes()));
     names.map(|p| p.name()).join(or)
-}
-
-/// The names of all planners, joined with `or`.
-pub(super) fn all(or: &str) -> String {
-    names_of(|_| true, or)
 }
 
 /// The names of the planners that take `--exclude-path`.
@@ -250,7 +272,11 @@ pub(super) async fn run(
     if opts.pr {
         return Ok(Some(plan.into_planned()));
     }
+    bump::check_links(&plan.links)?;
     bump::commit(&plan.edits)?;
+    if !plan.gitlinks.is_empty() {
+        submodules::apply(&dunce::canonicalize(".")?, &plan.gitlinks)?;
+    }
     Ok(None)
 }
 

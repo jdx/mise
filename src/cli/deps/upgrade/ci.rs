@@ -15,7 +15,9 @@ fn workflow(path: &Path) -> bool {
         )
 }
 
-fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<PathBuf>> + '_ {
+/// Everything in the project at `root` that Git does not ignore, except for
+/// what other projects own.
+pub(super) fn walk(root: &Path) -> ignore::Walk {
     ignore::WalkBuilder::new(root)
         .hidden(false)
         .filter_entry(|entry| {
@@ -27,33 +29,36 @@ fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<PathBuf>> + 
                     && entry.path().join(".git").exists()))
         })
         .build()
-        .filter_map(move |entry| match entry {
-            Ok(entry) if actions && entry.file_type()?.is_symlink() => {
-                let path = entry.path().strip_prefix(root).expect("walked below root");
-                if (path == Path::new(".github") || path == Path::new(".github/workflows"))
-                    || workflow(path)
-                    || actions::is_config(path)
-                    || matches!(
-                        path.file_name().and_then(|s| s.to_str()),
-                        Some("action.yml" | "action.yaml" | "actions.lock")
-                    )
-                    || entry.path().join("action.yml").is_file()
-                    || entry.path().join("action.yaml").is_file()
-                {
-                    Some(Err(eyre::eyre!(
-                        "refusing to follow symlink {}",
-                        path.display()
-                    )))
-                } else {
-                    None
-                }
+}
+
+pub(super) fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<PathBuf>> + '_ {
+    walk(root).filter_map(move |entry| match entry {
+        Ok(entry) if actions && entry.file_type()?.is_symlink() => {
+            let path = entry.path().strip_prefix(root).expect("walked below root");
+            if (path == Path::new(".github") || path == Path::new(".github/workflows"))
+                || workflow(path)
+                || actions::is_config(path)
+                || matches!(
+                    path.file_name().and_then(|s| s.to_str()),
+                    Some("action.yml" | "action.yaml" | "actions.lock")
+                )
+                || entry.path().join("action.yml").is_file()
+                || entry.path().join("action.yaml").is_file()
+            {
+                Some(Err(eyre::eyre!(
+                    "refusing to follow symlink {}",
+                    path.display()
+                )))
+            } else {
+                None
             }
-            Ok(entry) if entry.file_type()?.is_file() => Some(Ok(entry
-                .into_path()
-                .strip_prefix(root)
-                .expect("walked below root")
-                .to_owned())),
-            Ok(_) => None,
-            Err(err) => Some(Err(err.into())),
-        })
+        }
+        Ok(entry) if entry.file_type()?.is_file() => Some(Ok(entry
+            .into_path()
+            .strip_prefix(root)
+            .expect("walked below root")
+            .to_owned())),
+        Ok(_) => None,
+        Err(err) => Some(Err(err.into())),
+    })
 }

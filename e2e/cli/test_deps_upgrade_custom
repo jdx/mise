@@ -150,6 +150,8 @@ SH
 assert_contains "mise deps upgrade hex --dry-run" "plug 1.2 -> 2.0"
 assert_contains "mise deps upgrade hex --bump --dry-run --json" '"breaking":true'
 assert_not_contains "mise deps upgrade hex --dry-run --json --package plug" '"name":"ecto"'
+assert_not_contains "mise deps upgrade hex --dry-run --json --exclude-package 'ec*'" '"name":"ecto"'
+assert_contains "mise deps upgrade hex --dry-run --json --exclude-package 'ec*'" '"name":"plug"'
 assert_not_contains "mise deps upgrade hex --dry-run --minimum-release-age 2025-06-01" "plug"
 assert_fail_contains "BAD=invalid mise deps upgrade hex --dry-run" "invalid upgrade plan"
 assert_fail_contains "BAD='[] []' mise deps upgrade hex --dry-run" "invalid upgrade plan"
@@ -239,10 +241,10 @@ assert_fail_contains "mise deps upgrade hex" "installed plugin name"
 
 # One with the name of mise's own does not stop the project's others.
 # schema: invalid
-cat >mise.toml <<'TOML'
+cat >mise.toml <<TOML
 [deps.docker.upgrade]
-files = ["missing"]
-run = "touch ran"
+files = ["mix.exs"]
+run = "touch '$PWD/ran'"
 [deps.hex.upgrade]
 files = ["mix.exs"]
 run = "echo next >mix.exs"

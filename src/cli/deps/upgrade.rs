@@ -4,20 +4,26 @@ mod bump;
 mod cargo_lock;
 mod ci;
 mod custom;
+mod flakes;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod inputs;
+pub(in crate::cli) mod limits;
 pub(in crate::cli) mod planner;
+pub(in crate::cli) mod submodules;
+mod terraform;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eyre::{Result, WrapErr, bail};
+use indexmap::IndexMap;
 
 use crate::config::{Config, Settings, SettingsExt};
 use crate::deps::{DepsCommand, DepsEngine};
 use crate::toolset::ToolsetBuilder;
+use limits::Limits;
 
 // A project file can be public within a private checkout. Preserve
 // that boundary when package managers and hooks work on copies.
@@ -35,10 +41,16 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
-/// Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
-/// Compose files and GitHub workflows. Add --bump for numeric Hub tags.
+/// Select docker explicitly to pin the container images in Dockerfiles,
+/// Compose files and GitHub workflows. Add --bump for numeric tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
+/// Select git-submodule explicitly to move submodules to newer commits of
+/// their branch, or from one version tag to the next.
+/// Select nix explicitly to update the inputs in flake.lock, without Nix.
+/// Select terraform explicitly to update .terraform.lock.hcl files here and in
+/// subdirectories. Add --bump to raise provider and module constraints in *.tf
+/// files. Neither Terraform nor OpenTofu is run.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -69,31 +81,46 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     minimum_release_age: Option<String>,
 
-    /// Raise requirements, advance Docker tags or allow major GitHub Actions updates
+    /// Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements that
-    /// already accept the new release. Skips path, git and complex ranges.
+    /// already accept the new release. Skips path, git and, except for
+    /// Terraform, complex ranges.
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with docker (repeatable)
+    /// Skip this project-relative file or directory with docker or terraform (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Skip a named GitHub Action or Docker image (repeatable)
+    /// Leave a package, GitHub Action, Docker image, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
+    ///
+    /// A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an
+    /// exact name for github-actions, docker, git-submodule, nix and terraform.
+    /// An update that would still move the package, because another one needs a
+    /// newer release of it, fails and leaves the lockfile alone. uv and custom
+    /// `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
+
+    /// Take only releases of a Cargo or npm package within a range, as in 'typescript=<7' (repeatable)
+    ///
+    /// NAME is a glob, and RANGE is what Cargo or npm calls one. Limits
+    /// --bump as well as updates within the requirement. Cargo needs 1.97 or
+    /// newer.
+    #[usage(long, value_name = "NAME=RANGE")]
+    allowed_version: Vec<String>,
 
     /// Leave an action or image that names a tag on a tag, as mise's own
     /// `[upgrade_prs]` groups do, rather than pin it to a commit or digest.
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
+    /// Exempt a crate, npm package, GitHub Actions repository, Docker image, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -111,13 +138,15 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, or the workflows, Dockerfiles and Compose files docker and
-    /// github-actions edit) to the `mise/deps-<provider>` branch, or `mise/deps` without a
-    /// provider (`--pr-branch`), pushes it to the `origin` remote, and opens or
-    /// updates a pull request against the current branch (`--pr-base`). A
-    /// change to any other tracked file stops the pull request, and new files
-    /// it does not own are left out. The tools it runs do not see GitHub token
-    /// variables. The checkout is left as it was.
+    /// --bump edits, the workflows, Dockerfiles and Compose files docker and
+    /// github-actions edit, flake.lock, the files terraform edits, or the commits
+    /// git-submodule records) to the `mise/deps-<provider>` branch, or
+    /// `mise/deps` without a provider
+    /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
+    /// a pull request against the current branch (`--pr-base`). A change to any
+    /// other tracked file stops the pull request, and new files it does not own
+    /// are left out. The tools it runs do not see GitHub token variables. The
+    /// checkout is left as it was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
     /// that changes nothing closes the pull request mise opened once every
@@ -241,10 +270,20 @@ impl DepsUpgrade {
 
     /// Discovers and plans the update. Returns what is left to run, or
     /// nothing when this was a preview or the update is already written.
-    async fn prepare(self) -> Result<Option<Upgrades>> {
+    async fn prepare(mut self) -> Result<Option<Upgrades>> {
         let planner = self.provider.as_deref().and_then(planner::find);
         if !self.exclude_path.is_empty() && !planner.is_some_and(|p| p.takes().exclude_path) {
             bail!("--exclude-path requires {}", planner::excluding_paths());
+        }
+        let mut allowed = IndexMap::new();
+        for arg in &self.allowed_version {
+            let Some((name, range)) = arg.split_once('=') else {
+                bail!("--allowed-version takes NAME=RANGE, such as 'typescript=<7', not {arg:?}");
+            };
+            allowed.insert(name.trim().to_string(), range.trim().to_string());
+        }
+        if !allowed.is_empty() && !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
+            bail!("--allowed-version requires the cargo or npm provider");
         }
         if let Some(planner) = planner {
             if !self.age_exclude.is_empty() && !planner.takes().release_age {
@@ -259,18 +298,26 @@ impl DepsUpgrade {
                 ..Default::default()
             }));
         }
-        if !self.exclude_package.is_empty() {
-            bail!("--exclude-package requires {}", planner::all(" or "));
-        }
+        let limits = match self.provider.as_deref() {
+            Some(provider) => Limits::new(provider, &self.exclude_package, &allowed)?,
+            None if !self.exclude_package.is_empty() => {
+                bail!("--exclude-package requires a provider")
+            }
+            None => Limits::default(),
+        };
+        let limits = std::sync::Arc::new(limits);
         let mut upgrades = discover(
             self.provider.as_deref(),
             self.minimum_release_age.as_deref(),
         )
         .await?;
         let locks = &mut upgrades.locks;
+        for lock in locks.iter_mut() {
+            lock.limits = limits.clone();
+        }
         if !self.age_exclude.is_empty() {
-            if self.provider.as_deref() != Some("cargo") {
-                bail!("--age-exclude requires the cargo provider");
+            if !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
+                bail!("--age-exclude requires the cargo or npm provider");
             }
             locks[0].age_exclude.extend(self.age_exclude);
         }
@@ -278,8 +325,10 @@ impl DepsUpgrade {
             && let Some(provider) = upgrades.custom.first_mut()
         {
             if provider.refresh().is_some() {
-                if self.json || self.bump || !self.package.is_empty() {
-                    bail!("upgrade.run does not support --json, --bump or --package");
+                if self.json || self.bump || !self.package.is_empty() || !limits.is_empty() {
+                    bail!(
+                        "upgrade.run does not support --json, --bump, --package or --exclude-package"
+                    );
                 }
             } else {
                 if self.json && !self.dry_run {
@@ -290,12 +339,24 @@ impl DepsUpgrade {
                     packages: self.package,
                     json: self.json,
                     breaking: None,
+                    limits,
                 };
             }
             return Ok(Some(upgrades));
         }
         if self.json && !(self.bump && self.dry_run) {
             bail!("--json requires --bump --dry-run");
+        }
+        // --exclude-package wins over --package.
+        let named = !self.package.is_empty();
+        let cargo = self.provider.as_deref() == Some("cargo");
+        self.package
+            .retain(|spec| !limits.excludes(if cargo { cargo_spec_name(spec) } else { spec }));
+        if named && self.package.is_empty() {
+            if self.json {
+                miseprintln!("[]");
+            }
+            return Ok(self.pr.then(Upgrades::default));
         }
         if self.bump {
             if !matches!(self.provider.as_deref(), Some("cargo" | "npm")) {
@@ -343,6 +404,8 @@ impl DepsUpgrade {
                 bail!("--package requires cargo, bundler, go or --bump");
             }
             locks[0].select(self.package)?;
+        } else if !limits.is_empty() && !locks[0].leave_out_excluded()? {
+            return Ok(self.pr.then(Upgrades::default));
         }
         Ok(Some(upgrades))
     }
@@ -357,7 +420,20 @@ pub(in crate::cli) struct ProjectLock {
     /// The releases that need not be older than `cutoff`.
     fixes: std::sync::Arc<advisories::Fixes>,
     cutoff: Option<jiff::Timestamp>,
+    /// The packages it leaves alone, and the releases it may take of others.
+    limits: std::sync::Arc<Limits>,
     command: DepsCommand,
+}
+
+/// Makes embedded aube's `cmd` resolve only what the manifests need, rather
+/// than refresh every package.
+fn install_instead_of_update(cmd: &mut DepsCommand) {
+    cmd.args[1] = "install".into();
+    cmd.args.retain(|arg| arg != "--no-save");
+    cmd.description = cmd
+        .description
+        .replace("aube update", "aube install")
+        .replace(" --no-save", "");
 }
 
 /// The packages, or releases of them, that aube takes at any age.
@@ -378,12 +454,7 @@ impl ProjectLock {
             cmd.args.push("--workspace".into());
             cmd.description.push_str(" --workspace");
         } else {
-            cmd.args[1] = "install".into();
-            cmd.args.retain(|arg| arg != "--no-save");
-            cmd.description = cmd
-                .description
-                .replace("aube update", "aube install")
-                .replace(" --no-save", "");
+            install_instead_of_update(cmd);
         }
     }
 
@@ -394,6 +465,8 @@ impl ProjectLock {
             cmd.args.truncate(1);
             cmd.description = "go get".to_owned();
         }
+        // Bundler also updates what the named gems share with others.
+        let conservative = self.provider == "bundler" && !self.limits.is_empty();
         for package in packages {
             if self.provider == "go" {
                 if package.starts_with('-')
@@ -430,6 +503,10 @@ impl ProjectLock {
             }
             cmd.args.push(format!("--package={package}"));
             cmd.description.push_str(&format!(" -p {package}"));
+        }
+        if conservative {
+            cmd.args.push("--conservative".into());
+            cmd.description.push_str(" --conservative");
         }
         Ok(())
     }
@@ -487,7 +564,10 @@ impl ProjectLock {
                 .trim_end_matches(['\r', '\n'])
                 .to_owned())
         };
-        if self.provider == "npm" && self.cutoff.is_some() && !self.fixes.is_empty() {
+        if self.provider == "npm"
+            && self.cutoff.is_some()
+            && !(self.fixes.is_empty() && self.age_exclude.is_empty())
+        {
             // The variable takes the place of the project's own exceptions,
             // which it can set too.
             let own = match own_age_exceptions(env, remove) {
@@ -508,10 +588,12 @@ impl ProjectLock {
         let owner = match self.provider {
             "bundler" | "go" => return Ok(cmd),
             "cargo" => {
-                if self.cutoff.is_some() && !resolves_elsewhere(&query(root, &["--version"])?) {
-                    bail!(
-                        "--minimum-release-age requires Cargo 1.97 or newer for isolated lockfile resolution"
-                    );
+                if self.verifies_cargo() && !resolves_elsewhere(&query(root, &["--version"])?) {
+                    let limit = match self.cutoff {
+                        Some(_) => "--minimum-release-age",
+                        None => "excluding packages or limiting their versions",
+                    };
+                    bail!("{limit} requires Cargo 1.97 or newer for isolated lockfile resolution");
                 }
                 let mut manifest = PathBuf::from(query(
                     root,
@@ -683,6 +765,9 @@ impl ProjectLock {
                 bail!(
                     "commit the new local gem paths in Gemfile.lock before opening an upgrade PR"
                 );
+            }
+            if path.file_name().is_some_and(|name| name != "go.sum") {
+                self.limits.check(&path, &original, &updated)?;
             }
             edits.insert(path, (original, updated));
         }
@@ -875,6 +960,9 @@ impl PlannedChange {
 pub(in crate::cli) struct Planned {
     pub changes: Vec<PlannedChange>,
     edit: PlannedEdit,
+    /// Symlinks the update was planned with, and where each has to lead. All by
+    /// absolute path.
+    links: BTreeMap<PathBuf, PathBuf>,
 }
 
 #[derive(Debug)]
@@ -882,8 +970,9 @@ enum PlannedEdit {
     /// New manifest requirements, then a lockfile refresh to match them.
     Bump(Box<(ProjectLock, bump::Plan)>),
     /// Whole files, keyed by absolute path, as (before, after). Unchanged
-    /// entries are inputs that must still read as they did when planned.
-    Files(BTreeMap<PathBuf, (String, String)>),
+    /// entries are inputs that must still read as they did when planned. With
+    /// them, the commits to record for submodules.
+    Files(BTreeMap<PathBuf, (String, String)>, submodules::Gitlinks),
 }
 
 impl Planned {
@@ -891,13 +980,28 @@ impl Planned {
         Self {
             changes: plan.planned_changes(),
             edit: PlannedEdit::Bump(Box::new((lock, plan))),
+            links: BTreeMap::new(),
         }
     }
 
-    fn files(changes: Vec<PlannedChange>, files: BTreeMap<PathBuf, (String, String)>) -> Self {
+    fn files(
+        changes: Vec<PlannedChange>,
+        files: BTreeMap<PathBuf, (String, String)>,
+        gitlinks: submodules::Gitlinks,
+    ) -> Self {
         Self {
             changes,
-            edit: PlannedEdit::Files(files),
+            edit: PlannedEdit::Files(files, gitlinks),
+            links: BTreeMap::new(),
+        }
+    }
+
+    /// The commits this update records for submodules, by path from the root
+    /// of the repository.
+    pub(in crate::cli) fn gitlinks(&self) -> Option<&submodules::Gitlinks> {
+        match &self.edit {
+            PlannedEdit::Bump(_) => None,
+            PlannedEdit::Files(_, gitlinks) => Some(gitlinks),
         }
     }
 
@@ -905,7 +1009,7 @@ impl Planned {
     pub(in crate::cli) fn edited(&self) -> Vec<&PathBuf> {
         let files = match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.files(),
-            PlannedEdit::Files(files) => files,
+            PlannedEdit::Files(files, _) => files,
         };
         files
             .iter()
@@ -918,7 +1022,7 @@ impl Planned {
     pub(in crate::cli) fn inputs(&self) -> Vec<&PathBuf> {
         match &self.edit {
             PlannedEdit::Bump(_) => vec![],
-            PlannedEdit::Files(files) => files
+            PlannedEdit::Files(files, _) => files
                 .iter()
                 .filter(|(_, (before, after))| before == after)
                 .map(|(path, _)| path)
@@ -930,7 +1034,7 @@ impl Planned {
     pub(in crate::cli) fn lock(&self) -> Option<&ProjectLock> {
         match &self.edit {
             PlannedEdit::Bump(bump) => Some(&bump.0),
-            PlannedEdit::Files(_) => None,
+            PlannedEdit::Files(..) => None,
         }
     }
 
@@ -940,8 +1044,12 @@ impl Planned {
     ) -> Result<Option<(PathBuf, String)>> {
         match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.apply(&bump.0, pr).await,
-            PlannedEdit::Files(files) => {
+            PlannedEdit::Files(files, gitlinks) => {
+                bump::check_links(&self.links)?;
                 bump::commit(files)?;
+                if let Some((root, _)) = pr {
+                    submodules::stage(root, gitlinks)?;
+                }
                 Ok(None)
             }
         }
@@ -1091,6 +1199,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         let mut lock = ProjectLock {
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
+            limits: Default::default(),
             cutoff,
             provider,
             manifest,
@@ -1305,11 +1414,9 @@ pub(in crate::cli) async fn run_updates(
         };
         if matches!(lock.provider, "bundler" | "go") {
             lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())?;
-        } else if lock.provider == "cargo"
-            && let Some(cutoff) = lock.cutoff
-        {
+        } else if lock.verifies_cargo() {
             let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
-            let contents = lock.update_cargo(&cmd, cutoff, accepted, execute).await?;
+            let contents = lock.update_cargo(&cmd, accepted, execute).await?;
             verified = Some((lock.lockfile.clone(), contents));
         } else if lock.provider == "cargo" {
             let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
@@ -1336,11 +1443,19 @@ pub(in crate::cli) async fn run_updates(
             if kept != updated && std::fs::read_to_string(&lock.lockfile)? == updated {
                 crate::file::write_atomic(&lock.lockfile, &kept)?;
             }
+        } else if lock.provider == "npm" && !lock.limits.is_empty() {
+            lock.update_npm(cmd, &env, &remove, execute).await?;
         } else {
             execute(&cmd)?;
         }
     }
     Ok(verified)
+}
+
+/// The package a Cargo package spec that mise takes names.
+fn cargo_spec_name(spec: &str) -> &str {
+    let package = spec.rsplit_once('#').map_or(spec, |(_, package)| package);
+    package.split_once('@').map_or(package, |(name, _)| name)
 }
 
 /// Whether `spec` is a Cargo package spec mise passes to `cargo update`:

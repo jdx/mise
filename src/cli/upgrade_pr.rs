@@ -106,6 +106,17 @@ impl PrOptions {
         Ok(files)
     }
 
+    /// The commits the update records for submodules, by path from the root of
+    /// the repository.
+    fn gitlinks(&self) -> deps_upgrade::submodules::Gitlinks {
+        let planned = self.upgrades.planned.iter();
+        let links = planned.filter_map(|planned| planned.gitlinks());
+        links
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     /// Whether the description gets a rebase box: `mise upgrade --pr` runs,
     /// which the generated workflow repeats with `--pr-rebase`.
     fn rebasable(&self) -> bool {
@@ -599,7 +610,10 @@ where
     } else {
         git.config_files()?
     };
+    let gitlinks = opts.gitlinks();
     let start = Start {
+        checkouts: deps_upgrade::submodules::Checkouts::read(&git.root, &gitlinks)?,
+        gitlinks,
         git_configs: SavedFiles::read(git_configs, [])?,
         head,
         // Config, lockfiles and sidecars outside the commit, such as a parent
@@ -651,6 +665,11 @@ where
         .into_iter()
         .rev()
         .filter(|_| restore_git)
+        // `start.checkouts` puts back the ones the update moved.
+        .filter(|(root, _)| {
+            let path = root.strip_prefix(&git.root);
+            !path.is_ok_and(|path| start.gitlinks.contains_key(path))
+        })
         .map(|(root, head)| {
             if !root.join(".git").exists() || canonical(&root) != root {
                 bail!("submodule checkout changed: {}", root.display());
@@ -666,11 +685,14 @@ where
     let failures = failures
         .into_iter()
         .chain(restore_git.then(|| git.restore(&status_before)))
+        // Its index has the submodules' commits from before again.
+        .chain(restore_git.then(|| start.checkouts.restore()))
         .chain(head_result.is_ok().then(|| start.saved.restore()))
         .chain(head_result.is_ok().then(|| start.untracked.restore()))
         .chain([config_result, head_result])
         .filter_map(Result::err)
         .map(|err| format!("{err:#}"))
+        .chain(start.checkouts.left_moved().filter(|_| !restore_git))
         .collect_vec();
     if let Ok(Some(pr)) = &result {
         miseprintln!("{}", pr.html_url);
@@ -923,6 +945,11 @@ struct Start {
     /// The lockfiles' sidecar directories before the upgrade.
     sidecar_dirs: Vec<PathBuf>,
     untracked: UntrackedFiles,
+    /// The submodules the update moves.
+    gitlinks: deps_upgrade::submodules::Gitlinks,
+    /// Their checkouts, which a verification task gets as the pull request
+    /// has them.
+    checkouts: deps_upgrade::submodules::Checkouts,
 }
 
 impl Start {
@@ -1222,6 +1249,9 @@ where
         git.check_head(&start.head)?;
         let created = remove_new_fragments(&git.root, &fragments);
         verified_cargo = update?;
+        if opts.verify.is_some() {
+            start.checkouts.update_to_verify()?;
+        }
         if !created.is_empty() {
             bail!(
                 "dependency resolution created {}, so no pull request was opened",
@@ -1279,10 +1309,16 @@ where
         Ok(git
             .changed_paths()?
             .into_keys()
-            .filter(|path| candidates.contains(&git.root.join(path)))
+            .filter(|path| {
+                start.gitlinks.contains_key(path) || candidates.contains(&git.root.join(path))
+            })
             // Without a tool upgrade, a new config or lockfile the update
             // created is not one of its files and stays out.
-            .filter(|path| opts.tools || start.project.locks.contains(path))
+            .filter(|path| {
+                opts.tools
+                    || start.project.locks.contains(path)
+                    || start.gitlinks.contains_key(path)
+            })
             .collect())
     };
     // Without a tool upgrade, nothing but the update's own files belongs in
@@ -1299,7 +1335,7 @@ where
             .filter(|(_, untracked)| !untracked)
             .map(|(path, _)| path);
         for file in changed {
-            if !start.project.locks.contains(&file) {
+            if !start.project.locks.contains(&file) && !start.gitlinks.contains_key(&file) {
                 bail!(
                     "{} changed {when}, so no pull request was opened",
                     file.display()
@@ -1563,7 +1599,7 @@ where
     git.check_head(&start.head)?;
     let commit = git.commit_paths(
         &start.head.commit,
-        &files,
+        (&files, &start.gitlinks),
         &message,
         &target.branch,
         !opts.upgrades.is_empty() && opts.verify.is_some(),
@@ -1661,6 +1697,10 @@ where
             );
         }
         check_owned("during verification")?;
+        start
+            .checkouts
+            .check_verified()
+            .wrap_err("no pull request was opened")?;
         let now = changed_files()?;
         let rewritten = now
             .iter()
@@ -4084,12 +4124,13 @@ impl GitRepo {
         Ok(paths)
     }
 
-    /// Commits `files` as they are in the working tree on top of HEAD, without
+    /// Commits `files` as they are in the working tree, and the submodules
+    /// among them at the commits `gitlinks` has, on top of HEAD, without
     /// moving HEAD, touching the index or running hooks, and returns the commit.
     fn commit_paths(
         &self,
         head: &str,
-        files: &[PathBuf],
+        (files, gitlinks): (&[PathBuf], &deps_upgrade::submodules::Gitlinks),
         message: &str,
         branch: &str,
         verify_tree: bool,
@@ -4104,9 +4145,18 @@ impl GitRepo {
         self.read(with_index(&["read-tree", head]), None)?;
         // The paths are file names, not patterns: `[` or `*` in one must not
         // stage another file.
-        let mut add = with_index(&["--literal-pathspecs", "add", "--all", "--"]);
-        add.args(files);
-        self.read(add, None)?;
+        let (links, files): (Vec<_>, Vec<_>) =
+            files.iter().partition(|file| gitlinks.contains_key(*file));
+        if !files.is_empty() {
+            let mut add = with_index(&["--literal-pathspecs", "add", "--all", "--"]);
+            add.args(files);
+            self.read(add, None)?;
+        }
+        if !links.is_empty() {
+            // Not from the working tree, where they may not be checked out.
+            let links = links.iter().map(|path| (*path, &gitlinks[*path].1));
+            deps_upgrade::submodules::set_index(&mut with_index(&[]), links)?;
+        }
         if verify_tree {
             // Compare against the private index, populated from the original
             // tree plus only the PR paths. The checkout index may suppress

@@ -526,16 +526,35 @@ compatible series, such as `2` or `0.5`. Exact npm pins stay exact. Simple
 path and workspace references stay untouched. mise skips packages with multiple
 Cargo aliases in one manifest. npm workspace-wide bumps need a shared lockfile.
 npm also checks simple overrides
-and resolutions. Use `--age-exclude NAME` for individual crates.io exceptions.
+and resolutions.
 Without `--bump`, `mise deps upgrade cargo --package serde` limits the lockfile
 refresh to that crate and required transitive changes.
 A plain `mise upgrade --deps --bump` still bumps only tool requirements.
+
+### Hold packages back
+
+`--exclude-package` leaves packages as they are, and `--allowed-version` keeps
+one within a range. Both work with and without `--bump`, and can be repeated:
+
+```sh
+mise deps upgrade cargo --exclude-package 'aws-*'
+mise deps upgrade npm --bump --allowed-version 'typescript=<7'
+```
+
+`--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler` and custom
+`plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
+providers. If another package's update needs an excluded package to move, or a
+version that is not allowed, mise reports it and keeps the previous lockfile. A
+custom provider is not checked: mise only leaves the package out of what it asks for.
+With Cargo, both need version 1.97 or newer. The same limits for scheduled pull
+requests are [group keys](/dev-tools/update-groups.html#hold-packages-back).
 
 ### Limit release age
 
 To give new releases a week to settle, run `mise deps upgrade --minimum-release-age 7d`.
 The same flag works with `mise upgrade --deps`, including in PR mode. Without
-the flag, each package manager keeps its own defaults.
+the flag, each package manager keeps its own defaults. For Cargo and npm,
+`--age-exclude NAME` exempts a package.
 
 A release that fixes a known vulnerability in a locked version does not wait,
 for Cargo and npm: mise looks up the locked packages from public registries on
@@ -586,9 +605,9 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-`docker` and `github-actions` providers and `--bump`, which
-`mise upgrade --deps` does not run. Each provider gets its own branch,
-`mise/deps-<provider>`, so separate updates can land separately:
+ones you have to name, such as `docker`, `github-actions`, `git-submodule` and
+`nix`, and `--bump`, which `mise upgrade --deps` does not run. Each provider gets
+its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 
 ```sh
 mise deps upgrade github-actions --minimum-release-age 7d --pr
@@ -598,18 +617,17 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 ```
 
 The commit holds only the files that update owns: the lockfile, the files a
-custom provider declares, the manifests `--bump` raises, or the workflows,
-Dockerfiles, Compose files and `actions.lock` the CI providers edit. A change to
-any other tracked file stops the pull request, and a new file the update does not
-own is left out. Because `git status` cannot show changes to a file the index marks
-`assume-unchanged` or `skip-worktree`, the command refuses to run while any
-file carries those flags. The tools mise runs for the update do not see GitHub
-token variables, so the token that publishes the pull request stays with mise,
-and a branch that already has an open pull request against another base is
-left alone.
-For `--bump` and the `docker` and `github-actions` providers, the description
-lists each package or reference that moved; a plain lockfile refresh lists the
-files.
+custom provider declares, the manifests `--bump` raises, the workflows,
+Dockerfiles, Compose files and `actions.lock` the CI providers edit, `flake.lock`,
+the Terraform files, or the submodules' commits. A change to any other tracked file stops the pull request,
+and a new file the update does not own is left out. Because `git status` cannot
+show changes to a file the index marks `assume-unchanged` or `skip-worktree`, the
+command refuses to run while any file carries those flags. The tools mise runs
+for the update do not see GitHub token variables, so the token that publishes the
+pull request stays with mise, and a branch that already has an open pull request
+against another base is left alone. For `--bump` and the providers you have to
+name, the description lists each package or reference that moved; a plain
+lockfile refresh lists the files.
 
 As with `mise upgrade --pr`, the checkout is left as it was, a later run
 force-pushes the branch and updates the open pull request or closes it once
@@ -623,9 +641,11 @@ tools and multiple providers, configure
 
 ### Docker images
 
-Run `mise deps upgrade docker` to pin or refresh digests for public Docker
-Hub and GitHub Container Registry images. This explicit provider looks for
-literal images in:
+Run `mise deps upgrade docker` to pin or refresh the digests of container
+images on Docker Hub, GitHub Container Registry, and any other
+[registry](#image-registries) that speaks the OCI distribution API, such as
+`quay.io`, `registry.k8s.io` or one of your own. This explicit provider looks
+for literal images in:
 
 - Dockerfiles: `FROM` and `# syntax=` lines, except build stages
 - Compose files (`compose.yaml`, `compose.*.yaml`, `docker-compose*.yaml`, and
@@ -638,7 +658,8 @@ literal images in:
   it there, leave the file that builds it out with `--exclude-path`
 - GitHub workflows: job containers and services
 
-It skips values with variables and images from other registries.
+It skips values with variables, and `localhost/` images, which are Podman's name
+for images on this machine.
 
 ```sh
 mise deps upgrade docker --dry-run --json
@@ -646,19 +667,46 @@ mise deps upgrade docker --package alpine --bump --minimum-release-age 7d
 mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
 ```
 
-By default, mise keeps the tag. On Docker Hub, `--bump` can also advance
-numeric tags with the same number of components and date tags with the same
-codename. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
+By default, mise keeps the tag. `--bump` can also advance numeric tags with the
+same number of components, such as `1.27` or `v1.27`, and date tags with the same
+codename. A tag that starts with `v` moves only to others that do, and tags with
+a suffix, such as `3.14-slim`, stay. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
 an image name or `name:tag` to limit the scan. An image without a tag uses
 `latest` to resolve its digest.
 
-With a release cutoff, mise checks the Docker Hub tag push time or the
-GitHub package version creation time. Reading GitHub package versions
-can require a token with package read access. If mise cannot verify the
-date, the preview marks the update as `deferred` and keeps the current
-reference. Use `--age-exclude` to exempt a specific image. An image the
-registry does not have, or does not show without a login, is also kept and
-marked as `deferred`, with a warning, while the others are updated.
+An image the registry does not have, or does not show without a login, is kept
+and marked as `deferred`, with a warning, while the others are updated. So is an
+image on a registry that mise cannot reach, unless that is Docker Hub or GitHub
+Container Registry: then the command fails.
+
+#### Registries and release ages {#image-registries}
+
+With a release cutoff, mise asks the registry when it received the image:
+
+| Registry                                              | Date                                                                                                                 |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Docker Hub                                            | The tag's push time                                                                                                  |
+| `ghcr.io`                                             | The package version's creation time, which can require a token with `read:packages` (`packages: read` in a workflow) |
+| `quay.io`                                             | When the tag was moved to the image, for public repositories                                                         |
+| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                                              |
+| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything                       |
+
+If mise cannot verify the date, the preview marks the update as `deferred` and
+keeps the current reference. Use `--age-exclude` to exempt an image, or
+`age_exclude` in an [`[upgrade_prs]` group](/dev-tools/update-groups.html).
+
+mise reads Docker Hub and `ghcr.io` tags without a login. For another registry,
+or a `ghcr.io` package that is not public, it uses the login that `docker login` or `podman login` saved for that registry,
+if there is one, and reads anonymously otherwise. It looks where
+[`mise oci push`](/cli/oci/push.html) does, including credential helpers, and
+sends the login only to that registry and the token service the registry names.
+A login in a [netrc file](/configuration/settings.html#netrc) is not enough for
+these registries.
+Registries use HTTPS, except loopback addresses and those in
+[`oci.insecure_registries`](/configuration/settings.html#oci.insecure_registries).
+[`url_replacements`](/configuration/settings.html#url_replacements) apply only
+to Docker Hub and `ghcr.io`. A saved login is not used for `ghcr.io` while
+`url_replacements` is set.
 
 ### GitHub Actions
 
@@ -697,6 +745,161 @@ arbitre is the new name of jactionlint. When only `jactionlint` is
 installed, mise still runs it and prints a deprecation warning; run
 `mise use arbitre` to switch.
 :::
+
+### Git submodules {#git-submodules}
+
+Use `mise deps upgrade git-submodule` to move the submodules in `.gitmodules`
+to newer commits. Run it at the root of the repository.
+
+```sh
+mise deps upgrade git-submodule --dry-run
+mise deps upgrade git-submodule --package test/bats --bump
+mise deps upgrade git-submodule --minimum-release-age 7d --pr
+```
+
+Where a submodule goes depends on where it is:
+
+- With a `branch` in `.gitmodules`, it goes to that branch's newest commit.
+  `branch = .` is the branch your repository has checked out.
+- Without one, a submodule whose commit has a version tag, such as `v1.10.0`,
+  goes to the newest tag written the same way: the same text before the number,
+  and as many parts in it. Tags with anything after the number, such as
+  `v2.0.0-rc1`, are left out. A tag whose first number changes, or the second
+  when the first is `0`, counts as breaking and needs `--bump`.
+- Any other submodule goes to the newest commit of the remote's default
+  branch. To follow the branch from a commit that has a tag, set `branch`.
+
+A submodule with `update = none` stays where it is, and so does one whose
+`branch` names a tag, with a warning.
+
+With a release age, mise takes the newest commit the branch had by then, or the
+newest tag, going by the dates in the commits and annotated tags. Whoever makes
+a commit sets its date, so this delays an update but does not prove its age.
+
+A submodule never goes back along its branch. If the remote's branch was rewound
+to an older commit, the submodule stays where it is, with a warning. If the branch
+was rewritten, the submodule goes to its new commits.
+
+`--package`, `--exclude-package` and `--age-exclude` take the submodule's name,
+the one in `[submodule "test/bats"]`.
+
+The new commits are staged for you to commit, like the ones
+`git submodule update --remote` leaves in the working tree. A submodule that is
+checked out moves to its new commit; the others are only recorded, and
+[`mise deps`](#built-in-providers) or `git submodule update --init` checks them out.
+mise asks each remote for branches, tags and commits, and does not run a
+submodule's hooks or read its files. Submodules can only use `https` and `ssh`
+addresses, unless you set git's own `GIT_ALLOW_PROTOCOL` variable.
+
+A pull request does not need the submodules checked out. A `--pr-verify` task
+that uses them does: pass `submodules: true` to `actions/checkout`, and mise
+checks out the new commits before it runs the task. A private submodule also
+needs a token that can read it.
+
+### Nix flakes {#nix-flakes}
+
+Use `mise deps upgrade nix` to move the inputs in `flake.lock` to the newest
+revision of what `flake.nix` declares, as `nix flake update` does. Run it in the
+directory with `flake.nix` and `flake.lock`.
+
+```sh
+mise deps upgrade nix --dry-run
+mise deps upgrade nix --package nixpkgs
+mise deps upgrade nix --pr
+```
+
+You don't need Nix installed: mise resolves the inputs itself, like
+[`mise nix update`](/cli/nix/update.html). It evaluates no outputs of the flake
+and builds nothing. This works on Linux and macOS, in a project you trust. On
+Windows, and in a mise built without the `nix` feature, the provider fails and
+says so, and [`mise upgrade --pr`](/dev-tools/upgrade-prs.html) has no group for
+it.
+
+`--package` and `--exclude-package` take the names of the inputs in `flake.nix`.
+An input's own inputs, such as `flake-utils/systems`, move with it. The lock
+has to cover every input `flake.nix` declares, so an update of any input, also in
+an [update group](/dev-tools/update-groups.html), adds the ones that have no lock
+yet and removes the ones that are gone. `mise nix lock` does only that.
+
+Two options are refused:
+
+- `--bump`: an input stays on the branch or tag `flake.nix` names. To change
+  that, edit `flake.nix` and run `mise nix lock`.
+- `--minimum-release-age`, other than `0s`: a lock has the date a commit was made,
+  not when it reached the branch, and a branch does not say what it pointed to a
+  week ago. For `nixpkgs`, use a channel branch, such as `nixos-26.05` or
+  `nixpkgs-unstable`, which moves only after the channel's tests pass.
+
+If the `minimum_release_age` setting is set, pass `--minimum-release-age 0s`.
+
+### Terraform and OpenTofu {#terraform}
+
+Use `mise deps upgrade terraform` to update the providers and modules that
+`*.tf` and `*.tofu` files take from a registry, and the versions in
+`.terraform.lock.hcl`. It looks in every directory of the project.
+
+```sh
+mise deps upgrade terraform --dry-run
+mise deps upgrade terraform --package hashicorp/aws
+mise deps upgrade terraform --bump --minimum-release-age 7d --pr
+```
+
+Without `--bump`, each provider in a lock file moves to the newest version that
+its constraints allow, and `*.tf` files stay as they are. With it, mise also
+raises the constraints that are in the way, and keeps how they are written:
+
+| Before          | Newest version | After           |
+| --------------- | -------------- | --------------- |
+| `~> 5.0`        | `6.2.3`        | `~> 6.2`        |
+| `>= 5.0, < 6.0` | `6.2.3`        | `>= 5.0, < 7.0` |
+| `5.1.0`         | `6.2.3`        | `6.2.3`         |
+| `>= 4.0`        | `6.2.3`        | `>= 4.0`        |
+
+`--bump` raises every constraint on a provider to one version. Each lock file then
+gets the newest version its own constraints allow. Terraform has no lock for
+modules, so a module changes only with `--bump`. Comments and formatting stay,
+and so does `required_version`. Prereleases are left out.
+
+mise edits the files itself. You need neither Terraform nor OpenTofu, and it
+never runs `init`, `plan` or `apply` or reads your backend, state or credentials.
+
+The new hashes in the lock file are for the platforms it already covers. A lock
+that covers every platform of the old version covers every one of the new. The
+OpenTofu registry has those hashes. For the Terraform registry, mise checks the
+release's signature and downloads the provider for each of those platforms, which
+can take a while for a large provider locked for many. If the lock covers only
+some platforms and one of its hashes is of no package in the registry, mise stops
+and leaves the lock file alone. If the new version has no package for one of the
+platforms, mise says so and locks the others.
+
+`--package`, `--exclude-package` and `--age-exclude` take the address without the
+registry's host: `hashicorp/aws` for a provider, or
+`terraform-aws-modules/vpc/aws` for a module. For a registry other than
+`registry.terraform.io` and `registry.opentofu.org`, put its host in front.
+Case makes no difference there, but the globs of an
+[update group](/dev-tools/update-groups.html) have to be in lower case.
+`--exclude-path` skips a directory or file. A `*.tf` file that is left out, or that
+mise cannot read, can still have constraints, so `--bump` then keeps the ones in
+the lock file it is for.
+
+A lock file that Git ignores stays as it is. When `--bump` raises a constraint that
+it is for, mise tells you to run `init -upgrade` in its directory.
+
+Not updated:
+
+- modules from Git or another address that is not a registry
+- a version that is not a plain string, or is in a `*.tf.json` file
+- packages in a registry that needs a login: mise does not use the tokens of
+  `terraform login`. Leave those out with `--exclude-package`.
+
+The lock file also has the constraints of modules that are elsewhere, such as in
+another repository or in a directory that Git ignores, and mise stays inside those.
+With `--bump`, such a module can refuse the new version: mise does not know its
+constraints without a lock file, and cannot tell one from a constraint in your
+files that reads the same. The new version of a module can also need other
+providers, which mise does not look up.
+Run `terraform init` in a [`verify`](/dev-tools/update-groups.html) task, or in the
+checks of the pull request, to find out.
 
 ### Upgrade another ecosystem
 
