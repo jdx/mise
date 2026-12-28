@@ -114,17 +114,16 @@ impl Updates {
 
 /// Whether a pull request for `branch` had mise's commit and its fixups alone.
 /// A merge brings in other commits, whoever made it. A commit whose tree is
-/// not known may be someone's amend of mise's, so it does not count: at worst,
-/// an update someone declined is offered once more.
+/// not known may be someone's amend of mise's, or a merge, so it does not
+/// count: at worst, an update someone declined is offered once more.
 fn only_own(commits: &[PullCommit], branch: &str, fixup_authors: &[String]) -> bool {
     !commits.is_empty()
         && commits.iter().all(|commit| {
-            commit.parents <= 1
-                && (commit
-                    .tree
-                    .as_ref()
-                    .is_some_and(|tree| has_trailers(&commit.message, branch, tree))
-                    || is_fixup(&commit.message, &commit.author, branch, fixup_authors))
+            commit.tree.as_ref().is_some_and(|tree| {
+                commit.parents <= 1
+                    && (has_trailers(&commit.message, branch, tree)
+                        || is_fixup(&commit.message, &commit.author, branch, fixup_authors))
+            })
         })
 }
 
@@ -237,6 +236,9 @@ mod tests {
         // Nor does one that nobody could read count as mise's.
         amended.tree = None;
         assert!(!only_own(&[amended]));
+        let mut unread = commit("def", &bot[0], "Relock");
+        unread.tree = None;
+        assert!(!only_own(&[mise(), unread]));
         assert!(!only_own(&[]));
     }
 
