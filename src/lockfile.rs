@@ -1774,18 +1774,17 @@ fn merge_platform_info(existing: &PlatformInfo, platform_info: PlatformInfo) -> 
 /// `existing`, the record a lockfile that vouches for nothing has, with only
 /// the URLs `resolved` names too. Merged with `resolved` by
 /// [`merge_platform_info`], it gives a record whose every URL the resolution
-/// gave, and which keeps the pins `existing` has for them. Also returns the
-/// URLs left out, without their logins.
+/// gave, and which keeps the pins `existing` has for them. Also returns what
+/// it left out that the merge would have kept. That names no URL, since a
+/// secret in the path of one would not be redacted.
 fn without_unresolved_urls(
     existing: &PlatformInfo,
     resolved: &PlatformInfo,
-) -> (PlatformInfo, Vec<String>) {
-    use crate::backend::static_helpers::lock_url;
+) -> (PlatformInfo, Vec<&'static str>) {
     let mut left_out = Vec::new();
-    let mut leave_out = |url: Option<&str>| left_out.extend(url.map(lock_url));
     let mut kept = existing.clone();
     if resolved.url.is_none() && existing.url.is_some() {
-        leave_out(existing.url.as_deref());
+        left_out.push("the URL");
         kept = PlatformInfo {
             additional_artifacts: existing.additional_artifacts.clone(),
             nix_record: existing.nix_record.clone(),
@@ -1793,8 +1792,8 @@ fn without_unresolved_urls(
             ..existing.without_artifact_data()
         };
     }
-    if resolved.url_api.is_none() {
-        leave_out(kept.url_api.take().as_deref());
+    if resolved.url_api.is_none() && kept.url_api.take().is_some() {
+        left_out.push("the API URL");
     }
     // Paired by position when merged, so in the order `resolved` has them.
     kept.additional_artifacts = resolved
@@ -1807,8 +1806,8 @@ fn without_unresolved_urls(
                 .find(|old| old.url == fresh.url)
                 .unwrap_or(fresh)
                 .clone();
-            if fresh.url_api.is_none() {
-                leave_out(artifact.url_api.take().as_deref());
+            if fresh.url_api.is_none() && artifact.url_api.take().is_some() {
+                left_out.push("the API URL of an additional artifact");
             }
             artifact
         })
@@ -1816,7 +1815,10 @@ fn without_unresolved_urls(
     // The ones past those a merge pairs, which it would keep.
     let unpaired = (existing.additional_artifacts.iter()).skip(resolved.additional_artifacts.len());
     for artifact in unpaired {
-        leave_out(Some(&artifact.url));
+        let named = |fresh: &ArtifactInfo| fresh.url == artifact.url;
+        if !resolved.additional_artifacts.iter().any(named) {
+            left_out.push("an additional artifact");
+        }
     }
     // The tree digest is also of the artifacts left out.
     if existing.additional_artifacts.len() > resolved.additional_artifacts.len()
@@ -4509,7 +4511,7 @@ impl Lockfile {
     /// [`Self::platform_info_to_write`] for a lockfile that does not get to
     /// name a place to download from ([`names_no_downloads`]): a record that
     /// changes keeps no URL that `platform_info` does not have, since the pins
-    /// it keeps are checked by downloading. Also returns the URLs left out.
+    /// it keeps are checked by downloading. Also returns what was left out.
     pub(crate) fn resolved_platform_info_to_write(
         &self,
         short: &str,
@@ -4517,7 +4519,7 @@ impl Lockfile {
         options: &BTreeMap<String, String>,
         platform_key: &str,
         platform_info: PlatformInfo,
-    ) -> (PlatformInfo, Vec<String>) {
+    ) -> (PlatformInfo, Vec<&'static str>) {
         let Some(existing) = self.platform_info(short, version, options, platform_key) else {
             return (platform_info, Vec::new());
         };

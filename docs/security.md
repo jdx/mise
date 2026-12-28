@@ -800,7 +800,8 @@ A project's `mise.lock` does not choose where mise downloads from in safe mode:
   tool's backend says and checks the locked checksum.
 - `mise lock` sends requests for a tool's artifacts only to the URLs it resolves
   for the tool. When it updates an entry, it leaves out a URL that only the
-  lockfile names, with a warning if it would have kept it.
+  lockfile names, with a warning if it would have kept it. The warning names the
+  tool and platform, not the URL.
 - An entry `mise lock` does not need to update stays as it is, with its URLs and
   without a request. Safe mode does not check them, so review changes to
   `mise.lock` like changes to `mise.toml`.

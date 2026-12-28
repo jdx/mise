@@ -266,9 +266,10 @@ pub(crate) async fn write_entry(
         let written = if names_no_downloads(request) {
             let (written, left_out) = lockfile
                 .resolved_platform_info_to_write(short, version, options, platform, carried);
-            for url in left_out {
+            if !left_out.is_empty() {
                 warn!(
-                    "leaving {url} out of the lock entry of {tool} on {platform}: only the lockfile names it, and safe mode does not download from there"
+                    "leaving {} out of the lock entry of {tool} on {platform}: only the lockfile names it, and safe mode does not download from there",
+                    left_out.join(", ")
                 );
             }
             written
@@ -1296,11 +1297,21 @@ mod tests {
         assert_eq!(
             left_out,
             [
-                "https://other.example/main",
-                "https://other.example/named",
-                "https://release.example/unnamed",
+                "the API URL",
+                "the API URL of an additional artifact",
+                "an additional artifact",
             ]
         );
+
+        // One the resolution names is not left out because it has fewer.
+        let (written, left_out) = write(PlatformInfo {
+            url: recorded.url.clone(),
+            url_api: recorded.url_api.clone(),
+            additional_artifacts: vec![artifact("unnamed", None)],
+            ..Default::default()
+        });
+        assert_eq!(written.additional_artifacts, [artifact("unnamed", None)]);
+        assert!(left_out.is_empty(), "{left_out:?}");
 
         let (written, left_out) = write(PlatformInfo {
             install: Some("source".into()),
