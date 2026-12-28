@@ -646,7 +646,7 @@ pub async fn lock_for_all_bumps(
     lockfiles: BTreeSet<PathBuf>,
 ) -> Result<Vec<fslock::LockFile>> {
     let configs = bumps.iter().map(|bump| bump.config_path.clone());
-    let locks = config_file::lock_all_for_edit(configs.chain(lockfiles))?;
+    let locks = config_file::lock_all_with_lockfiles(configs, lockfiles)?;
     for bump in bumps {
         let cf = config_file::parse(&bump.config_path).await?;
         if !is_declared_as_loaded(&cf, bump.new_request.ba(), bump.declared.as_ref()).await? {

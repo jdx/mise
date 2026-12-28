@@ -815,10 +815,22 @@ pub fn lock_for_edit(path: &Path) -> Result<fslock::LockFile> {
 pub fn lock_all_for_edit(
     paths: impl IntoIterator<Item = impl AsRef<Path>>,
 ) -> Result<Vec<fslock::LockFile>> {
-    paths
-        .into_iter()
-        .map(|path| edit_lock_target(path.as_ref()))
-        .collect::<Result<BTreeSet<_>>>()?
+    lock_all_with_lockfiles(paths, BTreeSet::new())
+}
+
+/// Like [`lock_all_for_edit`], and takes the locks on `lockfiles` in the same order. These are
+/// [`PublicationTargets::lock_paths`](crate::lockfile::transaction::PublicationTargets::lock_paths)
+/// and stay as they are: unlike a config, a lockfile that is a link to a missing file is replaced
+/// itself.
+pub fn lock_all_with_lockfiles(
+    configs: impl IntoIterator<Item = impl AsRef<Path>>,
+    lockfiles: BTreeSet<PathBuf>,
+) -> Result<Vec<fslock::LockFile>> {
+    let mut targets = lockfiles;
+    for path in configs {
+        targets.insert(edit_lock_target(path.as_ref())?);
+    }
+    targets
         .iter()
         .map(|target| {
             crate::lock_file::LockFile::new(target)
@@ -4596,6 +4608,33 @@ mod tests {
         acquired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let contents = reader.join().unwrap()?;
         assert_eq!(contents, "[tools]\ndummy = \"1\"\ntiny = \"2\"\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lockfile_linked_to_a_missing_file_is_locked_as_its_writer_does() -> Result<()> {
+        use crate::lockfile::transaction::PublicationTargets;
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("mise.toml");
+        let lockfile = dir.path().join("mise.lock");
+        file::write(&config, "")?;
+        std::os::unix::fs::symlink("missing.lock", &lockfile)?;
+        let lock_paths = PublicationTargets::capture([&lockfile])?.lock_paths();
+        let writer = lock_paths.first().unwrap();
+        let locks = lock_all_with_lockfiles([&config], lock_paths.clone())?;
+        assert_eq!(locks.len(), 2);
+        assert!(
+            crate::lock_file::LockFile::new(writer)
+                .try_lock()?
+                .is_none()
+        );
+        drop(locks);
+        assert!(
+            crate::lock_file::LockFile::new(writer)
+                .try_lock()?
+                .is_some()
+        );
         Ok(())
     }
 
