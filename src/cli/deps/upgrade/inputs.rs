@@ -332,7 +332,7 @@ fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
     });
     // Arguments that are computed can have a file in them.
     static COMPUTED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)(?:^|[^\w:.@$])ruby[\s(](?:[^;\n,]*,\s*)*[\s({*\\]*\*\s*[\w(@$:]").unwrap()
+        Regex::new(r"(?m)(?:^|[^\w:.@$])ruby(?:[ \t]*\([\s\\]*|[ \t]+)(?:[^;\n,]*,[\s\\]*)*[\s({*\\]*\*\s*[\w(@$:]").unwrap()
     });
     let mut strings = vec![];
     let mut code = String::new();
@@ -913,9 +913,13 @@ ruby file: name"##,
             "ruby(\n  '3.4',\n  **opts\n)",
             "ruby(*args)",
             "ruby(**{engine: 'ruby', **opts})",
+            "ruby \\\n  **opts",
         ] {
             assert!(read(text).is_err(), "{text}");
         }
+        // Those of another call do not count.
+        let other = read("ruby '3.4'\ngem 'a', **opts\nplatform(:ruby) { gem 'b', *args }");
+        assert_eq!(other.unwrap(), Vec::<PathBuf>::new());
         // Older releases of Bundler have the file next to the project's Gemfile.
         let own = dir.path().join("version.txt");
         std::fs::write(&own, "3.4.1").unwrap();
