@@ -26,6 +26,16 @@ pub(in crate::cli) fn excluding_packages() -> String {
     planner::all(", ")
 }
 
+/// Whether `provider` leaves out the files `exclude_paths` names.
+pub(in crate::cli) fn excludes_paths(provider: &str) -> bool {
+    planner::find(provider).is_some_and(|planner| planner.takes().exclude_path)
+}
+
+/// The providers `exclude_paths` applies to, as a message lists them.
+pub(in crate::cli) fn excluding_paths() -> String {
+    planner::excluding_paths()
+}
+
 /// Which of a provider's packages a group takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::cli) enum Selection {
