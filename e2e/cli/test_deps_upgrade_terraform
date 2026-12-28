@@ -329,6 +329,7 @@ assert "mise deps upgrade terraform --dry-run --exclude-path deploy/versions.tf"
 
 # A version that different modules share stays, for whichever is selected.
 reset
+rm deploy/.terraform.lock.hcl # which says that all is Terraform's
 mkdir shared
 printf 'module "m" {\n  source = "a/b/c"\n}\n' >shared/main.tf
 printf 'module "m" {\n  source = "d/e/f"\n}\n' >shared/main.tofu
