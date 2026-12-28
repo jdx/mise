@@ -395,8 +395,8 @@ impl Gems<'_> {
     }
 
     /// The versions of `name` that still have an advisory `after` others moved to a
-    /// fix. None when none did, when another version has one now, or when something
-    /// moved that is neither a fix nor old enough.
+    /// fix. None when none did, when one moved to another version, or when something
+    /// else moved that is neither a fix nor old enough.
     /// A gem can be locked at another version for another platform.
     async fn left(&mut self, name: &str, before: &str, after: &str) -> Result<Option<Vec<String>>> {
         if let Err(err) = self.lock.limits.check(self.copy, before, after) {
@@ -419,6 +419,11 @@ impl Gems<'_> {
             if self.lock.is_fix(gem, version) {
                 continue;
             }
+            // Only what was locked has been looked up, so this can have an advisory.
+            if gem == name {
+                debug!("bundler moved {name} to {version}, which is not a fix");
+                return Ok(None);
+            }
             let version = version.split('-').next().unwrap_or_default();
             match self.published(gem, version).await {
                 Ok(published) if published <= self.cutoff => {}
@@ -433,8 +438,7 @@ impl Gems<'_> {
         // Another platform can have the fix already.
         let mut versions = public.iter().filter(|(gem, ..)| gem == name);
         let is_better = versions.any(|(_, version, _)| self.lock.is_fix(name, version))
-            && left.len() < had.len()
-            && left.iter().all(|version| had.contains(version));
+            && left.len() < had.len();
         Ok(is_better.then_some(left))
     }
 
@@ -846,7 +850,10 @@ mod tests {
         // What Bundler leaves with --patch, and with the other levels.
         let take = async |lock: &ProjectLock, before, patch, other| {
             let published = "2026-01-12T00:00:00Z".parse().unwrap();
-            let dates = BTreeMap::from([("1.0.1".to_string(), published)]);
+            let old = "2025-01-01T00:00:00Z".parse().unwrap();
+            let dates = [("0.9.0", old), ("1.0.1", published)];
+            let dates = dates.map(|(version, date)| (version.to_string(), date));
+            let dates = BTreeMap::from(dates);
             let mut gems = Gems {
                 lock,
                 cmd: &lock.command,
@@ -881,22 +888,9 @@ mod tests {
         // Both can end at one version.
         let same = ["1.0.1", "1.0.1"];
         assert_eq!(take(&lock, one, same, same).await.0, Taken::Yes);
-        // Not when a platform moves to another version with an advisory.
-        let mut fixes = Fixes::clone(&lock.fixes);
-        fixes.affected.insert(("a".into(), "0.9.0".into()));
-        let mut worse = lock.clone();
-        worse.fixes = fixes.into();
-        let mut published = BTreeMap::from([("0.9.0".to_string(), CUTOFF.parse().unwrap())]);
-        published.insert("1.0.1".into(), "2026-01-12T00:00:00Z".parse().unwrap());
-        let mut gems = Gems {
-            lock: &worse,
-            cmd: &worse.command,
-            copy: &worse.lockfile,
-            cutoff: worse.cutoff.unwrap(),
-            dates: BTreeMap::from([("a".to_string(), published)]),
-        };
-        let left = gems.left("a", &contents(before), &contents(["1.0.1", "0.9.0"]));
-        assert_eq!(left.await.unwrap(), None);
+        // Not when a platform moves to a version that nobody looked up.
+        let other = ["1.0.1", "0.9.0"];
+        assert_eq!(take(&lock, before, other, other).await.0, Taken::No);
         // One that is locked already can have an advisory that nothing fixes.
         let mut fixes = Fixes::clone(&lock.fixes);
         fixes.affected.insert(("a".into(), "1.0.1".into()));
