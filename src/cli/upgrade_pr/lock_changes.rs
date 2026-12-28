@@ -171,6 +171,28 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
         .collect())
 }
 
+/// Whether two versions of the Cargo.lock at `path` differ only in the
+/// dependencies its packages list. Everything else counts, including what
+/// [`changes`] leaves out, such as the version of the project's own crates. No
+/// other lockfile is compared, so a change to one never counts as only that.
+pub(super) fn only_relists_dependencies(path: &Path, before: &str, after: &str) -> bool {
+    let without_dependencies = |contents: &str| -> Result<toml::Table> {
+        let mut lock: toml::Table = toml::from_str(contents)?;
+        let packages = lock.get_mut("package").and_then(|p| p.as_array_mut());
+        for package in packages.into_iter().flatten() {
+            if let Some(package) = package.as_table_mut() {
+                package.remove("dependencies");
+            }
+        }
+        Ok(lock)
+    };
+    file_name(path) == "Cargo.lock"
+        && matches!(
+            (without_dependencies(before), without_dependencies(after)),
+            (Ok(before), Ok(after)) if before == after
+        )
+}
+
 /// `version` of a package that came from Git at `commit`: it can move to
 /// another commit and keep its version. [`shown`] shortens it.
 fn at_commit(version: &str, commit: &str) -> String {
@@ -536,6 +558,34 @@ mod tests {
         assert_eq!(count(format!("{public}{public}")), 1);
         assert_eq!(count(format!("{public}{private}")), 0);
         assert_eq!(count(format!("{private}{public}")), 0);
+    }
+
+    #[test]
+    fn only_a_changed_dependency_list_is_relisting() {
+        let lock = |own: &str, version: &str, dependencies: &str| {
+            format!(
+                "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"{own}\"\n\n\
+                 [[package]]\nname = \"ahash\"\nversion = \"{version}\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 dependencies = [{dependencies}]\n"
+            )
+        };
+        let path = Path::new("Cargo.lock");
+        let before = lock("0.1.0", "0.8.17", r#""getrandom 0.4.4""#);
+        let relisted = lock("0.1.0", "0.8.17", r#""getrandom 0.3.4", "getrandom 0.4.4""#);
+        assert!(only_relists_dependencies(path, &before, &relisted));
+        for after in [
+            lock("0.1.0", "0.8.18", ""),
+            // The project's own crate, which has no source.
+            lock("0.2.0", "0.8.17", ""),
+            before.replace("registry+", "sparse+"),
+            before.replace("version = 4", "version = 5"),
+            "not a lockfile".to_string(),
+        ] {
+            assert!(!only_relists_dependencies(path, &before, &after), "{after}");
+        }
+        let gems = Path::new("Gemfile.lock");
+        assert!(!only_relists_dependencies(gems, &before, &relisted));
     }
 
     #[test]

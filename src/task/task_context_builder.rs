@@ -1161,7 +1161,7 @@ impl TaskContextBuilder {
             .chain(task_env_results.redactions.iter().cloned());
         let mut redaction_exclusions = config_env_results.redaction_exclusions.clone();
         for key in task_env_results.env.keys() {
-            redaction_exclusions.remove(key);
+            crate::config::env_directive::remove_name(&mut redaction_exclusions, key);
         }
         redaction_exclusions.extend(task_env_results.redaction_exclusions.iter().cloned());
         config.add_redactions_excluding(task_redact_keys, &env, &redaction_exclusions);
@@ -1297,7 +1297,7 @@ impl TaskContextBuilder {
                 for (k, (v, _)) in &vars_results.vars {
                     vars.insert(k.clone(), v.clone());
                 }
-                config.add_redactions_excluding(
+                config.add_var_redactions_excluding(
                     vars_results.redactions.iter().cloned(),
                     &vars.clone().into_iter().collect(),
                     &vars_results.redaction_exclusions,
@@ -1369,15 +1369,14 @@ impl TaskContextBuilder {
     ) {
         // Apply environment variables
         for (k, (v, _)) in &results.env {
-            env.insert(k.clone(), v.clone());
-            env_remove.remove(k);
+            crate::config::env_directive::extend_env(env, [(k.clone(), v.clone())]);
+            crate::config::env_directive::remove_name(env_remove, k);
         }
 
         // Remove explicitly unset variables
-        for key in &results.env_remove {
-            env.remove(key);
-        }
+        crate::config::env_directive::remove_unset(env, &results.env_remove);
         env_remove.extend(results.env_remove.iter().cloned());
+        crate::config::env_directive::add_caller_spellings(env, &results.caller_env_keys);
 
         // Apply path additions. `env` holds the PATH the toolset built, whose leading layer
         // and command wrappers stay ahead of the directories added here.

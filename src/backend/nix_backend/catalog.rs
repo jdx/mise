@@ -224,14 +224,15 @@ impl Output {
         }
         let automatic = source.allows_fallback(locked);
         let exact = version.to_owned();
-        let result = Self::fetch_with(name, platform, automatic, move |name, platform, shard| {
+        let locked = locked.is_some();
+        let select = move |name: &str, platform: &'static str, shard: &Shard| {
             #[cfg(nix_store)]
             if automatic && Self::missing_version(name, platform, &exact, shard)? {
                 return Err(native::MissingVersion.into());
             }
             Self::select(name, platform, Some(&exact), shard)
-        })
-        .await;
+        };
+        let result = Self::fetch_with(name, platform, automatic, locked, select).await;
         #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
             let output = native::evaluate(name, platform, Some(version), None, _suggest)
@@ -255,7 +256,7 @@ impl Output {
             return native::versions(name, platform).await;
         }
         let automatic = source.allows_fallback(None);
-        let result = Self::fetch_with(name, platform, automatic, Self::listing).await;
+        let result = Self::fetch_with(name, platform, automatic, false, Self::listing).await;
         #[cfg(nix_store)]
         if automatic && native::fallback(&result) {
             return native::versions(name, platform)
@@ -271,16 +272,21 @@ impl Output {
         name: &str,
         platform: &str,
         _automatic: bool,
+        _locked: bool,
         read: impl FnOnce(&str, &'static str, &Shard) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let (platform, system) = target(name, platform)?;
         #[cfg(nix_store)]
         {
+            use super::hosted::Request;
+            let request = match (_automatic, _locked) {
+                (true, _) => Request::Automatic,
+                (false, true) => Request::Locked,
+                (false, false) => Request::Exact,
+            };
             let name = name.to_owned();
             tokio::task::spawn_blocking(move || {
-                super::hosted::lookup(&name, system, _automatic, |shard| {
-                    read(&name, platform, shard)
-                })
+                super::hosted::lookup(&name, system, request, |shard| read(&name, platform, shard))
             })
             .await?
         }
