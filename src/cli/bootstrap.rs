@@ -1040,7 +1040,7 @@ impl Bootstrap {
         }
 
         // turned off once the units and services of those users are applied
-        let mut linger_off = vec![];
+        let mut linger_off = system::accounts::HeldLinger::default();
         let allow_pending_accounts = if let Some(accounts) = managed_accounts {
             if accounts.groups.is_empty() && accounts.users.is_empty() {
                 debug!("bootstrap: no [bootstrap.groups] or [bootstrap.users] configured");
@@ -1776,12 +1776,7 @@ impl Bootstrap {
 
         if allow_pending_accounts && !linger_off.is_empty() {
             info!("bootstrap: turning lingering off");
-            let mut accounts = system::accounts::requests_from_config(&config)?;
-            accounts.groups.clear();
-            accounts
-                .users
-                .retain(|user| linger_off.contains(&user.name));
-            system::accounts::apply(&accounts, self.dry_run, self.yes)?;
+            linger_off.turn_off(self.yes)?;
         }
 
         if skip.contains(&BootstrapPart::Task) {

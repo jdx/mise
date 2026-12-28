@@ -121,24 +121,26 @@ impl AccountRequests {
 
 impl AccountRequests {
     /// Leave lingering on for now for the users that turn it off, and return
-    /// their names. Without lingering, systemd stops the manager of a user who
-    /// is not logged in, and what comes after the accounts may still have to
-    /// change or remove that user's units.
-    pub fn hold_linger_off(&mut self) -> Vec<String> {
-        self.users
-            .iter_mut()
-            .filter(|user| {
-                user.linger == Some(false)
-                    && matches!(
-                        &user.inspection,
-                        UserInspection::Present { linger, .. } if *linger != Lingering::Off
-                    )
-            })
-            .map(|user| {
+    /// them for [`HeldLinger::turn_off`]. Without lingering, systemd stops the
+    /// manager of a user who is not logged in, and what comes after the
+    /// accounts may still have to change or remove that user's units. A user
+    /// mise refuses to change stays as it is, so that applying still fails.
+    pub fn hold_linger_off(&mut self) -> HeldLinger {
+        let mut held = HeldLinger::default();
+        for user in &mut self.users {
+            if let UserInspection::Present { uid, linger, .. } = &user.inspection
+                && user.linger == Some(false)
+                && *linger != Lingering::Off
+                && user.plan().action != ResourceAction::Unknown
+            {
+                held.users.push(LingerOff {
+                    name: user.name.clone(),
+                    uid: user.uid.unwrap_or(*uid),
+                });
                 user.linger = None;
-                user.name.clone()
-            })
-            .collect()
+            }
+        }
+        held
     }
 }
 
@@ -159,6 +161,19 @@ fn groups_of(user: &str) -> Option<BTreeSet<String>> {
             .map(str::to_string)
             .collect()
     })
+}
+
+/// The users whose lingering is turned off once their units are applied.
+#[derive(Debug, Default)]
+pub struct HeldLinger {
+    users: Vec<LingerOff>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LingerOff {
+    name: String,
+    /// What the user has once the accounts are applied.
+    uid: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -293,6 +308,12 @@ enum AccountAction {
     RemoveUser {
         name: String,
         remove_home: bool,
+    },
+    /// Turn lingering off for the account that has `uid`, and change nothing
+    /// else. Linux only.
+    DisableLinger {
+        name: String,
+        uid: u32,
     },
 }
 
@@ -1679,6 +1700,61 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
         info!("accounts: skipped");
         return Ok(false);
     }
+    run_privileged(actions)?;
+    info!("accounts: applied changes");
+    Ok(true)
+}
+
+impl HeldLinger {
+    pub fn is_empty(&self) -> bool {
+        self.users.is_empty()
+    }
+
+    /// Turn lingering off for the held users, except those removed since.
+    pub fn turn_off(mut self, yes: bool) -> Result<()> {
+        let mut actions = vec![];
+        for LingerOff { name, uid } in std::mem::take(&mut self.users) {
+            if mise_util::unix_accounts::user_by_name(&name)?.is_some() {
+                actions.push(AccountAction::DisableLinger { name, uid });
+            }
+        }
+        if actions.is_empty() {
+            return Ok(());
+        }
+        if mise_ui::prompt::should_ask(yes)
+            && !mise_ui::prompt::confirm(format!(
+                "accounts: turn lingering off for {} user(s)?",
+                actions.len()
+            ))?
+            .is_yes()
+        {
+            info!("accounts: lingering left on");
+            return Ok(());
+        }
+        run_privileged(actions)
+    }
+
+    fn still_on(&self) -> Option<String> {
+        (!self.is_empty()).then(|| {
+            let names: Vec<_> = self.users.iter().map(|user| user.name.as_str()).collect();
+            format!(
+                "accounts: lingering is still on for {}; a `mise bootstrap` that completes turns it off",
+                names.join(", ")
+            )
+        })
+    }
+}
+
+/// The run ended early, so say what it left undone.
+impl Drop for HeldLinger {
+    fn drop(&mut self) {
+        if let Some(message) = self.still_on() {
+            warn!("{message}");
+        }
+    }
+}
+
+fn run_privileged(actions: Vec<AccountAction>) -> Result<()> {
     let input = serde_json::to_vec(&AccountPlan {
         platform: Platform::current(),
         actions,
@@ -1694,9 +1770,7 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
             "__apply-account-plan".to_string(),
         ],
         &input,
-    )?;
-    info!("accounts: applied changes");
-    Ok(true)
+    )
 }
 
 fn collect_action<F>(
@@ -1901,6 +1975,7 @@ impl AccountAction {
             Self::RemoveGroup { name } => format!("remove group {name}"),
             Self::CreateUser { name, .. } => format!("create user {name}"),
             Self::UpdateUser { name, .. } => format!("update user {name}"),
+            Self::DisableLinger { name, .. } => format!("turn lingering off for user {name}"),
             Self::RemoveUser { name, remove_home } => format!(
                 "remove user {name}{}",
                 if *remove_home { " and home" } else { "" }
@@ -1913,6 +1988,18 @@ impl AccountAction {
     /// must follow `useradd` since that may give a new user default ranges,
     /// and last the lingering change.
     fn linux_steps(self) -> Vec<AccountStep> {
+        if let Self::DisableLinger { name, uid } = self {
+            return vec![
+                AccountStep::CheckUid {
+                    user: name.clone(),
+                    uid,
+                },
+                AccountStep::Linger {
+                    user: name,
+                    enable: false,
+                },
+            ];
+        }
         let linger = match &self {
             Self::CreateUser {
                 name,
@@ -2109,6 +2196,9 @@ impl AccountAction {
                 }
                 args.push(name);
                 ("usermod", args)
+            }
+            Self::DisableLinger { name, .. } => {
+                ("loginctl", vec!["disable-linger".to_string(), name])
             }
             Self::RemoveUser { name, remove_home } => {
                 let mut args = vec![];
@@ -2314,6 +2404,9 @@ impl AccountAction {
                 for group in groups {
                     steps.push(dseditgroup("-a", &name, &group));
                 }
+            }
+            Self::DisableLinger { name, .. } => {
+                bail!("bootstrap user '{name}' cannot have lingering on macOS")
             }
             Self::RemoveUser { name, remove_home } => {
                 if remove_home {
@@ -3027,19 +3120,53 @@ mod tests {
         if let UserInspection::Present { linger, .. } = &mut lingering {
             *linger = Lingering::On;
         }
+        let mut root = lingering.clone();
+        if let UserInspection::Present { uid, .. } = &mut root {
+            *uid = 0;
+        }
         let mut requests = AccountRequests {
             groups: vec![],
             users: vec![
                 named("off", Some(false), lingering.clone()),
+                named("root", Some(false), root),
                 named("keeps", Some(true), lingering),
                 named("already", Some(false), present_user(1501, &[])),
                 named("new", Some(false), UserInspection::Missing),
             ],
         };
-        assert_eq!(requests.hold_linger_off(), ["off"]);
+        let held = requests.hold_linger_off();
+        // A run that ends early names the user it did not get to.
+        assert!(held.still_on().unwrap().contains("still on for off;"));
+        assert!(HeldLinger::default().still_on().is_none());
+        assert_eq!(
+            held.users,
+            [LingerOff {
+                name: "off".to_string(),
+                uid: 1500,
+            }]
+        );
         assert_eq!(requests.users[0].plan().action, ResourceAction::Noop);
-        assert_eq!(requests.users[1].linger, Some(true));
-        assert_eq!(requests.users[3].linger, Some(false));
+        // mise does not change root, and says so before anything is applied.
+        assert_eq!(requests.users[1].plan().action, ResourceAction::Unknown);
+        assert_eq!(requests.users[2].linger, Some(true));
+        assert_eq!(requests.users[4].linger, Some(false));
+        assert_eq!(
+            AccountAction::DisableLinger {
+                name: "off".to_string(),
+                uid: 1500,
+            }
+            .linux_steps(),
+            [
+                AccountStep::CheckUid {
+                    user: "off".to_string(),
+                    uid: 1500,
+                },
+                AccountStep::Linger {
+                    user: "off".to_string(),
+                    enable: false,
+                },
+            ]
+        );
     }
 
     #[test]

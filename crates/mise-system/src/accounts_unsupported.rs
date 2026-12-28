@@ -39,6 +39,20 @@ impl UserRequest {
     }
 }
 
+/// The users whose lingering is turned off later; there are none here.
+#[derive(Debug, Default)]
+pub struct HeldLinger;
+
+impl HeldLinger {
+    pub fn is_empty(&self) -> bool {
+        true
+    }
+
+    pub fn turn_off(self, _yes: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AccountRequests {
     pub groups: Vec<GroupRequest>,
@@ -52,8 +66,8 @@ impl AccountRequests {
     }
 
     /// The users whose lingering is turned off later: none here.
-    pub fn hold_linger_off(&mut self) -> Vec<String> {
-        vec![]
+    pub fn hold_linger_off(&mut self) -> HeldLinger {
+        HeldLinger
     }
 }
 
