@@ -11532,7 +11532,7 @@ files. Neither Terraform nor OpenTofu is run.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.
-Bundler, Cargo, Go and uv run in the mise environment. The npm provider uses embedded
+Bundler, Cargo, Go, Poetry and uv run in the mise environment. The npm provider uses embedded
 aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 package manager is required. This does not install packages or upgrade tools.
 
@@ -11547,15 +11547,15 @@ make it unreadable by older clients such as npm 6.
 \fB\-\-minimum\-release\-age\fR \fI<MINIMUM_RELEASE_AGE>\fR
 Limit updates to releases older than a duration (7d) or published by a date (2026\-01\-01)
 
-Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update \-\-precise.
+Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update \-\-precise.
 .TP
 \fB\-\-bump\fR
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and uv can run the build code of a package that has no wheel, also with \-\-dry\-run.
+Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and Poetry and uv can run the build code of a package that has no wheel, also with \-\-dry\-run.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
-Select packages for Bundler, Cargo, Go, uv, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)
+Select packages for Bundler, Cargo, Go, Poetry, uv, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)
 .TP
 \fB\-\-exclude\-path\fR \fI<PATH>\fR
 Skip this project\-relative file or directory with docker, kubernetes, helm or terraform (repeatable)
@@ -11563,7 +11563,7 @@ Skip this project\-relative file or directory with docker, kubernetes, helm or t
 \fB\-\-exclude\-package\fR \fI<NAME>\fR
 Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-A glob for Cargo, npm, Go, Bundler, uv and planners, such as `aws\-*`, and an exact name for github\-actions, docker, kubernetes, helm, git\-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. Custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+A glob for Cargo, npm, Go, Bundler, Poetry, uv and planners, such as `aws\-*`, and an exact name for github\-actions, docker, kubernetes, helm, git\-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. Custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 .TP
 \fB\-\-allowed\-version\fR \fI<NAME=RANGE>\fR
 Take only releases of a Cargo or npm package within a range, as in 'typescript=<7' (repeatable)

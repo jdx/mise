@@ -80,6 +80,13 @@ impl ProjectLock {
                 }
                 local_manifests(&mut files, repo, uv_paths)?;
             }
+            "poetry" => {
+                let config = root.join("poetry.toml");
+                if config.is_file() {
+                    files.push(config);
+                }
+                local_manifests(&mut files, repo, poetry_paths)?;
+            }
             "npm" => {
                 // A per-project lockfile can still use the workspace's
                 // catalogs and resolve sibling packages through workspace:.
@@ -565,6 +572,35 @@ fn uv_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
                 .to_file_path()
                 .map_err(|_| eyre::eyre!("invalid local uv dependency in {}", path.display()))?;
             uv_local_source(path, files);
+        }
+    }
+    Ok(())
+}
+
+fn poetry_paths(path: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    uv_paths(path, files)?;
+    if !path.ends_with("pyproject.toml") {
+        return Ok(());
+    }
+    let dir = path.parent().expect("absolute path");
+    let doc = read(path)?;
+    let poetry = doc.get("tool").and_then(|tool| tool.get("poetry"));
+    let groups = values(poetry.and_then(|poetry| poetry.get("group")));
+    let tables = ["dependencies", "dev-dependencies"]
+        .into_iter()
+        .filter_map(|key| poetry?.get(key))
+        .chain(groups.filter_map(|group| group.get("dependencies")));
+    for dependency in tables.flat_map(|table| values(Some(table))) {
+        let entries = dependency
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(dependency));
+        for entry in entries {
+            for key in ["path", "file", "directory"] {
+                if let Some(path) = entry.get(key).and_then(Value::as_str) {
+                    uv_local_source(dir.join(path), files);
+                }
+            }
         }
     }
     Ok(())

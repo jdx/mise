@@ -13,7 +13,9 @@ use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
 use semver::{Version, VersionReq};
 
-use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe, python, uv};
+use super::{
+    DepsCommand, ProjectLock, bump, group, install_instead_of_update, poetry, probe, python, uv,
+};
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
 /// The packages an update leaves as they are, and the releases it may take of
@@ -80,10 +82,10 @@ impl Limits {
         if !exclude.is_empty() {
             let mut set = GlobSetBuilder::new();
             for pattern in exclude {
-                // As uv.lock has the names.
-                let pattern = match provider {
-                    "uv" => python::normalize_glob(pattern),
-                    _ => pattern.clone(),
+                // As the lockfile has the names.
+                let pattern = match python::names(provider) {
+                    true => python::normalize_glob(pattern),
+                    false => pattern.clone(),
                 };
                 set.add(Glob::new(&pattern)?);
             }
@@ -261,9 +263,13 @@ impl ProjectLock {
                 let text = read(&self.lockfile)?;
                 (all_packages(&self.lockfile, &text)?, text)
             }
-            "uv" => {
+            "uv" | "poetry" => {
                 let text = read(&self.lockfile)?;
-                let names = uv::locked_names(&text)?.into_iter();
+                let names = match self.provider {
+                    "uv" => uv::locked_names(&text)?,
+                    _ => poetry::locked_names(&text)?,
+                };
+                let names = names.into_iter();
                 (names.map(|name| (name, String::new())).collect(), text)
             }
             "go" => {

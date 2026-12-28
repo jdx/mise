@@ -435,7 +435,7 @@ the other providers, run the package manager directly, for example
 
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
-in the mise environment. Install Bundler, Cargo, Go and uv first if you use them. Each manager uses its own update and release age policy. Go can also update the manifest.
+in the mise environment. Install Bundler, Cargo, Go, Poetry and uv first if you use them. Each manager uses its own update and release age policy. Go can also update the manifest.
 To have these updates arrive as pull requests on a schedule, see
 [update pull requests](/dev-tools/upgrade-prs.html).
 
@@ -444,6 +444,7 @@ To have these updates arrive as pull requests on a schedule, see
 | `bundler` | `Gemfile`        | `Gemfile.lock`                           | `bundle lock --update` |
 | `cargo`   | `Cargo.toml`     | `Cargo.lock`                             | `cargo update`         |
 | `npm`     | `package.json`   | First matching JavaScript lockfile below | Embedded aube          |
+| `poetry`  | `pyproject.toml` | `poetry.lock`                            | `poetry update --lock` |
 | `uv`      | `pyproject.toml` | `uv.lock`                                | `uv lock --upgrade`    |
 
 The `npm` provider uses the copy of aube bundled with mise. It updates the
@@ -522,9 +523,25 @@ mise deps upgrade uv --bump --dry-run     # raise requirements too
 uv may run a package's build code to learn its dependencies when the package has
 no wheel. Set `no-build = true` under `[tool.uv]` to prevent that.
 
+### Python packages with Poetry {#poetry}
+
+`mise deps upgrade poetry` refreshes `poetry.lock` within the requirements in
+`pyproject.toml`, and installs nothing. To update only some packages, or all but
+some, name them:
+
+```sh
+mise deps upgrade poetry --package django
+mise deps upgrade poetry --exclude-package 'pytest*'
+mise deps upgrade poetry --bump --dry-run     # raise requirements too
+```
+
+Poetry may run a package's build code to learn its dependencies when the package
+has no wheel, and it installs and loads the plugins that
+`tool.poetry.requires-plugins` names.
+
 ### Raise version requirements
 
-Use `--bump` with `cargo`, `npm`, `bundler` or `uv` to change the manifest and refresh the
+Use `--bump` with `cargo`, `npm`, `bundler`, `poetry` or `uv` to change the manifest and refresh the
 lockfile together. Preview the changes first, especially major releases.
 
 ```sh
@@ -546,7 +563,7 @@ and resolutions.
 
 #### Gemfile and pyproject.toml {#bump-python-ruby}
 
-For `bundler` and `uv`, mise raises a requirement only when a newer release is
+For `bundler`, `poetry` and `uv`, mise raises a requirement only when a newer release is
 past it, and keeps the number of components and everything around it:
 
 | Before          | Newest release | After           |
@@ -554,6 +571,7 @@ past it, and keeps the number of components and everything around it:
 | `>=4.2,<5`      | 6.1.4          | `>=6.1,<7`      |
 | `==23.0`        | 26.4           | `==26.4`        |
 | `~=7.0`         | 9.2.0          | `~=9.2`         |
+| `^4.2`          | 6.1.4          | `^6.1`          |
 | `"~> 2.2"`      | 3.2.9          | `"~> 3.2"`      |
 | `">= 5", "< 6"` | 6.1.0          | `">= 6", "< 7"` |
 | `>=2.0`         | 3.1            | unchanged       |
@@ -571,6 +589,10 @@ the first one that is not zero.
   in `requires-python`. It never raises packages from Git, a URL or a path, `===`,
   requirements that name a prerelease or local version, and a package with
   several requirements for different environments.
+- With Poetry, it covers `project.dependencies`, `optional-dependencies` and
+  `dependency-groups`, as well as the `dependencies` of `tool.poetry` and its
+  groups. The same requirements stay as they are as with uv, and so do those with
+  `||`.
 - In a `Gemfile`, it covers `gem` lines that give the name and requirement as
   plain strings on one line. It names the others, such as `gem "rails", VERSION`
   or those in a file loaded with `eval_gemfile`, and leaves them alone.
@@ -591,7 +613,7 @@ mise deps upgrade cargo --exclude-package 'aws-*'
 mise deps upgrade npm --bump --allowed-version 'typescript=<7'
 ```
 
-`--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `uv` and custom
+`--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `poetry`, `uv` and custom
 `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
 providers. If another package's update needs an excluded package to move, or a
 version that is not allowed, mise reports it and keeps the previous lockfile. A
@@ -617,6 +639,9 @@ warns and every release waits.
   minimum release age in minutes, rounded up. Package manager exclusions
   still apply. Both resolvers may choose an older release if an existing
   pin is younger than the cutoff.
+- Poetry 2.4 or newer receives the age in days, rounded up, as
+  `solver.min-release-age`. Its own exclusions still apply, and it takes a release
+  when the index does not say when it was uploaded.
 - With Cargo 1.97 or newer, mise resolves into a temporary lockfile. It checks new registry entries, including
   transitive dependencies, against crates.io and asks Cargo to resolve again
   with an eligible version when necessary. If that fails, a new external

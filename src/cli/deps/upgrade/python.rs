@@ -1,15 +1,28 @@
 //! What Python's own specifications say, for the providers that edit a
 //! `pyproject.toml`: requirements (PEP 508), versions (PEP 440) and names (PEP
 //! 503).
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::LazyLock;
 
+use eyre::{Result, bail};
+use itertools::Itertools;
 use pep440_rs::{Version, VersionSpecifiers};
 use regex::Regex;
+use toml_edit::{Array, Item, TableLike, Value};
 
-use super::clauses::{Clause, Target};
+use super::bump;
+pub(super) use super::clauses::Target;
+use super::clauses::{self, Clause};
+use super::limits::Limits;
 pub(super) use crate::backend::pipx::normalize_package_name as normalize;
+
+/// Whether `provider` locks Python packages, whose names it normalizes.
+pub(super) fn names(provider: &str) -> bool {
+    matches!(provider, "uv" | "poetry")
+}
 
 /// A requirement such as `django[argon2] >=4.2,<5 ; python_version >= "3.10"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +67,11 @@ impl Requirement {
 
     /// The comparisons in `text`, which this was read from.
     pub(super) fn clauses(&self, text: &str) -> Option<Vec<Clause>> {
-        clauses(&text[self.specifier.clone()], self.specifier.start)
+        clauses_in(
+            &text[self.specifier.clone()],
+            self.specifier.start,
+            Syntax::Python,
+        )
     }
 }
 
@@ -64,11 +81,55 @@ fn trim(text: &str, range: Range<usize>) -> Range<usize> {
     start..(start + part.trim().len())
 }
 
+/// How a requirement's versions are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Syntax {
+    /// A version specifier, as PEP 440 has it.
+    Python,
+    /// One of Poetry's constraints in `[tool.poetry]`, which adds `^1.2`,
+    /// `~1.2`, `1.2.*` and `*` to that.
+    Poetry,
+}
+
+impl Syntax {
+    /// Whether `specifier` takes `target`.
+    pub(super) fn accepts(self, specifier: &str, target: &Target) -> bool {
+        match self {
+            Self::Python => accepts(specifier, target),
+            Self::Poetry => {
+                let clauses = clauses_in(specifier, 0, self);
+                let mut clauses = clauses.iter().flatten().map(as_python);
+                clauses.all(|clause| clause.is_some_and(|clause| accepts(&clause, target)))
+            }
+        }
+    }
+}
+
+/// A clause of a Poetry constraint as a version specifier.
+fn as_python(clause: &Clause) -> Option<String> {
+    let Clause { op, version, .. } = clause;
+    Some(match op.as_str() {
+        "" | "=" => format!("=={version}"),
+        "^" | "~" => format!(">={version},<{}", clauses::poetry_end(op, version)?),
+        op => format!("{op}{version}"),
+    })
+}
+
 /// The comparisons of a version specifier that starts `offset` bytes into its
-/// file.
-pub(super) fn clauses(specifier: &str, offset: usize) -> Option<Vec<Clause>> {
-    static CLAUSE: LazyLock<Regex> =
+/// file. None for one mise cannot read, as Poetry's `^1.0 || ^2.0`.
+pub(super) fn clauses_in(specifier: &str, offset: usize, syntax: Syntax) -> Option<Vec<Clause>> {
+    static PYTHON: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^\s*(===|~=|==|!=|<=|>=|<|>)\s*([^\s,;()]+)\s*$").unwrap());
+    static POETRY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^\s*(===|~=|==|!=|<=|>=|<|>|=|\^|~|)\s*([0-9][^\s,;()|]*)\s*$").unwrap()
+    });
+    let clause: &Regex = match syntax {
+        Syntax::Python => &PYTHON,
+        Syntax::Poetry => &POETRY,
+    };
+    if syntax == Syntax::Poetry && specifier.trim() == "*" {
+        return Some(vec![]);
+    }
     if specifier.trim().is_empty() {
         return Some(vec![]);
     }
@@ -77,7 +138,7 @@ pub(super) fn clauses(specifier: &str, offset: usize) -> Option<Vec<Clause>> {
     for part in specifier.split(',') {
         // A comma can come last.
         if !part.trim().is_empty() {
-            let captures = CLAUSE.captures(part)?;
+            let captures = clause.captures(part)?;
             let version = captures.get(2)?;
             clauses.push(Clause {
                 op: captures[1].to_string(),
@@ -90,8 +151,8 @@ pub(super) fn clauses(specifier: &str, offset: usize) -> Option<Vec<Clause>> {
     Some(clauses)
 }
 
-/// Whether `specifier` takes `target`.
-pub(super) fn accepts(specifier: &str, target: &Target) -> bool {
+/// Whether `specifier`, as PEP 440 has it, takes `target`.
+fn accepts(specifier: &str, target: &Target) -> bool {
     match (
         VersionSpecifiers::from_str(specifier.trim().trim_end_matches(',')),
         Version::from_str(&target.text),
@@ -118,7 +179,7 @@ pub(super) fn target<'a>(versions: impl IntoIterator<Item = &'a str>) -> Option<
 }
 
 /// The `target` of those of `versions` that are not older than `floor` allows.
-pub(super) fn target_from(floor: &str, versions: &[&str]) -> Option<Target> {
+pub(super) fn target_from(floor: &str, syntax: Syntax, versions: &[&str]) -> Option<Target> {
     let is_older = |version: &str| {
         let Ok(version) = Version::from_str(version) else {
             return false;
@@ -128,7 +189,7 @@ pub(super) fn target_from(floor: &str, versions: &[&str]) -> Option<Target> {
             true => version.only_release(),
             false => version.without_local(),
         };
-        Target::new(&version.to_string()).is_some_and(|version| !accepts(floor, &version))
+        Target::new(&version.to_string()).is_some_and(|version| !syntax.accepts(floor, &version))
     };
     let versions = versions.iter().copied();
     target(versions.filter(|version| !is_older(version)))
@@ -156,13 +217,274 @@ pub(super) fn normalize_glob(glob: &str) -> String {
     normalized + &normalize(&glob[at..])
 }
 
+/// Why mise leaves a package with a requirement for each of several
+/// environments alone.
+pub(super) const SEVERAL: &str = "it has several requirements for different environments";
+
+/// One requirement in a manifest that mise can read.
+pub(super) struct Found {
+    pub path: PathBuf,
+    pub name: String,
+    pub clauses: Vec<Clause>,
+    /// Where the manifest has all of `clauses`.
+    pub specifier: Range<usize>,
+    pub has_marker: bool,
+    pub syntax: Syntax,
+}
+
+impl Found {
+    /// The versions it takes when it does not refuse newer ones.
+    pub(super) fn without_ceiling(&self) -> String {
+        let left = clauses::without_ceiling(&self.clauses).into_iter();
+        let left = left.map(|(op, version)| format!("{op}{version}")).join(",");
+        match self.syntax {
+            Syntax::Poetry if left.is_empty() => "*".into(),
+            _ => left,
+        }
+    }
+
+    /// The release it has to take of those a resolver locked. An older one than
+    /// it takes now is for an environment that it is not for.
+    pub(super) fn target(&self, versions: &[&str]) -> Option<Target> {
+        target_from(&self.without_ceiling(), self.syntax, versions)
+    }
+}
+
+/// The requirements of a project, as its manifests have them.
+#[derive(Default)]
+pub(super) struct Manifests {
+    /// Each manifest by canonical path, the project's own one first.
+    pub texts: Vec<(PathBuf, String)>,
+    pub found: Vec<Found>,
+    /// Packages from the project, a path, a URL or Git, which no index has.
+    pub local: BTreeSet<String>,
+    /// Packages mise cannot raise, with why.
+    pub skipped: BTreeMap<String, &'static str>,
+}
+
+/// The arrays of a manifest's `[project]` that hold requirements.
+pub(super) fn project_lists(root: &dyn TableLike) -> Vec<&Array> {
+    let Some(project) = root.get("project").and_then(Item::as_table_like) else {
+        return vec![];
+    };
+    let own = project.get("dependencies").and_then(Item::as_array);
+    let extras = arrays(project.get("optional-dependencies"));
+    own.into_iter().chain(extras).collect()
+}
+
+/// The arrays of a manifest that hold requirements in the way Python's own
+/// specifications have them.
+pub(super) fn requirement_lists(root: &dyn TableLike) -> Vec<&Array> {
+    let mut lists = project_lists(root);
+    lists.extend(arrays(root.get("dependency-groups")));
+    lists
+}
+
+fn arrays(tables: Option<&Item>) -> impl Iterator<Item = &Array> {
+    let tables = tables.and_then(Item::as_table_like).into_iter();
+    let lists = tables.flat_map(|tables| tables.iter());
+    lists.filter_map(|(_, list)| list.as_array())
+}
+
+/// How far into the file the text of a string starts, if it is written there as
+/// it reads.
+fn literal(text: &str, span: Range<usize>, value: &str) -> Option<usize> {
+    let start = span.start + 1;
+    (text.get(start..start + value.len()) == Some(value) && span.len() == value.len() + 2)
+        .then_some(start)
+}
+
+impl Manifests {
+    /// The directory of the project.
+    pub(super) fn root(&self) -> &Path {
+        self.texts[0].0.parent().expect("absolute manifest path")
+    }
+
+    /// The packages a bump could raise.
+    pub(super) fn names(&self) -> BTreeSet<String> {
+        self.found.iter().map(|found| found.name.clone()).collect()
+    }
+
+    /// Adds the requirements in `list`, from the manifest at `path`.
+    pub(super) fn add_list(&mut self, path: &Path, text: &str, list: &Array) {
+        for value in list {
+            let Some(requirement) = value.as_str() else {
+                continue; // A group that includes another.
+            };
+            let Some(parsed) = Requirement::parse(requirement) else {
+                continue;
+            };
+            if parsed.is_url {
+                self.local.insert(parsed.name);
+                continue;
+            }
+            let clauses = parsed.clauses(requirement);
+            let specifier = parsed.specifier;
+            self.add(path, text, value, clauses, |clauses| Found {
+                path: path.to_owned(),
+                name: parsed.name,
+                clauses,
+                specifier,
+                has_marker: parsed.has_marker,
+                syntax: Syntax::Python,
+            });
+        }
+    }
+
+    /// Adds the requirement of `name`, whose Poetry constraint is `version`.
+    pub(super) fn add_version(
+        &mut self,
+        path: &Path,
+        text: &str,
+        name: String,
+        version: &Value,
+        has_marker: bool,
+    ) {
+        let constraint = version.as_str().unwrap_or_default();
+        let clauses = clauses_in(constraint, 0, Syntax::Poetry);
+        self.add(path, text, version, clauses, |clauses| Found {
+            path: path.to_owned(),
+            name,
+            clauses,
+            specifier: 0..constraint.len(),
+            has_marker,
+            syntax: Syntax::Poetry,
+        });
+    }
+
+    /// Adds what `found` makes of `clauses`, both read from the string `value`,
+    /// or that mise cannot raise it.
+    fn add(
+        &mut self,
+        path: &Path,
+        text: &str,
+        value: &Value,
+        clauses: Option<Vec<Clause>>,
+        found: impl FnOnce(Vec<Clause>) -> Found,
+    ) {
+        debug_assert!(path.is_absolute());
+        let supported = clauses
+            .as_ref()
+            .is_some_and(|clauses| clauses::is_supported(clauses));
+        let mut found = found(clauses.unwrap_or_default());
+        let start = value.span().zip(value.as_str());
+        let start = start.and_then(|(span, value)| literal(text, span, value));
+        let Some(start) = start.filter(|_| supported) else {
+            let why = "mise cannot raise the way its requirement is written";
+            self.skipped.insert(found.name, why);
+            return;
+        };
+        let moved = |span: &Range<usize>| span.start + start..span.end + start;
+        for clause in &mut found.clauses {
+            clause.span = moved(&clause.span);
+        }
+        found.specifier = moved(&found.specifier);
+        self.found.push(found);
+    }
+
+    /// Leaves out what a bump cannot raise, once every manifest is read. With
+    /// `conflicts`, the project can lock a version for each of its extras.
+    pub(super) fn settle(&mut self, conflicts: bool) {
+        // One release cannot stand for a version for each environment.
+        let by_name = self.found.iter().into_group_map_by(|found| &found.name);
+        let several = by_name.into_iter().filter(|(_, found)| {
+            found.len() > 1 && (conflicts || found.iter().any(|found| found.has_marker))
+        });
+        let several: Vec<_> = several.map(|(name, _)| name.clone()).collect();
+        let several = several.into_iter().map(|name| (name, SEVERAL));
+        self.skipped.extend(several);
+        let (local, skipped) = (&self.local, &mut self.skipped);
+        self.found
+            .retain(|found| !local.contains(&found.name) && !skipped.contains_key(&found.name));
+        skipped.retain(|name, _| !local.contains(name));
+    }
+
+    /// The packages of `selected`, or of all but the excluded ones, with a
+    /// requirement that can refuse a newer release.
+    pub(super) fn with_ceiling(
+        &self,
+        selected: &[String],
+        limits: &Limits,
+    ) -> Result<BTreeSet<&str>> {
+        for name in selected {
+            if let Some(why) = self.skipped.get(name) {
+                bail!("cannot raise the requirement of {name}: {why}");
+            }
+            if !self.found.iter().any(|found| found.name == *name) {
+                bail!("no supported requirement for {name}");
+            }
+        }
+        if selected.is_empty() {
+            for (name, why) in &self.skipped {
+                info!("leaving the requirement of {name} as it is: {why}");
+            }
+        }
+        let wanted = self.found.iter().filter(|found| {
+            (selected.is_empty() || selected.contains(&found.name))
+                && !limits.excludes(&found.name)
+                && clauses::has_ceiling(&found.clauses)
+        });
+        Ok(wanted.map(|found| found.name.as_str()).collect())
+    }
+
+    /// Plans raising the requirements of `names` that refuse the release they
+    /// have to take of the ones in `newest`. `locked` has those of the project.
+    pub(super) fn raise<'a>(
+        &self,
+        names: &BTreeSet<&str>,
+        locked: impl Fn(&str) -> Vec<&'a str>,
+        newest: impl Fn(&str) -> Vec<&'a str>,
+    ) -> Result<bump::Plan> {
+        let mut plan = bump::Plan::default();
+        for (path, text) in &self.texts {
+            let mut edits = vec![];
+            for found in self.found.iter().filter(|found| found.path == *path) {
+                let specifier = &text[found.specifier.clone()];
+                if !names.contains(found.name.as_str()) {
+                    continue;
+                }
+                let Some(target) = &found.target(&newest(&found.name)) else {
+                    continue;
+                };
+                if found.syntax.accepts(specifier, target) {
+                    continue;
+                }
+                let mut raised = clauses::raise(&found.clauses, target)
+                    .map(|versions| found.clauses.iter().zip(versions).collect_vec())
+                    .unwrap_or_default();
+                raised.retain(|(clause, version)| clause.version != *version);
+                let to = bump::edited(text, &found.specifier, &raised);
+                if !found.syntax.accepts(&to, target) {
+                    info!(
+                        "leaving {} {specifier} as it is: mise cannot raise it to {}",
+                        found.name, target.text
+                    );
+                    continue;
+                }
+                let locked = found.target(&locked(&found.name));
+                plan.changes.push(bump::Change {
+                    path: path.strip_prefix(self.root())?.into(),
+                    name: found.name.clone(),
+                    from: specifier.to_string(),
+                    to,
+                    breaking: locked.is_none_or(|old| clauses::is_breaking(&old.text, target)),
+                });
+                edits.extend(raised.into_iter().map(|(c, v)| (c.span.clone(), v)));
+            }
+            plan.edit(path, text, edits);
+        }
+        Ok(plan)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn releases_older_than_the_floor_do_not_count() {
-        let target = |versions: &[&str]| target_from(">=5", versions).map(|t| t.text);
+        let target =
+            |versions: &[&str]| target_from(">=5", Syntax::Python, versions).map(|t| t.text);
         assert_eq!(target(&["4.2", "6.1"]).as_deref(), Some("6.1"));
         assert_eq!(target(&["4.2rc1", "6.1"]).as_deref(), Some("6.1"));
         assert_eq!(target(&["6.0rc1", "6.1"]), None);
@@ -214,6 +536,29 @@ mod tests {
         assert_eq!(Requirement::parse("-e ."), None);
         assert_eq!(Requirement::parse("./local"), None);
         assert_eq!(Requirement::parse("a b"), None);
+    }
+
+    #[test]
+    fn poetry_constraints_take_what_poetry_does() {
+        for (constraint, version, takes) in [
+            ("^1.2", "1.9", true),
+            ("^1.2", "2.0", false),
+            ("^0.2.3", "0.3", false),
+            ("~1.2", "1.2.9", true),
+            ("~1.2", "1.3", false),
+            ("1.2", "1.2.0", true),
+            ("1.2", "1.2.1", false),
+            ("1.2.*", "1.2.1", true),
+            (">=1,<2", "1.5", true),
+            ("*", "7", true),
+        ] {
+            let target = Target::new(version).unwrap();
+            let accepts = Syntax::Poetry.accepts(constraint, &target);
+            assert_eq!(accepts, takes, "{constraint} {version}");
+        }
+        for constraint in ["^1.0 || ^2.0", "^1.0|^2.0", ">=1 <2", "@^1"] {
+            assert_eq!(clauses_in(constraint, 0, Syntax::Poetry), None);
+        }
     }
 
     #[test]

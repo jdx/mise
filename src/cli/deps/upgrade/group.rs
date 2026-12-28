@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::limits::Limits;
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, custom, discover,
-    github_token_vars, planner, uv,
+    github_token_vars, planner, poetry, uv,
 };
 use crate::config::Config;
 use crate::deps::DepsCommand;
@@ -246,6 +246,7 @@ pub(in crate::cli) async fn package_names(
         "go" => Some(go_modules(&read(&lock.manifest)?)),
         "bundler" => Some(locked_gems(&read(&lock.lockfile)?)),
         "uv" => Some(uv::locked_names(&read(&lock.lockfile)?)?),
+        "poetry" => Some(poetry::locked_names(&read(&lock.lockfile)?)?),
         _ => None,
     })
 }
@@ -839,6 +840,7 @@ async fn plan_bump(
         let locked = match provider {
             "bundler" => locked_gems(&text),
             "uv" => uv::locked_names(&text)?,
+            "poetry" => poetry::locked_names(&text)?,
             _ => locked_names(&text)?,
         };
         let names = if whole_refresh {
@@ -898,11 +900,11 @@ async fn plan_bump(
         let plan = lock
             .plan(only.as_deref().unwrap_or_default(), &env, &remove)
             .await?;
-        // Bundler and uv find releases that fit together, so without the held
+        // Bundler, uv and Poetry find releases that fit together, so without the held
         // packages another one can go further than it did next to them.
         let further = plan.changes.iter().filter(|change| change.breaking);
         let further: BTreeSet<_> = further.map(|change| change.name.clone()).collect();
-        if matches!(provider, "bundler" | "uv")
+        if matches!(provider, "bundler" | "uv" | "poetry")
             && !held.is_empty()
             && !further.is_empty()
             && let Some(names) = &mut only

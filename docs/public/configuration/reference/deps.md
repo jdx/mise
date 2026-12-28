@@ -46,7 +46,7 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.deno` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.go` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.pip` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
-- `deps.poetry` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.poetry` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.uv` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.bundler` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.composer` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.

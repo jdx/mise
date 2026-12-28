@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+
+# `mise deps upgrade poetry`: a refresh of poetry.lock, and --bump of both the
+# requirements in [project] and Poetry's own, with the real Poetry and an index
+# of our own.
+export MISE_EXPERIMENTAL=1
+YOUNG=$(date -u +%Y-%m-%d)
+cat >index.json <<JSON
+{
+  "public": {
+    "django": {"4.2": {}, "4.2.9": {}, "5.2.1": {}, "6.1.2": {}, "7.0rc1": {}},
+    "packaging": {"23.0": {}, "26.4": {}, "27.0": {"time": "$YOUNG"}},
+    "helper": {"1.0": {}, "1.1": {}, "2.0": {}},
+    "numpy": {"1.26": {}, "2.3": {}},
+    "pytest": {"7.4.4": {}, "9.2.0": {}},
+    "internal": {"99.0": {}}
+  },
+  "private": {"internal": {"1.0": {}, "1.5": {}, "2.0": {}}}
+}
+JSON
+start_http_server --handler "$TEST_ROOT/helpers/scripts/python_index.py" "$PWD/index.json" "$PWD/log"
+URL="http://127.0.0.1:$HTTP_PORT"
+export POETRY_HTTP_BASIC_CORP_USERNAME=user POETRY_HTTP_BASIC_CORP_PASSWORD=secret
+export POETRY_CACHE_DIR="$PWD/poetry-cache" PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring
+
+mkdir -p app/lib
+cd app || exit 1
+mise use uv@0.14.0 pipx:poetry@2.5.4
+cat >lib/pyproject.toml <<'TOML'
+[tool.poetry]
+name = "lib"
+version = "1.0"
+description = ""
+authors = []
+[tool.poetry.dependencies]
+helper = "^1.0"
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
+TOML
+mkdir lib/lib && touch lib/lib/__init__.py
+cat >pyproject.toml <<TOML
+[project]
+name = "app"
+version = "1.0"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[project.optional-dependencies]
+web = [
+    "Django (>=4.2,<5)",  # the framework
+]
+
+[tool.poetry]
+package-mode = false
+
+[tool.poetry.dependencies]
+packaging = "~23.0"   # keep
+internal = { version = "^1.0", source = "corp" }
+lib = { path = "lib" }
+numpy = [
+    { version = "^1.0", python = "<3.12" },
+    { version = "^2.0", python = ">=3.12" },
+]
+
+[tool.poetry.group.dev.dependencies]
+pytest = "7.*"
+
+[[tool.poetry.source]]
+name = "main"
+url = "$URL/public/simple/"
+priority = "primary"
+
+[[tool.poetry.source]]
+name = "corp"
+url = "$URL/private/simple/"
+priority = "explicit"
+TOML
+cp pyproject.toml original.toml
+mise x -- poetry lock
+# The versions poetry.lock has of a package.
+locked() {
+  awk -v name="name = \"$1\"" '$0 == name { getline; gsub(/version = |"/, ""); print }' poetry.lock | sort | xargs
+}
+export -f locked
+assert "locked internal" "1.5"
+assert "locked helper" "1.1"
+cp poetry.lock original.lock
+reset() {
+  cp original.toml pyproject.toml
+  cp original.lock poetry.lock
+}
+
+# A preview says what it would raise and writes nothing.
+: >../log
+assert_json "mise deps upgrade poetry --bump --dry-run --json" '[
+  {"path":"pyproject.toml","name":"django","from":">=4.2,<5","to":">=6.1,<7","breaking":true},
+  {"path":"pyproject.toml","name":"packaging","from":"~23.0","to":"~27.0","breaking":true},
+  {"path":"pyproject.toml","name":"internal","from":"^1.0","to":"^2.0","breaking":true},
+  {"path":"pyproject.toml","name":"pytest","from":"7.*","to":"9.*","breaking":true}
+]'
+assert "cmp pyproject.toml original.toml && cmp poetry.lock original.lock"
+assert_contains "cat ../log" "private internal"
+assert_not_contains "cat ../log" "public internal"
+assert_contains "mise deps upgrade poetry --bump --dry-run 2>&1" "leaving the requirement of numpy as it is"
+
+# Only the requirements change, and only their packages move.
+mise deps upgrade poetry --bump --package Django --package packaging --minimum-release-age 7d
+assert "diff original.toml pyproject.toml || true" '9c9
+<     "Django (>=4.2,<5)",  # the framework
+---
+>     "Django (>=6.1,<7)",  # the framework
+16c16
+< packaging = "~23.0"   # keep
+---
+> packaging = "~26.4"   # keep'
+assert "locked packaging" "26.4"
+assert "locked internal" "1.5"
+assert "locked pytest" "7.4.4"
+assert "mise x -- poetry check --lock" "All set!"
+assert "mise deps upgrade poetry --bump --package django --minimum-release-age 7d --dry-run --json" "[]"
+
+reset
+mise deps upgrade poetry --bump --exclude-package 'dj*' --exclude-package internal
+assert "locked django" "4.2.9"
+assert "locked internal" "1.5"
+assert "locked pytest" "9.2.0"
+assert_fail_contains "mise deps upgrade poetry --bump --package numpy" "several requirements"
+assert_fail_contains "mise deps upgrade poetry --bump --package lib" "no supported requirement"
+
+# Without --bump, only the lockfile changes.
+reset
+sed -i.bak 's/>=4.2,<5/==4.2/; s/"^1.0", source/"1.0", source/' pyproject.toml
+mise x -- poetry lock --regenerate
+cp original.toml pyproject.toml
+mise x -- poetry lock
+cp poetry.lock older.lock
+assert "locked django" "4.2"
+assert "locked internal" "1.0"
+mise deps upgrade poetry --package django
+assert "locked django" "4.2.9"
+assert "locked internal" "1.0"
+cp older.lock poetry.lock
+mise deps upgrade poetry --exclude-package django
+assert "locked django" "4.2"
+assert "locked internal" "1.5"
+cp older.lock poetry.lock
+mise deps upgrade poetry
+assert "locked django" "4.2.9"
+assert "locked internal" "1.5"
+assert "cmp pyproject.toml original.toml"
+assert_fail_contains "mise deps upgrade poetry --package django --allowed-version 'django=<5'" "cargo or npm"
+
+# A group, and mise's own one, which keeps breaking updates apart.
+reset
+rm -f ./*.bak older.lock original.*
+git init -q
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+plan="$(mise upgrade --pr --dry-run --json)"
+assert_contains "jq -r '.[].branch' <<<'$plan'" "poetry"
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.python]
+poetry = ["*"]
+bump = true
+breaking = "separate"
+exclude_packages = ["internal"]
+TOML
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm groups
+plan="$(mise upgrade --pr --dry-run --json --group python)"
+assert_contains "jq -r '.[].branch' <<<'$plan'" "mise/upgrade-python--poetry/django"
+assert_not_contains "jq -r '.[].branch' <<<'$plan'" "internal"
+
+# An older Poetry would ignore the release age.
+mise use pipx:poetry@2.3.2
+assert_fail_contains "mise deps upgrade poetry --minimum-release-age 7d" "requires Poetry 2.4"
+mise deps upgrade poetry --minimum-release-age 0s

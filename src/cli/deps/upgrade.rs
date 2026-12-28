@@ -13,6 +13,7 @@ mod helm;
 mod inputs;
 pub(in crate::cli) mod limits;
 pub(in crate::cli) mod planner;
+mod poetry;
 mod python;
 pub(in crate::cli) mod submodules;
 mod terraform;
@@ -62,7 +63,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
-/// Bundler, Cargo, Go and uv run in the mise environment. The npm provider uses embedded
+/// Bundler, Cargo, Go, Poetry and uv run in the mise environment. The npm provider uses embedded
 /// aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 /// package manager is required. This does not install packages or upgrade tools.
 ///
@@ -84,7 +85,7 @@ pub(super) struct DepsUpgrade {
 
     /// Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
     ///
-    /// Uses uv and embedded aube's age policies. Checks new Cargo.lock entries
+    /// Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock entries
     /// against crates.io and retries young releases with cargo update --precise.
     #[usage(long)]
     minimum_release_age: Option<String>,
@@ -93,13 +94,13 @@ pub(super) struct DepsUpgrade {
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements, and any in
     /// pyproject.toml and a Gemfile, that already accept the new release. Skips
-    /// path, git and, except for Bundler, Terraform and uv, complex ranges.
-    /// Bundler runs the Gemfile to find the releases, and uv can run the build
-    /// code of a package that has no wheel, also with --dry-run.
+    /// path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges.
+    /// Bundler runs the Gemfile to find the releases, and Poetry and uv can
+    /// run the build code of a package that has no wheel, also with --dry-run.
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -109,7 +110,7 @@ pub(super) struct DepsUpgrade {
 
     /// Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
     ///
-    /// A glob for Cargo, npm, Go, Bundler, uv and planners, such as `aws-*`, and an
+    /// A glob for Cargo, npm, Go, Bundler, Poetry, uv and planners, such as `aws-*`, and an
     /// exact name for github-actions, docker, kubernetes, helm, git-submodule, nix
     /// and terraform.
     /// An update that would still move the package, because another one needs a
@@ -309,7 +310,7 @@ impl DepsUpgrade {
                 ..Default::default()
             }));
         }
-        if self.provider.as_deref() == Some("uv") {
+        if self.provider.as_deref().is_some_and(python::names) {
             for name in &mut self.package {
                 *name = python::normalize(name);
             }
@@ -491,7 +492,7 @@ impl ProjectLock {
     /// package manager that can run code from them does.
     fn check_pr_inputs(&self) -> Result<()> {
         match self.provider {
-            "bundler" | "uv" => self.check_committed(),
+            "bundler" | "uv" | "poetry" => self.check_committed(),
             _ => Ok(()),
         }
     }
@@ -514,7 +515,7 @@ impl ProjectLock {
     /// Has a manager that keeps a locked version while it can take the packages
     /// `plan` raised to their new releases, and leave the others.
     fn refresh_bumped(&mut self, plan: &bump::Plan) -> Result<()> {
-        if !matches!(self.provider, "bundler" | "uv") {
+        if !matches!(self.provider, "bundler" | "uv" | "poetry") {
             return Ok(());
         }
         let names: BTreeSet<_> = plan.changes.iter().map(|c| c.name.clone()).collect();
@@ -535,7 +536,7 @@ impl ProjectLock {
             cmd.args.truncate(1);
             cmd.description = "go get".to_owned();
         }
-        if self.provider == "uv" {
+        if python::names(self.provider) {
             let mut flags = vec![];
             for package in packages {
                 if package.is_empty()
@@ -546,7 +547,15 @@ impl ProjectLock {
                 {
                     bail!("invalid Python package name {package:?}");
                 }
-                flags.push(format!("--upgrade-package={package}"));
+                flags.push(match self.provider {
+                    "uv" => format!("--upgrade-package={package}"),
+                    _ => package,
+                });
+            }
+            if self.provider == "poetry" {
+                describe(&mut cmd.description, &format!(" {}", flags.join(" ")));
+                cmd.args.extend(flags);
+                return Ok(());
             }
             cmd.description = cmd.description.replace("--upgrade", &flags.join(" "));
             cmd.args.truncate(1);
@@ -675,6 +684,17 @@ impl ProjectLock {
         }
         let owner = match self.provider {
             "bundler" | "go" => return Ok(cmd),
+            "poetry" => {
+                // An older Poetry ignores the variable that asks for this.
+                if self.cutoff.is_some_and(|cutoff| age::days(cutoff) > 0)
+                    && query(root, &["config", "solver.min-release-age"]).is_err()
+                {
+                    bail!(
+                        "--minimum-release-age requires Poetry 2.4 or newer; upgrade it or use --minimum-release-age 0s"
+                    );
+                }
+                return Ok(cmd);
+            }
             "cargo" => {
                 if self.verifies_cargo() && !resolves_elsewhere(&query(root, &["--version"])?) {
                     let limit = match self.cutoff {
@@ -1156,13 +1176,13 @@ const NPM_LOCKS: &[&str] = &[
 
 /// Whether `provider`, a built-in package manager, can raise requirements.
 fn bumps(provider: &str) -> bool {
-    matches!(provider, "cargo" | "npm" | "bundler" | "uv")
+    matches!(provider, "cargo" | "npm" | "bundler" | "uv" | "poetry")
 }
 
 /// Whether `provider`, a built-in package manager, can refresh its lockfile for
 /// some packages only.
 fn refreshes_by_name(provider: &str) -> bool {
-    matches!(provider, "cargo" | "bundler" | "go" | "uv")
+    matches!(provider, "cargo" | "bundler" | "go" | "uv" | "poetry")
 }
 
 /// The built-in package managers: each one's manifest and lockfiles.
@@ -1172,6 +1192,7 @@ const BUILT_IN: &[(&str, &str, &[&str])] = &[
     ("go", "go.mod", &["go.sum"]),
     ("bundler", "Gemfile", &["Gemfile.lock"]),
     ("uv", "pyproject.toml", &["uv.lock"]),
+    ("poetry", "pyproject.toml", &["poetry.lock"]),
 ];
 
 /// Discover once, before the tool upgrade, so the PR's file list and the
@@ -1224,6 +1245,12 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             npm_lock.unwrap_or("package-lock.json"),
         ),
         ("uv", &["lock", "--upgrade"], "pyproject.toml", "uv.lock"),
+        (
+            "poetry",
+            &["update", "--lock"],
+            "pyproject.toml",
+            "poetry.lock",
+        ),
     ] {
         if only.is_some_and(|name| name != provider) {
             continue;
@@ -1540,7 +1567,7 @@ pub(in crate::cli) async fn run_updates(
             }
         } else if lock.provider == "npm" && !lock.limits.is_empty() {
             lock.update_npm(cmd, &env, &remove, execute).await?;
-        } else if lock.provider == "uv" && !lock.limits.is_empty() {
+        } else if python::names(lock.provider) && !lock.limits.is_empty() {
             lock.update_within_limits(|| execute(&cmd))?;
         } else {
             execute(&cmd)?;
