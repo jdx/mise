@@ -508,7 +508,15 @@ This covers:
 
 uv and Bundler cannot name a single release, so mise checks the lockfile they
 write. If they can only take the fix together with another release that is too
-young, the fix waits and mise warns. Bundler counts in whole days, so that can
+young, the fix waits and mise warns.
+
+mise first gives uv all fixes together. If that does not work, it adds them one at
+a time, in the order of the package names and starting with a package's newest fix,
+and keeps each one that works with those before it. The others wait for the release
+age, and mise warns. It tries each only once, so a fix that needs a later one, or one
+that did not work, can wait too.
+
+Bundler counts in whole days, so that can
 happen when a gem has another release on the day of its fix.
 
 An action on a moving tag such as `v4` gets fixes when the tag moves. mise treats
