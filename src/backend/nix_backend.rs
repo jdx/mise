@@ -43,6 +43,20 @@ pub(crate) use roots::{hint_short_root, private};
 
 const CACHE: &str = "https://cache.nixos.org";
 
+/// In the folder of a tool that mise built: a link to the finished build, which keeps it from
+/// cleanup. It goes with the folder, and then a later cleanup removes the build.
+const BUILT_LINK: &str = ".mise-nix-build";
+
+/// Whether the user lets mise build this tool if the cache does not have it.
+#[cfg(nix_store)]
+fn may_build(tv: &ToolVersion) -> bool {
+    tv.request
+        .options()
+        .opts
+        .get("build")
+        .is_some_and(|value| crate::backend::options::bool_value_or_default("build", value, false))
+}
+
 #[derive(Debug)]
 pub(crate) struct NixBackend {
     ba: Arc<BackendArg>,
@@ -132,6 +146,42 @@ impl NixBackend {
         Ok(matches)
     }
 
+    /// Select a build for `output` if the user allows it and the cache does not have it.
+    /// `locked` stays as it is with `--locked`: what was locked as signed is never built then.
+    #[cfg(nix_store)]
+    async fn choose_build(
+        &self,
+        ctx: &InstallContext,
+        tv: &ToolVersion,
+        locked: Option<&PlatformInfo>,
+        output: Output,
+    ) -> Result<Output> {
+        let output = if output.is_build()
+            || !may_build(tv)
+            || (locked.is_some() && (ctx.locked || Settings::get().offline()))
+        {
+            output
+        } else {
+            output.or_build().await?
+        };
+        if output.is_build() {
+            ensure!(
+                flake::local_builds_enabled(false),
+                "the Nix cache has no build of nix:{}@{}, and nix.local_builds = false forbids to build it",
+                output.name(),
+                output.version()
+            );
+            if locked.is_some_and(|info| !catalog::is_build(Some(info))) {
+                info!(
+                    "the Nix cache does not have nix:{}@{}. mise.lock now says to build it",
+                    output.name(),
+                    output.version()
+                );
+            }
+        }
+        Ok(output)
+    }
+
     #[cfg(nix_store)]
     async fn output(&self, tv: &ToolVersion, platform: &str) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
@@ -150,19 +200,25 @@ fn locked_from_nixpkgs<'a>(
     platforms: &'a std::collections::BTreeMap<String, PlatformInfo>,
     platform: &str,
 ) -> Option<&'a PlatformInfo> {
-    platforms
-        .get(platform)
-        .filter(|info| (info.nix_record.as_deref()).is_some_and(|r| r.starts_with("nixpkgs-v1-")))
+    platforms.get(platform).filter(|info| {
+        (info.nix_record.as_deref())
+            .is_some_and(|r| r.starts_with("nixpkgs-v1-") || r.starts_with("nixpkgs-build-v1-"))
+    })
 }
 
 #[async_trait]
 impl Backend for NixBackend {
     fn option_spec(&self) -> Option<OptionSpec> {
-        Some(OptionSpec::new(&[]))
+        Some(OptionSpec::new(&["tool_nix_options"]))
     }
 
     fn get_type(&self) -> BackendType {
         BackendType::Nix
+    }
+
+    fn identity_ignored_options(&self) -> &'static [&'static str] {
+        // The package is the same, signed or built.
+        &["build"]
     }
 
     fn ba(&self) -> &Arc<BackendArg> {
@@ -172,7 +228,8 @@ impl Backend for NixBackend {
     fn is_install_path_healthy(&self, slot: &std::path::Path) -> bool {
         // MISE_INSTALLS_DIR can outlive the store in the data directory.
         // A surviving slot with a dangling bin link needs a reinstall.
-        slot.join(".mise-nix").is_dir() && slot.join("bin").is_dir()
+        let held = [".mise-nix", BUILT_LINK].map(|link| slot.join(link).is_dir());
+        held.contains(&true) && slot.join("bin").is_dir()
     }
 
     async fn is_install_satisfied(
@@ -294,7 +351,16 @@ impl Backend for NixBackend {
             warn_once!("{message}");
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
-        Ok(output?.lock())
+        let output = output?;
+        #[cfg(nix_store)]
+        let output = if !may_build(tv) {
+            output.with_build(false)
+        } else if own.is_some() && (catalog::is_build(own) || Settings::get().offline()) {
+            output
+        } else {
+            output.or_build().await?
+        };
+        Ok(output.lock())
     }
 
     fn locked_entry_error(
@@ -317,13 +383,27 @@ impl Backend for NixBackend {
         let platform = self.get_platform_key();
         let locked = tv.lock_platforms.get(&platform);
         ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
+        #[cfg(nix_store)]
+        ensure!(
+            may_build(&tv) || !catalog::is_build(locked),
+            "mise.lock expects mise to build nix:{0}, but its `build` option is not set. {1}",
+            self.tool_name(),
+            catalog::to_build(&self.tool_name(), &tv.version)
+        );
         let output = self.fetch(&platform, &tv.version, locked, true).await?;
+        #[cfg(nix_store)]
+        let output = self.choose_build(_ctx, &tv, locked, output).await?;
         output.ensure_native()?;
         ensure!(
             !tv.install_path_is_explicit,
             "Nix outputs require a private user install and cannot use --system, --shared or an explicit destination"
         );
         let mut tv = tv;
+        #[cfg(nix_store)]
+        if output.is_build() && !catalog::is_build(tv.lock_platforms.get(&platform)) {
+            // Without a lock entry, or with one that choose_build may replace.
+            tv.lock_platforms.insert(platform.clone(), output.lock());
+        }
         if let Some(info) = tv.lock_platforms.get(&platform) {
             output.check_lock(Some(info))?;
         } else if !_ctx.locked {
@@ -334,14 +414,20 @@ impl Backend for NixBackend {
         #[cfg(nix_store)]
         if !_ctx.dry_run {
             roots::prepare_data()?;
-            roots::installation_root(&output, false)?;
+            // A build has the root of flake builds, and checks it itself.
+            if !output.is_build() {
+                roots::installation_root(&output, false)?;
+            }
         }
         Ok(tv)
     }
 
     #[cfg(nix_store)]
     async fn verify_install_feasible(&self, _ctx: &InstallContext, tv: &ToolVersion) -> Result<()> {
-        roots::installation_root(&self.output(tv, &self.get_platform_key()).await?, true)?;
+        let output = self.output(tv, &self.get_platform_key()).await?;
+        if !output.is_build() {
+            roots::installation_root(&output, true)?;
+        }
         Ok(())
     }
 
@@ -362,12 +448,17 @@ impl Backend for NixBackend {
             let output = self.output(&tv, &platform).await?;
             let path = tv.install_path();
             let lock = output.lock();
+            if output.is_build() {
+                install::install_built(&output, &path).await?;
+                tv.lock_platforms.insert(platform, lock);
+                return Ok(tv);
+            }
             // A detached blocking task would outlive the slot and publication
             // guards if the caller cancelled this future. Keep the write in
             // this poll while allowing Tokio to schedule other tasks.
             let installed = tokio::task::block_in_place(|| install::install(&output, &path));
             if let Err(err) = installed {
-                return Err(catalog::explain_not_built(&output, err).await);
+                return Err(catalog::explain_not_built(&output, may_build(&tv), err).await);
             }
             tv.lock_platforms.insert(platform, lock);
             Ok(tv)

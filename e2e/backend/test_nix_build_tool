@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# With `build = true` mise builds a nix: tool that the cache does not have. The builder is the
+# static BusyBox that nixpkgs starts from, which the cache has (89 kB).
+detect_platform
+[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=nixpkgs MISE_LOCKFILE=1
+# The store path of the harness directory is too long to relocate into.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+mkdir -p "$MISE_DATA_DIR"
+chmod 700 "$MISE_DATA_DIR"
+
+# Use a nixpkgs whose sample has this version.
+nixpkgs() {
+  MISE_NIXPKGS_NAR="$PWD/source-$1.nar"
+  MISE_NIXPKGS_NAR_HASH="$(
+    python3 - "$MISE_NIXPKGS_NAR" "$1" <<'PY'
+import base64, hashlib, io, sys, tarfile
+from pathlib import Path
+
+module = """{ system, config, overlays }:
+let
+  busybox = derivation {
+    inherit system;
+    name = "busybox";
+    builder = "/unused";
+    outputHashMode = "recursive";
+    outputHashAlgo = "sha256";
+    outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+  };
+  sh = name: script: derivation {
+    inherit system name;
+    builder = busybox;
+    args = [ "sh" "-c" script ];
+    # The sandbox takes its /bin/sh from here.
+    stdenv = derivation {
+      inherit system;
+      name = "mise-e2e-stdenv";
+      builder = busybox;
+      args = [ "sh" "-c" "echo > $out" ];
+      shell = busybox;
+    };
+  };
+  bb = "b() { ${busybox} \\"$@\\"; }; ";
+in {
+  sample = sh "mise-e2e-sample-VERSION" (bb + ''
+    b mkdir -p $out/bin $out/share
+    echo from the package > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '') // { version = "VERSION"; meta.mainProgram = "sample"; };
+  library = sh "mise-e2e-library-1" (bb + "b mkdir -p $out/bin; echo > $out/bin/readme")
+    // { version = "1"; };
+  broken = sh "mise-e2e-broken-1" "echo it does not compile; exit 3" // { version = "1"; };
+}""".replace("VERSION", sys.argv[2])
+# This BusyBox has no chmod, but its tar unpacks a program with its mode.
+program = f"""#!/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox sh
+echo sample {sys.argv[2]}
+read line < ${{0%/*}}/../share/data; echo "$line"
+""".encode()
+info = tarfile.TarInfo("sample")
+info.mode, info.size = 0o755, len(program)
+archive = io.BytesIO()
+with tarfile.open(fileobj=archive, mode="w") as tar:
+    tar.addfile(info, io.BytesIO(program))
+
+def file(name, content):
+    return ["entry", "(", "name", name, "node", "(", "type", "regular",
+            "contents", content, ")", ")"]
+
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", *file("default.nix", module),
+              *file("sample.tar", archive.getvalue()), ")"]:
+    data = token.encode() if isinstance(token, str) else token
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(sys.argv[1]).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+  )"
+  export MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH
+}
+tool() {
+  printf '[tools]\n"nix:%s" = { version = "latest"%s }\n' "$1" "${2:-}" >mise.toml
+}
+slot="$MISE_DATA_DIR/installs/nix-sample"
+nixpkgs 1.0
+
+# Off by default. The error has the line to add.
+tool sample
+assert_fail_contains "mise install" 'set `"nix:sample" = { version = "1.0", build = true }`'
+[[ ! -e $slot/1.0/bin ]] || fail "it was installed"
+
+# What was locked as signed is not built with --locked, and the lockfile stays.
+touch mise.lock
+assert_succeed "mise lock --platform linux-x64"
+assert_contains "cat mise.lock" 'nix_record = "nixpkgs-v1-sha256:'
+cp mise.lock signed.lock
+tool sample ", build = true"
+assert_fail_contains "mise install --locked" "mise.lock expects a prebuilt one. To build it, run \`mise lock nix:sample\` first"
+[[ ! -e $slot/1.0/bin ]] || fail "it was built with --locked"
+assert_succeed "cmp mise.lock signed.lock"
+# Nor does nix.local_builds = false allow it.
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise install" "nix.local_builds = false forbids"
+
+# Without --locked it is, and mise says what it does.
+out=$(mise install 2>&1) || fail "$out"
+assert_contains "echo '$out'" "building"
+assert_contains "echo '$out'" "mise.lock now says to build it"
+assert "mise x -- sample" "sample 1.0
+from the package"
+assert "cat '$slot/1.0/share/data'" "from the package"
+assert_contains "cat mise.lock" 'nix_record = "nixpkgs-build-v1-sha256:'
+assert_not_contains "cat mise.lock" 'nixpkgs-v1-sha256'
+cp mise.lock build.lock
+# Nothing to do, and locking again changes nothing.
+assert_contains "mise install 2>&1" "all tools are installed"
+assert_succeed "mise lock --platform linux-x64"
+assert_succeed "cmp mise.lock build.lock"
+
+# Uninstall and install again without a network, from the finished build.
+assert_succeed "mise uninstall nix:sample@1.0"
+[[ ! -e $slot/1.0 ]] || fail "it is still there"
+assert_succeed "MISE_OFFLINE=1 mise install --locked"
+assert_contains "mise x -- sample" "sample 1.0"
+
+# A second machine builds from the same lockfile, but only if the option is set.
+mkdir second
+chmod 700 second
+second="MISE_DATA_DIR=$PWD/second MISE_NIX_ROOT=$MISE_NIX_ROOT/2"
+mkdir -m 700 "$MISE_NIX_ROOT/2"
+tool sample
+assert_fail_contains "$second mise install --locked" "mise.lock expects mise to build nix:sample, but its \`build\` option is not set"
+tool sample ", build = true"
+assert_succeed "$second mise install --locked"
+assert_contains "$second mise x -- sample" "sample 1.0"
+assert_succeed "cmp mise.lock build.lock"
+# The record names the recipe, so another one is refused.
+sed -i 's/build-v1-sha256:..../build-v1-sha256:0000/' mise.lock
+assert_succeed "$second mise uninstall nix:sample@1.0"
+assert_fail_contains "$second mise install --locked" "differs from the verified selection"
+cp build.lock mise.lock
+
+# An upgrade builds the new version. The old one is there until then.
+nixpkgs 2.0
+assert_succeed "mise upgrade"
+assert_contains "mise x -- sample" "sample 2.0"
+
+# A failed build, and a package without a program, leave nothing.
+rm mise.lock
+for name in broken library; do
+  tool $name ", build = true"
+  assert_fail "mise install"
+  [[ ! -e $MISE_DATA_DIR/installs/nix-$name/1/bin ]] || fail "nix:$name was installed"
+done
+assert_fail_contains "mise install nix:library" "the package has no program to run"

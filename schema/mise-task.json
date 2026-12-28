@@ -1793,6 +1793,9 @@
           "allOf": [
             {
               "$ref": "#/$defs/tool"
+            },
+            {
+              "$ref": "#/$defs/tool_nix_options"
             }
           ],
           "type": "object"
@@ -2846,6 +2849,15 @@
         "registry": {
           "type": "string",
           "description": "name of a Cargo registry to install from, overriding cargo.registry_name; \"crates-io\" for crates.io"
+        }
+      }
+    },
+    "tool_nix_options": {
+      "type": "object",
+      "properties": {
+        "build": {
+          "type": "boolean",
+          "description": "build the tool on this machine if the Nix binary cache doesn't have it (default false)"
         }
       }
     },

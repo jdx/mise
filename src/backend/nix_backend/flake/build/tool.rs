@@ -1,0 +1,162 @@
+//! Build one package of nixpkgs for a `nix:` tool, with a flake that mise writes. Everything
+//! after that is what `mise nix build` does with a flake of the user.
+use super::super::super::nixpkgs::Source;
+use super::super::{Evaluation, cache::Cache, dirs, ensure_enabled, project::Project};
+use super::super::{Target, evaluate_project, runtime};
+use super::{Local, realize_held};
+use crate::backend::nix_backend::roots::{self, NixRoot};
+use eyre::{Result, ensure};
+use jdix_lib::nix::nixpkgs::Record;
+use jdix_nix_build::SourceCache;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// A package that evaluating `source` selected.
+pub(in crate::backend::nix_backend) struct Package {
+    pub(in crate::backend::nix_backend) source: Source,
+    pub(in crate::backend::nix_backend) record: Record,
+}
+
+/// As [super::build].
+pub(in crate::backend::nix_backend) async fn build(
+    package: Package,
+) -> Result<(PathBuf, Option<PathBuf>, fs::File)> {
+    ensure_enabled()?;
+    ensure!(
+        super::local_builds_enabled(false),
+        super::no_local_builds_reason()
+    );
+    tokio::task::spawn_blocking(move || build_blocking(&package)).await?
+}
+
+fn build_blocking(package: &Package) -> Result<(PathBuf, Option<PathBuf>, fs::File)> {
+    let record = &package.record;
+    let project = write_flake(package)?;
+    let options = Evaluation {
+        large_eval: false,
+        build_import: Vec::new(),
+        downloads: true,
+        prompt_trust: false,
+        grants: None,
+    };
+    evaluate_project(
+        (&project, ""),
+        Target::Package,
+        options,
+        |_| Ok(()),
+        |selection, _, project, flake, (fetched, cache), ()| {
+            let resolved = selection.resolved();
+            let closure = &resolved.closure;
+            // The lockfile has what the first evaluation selected.
+            ensure!(
+                closure.drv_path == record.drv_path
+                    && closure.outputs().get(&record.output) == Some(&record.store_path),
+                "nixpkgs selects {} for the build, and {} for the tool",
+                closure.drv_path,
+                record.drv_path
+            );
+            let root = NixRoot::for_project(&project.root)?;
+            let local = Local {
+                snapshot: flake,
+                project: &project.root,
+                data: &dirs::DATA,
+                go: None,
+                trees: None,
+                fetched,
+                cache,
+            };
+            realize_held((resolved, &record.output), root.path(), Some(local))
+        },
+    )
+}
+
+/// The flake of one package, in a folder of its own that stays: finished builds are recorded
+/// for it.
+fn write_flake(package: &Package) -> Result<Project> {
+    let record = &package.record;
+    let text = flake_text(record)?;
+    let input = package.source.flake_input()?;
+    let mut key = Sha256::new();
+    for part in [&text, &input.lock] {
+        key.update((part.len() as u64).to_le_bytes());
+        key.update(part);
+    }
+    roots::prepare_data()?;
+    let parent = dirs::DATA.canonicalize()?.join("nix-tools");
+    runtime::private_dir(&parent)?;
+    let dir = parent.join(hex::encode(key.finalize()));
+    runtime::private_dir(&dir)?;
+    // The same every time, so nobody ever reads another content.
+    for (name, text) in [("flake.nix", &text), ("flake.lock", &input.lock)] {
+        write(&parent, &dir.join(name), text)?;
+    }
+    if let Some((hash, archive)) = &input.archive {
+        // Checked against the hash when it is read.
+        Cache::new(dirs::CACHE.join("nix-inputs"))?.store(hash, archive)?;
+    }
+    Project::own(&dir)
+}
+
+fn write(parent: &Path, path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(text.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
+
+/// Import nixpkgs exactly as the selection of the tool does.
+fn flake_text(record: &Record) -> Result<String> {
+    // The selection has checked both. They go into a string here, so check again.
+    let plain = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_+-'.".contains(&b))
+    };
+    ensure!(
+        plain(&record.system) && plain(&record.attr),
+        "invalid nixpkgs attribute"
+    );
+    Ok(format!(
+        r#"# Written by mise to build nix:{attr}.
+{{
+  inputs.nixpkgs = {{ url = "github:NixOS/nixpkgs"; flake = false; }};
+  outputs = {{ nixpkgs, ... }}: {{
+    packages.{system}.default =
+      (import nixpkgs {{ system = "{system}"; config = {{ }}; overlays = [ ]; }})."{path}";
+  }};
+}}
+"#,
+        attr = record.attr,
+        system = record.system,
+        path = record.attr.replace('.', "\".\""),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(attr: &str) -> Record {
+        Record {
+            source_nar_hash: String::new(),
+            system: "x86_64-linux".into(),
+            attr: attr.into(),
+            output: "out".into(),
+            version: "1".into(),
+            drv_path: String::new(),
+            store_path: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_flake_selects_only_a_plain_attribute() {
+        let text = flake_text(&record("python3Packages.pip")).unwrap();
+        assert!(text.contains(r#")."python3Packages"."pip";"#), "{text}");
+        for attr in ["", "a\"b", "a${b}", "a b", "a\nb", "a\\b"] {
+            assert!(flake_text(&record(attr)).is_err(), "{attr:?}");
+        }
+    }
+}

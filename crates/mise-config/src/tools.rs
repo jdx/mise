@@ -87,6 +87,10 @@ pub(crate) fn option_defs(
             open_fragment::<decl::ToolGemOptions>(generator),
         ),
         (
+            "tool_nix_options",
+            open_fragment::<decl::ToolNixOptions>(generator),
+        ),
+        (
             "tool_go_options",
             open_fragment::<decl::ToolGoOptions>(generator),
         ),

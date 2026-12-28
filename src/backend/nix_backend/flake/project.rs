@@ -109,6 +109,11 @@ impl Project {
         Ok(Self::path(found.root, explicit_path))
     }
 
+    /// A folder that mise wrote, so nobody has to trust it.
+    pub(super) fn own(root: &Path) -> Result<Self> {
+        Ok(Self::path(root.canonicalize()?, true))
+    }
+
     pub(super) fn snapshot(&self, profile: ClosureProfile) -> Result<LocalFlake> {
         let flake_dir = self
             .flake_dir

@@ -15,6 +15,7 @@ mod app;
 pub(super) use app::sandbox_program;
 pub(super) mod go;
 mod local;
+pub(in super::super) mod tool;
 
 #[derive(Clone, Copy)]
 pub(super) struct Local<'a> {
@@ -119,30 +120,39 @@ pub async fn build(
         options,
         move |resolved, root, local| {
             let name = select(resolved, output.as_deref())?;
-            let path = realize(
-                resolved,
-                name,
-                root.path(),
-                &Client::default(),
-                Settings::get().offline(),
-                local,
-                runtime::transport(),
-            )
-            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
-            // Without a fresh record, cleanup could remove what was just built.
-            let cleanup = match keep_build(&path, None) {
-                Ok(()) => Some(root.path().to_owned()),
-                Err(err) => {
-                    debug!("not recording use of {}: {err:#}", path.display());
-                    None
-                }
-            };
-            // Taken while the build's own lease still keeps cleanup out.
-            let held = output::builds::hold(root.path()).wrap_err("locking the Nix root")?;
-            Ok((path, cleanup, held))
+            realize_held((resolved, name), root.path(), local)
         },
     )
     .await
+}
+
+/// Build or download `name` of `resolved`, for the result of [build].
+fn realize_held(
+    (resolved, name): (&ResolvedInstallable, &str),
+    root: &Path,
+    local: Option<Local<'_>>,
+) -> Result<(PathBuf, Option<PathBuf>, std::fs::File)> {
+    let path = realize(
+        resolved,
+        name,
+        root,
+        &Client::default(),
+        Settings::get().offline(),
+        local,
+        runtime::transport(),
+    )
+    .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
+    // Without a fresh record, cleanup could remove what was just built.
+    let cleanup = match keep_build(&path, None) {
+        Ok(()) => Some(root.to_owned()),
+        Err(err) => {
+            debug!("not recording use of {}: {err:#}", path.display());
+            None
+        }
+    };
+    // Taken while the build's own lease still keeps cleanup out.
+    let held = output::builds::hold(root).wrap_err("locking the Nix root")?;
+    Ok((path, cleanup, held))
 }
 
 /// Where `-o path` makes its link: see [`output::builds::link_location`].
