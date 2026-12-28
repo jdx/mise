@@ -13856,7 +13856,7 @@
               },
               "age_exclude": {
                 "type": "array",
-                "description": "packages exempt from minimum_release_age: crates, npm packages, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
+                "description": "packages exempt from minimum_release_age: crates, npm packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
                 "items": {
                   "type": "string"
                 }

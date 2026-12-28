@@ -455,12 +455,13 @@ pub(super) async fn evaluate(
 /// 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. The hosted index can also have a version for
 /// some platforms that the pinned nixpkgs does not have. If no platform has `version`, it is
 /// from another revision instead. While the hosted index can't be reached, it may have
-/// `version`.
+/// `version`. `pinned` is the lockfile entry whose nixpkgs was used instead of the current one.
 pub(in super::super) async fn left_out(
     error: &eyre::Report,
     name: &str,
     platform: &str,
     version: &str,
+    pinned: Option<&PlatformInfo>,
 ) -> Option<String> {
     // Without evaluation, safe mode has only the hosted index to lock from.
     let not_evaluated = error.is::<nixpkgs::SafeMode>();
@@ -472,7 +473,7 @@ pub(in super::super) async fn left_out(
     let mut elsewhere = false;
     for other in ["linux-x64", "linux-arm64", "macos-arm64"] {
         if other != platform
-            && Output::fetch(name, other, version, None, false)
+            && Output::fetch(name, other, version, pinned, false)
                 .await
                 .is_ok()
         {
@@ -485,7 +486,7 @@ pub(in super::super) async fn left_out(
     }
     let reason = if not_evaluated {
         "the hosted Nix index does not have it, and safe mode does not evaluate nixpkgs".into()
-    } else if let Ok(provided) = evaluate(name, platform, None, None, false).await {
+    } else if let Ok(provided) = evaluate(name, platform, None, pinned, false).await {
         format!(
             "pinned nixpkgs provides nix:{name}@{} there",
             provided.version()

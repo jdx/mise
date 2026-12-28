@@ -3,3 +3,10 @@ description = "Python packaging and dependency management made easy"
 detect = ["poetry.lock"]
 test = { cmd = "poetry --version", expected = "Poetry (version {{version}})" }
 version_order = "semver"
+
+[completions]
+poetry = { run = "poetry completions {shell}", shells = [
+  "bash",
+  "zsh",
+  "fish",
+] }
