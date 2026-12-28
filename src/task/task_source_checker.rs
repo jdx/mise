@@ -7,6 +7,7 @@ use crate::task::task_sources::TaskOutputsExt;
 use eyre::Result;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -491,9 +492,8 @@ pub(crate) async fn save_checksum(
     config: &Arc<Config>,
     dependency_snapshot: Option<&str>,
 ) -> Result<()> {
-    // Again after a run, for one restored from the artifact cache or overlapped by another.
-    remove_superseded_baselines(task, config).await?;
     if task.sources.is_empty() {
+        remove_superseded_baselines(task, config).await?;
         return Ok(());
     }
     let root = task_cwd(task, config).await?;
@@ -548,6 +548,9 @@ pub(crate) async fn save_checksum(
         // Replaced whole: writing in place could leave the end of an overlapping run's longer
         // list of upstream projects behind this one's hash.
         file::write_atomic_unsynced(&path, baseline_contents(task, &hash))?;
+        // Again, and only once this baseline is written: of two overlapping runs in different
+        // freshness modes, the later one to get here then always removes the other's.
+        remove_superseded_baselines(task, config).await?;
     }
     // This run did all of the task's work.
     let _ = std::fs::remove_file(partial_run_path(task, &root));
@@ -661,8 +664,8 @@ fn refresh_baseline(
 
 /// Removes the baselines of a task with `^glob` entries that this run does not replace. They
 /// can be from other upstream projects, and once those are back they would match, although
-/// the outputs are from this run. Called before the task runs, so that a run which changes
-/// the outputs and is then interrupted leaves none behind.
+/// the outputs are from this run. Called before the outputs change, by a run or by a restore
+/// from the artifact cache, so that one which is then interrupted leaves none behind.
 ///
 /// That is the other freshness mode's baseline, and this mode's too when the last upstream
 /// project left and took every source with it.
@@ -736,14 +739,21 @@ pub(crate) async fn source_baseline(
     if !task.tracks_upstream_sources() {
         return Ok(Some(SourceBaseline::Marker(path)));
     }
-    // The time first: a run that replaces the marker in between is then either seen in the
-    // contents or later than the time.
-    let time = modified_time(&path);
-    let covers_these_projects = file::read_to_string(&path)
-        .is_ok_and(|baseline| baseline == baseline_contents(task, hash_in_baseline(&baseline)));
-    Ok(time
-        .filter(|_| covers_these_projects)
-        .map(SourceBaseline::Time))
+    let Some((time, baseline)) = read_with_time(&path) else {
+        return Ok(None);
+    };
+    let covers_these_projects = baseline == baseline_contents(task, hash_in_baseline(&baseline));
+    Ok(covers_these_projects.then_some(SourceBaseline::Time(time)))
+}
+
+/// A file's modification time and contents, through one handle so that both are from the same
+/// file when another run replaces it meanwhile.
+fn read_with_time(path: &Path) -> Option<(SystemTime, String)> {
+    let mut file = fs::File::open(path).ok()?;
+    let time = file.metadata().and_then(|m| m.modified()).ok()?;
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).ok()?;
+    Some((time, contents))
 }
 
 /// The source hash in the contents of a baseline file. See [`baseline_contents`].
