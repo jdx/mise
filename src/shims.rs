@@ -2647,14 +2647,16 @@ fn written_lazy_bins(path: &Path, global_aliases: &AliasMap) -> Option<BTreeSet<
     }) {
         return Some(BTreeSet::new());
     }
-    // Paranoid mode does not look into a config that is not trusted.
+    let text = file::read_config_to_string(path).ok()?;
+    // Paranoid mode does not go by a config that is not trusted. The check is on the text
+    // parsed below, as the file can change at any time.
     if Settings::get().paranoid.config()
         && !crate::config::is_global_config(path)
-        && !crate::config::config_file::is_path_trusted(path)
+        && !crate::config::config_file::is_path_trusted_for_content(path, &text)
     {
         return None;
     }
-    let written: toml::Table = toml::from_str(&file::read_config_to_string(path).ok()?).ok()?;
+    let written: toml::Table = toml::from_str(&text).ok()?;
     let mut aliases = AliasMap::new();
     for key in ["alias", "tool_alias"] {
         if let Some(entries) = written.get(key) {
