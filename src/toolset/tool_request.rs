@@ -336,6 +336,7 @@ impl ToolRequest {
         } else {
             self
         };
+        let backend = backend.with_os_limit_of(request.ba());
         *request.ba_mut() = Arc::new(backend);
         request
     }
@@ -347,7 +348,8 @@ impl ToolRequest {
         let mut options = other.resolved_options().clone();
         options.copy_eligibility(self.resolved_options());
         *self.resolved_options_mut() = options;
-        *self.ba_mut() = Arc::clone(other.ba());
+        let backend = other.ba().with_os_limit_of(self.ba());
+        *self.ba_mut() = Arc::new(backend);
         self
     }
 
@@ -548,10 +550,23 @@ impl ToolRequest {
     }
 
     /// Whether running one of this lazy request's commands installs it: the
-    /// declaration provides commands, and `shims.exclude` leaves at least one of
-    /// them a bootstrap shim.
-    pub fn installs_on_first_use(&self) -> bool {
-        matches!(self.lazy_bins(), Ok(Some(bins)) if crate::shims::lazy_bins_keep_a_shim(&bins))
+    /// declaration provides commands, and `shims.exclude` and `exclude_bins` leave
+    /// at least one of them a bootstrap shim. `exclusions` is shared between the
+    /// requests of one command, since reading them loads every tracked config.
+    pub async fn installs_on_first_use(
+        &self,
+        config: &Arc<Config>,
+        exclusions: &crate::shims::LazyShimExclusions,
+    ) -> bool {
+        let Ok(Some(bins)) = self.lazy_bins() else {
+            return false;
+        };
+        crate::shims::lazy_bins_keep_a_shim(config, exclusions, self, &bins)
+            .await
+            .unwrap_or_else(|err| {
+                debug!("checking the bootstrap shims of {self}: {err:#}");
+                false
+            })
     }
 
     /// Whether the registry options this request carries were supplied by a
@@ -1069,7 +1084,7 @@ impl ToolRequest {
         Ok(opts)
     }
 
-    /// Whether the tool's `os` option and its registry entry's `os` list allow
+    /// Whether the tool's `os` option and the `os` list of its alias or registry entry allow
     /// `platform`, for platforms other than the current one (such as `mise lock`
     /// targets).
     pub fn is_os_supported_on(&self, platform: &crate::platform::Platform) -> bool {
@@ -1078,7 +1093,7 @@ impl ToolRequest {
                 crate::platform::os_selector_matches_target(entry, &platform.os, &platform.arch)
             })
         });
-        allowed_by_option && self.ba().is_os_supported_on(&platform.os)
+        allowed_by_option && self.ba().is_os_supported_on(&platform.os, &platform.arch)
     }
 
     pub fn is_os_supported(&self) -> bool {

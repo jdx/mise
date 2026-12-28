@@ -218,6 +218,7 @@ async fn test_resolve_tool_opts_tracks_alias_config_and_inline_sources() -> Resu
                     .to_string(),
             ),
             versions: Default::default(),
+            metadata: Default::default(),
         },
     );
     let config = Config {
@@ -477,6 +478,7 @@ async fn test_resolve_tool_opts_prefers_env_backend_override_over_alias_opts() -
             Alias {
                 backend: Some("github:alias/repo[foo=alias,bar=alias]".to_string()),
                 versions: Default::default(),
+                metadata: Default::default(),
             },
         );
         let config = Config {

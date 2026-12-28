@@ -477,6 +477,8 @@ Run `mise deps upgrade go` at the module root to update dependencies of
 packages and tests. Go can change **both** `go.mod` and `go.sum`, including
 the Go version and toolchain directives. Both files must already exist.
 Mise runs with `GOWORK=off` and clears `GOFLAGS` to keep updates in one module.
+If `go mod tidy` had nothing to change before the update, mise runs it again
+afterwards, so a CI check for tidy files keeps passing.
 For upgrades in pull requests, local `replace` directives must use relative paths
 to modules whose `go.mod` files are committed in the same repository.
 

@@ -220,6 +220,18 @@ receive the options of its `[env]` directive with their TOML types kept; see
 A Lua error stops the hook, and mise reports it as the failure of the operation
 that ran the hook, such as the install. Raise one with `error("message")`.
 
+mise prints the Lua stack trace after the message, which helps when the plugin
+has a bug. For a problem the user can fix, such as a missing login, pass `0` as
+the second argument. mise then prints only the message, without the file and
+line, and shows the stack trace with `--verbose`:
+
+```lua
+error("no answer from the phone. Is it plugged in?", 0)
+```
+
+To replace the trace of a module function's error, catch it with `pcall` and
+raise your own message with `error(message, 0)`.
+
 `pcall` catches the errors that module functions raise, including the `http`
 and `cmd` functions, which wait for a request or a command. `xpcall` cannot: an
 `http` or `cmd` call inside it fails with
