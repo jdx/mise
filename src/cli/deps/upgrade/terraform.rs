@@ -665,13 +665,10 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let Updates {
         mut edits, changes, ..
     } = updates;
-    // The files that are read are compared before anything is written.
-    for (path, was) in &project.links {
-        if target(root, path)?.as_ref() != Some(was) {
-            bail!("{} changed during the update, try again", path.display());
-        }
-    }
     let mut plan = Plan::default();
+    for (path, target) in &project.links {
+        plan.link(root, path, target);
+    }
     let texts = project
         .configs
         .iter()

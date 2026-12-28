@@ -880,6 +880,9 @@ impl PlannedChange {
 pub(in crate::cli) struct Planned {
     pub changes: Vec<PlannedChange>,
     edit: PlannedEdit,
+    /// Symlinks the update was planned with, and where each has to lead. All by
+    /// absolute path.
+    links: BTreeMap<PathBuf, PathBuf>,
 }
 
 #[derive(Debug)]
@@ -896,6 +899,7 @@ impl Planned {
         Self {
             changes: plan.planned_changes(),
             edit: PlannedEdit::Bump(Box::new((lock, plan))),
+            links: BTreeMap::new(),
         }
     }
 
@@ -903,6 +907,7 @@ impl Planned {
         Self {
             changes,
             edit: PlannedEdit::Files(files),
+            links: BTreeMap::new(),
         }
     }
 
@@ -946,6 +951,7 @@ impl Planned {
         match &self.edit {
             PlannedEdit::Bump(bump) => bump.1.apply(&bump.0, pr).await,
             PlannedEdit::Files(files) => {
+                bump::check_links(&self.links)?;
                 bump::commit(files)?;
                 Ok(None)
             }

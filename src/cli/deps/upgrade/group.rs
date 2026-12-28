@@ -837,24 +837,39 @@ impl Upgrades {
     pub(in crate::cli) fn extend(&mut self, other: Upgrades) -> Result<()> {
         self.locks.extend(other.locks);
         self.custom.extend(other.custom);
-        for Planned { changes, edit } in other.planned {
+        for planned in other.planned {
+            let Planned {
+                changes,
+                edit,
+                links,
+            } = planned;
             let PlannedEdit::Files(files) = edit else {
-                self.planned.push(Planned { changes, edit });
+                self.planned.push(Planned {
+                    changes,
+                    edit,
+                    links,
+                });
                 continue;
             };
             let existing = self
                 .planned
                 .iter_mut()
                 .find_map(|planned| match &mut planned.edit {
-                    PlannedEdit::Files(existing) => Some((&mut planned.changes, existing)),
+                    PlannedEdit::Files(existing) => {
+                        Some((&mut planned.changes, existing, &mut planned.links))
+                    }
                     PlannedEdit::Bump(_) => None,
                 });
             match existing {
-                Some((existing_changes, existing)) => {
+                Some((existing_changes, existing, existing_links)) => {
                     merge_files(existing, files)?;
+                    existing_links.extend(links);
                     existing_changes.extend(changes);
                 }
-                None => self.planned.push(Planned::files(changes, files)),
+                None => self.planned.push(Planned {
+                    links,
+                    ..Planned::files(changes, files)
+                }),
             }
         }
         Ok(())

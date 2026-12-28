@@ -109,6 +109,7 @@ impl Change {
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     edits: BTreeMap<PathBuf, (String, String)>,
+    links: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl Plan {
@@ -119,9 +120,19 @@ impl Plan {
         self.edits.insert(root.join(path), (before, after));
     }
 
+    /// Marks the symlink at `path`, relative to `root`, as an input that has to
+    /// lead to `target` when the plan is applied.
+    pub(super) fn link(&mut self, root: &Path, path: &Path, target: &Path) {
+        self.links.insert(root.join(path), root.join(target));
+    }
+
     fn into_planned(self) -> super::Planned {
         let changes = self.changes.into_iter().filter(|change| !change.deferred);
-        super::Planned::files(changes.map(Change::into_planned).collect(), self.edits)
+        let changes = changes.map(Change::into_planned).collect();
+        super::Planned {
+            links: self.links,
+            ..super::Planned::files(changes, self.edits)
+        }
     }
 }
 
@@ -254,6 +265,7 @@ pub(super) async fn run(
     if opts.pr {
         return Ok(Some(plan.into_planned()));
     }
+    bump::check_links(&plan.links)?;
     bump::commit(&plan.edits)?;
     Ok(None)
 }
