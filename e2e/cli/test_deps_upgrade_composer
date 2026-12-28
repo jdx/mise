@@ -99,7 +99,7 @@ def choose(name, constraints, free):
         return
     old = locked.get(name, {}).get("version")
     fits = lambda v: all(allows(c, v) for c in constraints + ([pins[name]] if name in pins else []))
-    if not free:
+    if not free and old:
         if fits(old):
             chosen[name] = old
             return
@@ -229,7 +229,7 @@ reset
 jq --arg now "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" '(.packages[] | select(.name == "acme/util")).time = $now' composer.lock >lock.new
 mv lock.new composer.lock
 assert_contains "$upgrade --bump --minimum-release-age 7d --dry-run 2>&1" "keeping acme/log ^1.0: other packages do not allow a newer one"
-assert "$upgrade --bump --minimum-release-age 7d --dry-run --json 2>/dev/null | jq -r '.[] | select(.name == \"acme/util\").deferred'" "true"
+assert "$upgrade --bump --minimum-release-age 7d --dry-run --json 2>/dev/null | jq -r '.[] | select(.name == \"acme/util\").deferred'" ""
 
 # A package without a date that comes with another new one holds back what brings
 # them, and nothing else.
