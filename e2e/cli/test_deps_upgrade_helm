@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+
+# `mise deps upgrade helm` against a stand-in for an HTTP chart repository and
+# an OCI registry, which are both read from the server's own address.
+export MISE_EXPERIMENTAL=1
+unset GITHUB_TOKEN MISE_GITHUB_TOKEN GITHUB_API_TOKEN
+
+start_http_server --handler - <<'PY'
+import http.server
+import json
+
+OLD, NEW = "2020-01-01T00:00:00Z", "2999-01-01T00:00:00Z"
+INDEX = {
+    "cache": {"1.0.0": OLD, "1.2.0": OLD, "1.10.0": OLD, "2.0.0": OLD, "2.1.0": NEW, "3.0.0-rc.1": OLD},
+    "undated": {"0.1.0": None, "0.2.0": None},
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == "/charts/index.yaml":
+            lines = ["apiVersion: v1", "entries:"]
+            for name, versions in INDEX.items():
+                lines.append(f"  {name}:")
+                for version, created in versions.items():
+                    lines.append(f"  - version: {version}")
+                    if created:
+                        lines.append(f'    created: "{created}"')
+            body = "\n".join(lines) + "\n"
+        elif self.path.startswith("/v2/oci/db/tags/list"):
+            body = json.dumps({"tags": ["5.0.0", "5.1.0_build.1", "6.0.0", "sha256-abc.sig"]})
+        elif self.path == "/v2/" or self.path.startswith("/v2/oci/db/manifests/"):
+            body = "{}"
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        if "/manifests/" in self.path:
+            self.send_header("Docker-Content-Digest", "sha256:" + "a" * 64)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body.encode())
+
+    do_HEAD = do_GET
+PY
+http="http://127.0.0.1:$HTTP_PORT/charts"
+oci="oci://127.0.0.1:$HTTP_PORT/oci"
+upgrade="mise deps upgrade helm"
+
+# What Helm hashes: the requirements and what they locked, as JSON from Go.
+digest() {
+  printf '[[{"name":"cache","version":"%s","repository":"%s","condition":"cache.enabled"},{"name":"db","version":"%s","repository":"%s"},{"name":"lib","version":"0.1.0","repository":"file://../lib"}],[{"name":"cache","version":"%s","repository":"%s"},{"name":"db","version":"%s","repository":"%s"},{"name":"lib","version":"0.1.0","repository":"file://../lib"}]]' \
+    "$1" "$http" "$2" "$oci" "$3" "$http" "$4" "$oci" | sha256sum | cut -c1-64
+}
+# chart <cache requirement> <db requirement>
+chart() {
+  cat <<YAML
+apiVersion: v2
+name: app
+version: 1.0.0 # the chart's own
+dependencies:
+  # keep this comment
+  - name: cache
+    version: "$1"   # and this one
+    repository: $http
+    condition: cache.enabled
+  - {name: db, version: $2, repository: '$oci'}
+  - name: lib
+    version: 0.1.0
+    repository: file://../lib
+YAML
+}
+# lock <cache requirement> <db requirement> <cache> <db>
+lock() {
+  cat <<YAML
+dependencies:
+- name: cache
+  repository: $http
+  version: $3
+- name: db
+  repository: $oci
+  version: $4
+- name: lib
+  repository: file://../lib
+  version: 0.1.0
+digest: sha256:$(digest "$@")
+generated: "2026-01-01T00:00:00Z"
+YAML
+}
+reset() {
+  mkdir -p app
+  chart "^1.0.0" 5.0.0 >app/Chart.yaml
+  lock "^1.0.0" 5.0.0 1.0.0 5.0.0 >app/Chart.lock
+}
+reset
+
+# Without --bump only the lock moves, to what the requirements allow.
+assert "$upgrade --dry-run --json | jq -c '.[] | [.path, .name, .from, .to, .breaking]'" '["app/Chart.lock","cache","1.0.0","1.10.0",false]'
+assert "cat app/Chart.lock" "$(lock "^1.0.0" 5.0.0 1.0.0 5.0.0)"
+$upgrade
+assert "cat app/Chart.yaml" "$(chart "^1.0.0" 5.0.0)"
+assert "cat app/Chart.lock" "$(lock "^1.0.0" 5.0.0 1.10.0 5.0.0)"
+assert "$upgrade --dry-run --json" "[]"
+
+# --bump raises the requirements in their own form, and the lock with them.
+reset
+assert "$upgrade --bump --dry-run --json --package db | jq -c '.[] | [.path, .from, .to, .breaking]'" '["app/Chart.yaml","5.0.0","6.0.0",true]'
+assert "$upgrade --bump --dry-run --json --exclude-package db | jq -r '.[].name'" "cache"
+assert "$upgrade --bump --dry-run --json --exclude-path app" "[]"
+# Without its lock a chart cannot move, since the lock would no longer fit.
+assert_contains "$upgrade --bump --exclude-path app/Chart.lock 2>&1" "its Chart.lock is excluded"
+assert "cat app/Chart.yaml" "$(chart "^1.0.0" 5.0.0)"
+$upgrade --bump
+assert "cat app/Chart.yaml" "$(chart "^2.1.0" 6.0.0)"
+assert "cat app/Chart.lock" "$(lock "^2.1.0" 6.0.0 2.1.0 6.0.0)"
+
+# A release age skips the release that is too new. The registry has no dates.
+reset
+assert "$upgrade --bump --minimum-release-age 7d --dry-run --json | jq -c '.[] | [.name, .to, .deferred]'" '["cache","^2.0.0",false]
+["db","5.0.0",true]'
+assert_contains "$upgrade --bump --minimum-release-age 7d --dry-run 2>&1" "keeping db 5.0.0: no eligible release"
+$upgrade --bump --minimum-release-age 7d --age-exclude db
+assert "cat app/Chart.yaml" "$(chart "^2.0.0" 6.0.0)"
+assert "cat app/Chart.lock" "$(lock "^2.0.0" 6.0.0 2.0.0 6.0.0)"
+
+# A chart without a lock does not get one.
+reset
+rm app/Chart.lock
+assert "$upgrade --dry-run --json" "[]"
+$upgrade --bump --package cache
+assert "cat app/Chart.yaml" "$(chart "^2.1.0" 5.0.0)"
+assert_fail "test -e app/Chart.lock"
+
+# Helm has to run first where the lock is stale, or the packages are committed.
+reset
+chart "^1.1.0" 5.0.0 >app/Chart.yaml
+assert_contains "$upgrade 2>&1" "Chart.lock is out of date"
+reset
+mkdir app/charts
+touch app/charts/cache-14-1.0.0.tgz # another chart's
+assert_not_contains "$upgrade --dry-run 2>&1" "committed next to it"
+touch app/charts/cache-1.0.0.tgz
+assert_contains "$upgrade --bump 2>&1" "are committed next to it"
+assert_contains "$upgrade --bump --exclude-path app/charts 2>&1" "are committed next to it"
+assert "cat app/Chart.yaml" "$(chart "^1.0.0" 5.0.0)"
+rm -r app/charts
+# A chart that was downloaded unpacked is not the project's to update, also when
+# the one that depends on it is left alone for another reason.
+mkdir -p app/charts/cache
+chart "^1.0.0" 5.0.0 >app/charts/cache/Chart.yaml
+for path in none app/Chart.lock app/Chart.yaml; do
+  assert "$upgrade --bump --dry-run --json --exclude-path $path" "[]"
+done
+rm -r app/charts
+
+# A repository that cannot be read, or one without dates, holds up no other.
+mkdir other
+cat >other/Chart.yaml <<YAML
+dependencies:
+  - {name: undated, version: 0.1.0, repository: $http}
+  - {name: gone, version: 1.0.0, repository: $http/gone}
+  - {name: alias, version: 1.0.0, repository: "@mine"}
+YAML
+assert "$upgrade --bump --minimum-release-age 7d --package undated --package gone --package alias --dry-run --json | jq -c '.[] | [.name, .deferred]'" '["undated",true]
+["gone",true]'
+# A login in the repository's address stays out of the output.
+sed -i.bak "s|$http/gone|http://me:hunter2@127.0.0.1:$HTTP_PORT/gone|" other/Chart.yaml
+assert_contains "$upgrade --bump --package gone 2>&1" "keeping gone 1.0.0: listing releases on 127.0.0.1:$HTTP_PORT"
+assert_not_contains "$upgrade --bump --package gone 2>&1" "hunter2"
+rm -r other
+
+# mise's own group splits off a new major version.
+git init -q
+git add .
+assert "mise upgrade --pr --dry-run --json --group helm | jq -r '.[] | .branch + \" \" + (.packages | map(.name + \" \" + .to) | join(\", \"))'" "mise/upgrade-helm--helm/cache cache ^2.0.0"
+
+# The project's own provider for a lock updates it instead.
+cat >mise.toml <<TOML
+[deps.charts.upgrade]
+files = ["$(git ls-files '*Chart.lock' | head -1)"]
+run = "true"
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run --group helm 2>&1" "matches no group"
+assert_contains "mise upgrade --pr --dry-run --group charts" "mise/upgrade-charts"
+# Also while its chart cannot be read, and there is another one.
+mkdir -p other
+cp app/Chart.yaml other/Chart.yaml
+echo "dependencies: [" >app/Chart.yaml
+assert_contains "mise deps upgrade helm --bump --dry-run" "other/Chart.yaml"
+assert_fail_contains "mise upgrade --pr --dry-run --group helm 2>&1" "matches no group"

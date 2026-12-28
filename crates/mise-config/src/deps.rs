@@ -40,6 +40,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "github-actions",
     "docker",
     "kubernetes",
+    "helm",
     "git-submodule",
     "nix",
     "terraform",

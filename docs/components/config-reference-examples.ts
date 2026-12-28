@@ -1226,6 +1226,13 @@ sources = ["Dockerfile"]
 run = "kubectl apply -k k8s"
 sources = ["k8s/**/*.yaml", "k8s/**/*.yml"]
 `,
+  "deps.helm": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.helm]
+run = "helm dependency build chart"
+sources = ["chart/Chart.lock"]
+outputs = ["chart/charts/*.tgz"]
+`,
   "deps.nix": toml`
 # Optional installation hook, independent of the built-in upgrade command
 [deps.nix]

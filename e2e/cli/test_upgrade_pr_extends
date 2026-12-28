@@ -354,6 +354,33 @@ assert_not_contains "mise upgrade --pr --dry-run 2>&1" "broken.yaml"
 rm broken.yaml
 rm Dockerfile sub/Dockerfile sub/pod.yaml
 
+echo "=== a shared helm group stays where a chart has dependencies ==="
+share helm.toml <<'TOML'
+[upgrade_prs.groups.charts]
+helm = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.sub-charts]
+dir = "sub"
+helm = ["*"]
+minimum_release_age = "0s"
+TOML
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/helm}\""
+assert "mise upgrade --pr --dry-run --json" "[]"
+mkdir chart sub/chart
+# Nothing answers there, so the groups have no update to list.
+tee chart/Chart.yaml >sub/chart/Chart.yaml <<'YAML'
+apiVersion: v2
+name: app
+version: 1.0.0
+dependencies:
+  - {name: redis, version: ^1.0.0, repository: "http://127.0.0.1:1/charts"}
+YAML
+assert "MISE_HTTP_RETRIES=0 plan | cut -d' ' -f1,2" "charts .
+sub-charts sub"
+rm -r chart sub/chart
+
 echo "=== a branch is read on each run, and a commit stays what it was ==="
 project_with <<<"[upgrade_prs]
 extends = \"$url?ref=main\""
