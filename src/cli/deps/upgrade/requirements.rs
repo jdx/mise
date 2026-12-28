@@ -222,7 +222,8 @@ fn parse_line(line: &str, at: usize) -> (Option<Line>, bool) {
         return (Some(parsed), false);
     }
     // Options of the one requirement follow it.
-    let options = line.find(" --").unwrap_or(line.len());
+    let options = [" --", "\t--"].iter().filter_map(|start| line.find(start));
+    let options = options.min().unwrap_or(line.len());
     let has_hash = line[options..].contains("--hash");
     let requirement = line[..options].trim_end();
     let start = requirement.len() - requirement.trim_start().len();
@@ -1211,6 +1212,7 @@ mod tests {
         assert_eq!(at("last"), ("==1.0", false));
         assert_eq!(file.pins().keys().join(" "), "django last requests");
         assert!(file.has_hashes);
+        assert!(File::parse("a==1\t--hash=sha256:00\n".into()).has_hashes);
         let others = file.lines.iter();
         let others = others.filter(|line| !matches!(line, Line::Requirement { .. }));
         let include = |file: &str, is_constraint| Line::Include {
