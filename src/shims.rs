@@ -2037,19 +2037,17 @@ fn add_shim(mise_bin: &Path, symlink_path: &Path, shim: &str) -> Result<()> {
     }
 }
 
-/// Write the pair of scripts for `shim`, which names either of them. Any dot other than the
-/// one of `.cmd` is part of the name.
+/// Write one of the two scripts of a shim: `shim` is `<name>.cmd`, or `<name>` for Git
+/// Bash/Cygwin. The other one is a file of its own (see [`shim_file_names`]). Any other dot is
+/// part of the name.
 #[cfg(windows)]
 fn add_file_shim(symlink_path: &Path, shim: &str) -> Result<()> {
-    let shim = shim.strip_suffix(".cmd").unwrap_or(shim);
-    let write = |name: &str, body: String| {
-        let path = symlink_path.with_file_name(name);
-        file::write(&path, body)
-            .wrap_err_with(|| eyre!("Failed to write shim {}", display_path(&path)))
+    let body = match shim.strip_suffix(".cmd") {
+        Some(name) => windows_file_shim_body(name),
+        None => bash_shim_script(shim),
     };
-    // The one without extension is for Git Bash/Cygwin.
-    write(shim, bash_shim_script(shim))?;
-    write(&format!("{shim}.cmd"), windows_file_shim_body(shim))
+    file::write(symlink_path, body)
+        .wrap_err_with(|| eyre!("Failed to write shim {}", display_path(symlink_path)))
 }
 
 #[cfg(unix)]
@@ -2473,11 +2471,9 @@ impl ConfiguredTools {
             // A tool whose version uses a template (such as `{{ vars.x }}`) may need the
             // project's own context; keep the tools that do not, so their shims survive.
             // The tools left out exclude nothing, as their options are not known.
-            let (set, unknown) = match cf.to_tool_request_set() {
+            let mut read = || match cf.to_tool_request_set() {
                 Ok(set) => (set, vec![]),
                 Err(_) => {
-                    // Not judged by `templated_tool_backends`, which leaves out the tools that
-                    // this project's aliases limit to another OS.
                     unresolved.push(path);
                     match cf.to_tool_request_set_skipping_templated() {
                         Ok(set) => (set, cf.templated_tool_backends()),
@@ -2488,9 +2484,16 @@ impl ConfiguredTools {
                     }
                 }
             };
-            // This project's aliases say nothing about the tools of another one.
-            let other = (!config.config_files.contains_key(path))
-                .then(|| other_project_tools(path, cf.aliases_without_versions(), &global_aliases));
+            // This project's aliases say nothing about the tools of another one. A request
+            // takes in the options of its alias when it is built.
+            let other = (!config.config_files.contains_key(path)).then(|| {
+                let aliases = with_global_aliases(cf.aliases_without_versions(), &global_aliases);
+                other_project_tools(path, aliases)
+            });
+            let (set, unknown) = match &other {
+                Some(project) => project.scope(read),
+                None => read(),
+            };
             for request in set.tools.values().flatten() {
                 let request = match &other {
                     Some(project) => Cow::Owned(request.clone().in_project(project)),
@@ -2574,14 +2577,15 @@ fn global_aliases(config: &Config) -> AliasMap {
     aliases
 }
 
-/// How the project of the config at `path` resolves its tool names, given the config's own
-/// `aliases` and those of global config.
-fn other_project_tools(
-    path: &Path,
-    mut aliases: AliasMap,
-    global_aliases: &AliasMap,
-) -> Arc<ProjectTools> {
+/// The aliases that apply in a project whose config has `aliases` of its own.
+fn with_global_aliases(mut aliases: AliasMap, global_aliases: &AliasMap) -> AliasMap {
     fill_aliases(&mut aliases, global_aliases.clone());
+    aliases
+}
+
+/// How the project of the config at `path` resolves its tool names, given the `aliases` that
+/// apply there.
+fn other_project_tools(path: &Path, aliases: AliasMap) -> Arc<ProjectTools> {
     Arc::new(ProjectTools::new(
         path.to_path_buf(),
         aliases.into_iter().collect(),
@@ -2659,19 +2663,20 @@ fn written_lazy_bins(path: &Path, global_aliases: &AliasMap) -> Option<BTreeSet<
     let written: toml::Table = toml::from_str(&text).ok()?;
     let mut aliases = AliasMap::new();
     for key in ["alias", "tool_alias"] {
-        if let Some(entries) = written.get(key) {
-            aliases.extend(entries.clone().try_into::<AliasMap>().ok()?);
+        let Some(entries) = written.get(key) else {
+            continue;
+        };
+        for (short, entry) in entries.as_table()? {
+            let mut entry = entry.clone();
+            // The versions are not needed, and reading their old spelling warns.
+            if let Some(table) = entry.as_table_mut() {
+                table.retain(|key, _| matches!(key, "backend" | "os"));
+            }
+            aliases.insert(short.clone(), entry.try_into().ok()?);
         }
     }
-    // An alias can make its tool lazy too.
-    if aliases
-        .values()
-        .filter_map(|alias| alias.backend.as_deref())
-        .any(has_inline_lazy_option)
-    {
-        return None;
-    }
-    other_project_tools(path, aliases, global_aliases).scope(|| lazy_bins_in_toml(&written))
+    let aliases = with_global_aliases(aliases, global_aliases);
+    other_project_tools(path, aliases.clone()).scope(|| lazy_bins_in_toml(&written, &aliases))
 }
 
 /// Whether `tool` sets a lazy option in brackets, as in `dummy[lazy=true]`.
@@ -2679,9 +2684,9 @@ fn has_inline_lazy_option(tool: &str) -> bool {
     crate::args::split_bracketed_opts(tool).is_some_and(|(_, opts)| opts.contains("lazy"))
 }
 
-/// The commands of the lazy tools in the text of a config. Its project's
-/// [`ProjectTools::scope`] has to be current.
-fn lazy_bins_in_toml(config: &toml::Table) -> Option<BTreeSet<String>> {
+/// The commands of the lazy tools in the text of a config, in whose project `aliases` apply.
+/// The [`ProjectTools::scope`] of that project has to be current.
+fn lazy_bins_in_toml(config: &toml::Table, aliases: &AliasMap) -> Option<BTreeSet<String>> {
     // An included fragment can declare tools of its own.
     if config.contains_key("include") {
         return None;
@@ -2692,7 +2697,9 @@ fn lazy_bins_in_toml(config: &toml::Table) -> Option<BTreeSet<String>> {
         return Some(bins);
     };
     for (tool, value) in tools.as_table()? {
-        if has_inline_lazy_option(tool) {
+        // An alias can make its tool lazy too.
+        let alias = aliases.get(tool).and_then(|alias| alias.backend.as_deref());
+        if has_inline_lazy_option(tool) || alias.is_some_and(has_inline_lazy_option) {
             return None;
         }
         let entries = match value {
@@ -3824,7 +3831,8 @@ mod tests {
     fn lazy_bins_are_read_from_unresolved_toml() {
         let bins = |text| {
             let config = toml::from_str(text).unwrap();
-            lazy_bins_in_toml(&config).map(|bins| bins.into_iter().collect::<Vec<_>>())
+            lazy_bins_in_toml(&config, &AliasMap::new())
+                .map(|bins| bins.into_iter().collect::<Vec<_>>())
         };
         assert_eq!(
             bins(
@@ -3876,6 +3884,19 @@ mod tests {
         assert_eq!(bins("mise.toml", &limited), Some(BTreeSet::new()));
         let lazy_alias = "[tools]\na = '1'\n[tool_alias]\na = 'asdf:a[lazy=true]'\n";
         assert_eq!(bins("mise.toml", lazy_alias), None);
+        // So do global ones, where the config sets none, and only for the tools it has.
+        let global = AliasMap::from([(
+            "a".to_string(),
+            crate::config::Alias {
+                backend: Some("asdf:a[lazy=true]".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let path = dir.path().join("mise.toml");
+        fs::write(&path, "[tools]\na = '1'\n").unwrap();
+        assert_eq!(written_lazy_bins(&path, &global), None);
+        fs::write(&path, "[tools]\nb = '1'\n").unwrap();
+        assert_eq!(written_lazy_bins(&path, &global), Some(BTreeSet::new()));
         // Not a regular file.
         assert_eq!(written_lazy_bins(dir.path(), &global), None);
     }
@@ -3908,6 +3929,10 @@ mod tests {
         for shim in ["tool.part", "tool.part.cmd"] {
             add_file_shim(&dir.path().join(shim), shim).unwrap();
         }
+        let script = fs::read_to_string(dir.path().join("tool.part.cmd")).unwrap();
+        assert_eq!(script, windows_file_shim_body("tool.part"));
+        let script = fs::read_to_string(dir.path().join("tool.part")).unwrap();
+        assert_eq!(script, bash_shim_script("tool.part"));
         let names: BTreeSet<_> = fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())

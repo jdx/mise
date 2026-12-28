@@ -57,23 +57,29 @@ assert_fail "test -e '$MISE_DATA_DIR/shims/other-os'"
 cat >proj-a/mise.toml <<'EOF2'
 [tool_alias]
 aliased = 'asdf:dummy[lazy=true,lazy_bins=["aliased-bin","aliased-excluded"],exclude_bins=["aliased-excluded"]]'
+aliased-too = 'asdf:dummy[lazy_bins=["aliased-too-bin"]]'
 
 [tool_alias.tiny.versions]
 broken = "{{ env.PROJECT_A_TINY }}"
 
 [tools]
 aliased = "1.0.0"
+aliased-too = { version = "1.0.0", lazy = true }
 dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] }
 EOF2
 cat >>proj-b/mise.toml <<'EOF2'
 
-[tool_alias.dummy]
-os = ["windows"]
+[tool_alias]
+aliased = 'asdf:dummy[lazy_bins=["bin-of-b"]]'
+aliased-too = 'asdf:dummy[lazy_bins=["bin-of-b"]]'
+dummy = { os = ["windows"] }
 EOF2
 (cd proj-b && mise reshim --force)
 assert_succeed "test -e '$shim'"
 assert_succeed "test -e '$MISE_DATA_DIR/shims/aliased-bin'"
+assert_succeed "test -e '$MISE_DATA_DIR/shims/aliased-too-bin'"
 assert_fail "test -e '$MISE_DATA_DIR/shims/aliased-excluded'"
+assert_fail "test -e '$MISE_DATA_DIR/shims/bin-of-b'"
 
 # A config this process does not trust keeps the shims its lazy tools have, and
 # gets no new ones. Shims nothing asks for are still removed.
