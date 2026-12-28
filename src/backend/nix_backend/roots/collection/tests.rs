@@ -1,6 +1,10 @@
 use super::super::{create_root, link_short_root, lock_publication, open_root};
 use super::*;
-use crate::backend::nix_backend::{gc, install::tests::signed_fixture};
+use crate::backend::nix_backend::{
+    gc,
+    install::tests::{signed_at, signed_fixture},
+};
+use std::collections::BTreeMap;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
 struct Fixture {
@@ -56,7 +60,7 @@ impl Fixture {
     }
 
     fn collect(&self, now: u64) -> Result<usize> {
-        self.lock()?.managed[0].reclaim(&self.client, now)
+        Ok(self.lock()?.managed[0].reclaim(&self.client, now)?.objects)
     }
 }
 
@@ -65,11 +69,11 @@ fn preview_is_read_only_and_late_use_restarts_grace() -> Result<()> {
     let f = Fixture::new()?;
     let stores = f.lock()?;
     let store = &stores.managed[0];
-    assert_eq!(store.preview(&f.client, 1)?, 1);
+    assert_eq!(store.preview(&f.client, 1)?.objects, 1);
     assert!(!f.short.join("store/.mise-pkg-roots-v1/grace-v1").exists());
-    assert_eq!(store.reclaim(&f.client, GRACE + 1)?, 0);
+    assert_eq!(store.reclaim(&f.client, GRACE + 1)?.objects, 0);
     let lease = f.registry.lease(&f.object)?;
-    assert_eq!(store.reclaim(&f.client, 2 * GRACE + 1)?, 0);
+    assert_eq!(store.reclaim(&f.client, 2 * GRACE + 1)?.objects, 0);
     drop(lease);
     drop(stores);
     assert_eq!(f.collect(3 * GRACE)?, 0);
@@ -121,7 +125,7 @@ fn local_prefix_still_protects_a_retired_id_and_invalid_proof_blocks_cleanup() -
     gc::Retirement::load(&prefix, &f.client)?
         .unwrap()
         .finish()?;
-    assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?, 0);
+    assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?.objects, 0);
     assert_eq!(f.collect(1)?, 0);
     assert_eq!(f.collect(2 * GRACE)?, 0);
     // A large relocated tool is not part of the rehash or a GC target.
@@ -204,7 +208,7 @@ fn interrupted_removal_or_reservation_does_not_block_cleanup() -> Result<()> {
     for name in ["a".repeat(super::super::ID_LEN), "pabc".into()] {
         let residue = f.short.join(name);
         fs::DirBuilder::new().mode(0o700).create(&residue)?;
-        assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?, 1);
+        assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?.objects, 1);
         // Any remaining entry still needs an ownership proof.
         fs::write(residue.join("payload"), b"data")?;
         assert!(f.lock().is_err());
@@ -226,7 +230,7 @@ fn interrupted_narinfo_save_does_not_block_cleanup() -> Result<()> {
     // A later save stopped after writing its staging file.
     let (_, staged) = gc::stage_infos(&f.short)?.keep()?;
     fs::write(&staged, b"{")?;
-    assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?, 1);
+    assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?.objects, 1);
     Ok(())
 }
 
@@ -254,7 +258,8 @@ impl Fixture {
     }
 
     fn automatic(&self, now: SystemTime) -> Result<usize> {
-        automatic::run(&self.data, &self.short, &self.client, now, |_, _| Ok(()))
+        let volume = |_: &Path, _: &File| Ok(());
+        Ok(automatic::run(&self.data, &self.short, &self.client, now, volume)?.objects)
     }
 }
 
@@ -298,7 +303,7 @@ fn interrupted_enrollment_only_disables_automatic_cleanup() -> Result<()> {
         let modified = marker.metadata()?.modified()?;
         assert!(f.automatic(modified + DAY).is_err());
         assert_eq!(marker.metadata()?.modified()?, modified);
-        assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?, 1);
+        assert_eq!(f.lock()?.managed[0].preview(&f.client, 1)?.objects, 1);
         assert!(!history.exists());
     }
     let alias = f.data.join("alias");
@@ -586,5 +591,223 @@ fn cleanup_on_an_unsupported_file_system_names_the_supported_ones() -> Result<()
         )),
         "{error}"
     );
+    Ok(())
+}
+
+impl Fixture {
+    /// Install a package that refers to `references`, as `letter` repeated.
+    fn add(&self, letter: char, references: &[&str]) -> Result<(String, PathBuf)> {
+        let path = format!("/nix/store/{}-extra", String::from(letter).repeat(32));
+        let (_, logical, info, nar) =
+            crate::backend::nix_backend::install::tests::signed_with(&path, references)?;
+        // Those referred to are installed already, so only asked for by name.
+        let infos: BTreeMap<_, _> = references
+            .iter()
+            .map(|path| Ok((jdix_lib::narinfo_path(path).unwrap(), signed_at(path)?.2)))
+            .collect::<Result<_>>()?;
+        drop(self.registry.install(&self.client, logical, |key| {
+            Ok(match infos.get(key) {
+                Some(info) => info.as_bytes(),
+                None if key.ends_with(".narinfo") => info.as_bytes(),
+                None => nar.as_slice(),
+            })
+        })?);
+        let tree = self.short.join("store").join(&path["/nix/store/".len()..]);
+        Ok((path, tree))
+    }
+}
+
+/// Change a store file but not its size, time or mode, as a disk can.
+fn damage(tree: &Path) -> Result<()> {
+    let (mode, time) = (tree.metadata()?.permissions(), tree.metadata()?.modified()?);
+    fs::set_permissions(tree, fs::Permissions::from_mode(0o644))?;
+    fs::write(tree, b"DATA")?;
+    File::options().write(true).open(tree)?.set_modified(time)?;
+    fs::set_permissions(tree, mode)?;
+    Ok(())
+}
+
+const WEEK: std::time::Duration = std::time::Duration::from_secs(GRACE);
+
+fn warning(store: &Store, client: &Client, found: &Collected) -> Result<String> {
+    let state = (
+        store.registry.objects(client)?,
+        store.registry.links_enabled()?,
+    );
+    let text = kept::report(&store.path.join("store"), &found.kept, Some(&state));
+    let text = text.unwrap_or_default();
+    // jdix's own API is of no use to a user.
+    assert!(!text.contains("Registry::"), "{text}");
+    Ok(text)
+}
+
+#[test]
+fn a_damaged_package_is_kept_and_the_rest_is_removed() -> Result<()> {
+    for linked in [false, true] {
+        let f = Fixture::new()?;
+        f.registry.enable_links()?;
+        if linked {
+            f.registry.record_links(&[&f.object])?;
+        }
+        let (_, unused) = f.add('1', &[])?;
+        let (_, young) = f.add('2', &[])?;
+        damage(&f.payload)?;
+        let stores = f.lock()?;
+        let store = &stores.managed[0];
+        let repair = format!("run `mise nix store repair {}`", f.payload.display());
+
+        let found = store.preview(&f.client, 1)?;
+        assert_eq!((found.objects, found.kept.len()), (2, 1));
+        let text = warning(store, &f.client, &found)?;
+        assert!(text.contains(&repair), "{text}");
+        assert!(text.contains("SHA-256 mismatch"), "{text}");
+        assert_eq!(
+            text.matches(&format!("{}: ", f.payload.display())).count(),
+            1
+        );
+
+        assert_eq!(store.reclaim(&f.client, 1)?.objects, 0);
+        // Used since, so its seven days start again.
+        let object = f.registry.objects(&f.client)?.remove(2);
+        assert!(young.ends_with(object.store_path.trim_start_matches("/nix/store/")));
+        drop(f.registry.lease(&object)?);
+        let found = store.reclaim(&f.client, 1 + GRACE)?;
+        assert_eq!((found.objects, found.kept.len()), (1, 1));
+        assert!(warning(store, &f.client, &found)?.contains(&repair));
+        assert!(!unused.exists() && young.exists());
+        assert_eq!(fs::read(&f.payload)?, b"DATA");
+
+        // The suggested repair helps, and later passes find nothing.
+        assert!(f.registry.repair(&f.object)?);
+        // The store has changed, so the seven days start again for the rest.
+        assert_eq!(store.reclaim(&f.client, 1 + 2 * GRACE)?.objects, 0);
+        let found = store.reclaim(&f.client, 1 + 3 * GRACE)?;
+        assert_eq!((found.objects, found.kept.len()), (1, 0));
+        assert_eq!(warning(store, &f.client, &found)?, "");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_package_in_use_is_neither_removed_nor_a_reason_to_stop() -> Result<()> {
+    let f = Fixture::new()?;
+    let (_, unused) = f.add('1', &[])?;
+    f.registry.pin(&f.object)?;
+    damage(&f.payload)?;
+    assert_eq!(f.collect(1)?, 0);
+    assert_eq!(f.collect(1 + GRACE)?, 1);
+    assert!(!unused.exists());
+    assert_eq!(fs::read(&f.payload)?, b"DATA");
+    Ok(())
+}
+
+#[test]
+fn a_repair_is_not_suggested_while_another_package_needs_the_damaged_one() -> Result<()> {
+    let f = Fixture::new()?;
+    f.registry.enable_links()?;
+    let (user, tree) = f.add('1', &[&f.object.store_path])?;
+    damage(&f.payload)?;
+    let stores = f.lock()?;
+    let store = &stores.managed[0];
+    let found = store.preview(&f.client, 1)?;
+    let text = warning(store, &f.client, &found)?;
+    let user = user.trim_start_matches("/nix/store/");
+    assert!(text.contains(&format!("{user} still needs it")), "{text}");
+    assert_eq!(store.reclaim(&f.client, 1)?.objects, 0);
+    // The one that needs it goes first, and then nothing does.
+    let found = store.reclaim(&f.client, 1 + GRACE)?;
+    assert_eq!((found.objects, found.kept.len()), (1, 1));
+    assert!(!tree.exists());
+    let text = warning(store, &f.client, &found)?;
+    assert!(text.contains("to move it out of the store"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_store_that_cannot_repair_does_not_suggest_it() -> Result<()> {
+    let f = Fixture::new()?;
+    damage(&f.payload)?;
+    let stores = f.lock()?;
+    let store = &stores.managed[0];
+    let text = warning(store, &f.client, &store.preview(&f.client, 1)?)?;
+    assert!(!text.contains("store repair"), "{text}");
+    assert!(text.contains("Remove it by hand only if"), "{text}");
+    Ok(())
+}
+
+// Stands for what a later jdix accepts and this one doesn't, as 1.8.1 did
+// with links to `.`.
+#[test]
+fn a_package_only_a_newer_version_can_check_is_kept() -> Result<()> {
+    let f = Fixture::new()?;
+    let name = format!("{}-newer", "3".repeat(32));
+    let tree = f.short.join("store").join(&name);
+    fs::create_dir(&tree)?;
+    symlink("/etc/newer", tree.join("link"))?;
+    let epoch = || nix::sys::time::TimeSpec::new(1, 0);
+    for path in [tree.join("link"), tree.clone()] {
+        nix::sys::stat::utimensat(
+            nix::fcntl::AT_FDCWD,
+            &path,
+            &epoch(),
+            &epoch(),
+            nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+        )?;
+    }
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o555))?;
+    let records = f.short.join("store/.mise-pkg-roots-v1/local-v1");
+    fs::DirBuilder::new().mode(0o700).create(&records)?;
+    let record = records.join(format!("{}.local", "3".repeat(32)));
+    let (hash, inode) = (&f.object.nar_hash, tree.metadata()?.ino());
+    let text = format!("mise-pkg local v1\n/nix/store/{name}\n{hash}\n1000\n{inode}\n\n");
+    fs::write(&record, text)?;
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+
+    let stores = f.lock()?;
+    let store = &stores.managed[0];
+    assert_eq!(store.reclaim(&f.client, 1)?.objects, 0);
+    let found = store.reclaim(&f.client, 1 + GRACE)?;
+    assert_eq!((found.objects, found.kept.len()), (1, 1));
+    assert!(!f.payload.exists() && tree.join("link").is_symlink());
+    let text = warning(store, &f.client, &found)?;
+    assert!(text.contains("symlink"), "{text}");
+    assert!(text.contains("update this mise"), "{text}");
+    // Lets the fixture remove it.
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+#[test]
+fn a_damaged_package_nobody_can_read_stops_the_cleanup_and_names_the_repair() -> Result<()> {
+    // Root reads everything.
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let f = Fixture::new()?;
+    f.registry.enable_links()?;
+    let (_, unused) = f.add('1', &[])?;
+    assert_eq!(f.collect(1)?, 0);
+    fs::set_permissions(&f.payload, fs::Permissions::from_mode(0o000))?;
+    let text = f.collect(1 + GRACE).unwrap_err().to_string();
+    let repair = format!("Run `mise nix store repair {}`", f.object.store_path);
+    assert!(text.contains(&repair), "{text}");
+    assert!(unused.exists());
+    assert!(f.registry.repair(&f.object)?);
+    assert_eq!(f.collect(1 + GRACE)?, 0);
+    assert_eq!(f.collect(1 + 2 * GRACE)?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_package_does_not_stop_the_automatic_cleanup() -> Result<()> {
+    let f = Fixture::new()?;
+    f.registry.enable_links()?;
+    let (_, unused) = f.add('1', &[])?;
+    damage(&f.payload)?;
+    let created = f.enroll()?;
+    assert_eq!(f.automatic(created + DAY)?, 0);
+    assert_eq!(f.automatic(created + DAY + WEEK)?, 1);
+    assert!(!unused.exists());
+    assert_eq!(fs::read(&f.payload)?, b"DATA");
     Ok(())
 }

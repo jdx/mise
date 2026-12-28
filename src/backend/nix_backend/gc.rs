@@ -205,18 +205,31 @@ impl<R: Read> Read for Body<R> {
     }
 }
 
+/// How jdix says that the contents of an object are not what was signed.
+pub(super) const DAMAGED: &str = " no longer matches its signed hash";
+
 /// mise-pkg names its own API when an edit through a prefix link damaged a
 /// store object. Name the mise command that repairs it instead.
 pub(crate) fn name_repair<E>(error: E) -> eyre::Report
 where
     E: std::error::Error + Send + Sync + 'static,
 {
-    const DAMAGED: &str = " no longer matches its signed hash";
+    // A damaged object that a cleanup can't even read, so that it stops.
+    const UNREAD: &str = " fails its check (";
     const FIX: &str =
         "Repair it with Registry::repair, then reinstall it and the prefixes that link it";
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     while let Some(current) = cause {
         let text = current.to_string();
+        if let Some((path, _)) = text.split_once(UNREAD)
+            && path.starts_with("/nix/store/")
+        {
+            let text = text.replace(&format!(". {FIX}"), "");
+            return eyre!(
+                "{text}. Nothing was removed, because it could name something that is still \
+                 needed. Run `mise nix store repair {path}`, then reinstall the tools that use it"
+            );
+        }
         if let Some((before, _)) = text.split_once(DAMAGED)
             && text.contains(FIX)
         {

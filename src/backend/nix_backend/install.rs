@@ -566,6 +566,14 @@ pub(super) mod tests {
     pub(in super::super) fn signed_at(
         path: &str,
     ) -> Result<(jdix_lib::nix::Client, &str, String, Vec<u8>)> {
+        signed_with(path, &[])
+    }
+
+    /// A signed package at `path` that refers to the packages `references`.
+    pub(in super::super) fn signed_with<'a>(
+        path: &'a str,
+        references: &[&str],
+    ) -> Result<(jdix_lib::nix::Client, &'a str, String, Vec<u8>)> {
         use base64::{Engine, prelude::BASE64_STANDARD};
         use ed25519_dalek::{Signer, SigningKey};
         use jdix_lib::nix::Client;
@@ -590,10 +598,15 @@ pub(super) mod tests {
         }
         let hash = "sha256:1wqx8a5qs99r29xk5zqwq3gbm4f9ffq1g54wj3qwjckia6036l2m";
         let size = nar.len();
-        let sig = key.sign(format!("1;{path};{hash};{size};").as_bytes());
+        let sig = key.sign(format!("1;{path};{hash};{size};{}", references.join(",")).as_bytes());
+        let names: Vec<_> = references
+            .iter()
+            .map(|path| path.trim_start_matches("/nix/store/"))
+            .collect();
         let info = format!(
-            "StorePath: {path}\nURL: nar/{}.nar\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: \nSig: test:{}\n",
+            "StorePath: {path}\nURL: nar/{}.nar\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {}\nSig: test:{}\n",
             &hash[7..],
+            names.join(" "),
             BASE64_STANDARD.encode(sig.to_bytes())
         );
         Ok((client, path, info, nar))
