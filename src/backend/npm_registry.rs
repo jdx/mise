@@ -256,7 +256,9 @@ impl OtherRegistries {
             }
             // Yarn reads the file of each directory above, too.
             for dir in root.ancestors().chain([home]) {
-                found.add_file(&dir.join(".yarnrc.yml"), Self::add_yarn);
+                for file in set("YARN_RC_FILENAME").chain([".yarnrc.yml"]) {
+                    found.add_file(&dir.join(file), Self::add_yarn);
+                }
             }
         }
         if bun {
@@ -594,7 +596,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_packages_from_the_public_registry_are_named() {
-        const VARIABLES: [&str; 7] = [
+        const VARIABLES: [&str; 8] = [
             "NPM_CONFIG_REGISTRY",
             "npm_config_registry",
             "Npm_Config_Registry",
@@ -602,6 +604,7 @@ mod tests {
             "yarn_npm_registry_server",
             "BUN_CONFIG_REGISTRY",
             "XDG_CONFIG_HOME",
+            "YARN_RC_FILENAME",
         ];
         // The packages of a project with one file, in an environment, that may
         // be named. What the shell that runs the test sets does not count.
@@ -638,6 +641,13 @@ mod tests {
             public("pnpm-lock.yaml", "bunfig.toml", scoped, &env).await,
             ALL
         );
+        // Yarn can be told to read a file of another name.
+        let text = "npmRegistryServer: https://npm.example\n";
+        let env = [("YARN_RC_FILENAME", ".yarnrc.ci.yml")];
+        for (env, expected) in [(&env[..], ""), (&[], ALL)] {
+            let found = public("yarn.lock", ".yarnrc.ci.yml", text, env).await;
+            assert_eq!(found, expected, "{env:?}");
+        }
         // Bun's settings for every project.
         let config = tempfile::tempdir().unwrap();
         std::fs::write(config.path().join(".bunfig.toml"), scoped).unwrap();
