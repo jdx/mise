@@ -11518,8 +11518,9 @@ Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
 Compose files and GitHub workflows. Add \-\-bump for numeric Hub tags.
 Select github\-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh\-actions\-lock.
-Select terraform explicitly to update providers and modules in *.tf files
-and .terraform.lock.hcl. Neither Terraform nor OpenTofu is run.
+Select terraform explicitly to update .terraform.lock.hcl files here and in
+subdirectories. Add \-\-bump to raise provider and module constraints in *.tf
+files. Neither Terraform nor OpenTofu is run.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 Looks for each manifest and lockfile together in the current directory.
 Go updates go.mod and go.sum together, with workspace mode disabled.

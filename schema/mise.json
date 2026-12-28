@@ -13803,7 +13803,7 @@
               },
               "exclude_packages": {
                 "type": "array",
-                "description": "GitHub Actions, Docker images, and Terraform providers and modules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, provider or module); they do not go to a later group, and an excluded action is left alone by every group in the same directory",
+                "description": "GitHub Actions, Docker images, and Terraform providers and modules this group leaves as they are, named as `mise deps upgrade --exclude-package` takes them (an action, reusable workflow, image, image:tag, provider or module); the ones this group's globs match do not go to a later group, and an excluded action is left alone by every group in the same directory",
                 "items": {
                   "type": "string"
                 }
