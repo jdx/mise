@@ -279,9 +279,9 @@ impl ProjectLock {
         let execute = |cmd: &DepsCommand| -> Result<()> {
             // It can write the lockfile and then fail.
             let result = execute(cmd);
-            match std::fs::read_to_string(&self.lockfile) {
-                Ok(text) => {
-                    *wrote.borrow_mut() = Some(text);
+            match std::fs::read(&self.lockfile) {
+                Ok(bytes) => {
+                    *wrote.borrow_mut() = Some(bytes);
                     result
                 }
                 // Unread, it is unchecked. What was read before still counts.
@@ -306,14 +306,17 @@ impl ProjectLock {
                 execute(&relock)?;
             }
             let after = wrote.borrow();
-            let after = after.as_deref().unwrap_or(&before);
+            let after = std::str::from_utf8(after.as_deref().unwrap_or(before.as_bytes()))
+                .wrap_err_with(|| format!("reading {}", self.lockfile.display()))?;
             self.limits.check(&self.lockfile, &before, after)
         };
         let result = run();
         if result.is_err() {
             self.check_files()?;
-            let wrote = wrote.into_inner().filter(|text| *text != before);
-            if wrote.is_some() && std::fs::read_to_string(&self.lockfile).ok() == wrote {
+            let wrote = wrote
+                .into_inner()
+                .filter(|bytes| bytes != before.as_bytes());
+            if wrote.is_some() && std::fs::read(&self.lockfile).ok() == wrote {
                 crate::file::write_atomic(&self.lockfile, &before)?;
             }
         }
@@ -441,8 +444,9 @@ impl ProjectLock {
                     let found = self
                         .eligible_versions(name, env, remove, &required.registry_root)
                         .await?;
+                    // Whether a prerelease counts is up to the requirement.
                     let found = found.iter().filter_map(|v| Version::parse(v).ok());
-                    releases.insert(name.clone(), found.filter(|v| v.pre.is_empty()).collect());
+                    releases.insert(name.clone(), found.collect());
                 }
                 let allowed = |v: &Version| self.limits.allows(name, &v.to_string());
                 let in_range = || releases[name].iter().filter(|v| npm_satisfies(&range, v));

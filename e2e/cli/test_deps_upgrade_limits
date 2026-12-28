@@ -242,6 +242,11 @@ mise deps upgrade npm --bump --package typescript --allowed-version 'typescript=
 assert_contains "cat package.json" '"typescript":"^5.4.5"'
 assert "locked typescript" "5.4.5"
 
+# A prerelease only for a requirement that takes one.
+npm_project ">=6.0.0-beta.1 <6.0.0 || ^7.0.0" "1.0.0"
+mise deps upgrade npm --allowed-version 'typescript=<7' --minimum-release-age 0s
+assert "locked typescript" "6.0.0-beta.2"
+
 # An excluded package that another one's update has to move fails the update.
 npm_project "5.0.4" ">=1 <3"
 assert_fail_contains "mise deps upgrade npm --exclude-package mise-upgrade-dep --minimum-release-age 0s 2>&1" "mise-upgrade-dep is excluded, but another package's update moves it to 2.0.0"
