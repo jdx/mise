@@ -28,7 +28,8 @@ Like your own shell, an agent running a project command can access secrets in
 OpenCode and Pi use `mise env --json --require-trust` to load trusted config,
 even in CI. The result adds or overrides variables but cannot unset inherited
 ones. If the lookup fails, the command keeps its original environment, and its
-output starts with a line for the agent that says why:
+output gets a line for the agent that says why, at the start in OpenCode and at
+the end in Pi:
 
 ```text
 mise did not load this project's tools and environment: the mise config is not trusted. Ask the user to review it and to run `mise trust`.

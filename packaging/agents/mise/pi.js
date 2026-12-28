@@ -14,11 +14,15 @@ export default function mise(pi) {
           const env = options.env ?? process.env;
           const project = await miseEnv(cwd, env, options.signal);
           const notice = unseen(cwd, project.notice);
-          if (notice) options.onData?.(Buffer.from(notice));
-          return bash.exec(command, cwd, {
-            ...options,
-            env: { ...env, ...project.env },
-          });
+          try {
+            return await bash.exec(command, cwd, {
+              ...options,
+              env: { ...env, ...project.env },
+            });
+          } finally {
+            // Pi keeps the end of a long output.
+            if (notice) options.onData?.(Buffer.from(`\n${notice}`));
+          }
         },
       },
     }),

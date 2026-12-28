@@ -17,15 +17,21 @@ export default async function mise() {
       Object.assign(env, project.env);
       // A terminal that the user opens has no call to add the notice to.
       if (!callID) return;
-      const notice = unseen(JSON.stringify([sessionID, cwd]), project.notice);
-      if (notice) pending.set(callID, notice);
+      const key = JSON.stringify([sessionID, cwd]);
+      if (!project.notice) {
+        unseen(key);
+        return;
+      }
+      pending.set(callID, { key, notice: project.notice });
+      // A call that fails, or a command of the user, is never taken out again.
+      if (pending.size > 100) pending.delete(pending.keys().next().value);
     },
     async "tool.execute.after"({ callID }, result) {
-      const notice = pending.get(callID);
+      const shell = pending.get(callID);
       pending.delete(callID);
-      if (notice && typeof result?.output === "string") {
-        result.output = notice + result.output;
-      }
+      if (!shell || typeof result?.output !== "string") return;
+      const notice = unseen(shell.key, shell.notice);
+      if (notice) result.output = notice + result.output;
     },
   };
 }

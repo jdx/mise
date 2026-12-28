@@ -18,9 +18,11 @@ export default {
     });
     await ctx.tool?.hook?.("execute.after", (call) => {
       const shell = pending.get(call.input?.command);
-      if (!shell || call.status !== "completed") return;
+      if (!shell) return;
       pending.delete(call.input.command);
       const key = JSON.stringify([call.sessionID, shell.cwd]);
+      // A failed call has no result to add the notice to.
+      if (shell.notice && call.status !== "completed") return;
       const notice = unseen(key, shell.notice);
       if (notice) call.result = withNotice(call.result, notice);
     });

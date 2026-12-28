@@ -190,25 +190,32 @@ test("OpenCode 1 adds the reason to the output of the first command", async (t) 
   assert.match(await run("b", { ...vars }), untrusted);
   assert.equal(await run("a", { ...trusted }), "");
   assert.match(await run("a", { ...vars }), untrusted);
+  // A call that fails never gets to the second hook, so the next one has it.
+  const failed = { cwd: dir, sessionID: "c", callID: "failed" };
+  await plugin["shell.env"](failed, { env: { ...vars } });
+  assert.match(await run("c", { ...vars }), untrusted);
+  // The same after a lookup that worked, in a call that fails.
+  await plugin["shell.env"](failed, { env: { ...trusted } });
+  assert.match(await run("c", { ...vars }), untrusted);
   // A terminal of the user, and a tool that is no shell.
   await plugin["shell.env"]({ cwd: dir }, { env: { ...vars } });
   await plugin["tool.execute.after"]({ callID: "other" }, undefined);
 });
 
 test("OpenCode 2 adds the reason to what the model reads", async (t) => {
-  const { dir, env } = project(t);
+  const { dir, env, trusted } = project(t);
   const hooks = {};
   const hook = async (name, fn) => void (hooks[name] = fn);
   const skill = { transform: async () => {} };
   // A version without tool hooks still gets the environment.
   await v2.setup({ shell: { hook }, skill });
   await v2.setup({ shell: { hook }, tool: { hook }, skill });
-  const run = async (sessionID, result, status = "completed") => {
+  const run = async (sessionID, result, status = "completed", base = env) => {
     const input = { command: "true" };
     await hooks["create.before"]({
       ...input,
       cwd: dir,
-      env: { ...env, MISE_TRUSTED_CONFIG_PATHS: "" },
+      env: { MISE_TRUSTED_CONFIG_PATHS: "", ...base },
     });
     const call = { sessionID, input, status, result };
     await hooks["execute.after"](call);
@@ -225,10 +232,13 @@ test("OpenCode 2 adds the reason to what the model reads", async (t) => {
     output: { code: 0 },
   });
   assert.equal(await run("e", undefined, "error"), undefined);
+  assert.match((await run("e", { content: "" })).content, untrusted);
+  await run("e", undefined, "error", trusted);
+  assert.match((await run("e", { content: "" })).content, untrusted);
   await hooks["execute.after"]({ input: undefined, status: "completed" });
 });
 
-test("Pi prints the reason before the output of the first command", async (t) => {
+test("Pi prints the reason after the output of the first command", async (t) => {
   const { dir, env, trusted } = project(t);
   // Pi provides this package to its extensions.
   const plugin = join(dir, "plugin");
@@ -244,6 +254,7 @@ test("Pi prints the reason before the output of the first command", async (t) =>
 export const createLocalBashOperations = () => ({
   async exec(command, cwd, { env, onData }) {
     onData(Buffer.from(String(env.AGENT_PROBE)));
+    if (command === "fail") throw new Error("aborted");
     return { exitCode: 0 };
   },
 });
@@ -259,9 +270,14 @@ export const createLocalBashOperations = () => ({
     return out;
   };
   const first = await run(env);
-  assert.ok(first.endsWith("undefined"));
-  assert.match(first.slice(0, -"undefined".length), untrusted);
+  assert.ok(first.startsWith("undefined\n"));
+  assert.match(first.slice("undefined\n".length), untrusted);
   assert.equal(await run(env), "undefined");
   assert.equal(await run(trusted), "s3cr3t");
   assert.match(await run(env), /not trusted/);
+  await run(trusted);
+  let out = "";
+  const onData = (data) => (out += data);
+  await assert.rejects(bash.exec("fail", dir, { env, onData }), /aborted/);
+  assert.match(out, /not trusted/);
 });
