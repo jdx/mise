@@ -166,6 +166,7 @@ impl Project {
         let mut opentofu = false;
         let mut links = vec![];
         let mut seen = BTreeSet::new();
+        let mut broken = vec![];
         for path in paths(root) {
             let (path, is_link) = path?;
             let excluded = is_excluded(&path, exclude);
@@ -204,7 +205,14 @@ impl Project {
                     let says = Locked::read_all(&text)?;
                     project.locks.insert(path.clone(), File { text, says });
                 } else {
-                    let says = Config::read(&text)?;
+                    let says = match Config::read(&text) {
+                        Ok(says) => says,
+                        Err(err) => {
+                            project.unread.insert(path.clone());
+                            broken.push((path.clone(), err));
+                            return Ok(());
+                        }
+                    };
                     if says.partial {
                         project.unread.insert(path.clone());
                     }
@@ -262,6 +270,13 @@ impl Project {
             .keys()
             .map(|path| (path.clone(), project.tool(path)));
         project.tools = tools.collect();
+        // What only the other tool loads does not have to be in order.
+        let tools = project.known_tools();
+        for (path, err) in broken {
+            if tools.iter().any(|tool| project.loads(&path, *tool)) {
+                return Err(err.wrap_err(format!("reading {}", path.display())));
+            }
+        }
         let locked = project.locks.values().flat_map(|lock| &lock.says);
         let hosts: BTreeSet<&str> = locked.map(|locked| locked.host.as_str()).collect();
         if !hosts.contains(REGISTRIES[0]) && (hosts.contains(REGISTRIES[1]) || opentofu) {
@@ -379,14 +394,20 @@ impl Project {
         settled
     }
 
-    /// Every constraint on a provider and on a module that one of the project's
-    /// tools uses. Another file can override one, or take the place of its own.
-    fn asked(&self) -> (Vec<(&Path, &Constraint)>, Vec<Module<'_>>) {
-        let either = [false, true];
+    /// The tools that the lock files are for, or both when they leave that open.
+    fn known_tools(&self) -> BTreeSet<bool> {
         let known: Option<BTreeSet<bool>> = self.tools.values().copied().collect();
         let known = known.filter(|known| !known.is_empty());
-        let known = known.unwrap_or_else(|| either.into());
-        let known = known.into_iter().map(|tool| (tool, false)).collect();
+        known.unwrap_or_else(|| [false, true].into())
+    }
+
+    /// Each directory with configuration, with every tool that can be the one to
+    /// load it, and the registry which that one has an address without a host
+    /// from.
+    fn readers(&self) -> Vec<(&Path, bool, &'static str)> {
+        let either = [false, true];
+        let known = self.known_tools().into_iter();
+        let known = known.map(|tool| (tool, false)).collect();
         // A directory is for the tools of the lock files whose modules lead to it.
         // With each, whether a lock file is surely its own.
         let mut tools: BTreeMap<PathBuf, BTreeMap<bool, bool>> = BTreeMap::new();
@@ -403,8 +424,7 @@ impl Project {
         }
         let files = self.configs.keys().chain(self.links.keys());
         let dirs: BTreeSet<&Path> = files.map(|path| parent(path)).collect();
-        let mut providers = vec![];
-        let mut modules: BTreeMap<(&Path, usize), Module<'_>> = BTreeMap::new();
+        let mut readers = vec![];
         for dir in dirs {
             let tools = tools.get(dir).unwrap_or(&known);
             let sure = |tool: bool| tools.get(&tool) == Some(&true);
@@ -413,25 +433,48 @@ impl Project {
                 let own = match (sure(*opentofu), sure(!*opentofu)) {
                     (true, _) => REGISTRIES[usize::from(*opentofu)],
                     (false, true) => REGISTRIES[usize::from(!*opentofu)],
+                    // Terraform has nothing to load here.
+                    (false, false) if !self.settled(dir, false).any => REGISTRIES[1],
                     (false, false) => self.default_host,
                 };
-                let settled = self.settled(dir, *opentofu);
-                providers.extend(settled.providers);
-                for call in settled.calls {
-                    if let (Some(Source::Registry(address)), Some((path, literal))) =
-                        (call.source, call.version)
-                    {
-                        let module = modules.entry((path, literal.span.start));
-                        let module = module.or_insert_with(|| Module {
-                            path,
-                            addresses: BTreeSet::new(),
-                            literal,
-                        });
-                        module.addresses.insert(Address {
-                            host: Some(address.host.as_deref().unwrap_or(own).to_owned()),
-                            path: address.path.clone(),
-                        });
-                    }
+                readers.push((dir, *opentofu, own));
+            }
+        }
+        readers
+    }
+
+    /// The provider that each constraint is on, in the registry of each tool that
+    /// can be the one to load it.
+    fn provider_addresses(&self) -> BTreeMap<(&Path, usize), BTreeSet<Address>> {
+        let mut addresses: BTreeMap<_, BTreeSet<Address>> = BTreeMap::new();
+        for (dir, opentofu, own) in self.readers() {
+            for constraint in self.settled(dir, opentofu).providers {
+                let here = addresses.entry(place(&constraint)).or_default();
+                here.insert(constraint.1.address.in_registry(own));
+            }
+        }
+        addresses
+    }
+
+    /// Every constraint on a provider and on a module that one of the project's
+    /// tools uses. Another file can override one, or take the place of its own.
+    fn asked(&self) -> (Vec<(&Path, &Constraint)>, Vec<Module<'_>>) {
+        let mut providers = vec![];
+        let mut modules: BTreeMap<(&Path, usize), Module<'_>> = BTreeMap::new();
+        for (dir, opentofu, own) in self.readers() {
+            let settled = self.settled(dir, opentofu);
+            providers.extend(settled.providers);
+            for call in settled.calls {
+                if let (Some(Source::Registry(address)), Some((path, literal))) =
+                    (call.source, call.version)
+                {
+                    let module = modules.entry((path, literal.span.start));
+                    let module = module.or_insert_with(|| Module {
+                        path,
+                        addresses: BTreeSet::new(),
+                        literal,
+                    });
+                    module.addresses.insert(address.in_registry(own));
                 }
             }
         }
@@ -634,6 +677,12 @@ fn parts(
     constraint::parse(text).wrap_err_with(|| format!("reading {}", path.display()))
 }
 
+/// Whether the user named the package `name`. Case makes no difference in an
+/// address.
+fn lists(names: &[String], name: &str) -> bool {
+    names.iter().any(|listed| listed.eq_ignore_ascii_case(name))
+}
+
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let project = Project::read(root, &opts.exclude_path)?;
     let names = project.names();
@@ -644,13 +693,13 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         );
     }
     for name in &opts.package {
-        if !names.contains(name) {
+        if !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
             bail!("no {LOCK} or *.tf file has a version of {name}");
         }
     }
     let selected = |name: &String| {
-        (opts.package.is_empty() || opts.package.contains(name))
-            && !opts.exclude_package.contains(name)
+        (opts.package.is_empty() || lists(&opts.package, name))
+            && !lists(&opts.exclude_package, name)
     };
     let (providers, modules) = project.asked();
     let mut updates = Updates {
@@ -723,7 +772,7 @@ struct Updates<'a> {
 
 impl Updates<'_> {
     fn search(&self, kind: Kind, address: &Address) -> Search<'_> {
-        let exempt = self.opts.age_exclude.contains(&address.name());
+        let exempt = lists(&self.opts.age_exclude, &address.name());
         Search {
             registry: &self.registry,
             package: Package::new(kind, address, self.project.default_host),
@@ -819,11 +868,12 @@ impl Updates<'_> {
                     elsewhere.extend(parts.iter().cloned());
                 }
             }
-            let address = locks
-                .first()
-                .map_or(&first.address, |(_, l, ..)| &l.address);
+            let sources = project.provider_addresses();
+            let sources = asked.iter().filter_map(|asked| sources.get(&place(asked)));
             let addresses = locks.iter().map(|(_, l, ..)| &l.address);
-            let addresses = addresses.chain(asked.iter().map(|(_, c)| &c.address));
+            let addresses = addresses.chain(sources.flatten()).collect_vec();
+            let address = *addresses.first().unwrap_or(&&first.address);
+            let addresses = addresses.iter().copied();
             let searches = addresses.map(|address| self.search(Kind::Provider, address));
             let searches = searches.unique_by(|search| search.package.clone());
             let searches = searches.collect_vec();
@@ -1239,6 +1289,60 @@ mod tests {
         let (_, modules) = project.asked();
         let other = modules.iter().find(|m| m.path.starts_with("other"));
         assert_eq!(other.map(|module| module.addresses.len()), Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn a_provider_is_in_the_registry_of_each_tool_that_uses_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let versions = "terraform {\n  required_providers {\n    aws = \"5.1.0\"\n  }\n}\n";
+        for (dir, host) in [("a", REGISTRIES[0]), ("b", REGISTRIES[1])] {
+            write(root, &format!("{dir}/main.tf"), versions)?;
+            let lock = format!("provider \"{host}/hashicorp/aws\" {{\n  version = \"5.1.0\"\n}}\n");
+            write(root, &format!("{dir}/{LOCK}"), &lock)?;
+        }
+        // Only OpenTofu loads this one, which has no lock file.
+        write(root, "c/main.tofu", versions)?;
+        let project = Project::read(root, &[])?;
+        let addresses = project.provider_addresses();
+        let hosts = addresses.iter().map(|((path, _), addresses)| {
+            let hosts = addresses.iter().flat_map(|a| a.host.as_deref());
+            (path.to_str().unwrap(), hosts.collect_vec())
+        });
+        assert_eq!(
+            hosts.collect_vec(),
+            [
+                ("a/main.tf", vec![REGISTRIES[0]]),
+                ("b/main.tf", vec![REGISTRIES[1]]),
+                ("c/main.tofu", vec![REGISTRIES[1]]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_broken_file_stops_only_a_tool_that_loads_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let versions = "terraform {\n  required_providers {\n    aws = \"5.1.0\"\n  }\n}\n";
+        let lock = |host: &str| {
+            let text = format!("provider \"{host}/hashicorp/aws\" {{\n  version = \"5.1.0\"\n}}\n");
+            write(root, LOCK, &text)
+        };
+        write(root, "versions.tf", versions)?;
+        write(root, "main.tofu", "resource {")?;
+        assert!(Project::read(root, &[]).is_err());
+        lock(REGISTRIES[0])?;
+        Project::read(root, &[])?;
+        lock(REGISTRIES[1])?;
+        assert!(Project::read(root, &[]).is_err());
+        // OpenTofu has `main.tofu` instead.
+        write(root, "main.tf", "resource {")?;
+        write(root, "main.tofu", "")?;
+        Project::read(root, &[])?;
+        lock(REGISTRIES[0])?;
+        assert!(Project::read(root, &[]).is_err());
         Ok(())
     }
 

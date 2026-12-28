@@ -198,14 +198,14 @@ assert "mise deps upgrade terraform --bump --dry-run --json | jq -r '.[] | \"\\(
 deploy/main.tf acme/vpc/aws ~> 5.0 -> ~> 6.2 true
 deploy/main.tf hashicorp/azurerm ~> 5.0 -> ~> 6.1 true
 modules/net/versions.tf hashicorp/azurerm >= 5.0, < 6.0 -> >= 5.0, < 7.0 true"
-assert_succeed "mise deps upgrade terraform --bump --package hashicorp/azurerm"
+assert_succeed "mise deps upgrade terraform --bump --package hashicorp/AzureRM"
 new=(6.1.0 ">= 5.0.0, ~> 6.1, < 7.0.0" "$(h1 hashicorp/azurerm 6.1.0 darwin_arm64)" "$(zh hashicorp/azurerm 6.1.0 darwin_arm64)")
 lock registry.terraform.io "${new[@]}" >../expected
 assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
 sed 's/~> 5.0" # keep/~> 6.1" # keep/' "$HOME/deploy/main.tf" >../expected
 assert_succeed "diff ../expected deploy/main.tf"
 assert_contains "cat modules/net/versions.tf" 'version = ">= 5.0, < 7.0" }'
-assert_succeed "mise deps upgrade terraform --bump --exclude-package hashicorp/azurerm"
+assert_succeed "mise deps upgrade terraform --bump --exclude-package hashicorp/AzureRM"
 assert_contains "cat deploy/main.tf" 'version = "~> 6.2"'
 assert_contains "cat deploy/.terraform/modules/x/main.tf" '~> 1.0'
 assert_empty "mise deps upgrade terraform --bump"

@@ -87,6 +87,14 @@ impl Address {
             .filter(|a| !matches!(a.host.as_deref(), Some("github.com" | "bitbucket.org")))
     }
 
+    /// This address, in the registry `host` when it names none.
+    pub(super) fn in_registry(&self, host: &str) -> Self {
+        Self {
+            host: Some(self.host.as_deref().unwrap_or(host).to_owned()),
+            path: self.path.clone(),
+        }
+    }
+
     /// What `--package` and a group call it. The same package has the same
     /// name in both of the public registries.
     pub(super) fn name(&self) -> String {

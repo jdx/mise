@@ -741,6 +741,8 @@ platforms, mise says so and locks the others.
 registry's host: `hashicorp/aws` for a provider, or
 `terraform-aws-modules/vpc/aws` for a module. For a registry other than
 `registry.terraform.io` and `registry.opentofu.org`, put its host in front.
+Case makes no difference there, but the globs of an
+[update group](/dev-tools/update-groups.html) have to be in lower case.
 `--exclude-path` skips a directory or file. A `*.tf` file that is left out, or that
 mise cannot read, can still have constraints, so `--bump` then keeps the ones in
 the lock file it is for.
