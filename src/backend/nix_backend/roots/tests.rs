@@ -191,3 +191,33 @@ fn parent_components_must_resolve_before_creating_external_storage() -> Result<(
     assert!(!project.join("missing").exists());
     Ok(())
 }
+
+#[test]
+fn an_unsafe_parent_folder_says_what_is_wrong_and_how_to_fix_it() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let parent = tmp.path().canonicalize()?.join("shared");
+    fs::create_dir(&parent)?;
+    let root = parent.join("nix");
+    for mode in [0o775, 0o757, 0o777] {
+        fs::set_permissions(&parent, fs::Permissions::from_mode(mode))?;
+        assert_eq!(
+            validate_root(&root).unwrap_err().to_string(),
+            format!(
+                "other users can write to {path}, so a Nix store is not safe there. \
+                 Run `chmod go-w {path}`, or use another folder",
+                path = parent.display()
+            )
+        );
+    }
+    // What the message says is enough.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+    validate_root(&root)?;
+    fs::write(&root, "")?;
+    assert_eq!(
+        validate_root(&root.join("nix")).unwrap_err().to_string(),
+        format!("{} is not a folder", root.display())
+    );
+    Ok(())
+}

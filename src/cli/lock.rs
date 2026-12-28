@@ -2203,6 +2203,7 @@ impl Lock {
             lockfile_version: (self.upgrade && lockfile.needs_upgrade())
                 .then_some(lockfile::CURRENT_LOCKFILE_VERSION),
             config: Some(run.setup.config),
+            after_install: run.setup.installed.is_some(),
         };
         *lockfile = lockfile::generate::generate(
             lockfile,
@@ -3403,6 +3404,35 @@ impl Lock {
             .collect()
     }
 
+    /// Whether `new` may replace `old`, a pin of the same `nix:` tool, although it does not
+    /// have `platform`, which `old` has.
+    ///
+    /// The hosted catalog gets new versions without a mise release, but has none for Linux
+    /// arm64, which has just the versions of the pinned nixpkgs. Refusing would keep every
+    /// platform at that version until the next release. Only a platform found not to have the
+    /// version is left out, not one whose lookup failed. An upgrade never drops the platform
+    /// mise runs on, or one the user named with `--platform` or `lockfile_platforms`.
+    fn may_leave_out_nix(
+        &self,
+        old: &lockfile::LockfileTool,
+        new: &lockfile::LockfileTool,
+        platform: &str,
+    ) -> bool {
+        let is_nix = |backend: &str| backend.starts_with("nix:");
+        let current = Platform::current();
+        old.backend.as_deref().is_some_and(is_nix)
+            && old.backend == new.backend
+            && new.unsupported_platforms.contains(platform)
+            // `linux-x64-musl` has the same package as `linux-x64`.
+            && Platform::parse(platform)
+                .is_ok_and(|p| (&p.os, &p.arch) != (&current.os, &current.arch))
+            && self
+                .platform_selection(&Settings::get())
+                .is_ok_and(|selection| {
+                    !lockfile::is_named_platform(selection.named().as_ref(), platform)
+                })
+    }
+
     fn platform_regression_errors(
         &self,
         lockfile: &Lockfile,
@@ -3446,6 +3476,10 @@ impl Lock {
                         stale_versions.iter().any(|replaced| replaced.is(tool))
                             && tool.platforms.contains_key(&result.platform)
                             && result.loses(tool, results, locked_tools)
+                            && !locked_tools.iter().any(|new| {
+                                result.locks(new)
+                                    && self.may_leave_out_nix(tool, new, &result.platform)
+                            })
                     })
                     .map(|tool| tool.version.as_str())
                     .collect::<Vec<_>>();
@@ -3554,6 +3588,13 @@ impl Lock {
                             } else {
                                 lacking.iter().any(|variant| is_variant(tool, variant))
                             }
+                            && !generated.tools_for(short).is_some_and(|entries| {
+                                entries.iter().any(|new| {
+                                    new.version == *version
+                                        && lacking.iter().any(|variant| is_variant(new, variant))
+                                        && self.may_leave_out_nix(tool, new, &key)
+                                })
+                            })
                     })
                     .map(|tool| tool.version.as_str())
                     .collect::<BTreeSet<_>>()
@@ -5568,6 +5609,96 @@ mod tests {
             );
         }
         lockfile
+    }
+
+    /// The errors in generate and merge mode when `backend`'s tool goes from 1.0.0, locked on
+    /// `platform`, to 2.0.0, which is marked as unsupported there if `unsupported`.
+    fn left_out_errors(
+        cmd: &Lock,
+        backends: [&str; 2],
+        platform: &str,
+        unsupported: bool,
+    ) -> [Vec<String>; 2] {
+        let [old, new] = backends;
+        let none = BTreeMap::new();
+        let mut previous = Lockfile::default();
+        previous.set_platform_info(
+            "sample",
+            "1.0.0",
+            Some(old),
+            &none,
+            platform,
+            PlatformInfo {
+                checksum: Some("sha256:old".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut merged = previous.clone();
+        let mut generated = Lockfile::default();
+        if unsupported {
+            for lockfile in [&mut merged, &mut generated] {
+                lockfile.set_unsupported_platform("sample", "2.0.0", Some(new), &none, platform);
+            }
+        }
+        let stale = pruned(&BTreeMap::from([(
+            "sample".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        let generate = cmd.generated_platform_regression_errors(
+            &previous,
+            &generated,
+            &[lock_tool_with_options(
+                "sample", new, "2.0.0", "2.0.0", None,
+            )],
+            &[Platform::parse(platform).unwrap()],
+            &stale,
+        );
+        let results = [LockTaskResult {
+            short: "sample".to_string(),
+            version: "2.0.0".to_string(),
+            platform: platform.to_string(),
+            backend: Some(new.to_string()),
+            options: Some(none),
+            status: LockTaskStatus::Unresolved,
+        }];
+        let merge = cmd.platform_regression_errors(&merged, &stale, &results);
+        [generate, merge]
+    }
+
+    #[test]
+    fn test_platform_regression_leaves_out_only_platforms_a_nix_version_lacks() {
+        let current = Platform::current();
+        let other = if current.os == "linux" && current.arch == "arm64" {
+            "macos-arm64"
+        } else {
+            "linux-arm64"
+        };
+        let nix = ["nix:sample"; 2];
+        let any = lock_cmd(&[]);
+        for errors in left_out_errors(&any, nix, other, true) {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        let mut named = lock_cmd(&[]);
+        named.platform = vec![other.to_string()];
+        let host = format!("{}-{}", current.os, current.arch);
+        for (cmd, backends, platform, unsupported) in [
+            // The lookup failed, so the platform may have the version.
+            (&any, nix, other, false),
+            (&any, nix, host.as_str(), true),
+            (&named, nix, other, true),
+            (&any, ["dummy"; 2], other, true),
+            (&any, ["dummy", "nix:sample"], other, true),
+        ] {
+            for errors in left_out_errors(cmd, backends, platform, unsupported) {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|error| error.contains("refusing to replace locked version(s) 1.0.0")),
+                    "{backends:?} {platform} {unsupported}: {errors:?}"
+                );
+            }
+        }
     }
 
     #[test]

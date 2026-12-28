@@ -94,3 +94,21 @@ assert "cat go.sum" "original"
 assert_fail_contains "EDIT=1 mise deps upgrade go" "changed while"
 assert "cat go.mod" "edited"
 assert "cat go.sum" "original"
+
+# Every module or gem but the excluded ones is named, and one that moves all the
+# same stops the update.
+printf 'module example.com/app\n\nrequire (\n\texample.org/one v1.0.0\n\texample.org/two v1.0.0 // indirect\n)\n' >go.mod
+cp go.mod go.before
+assert "mise deps upgrade go --dry-run --exclude-package '*/one'" "go get example.org/two@upgrade"
+assert_empty "mise deps upgrade go --dry-run --exclude-package 'example.org/*'"
+cat >bin/go <<'SH'
+#!/bin/sh
+[ "$1" = get ] || exit 0
+sed -i.bak "s,$MOVES v1.0.0,$MOVES v1.1.0," "${2#-modfile=}"
+SH
+assert_fail_contains "MOVES=example.org/one mise deps upgrade go --exclude-package example.org/one 2>&1" "example.org/one is excluded"
+assert_empty "cmp go.before go.mod"
+MOVES=example.org/two mise deps upgrade go --exclude-package example.org/one
+assert_contains "cat go.mod" "example.org/two v1.1.0"
+printf 'GEM\n  remote: https://rubygems.org/\n  specs:\n    rack (3.0.0)\n    rake (13.0.0)\n    rails (7.0.0)\n      rack\n\nDEPENDENCIES\n  rails\n' >Gemfile.lock
+assert "mise deps upgrade bundler --dry-run --exclude-package 'rac?'" "bundle lock --update rails rake --conservative"

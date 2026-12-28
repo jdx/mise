@@ -1,0 +1,427 @@
+#!/usr/bin/env bash
+# `mise deps upgrade terraform` edits version constraints and lock files, with
+# what the registries answer. A stand-in for them answers on loopback.
+export MISE_EXPERIMENTAL=1
+require_cmd jq
+export REQUESTS="$PWD/requests"
+touch "$REQUESTS"
+
+start_http_server --handler - "$REQUESTS" <<'PY'
+import base64
+import datetime
+import hashlib
+import http.server
+import io
+import json
+import os
+import sys
+import zipfile
+
+LOG = sys.argv[1]
+NOW = datetime.datetime.now(datetime.timezone.utc)
+PLATFORMS = ["linux_amd64", "darwin_arm64", "windows_amd64"]
+# Days since each version was published.
+PROVIDERS = {
+    "hashicorp/azurerm": {"5.0.0": 900, "5.1.0": 400, "5.2.0": 100, "5.3.0": 1, "6.1.0-rc1": 60, "6.1.0": 50, "7.0.0-beta1": 40},
+    "coder/coder": {"2.5.0": 100, "2.6.0": 90},
+}
+MODULES = {"acme/vpc/aws": {"5.0.0": 900, "5.1.0": 100, "6.2.0": 50}}
+
+
+def package(path, version, platform):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        # ZipInfo has a fixed date, so the checksum is the same each time.
+        archive.writestr(zipfile.ZipInfo("terraform-provider"), f"{path} {version} {platform}")
+        archive.writestr(zipfile.ZipInfo("LICENSE"), "text")
+    return data.getvalue()
+
+
+def zip_hash(path, version, platform):
+    return hashlib.sha256(package(path, version, platform)).hexdigest()
+
+
+def unpacked_hash(path, version, platform):
+    files = {"LICENSE": "text", "terraform-provider": f"{path} {version} {platform}"}
+    lines = "".join(f"{hashlib.sha256(files[n].encode()).hexdigest()}  {n}\n" for n in sorted(files))
+    return "h1:" + base64.b64encode(hashlib.sha256(lines.encode()).digest()).decode()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        with open(LOG, "a") as log:
+            log.write(f"{self.headers['Host']} {self.path} {self.headers.get('Authorization')}\n")
+        body = self.answer(self.path.strip("/").split("/"))
+        self.send_response(200 if body is not None else 404)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        if body is not None:
+            self.wfile.write(body if isinstance(body, bytes) else json.dumps(body).encode())
+
+    def answer(self, parts):
+        if parts[0] == "hash":
+            path, version, platform = "/".join(parts[1:3]), parts[3], parts[4]
+            return f"{unpacked_hash(path, version, platform)} zh:{zip_hash(path, version, platform)}".encode()
+        if parts[1] == "files":
+            return package("/".join(parts[2:4]), parts[4], parts[5])
+        if parts[0] == "tofu-docs":
+            versions = PROVIDERS["/".join(parts[2:4])]
+            return {"versions": [{"id": f"v{v}", "published": date(days)} for v, days in versions.items()]}
+        opentofu = parts[0] == "tofu"
+        kind = parts[2]
+        size = 2 if kind == "providers" else 3
+        path, rest = "/".join(parts[3 : 3 + size]), parts[3 + size :]
+        known = (PROVIDERS if kind == "providers" else MODULES).get(path)
+        if known is None:
+            return None
+        if rest == ["versions"]:
+            platforms = [dict(zip(("os", "arch"), p.split("_"))) for p in PLATFORMS]
+            versions = [{"version": v, "platforms": platforms} for v in known]
+            return {"versions": versions} if kind == "providers" else {"modules": [{"versions": versions}]}
+        version = rest[0]
+        if rest[1:2] == ["download"]:
+            platform = "_".join(rest[2:])
+            reply = {
+                "filename": f"provider_{version}_{platform}.zip",
+                # A registry can name any host.
+                "download_url": f"{elsewhere()}/files/{path}/{version}/{platform}",
+                "shasums_url": "/none",
+                "shasums_signature_url": "/none",
+                "shasum": zip_hash(path, version, platform),
+            }
+            if opentofu:
+                hashes = lambda p: {"hashes": [f"zh:{zip_hash(path, version, p)}", unpacked_hash(path, version, p)]}
+                reply["signing_keys"] = {"gpg_public_keys": None}
+                reply["packages"] = {p: hashes(p) for p in PLATFORMS}
+            return reply
+        return None if opentofu else {"published_at": date(known[version])}
+
+
+def elsewhere():
+    return "https://localhost/terraform" if os.path.exists(LOG + ".elsewhere") else ""
+
+
+def date(days):
+    return (NOW - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+PY
+url="http://127.0.0.1:$HTTP_PORT"
+hashes() {
+  curl -fsS "$url/hash/$1/$2/$3"
+}
+h1() {
+  hashes "$@" | cut -d' ' -f1
+}
+zh() {
+  hashes "$@" | cut -d' ' -f2
+}
+
+mkdir -p project/deploy project/modules/net project/deploy/.terraform/modules/x
+cd project || exit
+cat >mise.toml <<TOML
+[settings.url_replacements]
+"https://registry.terraform.io" = "$url/terraform"
+"https://registry.opentofu.org" = "$url/tofu"
+"https://api.opentofu.org/registry/docs" = "$url/tofu-docs"
+TOML
+assert_fail_contains "mise deps upgrade terraform" "terraform found no .terraform.lock.hcl"
+cat >deploy/main.tf <<'HCL'
+terraform {
+  required_version = ">= 1.8.0"
+  required_providers {
+    azurerm = { # the cloud
+      source  = "hashicorp/azurerm"
+      version = "~> 5.0" # keep
+    }
+  }
+}
+
+module "vpc" {
+  source  = "acme/vpc/aws"
+  version = "~> 5.0"
+}
+
+module "net" {
+  source = "../modules/net"
+}
+HCL
+cat >modules/net/versions.tf <<'HCL'
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = ">= 5.0, < 6.0" }
+  }
+}
+HCL
+# Terraform's own copy of a module is not the project's to update.
+sed 's/~> 5.0/~> 1.0/' deploy/main.tf >deploy/.terraform/modules/x/main.tf
+lock() {
+  cat <<HCL
+# This file is maintained automatically by "terraform init".
+# Manual edits may be lost in future updates.
+
+provider "$1/hashicorp/azurerm" {
+  version     = "$2"
+  constraints = "$3"
+  hashes = [
+$(printf '    "%s",\n' "${@:4}")
+  ]
+}
+HCL
+}
+old=(5.1.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.1.0 darwin_arm64)" "$(zh hashicorp/azurerm 5.1.0 darwin_arm64)")
+lock registry.terraform.io "${old[@]}" >deploy/.terraform.lock.hcl
+cp -R deploy modules "$HOME"
+reset() {
+  rm -rf deploy modules
+  cp -R "$HOME/deploy" "$HOME/modules" .
+}
+
+# Within the constraints, only the lock moves. A preview downloads no package.
+: >"$REQUESTS"
+assert "mise deps upgrade terraform --dry-run --json" '[{"path":"deploy/.terraform.lock.hcl","name":"hashicorp/azurerm","from":"5.1.0","to":"5.3.0","breaking":false,"deferred":false}]'
+assert_not_contains "cat $REQUESTS" "download"
+assert "mise deps upgrade terraform --minimum-release-age 7d" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
+# The new hashes are for the platform the lock had, not for this one.
+new=(5.2.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.2.0 darwin_arm64)" "$(zh hashicorp/azurerm 5.2.0 darwin_arm64)")
+lock registry.terraform.io "${new[@]}" >../expected
+assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
+assert_succeed "diff $HOME/deploy/main.tf deploy/main.tf"
+assert_contains "mise deps upgrade terraform --minimum-release-age 7d 2>&1" "keeping 5.2.0: no eligible release found"
+assert "mise deps upgrade terraform --minimum-release-age 7d --age-exclude hashicorp/azurerm --dry-run" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.2.0 -> 5.3.0"
+
+# --bump raises every constraint in the way, and nothing else in the files.
+reset
+assert "mise deps upgrade terraform --bump --dry-run --json | jq -r '.[] | \"\\(.path) \\(.name) \\(.from) -> \\(.to) \\(.breaking)\"'" "deploy/.terraform.lock.hcl hashicorp/azurerm 5.1.0 -> 6.1.0 true
+deploy/main.tf acme/vpc/aws ~> 5.0 -> ~> 6.2 true
+deploy/main.tf hashicorp/azurerm ~> 5.0 -> ~> 6.1 true
+modules/net/versions.tf hashicorp/azurerm >= 5.0, < 6.0 -> >= 5.0, < 7.0 true"
+assert_succeed "mise deps upgrade terraform --bump --package hashicorp/AzureRM"
+new=(6.1.0 ">= 5.0.0, ~> 6.1, < 7.0.0" "$(h1 hashicorp/azurerm 6.1.0 darwin_arm64)" "$(zh hashicorp/azurerm 6.1.0 darwin_arm64)")
+lock registry.terraform.io "${new[@]}" >../expected
+assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
+sed 's/~> 5.0" # keep/~> 6.1" # keep/' "$HOME/deploy/main.tf" >../expected
+assert_succeed "diff ../expected deploy/main.tf"
+assert_contains "cat modules/net/versions.tf" 'version = ">= 5.0, < 7.0" }'
+assert_succeed "mise deps upgrade terraform --bump --exclude-package hashicorp/AzureRM"
+assert_contains "cat deploy/main.tf" 'version = "~> 6.2"'
+assert_contains "cat deploy/.terraform/modules/x/main.tf" '~> 1.0'
+assert_empty "mise deps upgrade terraform --bump"
+
+# A lock file that is already at the version gets the raised constraints too.
+reset
+lock registry.terraform.io 6.1.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "${new[@]:2}" >deploy/.terraform.lock.hcl
+assert_succeed "mise deps upgrade terraform --bump --package hashicorp/azurerm"
+lock registry.terraform.io "${new[@]}" >../expected
+assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
+
+# A lock file that is left out keeps its version, so its constraints stay.
+reset
+assert_empty "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm --exclude-path deploy/.terraform.lock.hcl"
+echo broken >deploy/.terraform.lock.hcl
+assert_empty "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm --exclude-path deploy/.terraform.lock.hcl"
+
+# One lock can have a provider from both registries, each with its constraints.
+cat >deploy/main.tf <<'HCL'
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "5.1.0" }
+    other   = { source = "registry.opentofu.org/hashicorp/azurerm", version = "~> 5.0" }
+  }
+}
+HCL
+{
+  lock registry.opentofu.org 5.1.0 "~> 5.0" "${old[@]:2}"
+  lock registry.terraform.io 5.1.0 "5.1.0" "${old[@]:2}"
+} >deploy/.terraform.lock.hcl
+assert "mise deps upgrade terraform --dry-run" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+assert_succeed "mise deps upgrade terraform"
+versions=$(awk -F'"' '/^provider/ {entry = $2} /^  version/ {print entry, $2}' deploy/.terraform.lock.hcl)
+assert "echo '$versions'" "registry.opentofu.org/hashicorp/azurerm 5.3.0
+registry.terraform.io/hashicorp/azurerm 5.1.0"
+
+# From a prerelease, --bump goes to the release, for the platform the lock had.
+cat >deploy/main.tf <<'HCL'
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "6.1.0-rc1" }
+  }
+}
+HCL
+lock registry.terraform.io 6.1.0-rc1 "6.1.0-rc1" "$(h1 hashicorp/azurerm 6.1.0-rc1 darwin_arm64)" "$(zh hashicorp/azurerm 6.1.0-rc1 darwin_arm64)" >deploy/.terraform.lock.hcl
+assert_succeed "mise deps upgrade terraform --bump --package hashicorp/azurerm"
+lock registry.terraform.io 6.1.0 "6.1.0" "${new[@]:2}" >../expected
+assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
+assert_contains "cat deploy/main.tf" 'version = "6.1.0" }'
+
+# A constraint of a module that is elsewhere is in the lock alone, and holds.
+reset
+sed -i.bak 's/constraints = "/constraints = "< 5.3.0, /' deploy/.terraform.lock.hcl
+rm deploy/.terraform.lock.hcl.bak
+assert "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
+
+# When every module is in the project, it is what a file said earlier.
+sed -i.bak '/^module "vpc"/,/^}/d' deploy/main.tf
+rm deploy/*.bak
+assert "mise deps upgrade terraform" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+assert_contains "cat deploy/.terraform.lock.hcl" 'constraints = ">= 5.0.0, ~> 5.0, < 6.0.0"'
+
+# A lock from OpenTofu has the hashes of its registry, which it serves.
+reset
+rm -r deploy/.terraform
+old=(5.1.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.1.0 linux_amd64)" "$(zh hashicorp/azurerm 5.1.0 linux_amd64)")
+lock registry.opentofu.org "${old[@]}" >deploy/.terraform.lock.hcl
+: >"$REQUESTS"
+assert "mise deps upgrade terraform --minimum-release-age 7d" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
+assert_contains "cat deploy/.terraform.lock.hcl" "$(h1 hashicorp/azurerm 5.2.0 linux_amd64)"
+assert_not_contains "cat deploy/.terraform.lock.hcl" "$(h1 hashicorp/azurerm 5.2.0 darwin_arm64)"
+assert_contains "cat deploy/.terraform.lock.hcl" "$(zh hashicorp/azurerm 5.2.0 darwin_arm64)"
+assert_not_contains "cat $REQUESTS" "/files/"
+assert_not_contains "cat $REQUESTS" "/terraform/v1/providers"
+
+# A hash that is of no package is not replaced by a guess.
+reset
+sed -i.bak 's/"h1:.*"/"h1:AAAA"/' deploy/.terraform.lock.hcl
+rm deploy/.terraform.lock.hcl.bak
+assert_fail_contains "mise deps upgrade terraform" "terraform providers lock"
+assert_contains "cat deploy/.terraform.lock.hcl" "5.1.0"
+assert_fail_contains "mise deps upgrade terraform --package hashicorp/aws" "has a version of hashicorp/aws"
+assert_fail_contains "mise deps upgrade terraform --exclude-path deploy --exclude-path modules" "terraform found no"
+
+# mise's own groups have one, with breaking updates apart, and so can a group
+# of the project's.
+reset
+git init -q
+git add .
+plan="mise upgrade --pr --dry-run --json | jq -r '.[] | .branch + \" \" + (.packages | map(.name) | unique | join(\",\"))'"
+assert_contains "$plan" "mise/upgrade-terraform"
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.cloud]
+terraform = ["hashicorp/*"]
+TOML
+assert "$plan" "mise/upgrade-cloud hashicorp/azurerm"
+
+# What a group sees only in a path it skips is left to a later group.
+sed -i.bak '/groups.cloud/,$d' mise.toml
+rm mise.toml.bak
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.modules]
+terraform = ["acme/*"]
+exclude_paths = ["deploy"]
+bump = true
+[upgrade_prs.groups.rest]
+terraform = ["*"]
+bump = true
+TOML
+assert_contains "$plan" "mise/upgrade-rest acme/vpc/aws,hashicorp/azurerm"
+
+# No request had a credential.
+assert_not_contains "cat $REQUESTS" "Bearer"
+assert_not_contains "cat $REQUESTS" "Basic"
+
+# Nor does a host that a registry names get a login the user has for it.
+reset
+touch "$REQUESTS.elsewhere"
+: >"$REQUESTS"
+mkdir -p "$HOME/.config/mise"
+cat >"$HOME/.config/mise/config.toml" <<TOML
+[settings.url_replacements]
+"https://registry.terraform.io" = "$url/terraform"
+"https://registry.opentofu.org" = "$url/tofu"
+"https://localhost" = "http://localhost:$HTTP_PORT"
+[settings.http.credentials."localhost:$HTTP_PORT"]
+command = "echo secret"
+TOML
+sed -i.bak '/url_replacements/,/^$/d' mise.toml
+echo 'default login someone password secret' >"$HOME/netrc"
+chmod 600 "$HOME/netrc"
+export MISE_NETRC_FILE=$HOME/netrc
+assert_succeed "mise deps upgrade terraform"
+unset MISE_NETRC_FILE
+assert_contains "grep localhost $REQUESTS" "/files/"
+assert_not_contains "grep localhost $REQUESTS" "Bearer"
+assert_not_contains "grep localhost $REQUESTS" "Basic"
+
+# A file that is left out still has constraints, which the lock names.
+reset
+sed -i.bak '/^module "vpc"/,/^}/d' deploy/main.tf
+rm deploy/*.bak
+mv modules/net/versions.tf deploy/versions.tf
+sed -i.bak 's/~> 5.0/>= 5.0/' deploy/main.tf
+rm deploy/*.bak
+assert "mise deps upgrade terraform --dry-run --exclude-path deploy/versions.tf" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+
+# A version that different modules share stays, for whichever is selected.
+reset
+rm deploy/.terraform.lock.hcl # which says that all is Terraform's
+mkdir shared
+printf 'module "m" {\n  source = "a/b/c"\n}\n' >shared/main.tf
+printf 'module "m" {\n  source = "d/e/f"\n}\n' >shared/main.tofu
+printf 'module "m" {\n  version = "1.0"\n}\n' >shared/override.tf
+for package in a/b/c d/e/f; do
+  assert_contains "mise deps upgrade terraform --bump --package $package 2>&1" "shared/override.tf: the version that a/b/c and d/e/f share stays as it is"
+done
+assert_contains "cat shared/override.tf" '"1.0"'
+rm -r shared
+
+# A module's changes stay together, so all of them are breaking when one is.
+reset
+cat >>deploy/main.tf <<'HCL'
+module "pinned" {
+  source  = "acme/vpc/aws"
+  version = "6.1.0"
+}
+HCL
+assert "mise deps upgrade terraform --bump --package acme/vpc/aws --dry-run --json | jq -r '.[] | \"\\(.from) -> \\(.to) \\(.breaking)\"'" "~> 5.0 -> ~> 6.2 true
+6.1.0 -> 6.2.0 true"
+
+# Only OpenTofu loads this directory, whatever the lock file of another says.
+reset
+mkdir only-tofu
+printf 'module "vpc" {\n  source  = "acme/vpc/aws"\n  version = "~> 5.0"\n}\n' >only-tofu/main.tofu
+assert_contains "mise deps upgrade terraform --bump --package acme/vpc/aws --dry-run" "only-tofu/main.tofu: acme/vpc/aws ~> 5.0 -> ~> 6.2"
+rm -r only-tofu
+
+# With --bump too, also when another file has the same constraint.
+reset
+cat >deploy/escaped.tf <<'HCL'
+terraform {
+  required_providers {
+    azurerm = "~> 5.\u0030"
+  }
+}
+HCL
+assert "mise deps upgrade terraform --bump --package hashicorp/azurerm" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+assert_succeed "diff $HOME/deploy/main.tf deploy/main.tf"
+
+# The oldest way to write a constraint counts as well.
+reset
+cat >deploy/escaped.tf <<'HCL'
+provider "azurerm" {
+  version = "~> 5.0"
+}
+HCL
+# Only this one keeps it from 6.0.
+sed -i.bak -e '/^module "vpc"/,/^}/d' -e 's/~> 5.0/>= 5.0/' -e 's/, < 6.0//' deploy/main.tf modules/net/versions.tf
+rm deploy/*.bak modules/net/*.bak
+assert "mise deps upgrade terraform --package hashicorp/azurerm" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
+
+# A lock file that Git ignores stays, and what to do about it is said.
+reset
+echo .terraform.lock.hcl >.gitignore
+assert_contains "mise deps upgrade terraform --bump --package hashicorp/azurerm 2>&1" "deploy/.terraform.lock.hcl still has hashicorp/azurerm 5.1.0, since Git ignores it"
+assert_succeed "diff $HOME/deploy/.terraform.lock.hcl deploy/.terraform.lock.hcl"
+rm .gitignore
+
+# A provider of the project's with this name no longer runs.
+reset
+# schema: invalid
+cat >>mise.toml <<'TOML'
+[deps.terraform.upgrade]
+files = ["deploy/main.tf"]
+run = "touch ran"
+TOML
+assert_contains "mise deps upgrade terraform --dry-run 2>&1" "[deps.terraform.upgrade] is not used"

@@ -1,5 +1,71 @@
 # Changelog
 
+## [2026.12.21](https://github.com/jdx/mise/releases/tag/v2026.12.21) - 2026-12-28
+
+### 🚀 Features
+
+- **(backend)** install nix: tools on Linux arm64 by @jdx in [#17660](https://github.com/jdx/mise/pull/17660)
+- **(config)** read a project's safe includes in safe mode by @jdx in [#17635](https://github.com/jdx/mise/pull/17635)
+- **(config)** let tool aliases set a description, url and os by @jdx in [#17673](https://github.com/jdx/mise/pull/17673)
+- **(deps)** update container images in Compose files by @jdx in [#17676](https://github.com/jdx/mise/pull/17676)
+- **(deps)** update git submodules with mise deps upgrade by @jdx in [#17679](https://github.com/jdx/mise/pull/17679)
+- **(deps)** update nix flake inputs with mise deps upgrade by @jdx in [#17680](https://github.com/jdx/mise/pull/17680)
+- **(doctor)** let a project check be skipped with skip_if by @jdx in [#17642](https://github.com/jdx/mise/pull/17642)
+- **(shim)** add exclude_bins to keep a tool's commands out of the shims by @jdx in [#17670](https://github.com/jdx/mise/pull/17670)
+- **(skills)** download locked and signed skills from mise-versions by @jdx in [#17654](https://github.com/jdx/mise/pull/17654)
+- **(upgrade)** let breaking dependency updates merge automatically by @jdx in [#17655](https://github.com/jdx/mise/pull/17655)
+- **(upgrade)** redo update pull requests that get merge conflicts by @jdx in [#17658](https://github.com/jdx/mise/pull/17658)
+- **(upgrade)** add an optional dependency dashboard issue by @jdx in [#17677](https://github.com/jdx/mise/pull/17677)
+- **(upgrade)** comment release notes on update pull requests by @jdx in [#17675](https://github.com/jdx/mise/pull/17675)
+- **(vfox)** hide the Lua stack trace of error(message, 0) unless --verbose is set by @jdx in [#17668](https://github.com/jdx/mise/pull/17668)
+
+### 🐛 Bug Fixes
+
+- **(config)** notice when a skipped safe-mode include can be read by @jdx in [#17649](https://github.com/jdx/mise/pull/17649)
+- **(config)** keep safe mode from following config links to network shares by @jdx in [#17644](https://github.com/jdx/mise/pull/17644)
+- **(config)** keep safe mode away from network shares behind .git, watch_files and env files by @jdx in [#17646](https://github.com/jdx/mise/pull/17646)
+- **(dotfiles)** accept the global --yes flag and MISE_YES at every prompt by @jdx in [#17659](https://github.com/jdx/mise/pull/17659)
+- **(env)** load _.source scripts whose path contains $ or other shell characters by @jdx in [#17640](https://github.com/jdx/mise/pull/17640)
+- **(lock)** keep tools from include in safe mode by @jdx in [#17628](https://github.com/jdx/mise/pull/17628)
+- **(nix)** update jdix to 1.8.0 to install more packages by @jdx in [#17627](https://github.com/jdx/mise/pull/17627)
+- **(nix)** update jdix to 1.8.1 to make R packages work by @jdx in [#17636](https://github.com/jdx/mise/pull/17636)
+- **(nix)** link the whole package so tools find ../share by @jdx in [#17648](https://github.com/jdx/mise/pull/17648)
+- **(nix)** relocate a local build again that an older version relocated by @jdx in [#17638](https://github.com/jdx/mise/pull/17638)
+- **(nix)** name the package with the requested major version by @jdx in [#17667](https://github.com/jdx/mise/pull/17667)
+- **(nix)** use a finished build when the binary cache can't be reached by @jdx in [#17666](https://github.com/jdx/mise/pull/17666)
+- **(shim)** run PowerShell scripts through PowerShell on Windows by @jdx in [#17669](https://github.com/jdx/mise/pull/17669)
+- **(skills)** recognize a replaced Claude link on Windows by its file ID by @jdx in [#17626](https://github.com/jdx/mise/pull/17626)
+- **(task)** keep safe mode from contacting network shares on Windows by @jdx in [#17643](https://github.com/jdx/mise/pull/17643)
+- **(task)** keep safe mode away from network shares behind workspace files and git config by @jdx in [#17650](https://github.com/jdx/mise/pull/17650)
+- **(upgrade)** find tools configured under another name of the same backend by @jdx in [#17641](https://github.com/jdx/mise/pull/17641)
+- **(use)** save the tools that installed when another one fails by @jdx in [#17645](https://github.com/jdx/mise/pull/17645)
+- write debug records to MISE_LOG_FILE when the terminal is quieter by @jdx in [#17678](https://github.com/jdx/mise/pull/17678)
+
+### 🚜 Refactor
+
+- **(deps)** register planned update providers in one place by @jdx in [#17671](https://github.com/jdx/mise/pull/17671)
+
+### ⚡ Performance
+
+- **(nix)** look up the versions of a tool once per command by @jdx in [#17647](https://github.com/jdx/mise/pull/17647)
+
+### 🧪 Testing
+
+- **(task)** accept cleanup of a task killed before it logged its start by @jdx in [#17684](https://github.com/jdx/mise/pull/17684)
+
+### 📦️ Dependency Updates
+
+- upgrade aube tools and dependencies by @jdx-aube-lock[bot] in [#17652](https://github.com/jdx/mise/pull/17652)
+- tidy Go modules after upgrading them by @jdx in [#17665](https://github.com/jdx/mise/pull/17665)
+
+### 📦 Registry
+
+- add shell completions for hexyl by @jdx in [#17639](https://github.com/jdx/mise/pull/17639)
+
+### Ci
+
+- **(docs)** record the showreel again and tolerate a failed skill download by @jdx in [#17651](https://github.com/jdx/mise/pull/17651)
+
 ## [2026.12.20](https://github.com/jdx/mise/releases/tag/v2026.12.20) - 2026-12-27
 
 ### 🚀 Features

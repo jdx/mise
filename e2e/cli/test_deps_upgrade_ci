@@ -103,7 +103,7 @@ cat >>mise.toml <<'TOML'
 tools = ["*"]
 exclude_packages = ["owner/test"]
 TOML
-assert_fail_contains "mise upgrade --pr --dry-run" "exclude_packages applies only to github-actions, docker"
+assert_fail_contains "mise upgrade --pr --dry-run" "exclude_packages applies to packages, and this group takes none"
 cat >>mise.toml <<'TOML'
 
 [upgrade_prs.groups.paths]
@@ -177,7 +177,7 @@ cat >Dockerfile <<'DOCKER'
 FROM ${BASE} AS build
 FROM build
 FROM scratch
-FROM ignored.example.invalid/alpine:latest
+FROM localhost/alpine:latest
 DOCKER
 assert "mise deps upgrade docker --dry-run --json --exclude-path ./ignored" "[]"
 assert "mise deps upgrade docker --dry-run --json --exclude-package alpine" "[]"

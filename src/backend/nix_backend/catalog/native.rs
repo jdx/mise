@@ -44,9 +44,51 @@ pub(super) fn fallback_error(error: eyre::Report) -> eyre::Report {
     error.wrap_err("no hosted Nix index entry available and pinned nixpkgs selection failed")
 }
 
+/// The nixpkgs package for a program or another common name, where nixpkgs has no package
+/// of that name. Each one has the program. Leave out a name that several packages could
+/// stand for.
+fn package_for(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "aws" => "awscli2",
+        "awk" => "gawk",
+        "az" => "azure-cli",
+        "btm" => "bottom",
+        "difft" => "difftastic",
+        "dot" => "graphviz",
+        "dotnet" => "dotnet-sdk",
+        "erl" => "erlang",
+        "gcloud" => "google-cloud-sdk",
+        "golang" => "go",
+        "gpg" => "gnupg",
+        "grep" => "gnugrep",
+        "http" => "httpie",
+        "hx" => "helix",
+        "iex" => "elixir",
+        "java" => "jdk",
+        "magick" => "imagemagick",
+        "make" => "gnumake",
+        "mvn" => "maven",
+        "node" | "npm" | "npx" => "nodejs",
+        "nu" => "nushell",
+        "nvim" => "neovim",
+        "pip" => "python3Packages.pip",
+        "postgres" | "psql" => "postgresql",
+        "protoc" => "protobuf",
+        "redis-server" => "redis",
+        "rg" => "ripgrep",
+        "sed" => "gnused",
+        "sqlite3" => "sqlite",
+        "ssh" => "openssh",
+        "tar" => "gnutar",
+        "tsc" => "typescript",
+        _ => return None,
+    })
+}
+
 /// Say what is wrong with the tool the user named, where the evaluator only
-/// says what stopped it.
-fn explain(attr: &str, error: SelectError) -> eyre::Report {
+/// says what stopped it. `exists` tells whether nixpkgs provides a package, and is only
+/// asked about one to suggest.
+fn explain(attr: &str, error: SelectError, exists: impl FnOnce(&str) -> bool) -> eyre::Report {
     let reason = error.to_string();
     // The evaluator adds positions inside nixpkgs on later lines.
     let first = reason.lines().next().unwrap_or_default();
@@ -56,7 +98,12 @@ fn explain(attr: &str, error: SelectError) -> eyre::Report {
             "nix:{attr} is not a nixpkgs attribute path, such as nix:jq or nix:python3Packages.pip"
         )
     } else if attr.split('.').any(missing) {
-        format!("nixpkgs has no package {attr}. Find its name at https://search.nixos.org/packages")
+        match package_for(attr).filter(|package| exists(package)) {
+            Some(package) => format!("nixpkgs has no package {attr}. Use nix:{package} instead"),
+            None => format!(
+                "nixpkgs has no package {attr}. Find its name at https://search.nixos.org/packages"
+            ),
+        }
     } else if let Some((_, refusal)) = reason.split_once("Refusing to evaluate package ") {
         // What follows is advice on Nix settings, which mise does not read.
         let refusal: Vec<_> = refusal
@@ -201,7 +248,8 @@ impl Tools {
         };
         self.share(&key, || {
             let _permit = admit();
-            select_tool(source, system, attr).map_err(|error| explain(attr, error))
+            let select = |attr: &str| select_tool(source, system, attr);
+            select(attr).map_err(|error| explain(attr, error, |other| select(other).is_ok()))
         })
     }
 
@@ -774,18 +822,28 @@ mod tests {
           broken = throw "Refusing to evaluate package 'y-1' because it has problems:\n  - broken: This package is broken.\n\n  See also https://example.invalid";
           other = throw "some other failure";
           nested = { };
+          ripgrep = derivation {
+            inherit system; name = "ripgrep"; builder = "/unused";
+          } // { version = "16.0.0"; meta.mainProgram = "rg"; };
         }"#;
         let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])
             .unwrap();
         let hash = jdix_store::source::nar_hash(&nar);
         let source = LargeSource::verify(&nar, &hash).unwrap();
         let error = |attr| {
-            explain(
-                attr,
-                select_tool(&source, "x86_64-linux", attr).unwrap_err(),
-            )
+            let select = |attr: &str| select_tool(&source, "x86_64-linux", attr);
+            explain(attr, select(attr).unwrap_err(), |other| {
+                select(other).is_ok()
+            })
         };
-        for attr in ["ripgerp", "nested.ripgerp"] {
+        let program = error("rg");
+        assert!(program.is::<Refused>());
+        assert_eq!(
+            program.to_string(),
+            "nixpkgs has no package rg. Use nix:ripgrep instead"
+        );
+        // This nixpkgs has no nodejs to suggest.
+        for attr in ["ripgerp", "nested.ripgerp", "nested.rg", "node"] {
             assert_eq!(
                 error(attr).to_string(),
                 format!(
