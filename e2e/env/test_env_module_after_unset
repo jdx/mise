@@ -4,16 +4,16 @@
 # the same value as a module before the unset.
 
 for name in first second; do
-	PLUGIN_DIR="$MISE_DATA_DIR/plugins/test-unset-$name"
-	mkdir -p "$PLUGIN_DIR/hooks"
-	cat >"$PLUGIN_DIR/metadata.lua" <<EOF
+  PLUGIN_DIR="$MISE_DATA_DIR/plugins/test-unset-$name"
+  mkdir -p "$PLUGIN_DIR/hooks"
+  cat >"$PLUGIN_DIR/metadata.lua" <<EOF
 PLUGIN = {}
 PLUGIN.name = "test-unset-$name"
 PLUGIN.version = "1.0.0"
 PLUGIN.description = "Test an env module around an unset"
 PLUGIN.minRuntimeVersion = "0.3.0"
 EOF
-	cat >"$PLUGIN_DIR/hooks/mise_env.lua" <<'EOF'
+  cat >"$PLUGIN_DIR/hooks/mise_env.lua" <<'EOF'
 function PLUGIN:MiseEnv(ctx)
     return {
         env = {{key = "TEST_UNSET_TOKEN", value = "from_module"}},
