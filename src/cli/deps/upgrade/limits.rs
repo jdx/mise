@@ -655,6 +655,14 @@ mod tests {
         assert!(err.to_string().contains("aws-config is excluded"), "{err}");
         let err = check(&before, &[("rand", "0.9.1")]).unwrap_err();
         assert!(err.to_string().contains("0.9.1 is not an allowed"), "{err}");
+        // Poetry can write a name as its package does.
+        let lock = |version: &str| {
+            format!("[[package]]\nname = \"Flask_Login\"\nversion = \"{version}\"\n")
+        };
+        let limits = self::limits("poetry", &["flask-*"], &[]).unwrap();
+        let path = Path::new("poetry.lock");
+        assert!(limits.check(path, &lock("0.6"), &lock("0.6")).is_ok());
+        assert!(limits.check(path, &lock("0.6"), &lock("0.7")).is_err());
     }
 
     #[test]

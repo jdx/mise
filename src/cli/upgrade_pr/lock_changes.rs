@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use super::deps_upgrade::group::go_unquote;
 use super::links::{self, Source};
+use crate::backend::pipx::normalize_package_name as normalize;
 
 /// Rows beyond this are only counted.
 const MAX_ROWS: usize = 100;
@@ -231,6 +232,11 @@ fn packages(file: &str, contents: &str) -> Result<Packages> {
     };
     let mut packages = Packages::new();
     for (name, version, source) in locked {
+        // Poetry can write a name as its package does.
+        let name = match file {
+            "poetry.lock" => normalize(&name),
+            _ => name,
+        };
         packages.entry(name).or_default().insert(version, source);
     }
     Ok(packages)
