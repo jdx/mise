@@ -370,15 +370,19 @@ impl Project {
         self.locked.keys().cloned().collect()
     }
 
-    /// What `extra.symfony.require` holds the packages of Symfony to. Symfony's
-    /// Composer plugin does that, and mise runs no plugins.
-    fn symfony(&self) -> Vec<String> {
+    /// What `extra.symfony.require` says, for a project whose packages Symfony's
+    /// Composer plugin holds to it. mise runs no plugins.
+    fn symfony(&self) -> Option<(String, Single)> {
         let doc: Value = serde_json::from_str(&self.manifest).unwrap_or_default();
-        let limit = doc["extra"]["symfony"]["require"].as_str();
-        let Some(limit) = limit.filter(|_| self.locked.contains_key("symfony/flex")) else {
-            return vec![];
-        };
-        let Some(single) = Single::parse(limit) else {
+        let limit = doc["extra"]["symfony"]["require"].as_str()?;
+        let single = Single::parse(limit)?;
+        let has_plugin = self.locked.contains_key("symfony/flex");
+        has_plugin.then(|| (limit.to_string(), single))
+    }
+
+    /// The constraints that keep the packages of Symfony to that version.
+    fn with_symfony(&self) -> Vec<String> {
+        let Some((limit, single)) = self.symfony() else {
             return vec![];
         };
         // Symfony has packages with version numbers of their own, which it
@@ -388,6 +392,26 @@ impl Project {
                 && version(&locked.version).is_some_and(|version| single.allows(&version))
         });
         held.map(|(name, _)| format!("{name}:{limit}")).collect()
+    }
+
+    /// The constraints for packages of Symfony that `resolved` adds in a version
+    /// above that one. The numbers of those with their own are far below.
+    fn with_new_symfony(&self, resolved: &BTreeMap<String, Locked>) -> Vec<String> {
+        let Some((limit, single)) = self.symfony() else {
+            return vec![];
+        };
+        let numbers = limit.split(|c: char| !c.is_ascii_digit());
+        let major = numbers.filter_map(|n| n.parse::<u64>().ok()).next();
+        let Some(major) = major.filter(|major| *major >= 5) else {
+            return vec![];
+        };
+        let added = resolved.iter().filter(|(name, locked)| {
+            name.starts_with("symfony/")
+                && !self.locked.contains_key(*name)
+                && version(&locked.version)
+                    .is_some_and(|v| v.numbers[0] >= major && !single.allows(&v))
+        });
+        added.map(|(name, _)| format!("{name}:{limit}")).collect()
     }
 }
 
@@ -585,9 +609,30 @@ impl Update<'_> {
         held: &BTreeSet<String>,
         others: bool,
     ) -> Result<Resolved> {
+        let mut with = vec![];
+        loop {
+            let resolved = self.attempt_with(raises, names, held, others, &with)?;
+            let mut more = self.project.with_new_symfony(&resolved.locked);
+            more.retain(|constraint| !with.contains(constraint));
+            if more.is_empty() {
+                return Ok(resolved);
+            }
+            with.extend(more);
+        }
+    }
+
+    fn attempt_with(
+        &self,
+        raises: &[Raise],
+        names: &BTreeSet<String>,
+        held: &BTreeSet<String>,
+        others: bool,
+        with: &[String],
+    ) -> Result<Resolved> {
         let dir = super::private_tempdir()?;
         let (manifest, lock) = (dir.path().join(MANIFEST), dir.path().join(LOCK));
-        std::fs::write(&manifest, with_raises(&self.project.manifest, raises)?)?;
+        let raised = with_raises(&self.project.manifest, raises)?;
+        std::fs::write(&manifest, without_own_bump(&raised)?)?;
         std::fs::write(&lock, &self.project.lock)?;
         // Composer looks for the project's logins next to composer.json.
         let auth = self.root.join("auth.json");
@@ -596,7 +641,8 @@ impl Update<'_> {
         }
         let mut cmd = self.command(&manifest)?;
         cmd.args(["update", "--no-install", "--no-progress", "--no-audit"]);
-        let mut with = self.project.symfony();
+        let mut with = with.to_vec();
+        with.extend(self.project.with_symfony());
         if others {
             cmd.args(["--with-all-dependencies", "--minimal-changes"]);
             let kept = self.project.locked.iter();
@@ -611,8 +657,7 @@ impl Update<'_> {
         let lock = std::fs::read_to_string(lock)?;
         Ok(Resolved {
             locked: locked(&lock)?,
-            // Composer's own bump-after-update setting changes it.
-            manifest: std::fs::read_to_string(manifest)?,
+            manifest: raised,
             lock,
         })
     }
@@ -634,8 +679,10 @@ impl Update<'_> {
                 debug!("trying with the packages those need: {err:#}");
                 let resolved = self.attempt(raises, &names, held, true)?;
                 // A branch cannot be asked for by its commit.
-                let mut moved = self.moved(&resolved);
-                if let Some((name, ..)) = moved.find(|(name, ..)| held.contains(*name)) {
+                let late = self
+                    .moved(&resolved)
+                    .find(|(name, ..)| held.contains(*name));
+                if let Some((name, ..)) = late {
                     bail!(Conflict(format!("it needs another version of {name}")));
                 }
                 // Those with a breaking update of their own get it on their own.
@@ -706,8 +753,24 @@ impl Update<'_> {
                 late.insert(name.clone());
                 continue;
             }
-            // A package the update adds goes with what brings it.
-            let users = self.moved(resolved).filter(|(.., new)| new.requires(name));
+            // A package the update adds goes with what brings it, which can be
+            // others that it adds.
+            let mut bringing = BTreeSet::from([name]);
+            loop {
+                let known = bringing.len();
+                let users = resolved.locked.iter().filter(|(user, locked)| {
+                    let is_added = !self.project.locked.contains_key(*user);
+                    is_added && bringing.iter().any(|name| locked.requires(name))
+                });
+                let users = users.map(|(user, _)| user).collect_vec();
+                bringing.extend(users);
+                if bringing.len() == known {
+                    break;
+                }
+            }
+            let users = self
+                .moved(resolved)
+                .filter(|(.., new)| bringing.iter().any(|name| new.requires(name)));
             let users = users.map(|(user, ..)| user.clone()).collect_vec();
             ensure!(
                 !users.is_empty(),
@@ -776,9 +839,29 @@ impl Update<'_> {
         Ok((raises, waiting))
     }
 
-    /// The ones of `raises` that other packages leave room for, each added to
-    /// the ones before it.
+    /// The ones of `raises` that other packages leave room for. Often a single one
+    /// is in the way of the rest, which can need each other. Otherwise, each is
+    /// added to the ones before it.
     fn fitting(&self, raises: Vec<Raise>, held: &BTreeSet<String>) -> Result<Vec<Raise>> {
+        let keeping = |raise: &Raise, err: eyre::Report| {
+            let Required { name, text, .. } = &raise.from;
+            warn!("keeping {name} {text}: other packages do not allow a newer one");
+            debug!("{err:#}");
+        };
+        if raises.len() > 2 {
+            for at in 0..raises.len() {
+                let mut rest = raises.clone();
+                let one = rest.remove(at);
+                match self.resolve(&rest, held) {
+                    Ok(_) => {
+                        keeping(&one, eyre::eyre!("the others fit without it"));
+                        return Ok(rest);
+                    }
+                    Err(err) if !is_conflict(&err) => return Err(err),
+                    Err(_) => {}
+                }
+            }
+        }
         let mut fitting: Vec<Raise> = vec![];
         for raise in raises {
             let mut next = fitting.clone();
@@ -786,11 +869,7 @@ impl Update<'_> {
             match self.resolve(&next, held) {
                 Ok(_) => fitting = next,
                 Err(err) if !is_conflict(&err) => return Err(err),
-                Err(err) => {
-                    let Required { name, text, .. } = &next.last().expect("just added").from;
-                    warn!("keeping {name} {text}: other packages do not allow a newer one");
-                    debug!("{err:#}");
-                }
+                Err(err) => keeping(next.last().expect("just added"), err),
             }
         }
         Ok(fitting)
@@ -899,6 +978,42 @@ impl Update<'_> {
         }
         Ok(plan)
     }
+}
+
+/// `manifest` with Composer's `bump-after-update` off: what is raised is up to
+/// `--bump`. The setting is not part of the hash that the lock has.
+fn without_own_bump(manifest: &str) -> Result<String> {
+    const OFF: &str = r#""bump-after-update":false"#;
+    let doc: BTreeMap<String, &RawValue> = serde_json::from_str(manifest)?;
+    let at = |raw: &RawValue| raw.get().as_ptr() as usize - manifest.as_ptr() as usize;
+    let mut text = manifest.to_string();
+    let config = doc.get("config");
+    let entries =
+        config.map(|config| serde_json::from_str::<BTreeMap<String, &RawValue>>(config.get()));
+    match (config, entries) {
+        (Some(config), Some(Ok(entries))) => match entries.get("bump-after-update") {
+            Some(own) => text.replace_range(at(own)..at(own) + own.get().len(), "false"),
+            None => {
+                let comma = if entries.is_empty() { "" } else { "," };
+                text.insert_str(at(config) + 1, &format!("{OFF}{comma}"));
+            }
+        },
+        // PHP writes an empty table as [].
+        (Some(config), _) => {
+            text.replace_range(
+                at(config)..at(config) + config.get().len(),
+                &format!("{{{OFF}}}"),
+            );
+        }
+        (None, _) => {
+            let start = manifest
+                .find('{')
+                .ok_or_eyre("composer.json is not a table")?;
+            let comma = if doc.is_empty() { "" } else { "," };
+            text.insert_str(start + 1, &format!(r#""config":{{{OFF}}}{comma}"#));
+        }
+    }
+    Ok(text)
 }
 
 /// The major and minor version in what `composer --version` prints.
@@ -1099,7 +1214,38 @@ mod tests {
                 package("acme/log", "7.3.0"),
             ]),
         };
-        assert_eq!(project.symfony(), ["symfony/console:7.3.*"]);
+        assert_eq!(project.with_symfony(), ["symfony/console:7.3.*"]);
+        let resolved = BTreeMap::from([
+            package("symfony/console", "v7.3.2"),
+            package("symfony/string", "v7.4.0"),
+            package("symfony/service-contracts", "v3.6.0"),
+            package("symfony/process", "v7.3.2"),
+        ]);
+        assert_eq!(
+            project.with_new_symfony(&resolved),
+            ["symfony/string:7.3.*"]
+        );
+    }
+
+    #[test]
+    fn composer_does_not_raise_requirements_itself() {
+        const OFF: &str = r#""bump-after-update":false"#;
+        for (text, expected) in [
+            ("{}", format!(r#"{{"config":{{{OFF}}}}}"#)),
+            (r#"{"a": 1}"#, format!(r#"{{"config":{{{OFF}}},"a": 1}}"#)),
+            (r#"{"config": []}"#, format!(r#"{{"config": {{{OFF}}}}}"#)),
+            (r#"{"config": {}}"#, format!(r#"{{"config": {{{OFF}}}}}"#)),
+            (
+                r#"{"config": {"b": 1}}"#,
+                format!(r#"{{"config": {{{OFF},"b": 1}}}}"#),
+            ),
+            (
+                r#"{"config": {"bump-after-update": "dev", "b": 1}}"#,
+                r#"{"config": {"bump-after-update": false, "b": 1}}"#.to_string(),
+            ),
+        ] {
+            assert_eq!(without_own_bump(text).unwrap(), expected, "{text}");
+        }
     }
 
     #[test]

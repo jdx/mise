@@ -526,14 +526,11 @@ and a failed update changes nothing. Composer asks the repositories and uses
 the logins that it would without mise, including `auth.json` in the project. In
 a pull request run, it does not see GitHub token variables.
 
-- `--bump` raises requirements with one version in them and keeps their form:
-  `^1.2` becomes `^2.3`, `~1.2.0` becomes `~2.3.4`, and `1.2.*` becomes `2.3.*`.
-  Others, such as `^1.0 || ^2.0`, stay as they are. If other packages do not
+- `--bump` raises exact versions and requirements with `^`, `~` or `*`, and keeps
+  their form: `^1.2` becomes `^2.3`, `~1.2.0` becomes `~2.3.4`, and `1.2.*`
+  becomes `2.3.*`. Others, such as `>=1.2` and `^1.0 || ^2.0`, stay as they are.
+  Composer's own `bump-after-update` setting has no effect here. If other packages do not
   allow a new version, mise warns and keeps that requirement.
-- With Composer's own
-  [`bump-after-update`](https://getcomposer.org/doc/06-config.md#bump-after-update)
-  setting, `composer.json` changes without `--bump` too, as it does when you run
-  Composer.
 - `--package` and `--exclude-package` take names, and the latter also globs such
   as `symfony/*`. A package you name can only take others along with `--bump`,
   when its new version needs them.
@@ -553,7 +550,7 @@ stops the update, unless `composer.json` sets `"require-published-time": false`
 for it.
 
 A new major version of a package `composer.json` requires, or a new minor
-version before 1.0, counts as breaking.
+version before 1.0, counts as breaking. So does any new version of one below 0.1.
 
 ### Raise version requirements
 

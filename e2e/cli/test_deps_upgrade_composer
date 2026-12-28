@@ -20,6 +20,9 @@ INDEX = {
     "acme/log": {"1.0.0": (900, {}), "1.2.0": (90, {}), "1.3.0": (1, {}), "2.0.0": (60, {"acme/util": "^2.0"}), "2.1.0": (2, {"acme/util": "^2.0"})},
     "acme/util": {"1.0.0": (900, {}), "1.1.0": (80, {}), "2.0.0": (70, {})},
     "acme/dates": {"1.0.0": (900, {}), "1.1.0": (None, {})},
+    "acme/tree": {"1.0.0": (900, {}), "1.1.0": (90, {"acme/new": "^1.0"})},
+    "acme/new": {"1.0.0": (90, {"acme/undated": "^1.0"})},
+    "acme/undated": {"1.0.0": (None, {})},
     "acme/test": {"0.1.0": (900, {}), "0.1.1": (50, {}), "0.2.0": (40, {})},
 }
 args = [a for a in sys.argv[1:] if not re.match(r"--no-(interaction|ansi|plugins|scripts)$", a)]
@@ -84,6 +87,7 @@ assert args[0] == "update" and "--no-install" in args, args
 if os.environ.get("FAKE_OFFLINE") and "^2" in open(path).read():
     print("curl error 6: Could not resolve host", file=sys.stderr)
     sys.exit(100)
+assert manifest["config"]["bump-after-update"] is False
 names = args[args.index("--") + 1 :]
 pins = dict(a[len("--with=") :].split(":") for a in args if a.startswith("--with="))
 others = "--with-all-dependencies" in args
@@ -119,6 +123,7 @@ if "acme/util" in locked:
     choose("acme/util", [], "acme/util" in names)
 for key in ["packages", "packages-dev"]:
     lock[key] = [package(p["name"], chosen[p["name"]]) for p in lock[key]]
+lock["packages"] += [package(name, version) for name, version in chosen.items() if name not in locked]
 lock["content-hash"] = str(hash(json.dumps(required)))
 json.dump(lock, open(lock_path, "w"), indent=4)
 PY
@@ -225,6 +230,15 @@ jq --arg now "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" '(.packages[] | select(.name 
 mv lock.new composer.lock
 assert_contains "$upgrade --bump --minimum-release-age 7d --dry-run 2>&1" "keeping acme/log ^1.0: other packages do not allow a newer one"
 assert "$upgrade --bump --minimum-release-age 7d --dry-run --json 2>/dev/null | jq -r '.[] | select(.name == \"acme/util\").deferred'" "true"
+
+# A package without a date that comes with another new one holds back what brings
+# them, and nothing else.
+reset
+sed -i.bak 's|acme/log|acme/tree|g' composer.json composer.lock
+assert "$upgrade --package acme/tree --dry-run --json | jq -r '.[].to'" "1.1.0"
+assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -c '.[] | [.name, .to, .deferred]'" '["acme/test","0.1.1",false]
+["acme/util","2.0.0",false]
+["acme/tree","1.0.0",true]'
 
 # A failed update changes nothing and shows what Composer said.
 reset
