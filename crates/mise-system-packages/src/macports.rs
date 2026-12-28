@@ -107,8 +107,9 @@ fn run(port: &str, args: Vec<String>, opts: &InstallOpts) -> Result<()> {
 /// own so one bad port does not hold back the rest. Ports the first run already
 /// upgraded are no-ops in the second.
 ///
-/// `port -p` also carries on after a failure, but up to MacPorts 2.11 its exit
-/// status is that of the last port only, so an earlier failure would be missed.
+/// `port -p` also carries on after a failure, but it can exit with 0 even so: up
+/// to MacPorts 2.11 whenever the last port succeeds, and in 2.12 when a port
+/// fails before the upgrades start, such as one whose Portfile does not open.
 fn upgrade_each_on_failure(
     pkgs: &[PackageRequest],
     mut run: impl FnMut(&[PackageRequest]) -> Result<()>,
