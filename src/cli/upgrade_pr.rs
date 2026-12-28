@@ -162,6 +162,9 @@ pub(super) struct PrOptions {
     pub branch: Option<String>,
     pub base: Option<String>,
     pub verify: Option<String>,
+    /// `verify` names a task, never the path of a script: a shared
+    /// `[upgrade_prs]` file wrote it, not this project.
+    pub verify_task_only: bool,
     pub title: Option<String>,
     /// The `[upgrade_prs]` template the title goes through, as the summary.
     pub subject: Option<super::upgrade_groups::Subject>,
@@ -1584,6 +1587,9 @@ where
         verify
             .args(["run", "--force", "--task-cache", "off", task])
             .envs(crate::env::mise_env_for_child());
+        if opts.verify_task_only {
+            verify.env(crate::env::MISE_TASK_NAMES_ONLY_ENV, "1");
+        }
         // A dependency update's task, and one an [upgrade_prs] group names,
         // which the project picked rather than the operator, get no token.
         if !opts.upgrades.is_empty() || opts.group.is_some() {

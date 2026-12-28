@@ -164,7 +164,8 @@ and the commit it was read at.
 
 The file holds one `[upgrade_prs]` table. Any other key, such as `[tools]`,
 `[env]`, `[hooks]` or `[tasks]`, is an error, and so is an `extends` of its own.
-`verify` can only name a task, which the repository has to define itself. The
+`verify` can only name a task, which the repository has to define itself; the
+path of a script, such as `./scripts/check.sh`, does not run. The
 `commit_message` template cannot run commands or read the environment.
 
 It does decide what merges without review and how long releases wait. Whoever can
@@ -184,6 +185,16 @@ then reaches all of them. Pin a full commit SHA when someone else maintains the
 file. [Paranoid mode](/paranoid.html#remote-includes) (the `config` category)
 accepts only a commit SHA. [Safe mode](/security.html#safe-mode) accepts only a
 `git::https://github.com/…` URL with one.
+
+Two changes to a shared file need a step in each repository that extends it, as
+the same change to a repository's own `[upgrade_prs]` does:
+
+- **A new `branch_prefix`**: generate the workflow again. It holds the prefix it
+  was generated with, and ignores the rebase checkbox of pull requests on other
+  branches.
+- **A group that is removed, renamed or turned off**: close its open pull
+  requests. mise no longer updates or closes them, and one with auto-merge on
+  still merges when its checks pass.
 
 mise reads the file only for `mise upgrade --pr` and
 `mise generate github-action --upgrade-pr`, and only in a

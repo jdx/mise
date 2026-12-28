@@ -239,6 +239,15 @@ jobs:
             let deps = if self.deps { " --deps" } else { "" };
             inputs.push(("args", quote(&format!("--bump{deps} --pr-verify {task}"))));
         }
+        // GitHub would evaluate an expression here, which a shared
+        // `[upgrade_prs]` file could bring in.
+        if let Some(prefix) = prefix
+            && (prefix.contains("${{") || !upgrade_groups::valid_branch(&format!("{prefix}group")))
+        {
+            bail!(
+                "upgrade_prs.branch_prefix {prefix:?} does not start a branch name mise can put in a workflow"
+            );
+        }
         if let Some(prefix) = prefix.filter(|prefix| !prefix.starts_with(DEFAULT_BRANCH)) {
             inputs.push(("branch_prefix", quote(prefix)));
         }

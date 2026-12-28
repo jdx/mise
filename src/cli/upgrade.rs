@@ -819,6 +819,7 @@ impl Upgrade {
                 branch: self.pr_branch.take(),
                 base: self.pr_base.take(),
                 verify: self.pr_verify.take(),
+                verify_task_only: false,
                 title: self.pr_title.take(),
                 subject: None,
                 scope: Some(self.scope()),

@@ -71,6 +71,14 @@ pub(super) struct Declared {
     /// The file `extends` named, whose groups are in `config` too.
     #[serde(default)]
     shared: Option<SharedSource>,
+    /// The groups whose `verify` the shared file wrote, which may only name a
+    /// task: a script's path would run something this project never offered.
+    #[serde(default)]
+    shared_verify: BTreeSet<String>,
+    /// By group, the providers the shared file names that only the config of
+    /// the group's own directory can declare, so the run there looks for them.
+    #[serde(default)]
+    shared_providers: BTreeMap<String, Vec<String>>,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
@@ -92,6 +100,8 @@ impl Declared {
             default_age: false,
             declares_groups: false,
             shared: None,
+            shared_verify: Default::default(),
+            shared_providers: Default::default(),
             inherited: false,
         })
     }
@@ -141,6 +151,9 @@ impl Declared {
             if !shared.has_group(name) || group.enabled == Some(false) {
                 continue;
             }
+            if group.verify.is_some() && !own.writes(name, "verify") {
+                self.shared_verify.insert(name.clone());
+            }
             let dir = canonical(&root.join(group.dir.as_deref().unwrap_or(".")));
             if !dir.is_dir() {
                 // A directory the project names itself is a mistake its group
@@ -157,9 +170,13 @@ impl Declared {
             }
             let mut lacks = vec![];
             for provider in group.providers.keys() {
+                if own.writes(name, provider) {
+                    continue;
+                }
                 // Only a run there reads the providers another directory declares.
-                let known = dir == root || deps_upgrade::group::is_built_in(provider);
-                if own.writes(name, provider) || !known {
+                if dir != root && !deps_upgrade::group::is_built_in(provider) {
+                    let there = self.shared_providers.entry(name.clone()).or_default();
+                    there.push(provider.clone());
                     continue;
                 }
                 if !found.contains_key(&dir) {
@@ -202,6 +219,47 @@ impl Declared {
         }
         self.config.groups.retain(|name, _| !absent.contains(name));
         Ok(())
+    }
+
+    /// In a run started for a group's `dir`, drops the shared providers that
+    /// the config here does not declare. Returns the groups left with nothing.
+    async fn leave_out_here(&mut self) -> Result<BTreeSet<String>> {
+        let mut absent = BTreeSet::new();
+        if !self.inherited || self.shared_providers.is_empty() {
+            return Ok(absent);
+        }
+        let root = canonical(&self.root);
+        let cwd = canonical(&std::env::current_dir()?);
+        let mut found: Option<BTreeSet<String>> = None;
+        for (name, providers) in &self.shared_providers {
+            let Some(group) = self.config.groups.get_mut(name) else {
+                continue;
+            };
+            if canonical(&root.join(group.dir.as_deref().unwrap_or("."))) != cwd {
+                continue;
+            }
+            if found.is_none() {
+                let here = deps_upgrade::group::found(&cwd).await?;
+                found = Some(here.into_iter().map(|found| found.provider).collect());
+            }
+            let lacks = providers
+                .iter()
+                .filter(|provider| !found.as_ref().is_some_and(|here| here.contains(*provider)))
+                .collect_vec();
+            for provider in &lacks {
+                group.providers.shift_remove(*provider);
+            }
+            if !lacks.is_empty() && group.tools.is_empty() && group.providers.is_empty() {
+                info!(
+                    "leaving out the shared group {name}: {} has no files for {}",
+                    display_path(&cwd),
+                    lacks.iter().join(", ")
+                );
+                absent.insert(name.clone());
+            }
+        }
+        self.config.groups.retain(|name, _| !absent.contains(name));
+        Ok(absent)
     }
 
     /// Without groups in the table, or without the table, gives the project
@@ -314,6 +372,8 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             default_age: false,
             declares_groups: !table.groups.is_empty(),
             shared: None,
+            shared_verify: Default::default(),
+            shared_providers: Default::default(),
             config: table,
             inherited: false,
         })
@@ -774,7 +834,7 @@ fn split_branch(branch: &str, provider: &str, package: &str) -> String {
 
 /// Whether git takes `name` as a branch name, by the rules of
 /// `git check-ref-format --branch`.
-fn valid_branch(name: &str) -> bool {
+pub(super) fn valid_branch(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
         && !name.ends_with('.')
@@ -909,6 +969,8 @@ struct Context<'a> {
     /// name a tag on a tag: pinning them is for the project to choose.
     built_in: bool,
     shared: Option<&'a SharedSource>,
+    /// The groups whose `verify` may only name a task.
+    shared_verify: &'a BTreeSet<String>,
 }
 
 impl Context<'_> {
@@ -969,7 +1031,7 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
 /// Runs the selected groups.
 async fn run_groups(
     mut args: Args,
-    declared: Declared,
+    mut declared: Declared,
     request: Option<&super::upgrade_pr::RebaseRequest>,
     delegated: &std::cell::Cell<bool>,
     rebased: &std::rc::Rc<std::cell::Cell<bool>>,
@@ -981,6 +1043,14 @@ async fn run_groups(
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
     mise_util::sandbox::hide_environment_from_children()?;
+    let absent = Box::pin(declared.leave_out_here()).await?;
+    // The parent asks for one group by its name.
+    if request.is_none() && args.groups.iter().any(|name| absent.contains(name)) {
+        if args.json {
+            miseprintln!("[]");
+        }
+        return Ok(());
+    }
     let Declared {
         root,
         mut config,
@@ -988,6 +1058,8 @@ async fn run_groups(
         default_age,
         declares_groups,
         shared,
+        shared_verify,
+        shared_providers,
         inherited,
     } = declared
         // A rebase goes by the branch, so it can be for any group.
@@ -1108,6 +1180,7 @@ async fn run_groups(
         excluded_actions: excluded_actions(&here),
         built_in,
         shared: shared.as_ref(),
+        shared_verify: &shared_verify,
     };
     let claims = if here
         .iter()
@@ -1188,6 +1261,8 @@ async fn run_groups(
                     default_age,
                     declares_groups,
                     shared: shared.clone(),
+                    shared_verify: shared_verify.clone(),
+                    shared_providers: shared_providers.clone(),
                     inherited: true,
                 },
                 name,
@@ -1753,6 +1828,7 @@ async fn publish_job(
         branch: Some(job.branch),
         base: ctx.args.base.clone(),
         verify: group.verify.clone(),
+        verify_task_only: ctx.shared_verify.contains(name),
         title: job.title,
         subject: Some(Subject {
             template: ctx.config.commit_message(group).to_string(),

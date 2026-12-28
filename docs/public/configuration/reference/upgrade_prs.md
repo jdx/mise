@@ -54,6 +54,17 @@ bump = true
 breaking = "separate"
 ```
 
+### `upgrade_prs.extends`
+
+```toml
+[upgrade_prs]
+extends = "git::https://github.com/myorg/shared.git//upgrade-prs.toml"
+
+# change one key of a shared group
+[upgrade_prs.groups.tools]
+exclude_tools = ["terraform"]
+```
+
 ### `upgrade_prs.groups`
 
 ```toml

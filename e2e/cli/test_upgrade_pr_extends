@@ -163,6 +163,44 @@ groups.sub.enabled = false
 TOML
 assert "mise upgrade --pr --dry-run --json" "[]"
 
+echo "=== a provider that a group's directory does not declare is left out there ==="
+share dirs.toml <<'TOML'
+[upgrade_prs.groups.only]
+dir = "sub"
+hex = ["*"]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.both]
+dir = "sub"
+tools = ["*"]
+elm = ["*"]
+minimum_release_age = "0s"
+TOML
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/dirs}\""
+assert "plan" "both sub dummy false 0s"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "leaving out the shared group only"
+cp sub/mise.toml ../sub.toml
+cat >>sub/mise.toml <<'TOML'
+
+[deps.hex.upgrade]
+files = ["mix.lock"]
+run = "true"
+TOML
+echo start >sub/mix.lock
+mise trust -q sub
+assert "plan" "only sub hex false 0s
+both sub dummy false 0s"
+mv ../sub.toml sub/mise.toml
+rm sub/mix.lock
+# One the project names itself still has to exist.
+project_with <<TOML
+[upgrade_prs]
+extends = "${url/groups/dirs}"
+groups.only.hex = ["some-package"]
+TOML
+assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "unknown dependency upgrade provider"
+
 echo "=== a branch is read on each run, and a commit stays what it was ==="
 project_with <<<"[upgrade_prs]
 extends = \"$url?ref=main\""
@@ -205,6 +243,18 @@ tools = ["*"]
 verify = "--tool=node@1"'
 assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "is not the name of a task"
 assert_fail "test -e ran"
+
+echo "=== a shared branch prefix is only text in the workflow ==="
+for prefix in '${{github.actor}}/' 'two words/'; do
+  share prefix.toml <<<"[upgrade_prs]
+branch_prefix = \"$prefix\""
+  project_with <<<"[upgrade_prs]
+extends = \"${url/groups/prefix}\""
+  assert_fail_contains "mise generate github-action --upgrade-pr 2>&1" "does not start a branch name"
+done
+share prefix.toml <<<'[upgrade_prs]
+branch_prefix = "deps/"'
+assert_contains "mise generate github-action --upgrade-pr" "deps/"
 
 echo "=== a file that cannot be read stops the run ==="
 for extends in "${url/groups/missing}" "$url?ref=nope" "git::https://example.test/org/shared.git//../groups.toml"; do
