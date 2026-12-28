@@ -545,6 +545,8 @@ test "$(git -C here/inner log -1 --format=%s)" = two
 echo leftover >here/leftover
 echo leftover >here/inner/leftover
 """
+[tasks.old-commit]
+run = "git -C here checkout -q main"
 TOML
 git add mise.toml .gitmodules
 git commit -qm "add submodules"
@@ -558,6 +560,8 @@ git -C "$HOME/dep" update-index --cacheinfo "160000,$(git -C "$HOME/inner" rev-p
 git -C "$HOME/dep" commit -qm two
 new=$(git -C "$HOME/dep" rev-parse HEAD)
 mise trust -q
+assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "the submodule here changed during verification"
+assert "git -C here branch --show-current" "main"
 assert_contains "mise deps upgrade git-submodule --pr --pr-verify same-commit 2>&1" "without these submodules, which are not checked out: absent"
 assert "git -C $REMOTE diff --raw --no-abbrev --no-renames main mise/deps-git-submodule | cut -d' ' -f1-5" ":160000 160000 $old $new M	absent
 :160000 160000 $old $new M	here"
@@ -574,5 +578,5 @@ assert_fail "test -e absent/.git"
 for name in here absent; do git update-index --cacheinfo "160000,$new,$name"; done
 git commit -qm "updated"
 git push -q "$REMOTE" HEAD:main
-git submodule --quiet update here
+git submodule --quiet update --recursive here
 assert_contains "mise deps upgrade git-submodule --pr 2>&1" "closing pull request"

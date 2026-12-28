@@ -110,7 +110,7 @@ assert "git diff --cached --name-only" "lib/branch
 lib/followed
 lib/tagged"
 assert "git -C lib/branch rev-parse HEAD" "$(at branch main)"
-assert "git -C lib/branch status --porcelain" ""
+assert_empty "git -C lib/branch status --porcelain"
 assert_fail "test -e lib/tagged/.git"
 assert_fail "test -e $HOOK_RAN"
 assert "$upgrade --bump --dry-run --json" "[]"

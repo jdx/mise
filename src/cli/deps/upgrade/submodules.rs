@@ -431,15 +431,18 @@ fn newest_tag(
                     format!("+{name}:{name}")
                 });
                 scratch.fetch(url, &["--depth=1"], refs)?;
-                let format = "--format=%(creatordate:unix) %(refname:strip=2)";
+                // The commit too: the tag can have moved since it was listed.
+                let format = "--format=%(creatordate:unix) %(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end) %(refname:strip=2)";
                 let dates = scratch.read(&["for-each-ref", format, "refs/tags"])?;
                 let old = dates
                     .lines()
                     .filter_map(|line| line.split_once(' '))
                     .filter(|(date, _)| is_before(date, cutoff))
-                    .map(|(_, tag)| tag)
+                    .filter_map(|(_, tag)| tag.split_once(' '))
                     .collect::<BTreeSet<_>>();
-                found = tags.iter().find(|(tag, _)| old.contains(tag.as_str()));
+                found = tags
+                    .iter()
+                    .find(|(tag, commit)| old.contains(&(commit.as_str(), tag.as_str())));
                 if found.is_some() {
                     break;
                 }
@@ -672,31 +675,41 @@ impl Origin {
         let origin = origin.wrap_err_with(|| {
             format!("{url} is relative to the origin remote, and there is none")
         })?;
-        let (mut base, mut rest) = (origin.trim_end_matches('/'), url);
-        let mut separator = '/';
+        // Going up stops at the host: past it is another one.
+        let host = match origin.find("://") {
+            Some(at) => {
+                let at = at + "://".len();
+                origin[at..].find('/').map_or(origin.len(), |end| at + end)
+            }
+            // `host:path`, which a local path cannot look like.
+            None => match (origin.find(':'), origin.find('/')) {
+                (Some(colon), slash) if slash.is_none_or(|slash| colon < slash) => colon + 1,
+                _ => 0,
+            },
+        };
+        let (host, path) = origin.split_at(host);
+        let (mut base, mut rest) = (path.trim_end_matches('/'), url);
         loop {
             if let Some(next) = rest.strip_prefix("./") {
                 rest = next;
             } else if let Some(next) = rest.strip_prefix("../") {
                 rest = next;
-                let at = base.rfind(['/', ':']);
-                let at = at.wrap_err_with(|| format!("{url} leads out of the origin remote"))?;
-                separator = if base[at..].starts_with(':') {
-                    ':'
-                } else {
-                    '/'
-                };
-                base = &base[..at];
+                if base.is_empty() {
+                    bail!("{url} leads out of the origin remote");
+                }
+                base = base.rfind('/').map_or("", |at| &base[..at]);
             } else {
                 break;
             }
         }
-        // It must not get to another host by going up past this one.
-        let scheme = origin.find("://").map_or(0, |at| at + "://".len());
-        if base.len() <= scheme {
-            bail!("{url} leads out of the origin remote");
-        }
-        Ok(format!("{base}{separator}{}", rest.trim_end_matches('/')))
+        let separator = match base.is_empty() && host.ends_with(':') {
+            true => "",
+            false => "/",
+        };
+        Ok(format!(
+            "{host}{base}{separator}{}",
+            rest.trim_end_matches('/')
+        ))
     }
 }
 
@@ -856,6 +869,8 @@ struct Checkout {
     path: String,
     /// The commit the plan started from.
     from: String,
+    /// The one it moves to.
+    to: String,
     /// What it has checked out, if it is checked out.
     head: Option<Head>,
     /// The submodules in it that are checked out, by path from the
@@ -911,7 +926,7 @@ fn read_nested(root: &Path, path: &Path, found: &mut Vec<(PathBuf, Head)>) -> Re
 
 impl Checkouts {
     pub(in crate::cli) fn read(root: &Path, links: &Gitlinks) -> Result<Self> {
-        let modules = links.iter().map(|(path, (from, _))| {
+        let modules = links.iter().map(|(path, (from, to))| {
             let dir = root.join(path);
             let head = Head::read(&dir)?;
             let mut nested = vec![];
@@ -921,6 +936,7 @@ impl Checkouts {
             Ok(Checkout {
                 path: path_text(path)?.to_owned(),
                 from: from.clone(),
+                to: to.clone(),
                 head,
                 nested,
             })
@@ -967,6 +983,27 @@ impl Checkouts {
             );
         }
         self.update()
+    }
+
+    /// Refuses a task that checked out or edited something else than the update
+    /// in a submodule: it did not verify what goes into the pull request. New
+    /// files are fine.
+    pub(in crate::cli) fn check_verified(&self) -> Result<()> {
+        for module in self.modules.iter().filter(|module| module.head.is_some()) {
+            let dir = self.root.join(&module.path);
+            let args = [
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=no",
+                "--ignore-submodules=untracked",
+            ];
+            if Head::read(&dir)?.is_none_or(|head| head.commit != module.to)
+                || !read(git(&dir).args(args))?.is_empty()
+            {
+                bail!("the submodule {} changed during verification", module.path);
+            }
+        }
+        Ok(())
     }
 
     /// Checks out what the index records in the submodules that are checked
@@ -1185,6 +1222,10 @@ mod tests {
         for url in ["../../c.git", "../../../c.git", "../../../../c.git"] {
             assert_eq!(resolve("https://h/a.git", url), None, "{url}");
         }
+        // The port is no part of the path, so this gets to no other host.
+        let port = resolve("https://h:80/a.git", "../../1@x/c.git");
+        assert_eq!(port, None);
+        assert_eq!(resolve("git@h:a/b.git", "../../../c.git"), None);
         assert!(Origin(None).resolve("../c.git").is_err());
     }
 

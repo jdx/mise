@@ -1659,6 +1659,10 @@ where
             );
         }
         check_owned("during verification")?;
+        start
+            .checkouts
+            .check_verified()
+            .wrap_err("no pull request was opened")?;
         let now = changed_files()?;
         let rewritten = now
             .iter()
