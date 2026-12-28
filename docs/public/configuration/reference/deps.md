@@ -240,9 +240,10 @@ sources = ["Dockerfile"]
 ### `deps.kubernetes`
 
 ```toml
-# Run this provider before `mise exec` and `mise run` when it is stale
+# Optional installation hook, independent of the built-in upgrade command
 [deps.kubernetes]
-auto = true
+run = "kubectl apply -k k8s"
+sources = ["k8s/*.yaml"]
 ```
 
 ### `deps.<key>`
