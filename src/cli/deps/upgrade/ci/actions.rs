@@ -228,6 +228,10 @@ pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String
 /// in the comment next to a commit, and the YAML also has the ones that are not on
 /// a line of their own, such as `- {uses: a/b@v1}`.
 fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
+    /// A key whose value is the text in the lines below it, as in `run: |`.
+    static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r##"^( *(?:- +)*)[\w"'.-]+ *:[ \t]+[|>][0-9+-]*[ \t]*(?:#.*)?$"##).unwrap()
+    });
     fn collect(value: &yaml::Value, found: &mut Vec<String>) {
         for (key, value) in value.as_mapping().into_iter().flatten() {
             if let (Some("uses"), Some(action)) = (key.as_str(), value.as_str()) {
@@ -244,7 +248,14 @@ fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
         collect(&value, &mut found);
     }
     let mut used = BTreeSet::new();
+    // The column of the key whose text, such as a script, the lines are in.
+    let mut block = None;
     for line in text.lines() {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        if block.is_some_and(|column| line.trim().is_empty() || indent > column) {
+            continue;
+        }
+        block = BLOCK.captures(line).map(|m| m[1].len());
         let Some((name, version)) = reference(line) else {
             continue;
         };
@@ -754,7 +765,6 @@ mod tests {
     uses: acme/flows/.github/workflows/a.yml@v1
   b:
     steps:
-      - uses: acme/scan/init@{commit} # v3.28.3
       - {{uses: acme/scan/analyze@v3.27.0}}
       - {{name: x, uses: \"acme/scan/init@{commit}\"}}
       - uses:
@@ -763,6 +773,13 @@ mod tests {
       - uses: ./local
       - uses: docker://alpine@sha256
       - run: 'echo uses: acme/text@v1'
+      - run: |
+          cat <<EOF
+
+          uses: acme/scan/init@{commit} # v3.28.3
+          EOF
+        name: y
+      - uses: acme/last@v2
 "
         );
         let used = references_in(&text).unwrap();
@@ -774,11 +791,17 @@ mod tests {
         let expected = [
             "acme/files@v45",
             "acme/flows/.github/workflows/a.yml@v1",
+            "acme/last@v2",
             "acme/scan/analyze@v3.27.0",
             &unknown,
-            "acme/scan/init@v3.28.3",
         ];
         assert_eq!(used.collect_vec(), expected);
+        // A comment gives the version of the commit next to it, and of no other.
+        let commented = format!("steps:\n  - uses: acme/scan@{commit} # v3.28.3\n");
+        let used = references_in(&commented).unwrap();
+        assert_eq!(used, [("acme/scan".into(), "v3.28.3".into())].into());
+        let both = references_in(&format!("{commented}  - {{uses: acme/scan@{commit}}}\n"));
+        assert_eq!(both.unwrap().len(), 2);
         assert!(references_in("").unwrap().is_empty());
         assert!(references_in("a: [").is_err());
     }
