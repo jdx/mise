@@ -623,3 +623,37 @@ git commit -qm "updated"
 git push -q "$REMOTE" HEAD:main
 git submodule --quiet update --recursive here
 assert_contains "mise deps upgrade git-submodule --pr 2>&1" "closing pull request"
+
+# A Nix flake's inputs go into the pull request as an edit of flake.lock.
+case "$(uname -s)" in
+  Linux | Darwin) ;;
+  *) exit 0 ;;
+esac
+cd "$HOME" || exit 1
+git init -q -b main input
+git -C input config user.email test@example.com
+git -C input config user.name Test
+echo '{ outputs = { self }: { }; }' >input/flake.nix
+git -C input add flake.nix
+git -C input commit -qm one
+old=$(git -C input rev-parse HEAD)
+git clone -q "$REMOTE" flake
+cd flake || exit 1
+git config user.email test@example.com
+git config user.name Test
+git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+echo "{ inputs.input.url = \"git+file://$(cd ../input && pwd -P)\"; outputs = { self, input }: { }; }" >flake.nix
+git add flake.nix
+mise trust -q
+mise nix lock
+git add flake.lock
+git commit -qm "add a flake"
+git push -q "$REMOTE" HEAD:main
+git -C ../input commit -q --allow-empty -m two
+new=$(git -C ../input rev-parse HEAD)
+assert_contains "mise deps upgrade nix --pr 2>&1" "https://github.example/acme/app/pull/"
+assert "git -C $REMOTE diff --name-only main mise/deps-nix" "flake.lock"
+assert "git -C $REMOTE show mise/deps-nix:flake.lock | jq -r .nodes.input.locked.rev" "$new"
+assert "git -C $REMOTE log -1 --format=%s mise/deps-nix" "Update Nix flake inputs"
+assert_contains "grep '\"POST\"' $API_LOG | tail -1" "| input | ${old:0:7} ("
+assert_empty "git status --porcelain"

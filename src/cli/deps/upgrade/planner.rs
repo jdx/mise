@@ -16,7 +16,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use super::submodules::{self, Gitlinks};
-use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, helm};
+use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes, helm};
 
 /// Every planner, in the order mise's own groups run them.
 const PLANNERS: &[&dyn Planner] = &[
@@ -25,6 +25,7 @@ const PLANNERS: &[&dyn Planner] = &[
     &ci::docker::Kubernetes,
     &helm::Helm,
     &submodules::Submodules,
+    &flakes::Flake,
 ];
 
 /// A provider that works out its edits ahead.
