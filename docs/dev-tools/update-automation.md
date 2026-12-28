@@ -196,7 +196,8 @@ and so that neither run replaces what the other one opened. New ones get the
 label `security`, which you can use to notify someone or to sort the list.
 
 - A fix that an open regular pull request of the group has already is not opened
-  again. When the security pull request came first, the next regular run
+  again, as long as that one has no merge conflicts. Checking this needs Git 2.40
+  or newer; with an older one, mise warns and opens both. When the security pull request came first, the next regular run
   includes the fix as well, and drops it once either one merges.
 - A security pull request closes once nothing the group takes has an advisory
   that a release fixes. A regular run never closes it, and neither does one from

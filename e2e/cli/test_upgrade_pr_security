@@ -314,6 +314,20 @@ $security --group python >../out 2>&1 || fail "the security run failed: $(cat ..
 assert_contains "cat ../out" "pull request #1 already moves demo to a version without the advisory"
 cd ../project || exit 1
 
+# Git before 2.40 cannot say whether it merges. The fix gets a pull request, and the
+# run says why.
+mkdir ../old-git
+cat >../old-git/git <<SH
+#!/bin/sh
+for arg; do case \$arg in --merge-base=*) echo "error: unknown option" >&2 && exit 129 ;; esac; done
+exec "$(command -v git)" "\$@"
+SH
+chmod +x ../old-git/git
+PATH="$(cd ../old-git && pwd):$PATH" $security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
+assert_not_contains "cat ../out" "already moves demo"
+assert_contains "cat ../out" "This needs Git 2.40 or newer"
+git push -q "$REMOTE" :mise/upgrade-python--security
+
 # Not when it conflicts in another file, which keeps it from being merged.
 base=$(git rev-parse HEAD)
 git clone -q "$REMOTE" -b mise/upgrade-python ../conflict

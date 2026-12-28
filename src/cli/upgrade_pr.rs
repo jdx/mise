@@ -3416,14 +3416,30 @@ impl GitRepo {
     }
 
     /// The tree that merging `theirs`, which started from `start`, into `ours` leaves.
-    /// None when there are conflicts, or with a Git before 2.40, which cannot say.
+    /// None when there are conflicts, or when Git cannot say.
     fn merge(&self, start: &str, ours: &str, theirs: &str) -> Option<String> {
         let start = format!("--merge-base={start}");
-        let args = ["merge-tree", "--write-tree", &start, ours, theirs];
-        match self.git(&args) {
-            Ok(tree) => Some(tree),
+        let mut cmd = self.cmd();
+        cmd.args(["merge-tree", "--write-tree", &start, ours, theirs]);
+        let (code, output) = match cmd.output() {
+            Ok(output) => (output.status.code(), output),
             Err(err) => {
-                debug!("{theirs} does not merge into {ours}: {err:#}");
+                warn!("could not run git merge-tree: {err}");
+                return None;
+            }
+        };
+        match code {
+            Some(0) => Some(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+            Some(1) => {
+                debug!("{theirs} does not merge into {ours}");
+                None
+            }
+            _ => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                debug!("git merge-tree: {}", error.trim());
+                warn_once!(
+                    "could not tell whether open pull requests can be merged, so a security fix that one of them has can get another pull request. This needs Git 2.40 or newer"
+                );
                 None
             }
         }
