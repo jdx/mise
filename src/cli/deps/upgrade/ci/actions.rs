@@ -169,6 +169,13 @@ fn is_commit(reference: &str) -> bool {
     reference.len() == 40
 }
 
+/// The version of the action that `USE` found in a line: the one the comment next
+/// to a commit gives, or else the tag. Next to a tag, a comment can say anything.
+fn version<'a>(uses: &regex::Captures<'a>) -> Option<&'a str> {
+    let found = if is_commit(&uses[3]) { 4 } else { 3 };
+    Some(uses.get(found)?.as_str())
+}
+
 fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     let (Some(before), Some(after)) = (USE.captures(old), USE.captures(new)) else {
         bail!("unexpected {tool} edit in {}", path.display());
@@ -177,21 +184,12 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
         bail!("{tool} changed an action name in {}", path.display());
     }
     let major = |m: &regex::Captures<'_>| {
-        let version = match (m.get(4), is_commit(&m[3])) {
-            (Some(comment), _) => comment.as_str(),
-            // A commit without a version says nothing about breaking changes.
-            (None, true) => return None,
-            (None, false) => &m[3],
-        };
-        let part = version.trim_start_matches('v').split('.').next()?;
+        // A commit without a version says nothing about breaking changes.
+        let part = version(m)?.trim_start_matches('v').split('.').next()?;
         part.parse::<u64>().ok()
     };
     // A commit reads as the version its comment gives.
-    let shown = |m: &regex::Captures<'_>| match (m.get(4), is_commit(&m[3])) {
-        (Some(comment), true) => comment.as_str().to_owned(),
-        (None, true) => m[3][..7].to_owned(),
-        (_, false) => m[3].to_owned(),
-    };
+    let shown = |m: &regex::Captures<'_>| version(m).unwrap_or_else(|| &m[3][..7]).to_owned();
     let breaking = major(&before)
         .zip(major(&after))
         .is_some_and(|(a, b)| a != b);
@@ -399,14 +397,11 @@ fn merge(
     Ok(result)
 }
 
-/// The action a line uses, and its version: the one the comment next to a commit
-/// gives, or else the tag.
+/// The action a line uses, and its version. A commit without one is its own.
 fn reference(line: &str) -> Option<(&str, &str)> {
     let uses = USE.captures(line)?;
-    // Next to a tag, a comment can say anything.
-    let comment = uses.get(4).filter(|_| is_commit(&uses[3]));
-    let version = comment.or(uses.get(3))?;
-    Some((uses.get(2)?.as_str(), version.as_str()))
+    let version = version(&uses).or(uses.get(3).map(|m| m.as_str()))?;
+    Some((uses.get(2)?.as_str(), version))
 }
 
 /// For each repository of actions, a version that `files` use, as the last of
@@ -691,6 +686,19 @@ mod tests {
         ] {
             assert!(!is_config(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn a_comment_next_to_a_tag_does_not_hide_a_new_major_version() {
+        let breaking = |old: &str| {
+            let new = "      - uses: a/b@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb # v2.0.0\n";
+            changed("arbitre", Path::new("ci.yml"), old, new)
+                .unwrap()
+                .breaking
+        };
+        assert!(breaking("      - uses: a/b@v1 # 2 jobs need it\n"));
+        assert!(breaking("      - uses: a/b@v1 # v2.0.0\n"));
+        assert!(!breaking("      - uses: a/b@v2 # 1 job needs it\n"));
     }
 
     #[test]
