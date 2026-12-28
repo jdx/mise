@@ -686,7 +686,7 @@ mise asks the `repositories` and `pluginRepositories` of the project and its
 parents, and those of active profiles in `~/.m2/settings.xml` and in the settings
 of the Maven installation on `PATH` or in `MAVEN_HOME`. `.mvn/maven.config` can
 name other files with `--settings` and `--global-settings`. Properties it sets with
-`-D` count over those in the project. Mirrors and servers from
+`-D` count over those in the project. `MAVEN_ARGS` works the same way. Mirrors and servers from
 those settings apply. It asks Maven Central, or another public repository, about a package only
 when every other repository said that it has none. If one of those cannot be
 asked, mise warns and keeps the version, so another package with the same name on

@@ -420,7 +420,10 @@ async fn of_file(
     {
         let version = match &parent.version {
             Some(Wanted::Literal(value)) => Some(value.text.clone()),
-            Some(Wanted::Property(name)) => project.property(top, name).map(|(_, v)| v.text),
+            Some(Wanted::Property(name)) => {
+                let given = settings.given.get(name).cloned();
+                given.or_else(|| Some(project.property(top, name)?.1.text))
+            }
             None => None,
         };
         let inherited = match version {

@@ -281,6 +281,8 @@ Groups are matched in the order they appear in `mise.toml`:
   subset with `--group` still respects earlier groups' claims, so
   `mise upgrade --pr --group cargo` does not pull in crates claimed by an
   earlier group.
+- Packages that share a version, such as a Maven property, only move together. Put
+  them in the same group, or each group opens a pull request for that version.
 - Tools are matched twice: once among groups with `bump` or `pin`, and once
   among groups without. One tool can therefore belong to a group that refreshes
   it within its requirement (`mise.lock`) and another that raises the
