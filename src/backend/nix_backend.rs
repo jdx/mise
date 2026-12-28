@@ -97,9 +97,10 @@ impl NixBackend {
         platform: &str,
         version: &str,
         locked: Option<&PlatformInfo>,
+        suggest: bool,
     ) -> Result<Output> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
-        Output::fetch(&self.tool_name(), platform, version, locked).await
+        Output::fetch(&self.tool_name(), platform, version, locked, suggest).await
     }
 
     fn catalog_matches(
@@ -242,7 +243,8 @@ impl Backend for NixBackend {
         target: &PlatformTarget,
     ) -> Result<PlatformInfo> {
         let platform = target.to_key();
-        let output = self.fetch(&platform, &tv.version, None).await;
+        // This runs for every platform, so don't also look for another package on each.
+        let output = self.fetch(&platform, &tv.version, None, false).await;
         #[cfg(nix_store)]
         if let Err(error) = &output
             && let Some(message) =
@@ -275,7 +277,7 @@ impl Backend for NixBackend {
         let platform = self.get_platform_key();
         let locked = tv.lock_platforms.get(&platform);
         ensure!(!_ctx.locked || locked.is_some(), "missing Nix lock entry");
-        let output = self.fetch(&platform, &tv.version, locked).await?;
+        let output = self.fetch(&platform, &tv.version, locked, true).await?;
         output.ensure_native()?;
         ensure!(
             !tv.install_path_is_explicit,

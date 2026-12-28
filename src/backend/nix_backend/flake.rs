@@ -1,5 +1,6 @@
 //! Explicit resolution of a local flake. The project is its own source of
 //! truth. Only verified external inputs go into the shared cache.
+mod asked;
 mod build;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod builder_fixture;
