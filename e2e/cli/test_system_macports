@@ -76,6 +76,11 @@ assert "cat '$HOME/port-log'" $'-N sync\n-N upgrade git ripgrep'
 assert_fail_contains "PORT_FAIL=git mise bootstrap packages upgrade --yes" "port failed to upgrade git"
 assert "cat '$HOME/port-log'" $'-N sync\n-N upgrade git ripgrep\n-N upgrade git\n-N upgrade ripgrep'
 
+# When only the run with every port fails, the retries make it a success.
+: >"$HOME/port-log"
+assert_succeed "PORT_FAIL='git ripgrep' mise bootstrap packages upgrade --yes"
+assert "cat '$HOME/port-log'" $'-N sync\n-N upgrade git ripgrep\n-N upgrade git\n-N upgrade ripgrep'
+
 # Names port would read as something else never reach it.
 : >"$HOME/port-log"
 assert_fail_contains "mise bootstrap packages apply macports:outdated --yes" "pseudo-name"

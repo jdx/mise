@@ -472,8 +472,8 @@ mod tests {
     }
 
     /// Run an upgrade of git, bc and ripgrep in which `port` exits with 1
-    /// whenever its arguments include one of `bad`, and Ctrl-C arrives during
-    /// run number `interrupted_in`. Returns the runs it made.
+    /// whenever its arguments include one of `bad` or are exactly it, and Ctrl-C
+    /// arrives during run number `interrupted_in`. Returns the runs it made.
     #[cfg(unix)]
     fn upgrade_runs(bad: &[&str], interrupted_in: Option<usize>) -> (Vec<String>, Result<()>) {
         use std::os::unix::process::ExitStatusExt;
@@ -485,11 +485,12 @@ mod tests {
             &pkgs,
             |pkgs| {
                 let names = pkgs.iter().map(|pkg| pkg.name.as_str()).collect::<Vec<_>>();
-                runs.push(names.join(" "));
+                let all = names.join(" ");
+                runs.push(all.clone());
                 if interrupted_in == Some(runs.len()) {
                     interrupted.set(true);
                 }
-                if names.iter().any(|name| bad.contains(name)) {
+                if bad.contains(&all.as_str()) || names.iter().any(|name| bad.contains(name)) {
                     let status = std::process::ExitStatus::from_raw(1 << 8);
                     return Err(
                         ProcessError::ScriptFailed("sudo".into(), Some(status), None).into(),
@@ -515,6 +516,11 @@ mod tests {
             result.unwrap_err().to_string(),
             "port failed to upgrade git, ripgrep"
         );
+
+        // only the run with every port fails
+        let (runs, result) = upgrade_runs(&["git bc ripgrep"], None);
+        assert_eq!(runs, ["git bc ripgrep", "git", "bc", "ripgrep"]);
+        assert!(result.is_ok());
     }
 
     #[cfg(unix)]
