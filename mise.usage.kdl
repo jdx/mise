@@ -7508,6 +7508,8 @@ Refresh project dependencies using built-in or configured upgrade providers
 
 Select docker explicitly to pin the container images in Dockerfiles,
 Compose files and GitHub workflows. Add --bump for numeric tags.
+Select kubernetes explicitly to do the same in Kubernetes manifests, which
+docker leaves alone, and to update the tags and digests in Kustomize files.
 Select github-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh-actions-lock.
 Select git-submodule explicitly to move submodules to newer commits of
@@ -7544,14 +7546,14 @@ Requires an explicit provider. Keeps bare Cargo requirements that already accept
         flag --package help="Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --exclude-path help="Skip this project-relative file or directory with docker or terraform (repeatable)" var=#true {
+        flag --exclude-path help="Skip this project-relative file or directory with docker, kubernetes or terraform (repeatable)" var=#true {
             arg <PATH>
         }
         flag --exclude-package help="Leave a package, GitHub Action, Docker image, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)" var=#true {
             long_help #"""
 Leave a package, GitHub Action, Docker image, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an exact name for github-actions, docker, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 """#
             arg <NAME>
         }
@@ -7572,7 +7574,7 @@ NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well 
             long_help #"""
 Commit the update to a branch and open a GitHub pull request for it
 
-Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the workflows, Dockerfiles and Compose files docker and github-actions edit, flake.lock, the files terraform edits, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the files docker, kubernetes, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
 
 A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 

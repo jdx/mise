@@ -22,6 +22,7 @@ use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes,
 const PLANNERS: &[&dyn Planner] = &[
     &ci::actions::Actions,
     &ci::docker::Docker,
+    &ci::docker::Kubernetes,
     &submodules::Submodules,
     &flakes::Flake,
     &terraform::Terraform,
