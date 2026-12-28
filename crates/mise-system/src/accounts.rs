@@ -1439,6 +1439,16 @@ fn lingers_in(dir: &Path, name: &str) -> bool {
     dir.join(name).exists()
 }
 
+/// Whether `systemctl is-active` names a state in which the manager takes no
+/// units: one on its way up or down is not ready either, and starting it waits
+/// until it is.
+fn is_stopped_state(state: &[u8]) -> bool {
+    matches!(
+        state,
+        b"inactive" | b"failed" | b"activating" | b"deactivating"
+    )
+}
+
 /// Whether systemd says that the manager of `uid` is not running. Any user may
 /// ask. Without an answer, as where systemd does not run, it is not known to
 /// have stopped.
@@ -1449,7 +1459,7 @@ fn user_manager_stopped(uid: u32) -> bool {
     Command::new(systemctl)
         .args(["is-active", &format!("user@{uid}.service")])
         .output()
-        .is_ok_and(|output| matches!(output.stdout.trim_ascii(), b"inactive" | b"failed"))
+        .is_ok_and(|output| is_stopped_state(output.stdout.trim_ascii()))
 }
 
 #[cfg(target_os = "linux")]
@@ -3129,6 +3139,17 @@ mod tests {
         std::fs::write(dir.path().join("example"), "").unwrap();
         assert!(lingers_in(dir.path(), "example"));
         assert!(!lingers_in(&dir.path().join("missing"), "example"));
+    }
+
+    #[test]
+    fn a_manager_on_its_way_up_or_down_is_not_running() {
+        for state in ["inactive", "failed", "activating", "deactivating"] {
+            assert!(is_stopped_state(state.as_bytes()), "{state}");
+        }
+        // Empty is what systemctl leaves on stdout where systemd does not run.
+        for state in ["active", "reloading", "unknown", ""] {
+            assert!(!is_stopped_state(state.as_bytes()), "{state}");
+        }
     }
 
     #[test]
