@@ -386,6 +386,9 @@ async fn oci(
         match published {
             Some(date) if date <= cutoff => return Ok(Some((name.to_owned(), digest))),
             Some(_) => {}
+            // The listing has the dates of the others. Elsewhere a missing one
+            // can mean that the lookup failed, which says nothing about them.
+            None if google(host) => debug!("passing over {host}/{repo}:{name}, which has no date"),
             None => {
                 info!(
                     "{host} does not say when it received {repo}:{name}, so its release age cannot be checked"
@@ -690,7 +693,7 @@ impl Built {
 
 /// The mapping `node` is or names by an alias, with what its merge keys add.
 /// Its values are the nodes where they are written.
-fn merged(
+pub(super) fn merged(
     node: yaml_edit::YamlNode,
     anchors: &yaml_edit::AnchorRegistry,
 ) -> Option<yaml_edit::MergedMapping<'_>> {
