@@ -301,7 +301,7 @@ impl ProjectLock {
         let result = self.limits.check(&self.lockfile, &before, &after);
         if result.is_err() && after != before {
             self.check_files()?;
-            // What something else wrote meanwhile stays.
+            // What something else wrote by now stays.
             if std::fs::read_to_string(&self.lockfile)? == after {
                 crate::file::write_atomic(&self.lockfile, &before)?;
             }
