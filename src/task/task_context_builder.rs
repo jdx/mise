@@ -1374,9 +1374,7 @@ impl TaskContextBuilder {
         }
 
         // Remove explicitly unset variables
-        for key in &results.env_remove {
-            env.remove(key);
-        }
+        crate::config::env_directive::remove_unset(env, &results.env_remove);
         env_remove.extend(results.env_remove.iter().cloned());
         crate::config::env_directive::add_caller_spellings(env, &results.caller_env_keys);
 

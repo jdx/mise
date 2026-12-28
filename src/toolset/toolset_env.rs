@@ -9,6 +9,7 @@ use crate::backend::backend_type::BackendType;
 use crate::config::config_file::is_project_dir_trusted;
 use crate::config::env_directive::{
     EnvResolveOptions, EnvResults, ToolsFilter, add_caller_spellings, extend_env, remove_name,
+    remove_unset,
 };
 use crate::config::{Config, Settings, SettingsExt};
 use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
@@ -222,9 +223,7 @@ impl Toolset {
         let (mise_env, env_remove, _, caller_keys) = self.env_and_caller_keys(config).await?;
         let mise_keys = mise_env.keys().cloned().collect();
         let mut env = config.base_env();
-        for key in &env_remove {
-            env.remove(key);
-        }
+        remove_unset(&mut env, &env_remove);
         extend_env(&mut env, mise_env);
         let config_env = config.env_results().await?;
         add_caller_spellings(
@@ -294,9 +293,7 @@ impl Toolset {
     /// would trigger spurious errors from modules expecting the full PATH.
     pub(crate) async fn full_env_without_tools(&self, config: &Arc<Config>) -> Result<EnvMap> {
         let mut env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
-        for key in &config.env_results().await?.env_remove {
-            env.remove(key);
-        }
+        remove_unset(&mut env, &config.env_results().await?.env_remove);
         extend_env(&mut env, self.env_with_path_without_tools(config).await?);
         let mut removed = config.env_results().await?.env_remove.clone();
         self.certificates(config).decide(&mut env, &mut removed);
@@ -433,9 +430,7 @@ impl InstallDependencyContext {
     /// evaluate arbitrary modules.
     pub(crate) async fn base_env_for_install(&self, config: &Arc<Config>) -> Result<EnvMap> {
         let mut full_env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
-        for key in &config.env_results().await?.env_remove {
-            full_env.remove(key);
-        }
+        remove_unset(&mut full_env, &config.env_results().await?.env_remove);
         let (mut env, (add_paths, below)) = self.toolset.env(config).await?;
         let mut path_env = PathEnv::new();
         for path in &self.paths {
@@ -1015,9 +1010,7 @@ impl Toolset {
             extend_env(&mut env, venv.env.clone());
         }
         self.prepend_packslip_manpaths(config, &mut env)?;
-        for key in &config.env_results().await?.env_remove {
-            env.remove(key);
-        }
+        remove_unset(&mut env, &config.env_results().await?.env_remove);
         time!("env end");
         Ok((env, paths_to_add))
     }
@@ -1084,9 +1077,7 @@ impl Toolset {
         let (mut env, (add_paths, add_paths_below)) = self.env(config).await?;
         let non_tool_env = config.env_results().await?;
         let mut tera_env = config.base_env();
-        for key in &non_tool_env.env_remove {
-            tera_env.remove(key);
-        }
+        remove_unset(&mut tera_env, &non_tool_env.env_remove);
         extend_env(&mut tera_env, env.clone());
         add_caller_spellings(&mut tera_env, &non_tool_env.caller_env_keys);
         let mut path_env = PathEnv::from_iter(self.inherited_path());
@@ -1136,9 +1127,7 @@ impl Toolset {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.0.clone())),
         );
-        for key in &env_results.env_remove {
-            env.remove(key);
-        }
+        remove_unset(&mut env, &env_results.env_remove);
 
         let mut effective_removals = non_tool_env.env_remove.clone();
         for key in env_results.env.keys() {

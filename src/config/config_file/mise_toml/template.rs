@@ -18,7 +18,7 @@ use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions
 use super::super::ensure_tool_request_count;
 use super::deferred::{render_option_for_backend, shield_version_expressions};
 use super::{MiseToml, MiseTomlTool};
-use crate::config::env_directive::{add_caller_spellings, extend_env};
+use crate::config::env_directive::{add_caller_spellings, extend_env, remove_unset};
 use mise_util::env::env_key_eq;
 
 impl MiseToml {
@@ -94,9 +94,7 @@ impl MiseToml {
                 } else {
                     env::PRISTINE_ENV.clone()
                 };
-            for key in &env_results.env_remove {
-                env_vars.remove(key);
-            }
+            remove_unset(&mut env_vars, &env_results.env_remove);
             if let Some(envs) = self
                 .template_view
                 .get()

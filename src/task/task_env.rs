@@ -256,9 +256,7 @@ impl Task {
             &mut env,
             results.env.iter().map(|(k, (v, _))| (k.clone(), v.clone())),
         );
-        for key in &results.env_remove {
-            env.remove(key);
-        }
+        crate::config::env_directive::remove_unset(&mut env, &results.env_remove);
         crate::config::env_directive::add_caller_spellings(&mut env, &results.caller_env_keys);
         if !results.env_paths.is_empty() {
             let mut path_env = PathEnv::from_iter(env::split_paths(
@@ -445,9 +443,7 @@ impl Task {
         crate::config::env_directive::extend_env(&mut env, task_env.clone());
 
         // Remove environment variables that were explicitly unset
-        for key in &env_results.env_remove {
-            env.remove(key);
-        }
+        crate::config::env_directive::remove_unset(&mut env, &env_results.env_remove);
         env_remove.extend(env_results.env_remove);
         crate::config::env_directive::add_caller_spellings(&mut env, &env_results.caller_env_keys);
 

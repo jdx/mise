@@ -844,6 +844,12 @@ pub(crate) fn add_removal_spellings(env_remove: &mut BTreeSet<String>, env: &Env
     }
 }
 
+/// Take the variables to unset out of `env`, whatever their spelling there. A template context can
+/// hold a spelling that the resolver never saw.
+pub(crate) fn remove_unset(env: &mut EnvMap, env_remove: &BTreeSet<String>) {
+    env.retain(|name, _| !env_remove.iter().any(|key| env_key_eq(name, key)));
+}
+
 /// Take the variable `key` out of a set of names, whatever its spelling there.
 pub fn remove_name(names: &mut BTreeSet<String>, key: &str) {
     names.retain(|name| !env_key_eq(name, key));
@@ -3485,6 +3491,20 @@ mod tests {
             (value.as_str(), source.as_path()),
             (expected.0, Path::new(expected.1))
         );
+    }
+
+    #[test]
+    fn test_unset_removes_every_spelling_on_windows() {
+        let mut env: EnvMap = ["FOO", "Foo", "OTHER"]
+            .map(|name| (name.to_string(), "x".to_string()))
+            .into();
+        remove_unset(&mut env, &["FOO".to_string()].into());
+        let expected: &[&str] = if cfg!(windows) {
+            &["OTHER"]
+        } else {
+            &["Foo", "OTHER"]
+        };
+        assert_eq!(env.keys().collect::<Vec<_>>(), expected);
     }
 
     #[test]
