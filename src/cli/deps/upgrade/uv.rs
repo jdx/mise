@@ -77,10 +77,15 @@ impl Requires {
         kinds.any(|kind| self.place.contains_key(*kind))
     }
 
-    /// The extra it is for, if any, and how a manifest would have it.
-    fn requirement(&self) -> (Option<String>, String) {
+    /// How a manifest would have it, for each extra it is for, or none.
+    fn requirements(&self) -> Vec<(Option<String>, String)> {
+        // uv writes a marker as alternatives, each a list of conditions.
+        static ALTERNATIVE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"(?:'[^']*'|"[^"]*"|[^'"])+?(?: or |$)"#).unwrap());
+        static CONDITION: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"(?:'[^']*'|"[^"]*"|[^'"])+?(?: and |$)"#).unwrap());
         static EXTRA: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?: and )?\bextra == '([^']*)'(?: and )?").unwrap());
+            LazyLock::new(|| Regex::new(r#"^extra (==|!=) ['"]([^'"]*)['"]$"#).unwrap());
         let mut text = self.name.clone();
         if !self.extras.is_empty() {
             text.push_str(&format!("[{}]", self.extras.join(",")));
@@ -89,13 +94,30 @@ impl Requires {
             Some(url) => text.push_str(&format!(" @ {url}")),
             None => text.push_str(self.specifier.as_deref().unwrap_or_default()),
         }
-        let marker = self.marker.as_deref().unwrap_or_default();
-        let extra = EXTRA.captures(marker).map(|found| normalize(&found[1]));
-        let marker = EXTRA.replace_all(marker, "");
-        if !marker.is_empty() {
-            text.push_str(&format!(" ; {marker}"));
-        }
-        (extra, text)
+        let Some(marker) = &self.marker else {
+            return vec![(None, text)];
+        };
+        let alternatives = ALTERNATIVE.find_iter(marker).map(|found| {
+            let alternative = found.as_str().trim_end_matches(" or ").trim();
+            let inner = alternative.strip_prefix('(');
+            let inner = inner.and_then(|inner| inner.strip_suffix(')'));
+            let mut extra = None;
+            let mut others = vec![];
+            for found in CONDITION.find_iter(inner.unwrap_or(alternative)) {
+                let condition = found.as_str().trim_end_matches(" and ").trim();
+                match EXTRA.captures(condition) {
+                    Some(found) if &found[1] == "==" => extra = Some(normalize(&found[2])),
+                    // It is a limit whenever that extra is not in use.
+                    Some(_) => {}
+                    None => others.push(condition),
+                }
+            }
+            match others.is_empty() {
+                true => (extra, text.clone()),
+                false => (extra, format!("{text} ; {}", others.join(" and "))),
+            }
+        });
+        alternatives.collect()
     }
 }
 
@@ -122,12 +144,14 @@ impl Lock {
         let mut packages = self.package.iter();
         let own = packages.find(|package| Some(&package.name) == name.as_ref() && package.is_own());
         let all = own.into_iter().flat_map(|own| &own.metadata.requires_dist);
-        let all = all.map(|requires| (requires.requirement(), requires));
-        all.filter(|((extra, _), _)| match extra {
+        let all = all.flat_map(|requires| {
+            let requirements = requires.requirements().into_iter();
+            requirements.map(move |(extra, text)| (extra, text, requires))
+        });
+        all.filter(|(extra, _, _)| match extra {
             None => keys.contains("dependencies"),
             Some(_) => keys.contains("optional-dependencies"),
         })
-        .map(|((extra, text), requires)| (extra, text, requires))
         .collect()
     }
 }
@@ -1027,6 +1051,32 @@ sibling = { path = "../sibling" }
             all["dependency-groups"]["dev"]
                 .to_string()
                 .contains(">=4.2")
+        );
+        // As uv writes the markers of one for several extras.
+        let several = r#"
+            { name = "attrs", marker = "extra != 'a'" },
+            { name = "idna", marker = "extra == 'a' or extra == 'b'", specifier = "<4" },
+            { name = "six", marker = "(python_full_version < '3.13' and sys_platform == 'linux') or (sys_platform == 'linux' and extra == 'a')" },
+            { name = "toml", marker = "platform_version == ' or ' or (sys_platform != 'win32' and extra == 'b')" },
+        "#;
+        let several = copy(manifest, several).unwrap();
+        let project_table = &several["project"];
+        assert_eq!(
+            project_table["dependencies"],
+            toml::Value::from(vec![
+                "attrs",
+                "six ; python_full_version < '3.13' and sys_platform == 'linux'",
+                "toml ; platform_version == ' or '",
+            ])
+        );
+        let extras = &project_table["optional-dependencies"];
+        assert_eq!(
+            extras["a"],
+            toml::Value::from(vec!["idna<4", "six ; sys_platform == 'linux'"])
+        );
+        assert_eq!(
+            extras["b"],
+            toml::Value::from(vec!["idna<4", "toml ; sys_platform != 'win32'"])
         );
         // The project always has a release of itself that fits.
         let own = "[project]\nname = 'My_App'\nversion = '1.2'\n[project.optional-dependencies]\nall = [\"my-app[one]==1.2 ; python_version > '3'\", 'My.App[one]']\none = ['django<5']\n";

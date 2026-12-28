@@ -301,7 +301,7 @@ backend-path = ["."]
 name = "dynamic"
 version = "1.0"
 requires-python = ">=3.12"
-dynamic = ["dependencies"]
+dynamic = ["dependencies", "optional-dependencies"]
 [dependency-groups]
 dev = ["django==4.2"]
 [[tool.uv.index]]
@@ -314,7 +314,7 @@ def prepare_metadata_for_build_wheel(directory, settings=None):
     open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ran"), "w").close()
     os.makedirs(directory + "/dynamic-1.0.dist-info")
     with open(directory + "/dynamic-1.0.dist-info/METADATA", "w") as f:
-        f.write("Metadata-Version: 2.1\nName: dynamic\nVersion: 1.0\nRequires-Dist: django<6\n")
+        f.write("Metadata-Version: 2.1\nName: dynamic\nVersion: 1.0\nRequires-Dist: django<6\nProvides-Extra: a\nProvides-Extra: b\nRequires-Dist: helper<2; extra == 'a' or extra == 'b'\n")
     return "dynamic-1.0.dist-info"
 prepare_metadata_for_build_editable = prepare_metadata_for_build_wheel
 def get_requires_for_build_wheel(settings=None):
