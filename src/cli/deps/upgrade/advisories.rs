@@ -398,7 +398,7 @@ impl ProjectLock {
 
     /// The versions of `name` in `contents` that are not known to be fixes. None
     /// when one is known to have an advisory, or it cannot be read.
-    fn others_in(&self, name: &str, contents: &str) -> Option<BTreeSet<String>> {
+    pub(super) fn others_in(&self, name: &str, contents: &str) -> Option<BTreeSet<String>> {
         let packages = all_packages(self.listing(), contents).ok()?;
         let versions = packages.iter().filter(|(package, _)| package == name);
         let versions = versions.map(|(_, version)| version).collect_vec();

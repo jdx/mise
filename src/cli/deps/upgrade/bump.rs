@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use semver::{Version, VersionReq};
 use serde::Serialize;
 use serde_json::value::RawValue;
