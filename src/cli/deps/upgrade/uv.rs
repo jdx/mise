@@ -236,9 +236,14 @@ impl Project {
         }
         // The group the copy has for each list of a member.
         let mut moved = BTreeMap::new();
-        for (i, (_, text)) in self.manifests.texts.iter().enumerate().skip(1) {
+        let mut indexes = vec![];
+        for (i, (path, text)) in self.manifests.texts.iter().enumerate().skip(1) {
             let member = Document::parse(text.as_str())?;
             let member = member.as_table();
+            indexes.extend(source_indexes(
+                member,
+                path.parent().expect("absolute manifest path"),
+            ));
             let name = member
                 .get("project")
                 .and_then(|project| project.get("name"));
@@ -330,6 +335,7 @@ impl Project {
             conflicts.retain(is_known);
         }
         absolute_paths(&mut uv, root);
+        add_indexes(&mut uv, indexes)?;
         let mut tool = Table::new();
         tool.set_implicit(true);
         tool["uv"] = Item::Table(uv);
@@ -527,6 +533,65 @@ fn absolute_paths(uv: &mut Table, root: &Path) {
         }
         _ => {}
     }
+}
+
+/// The indexes that a member at `dir` defines for its own sources, which uv looks
+/// for there first.
+fn source_indexes(member: &dyn TableLike, dir: &Path) -> Vec<Table> {
+    let uv = uv_table(member);
+    let get = |key: &str| uv.and_then(|uv| uv.get(key)).cloned();
+    let sources = get("sources").unwrap_or_default();
+    let mut named = BTreeSet::new();
+    let sources = sources.as_table_like().into_iter();
+    for (_, source) in sources.flat_map(|sources| sources.iter()) {
+        let mut add = |source: &dyn TableLike| {
+            let index = source.get("index").and_then(Item::as_str);
+            named.extend(index.map(str::to_string));
+        };
+        if let Some(source) = source.as_table_like() {
+            add(source);
+        }
+        let several = source.as_array().into_iter().flatten();
+        let several = several.filter_map(Value::as_inline_table);
+        several.for_each(|source| add(source));
+    }
+    let mut own = Table::from_iter([("index", get("index").unwrap_or_default())]);
+    absolute_paths(&mut own, dir);
+    let own = own.remove("index").unwrap_or_default();
+    let own = own.into_array_of_tables().into_iter().flatten();
+    own.filter(|index| index_text(index, "name").is_some_and(|name| named.contains(name)))
+        .collect()
+}
+
+fn index_text<'a>(index: &'a Table, key: &str) -> Option<&'a str> {
+    index.get(key).and_then(Item::as_str)
+}
+
+/// Adds `indexes` to the settings in `uv`, for the sources that name them only.
+fn add_indexes(uv: &mut Table, indexes: Vec<Table>) -> Result<()> {
+    if indexes.is_empty() {
+        return Ok(());
+    }
+    let known = uv.remove("index").unwrap_or_default();
+    let mut known = known.into_array_of_tables().unwrap_or_default();
+    for mut index in indexes {
+        let name = index_text(&index, "name");
+        let same = known.iter().find(|other| index_text(other, "name") == name);
+        if let Some(same) = same {
+            // The copy could look for a private package in the wrong one.
+            if index_text(same, "url") != index_text(&index, "url") {
+                bail!(
+                    "the workspace has several indexes with the name {}, and mise cannot tell which one a package is from",
+                    name.unwrap_or_default()
+                );
+            }
+            continue;
+        }
+        index["explicit"] = toml_edit::value(true);
+        known.push(index);
+    }
+    uv["index"] = Item::ArrayOfTables(known);
+    Ok(())
 }
 
 impl ProjectLock {
@@ -852,6 +917,45 @@ sibling = { path = "../sibling" }
             .parse()
             .unwrap();
         assert_eq!(copy["tool"]["uv"]["conflicts"], expected["conflicts"]);
+    }
+
+    #[test]
+    fn an_index_that_only_a_member_defines_is_in_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("api");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("pyproject.toml"),
+            "[project]\nname = 'api'\ndependencies = ['internal<2']\n\
+             [tool.uv.sources]\ninternal = { index = 'corp' }\n\
+             [[tool.uv.index]]\nname = 'corp'\nurl = 'https://corp.example/simple'\n\
+             [[tool.uv.index]]\nname = 'unused'\nurl = 'https://unused.example/simple'\n",
+        )
+        .unwrap();
+        let copy = |index: &str| {
+            let manifest = format!(
+                "[project]\nname = 'demo'\n[tool.uv]\nindex = [{index}]\n\
+                 [tool.uv.workspace]\nmembers = ['api']\n"
+            );
+            let project = Project::read(&project(dir.path(), &manifest)).unwrap();
+            let lock = Lock::parse("version = 1\n").unwrap();
+            let copy = project.relaxed(&BTreeSet::new(), &lock, &std::env::temp_dir())?;
+            let copy: toml::Table = copy.parse().unwrap();
+            Ok::<_, eyre::Report>(copy["tool"]["uv"]["index"].as_array().unwrap().clone())
+        };
+        let own = "{ name = 'main', url = 'https://main.example/simple' }";
+        let indexes = copy(own).unwrap();
+        let names: Vec<_> = indexes
+            .iter()
+            .map(|i| i["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["main", "corp"]);
+        assert_eq!(indexes[1]["explicit"].as_bool(), Some(true));
+        assert!(indexes[0].get("explicit").is_none());
+        let same = "{ name = 'corp', url = 'https://corp.example/simple' }";
+        assert_eq!(copy(same).unwrap().len(), 1);
+        let other = "{ name = 'corp', url = 'https://other.example/simple' }";
+        assert!(copy(other).is_err());
     }
 
     #[test]
