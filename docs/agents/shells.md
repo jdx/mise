@@ -57,6 +57,9 @@ The plugin has two parts, and both use the mise you have installed:
 - The hook from [the next section](/agents/shells.html#claude-code-hook), for bash and zsh. It does
   nothing when `mise` is not on the `PATH` of Claude's shell. In that case add
   mise's directory to `PATH`, or set up the hook by hand with an absolute path.
+  Aliases, completions and `[hooks]` are for a shell you type in, so Claude's
+  commands do not get them. An older mise, whose `hook-env` has no `--env-only`
+  option, still loads them, and loads everything again for each command.
 - A short skill that sends Claude to [the skill inside mise](/agents/skill.html#mise-skill), so
   the instructions match your version. If your global config puts another skill
   named `mise` in its place, Claude reads that one. You do not need
@@ -104,7 +107,7 @@ hooks can write to it. Add this to
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"$CLAUDE_ENV_FILE\" ] && echo 'eval \"$(mise hook-env -s bash)\"' >> \"$CLAUDE_ENV_FILE\"; true"
+            "command": "[ -n \"$CLAUDE_ENV_FILE\" ] && echo 'eval \"$(mise hook-env -s bash --env-only --session-dir ~/.claude/mise-env)\"' >> \"$CLAUDE_ENV_FILE\"; true"
           }
         ]
       }
@@ -116,7 +119,7 @@ hooks can write to it. Add this to
 The hook appends one line:
 
 ```sh
-eval "$(mise hook-env -s bash)"
+eval "$(mise hook-env -s bash --env-only --session-dir ~/.claude/mise-env)"
 ```
 
 Use `-s zsh` if Claude Code runs commands in zsh. The line runs before every
@@ -124,13 +127,37 @@ command, so it follows the directory the agent is in when a command starts:
 after the agent runs `cd subproject`, its next command gets that project's
 tools, and leaving removes them. It does not refresh in the middle of one
 command, so in `cd subproject && node --version` the `node` is still the
-parent project's. When nothing changed since the last command, `hook-env`
-prints nothing and costs a few milliseconds.
+parent project's.
+
+- `--env-only` leaves out `[shell_alias]`, completions, `[hooks]` and
+  `[[watch_files]]`, which are for a shell you type in.
+- `--session-dir` keeps the result in that directory. A new shell knows nothing
+  of the command before it, so without this every command loads the config and
+  resolves the tools again. With it, `hook-env` prints the kept result until the
+  directory, an environment variable or something an activated shell's prompt
+  would notice changes, such as an edited config or a new tool. It is also
+  dropped once [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has
+  passed. Like that prompt, mise misses a file replaced by one with an older
+  modification time, and changes to the files that a `_.source` script or an
+  `exec()` command reads. If those change often, set `env_cache_ttl` to a shorter
+  time in that project, or to `"0s"` to load it for every command. Changes to
+  `SHLVL`, `OLDPWD`, `TRACEPARENT` and `TRACESTATE` do not count.
+
+The directory holds your `[env]` values in files only you can read. mise does
+not keep an environment that has decrypted values, values marked
+`redact = true`, or a plugin that asks to run each time, so those projects load
+in full for every command. So does one with a config you have not trusted, and
+every project in a shell that direnv has set up. A
+secret written in plain text or printed by `exec()` is kept unless you mark it
+with [`redact = true`](/environments/secrets/#redaction). If you mark one later,
+delete the directory, which for the plugin is the path in `$CLAUDE_ENV_FILE` with
+`.mise` added: mise removes the old result only where the next command runs. An
+older mise without these flags needs plain `mise hook-env -s bash`.
 
 The line must be able to find `mise`. The installer can leave `~/.local/bin` off
 the `PATH` of a shell that does not run `mise activate`, which includes the
 agent's. If `command -v mise` fails there, write the absolute path into the
-hook instead, for example `eval "$(~/.local/bin/mise hook-env -s bash)"`.
+hook instead: `~/.local/bin/mise hook-env …`.
 
 If you prefer a fixed environment for the whole session, write the output of
 [`mise env`](/cli/env.html) once instead. It is evaluated at session start, in

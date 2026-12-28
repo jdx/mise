@@ -467,7 +467,9 @@ impl ToolVersion {
             };
             return Ok(tv.with_before_date(opts.before_date));
         }
+        // Locked mode goes on to the check for a lock entry, which needs aliases resolved.
         if Self::defers_missing_lazy(&request, &opts)
+            && !Self::resolution_locked(config, &request, &opts)
             && backend.list_installed_versions().is_empty()
         {
             let version = request.version();
