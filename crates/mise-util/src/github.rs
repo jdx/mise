@@ -1763,6 +1763,13 @@ pub struct RepoDir {
     pub private: bool,
 }
 
+/// Whether mise-versions serves the files of `commit`. It takes full SHA-1
+/// commits only and answers 400 for one of a SHA-256 repository, which is never
+/// retried on GitHub.
+fn mirrors_commit(commit: &str) -> bool {
+    commit.len() == 40 && is_full_commit_sha(commit)
+}
+
 /// The files of the skill in the directory `path` (empty for the root) of
 /// `repo` at `commit`, from mise-versions. `None` where it is not the source for
 /// this repository's files or serves no such skill, which is then read with
@@ -1774,9 +1781,7 @@ pub async fn mirrored_skill(
     commit: &str,
     path: &str,
 ) -> Result<Option<Vec<crate::versions_host::GithubSkillFile>>> {
-    // mise-versions takes SHA-1 commits only
-    if commit.len() != 40 || !is_full_commit_sha(commit) || !mirrors_github_metadata(api_url, repo)
-    {
+    if !mirrors_commit(commit) || !mirrors_github_metadata(api_url, repo) {
         return Ok(None);
     }
     // A `url_replacements` rule for the listing or the files makes that the
@@ -1801,6 +1806,7 @@ pub async fn mirrored_skill(
 /// List `path` in `repo` at `commit`, a full commit SHA; an empty `path` is
 /// the repository's root. From mise-versions
 /// whenever it applies; the files themselves are on raw.githubusercontent.com.
+/// A SHA-256 commit is listed by GitHub (see [`mirrors_commit`]).
 pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) -> Result<RepoDir> {
     let url = format!(
         "{api_url}/repos/{repo}/contents/{}?ref={commit}",
@@ -1808,9 +1814,13 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
     );
     // A `url_replacements` rule for this listing makes it the source, with
     // the files fetched as for a private repository.
-    if mirrors_github_metadata(api_url, repo)
-        && !crate::versions_host::github_api_url_is_replaced(&url)
-    {
+    let mirrored = mirrors_github_metadata(api_url, repo)
+        && !crate::versions_host::github_api_url_is_replaced(&url);
+    let source = ListingSource::of(commit, mirrored);
+    if source == ListingSource::TypedApi {
+        return typed_repo_dir_from_api(&url, api_url, repo, commit, path).await;
+    }
+    if source == ListingSource::Mirror {
         let what = match path {
             "" => format!("the root of {repo} at {commit}"),
             _ => format!("{path} in {repo} at {commit}"),
@@ -1831,15 +1841,7 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         // directory is part of the tree a lock digests, so GitHub lists it.
         let mirrored = match mirrored {
             Err(err) if is_github_dir(path) && crate::versions_host::is_mirror_refusal(&err) => {
-                // Without credentials the repository can only be public (a
-                // private one would not have listed), so its files come from
-                // raw.githubusercontent.com as the rest of the tree's do. With
-                // credentials it may be private, which only the contents API
-                // can read.
-                let mut dir = repo_dir_from_api(&url, api_url, repo, path).await?;
-                dir.private = has_github_api_credentials();
-                retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
-                return Ok(dir);
+                return typed_repo_dir_from_api(&url, api_url, repo, commit, path).await;
             }
             other => other,
         };
@@ -1853,6 +1855,28 @@ pub async fn list_repo_dir(api_url: &str, repo: &str, commit: &str, path: &str) 
         }
     }
     repo_dir_from_api(&url, api_url, repo, path).await
+}
+
+/// Where [`list_repo_dir`] asks first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingSource {
+    /// mise-versions.
+    Mirror,
+    /// GitHub in its place, see [`typed_repo_dir_from_api`].
+    TypedApi,
+    /// GitHub, or what stands in for it, as mise-versions is not used.
+    Api,
+}
+
+impl ListingSource {
+    /// `mirrored` is whether mise-versions is asked about the repository.
+    fn of(commit: &str, mirrored: bool) -> Self {
+        match (mirrored, mirrors_commit(commit)) {
+            (true, true) => Self::Mirror,
+            (true, false) => Self::TypedApi,
+            (false, _) => Self::Api,
+        }
+    }
 }
 
 /// Whether `path` is the `.github` directory of a repository or inside it.
@@ -1875,6 +1899,25 @@ pub fn is_not_a_directory(err: &eyre::Report) -> bool {
         || err
             .downcast_ref::<crate::versions_host::GithubRetryFailed>()
             .is_some_and(|failed| failed.not_a_directory())
+}
+
+/// [`repo_dir_from_api`] for a listing mise-versions refuses, with the entry
+/// types it would have given.
+async fn typed_repo_dir_from_api(
+    url: &str,
+    api_url: &str,
+    repo: &str,
+    commit: &str,
+    path: &str,
+) -> Result<RepoDir> {
+    let mut dir = repo_dir_from_api(url, api_url, repo, path).await?;
+    // Without credentials the repository can only be public (a private one
+    // would not have listed), so its files come from raw.githubusercontent.com
+    // as those of a mirrored listing do. With credentials it may be private,
+    // which only the contents API can read.
+    dir.private = has_github_api_credentials();
+    retype_special_entries(api_url, repo, commit, path, &mut dir).await?;
+    Ok(dir)
 }
 
 /// [`list_repo_dir`] from the contents API `url`. The files are fetched
