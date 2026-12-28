@@ -867,6 +867,11 @@ pub(in crate::cli) fn set_index<'a>(
     read(cmd).map(drop)
 }
 
+/// A pathspec for `path` alone: git would take `a*b` for a pattern.
+fn literal(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| eyre!("{} is not valid UTF-8", path.display()))
@@ -885,7 +890,7 @@ pub(super) fn apply(root: &Path, links: &Gitlinks) -> Result<()> {
             let finish = checkouts.update_command();
             let undo = checkouts.unstage_command();
             warn!(
-                "the index still has the new commits, since restoring it failed: {back:#}. To finish the update, run `{finish}`. To undo it, run `{undo}` first"
+                "the index still has the new commits, since restoring it failed: {back:#}. To finish the update, run `{finish}`. To undo it, run `{undo}` and then `{finish}`"
             );
             return Err(err);
         }
@@ -921,6 +926,8 @@ struct Checkout {
     nested: Vec<(PathBuf, Head)>,
     /// Whether an index in it hid changes from `git status` already.
     hides: bool,
+    /// The files with its git config and that of `nested`, and what is in them.
+    configs: Vec<(PathBuf, Vec<u8>)>,
 }
 
 /// The commit and branch a repository has checked out.
@@ -979,6 +986,18 @@ impl Checkouts {
                 read_nested(root, path, &mut nested)?;
             }
             let hides = head.is_some() && hides_changes(root, path)?;
+            let mut configs = vec![];
+            if head.is_some() {
+                let nested = nested.iter().map(|(path, _)| path);
+                for path in std::iter::once(path).chain(nested) {
+                    let dir = root.join(path);
+                    let args = ["rev-parse", "--git-path", "config"];
+                    let config = dir.join(read(git(&dir).args(args))?);
+                    let bytes = std::fs::read(&config)
+                        .wrap_err_with(|| format!("reading {}", config.display()))?;
+                    configs.push((config, bytes));
+                }
+            }
             Ok(Checkout {
                 path: path_text(path)?.to_owned(),
                 from: from.clone(),
@@ -986,6 +1005,7 @@ impl Checkouts {
                 head,
                 nested,
                 hides,
+                configs,
             })
         });
         Ok(Self {
@@ -1023,7 +1043,8 @@ impl Checkouts {
     fn update_command(&self) -> String {
         let args = ["submodule", "update", "--checkout", "--recursive", "--"];
         let here = self.modules.iter().filter(|module| module.head.is_some());
-        self.command(args.into_iter().chain(here.map(|m| m.path.as_str())))
+        let here = here.map(|module| literal(&module.path)).collect_vec();
+        self.command(args.into_iter().chain(here.iter().map(String::as_str)))
     }
 
     /// What a person runs to have the index record the old commits again, and
@@ -1038,6 +1059,22 @@ impl Checkouts {
                 .into_iter()
                 .chain(args.iter().map(String::as_str)),
         )
+    }
+
+    /// What a run that cannot put anything back says about the submodules.
+    pub(in crate::cli) fn left_moved(&self) -> Option<String> {
+        if self.modules.is_empty() {
+            return None;
+        }
+        let paths = self.modules.iter().map(|module| &module.path).join(", ");
+        let undo = self.unstage_command();
+        let mut message = format!(
+            "these submodules can still have the new commits: {paths}. To undo that once the rest is solved, run `{undo}`"
+        );
+        if self.modules.iter().any(|module| module.head.is_some()) {
+            message += &format!(" and then `{}`", self.update_command());
+        }
+        Some(message)
     }
 
     fn command<'a>(&self, args: impl Iterator<Item = &'a str>) -> String {
@@ -1122,7 +1159,7 @@ impl Checkouts {
 
     fn submodule_update(&self, args: &[&str], which: impl Fn(&Checkout) -> bool) -> Result<()> {
         let paths = self.modules.iter().filter(|module| which(module));
-        let paths = paths.map(|module| module.path.as_str()).collect_vec();
+        let paths = paths.map(|module| literal(&module.path)).collect_vec();
         if paths.is_empty() {
             return Ok(());
         }
@@ -1180,8 +1217,17 @@ impl Checkouts {
     pub(in crate::cli) fn restore(&self) -> Result<()> {
         let mut failures = vec![];
         for module in &self.modules {
-            if let Err(err) = self.restore_one(module) {
-                failures.push(format!("{}: {err:#}", module.path));
+            // A task that checks out a submodule in it registers that there.
+            let configs = module.configs.iter().map(|(path, bytes)| {
+                if std::fs::read(path).ok().as_ref() == Some(bytes) {
+                    return Ok(());
+                }
+                std::fs::write(path, bytes).wrap_err_with(|| format!("writing {}", path.display()))
+            });
+            for result in [self.restore_one(module)].into_iter().chain(configs) {
+                if let Err(err) = result {
+                    failures.push(format!("{}: {err:#}", module.path));
+                }
             }
         }
         if !failures.is_empty() {
@@ -1195,7 +1241,7 @@ impl Checkouts {
         let Some(head) = &module.head else {
             if is_checked_out(&dir) {
                 let args = ["submodule", "--quiet", "deinit", "--force", "--"];
-                read(git(&self.root).args(args).arg(&module.path))?;
+                read(git(&self.root).args(args).arg(literal(&module.path)))?;
             }
             return Ok(());
         };
@@ -1253,7 +1299,8 @@ impl Checkouts {
             let args = ["submodule", "--quiet", "deinit", "--force", "--"];
             let parent_dir = self.root.join(parent);
             if is_checked_out(&self.root.join(&path)) {
-                read(git(&parent_dir).args(args).arg(path.strip_prefix(parent)?))?;
+                let path = literal(path_text(path.strip_prefix(parent)?)?);
+                read(git(&parent_dir).args(args).arg(path))?;
             }
         }
         Ok(())
@@ -1307,6 +1354,7 @@ mod tests {
             }),
             nested: vec![],
             hides: false,
+            configs: vec![],
         };
         let checkouts = Checkouts {
             root: "/my repo".into(),
@@ -1314,7 +1362,7 @@ mod tests {
         };
         assert_eq!(
             checkouts.update_command(),
-            "git -C '/my repo' submodule update --checkout --recursive -- 'a b'"
+            "git -C '/my repo' submodule update --checkout --recursive -- ':(literal)a b'"
         );
         assert_eq!(
             checkouts.unstage_command(),
@@ -1322,6 +1370,14 @@ mod tests {
                 "git -C '/my repo' update-index --cacheinfo '160000,{A},a b' --cacheinfo 160000,{A},c"
             )
         );
+        let left = checkouts.left_moved().unwrap();
+        assert!(left.contains("new commits: a b, c."), "{left}");
+        assert!(left.ends_with("-- ':(literal)a b'`"), "{left}");
+        let none = Checkouts {
+            root: "/".into(),
+            modules: vec![],
+        };
+        assert_eq!(none.left_moved(), None);
     }
 
     #[test]

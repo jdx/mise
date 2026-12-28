@@ -682,6 +682,7 @@ where
         .chain([config_result, head_result])
         .filter_map(Result::err)
         .map(|err| format!("{err:#}"))
+        .chain(start.checkouts.left_moved().filter(|_| !restore_git))
         .collect_vec();
     if let Ok(Some(pr)) = &result {
         miseprintln!("{}", pr.html_url);

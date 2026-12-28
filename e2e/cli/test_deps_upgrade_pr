@@ -551,6 +551,8 @@ git -C here submodule --quiet update --init late
 """
 [tasks.old-commit]
 run = "git -C here checkout -q main"
+[tasks.moved-head]
+run = "git commit -q --allow-empty -m moved"
 [tasks.hidden-edit]
 run = """
 git -C here update-index --assume-unchanged file
@@ -577,6 +579,15 @@ mise trust -q
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "the submodule here changed during verification"
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify old-commit" "submodules of submodules, which are not checked out: here/late."
 assert "git -C here branch --show-current" "main"
+# With another commit checked out nothing is put back, but how to do it is said.
+start=$(git rev-parse HEAD)
+assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify moved-head" "these submodules can still have the new commits: absent, here."
+git reset -q --soft "$start"
+git update-index --cacheinfo "160000,$old,absent" --cacheinfo "160000,$old,here"
+git submodule --quiet update --checkout --recursive -- ':(literal)here'
+assert_empty "git status --porcelain"
+git -C here switch -q main
+git -C here/inner switch -q main
 assert_fail_contains "mise deps upgrade git-submodule --pr --pr-verify hidden-edit" "the submodule here changed during verification"
 assert "cat here/file" "one"
 assert_not_contains "git -C here ls-files -v" "h file"
@@ -592,6 +603,7 @@ assert "git -C here/inner rev-parse HEAD" "$inner"
 assert "git -C here/inner branch --show-current" "main"
 assert_fail "test -e absent/.git"
 assert_fail "test -e here/late/.git"
+assert_fail "git -C here config --local --get-regexp '^submodule.late'"
 
 # Once the base has the commits, the pull request closes.
 for name in here absent; do git update-index --cacheinfo "160000,$new,$name"; done
