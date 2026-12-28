@@ -574,8 +574,8 @@ fn server_url(server: &str) -> Option<url::Url> {
 }
 
 /// Whether `server` is known to be a GitLab server: the environment names it, or
-/// mise or the glab CLI has a token for it. With
-/// `any_port`, another port of its host is enough.
+/// mise or the glab CLI has a token for it. With `any_port`, another port of its
+/// host is enough.
 pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
     let is_it = |name: &String| tokens::names_server(name, server, any_port);
     env_server().is_some_and(|named| tokens::is_same_server(&named, server, any_port))

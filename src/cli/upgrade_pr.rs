@@ -1795,6 +1795,20 @@ where
                 target.branch
             );
         }
+        // One request is good for one push. A box that stayed ticked after it
+        // would let a later run replace commits made since.
+        if repo.github().is_none() {
+            for comment in &boxes {
+                repo.untick_comment(number, comment)
+                    .await
+                    .wrap_err_with(|| {
+                        format!(
+                            "could not untick the rebase box of {}, so it was not rebased",
+                            repo.label(number)
+                        )
+                    })?;
+            }
+        }
     }
     // Auto-merge turned on earlier merges whatever is pushed. Unless the
     // checkout is the base's tip or behind it, the push carries its other

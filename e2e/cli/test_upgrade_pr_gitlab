@@ -263,6 +263,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 NOTES.append(note)
                 return self.send(201, note)
             case (_, "notes", id):
+                if method == "PUT" and flag("no-edits"):
+                    return self.send(403, {"message": "403 Forbidden"})
                 NOTES[int(id) - 1].update(body)
                 return self.send(200, NOTES[int(id) - 1])
         self.send(404, {"message": "404 Not Found"})
@@ -413,6 +415,11 @@ git branch -q -D someone
 assert_contains "mise upgrade --pr --group hex 2>&1" "has commits mise did not make"
 assert "git -C $REMOTE log -1 --format=%s mise/upgrade-hex" "someone's commit"
 tick 2
+# A box that cannot be unticked would ask again later, so nothing is replaced.
+touch "$API_LOG.no-edits"
+assert_fail_contains "mise upgrade --pr --pr-rebase 2" "could not untick the rebase box of merge request !2, so it was not rebased"
+rm "$API_LOG.no-edits"
+assert "git -C $REMOTE log -1 --format=%s mise/upgrade-hex" "someone's commit"
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-rebase 2 2>&1" "replacing the commits mise did not make on mise/upgrade-hex"
 assert_fail "git -C $REMOTE cat-file -e mise/upgrade-hex:someone.txt"
 assert_contains "state '.notes[1].body'" '- [ ] <!-- mise rebase -->'
