@@ -80,6 +80,8 @@ With these built-in groups:
   follow the branch `flake.nix` names. Cargo before 1.97 cannot hold back
   releases either: it takes the newest release with a warning unless you set
   `minimum_release_age` explicitly, which it then reports as an error.
+- Images in Kubernetes manifests are left alone; [add a `kubernetes`
+  group](/dev-tools/deps.html#kubernetes) for them.
 - An action or Docker image that names a tag moves to the new tag, and one that
   names a commit or digest moves to the new commit or digest. Nothing gets
   pinned that was not already pinned.

@@ -2,6 +2,7 @@
 //! the walk over its files they share.
 pub(super) mod actions;
 pub(super) mod docker;
+mod kubernetes;
 
 use std::path::{Path, PathBuf};
 

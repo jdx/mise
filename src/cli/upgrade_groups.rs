@@ -176,6 +176,11 @@ impl Declared {
         let mut found: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         let root = canonical(&self.root);
         let mut absent = vec![];
+        let groups = self.config.groups.iter();
+        let groups =
+            groups.filter(|(name, group)| shared.has_group(name) && group.enabled != Some(false));
+        let named = groups.flat_map(|(_, group)| group.providers.keys().cloned());
+        let named: BTreeSet<String> = named.collect();
         for (name, group) in &mut self.config.groups {
             if !shared.has_group(name) || group.enabled == Some(false) {
                 continue;
@@ -215,7 +220,7 @@ impl Declared {
                     }
                 }
                 if !found.contains_key(&dir) {
-                    let here = deps_upgrade::group::found_by_name(&dir).await?;
+                    let here = deps_upgrade::group::found_by_name(&dir, &named).await?;
                     found.insert(dir.clone(), here);
                 }
                 if !found[&dir].contains(provider) {
@@ -256,6 +261,7 @@ impl Declared {
         }
         let root = canonical(&self.root);
         let cwd = canonical(&std::env::current_dir()?);
+        let named = self.shared_providers.values().flatten().cloned().collect();
         let mut found: Option<BTreeSet<String>> = None;
         for (name, providers) in &self.shared_providers {
             let Some(group) = self.config.groups.get_mut(name) else {
@@ -265,7 +271,7 @@ impl Declared {
                 continue;
             }
             if found.is_none() {
-                found = Some(deps_upgrade::group::found_by_name(&cwd).await?);
+                found = Some(deps_upgrade::group::found_by_name(&cwd, &named).await?);
             }
             let lacks = providers
                 .iter()

@@ -1220,6 +1220,12 @@ sources = [".github/workflows/*.yml"]
 run = "docker build -t local-app ."
 sources = ["Dockerfile"]
 `,
+  "deps.kubernetes": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.kubernetes]
+run = "kubectl apply -k k8s"
+sources = ["k8s/**/*.yaml", "k8s/**/*.yml"]
+`,
   "deps.nix": toml`
 # Optional installation hook, independent of the built-in upgrade command
 [deps.nix]

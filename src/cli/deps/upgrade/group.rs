@@ -112,17 +112,20 @@ pub(in crate::cli) struct Found {
 /// groups run: package managers with a manifest and a lockfile, the project's
 /// own `[deps.<name>.upgrade]` providers, and the ones that plan ahead.
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
-    find(root, false).await
+    find(root, None).await
 }
 
-/// The names of the providers a group can take something from at `root` when it
-/// names them, which can be more than mise's own groups do.
-pub(in crate::cli) async fn found_by_name(root: &Path) -> Result<BTreeSet<String>> {
-    let found = find(root, true).await?;
+/// Those of the providers `named` by groups that have something to take at `root`,
+/// which can be more than mise's own groups do. Other planners are not asked.
+pub(in crate::cli) async fn found_by_name(
+    root: &Path,
+    named: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let found = find(root, Some(named)).await?;
     Ok(found.into_iter().map(|found| found.provider).collect())
 }
 
-async fn find(root: &Path, by_name: bool) -> Result<Vec<Found>> {
+async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found>> {
     let config = Config::get().await?;
     let custom = custom::found(&config, root).await?;
     // A project's own provider for a lockfile updates it instead.
@@ -152,7 +155,7 @@ async fn find(root: &Path, by_name: bool) -> Result<Vec<Found>> {
         release_age: plans,
     }));
     found.extend(
-        planner::found(root, by_name, owned)?
+        planner::found(root, named, owned)?
             .into_iter()
             .map(|(name, takes)| Found {
                 provider: name.to_string(),

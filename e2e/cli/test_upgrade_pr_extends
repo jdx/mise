@@ -295,9 +295,14 @@ share images.toml <<'TOML'
 docker = ["*"]
 minimum_release_age = "0s"
 
+[upgrade_prs.groups.cluster]
+kubernetes = ["*"]
+minimum_release_age = "0s"
+
 [upgrade_prs.groups.sub-images]
 dir = "sub"
 docker = ["*"]
+kubernetes = ["*"]
 minimum_release_age = "0s"
 TOML
 project_with <<<"[upgrade_prs]
@@ -323,14 +328,31 @@ PY
 # Neither a digest nor a numeric tag, so mise's own group leaves it alone. A
 # group that names docker pins it.
 echo "FROM 127.0.0.1:$HTTP_PORT/app:latest" | tee Dockerfile >sub/Dockerfile
+# Mise has no group of its own for kubernetes at all.
+cat >sub/pod.yaml <<YAML
+apiVersion: v1
+kind: Pod
+spec: {containers: [{image: "127.0.0.1:$HTTP_PORT/app:latest"}]}
+YAML
 # The project's group reads both files.
 images="images . docker,docker false 0s
-sub-images sub docker false 0s"
+cluster . kubernetes false 0s
+sub-images sub docker,kubernetes false 0s"
 assert "plan" "$images"
 assert "cd sub && plan" "$images"
 project_with </dev/null
 assert_not_contains "plan" "docker"
-rm Dockerfile sub/Dockerfile
+assert_not_contains "plan" "kubernetes"
+# Nor does it read manifests for shared groups that do not name kubernetes.
+printf 'apiVersion: v1\nkind: Pod\nspec: {containers: [{image: a:1}\n' >broken.yaml
+project_with <<<"[upgrade_prs]
+extends = \"${url/groups/images}\""
+assert_contains "mise upgrade --pr --dry-run 2>&1" "not updating images in broken.yaml"
+project_with <<<"[upgrade_prs]
+extends = \"$url\""
+assert_not_contains "mise upgrade --pr --dry-run 2>&1" "broken.yaml"
+rm broken.yaml
+rm Dockerfile sub/Dockerfile sub/pod.yaml
 
 echo "=== a branch is read on each run, and a commit stays what it was ==="
 project_with <<<"[upgrade_prs]

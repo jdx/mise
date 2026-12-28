@@ -22,6 +22,7 @@ use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes,
 const PLANNERS: &[&dyn Planner] = &[
     &ci::actions::Actions,
     &ci::docker::Docker,
+    &ci::docker::Kubernetes,
     &submodules::Submodules,
     &flakes::Flake,
     &terraform::Terraform,
@@ -172,11 +173,11 @@ pub(super) fn excluding_paths() -> String {
 }
 
 /// The planners with something to update at `root`, for mise's own groups or, with
-/// `by_name`, for groups that name them. Not the ones with a lock file that is
+/// `named`, those of them that groups name. Not the ones with a lock file that is
 /// `owned` by a provider of the project's.
 pub(super) fn found(
     root: &Path,
-    by_name: bool,
+    named: Option<&BTreeSet<String>>,
     owned: impl Fn(&Path) -> bool,
 ) -> Result<Vec<(&'static str, Takes)>> {
     let root = dunce::canonicalize(root)?;
@@ -188,9 +189,10 @@ pub(super) fn found(
         }
         // Files that cannot be read still get their group, which reports that
         // and leaves the others to run.
-        let used = match by_name {
-            true => planner.used_by_name(&root),
-            false => planner.used(&root),
+        let used = match named {
+            Some(named) if !named.contains(planner.name()) => return false,
+            Some(_) => planner.used_by_name(&root),
+            None => planner.used(&root),
         };
         used.unwrap_or_else(|err| {
             debug!("looking for {} updates: {err:#}", planner.name());
