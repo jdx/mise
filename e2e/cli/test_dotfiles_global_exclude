@@ -110,6 +110,44 @@ assert "readlink $HOME/.config/other/other.conf" "$DOTS/bar/.config/other/other.
 assert "cat $HOME/.config/other/README.md" "readme"
 assert_fail "test -e $DOTS/bar/.config/other/README.md"
 
+# A captured directory keeps its permissions.
+mkdir -p "$HOME/.config/private/nested" "$HOME/.config/private/node_modules"
+echo "private" >"$HOME/.config/private/nested/private.conf"
+echo "dep" >"$HOME/.config/private/node_modules/dep.js"
+chmod 700 "$HOME/.config/private" "$HOME/.config/private/nested"
+assert_succeed "mise dot add --yes --mode symlink-each --source $DOTS/private $HOME/.config/private"
+assert "readlink $HOME/.config/private/nested/private.conf" "$DOTS/private/nested/private.conf"
+assert_contains "ls -ld $DOTS/private" "drwx------"
+assert_contains "ls -ld $DOTS/private/nested" "drwx------"
+
+# In a dot_prefix group, the setting is matched against the names as they are
+# captured. A file another entry of the group deploys is not excluded: it is
+# captured with the rest.
+mkdir -p "$DOTS/dotted"
+cat <<EOF >mise.toml
+[settings.dotfiles]
+exclude = [".DS_Store", "node_modules"]
+
+[dotfile_groups.dotted]
+dot_prefix = true
+
+[dotfile_groups.dotted.entries]
+"~/.config/dotted/own.conf" = { mode = "copy" }
+EOF
+mkdir -p "$HOME/.config/dotted/node_modules"
+echo "dotted" >"$HOME/.config/dotted/dotted.conf"
+echo "own" >"$HOME/.config/dotted/own.conf"
+echo "store" >"$HOME/.config/dotted/.DS_Store"
+echo "dep" >"$HOME/.config/dotted/node_modules/dep.js"
+assert_succeed "mise dot add --yes --group dotted $HOME/.config/dotted"
+assert "readlink $HOME/.config/dotted/dotted.conf" "$DOTS/dotted/dot-config/dotted/dotted.conf"
+assert "cat $DOTS/dotted/dot-config/dotted/own.conf" "own"
+assert "cat $HOME/.config/dotted/.DS_Store" "store"
+assert "cat $HOME/.config/dotted/node_modules/dep.js" "dep"
+assert_fail "test -e $DOTS/dotted/dot-config/dotted/.DS_Store"
+assert_succeed "mise dot apply --yes"
+assert "cat $HOME/.config/dotted/own.conf" "own"
+
 # A directory that holds nothing excluded is captured whole.
 config '[".DS_Store"]'
 mkdir -p "$HOME/.config/whole/node_modules"

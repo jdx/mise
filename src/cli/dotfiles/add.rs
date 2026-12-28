@@ -580,11 +580,12 @@ impl DotfilesAdd {
                     if !self.no_apply && move_before_apply && !item.target.is_symlink() {
                         // files the entry excludes stay in the target, since
                         // apply would not link them back
-                        let deployed = if item.mode == FileMode::SymlinkEach && item.target.is_dir()
+                        let captured = if item.mode == FileMode::SymlinkEach && item.target.is_dir()
                         {
-                            system::files::files_beside_excluded(
+                            system::files::capture_beside_excluded(
                                 &item.managed_request(&config_path),
                                 &item.target,
+                                &item.source,
                             )?
                         } else {
                             None
@@ -595,15 +596,21 @@ impl DotfilesAdd {
                             [item.target.clone(), item.source.clone()],
                         )?;
                         remove_path(&item.source)?;
-                        match deployed {
-                            Some(files) => {
-                                file::create_dir_all(&item.source)?;
-                                for rel in files {
-                                    move_target(
-                                        &item.target.join(&rel),
-                                        &item.source.join(&rel),
-                                        &mut moved_targets,
-                                    )?;
+                        match captured {
+                            Some(captured) => {
+                                for (rel, is_dir) in captured {
+                                    let target = item.target.join(&rel);
+                                    let source = item.source.join(&rel);
+                                    if is_dir {
+                                        // a private directory stays private
+                                        file::create_dir_all(&source)?;
+                                        std::fs::set_permissions(
+                                            &source,
+                                            std::fs::metadata(&target)?.permissions(),
+                                        )?;
+                                    } else {
+                                        move_target(&target, &source, &mut moved_targets)?;
+                                    }
                                 }
                             }
                             None => move_target(&item.target, &item.source, &mut moved_targets)?,
@@ -993,6 +1000,7 @@ impl PlannedAdd {
             depends: vec![],
             requires_tools: false,
             only: vec![],
+            claimed: vec![],
             origin: crate::system::resources::ResourceOrigin {
                 config: config_path.to_path_buf(),
                 config_root: crate::config::config_file::config_root::config_root(config_path),

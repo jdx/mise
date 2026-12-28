@@ -1083,6 +1083,10 @@ pub struct FileRequest {
     /// narrowed to (see [`crate::target_filter`]). Empty means the whole tree;
     /// configuration never sets it
     pub only: Vec<PathBuf>,
+    /// the patterns in `exclude` that a dotfile group generated, for paths
+    /// another of its entries deploys. The walk skips those paths too, but no
+    /// `exclude` list asked to keep them out of the source
+    pub claimed: Vec<glob::Pattern>,
 }
 
 const SYMLINK_EACH_STATE_VERSION: u8 = 1;
@@ -2588,6 +2592,7 @@ fn merge_file_entry(
             depends: vec![],
             requires_tools: false,
             only: vec![],
+            claimed: vec![],
         };
         // a later file of the same directory (`config.local.toml` after
         // `config.toml`) repeating a track declaration overrides only what
@@ -2740,6 +2745,7 @@ fn merge_file_entry(
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
+                claimed: vec![],
             },
         );
         return;
@@ -2902,6 +2908,7 @@ fn merge_file_entry(
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
+                claimed: vec![],
             },
         );
         return;
@@ -2939,6 +2946,7 @@ fn merge_file_entry(
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
+                claimed: vec![],
             },
         );
         return;
@@ -2969,6 +2977,7 @@ fn merge_file_entry(
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
+                claimed: vec![],
             },
         );
         return;
@@ -3039,6 +3048,7 @@ fn merge_file_entry(
         depends,
         requires_tools,
         only: vec![],
+        claimed: vec![],
     }) {
         // after expansion, so each match maps on its own
         let mapped = if main_checkout == Some(true) {
@@ -3287,6 +3297,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             depends,
             requires_tools,
             only: vec![],
+            claimed: vec![],
         }];
     }
 
@@ -3350,6 +3361,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
             depends,
             requires_tools,
             only: vec![],
+            claimed: vec![],
             group,
         }];
     }
@@ -3397,6 +3409,7 @@ fn expand_request(req: FileRequest) -> Vec<FileRequest> {
                 depends: depends.clone(),
                 requires_tools,
                 only: vec![],
+                claimed: vec![],
             })
         })
         .collect()
@@ -5691,32 +5704,48 @@ pub fn with_global_exclude(mode: FileMode, mut exclude: Vec<glob::Pattern>) -> V
     exclude
 }
 
-/// The files in the live directory `path`, relative to it, that `req` deploys
-/// when it excludes something else there, and `None` when it excludes nothing.
-/// `path` is the target of `req` or a directory in it. Moving all of `path`
-/// into the source would take the excluded files away from the target, because
+/// What to capture from the live directory `live` into `stored`, the source of
+/// `req` or a directory in it, when an `exclude` list skips something there:
+/// each path relative to `live`, and whether it is a directory. A directory
+/// comes before what it holds. `None` when nothing is skipped and `live` can
+/// be moved as a whole.
+///
+/// Moving the skipped files too would take them away from the target, because
 /// apply does not link them back.
-pub fn files_beside_excluded(req: &FileRequest, path: &Path) -> Result<Option<Vec<PathBuf>>> {
-    if req.exclude.is_empty() {
+pub fn capture_beside_excluded(
+    req: &FileRequest,
+    live: &Path,
+    stored: &Path,
+) -> Result<Option<Vec<(PathBuf, bool)>>> {
+    let exclude = req
+        .exclude
+        .iter()
+        .filter(|pattern| !req.claimed.contains(pattern))
+        .cloned()
+        .collect_vec();
+    if exclude.is_empty() {
         return Ok(None);
     }
-    let mut files = vec![];
-    let mut excluded = false;
-    let mut walk = walkdir::WalkDir::new(path).sort_by_file_name().into_iter();
+    // names are stored as they are in `live`, so that is how the next walk of
+    // the source reads them, in a `dot_prefix` tree too
+    let stored = stored.strip_prefix(&req.source)?;
+    let mut captured = vec![];
+    let mut skipped = false;
+    let mut walk = walkdir::WalkDir::new(live).sort_by_file_name().into_iter();
     while let Some(entry) = walk.next() {
         let entry = entry?;
-        let rel = entry.path().strip_prefix(&req.target)?;
-        let source_rel = crate::dotfile_groups::source_rel_for(&req.source, rel, req.dot_prefix);
-        if !rel.as_os_str().is_empty() && is_excluded(&source_rel, &req.exclude) {
-            excluded = true;
-            if entry.file_type().is_dir() {
+        let rel = entry.path().strip_prefix(live)?;
+        let is_dir = entry.file_type().is_dir();
+        if !rel.as_os_str().is_empty() && is_excluded(&stored.join(rel), &exclude) {
+            skipped = true;
+            if is_dir {
                 walk.skip_current_dir();
             }
-        } else if !entry.file_type().is_dir() {
-            files.push(entry.path().strip_prefix(path)?.to_path_buf());
+        } else {
+            captured.push((rel.to_path_buf(), is_dir));
         }
     }
-    Ok(excluded.then_some(files))
+    Ok(skipped.then_some(captured))
 }
 
 /// Whether a source-relative (or entry-relative) path is dropped by the
@@ -11073,6 +11102,7 @@ variants = [{{ {field} = "linux" }}]"#
             depends: vec![],
             requires_tools: false,
             only: vec![],
+            claimed: vec![],
         }
     }
 
@@ -12111,6 +12141,7 @@ source = "oldrc""#,
             depends: vec![],
             requires_tools: false,
             only: vec![],
+            claimed: vec![],
         };
         let mut first = request(vec!["sessions"], true);
         first.override_from(request(vec!["cache"], true));
@@ -12266,6 +12297,7 @@ source = "oldrc""#,
             depends: vec![],
             requires_tools: false,
             only: vec![],
+            claimed: vec![],
         }
     }
 

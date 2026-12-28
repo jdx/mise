@@ -2235,6 +2235,7 @@ mod tests {
             depends: vec![],
             requires_tools: false,
             only: vec![],
+            claimed: vec![],
             dot_prefix: false,
         };
         // every path in the layer build_dotfiles_layer produces, so the
@@ -2323,6 +2324,7 @@ mod tests {
             depends: vec![],
             requires_tools: false,
             only: vec![],
+            claimed: vec![],
             dot_prefix: true,
         })
     }

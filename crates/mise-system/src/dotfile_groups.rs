@@ -421,7 +421,7 @@ fn expand_group(
                 .and_then(toml::Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            exclude.extend(cut.into_iter().map(toml::Value::String));
+            exclude.extend(cut.iter().cloned().map(toml::Value::String));
             table.insert("exclude".into(), toml::Value::Array(exclude));
         }
         // the group waits for its dependencies, and so does each of its entries
@@ -443,6 +443,7 @@ fn expand_group(
         if group.requires_tools {
             table.insert("requires_tools".into(), toml::Value::Boolean(true));
         }
+        let before = entry_requests.len();
         files::merge_group_toml_entry(
             entry.key,
             toml::Value::Table(table),
@@ -452,6 +453,10 @@ fn expand_group(
             vars,
             &mut entry_requests,
         )?;
+        let claimed = claimed_patterns(&cut);
+        for request in entry_requests.values_mut().skip(before) {
+            request.claimed.clone_from(&claimed);
+        }
         // the destinations as they deploy: a wildcard is expanded by now and
         // a variant selected, and an earlier entry's were checked with it
         if let Some((deployed, _)) = entry_requests
@@ -501,6 +506,7 @@ fn expand_group(
                 if let Ok(cut) = glob::Pattern::new(&format!("/{}", glob_escape_rel(&cut)))
                     && !outer.exclude.contains(&cut)
                 {
+                    outer.claimed.push(cut.clone());
                     outer.exclude.push(cut);
                 }
             }
@@ -548,6 +554,7 @@ fn expand_group(
             }
         }
     }
+    let claimed = claimed_patterns(&exclude[group.exclude.len()..]);
     let walks = mode != FileMode::Symlink;
     files::merge_group_entry(
         target_raw.clone(),
@@ -578,6 +585,9 @@ fn expand_group(
         origin,
         &mut merged,
     );
+    for request in merged.values_mut() {
+        request.claimed.clone_from(&claimed);
+    }
     merged.extend(entry_requests);
     Ok((
         merged.into_values().collect(),
@@ -590,6 +600,13 @@ fn expand_group(
             })
             .collect(),
     ))
+}
+
+/// The generated `cuts` as the patterns [`FileRequest::claimed`] holds.
+fn claimed_patterns(cuts: &[String]) -> Vec<glob::Pattern> {
+    cuts.iter()
+        .filter_map(|cut| glob::Pattern::new(cut).ok())
+        .collect()
 }
 
 /// One `[dotfile_groups.<name>.entries]` declaration, completed from its
