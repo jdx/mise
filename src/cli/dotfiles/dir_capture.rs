@@ -688,6 +688,32 @@ impl CapturedFile {
     }
 }
 
+/// `rel` as the directories in `root` list it. A filesystem that ignores case
+/// also finds it by other names.
+fn listed_spelling(root: &Path, rel: &Path) -> PathBuf {
+    let mut spelled = PathBuf::new();
+    for name in rel {
+        let dir = root.join(&spelled);
+        let found = entry_id(&dir.join(name)).and_then(|id| {
+            let names: Vec<_> = std::fs::read_dir(&dir)
+                .ok()?
+                .filter_map(|entry| Some(entry.ok()?.file_name()))
+                .collect();
+            if names.iter().any(|listed| listed == name) {
+                return None;
+            }
+            let lower = name.to_string_lossy().to_lowercase();
+            names
+                .into_iter()
+                .filter(|listed| entry_id(&dir.join(listed)) == Some(id))
+                // hard links to the file have its identity too
+                .max_by_key(|listed| listed.to_string_lossy().to_lowercase() == lower)
+        });
+        spelled.push(found.as_deref().unwrap_or(name));
+    }
+    spelled
+}
+
 /// The outermost paths in the source `root` that the live directory no longer
 /// has: neither one of its `names`, nor `reached` by a link in it.
 fn stale_paths(
@@ -698,13 +724,24 @@ fn stale_paths(
 ) -> Result<Vec<PathBuf>> {
     // directories that hold an excluded path, which has to stay
     let mut holds_excluded = HashSet::new();
+    let mut listed = HashSet::new();
     for entry in WalkDir::new(root).min_depth(1) {
         let entry = entry?;
         let rel = entry.path().strip_prefix(root)?;
         if excluded(rel) {
             holds_excluded.extend(rel.ancestors().skip(1).map(Path::to_path_buf));
         }
+        listed.insert(rel.to_path_buf());
     }
+    let spelled = |path: &PathBuf| {
+        if listed.contains(path) {
+            path.clone()
+        } else {
+            listed_spelling(root, path)
+        }
+    };
+    let names: HashSet<_> = names.iter().map(spelled).collect();
+    let reached: Vec<_> = reached.iter().map(spelled).collect();
     let mut stale = vec![];
     let mut walk = WalkDir::new(root).min_depth(1).into_iter();
     while let Some(entry) = walk.next() {
@@ -805,6 +842,32 @@ mod tests {
         store(&capture(&["x.conf", "y.conf"], &[]))?;
         assert!(file::read_to_string(source.join("x.conf"))?.ends_with("x.conf"));
         assert!(file::read_to_string(source.join("y.conf"))?.ends_with("y.conf"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_source_path_in_another_spelling_is_not_stale() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        file::create_dir_all(root.join("Dir"))?;
+        for name in ["x.conf", "gone.conf", "Dir/kept", "Dir/gone"] {
+            file::write(root.join(name), "")?;
+        }
+        std::fs::hard_link(root.join("x.conf"), root.join("a.conf"))?;
+        let stale = |names: &[&str], reached: &[&str]| -> Result<Vec<PathBuf>> {
+            let names = names.iter().map(PathBuf::from).collect();
+            let reached: Vec<_> = reached.iter().map(PathBuf::from).collect();
+            let mut stale = stale_paths(root, &names, &reached, |_| false)?;
+            stale.sort();
+            Ok(stale)
+        };
+        let gone = ["Dir/gone", "a.conf", "gone.conf"].map(|name| root.join(name));
+        assert_eq!(stale(&["x.conf", "Dir", "Dir/kept"], &[])?, gone);
+        // only where the filesystem ignores case
+        if root.join("X.CONF").exists() {
+            assert_eq!(stale(&["X.conf", "dir", "dir/Kept"], &[])?, gone);
+            assert_eq!(stale(&["dir"], &["X.conf", "dir/Kept"])?, gone);
+        }
         Ok(())
     }
 }

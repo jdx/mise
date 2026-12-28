@@ -397,6 +397,19 @@ if [ -e "$HOME/SHARED" ]; then
   assert "cat $HOME/two/X.conf" "second"
   assert "cat $HOME/shared/x.conf" "old"
   mv "$HOME/two/X.conf" "$HOME/two/x.conf"
+
+  # a live link that spells its source differently still keeps it
+  cp mise.toml mise.toml.bak
+  mkdir -p "$HOME/spelled" "$HOME/spelled-src"
+  echo kept >"$HOME/spelled-src/x.conf"
+  ln -s "$HOME/spelled-src/x.conf" "$HOME/spelled/X.conf"
+  cat >mise.toml <<EOF
+[dotfiles]
+"~/spelled" = { source = "$HOME/spelled-src", mode = "symlink" }
+EOF
+  assert_succeed "mise dot add --yes ~/spelled"
+  assert "cat $HOME/spelled-src/x.conf" "kept"
+  mv mise.toml.bak mise.toml
 fi
 # the first directory can also be the one that creates the source
 rm -rf "$HOME/shared"
