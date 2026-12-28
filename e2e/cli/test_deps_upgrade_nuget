@@ -84,6 +84,8 @@ if drift := os.environ.get("DRIFT"):
     if len(open(os.environ["CALLS"]).readlines()) == 1:
         open(drift, "a").write("\n")
 project = sys.argv[2]
+if sdk := os.environ.get("SDK"):
+    assert sdk in open(os.path.join(os.path.dirname(project), "global.json")).read()
 packages = {}
 for name, version in re.findall(r'Include="([^"]+)" Version="([^"]+)"', open(project).read()):
     needs = NEEDS.get((name, version), {})
@@ -258,6 +260,15 @@ cp ../before/* app/
 sed -i.bak '/Acme.Withdrawn/s/1.0.0/$(Gone)/' app/app.csproj
 assert_fail_contains "$upgrade --package Acme.Withdrawn --exclude-path old 2>&1" "and it is excluded"
 rm -r old shared
+cp ../before/* app/
+
+# The SDK it asks for counts, also when Git ignores the file that names it.
+git init -q
+echo global.json >.gitignore
+echo '{"sdk": {"version": "8.0.100"}}' >app/global.json
+SDK=8.0.100 $upgrade
+assert_contains "$versions" '"Acme.Needy":"1.1.0"'
+rm -rf .git .gitignore app/global.json
 cp ../before/* app/
 
 # An SDK can change what a lock has, and is in none itself.

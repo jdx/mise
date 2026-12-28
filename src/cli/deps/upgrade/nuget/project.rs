@@ -231,7 +231,13 @@ fn read(text: &str, path: &Path) -> Result<Read> {
         // MSBuild ignores case in the names of items and properties alone.
         if ITEMS.iter().any(|item| item.eq_ignore_ascii_case(name)) && !in_group("PropertyGroup") {
             let ids = attribute(node, "Include").or_else(|| attribute(node, "Update"));
-            let Some(ids) = ids else { continue };
+            let Some(ids) = ids else {
+                // In an ItemDefinitionGroup, it is for every package without its own.
+                for metadata_name in ["Version", "VersionOverride"] {
+                    read.parts.extend(counted(node, metadata_name));
+                }
+                continue;
+            };
             let ids = ids.value().split(';').map(str::trim);
             let ids = ids.filter(|id| !id.is_empty());
             // The names that come from a property, item or wildcard are not known.
@@ -1002,6 +1008,20 @@ mod tests {
         std::fs::remove_file(dir.path().join(".gitignore")).unwrap();
         std::fs::write(dir.path().join(IMPORTED[0]), "<Project>").unwrap();
         assert!(Project::read(dir.path(), &[]).unwrap().ignored.is_empty());
+    }
+
+    #[test]
+    fn a_property_that_is_a_default_stays() {
+        let project = |default: &str| {
+            format!(
+                "<Project><PropertyGroup><V>1.0.0</V></PropertyGroup>
+<ItemDefinitionGroup><PackageReference>{default}</PackageReference></ItemDefinitionGroup>
+<ItemGroup><PackageReference Include='A' Version='$(V)' /><PackageReference Include='B' /></ItemGroup></Project>"
+            )
+        };
+        assert_eq!(found(&[("a.csproj", &project(""))]).len(), 1);
+        let default = project("<Version>$(V)</Version>");
+        assert!(found(&[("a.csproj", &default)]).is_empty());
     }
 
     #[test]
