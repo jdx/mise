@@ -251,6 +251,20 @@ terraform = ["hashicorp/*"]
 TOML
 assert "$plan" "mise/upgrade-cloud hashicorp/azurerm"
 
+# What a group sees only in a path it skips is left to a later group.
+sed -i.bak '/groups.cloud/,$d' mise.toml
+rm mise.toml.bak
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.modules]
+terraform = ["acme/*"]
+exclude_paths = ["deploy"]
+bump = true
+[upgrade_prs.groups.rest]
+terraform = ["*"]
+bump = true
+TOML
+assert "$plan" "mise/upgrade-rest acme/vpc/aws,hashicorp/azurerm"
+
 # No request had a credential.
 assert_not_contains "cat $REQUESTS" "Bearer"
 assert_not_contains "cat $REQUESTS" "Basic"
