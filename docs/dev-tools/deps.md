@@ -632,7 +632,9 @@ for literal images in:
   the same names with `.yml`): the `image` of each service that Compose pulls.
   It skips a service with `build` or `pull_policy: never`, also when it gets them
   from an alias, a merge key or `extends`, and other services in the same file
-  that run its image. A service that extends one in another file is skipped too
+  that run its image. A service that extends one in another file is skipped too.
+  Each file is read on its own, so use `--exclude-path` for one whose images
+  another file builds
 - GitHub workflows: job containers and services
 
 It skips values with variables, and `localhost/` images, which are Podman's name

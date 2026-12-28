@@ -451,14 +451,34 @@ fn compose_images(text: &str) -> Result<Vec<Image<'_>>> {
         let Some(services) = doc.get("services") else {
             continue;
         };
+        let anchors = yaml_edit::AnchorRegistry::from_document(&doc);
         for name in &pulled {
-            let node = services.get(*name).and_then(|service| service.get("image"));
+            let node = services.get(*name);
+            let node = node.and_then(|service| service_image(service, &anchors));
             results.extend(node.and_then(|node| scalar_image(text, &node)));
         }
     }
     results.retain(|image| !own.contains(&image.reference.key()));
     results.sort_by_key(|i| i.span.start);
+    // Services can share one by an anchor.
+    results.dedup_by_key(|i| i.span.start);
     Ok(results)
+}
+
+/// Where the image of a Compose `service` is written: there, or where an alias
+/// or a merge key takes it from.
+fn service_image(
+    service: yaml_edit::YamlNode,
+    anchors: &yaml_edit::AnchorRegistry,
+) -> Option<yaml_edit::YamlNode> {
+    let service = match service.as_alias() {
+        Some(alias) => anchors.resolve_alias(alias).ok()?,
+        None => service,
+    };
+    let service = service.as_mapping()?.clone();
+    yaml_edit::MergedMapping::new(service, anchors)
+        .ok()?
+        .get("image")
 }
 
 /// A Compose service with those it extends in the same file, nearest first.
@@ -936,6 +956,21 @@ mod tests {
                 "{other}"
             );
         }
+    }
+
+    #[test]
+    fn compose_images_written_outside_a_service() {
+        let input = "x-image: &img postgres:16\nx-app: &app\n  image: 'redis:7.2' # shared\n  restart: always\nx-unused: {image: node:20}\nservices:\n  db: {image: *img}\n  a: {<<: *app}\n  b:\n    <<: [*app]\n    command: run\n  c: *app\n  d: {<<: *app, image: nginx:1}\n";
+        let images = compose_images(input).unwrap();
+        let spans = images.iter().map(|i| &input[i.span.clone()]);
+        assert_eq!(
+            spans.collect::<Vec<_>>(),
+            ["postgres:16", "redis:7.2", "nginx:1"]
+        );
+        // One that a service builds is left alone there too.
+        let input =
+            "x-app: &app {image: 'redis:7.2'}\nservices:\n  a: *app\n  b: {<<: *app, build: .}\n";
+        assert!(compose_images(input).unwrap().is_empty());
     }
 
     #[test]
