@@ -347,7 +347,11 @@ The notes come from GitHub releases in public repositories:
 - A section is not always the whole history. It has at most 20 releases and
   leaves out prereleases, unless the new version is one. If mise cannot find the
   old version's release, or several versions change at once, it has only the
-  releases of the new versions.
+  releases of the new versions. A section says when the old version is not among
+  the repository's latest 100 releases, because some in between may be missing
+  then.
+- Packages that your `.npmrc` takes from another npm registry are not looked up,
+  so their names are not sent to the public one.
 - Images, changelog files, and releases on GitLab or other servers are not read.
 - mise looks up at most 50 updates for each pull request, the ones your project
   names first. Notes that do not fit in the comment are shortened and link to
@@ -360,8 +364,9 @@ and sends links to GitHub through `redirect.github.com`, which adds no reference
 to the issues they point to.
 
 If mise cannot read some notes, for example because of a rate limit, the pull
-request opens without them, and notes that are already there for the same
-versions stay. To turn release notes off:
+request opens without them. Notes that an earlier run found for the same
+versions stay in the comment, and the next run looks again. To turn release
+notes off:
 
 ```toml [mise.toml]
 [upgrade_prs]

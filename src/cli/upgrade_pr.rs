@@ -1812,7 +1812,7 @@ where
             .filter_map(|lock| lock.dependency_names().ok())
             .flatten()
             .collect();
-        let items = notes::items(repo, &tools, &changes, &lock_changes, &direct);
+        let items = notes::items(repo, &tools, &changes, &lock_changes, &direct, &git.root);
         Box::pin(notes::publish(repo, &pull, &commit, items)).await;
     }
     Ok(Some(pull))
@@ -3510,16 +3510,14 @@ impl GithubRepo {
         }
     }
 
-    /// Writes `body` over the comment on `pull` that holds the release notes,
-    /// or comments it. Without notes (`empty`) only a comment that is there
-    /// already changes, and after a `partial` lookup only one about
-    /// other updates: the notes it has may be the ones missing now.
+    /// Writes the comment on `pull` that holds the release notes, or edits it.
+    /// `body` makes its text from the one it has. Without notes (`empty`) only
+    /// a comment that is there already changes.
     async fn put_notes(
         &self,
         pull: &PullRequest,
-        body: &str,
+        body: impl Fn(&str) -> String,
         empty: bool,
-        partial: bool,
     ) -> Result<()> {
         let found = self
             .comments_with(pull.number, pull.user.as_ref(), |body| {
@@ -3527,15 +3525,12 @@ impl GithubRepo {
             })
             .await?;
         if let Some(comment) = found.own.first() {
-            // GitHub can send a comment back without its last line break.
-            let same = comment
-                .body
-                .as_deref()
-                .is_some_and(|now| now.replace("\r\n", "\n").trim_end() == body.trim_end());
             let now = comment.body.as_deref().unwrap_or_default();
-            return match same || (partial && notes::same_updates(now, body)) {
+            let body = body(now);
+            // GitHub can send a comment back without its last line break.
+            return match now.replace("\r\n", "\n").trim_end() == body.trim_end() {
                 true => Ok(()),
-                false => self.edit_comment(comment.id, body).await,
+                false => self.edit_comment(comment.id, &body).await,
             };
         }
         // As with the rebase box, a token that is not the author's would add
@@ -3543,7 +3538,7 @@ impl GithubRepo {
         if empty || (found.other && !self.comments_as(pull.user.as_ref()).await?) {
             return Ok(());
         }
-        self.comment(pull.number, body).await
+        self.comment(pull.number, &body("")).await
     }
 
     /// The commit pull request `number` is at.

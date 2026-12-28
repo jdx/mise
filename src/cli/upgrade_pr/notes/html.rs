@@ -209,8 +209,11 @@ impl Writer<'_> {
             .filter(|(_, c)| c.is_whitespace())
             .map(|(i, _)| i)
             .collect_vec();
-        let fit = words.partition_point(|end| html(&text[..*end]).len() <= self.room());
-        if let Some(end) = fit.checked_sub(1).map(|i| words[i])
+        let fits = |end: usize| html(&text[..end]).len() <= self.room();
+        let near = words.partition_point(|end| fits(*end));
+        // A word can make the ones before it shorter, such as the rest of a
+        // link, so the search may end next to one that fits.
+        if let Some(end) = words[..near].iter().copied().rev().find(|end| fits(*end))
             && !text[..end].trim().is_empty()
         {
             self.shown |= self.push(&html(&text[..end]));
