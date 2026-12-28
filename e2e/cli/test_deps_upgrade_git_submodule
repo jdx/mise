@@ -70,7 +70,7 @@ git -C "$remotes/tagged" tag v3.0.0-rc1
 git -C "$remotes/followed" switch -q next
 commit followed two 2020-02-01T00:00:00Z
 
-show() { echo "$upgrade $* --dry-run --json | jq -r 'map(\"\(.name) \(.to) \(.breaking) \(.deferred)\") | join(\"\n\")'"; }
+show() { printf '%s\n' "$upgrade $* --dry-run --json | jq -r 'map(\"\(.name) \(.to) \(.breaking) \(.deferred)\") | join(\"\n\")'"; }
 # One on a branch goes to its tip, and one on a version tag to the next tag; a
 # tag with a new leading number needs --bump. Pre-releases are left out.
 assert "$(show)" "followed $(at followed next) false false
