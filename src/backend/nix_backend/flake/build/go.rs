@@ -679,18 +679,21 @@ mod tests {
         let names = ["a", "b", "c"].map(|name| format!("example.org/{name}@v1.0.0"));
         let mut downloads = Approvals::new(&names, None)?.unwrap().downloads(dir.path());
         let url = |name| format!("https://proxy.golang.org/example.org/{name}/@v/v1.0.0.zip");
-        // Larger than the old limit for all modules.
-        let size = 129 << 20;
+        // Larger than the old limit for a module.
+        let size = 33 << 20;
         let mut archive = downloads.request(&url("a"), |_| Ok(io::repeat(7).take(size)))?;
         assert_eq!(io::copy(&mut archive, &mut io::sink())?, size);
         // It is not in memory, and nobody else sees the file.
         assert_eq!(downloads.spool.as_ref().unwrap().metadata()?.len(), size);
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
-        let error = downloads.request(&url("b"), |_| Ok(io::repeat(7).take(MAX_ZIP + 1)));
+        // The limit of a `.mod` file, since a test should not write a whole ZIP of 500 MiB.
+        let file = "https://proxy.golang.org/example.org/b/@v/v1.0.0.mod";
+        downloads.urls.insert(file.into());
+        let error = downloads.request(file, |_| Ok(io::repeat(7).take(MAX_MOD + 1)));
         let error = error.err().unwrap().to_string();
         assert_eq!(
             error,
-            "example.org/b/@v/v1.0.0.zip is over 500 MiB, the most that a file of a Go module can have"
+            "example.org/b/@v/v1.0.0.mod is over 16 MiB, the most that a file of a Go module can have"
         );
         downloads.remaining = 3;
         let error = downloads.request(&url("c"), |_| Ok(&b"more"[..]));
