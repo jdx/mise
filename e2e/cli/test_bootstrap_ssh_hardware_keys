@@ -60,7 +60,12 @@ done
 umask 077
 {
   echo "-----BEGIN TSS2 PRIVATE KEY-----"
-  cut -d' ' -f2 <<<"$PUB"
+  # a whole key file, which mise checks, with nothing real sealed in it
+  {
+    printf '\x30\x5c\x06\x06\x67\x81\x05\x0a\x01\x03\x02\x04\x40\x00\x00\x01\x04\x42\x00\x40'
+    cut -d' ' -f2 <<<"$PUB" | base64 -d | tail -c 64
+    printf '\x04\x08\x00\x06sealed'
+  } | base64
   echo "-----END TSS2 PRIVATE KEY-----"
 } >"\$file.tpm"
 echo "$PUB \$comment" >"\$file.pub"

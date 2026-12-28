@@ -90,8 +90,7 @@ fn public_key_of(private: &str) -> Option<AuthorizedKey> {
     for _ in 0..3 {
         field()?;
     }
-    // the number of keys, always 1, is not a string: it reads as an empty
-    // field of length 1 and the first byte of the key's length
+    // the number of keys, always 1
     let rest = rest.strip_prefix(1u32.to_be_bytes().as_slice())?;
     let (length, tail) = rest.split_first_chunk::<4>()?;
     let blob = tail.get(..u32::from_be_bytes(*length) as usize)?;
@@ -154,42 +153,35 @@ fn state_of(
             )),
         };
     }
+    if let Some(public_key) = public_key {
+        // The public half says which key this is, whatever its label.
+        return match public_key.as_ref().and_then(find) {
+            Some(identity) if identity.is_held() => KeyState::Incomplete {
+                missing: path.display().to_string(),
+            },
+            Some(identity) => exportable(identity),
+            None => blocked(format!(
+                "{} exists without {}; move it away or set another name",
+                public_path.display(),
+                path.display()
+            )),
+        };
+    }
     let labelled = identities
         .iter()
         .filter(|identity| identity.label == label(name))
         .collect::<Vec<_>>();
-    let identity = match labelled.as_slice() {
-        [] if public.is_none() => return KeyState::Missing { obstacle: None },
-        [] => None,
-        [identity] => Some(*identity),
-        _ => {
-            return blocked(format!(
-                "this account has {} keys labelled '{}'; delete the ones you do not use with `sc_auth delete-ctk-identity -h <hash>`",
-                labelled.len(),
-                label(name)
-            ));
-        }
-    };
-    if let Some(public) = &public_key
-        && public
-            .as_ref()
-            .and_then(find)
-            .is_none_or(|found| Some(found) != identity)
-    {
-        return blocked(format!(
-            "{} exists without {}; move it away or set another name",
-            public_path.display(),
-            path.display()
-        ));
-    }
-    match identity {
-        Some(identity) if !identity.is_held() => exportable(identity),
-        _ if public.is_some() => KeyState::Incomplete {
-            missing: path.display().to_string(),
-        },
-        _ => KeyState::Incomplete {
+    match labelled.as_slice() {
+        [] => KeyState::Missing { obstacle: None },
+        [identity] if identity.is_held() => KeyState::Incomplete {
             missing: format!("{} and its .pub file", path.display()),
         },
+        [identity] => exportable(identity),
+        _ => blocked(format!(
+            "this account has {} keys labelled '{}'; delete the ones you do not use with `sc_auth delete-ctk-identity -h <hash>`",
+            labelled.len(),
+            label(name)
+        )),
     }
 }
 
@@ -202,7 +194,7 @@ mod macos {
 
     use nix::unistd::{Uid, geteuid};
 
-    use super::super::account::Account;
+    use super::super::account::{Account, read};
     use super::*;
 
     const SC_AUTH: &str = "/usr/sbin/sc_auth";
@@ -219,22 +211,28 @@ mod macos {
         Ok(())
     }
 
-    /// `sc_auth` finds the account's keys through its login session.
-    pub(in super::super) fn enter_session(uid: Uid) -> Vec<String> {
-        vec![LAUNCHCTL.to_string(), "asuser".to_string(), uid.to_string()]
+    /// The user id whose login session this process is in.
+    fn session_uid() -> Result<String> {
+        let output = std::process::Command::new(LAUNCHCTL)
+            .arg("manageruid")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .wrap_err("failed to run launchctl manageruid")?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// The command that enters the account's login session, through which
+    /// `sc_auth` finds its keys. Needs root.
+    pub(in super::super) fn login_session(uid: Uid) -> Result<Option<Vec<String>>> {
+        let uid = uid.to_string();
+        Ok((session_uid()? != uid).then(|| vec![LAUNCHCTL.to_string(), "asuser".to_string(), uid]))
     }
 
     /// Whether to reach your own key through the helper: this process may run
     /// as you inside another login session, as under `sudo -u`, where a key
     /// would end up in that session's keychain.
     pub(in super::super) fn needs_helper(account: &Account, _mode: Mode) -> Result<Option<String>> {
-        let output = std::process::Command::new(LAUNCHCTL)
-            .arg("manageruid")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .wrap_err("failed to run launchctl manageruid")?;
-        let session = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok((session != geteuid().to_string()).then(|| {
+        Ok((session_uid()? != geteuid().to_string()).then(|| {
             format!(
                 "mise runs as '{}' but not in its login session, which its Secure Enclave keys belong to; log in as '{}', or let mise use sudo",
                 account.name, account.name
@@ -269,14 +267,6 @@ mod macos {
         text.trim().to_string()
     }
 
-    fn read(path: &Path) -> Result<Option<String>> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(Some(text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).wrap_err_with(|| format!("failed to read {}", path.display())),
-        }
-    }
-
     pub(in super::super) fn inspect(account: &Account, name: &str) -> Result<KeyState> {
         let path = account.ssh_directory().join(name);
         Ok(state_of(
@@ -301,15 +291,23 @@ mod macos {
         if let KeyState::Missing { .. } = state {
             create_identity(account, name)?;
         }
+        // as in `state_of`: a public half that is left says which key it is
+        let public = read(&public_path)?
+            .as_deref()
+            .and_then(parse_public_file)
+            .map(|key| key.fingerprint());
         let label = label(name);
         let identities = identities(account)?;
-        let Some(identity) = identities.iter().find(|identity| identity.label == label) else {
-            bail!("the Secure Enclave has no key labelled '{label}'");
+        let Some(identity) = identities.iter().find(|identity| match &public {
+            Some(fingerprint) => identity.fingerprint == *fingerprint,
+            None => identity.label == label,
+        }) else {
+            bail!("the Secure Enclave has no key for {}", path.display());
         };
         let (directory, reference, key) = export(account, identity, identities.len())?;
         account.link(&reference, &path)?;
         drop(directory);
-        if !public_path.exists() {
+        if public.is_none() {
             account.write_public(&public_path, &key)?;
         }
         Ok(())
@@ -505,6 +503,15 @@ p-256    SHA256:avwl0+3Hw2R5xo6o4Rstj9BsM9HdKw151eDcx4iQh64 bio  two words      
             state(None, Some(PUBLIC), &held),
             KeyState::Incomplete { .. }
         ));
+        // a key made by hand, under a label of its own, by its public half
+        let mut renamed = held.clone();
+        renamed[0].label = "ssh".to_string();
+        assert_eq!(
+            state(None, Some(PUBLIC), &renamed),
+            KeyState::Incomplete {
+                missing: "/Users/deploy/.ssh/id_hardware".to_string()
+            }
+        );
         assert_eq!(state(None, None, &[]), KeyState::Missing { obstacle: None });
         let twice = [held[0].clone(), held[0].clone()];
         assert!(reason(state(None, None, &twice)).contains("2 keys labelled"));

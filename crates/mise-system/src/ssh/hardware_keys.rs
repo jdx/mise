@@ -254,10 +254,12 @@ fn validate_name(name: &str) -> Result<()> {
             "name '{name}' must be a file name of letters, digits, '_', '.' and '-', starting with a letter, digit or '_'"
         );
     }
-    if name.ends_with(".pub") || name.ends_with(".tpm") {
+    // a Mac's file system usually ignores case
+    let lowercase = name.to_ascii_lowercase();
+    if lowercase.ends_with(".pub") || lowercase.ends_with(".tpm") {
         bail!("name '{name}' must not end in .pub or .tpm; mise adds those itself");
     }
-    if RESERVED_NAMES.contains(&name) {
+    if RESERVED_NAMES.contains(&lowercase.as_str()) {
         bail!("name '{name}' is a file that ssh or sshd uses for something else");
     }
     Ok(())
@@ -304,7 +306,7 @@ pub use account::run_privileged_plan_from_stdin;
 
 #[cfg(unix)]
 mod account {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Output, Stdio};
@@ -316,12 +318,27 @@ mod account {
     /// The search path for another account, whose own is not known.
     const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
+    /// The arguments that make mise the helper.
+    const HELPER: [&str; 5] = [
+        "--no-config",
+        "--no-env",
+        "--no-hooks",
+        "bootstrap",
+        "__ssh-hardware-key",
+    ];
+
     /// What the helper is asked to do, for one account.
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Clone, Debug, Serialize, Deserialize)]
     struct Plan {
         mode: Mode,
         user: String,
         name: String,
+        /// For your own user the `$HOME` mise uses, which need not be the one
+        /// the account database names.
+        home: PathBuf,
+        /// Set once the helper has entered the account's login session.
+        #[serde(default)]
+        in_session: bool,
         /// The `PATH` to find tools in; unset for another account, which gets
         /// the system's.
         search_path: Option<String>,
@@ -368,24 +385,14 @@ mod account {
                 mode,
                 user: account.name.clone(),
                 name: self.name.clone(),
+                home: self.home.clone(),
+                in_session: false,
                 search_path: own.then(|| account.search_path.clone()),
             };
             let executable = std::env::current_exe()?.to_string_lossy().to_string();
-            let mut command = hardware::enter_session(user.uid);
-            command.push(executable);
-            command.extend(
-                [
-                    "--no-config",
-                    "--no-env",
-                    "--no-hooks",
-                    "bootstrap",
-                    "__ssh-hardware-key",
-                ]
-                .map(String::from),
-            );
             let output = crate::sudo::run_with_input_output(
-                &command[0],
-                &command[1..],
+                &executable,
+                &HELPER.map(String::from),
                 &serde_json::to_vec(&plan)?,
             );
             let output = match elevate {
@@ -407,6 +414,35 @@ mod account {
         Ok(())
     }
 
+    /// Run the helper again under `session`, a command that enters the
+    /// account's login session. That command needs root, and the helper has
+    /// it: sudo is only ever asked to run mise.
+    fn run_in_session(plan: &Plan, session: &[String]) -> Result<KeyState> {
+        let plan = Plan {
+            in_session: true,
+            ..plan.clone()
+        };
+        let mut child = Command::new(&session[0])
+            .args(&session[1..])
+            .arg(std::env::current_exe()?)
+            .args(HELPER)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .wrap_err_with(|| format!("failed to run {}", session[0]))?;
+        child
+            .stdin
+            .take()
+            .expect("piped stdin is available")
+            .write_all(&serde_json::to_vec(&plan)?)?;
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            bail!("{} failed: {}", session.join(" "), output.status);
+        }
+        let reply: Reply = serde_json::from_slice(&output.stdout)?;
+        reply.result.map_err(|error| eyre::eyre!(error))
+    }
+
     fn run_plan(plan: &Plan) -> Result<KeyState> {
         let Some(user) = mise_util::unix_accounts::user_by_name(&plan.user)? else {
             bail!("user '{}' does not exist", plan.user);
@@ -415,17 +451,45 @@ mod account {
         if !geteuid().is_root() {
             bail!("the hardware key helper needs root");
         }
+        if !plan.in_session
+            && let Some(session) = hardware::login_session(user.uid)?
+        {
+            return run_in_session(plan, &session);
+        }
         crate::account_tools::drop_privileges(user.uid, user.gid, &groups)
             .wrap_err_with(|| format!("failed to become user '{}'", user.name))?;
         Account {
             name: user.name,
-            home: user.dir,
+            home: plan.home.clone(),
             search_path: plan
                 .search_path
                 .clone()
                 .unwrap_or_else(|| DEFAULT_PATH.to_string()),
         }
         .run(&plan.name, plan.mode)
+    }
+
+    /// Read a file of the account's, or `None` when there is none. Anything
+    /// but a regular file is an error: a named pipe would never end.
+    pub(super) fn read(path: &Path) -> Result<Option<String>> {
+        let mut text = String::new();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path);
+        let result = match file {
+            Ok(file) if !file.metadata()?.is_file() => bail!(
+                "{} is not a regular file; move it away or set another name",
+                path.display()
+            ),
+            Ok(mut file) => file.read_to_string(&mut text),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(_) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).wrap_err_with(|| format!("failed to read {}", path.display())),
+        }
     }
 
     impl Account {
@@ -481,27 +545,31 @@ mod account {
                 })
         }
 
-        /// Give a finished private file its name. Fails when the name is taken.
+        /// Give a finished file its name. Fails when the name is taken.
         pub(super) fn link(&self, from: &Path, to: &Path) -> Result<()> {
             std::fs::hard_link(from, to).wrap_err_with(|| {
                 format!("failed to create {}; mise replaces nothing", to.display())
             })
         }
 
-        /// Write a new `.pub` file. Fails when the name is taken.
+        /// Write a new `.pub` file, whole or not at all: part of one would
+        /// be in the way of the next apply. Fails when the name is taken.
         pub(super) fn write_public(&self, path: &Path, key: &AuthorizedKey) -> Result<()> {
             let line = AuthorizedKey {
                 comment: self.comment(),
                 ..key.clone()
             }
             .line();
+            let directory = self.temporary_directory()?;
+            let temporary = directory.path().join("public");
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o644)
-                .open(path)
+                .open(&temporary)
                 .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
-                .wrap_err_with(|| format!("failed to create {}", path.display()))
+                .wrap_err_with(|| format!("failed to write {}", path.display()))?;
+            self.link(&temporary, path)
         }
 
         /// `user@host`, as `ssh-keygen` names a key.
@@ -593,6 +661,8 @@ mod tests {
             "id.tpm",
             "config",
             "authorized_keys",
+            "Config",
+            "id.PUB",
         ] {
             assert!(validate_name(name).is_err(), "{name:?}");
         }

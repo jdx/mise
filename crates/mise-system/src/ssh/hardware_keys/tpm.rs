@@ -9,28 +9,76 @@
 use super::*;
 
 const TPM_HEADER: &str = "-----BEGIN TSS2 PRIVATE KEY-----";
+const TPM_FOOTER: &str = "-----END TSS2 PRIVATE KEY-----";
 
-/// Whether the TPM key file in `pem` holds the public half `key`. The
-/// file keeps the public half in the clear, next to the sealed private one.
-fn holds_public_key(pem: &str, key: &AuthorizedKey) -> bool {
+/// The object identifier of a key that a TPM can load, 2.23.133.10.1.3.
+const LOADABLE_KEY: &[u8] = b"\x67\x81\x05\x0a\x01\x03";
+
+/// Split the first element off DER data: its tag, its content, and the rest.
+fn der_element(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&[tag, first], rest) = data.split_first_chunk::<2>()?;
+    let (length, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        // the length is in the next few bytes
+        let (bytes, rest) = rest.split_at_checked(usize::from(first & 0x7f))?;
+        let length = bytes.iter().try_fold(0usize, |length, byte| {
+            length.checked_mul(256)?.checked_add(usize::from(*byte))
+        })?;
+        (length, rest)
+    };
+    let (content, rest) = rest.split_at_checked(length)?;
+    Some((tag, content, rest))
+}
+
+/// The public half in the TPM key file `pem`, as the TPM stores it, or `None`
+/// when that is not a whole TPM key.
+///
+/// The file is a DER sequence: the kind of key, optional fields, and last
+/// the public half in the clear and the sealed private one. Each half starts
+/// with its own length.
+fn public_half(pem: &str) -> Option<Vec<u8>> {
     use base64::Engine;
-    let decode = |text: &str| base64::prelude::BASE64_STANDARD.decode(text).ok();
     let body = pem
-        .lines()
-        .skip_while(|line| line.trim() != TPM_HEADER)
-        .skip(1)
-        .take_while(|line| !line.starts_with("-----"))
-        .map(str::trim)
+        .trim()
+        .strip_prefix(TPM_HEADER)?
+        .strip_suffix(TPM_FOOTER)?
+        .split_whitespace()
         .collect::<String>();
-    let (Some(body), Some(blob)) = (decode(&body), decode(&key.blob)) else {
+    let der = base64::prelude::BASE64_STANDARD.decode(body).ok()?;
+    let (0x30, mut rest, []) = der_element(&der)? else {
+        return None;
+    };
+    let mut elements = vec![];
+    while !rest.is_empty() {
+        let (tag, content, tail) = der_element(rest)?;
+        elements.push((tag, content));
+        rest = tail;
+    }
+    let [(0x06, LOADABLE_KEY), .., (0x04, public), (0x04, private)] = elements.as_slice() else {
+        return None;
+    };
+    let sized = |half: &[u8]| {
+        half.split_first_chunk::<2>().is_some_and(|(length, data)| {
+            !data.is_empty() && usize::from(u16::from_be_bytes(*length)) == data.len()
+        })
+    };
+    (sized(public) && sized(private)).then(|| public.to_vec())
+}
+
+/// Whether `public`, from a TPM key file, is the key in a `.pub` file.
+fn is_public_half(public: &[u8], key: &AuthorizedKey) -> bool {
+    use base64::Engine;
+    let Ok(blob) = base64::prelude::BASE64_STANDARD.decode(&key.blob) else {
         return false;
     };
-    // Both kinds of key a TPM makes end in the number that identifies them,
-    // y of an ECDSA point or the RSA modulus.
-    let Some(end) = blob.len().checked_sub(32).map(|start| &blob[start..]) else {
+    // Both end in the number that identifies the key, y of an ECDSA point or
+    // the RSA modulus. A TPM may leave out zeros at its start.
+    let Some(start) = blob.len().checked_sub(32) else {
         return false;
     };
-    body.windows(end.len()).any(|window| window == end)
+    let zeros = blob[start..].iter().take_while(|byte| **byte == 0).count();
+    public.ends_with(&blob[start + zeros..])
 }
 
 /// What the files of one key say, before the TPM is asked anything.
@@ -59,19 +107,19 @@ fn state_of_files(
             None => KeyState::Missing { obstacle: None },
         };
     };
-    if !sealed.trim_start().starts_with(TPM_HEADER) {
+    let Some(public_half) = public_half(sealed) else {
         return blocked(format!(
-            "{} is not a TPM key; move it away or set another name",
+            "{} is not a TPM key, or it is damaged; move it away or set another name",
             sealed_path.display()
         ));
-    }
+    };
     let Some(public) = public else {
         return KeyState::Incomplete {
             missing: public_path.display().to_string(),
         };
     };
     match parse_public_file(public) {
-        Some(key) if holds_public_key(sealed, &key) => KeyState::Present {
+        Some(key) if is_public_half(&public_half, &key) => KeyState::Present {
             public_key: key.line(),
         },
         _ => blocked(format!(
@@ -91,7 +139,7 @@ mod linux {
 
     use nix::unistd::Uid;
 
-    use super::super::account::Account;
+    use super::super::account::{Account, read};
     use super::*;
 
     /// The TPM behind the kernel's resource manager, which `ssh-tpm-keygen` opens.
@@ -102,9 +150,9 @@ mod linux {
         Ok(())
     }
 
-    /// Root enters no session on Linux.
-    pub(in super::super) fn enter_session(_uid: Uid) -> Vec<String> {
-        vec![]
+    /// The TPM is reached through a group, not a login session.
+    pub(in super::super) fn login_session(_uid: Uid) -> Result<Option<Vec<String>>> {
+        Ok(None)
     }
 
     /// Whether to reach your own key through the helper: `[bootstrap.users]`
@@ -175,14 +223,6 @@ mod linux {
                 account.search_path
             )
         })
-    }
-
-    fn read(path: &Path) -> Result<Option<String>> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Ok(Some(text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).wrap_err_with(|| format!("failed to read {}", path.display())),
-        }
     }
 
     pub(in super::super) fn inspect(account: &Account, name: &str) -> Result<KeyState> {
@@ -258,7 +298,7 @@ mod linux {
         let Some(key) = key.filter(|key| key.kind == KEY_TYPE) else {
             bail!("ssh-tpm-keygen wrote no {KEY_TYPE} public key");
         };
-        if !holds_public_key(&read(&sealed)?, &key) {
+        if !public_half(&read(&sealed)?).is_some_and(|half| is_public_half(&half, &key)) {
             bail!("ssh-tpm-keygen did not write a TPM key");
         }
         account.link(&sealed, &sealed_path)?;
@@ -273,17 +313,50 @@ mod tests {
 
     const PUBLIC: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBDF8ui0ORl/Abze/g20BYijE4hFFtXr6pII+T5NyQBsfwp8cemP10sSOp7+a7r4mAMDMRX74VnzU+QD5x+Nv1tU= deploy@host";
 
-    /// A file shaped like a TPM key: the public point somewhere in the DER.
-    fn sealed() -> String {
+    fn element(tag: u8, content: &[u8]) -> Vec<u8> {
+        let length = match u8::try_from(content.len()).unwrap() {
+            short @ ..0x80 => vec![short],
+            long => vec![0x81, long],
+        };
+        [vec![tag], length, content.to_vec()].concat()
+    }
+
+    fn pem(der: &[u8]) -> String {
+        format!(
+            "{TPM_HEADER}\n{}\n{TPM_FOOTER}\n",
+            base64::prelude::BASE64_STANDARD.encode(der)
+        )
+    }
+
+    /// The parts of a TPM key file for `PUBLIC`, with nothing real sealed.
+    fn halves() -> (Vec<u8>, Vec<u8>) {
         let blob = base64::prelude::BASE64_STANDARD
             .decode(PUBLIC.split(' ').nth(1).unwrap())
             .unwrap();
         let (x, y) = blob[blob.len() - 64..].split_at(32);
-        let der = [b"\x30\x82head".as_slice(), x, b"\x00\x20", y, b"sealed"].concat();
-        format!(
-            "{TPM_HEADER}\n{}\n-----END TSS2 PRIVATE KEY-----\n",
-            base64::prelude::BASE64_STANDARD.encode(der)
+        (
+            [b"\x00\x44\x00\x20".as_slice(), x, b"\x00\x20", y].concat(),
+            [b"\x00\x50".as_slice(), &[7; 0x50]].concat(),
         )
+    }
+
+    fn der(public: &[u8], private: &[u8]) -> Vec<u8> {
+        element(
+            0x30,
+            &[
+                element(0x06, LOADABLE_KEY),
+                element(0xa0, b"\x01\x01\xff"),
+                element(0x02, b"\x40\x00\x00\x01"),
+                element(0x04, public),
+                element(0x04, private),
+            ]
+            .concat(),
+        )
+    }
+
+    fn sealed() -> String {
+        let (public, private) = halves();
+        pem(&der(&public, &private))
     }
 
     fn state(plain: bool, sealed: Option<&str>, public: Option<&str>) -> KeyState {
@@ -335,6 +408,18 @@ mod tests {
             ))
             .contains("not a TPM key")
         );
+        // a key without its private half could never log in
+        let (public, private) = halves();
+        let whole = der(&public, &private);
+        for damaged in [
+            pem(&der(&public, b"")),
+            pem(&der(&public, &private[..private.len() - 1])),
+            pem(&whole[..whole.len() - 1]),
+            pem(&public),
+            sealed().replace(TPM_FOOTER, ""),
+        ] {
+            assert!(reason(state(false, Some(&damaged), Some(PUBLIC))).contains("damaged"));
+        }
         // another key's public half: other machines would authorize that one
         let other = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGrCgOX3fem7z4AnoHLzs4kVO22ddEXKT4IftvImZwkXGw4Werm+d8imYJtxkcGBj/hnmdt9Llxz0ik1dqsJr/g= x";
         assert!(reason(state(false, Some(&sealed()), Some(other))).contains("not the public half"));

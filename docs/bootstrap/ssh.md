@@ -430,7 +430,7 @@ Arch Linux, Debian 14, Ubuntu 26.04, and later releases package ssh-tpm-agent.
 Elsewhere, put the programs from its
 [releases](https://github.com/Foxboron/ssh-tpm-agent/releases) in
 `/usr/local/bin` before the `ssh` step, for example in a `post-packages`
-[hook](/bootstrap.html#hooks).
+[hook](/bootstrap.html#hooks), and use that path in `ExecStart`.
 
 ## Preview and apply
 
