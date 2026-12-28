@@ -212,13 +212,25 @@ fn check_input_path(path: &Path, repo: &Path) -> Result<()> {
     Ok(())
 }
 
+// The lines of a Ruby file without its block comments and what follows the code.
+fn ruby_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut in_comment = false;
+    let code = text.lines().take_while(|line| *line != "__END__");
+    code.filter(move |line| {
+        in_comment |= line.starts_with("=begin");
+        let is_code = !in_comment;
+        in_comment &= !line.starts_with("=end");
+        is_code
+    })
+}
+
 // Follow literal includes without evaluating project Ruby during discovery.
 fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
     static INCLUDE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"^eval_gemfile\s*\(?\s*(?:'([^'\\]+)'|"([^"\\#]+)")\s*\)?\s*(?:#.*)?$"#)
             .unwrap()
     });
-    for line in std::fs::read_to_string(path)?.lines().map(str::trim) {
+    for line in ruby_lines(&std::fs::read_to_string(path)?).map(str::trim) {
         if !line
             .strip_prefix("eval_gemfile")
             .is_some_and(|rest| rest.starts_with('(') || rest.starts_with(char::is_whitespace))
@@ -269,7 +281,7 @@ fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
     });
     let mut strings = vec![];
     let mut code = String::new();
-    for line in std::fs::read_to_string(path)?.lines() {
+    for line in ruby_lines(&std::fs::read_to_string(path)?) {
         let read = INERT.replace_all(line, |found: &Captures| {
             let Some(string) = found.get(1).or_else(|| found.get(2)) else {
                 return String::new();
@@ -795,6 +807,8 @@ mod tests {
             "puts 'ruby file: name'",
             r#"puts "an \"eval_gemfile\" #1""#,
             "gem 'ruby', file: name",
+            "=begin\nruby file: name\nputs; eval_gemfile 'x'\n=end",
+            "gem 'rake'\n__END__\nruby file: name",
             "#{eval_gemfile 'x'}",
             "gem 'a' if /'/ =~ name",
             r##"ruby "~> #{File.read('.ruby-version')}""##,
@@ -811,6 +825,7 @@ mod tests {
             "ruby file: 'version' + '.txt'",
             "ruby file: name",
             "ruby file: <0>",
+            "=begin\n=end\nruby file: name",
             "ruby(\n  file: File.join('a', 'b')\n)",
         ] {
             assert!(read(text).is_err(), "{text}");
