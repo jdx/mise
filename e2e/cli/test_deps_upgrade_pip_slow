@@ -126,6 +126,13 @@ echo "helper>=1" >>requirements.txt
 assert "mise deps upgrade pip --dry-run --json | jq -r '.[].name'" "needs-helper"
 assert_fail_contains "mise deps upgrade pip --package numpy" "no requirements file includes it"
 
+# A constraint with a marker for this Python has to move with what needs it.
+printf 'needs-helper==1.0\n-c constraints.txt\n' >requirements.txt
+printf 'helper==1.0 ; python_version >= "3"\nnumpy==1.26 ; python_version < "3"\n' >constraints.txt
+mise deps upgrade pip
+assert "cat constraints.txt" 'helper==2.0 ; python_version >= "3"
+numpy==1.26 ; python_version < "3"'
+
 # The tool that wrote a file writes it again, and names the same command in it.
 mkdir ../compiled
 cd ../compiled || exit 1

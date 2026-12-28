@@ -7,12 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
 use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
 use jiff::Timestamp;
+use pep508_rs::{MarkerEnvironment, MarkerTree};
 use regex::Regex;
 use serde::Deserialize;
 
@@ -120,6 +122,10 @@ enum Line {
     /// Something that is not from an index.
     Local(String),
 }
+
+/// The version of each package that pip would install, by name, and what markers
+/// are about there.
+type Installed = (BTreeMap<String, String>, Option<MarkerEnvironment>);
 
 /// What a file says a tool wrote it with.
 #[derive(Debug, PartialEq)]
@@ -783,19 +789,13 @@ impl Project {
 
     fn plan_set(&mut self, set: &BTreeSet<PathBuf>, run: &Run, plan: &mut Plan) -> Result<()> {
         let mut manifests = Manifests::default();
-        // In any file, also ones without a pin and ones that mise does not edit.
-        let lines = set.iter().filter_map(|path| self.files.get(path));
-        let lines = lines.flat_map(|file| &file.lines);
-        let required = lines.filter_map(|line| match line {
-            Line::Requirement { name, .. } => Some(name.clone()),
-            _ => None,
-        });
-        let required = required.counts();
+        let mut markers = BTreeMap::new();
         for path in set.iter().filter(|path| self.is_edited(path)) {
             let file = &self.files[path];
             for line in &file.lines {
                 let Line::Requirement {
                     name,
+                    text,
                     specifier,
                     has_marker,
                     ..
@@ -806,10 +806,11 @@ impl Project {
                 let Some(clause) = file.pin(specifier) else {
                     continue;
                 };
-                // Which of them pip installs a package for is not in its report.
-                if *has_marker && required[name] > 1 {
-                    manifests.skipped.insert(name.clone(), python::SEVERAL);
-                    continue;
+                if *has_marker {
+                    let marker = file.text[text.clone()].split_once(';');
+                    let marker = marker.map_or("", |(_, marker)| marker);
+                    let marker = marker.replace("\\\n", "").replace("\\\r\n", "");
+                    markers.insert((run.root.join(path), specifier.start), marker);
                 }
                 let clauses = vec![clause];
                 if !clauses::is_supported(&clauses) {
@@ -840,15 +841,26 @@ impl Project {
         if raised.is_empty() {
             return Ok(());
         }
-        let mut versions = self.resolve_set(set, &raised, run)?;
+        let (versions, environment) = self.resolve_set(set, &raised, run)?;
+        let raised = raised.into_iter().map(str::to_string).collect_vec();
         // pip can install a package for another one where the marker of its pin
         // leaves it out.
-        for found in manifests.found.iter().filter(|found| found.has_marker) {
-            if versions.get(&found.name).is_some_and(|(_, asked)| !asked) {
-                versions.remove(&found.name);
-            }
-        }
-        for name in raised.iter().filter(|name| !versions.contains_key(**name)) {
+        manifests.found.retain(|found| {
+            let marker = markers.get(&(found.path.clone(), found.specifier.start));
+            let applies = |marker: &String| {
+                let marker = MarkerTree::from_str(marker.trim()).ok();
+                let environment = environment.as_ref();
+                marker
+                    .zip(environment)
+                    .is_some_and(|(marker, environment)| marker.evaluate(environment, &[]))
+            };
+            marker.is_none_or(applies)
+        });
+        let raised: BTreeSet<_> = raised.iter().map(String::as_str).collect();
+        let is_here = |name: &str| {
+            versions.contains_key(name) && manifests.found.iter().any(|found| found.name == name)
+        };
+        for name in raised.iter().filter(|name| !is_here(name)) {
             info!("leaving {name} as it is: pip does not install it here");
         }
         let current = |name: &str| {
@@ -856,13 +868,7 @@ impl Project {
             let pinned = found.map(|found| found.clauses[0].version.as_str());
             pinned.collect()
         };
-        let newest = |name: &str| {
-            versions
-                .get(name)
-                .map(|(v, _)| v.as_str())
-                .into_iter()
-                .collect()
-        };
+        let newest = |name: &str| versions.get(name).map(String::as_str).into_iter().collect();
         let bumped = manifests.raise(run.root, &raised, current, newest)?;
         plan.changes
             .extend(bumped.changes.iter().map(|change| Change {
@@ -894,7 +900,7 @@ impl Project {
         set: &BTreeSet<PathBuf>,
         raised: &BTreeSet<&str>,
         run: &Run,
-    ) -> Result<BTreeMap<String, (String, bool)>> {
+    ) -> Result<Installed> {
         let included: BTreeSet<_> = set.iter().flat_map(|path| self.reads(path)).collect();
         let mut tops = set.iter().filter(|path| !included.contains(*path));
         let mut tops = tops.by_ref().collect_vec();
@@ -905,12 +911,12 @@ impl Project {
         let mut fixed = BTreeMap::new();
         loop {
             let mut versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            let mut requested = BTreeSet::new();
+            let mut environment = None;
             for top in &tops {
-                let installed = self.resolve(top, raised, &fixed, run)?;
-                for (name, (version, asked)) in installed {
+                let (installed, markers) = self.resolve(top, raised, &fixed, run)?;
+                environment = markers;
+                for (name, version) in installed {
                     if raised.contains(name.as_str()) {
-                        requested.extend(asked.then(|| name.clone()));
                         versions.entry(name).or_default().insert(version);
                     }
                 }
@@ -923,10 +929,9 @@ impl Project {
             let several = several.collect_vec();
             if several.is_empty() {
                 let one = |(name, versions): (String, BTreeSet<String>)| {
-                    let asked = requested.contains(&name);
-                    Some((name, (versions.into_iter().next()?, asked)))
+                    Some((name, versions.into_iter().next()?))
                 };
-                return Ok(versions.into_iter().filter_map(one).collect());
+                return Ok((versions.into_iter().filter_map(one).collect(), environment));
             }
             for (name, oldest) in several {
                 let oldest = oldest.filter(|_| !fixed.contains_key(&name));
@@ -938,24 +943,23 @@ impl Project {
         }
     }
 
-    /// What pip would install from the file at `top`, by name, with whether a
-    /// requirement asks for it.
+    /// What pip would install from the file at `top`.
     fn resolve(
         &self,
         top: &Path,
         raised: &BTreeSet<&str>,
         fixed: &BTreeMap<String, String>,
         run: &Run,
-    ) -> Result<BTreeMap<String, (String, bool)>> {
+    ) -> Result<Installed> {
         #[derive(Deserialize)]
         struct Report {
             install: Vec<Install>,
+            #[serde(default)]
+            environment: serde_json::Value,
         }
         #[derive(Deserialize)]
         struct Install {
             metadata: Metadata,
-            #[serde(default)]
-            requested: bool,
         }
         #[derive(Deserialize)]
         struct Metadata {
@@ -1014,9 +1018,11 @@ impl Project {
             serde_json::from_slice(&output.stdout).wrap_err("reading what pip would install")?;
         let packages = report.install.into_iter().map(|install| {
             let Metadata { name, version } = install.metadata;
-            (normalize(&name), (version, install.requested))
+            (normalize(&name), version)
         });
-        Ok(packages.collect())
+        // Without one that mise can read, every pin with a marker stays.
+        let environment = serde_json::from_value(report.environment).ok();
+        Ok((packages.collect(), environment))
     }
 
     /// Has the plan go on from `text` for the file at `path`.
@@ -1226,7 +1232,13 @@ fn mirrored(
         for entry in std::fs::read_dir(root.join(dir))? {
             let path = dir.join(entry?.file_name());
             if !dirs.contains(path.as_path()) && !changed.contains_key(path.as_path()) {
-                crate::file::make_symlink(&root.join(&path), &mirror.join(&path))?;
+                let (from, to) = (root.join(&path), mirror.join(&path));
+                // Windows only has links to directories for everyone.
+                if cfg!(windows) && from.is_file() {
+                    std::fs::copy(from, to)?;
+                } else {
+                    crate::file::make_symlink(&from, &to)?;
+                }
             }
         }
     }
