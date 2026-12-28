@@ -46,6 +46,12 @@ impl Planner for Helm {
         Ok(!names(root, &[])?.is_empty())
     }
 
+    fn locks(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        let charts = charts(root, &[])?.into_iter();
+        let files = charts.flat_map(|chart| [Some(chart.manifest), chart.lock]);
+        Ok(files.flatten().map(|file| file.path).collect())
+    }
+
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         plan(root, opts).await
     }
