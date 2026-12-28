@@ -76,6 +76,10 @@ pub(super) struct Declared {
     /// task: a script's path would run something this project never offered.
     #[serde(default)]
     shared_verify: BTreeSet<String>,
+    /// The groups whose `source_urls` the shared file wrote, which go when the
+    /// group turns out to take no cargo packages.
+    #[serde(default)]
+    shared_source_urls: BTreeSet<String>,
     /// By group, the providers the shared file names for another directory,
     /// whose config can declare them or take over their lockfile. The run there
     /// looks for them again.
@@ -112,6 +116,7 @@ impl Declared {
             declares_groups: false,
             shared: None,
             shared_verify: Default::default(),
+            shared_source_urls: Default::default(),
             shared_providers: Default::default(),
             left_out: Default::default(),
             status_report: None,
@@ -171,6 +176,9 @@ impl Declared {
             }
             if group.verify.is_some() && !own.writes(name, "verify") {
                 self.shared_verify.insert(name.clone());
+            }
+            if !group.source_urls.is_empty() && !own.writes(name, "source_urls") {
+                self.shared_source_urls.insert(name.clone());
             }
             let dir = canonical(&root.join(group.dir.as_deref().unwrap_or(".")));
             if !dir.is_dir() {
@@ -270,8 +278,9 @@ impl Declared {
                 .collect_vec();
             for provider in &lacks {
                 group.providers.shift_remove(*provider);
-                // It names packages of that provider.
-                if *provider == "cargo" {
+                // It names packages of that provider, which is a mistake only
+                // where the project wrote it.
+                if *provider == "cargo" && self.shared_source_urls.contains(name) {
                     group.source_urls.clear();
                 }
             }
@@ -402,6 +411,7 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             declares_groups: !table.groups.is_empty(),
             shared: None,
             shared_verify: Default::default(),
+            shared_source_urls: Default::default(),
             shared_providers: Default::default(),
             left_out: Default::default(),
             config: table,
@@ -1118,6 +1128,7 @@ async fn run_groups(
         declares_groups,
         shared,
         shared_verify,
+        shared_source_urls,
         shared_providers,
         left_out,
         status_report,
@@ -1346,6 +1357,7 @@ async fn run_groups(
                     declares_groups,
                     shared: shared.clone(),
                     shared_verify: shared_verify.clone(),
+                    shared_source_urls: shared_source_urls.clone(),
                     shared_providers: shared_providers.clone(),
                     left_out: left_out.clone(),
                     status_report: None,
