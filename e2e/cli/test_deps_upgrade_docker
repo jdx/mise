@@ -154,6 +154,7 @@ mise/upgrade-docker--docker/postgres postgres postgres:17"
 echo 'services: {db: {build: ./db}}' >compose.override.yaml
 assert "$upgrade --dry-run --json | jq -r '.[].from'" "ghcr.io/org/app:v1
 redis:7.2"
+assert_contains "$upgrade --dry-run --json --exclude-path compose.override.yaml" "postgres:16"
 rm compose.override.yaml
 
 # A template that is not YAML yet is left alone, with a warning.
