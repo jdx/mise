@@ -48,6 +48,10 @@ impl Planner for Terraform {
         Ok(!Project::read(root, &[])?.names().is_empty())
     }
 
+    fn locks(&self, root: &Path) -> Result<Vec<PathBuf>> {
+        Ok(Project::read(root, &[])?.locks.into_keys().collect())
+    }
+
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         // The project and its registries choose the hosts, so none of them gets
         // a netrc login.
