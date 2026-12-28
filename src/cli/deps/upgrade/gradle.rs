@@ -107,8 +107,9 @@ fn is_known(applied: &str, path: &Path, root: &Path, known: &[PathBuf]) -> bool 
     {
         Some((dir, rest)) => {
             let dir = dir.trim_start_matches('{').trim_end_matches('}');
-            let dir = dir.rsplit('.').next().unwrap_or_default();
-            if !matches!(dir, "rootDir" | "projectDir" | "settingsDir") {
+            let of = ["project.", "rootProject.", "settings."];
+            let own = of.iter().find_map(|of| dir.strip_prefix(of));
+            if !matches!(own.unwrap_or(dir), "rootDir" | "projectDir" | "settingsDir") {
                 return false;
             }
             rest
@@ -856,6 +857,7 @@ log = { module = "a:log", version.ref = "my-log" }"#;
         for text in [
             "../gradle/a.gradle",
             "$rootDir/gradle/a.gradle",
+            "${rootProject.projectDir}/gradle/a.gradle",
             "gradle/a.gradle",
         ] {
             assert!(is_known(text), "{text}");
@@ -866,6 +868,7 @@ log = { module = "a:log", version.ref = "my-log" }"#;
             "$x",
             "$a/$b",
             "$outside/gradle/a.gradle",
+            "${outside.rootDir}/gradle/a.gradle",
             "../../gradle/a.gradle",
             "https://a.example/gradle/a.gradle",
         ] {
