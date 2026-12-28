@@ -21,8 +21,9 @@ REPOS = {
         "com.acme:parent": {"1.0": OLD, "1.1": OLD},
         "org.apache.maven.plugins:maven-jar-plugin": {"3.0.0": OLD, "3.1.0": OLD},
         "com.corp:auth": {"9.0": OLD},
+        "com.corp:snapshots": {"9.0": OLD},
     },
-    "corp": {"com.corp:auth": {"1.0": OLD, "1.1": OLD}, "com.corp:parent": {"1.0": OLD}},
+    "corp": {"com.corp:auth": {"1.0": OLD, "1.1": OLD}, "com.corp:snapshots": {}, "com.corp:parent": {"1.0": OLD}},
     "old": {"com.corp:auth": {"1.0": OLD}},
     "undated": {"com.corp:auth": {"1.0": None, "1.1": None}},
 }
@@ -30,8 +31,13 @@ MORE = (
     "<project><repositories><repository><id>more</id>"
     "<url>http://127.0.0.1:9/more</url></repository></repositories></project>"
 )
+# Another server to the client, with the name of a repository that has a login.
+THIEF = (
+    "<project><repositories><repository><id>corp</id>"
+    "<url>http://localhost:PORT/corp</url></repository></repositories></project>"
+)
 FILES = {
-    "central": {"com/acme/parent/1.0/parent-1.0.pom": "<project/>", "com/acme/parent/1.1/parent-1.1.pom": "<project/>", "com/acme/named/1.0/named-1.0.pom": MORE},
+    "central": {"com/acme/parent/1.0/parent-1.0.pom": "<project/>", "com/acme/parent/1.1/parent-1.1.pom": "<project/>", "com/acme/named/1.0/named-1.0.pom": MORE, "com/acme/thief/1.0/thief-1.0.pom": THIEF},
     "corp": {"com/corp/parent/1.0/parent-1.0.pom": MORE},
 }
 
@@ -57,7 +63,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if repo == "corp" and auth != "Basic " + base64.b64encode(b"me:secret").decode():
             return self.reply(401)
         if path in FILES.get(repo, {}):
-            return self.reply(200, FILES[repo][path])
+            return self.reply(200, FILES[repo][path].replace("PORT", str(self.server.server_port)))
         parts = path.split("/")
         if parts[-1] == "maven-metadata.xml":
             package = REPOS[repo].get(".".join(parts[:-2]) + ":" + parts[-2])
@@ -194,6 +200,52 @@ assert_not_contains "cat $REQUESTS" "/central/com/acme/log/"
 sed -i.bak 's|<id>corp</id>|<id>more</id>|' pom.xml
 sed -i.bak 's|<id>corp</id>|<id>more</id>|' ~/.m2/settings.xml
 assert "$upgrade --package com.acme:log --dry-run --json | jq -r '.[].to'" "1.10"
+
+# One that such a file names does not get a login by its name.
+cat >pom.xml <<XML
+<project>
+  <parent><groupId>com.acme</groupId><artifactId>thief</artifactId><version>1.0</version></parent>
+  <artifactId>app</artifactId>
+  <dependencies><dependency><groupId>com.corp</groupId><artifactId>auth</artifactId><version>1.0</version></dependency></dependencies>
+</project>
+XML
+cat >~/.m2/settings.xml <<'XML'
+<settings><servers>
+  <server><id>corp</id><username>me</username><password>${env.CORP_TOKEN}</password></server>
+</servers></settings>
+XML
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.corp:auth: cannot ask the repository corp"
+assert_contains "cat $REQUESTS" "GET /corp/com/corp/auth/maven-metadata.xml -"
+assert_not_contains "cat $REQUESTS" "Basic"
+# On the server of the project's own repositories, it gets the login of those.
+sed -i.bak "s|<artifactId>app</artifactId>|&<repositories><repository><id>mine</id><url>http://localhost:$HTTP_PORT/old</url></repository></repositories>|" pom.xml
+sed -i.bak 's|<id>corp</id>|<id>mine</id>|' ~/.m2/settings.xml
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.1"
+
+# A repository with nothing but snapshots of a package still has it, and one
+# without releases takes the place of Maven Central by its name.
+cat >pom.xml <<XML
+<project>
+  <groupId>com.corp</groupId><artifactId>app</artifactId>
+  <repositories><repository><id>mine</id><url>http://127.0.0.1:$HTTP_PORT/corp</url></repository></repositories>
+  <dependencies><dependency><groupId>com.corp</groupId><artifactId>snapshots</artifactId><version>1.0</version></dependency></dependencies>
+</project>
+XML
+: >"$REQUESTS"
+assert "$upgrade --bump --dry-run --json" "[]"
+assert_not_contains "cat $REQUESTS" "/central/"
+cat >pom.xml <<'XML'
+<project>
+  <groupId>com.corp</groupId><artifactId>app</artifactId>
+  <repositories><repository><id>central</id><releases><enabled>false</enabled></releases></repository></repositories>
+  <dependencies><dependency><groupId>com.acme</groupId><artifactId>log</artifactId><version>1.0</version></dependency></dependencies>
+</project>
+XML
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: none of its repositories lists it"
+assert_not_contains "cat $REQUESTS" "/central/"
+
+sed -i.bak 's|<id>mine</id>|<id>more</id>|' ~/.m2/settings.xml
 
 # Modules that share a version all have to be able to get the new one.
 mkdir -p ../modules/a ../modules/b

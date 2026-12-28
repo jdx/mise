@@ -40,8 +40,8 @@ pub(in super::super) enum Place {
 }
 
 /// The headers that a repository is asked with.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(in super::super) struct Login(Vec<(HeaderName, HeaderValue)>);
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub(in super::super) struct Login(Vec<(String, String)>);
 
 impl Login {
     pub(in super::super) fn basic(user: &str, password: &str) -> Self {
@@ -53,19 +53,29 @@ impl Login {
     }
 
     pub(in super::super) fn add(&mut self, name: &str, value: &str) {
-        let name = HeaderName::from_bytes(name.as_bytes());
-        if let (Ok(name), Ok(mut value)) = (name, HeaderValue::from_str(value)) {
+        self.0.push((name.to_string(), value.to_string()));
+    }
+
+    fn headers(&self) -> HeaderMap {
+        let headers = self.0.iter().filter_map(|(name, value)| {
+            let mut value = HeaderValue::from_str(value).ok()?;
             value.set_sensitive(true);
-            self.0.push((name, value));
-        }
+            Some((HeaderName::from_bytes(name.as_bytes()).ok()?, value))
+        });
+        headers.collect()
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(in super::super) struct Repo {
     pub id: String,
     pub place: Place,
     pub login: Login,
+    /// Whether a file from a repository names it, and not the project or the user.
+    pub fetched: bool,
+    /// Whether it has no releases. One closer to the project takes the place of
+    /// others by its name also then.
+    pub off: bool,
 }
 
 impl Repo {
@@ -88,6 +98,8 @@ impl Repo {
             id: id.to_string(),
             place,
             login: Login::default(),
+            fetched: false,
+            off: false,
         }
     }
 
@@ -95,6 +107,13 @@ impl Repo {
         match &self.place {
             Place::Remote(url) => url.host_str().is_some_and(|host| PUBLIC.contains(&host)),
             Place::Folder(_) | Place::Unknown(_) => false,
+        }
+    }
+
+    pub(super) fn shares_server(&self, other: &Self) -> bool {
+        match (&self.place, &other.place) {
+            (Place::Remote(a), Place::Remote(b)) => same_server(a, b),
+            _ => false,
         }
     }
 
@@ -112,7 +131,7 @@ impl Repo {
                 None => false,
             };
         match private && same_server(own, url) {
-            true => self.login.0.iter().cloned().collect(),
+            true => self.login.headers(),
             false => HeaderMap::new(),
         }
     }
@@ -157,8 +176,8 @@ impl Repo {
         let versions = versioning.flat_map(|node| xml::children(node, "versions"));
         let versions = versions.flat_map(|node| xml::children(node, "version"));
         let versions = versions.filter_map(|node| Some(node.text()?.trim().to_string()));
-        // A list of nothing can be one of snapshots.
-        Ok(Some(versions.collect_vec()).filter(|versions| !versions.is_empty()))
+        // One of snapshots alone has none, and still is about this package.
+        Ok(Some(versions.collect_vec()))
     }
 
     /// When it got `version` of `package`.
@@ -317,14 +336,11 @@ fn page(repo: &Repo, package: &Package, version: &str) -> Option<String> {
 }
 
 /// What an answer depends on. A group is planned several times in a run.
-type Asked = (Vec<(String, Place)>, Package);
+type Asked = (Vec<Repo>, Package);
 type Once<T> = Arc<OnceCell<T>>;
 
 fn asked(repos: &[Repo], package: &Package) -> Asked {
-    let places = repos
-        .iter()
-        .map(|repo| (repo.id.clone(), repo.place.clone()));
-    (places.collect(), package.clone())
+    (repos.to_vec(), package.clone())
 }
 
 async fn found(repos: &[Repo], package: &Package) -> Result<Once<Option<Found>>> {

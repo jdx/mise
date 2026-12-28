@@ -12,6 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use eyre::{OptionExt, Result};
+use itertools::Itertools;
 use jiff::Timestamp;
 
 use self::pom::{Kind, Pom, Repositories, Wanted};
@@ -127,11 +128,28 @@ impl Project {
         let mut used_by: BTreeMap<Taken, BTreeSet<_>> = BTreeMap::new();
         // The versions that modules of the project have.
         let mut own = BTreeSet::new();
+        let mut heirs: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
+        for path in project.poms.keys() {
+            for (above, _) in project.chain(path) {
+                heirs.entry(above).or_default().push(path);
+            }
+        }
         for (path, pom) in &project.poms {
-            for used in &pom.uses {
+            // With what a child sets the property to, for a dependency it inherits.
+            let uses = pom.uses.iter().flat_map(|used| {
+                let sets = |heir: &&&Path| match &used.version {
+                    Wanted::Property(name) => project.poms[**heir].properties.contains_key(name),
+                    Wanted::Literal(_) => false,
+                };
+                let heirs = heirs[path.as_path()].iter().filter(sets).copied();
+                let others = heirs.filter(|heir| *heir != path);
+                let users = others.chain([path.as_path()]);
+                users.map(move |user| (user, used)).collect_vec()
+            });
+            for (path, used) in uses {
                 let is_own = project.own.contains_key(&used.package);
                 let place = match &used.version {
-                    Wanted::Literal(value) => Some((path.as_path(), value.clone())),
+                    Wanted::Literal(value) => Some((path, value.clone())),
                     Wanted::Property(name) => project.property(path, name),
                 };
                 let Some((at, value)) = place else {
@@ -144,7 +162,7 @@ impl Project {
                 let package = used.package.to_string();
                 let taken = (at.to_owned(), value.span.start, package.clone());
                 let users = used_by.entry(taken).or_default();
-                users.insert((path.clone(), used.kind));
+                users.insert((path.to_owned(), used.kind));
                 pins.push(Pin {
                     path: at.to_owned(),
                     span: value.span,
@@ -276,10 +294,26 @@ fn reached(settings: &Settings, repositories: &Repositories, kind: Kind) -> Vec<
     if !repos.iter().any(|repo| repo.id == "central") {
         repos.push(Repo::central());
     }
-    repos
+    // What a file from elsewhere names gets no login for its name alone: the file
+    // could send it anywhere. It gets the one that its server gets anyway.
+    let known = [&settings.repositories, repositories];
+    let known = known
         .into_iter()
-        .map(|repo| settings.applied(repo))
-        .collect()
+        .flat_map(|r| r.packages.iter().chain(&r.plugins));
+    let known = known.filter(|repo| !repo.fetched).cloned();
+    let known = known.chain([Repo::central()]);
+    let known: Vec<_> = known.map(|repo| settings.applied(repo)).collect();
+    let repos = repos.into_iter().filter(|repo| !repo.off);
+    let applied = repos.map(|repo| {
+        let mut repo = settings.applied(repo);
+        if repo.fetched
+            && let Some(known) = known.iter().find(|known| known.shares_server(&repo))
+        {
+            repo.login = known.login.clone();
+        }
+        repo
+    });
+    applied.collect()
 }
 
 /// The repositories for what the file at `path` uses.
@@ -394,7 +428,12 @@ async fn inherited(
                 return Ok(None);
             }
         };
-        found.inherit(pom.repositories);
+        let mut repositories = pom.repositories;
+        let lists = [&mut repositories.packages, &mut repositories.plugins];
+        for repo in lists.into_iter().flatten() {
+            repo.fetched = true;
+        }
+        found.inherit(repositories);
         let Some(parent) = pom.parent else {
             return Ok(Some(found));
         };
@@ -483,6 +522,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         &project.files,
         &project.pins,
         &choices,
+        &rules,
         &repos,
     ))
 }
@@ -602,6 +642,29 @@ mod tests {
             dependency("a:x", "${v}")
         );
         assert_eq!(pins(&[("pom.xml", pom("app", &text))]), []);
+    }
+
+    #[test]
+    fn a_child_can_set_the_version_of_what_it_inherits() {
+        let property = |version: &str| format!("<properties><v>{version}</v></properties>");
+        let found = pins(&[
+            (
+                "pom.xml",
+                pom("parent", &(property("1.0") + &dependency("a:x", "${v}"))),
+            ),
+            (
+                "app/pom.xml",
+                pom("app", &format!("{PARENT}{}", property("1.1"))),
+            ),
+            ("lib/pom.xml", pom("lib", PARENT)),
+        ]);
+        assert_eq!(
+            found,
+            [
+                one("app/pom.xml", "a:x", "1.1"),
+                one("pom.xml", "a:x", "1.0")
+            ]
+        );
     }
 
     #[test]

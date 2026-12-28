@@ -209,7 +209,7 @@ impl Settings {
         if let Some(mirror) = named.or_else(|| mirrors.find(|mirror| mirror.is_for(&repo, true))) {
             repo = Repo::new(&mirror.id, &mirror.url);
         }
-        if let Some(login) = self.logins.get(&repo.id) {
+        if let Some(login) = self.logins.get(&repo.id).filter(|_| !repo.fetched) {
             repo.login = login.clone();
         }
         repo

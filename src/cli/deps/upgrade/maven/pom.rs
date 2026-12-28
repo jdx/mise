@@ -124,14 +124,14 @@ fn properties_in(text: &str) -> Vec<String> {
 pub(super) fn repositories(node: Node, expanded: &dyn Fn(&str) -> String) -> Repositories {
     let read = |list: &'static str, name: &'static str| {
         let entries = xml::children(node, list).flat_map(|list| xml::children(list, name));
-        let entries = entries.filter(|repo| {
-            // One for snapshots alone has no releases.
-            let releases = child(*repo, "releases").and_then(|node| text(node, "enabled"));
-            releases != Some("false")
-        });
         let repos = entries.filter_map(|repo| {
-            let url = expanded(text(repo, "url")?);
-            Some(Repo::new(text(repo, "id").unwrap_or_default(), &url))
+            // One for snapshots alone has no releases.
+            let releases = child(repo, "releases").and_then(|node| text(node, "enabled"));
+            let off = releases == Some("false");
+            let url = text(repo, "url").or(off.then_some(""))?;
+            let mut repo = Repo::new(text(repo, "id").unwrap_or_default(), &expanded(url));
+            repo.off = off;
+            Some(repo)
         });
         repos.collect()
     };
@@ -349,8 +349,9 @@ mod tests {
         let expected = expected.map(|(kind, text)| (kind, text.to_string()));
         assert_eq!(uses.collect::<Vec<_>>(), expected);
         let repos = pom.repositories.packages;
-        assert_eq!(repos.len(), 1);
-        assert!(repos[0] == Repo::new("corp", "https://corp.example/m2"));
+        let on: Vec<_> = repos.iter().filter(|repo| !repo.off).collect();
+        assert_eq!((repos.len(), on.len()), (2, 1));
+        assert!(*on[0] == Repo::new("corp", "https://corp.example/m2"));
     }
 
     #[test]

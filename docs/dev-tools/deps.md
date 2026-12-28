@@ -636,8 +636,8 @@ profiles too. Packages are named `groupId:artifactId`.
 
 - A version in a property, such as `${jackson.version}`, is updated where the
   property is set, in the same file or a parent in the project. Packages that share
-  it are one update, named after the first of them, and move to the newest version
-  they all have. A property that a profile sets again stays as it is.
+  it are one update, named after the first of them or the one you asked for, and
+  move to the newest version they all have. A property that a profile sets again stays as it is.
 - Ranges, `LATEST`, `RELEASE`, snapshots, and versions made of several properties
   stay as they are. So do the project's own modules.
 - An update keeps the variant of a version: `33.0-jre` follows `32.0-jre`, and
@@ -656,7 +656,9 @@ when every other repository said that it has none. If one of those cannot be
 asked, mise warns and keeps the version, so another package with the same name on
 Maven Central is never offered.
 
-- Only the server of a repository gets its login, over HTTPS. A login is
+- Only the server of a repository gets its login, over HTTPS unless it is on this
+  computer. A repository that a parent from elsewhere names gets one only if it is
+  on the server of a repository of the project or the settings. A login is
   `username` and `password`, which can be `${env.NAME}`, or `httpHeaders`. Passwords
   that Maven encrypted are not supported.
 - Packages in a repository that is a folder stay as they are.
