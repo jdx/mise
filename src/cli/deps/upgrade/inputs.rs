@@ -309,7 +309,7 @@ fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
     // The arguments can go on over several lines. Strings are numbers here.
     static RUBY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?m)(?:^|[^\w:.@$])ruby[\s({]+(?:[^;\n,]*,\s*)*(?:file:|:file\s*=>)\s*(?:<(\d+)>[ \t]*(?:[,;)}]|$|if\b|unless\b|end\b))?",
+            r"(?m)(?:^|[^\w:.@$])ruby[\s({]+(?:[^;\n,]*,\s*)*\{?\s*(?:file:|:file\s*=>)\s*(?:<(\d+)>[ \t]*(?:[,;)}]|$|if\b|unless\b|end\b))?",
         )
         .unwrap()
     });
@@ -823,6 +823,7 @@ mod tests {
             "ruby '3.4.1',\n  engine: 'ruby',\n  file: 'version.txt'",
             "if true; ruby file: 'version.txt'; end",
             "ruby(engine('ruby'), file: 'version.txt') if true",
+            "ruby '3.4.1', { file: 'version.txt' }",
         ] {
             assert_eq!(
                 read(text).unwrap(),
