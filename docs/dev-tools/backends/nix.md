@@ -487,6 +487,11 @@ Key behavior differences to keep in mind:
   command a fresh writable copy of the evaluated flake source whose changes are
   discarded on exit. Use `mise exec --flake` for everyday interactive work in
   your checkout.
+- Programs that nixpkgs makes with `buildFHSEnv` start a Bubblewrap sandbox of
+  their own, which does not work inside the one of `mise nix dev`. Run them with
+  `mise exec --flake` or `mise nix run`. Where the system restricts unprivileged
+  user namespaces, as Ubuntu 24.04 and later do by default, such a program may
+  be refused there too, because it brings its own Bubblewrap.
 - `mise nix eval` caches its evaluation result and reuses it until an input
   changes (evaluations that import generated files or fetch extra sources run
   again each time).
