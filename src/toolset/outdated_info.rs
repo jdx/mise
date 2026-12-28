@@ -1,3 +1,5 @@
+use crate::config::config_file::{self, ConfigFile};
+use crate::file::display_path;
 use crate::semver::{
     build_metadata_is_older, chunkify_version, semver_precedence_cmp, split_version_prefix,
 };
@@ -8,7 +10,7 @@ use std::{
     cmp::Ordering,
     collections::BTreeSet,
     fmt::{Display, Formatter},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tabled::Tabled;
@@ -572,8 +574,69 @@ fn cli_config_bump(current: &str, cli_version: &str) -> Option<String> {
     Some(format!("{new_prefix}{bumped}")).filter(|new| new != current)
 }
 
+/// The versions `cf` asks for of the tool named `short`, or `None` if they don't render.
+pub fn versions_in(cf: &dyn ConfigFile, short: &str) -> Option<Vec<String>> {
+    let requests = cf.to_tool_request_set_of(&[short.to_string()]).ok()?;
+    let versions = requests.tools.values().flatten().map(ToolRequest::version);
+    Some(versions.collect())
+}
+
+/// Says that a bump was not written, as another command changed the tool in the config meanwhile.
+pub fn warn_changed_meanwhile(tool: &str, path: &Path) {
+    warn!(
+        "{tool} was changed in {} meanwhile, so it is left as it is",
+        display_path(path)
+    );
+}
+
+/// Locks the config at `path` and reads it again to replace `old` as the version of the tool
+/// named `short`. `None`, with a warning, if the config no longer asks for `old`: installing
+/// leaves time for another command to change or remove the tool.
+pub async fn lock_for_bump(
+    config: &Config,
+    path: &Path,
+    short: &str,
+    old: &str,
+) -> Result<Option<(fslock::LockFile, Arc<dyn ConfigFile>)>> {
+    let (lock, cf) = config_file::lock_and_parse(path).await?;
+    let unchanged = versions_in(cf.as_ref(), short).is_none_or(|versions| {
+        // One that an included file declares is not in the file itself.
+        let may_be_included = || {
+            let loaded = config.config_files.get(path);
+            loaded.is_some_and(|cf| !cf.included_paths().is_empty())
+        };
+        versions.iter().any(|version| version == old) || versions.is_empty() && may_be_included()
+    });
+    if !unchanged {
+        warn_changed_meanwhile(short, path);
+        return Ok(None);
+    }
+    Ok(Some((lock, cf)))
+}
+
 /// Apply config bumps by writing the new versions to their config files.
-pub fn apply_config_bumps(config: &Config, bumps: &[ConfigBump]) -> Result<()> {
+pub async fn apply_config_bumps(config: &Config, bumps: &[ConfigBump]) -> Result<()> {
+    for bump in bumps {
+        let ConfigBump {
+            tool_name,
+            config_path,
+            old_version,
+            new_request,
+            ..
+        } = bump;
+        if let Some((_lock, cf)) =
+            lock_for_bump(config, config_path, tool_name, old_version).await?
+        {
+            cf.replace_versions(new_request.ba(), vec![new_request.clone()])?;
+            cf.save()?;
+        }
+    }
+    Ok(())
+}
+
+/// [`apply_config_bumps`] for a caller that holds the locks of the config files and has checked
+/// that they are as `config` read them.
+pub fn apply_config_bumps_already_locked(config: &Config, bumps: &[ConfigBump]) -> Result<()> {
     for bump in bumps {
         let Some(cf) = config.config_files.get(&bump.config_path) else {
             continue;

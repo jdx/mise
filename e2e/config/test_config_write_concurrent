@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+
+# Commands that edit one config file at the same time keep each other's edit.
+
+ln -s "$ROOT/test/data/plugins/tiny" "$MISE_DATA_DIR/plugins/tiny-local"
+
+# An upgrade installs first and writes its version to the config after that, and `mise lock` writes
+# its own after resolving the tools. With WAITS set, they stop before the write until the test lets
+# them go on.
+cat >wait.sh <<'SH'
+if [[ -n ${WAITS:-} ]]; then
+  touch waiting
+  for _ in {1..600}; do
+    [[ -f go ]] && break
+    sleep 0.1
+  done
+fi
+SH
+start() {
+  rm -f waiting go
+  WAITS=1 mise "$@" >slow.log 2>&1 &
+  slow=$!
+  wait_for_file waiting "$*" 60 "$slow"
+}
+finish() {
+  touch go
+  wait "$slow" || fail "the slow command failed: $(<slow.log)"
+}
+cat >mise.toml <<'TOML'
+[hooks]
+postinstall = "bash wait.sh"
+TOML
+
+# .tool-versions
+echo "dummy 1.0.0" >.tool-versions
+mise install
+start upgrade --bump
+assert_succeed "mise use --path .tool-versions tiny-local@1.0.0"
+finish
+assert "tr -s ' ' <.tool-versions" "dummy 2.0.0
+tiny-local 1.0.0"
+
+# The same with the version on the command line
+echo "dummy 1.0.0" >.tool-versions
+mise uninstall dummy@2.0.0
+start upgrade dummy@2.0.0
+assert_succeed "mise use --path .tool-versions tiny-local@1.0.0"
+finish
+assert "tr -s ' ' <.tool-versions" "dummy 2.0.0
+tiny-local 1.0.0"
+
+# `mise lock` with a version, stopped in the project's env script
+cp mise.toml before.toml
+printf '\n[env]\n_.source = "./wait.sh"\n' >>mise.toml
+echo "dummy 1.0.0" >.tool-versions
+MISE_LOCKFILE=1 start lock dummy@2.0.0
+assert_succeed "mise use --path .tool-versions tiny-local@1.0.0"
+finish
+assert "tr -s ' ' <.tool-versions" "dummy 2.0.0
+tiny-local 1.0.0"
+mv before.toml mise.toml
+rm .tool-versions
+
+# A tool that was changed or removed meanwhile is left as it is.
+for args in "--bump" "--bump dummy@2.0.0" "dummy@2.0.0"; do
+  cp mise.toml before.toml
+  printf '\n[tools]\ndummy = "1.0.0"\n' >>mise.toml
+  mise install
+  mise uninstall dummy@2.0.0 2>/dev/null || true
+  # shellcheck disable=SC2086
+  start upgrade $args
+  assert_succeed "mise use dummy@1.1.0"
+  finish
+  assert "mise config get tools.dummy" "1.1.0"
+
+  mise config set tools.dummy 1.0.0
+  mise uninstall dummy@2.0.0 2>/dev/null || true
+  # shellcheck disable=SC2086
+  start upgrade $args
+  assert_succeed "mise unuse --no-prune dummy"
+  finish
+  assert_not_contains "cat mise.toml" "dummy"
+  mv before.toml mise.toml
+done
+
+# Commands with only a moment between reading and writing: start many at once.
+count=8
+all_at_once() {
+  local pids=() i
+  for ((i = 1; i <= count; i++)); do
+    "$1" "$i" >"run-$i.log" 2>&1 &
+    pids+=($!)
+  done
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || fail "$1 $((i + 1)) failed: $(<"run-$((i + 1)).log")"
+  done
+}
+# `edits FUNCTION FILE PATTERN COUNT`: how many lines of FILE match after running FUNCTION.
+edits() {
+  all_at_once "$1"
+  assert "grep -cE '$3' '$2' || true" "$4"
+}
+global="$MISE_CONFIG_DIR/config.toml"
+printf '[env]\n' >mise.toml
+
+set_env() { mise set "K$1=$1"; }
+edits set_env mise.toml '^K[0-9]+ = ' "$count"
+unset_env() { mise unset "K$1"; }
+edits unset_env mise.toml '^K[0-9]+ = ' 0
+
+config_set() { mise config set "env.C$1" "$1"; }
+edits config_set mise.toml '^C[0-9]+ = ' "$count"
+config_unset() { mise config unset "env.C$1"; }
+edits config_unset mise.toml '^C[0-9]+ = ' 0
+
+touch "$global"
+settings_set() { mise settings set "task.lock_pools.p$1" "$1"; }
+settings_add() { mise settings add disable_tools "t$1"; }
+settings_unset() { mise settings unset "task.lock_pools.p$1"; }
+all_at_once settings_set
+assert "mise settings get task.lock_pools | grep -oE 'p[0-9]+' | sort -u | wc -l | xargs" "$count"
+all_at_once settings_add
+assert "mise settings get disable_tools | grep -oE 't[0-9]+' | sort -u | wc -l | xargs" "$count"
+all_at_once settings_unset
+assert_not_contains "cat '$global'" '"1"'
+assert "grep -oE '\\bp[0-9]+' '$global' | wc -l | xargs" "0"
+
+shell_alias_set() { mise shell-alias set "s$1" "echo $1"; }
+edits shell_alias_set "$global" '^s[0-9]+ = ' "$count"
+shell_alias_unset() { mise shell-alias unset "s$1"; }
+edits shell_alias_unset "$global" '^s[0-9]+ = ' 0
+
+tool_alias_set() { mise tool-alias set dummy "v$1" 1.0.0; }
+edits tool_alias_set "$global" '^v[0-9]+ = ' "$count"
+tool_alias_unset() { mise tool-alias unset dummy "v$1"; }
+edits tool_alias_unset "$global" '^v[0-9]+ = ' 0
+
+packages_use() { mise bootstrap packages use --no-install --path mise.toml "apt:p$1"; }
+edits packages_use mise.toml '^"apt:p[0-9]+" = ' "$count"
+tap() { mise bootstrap packages brew tap --path mise.toml "me/t$1"; }
+edits tap mise.toml '^"me/t[0-9]+" = ' "$count"
+untap() { mise bootstrap packages brew untap --path mise.toml "me/t$1"; }
+edits untap mise.toml '^"me/t[0-9]+" = ' 0

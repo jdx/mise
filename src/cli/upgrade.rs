@@ -19,8 +19,9 @@ use crate::semver::split_version_prefix;
 use crate::skills::{DeclaredUpgrade, SkillsScope};
 use crate::tool_uninstall_hooks;
 use crate::toolset::is_outdated_version;
-use crate::toolset::outdated_info::prefixed_latest_query;
 use crate::toolset::outdated_info::{OutdatedInfo, drop_replaced_inactive};
+use crate::toolset::outdated_info::{lock_for_bump, prefixed_latest_query};
+use crate::toolset::outdated_info::{versions_in, warn_changed_meanwhile};
 use crate::toolset::{
     ConfigScope, InstallOptions, NeededVersions, ResolveOptions, ToolRequest, ToolSource,
     ToolVersion, Toolset, ToolsetBuilder, get_versions_needed_by_tracked_configs_excluding_locks,
@@ -1381,7 +1382,7 @@ impl Upgrade {
                 if self.is_dry_run() {
                     print_explicit_config_bumps(&installed_explicit_config_bumps)?;
                 } else {
-                    apply_explicit_config_bumps(&installed_explicit_config_bumps).await?;
+                    apply_explicit_config_bumps(&config, &installed_explicit_config_bumps).await?;
                     config = Config::reset().await?;
                     // Re-resolve without the old lockfile pin so a config-only
                     // selector change updates the lockfile to the installed
@@ -2053,20 +2054,37 @@ impl Upgrade {
             }
             let mut config_file_errors = vec![];
             for (path, (cf, updates)) in config_file_updates_by_path {
+                // Installing leaves time for another command to write the file, so read it again
+                // under the lock.
+                let (_lock, latest) = match config_file::lock_and_parse(&path).await {
+                    Ok(locked) => locked,
+                    Err(e) => {
+                        let tools = updates.iter().map(|o| &o.name).join(", ");
+                        config_file_errors.push(eyre!("Failed to update config for {tools}: {e}"));
+                        continue;
+                    }
+                };
                 let mut update_failed = false;
+                let mut updated = false;
                 for o in updates {
+                    let short = &o.tool_request.ba().short;
+                    if versions_in(latest.as_ref(), short) != versions_in(cf.as_ref(), short) {
+                        warn_changed_meanwhile(short, &path);
+                        continue;
+                    }
+                    updated = true;
                     if let Err(e) =
-                        cf.replace_versions(o.tool_request.ba(), vec![o.tool_request.clone()])
+                        latest.replace_versions(o.tool_request.ba(), vec![o.tool_request.clone()])
                     {
                         config_file_errors.push(eyre!("Failed to update config for {}: {}", o.name, e));
                         update_failed = true;
                         break;
                     }
                 }
-                if update_failed {
+                if update_failed || !updated {
                     continue;
                 }
-                if let Err(e) = cf.save() {
+                if let Err(e) = latest.save() {
                     config_file_errors.push(eyre!(
                         "Failed to save config {}: {}",
                         display_path(&path),
@@ -2088,7 +2106,9 @@ impl Upgrade {
                     eligible_explicit_config_bumps.push(bump.clone());
                 }
             }
-            if let Err(e) = apply_explicit_config_bumps(&eligible_explicit_config_bumps).await {
+            if let Err(e) =
+                apply_explicit_config_bumps(config, &eligible_explicit_config_bumps).await
+            {
                 config_file_errors.push(e.wrap_err("failed to apply explicit configuration bumps"));
             }
             if config_file_errors.len() == 1 {
@@ -2128,7 +2148,7 @@ impl Upgrade {
                     .map(|(n, v)| (n.as_str(), v.as_str()))
                     .collect();
                 let bumps = compute_config_bumps(config, &refs);
-                apply_config_bumps(config, &bumps)?;
+                apply_config_bumps(config, &bumps).await?;
             }
 
             // Reset config after upgrades so tracked configs resolve with new versions
@@ -2839,11 +2859,14 @@ fn explicit_config_bump_line(bump: &ExplicitConfigBump) -> String {
     )
 }
 
-async fn apply_explicit_config_bumps(bumps: &[ExplicitConfigBump]) -> Result<()> {
+async fn apply_explicit_config_bumps(config: &Config, bumps: &[ExplicitConfigBump]) -> Result<()> {
     for bump in bumps {
-        let cf = config_file::parse(&bump.path).await?;
-        cf.replace_versions(bump.request.ba(), vec![bump.persisted_request.clone()])?;
-        cf.save()?;
+        let ba = bump.request.ba();
+        let old = bump.configured.version();
+        if let Some((_lock, cf)) = lock_for_bump(config, &bump.path, &ba.short, &old).await? {
+            cf.replace_versions(ba, vec![bump.persisted_request.clone()])?;
+            cf.save()?;
+        }
     }
     Ok(())
 }

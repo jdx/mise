@@ -1568,7 +1568,7 @@ impl Lock {
         {
             self.report_no_lock_targets(&run, &outcome)?;
         }
-        let deferred_config_bumps = self.plan_config_bumps(&run)?;
+        let deferred_config_bumps = self.plan_config_bumps(&run).await?;
 
         let LockOutcome {
             resolution_errors,
@@ -2638,7 +2638,7 @@ impl Lock {
 
     /// Apply (or preview) the planned config bumps.
     /// Returns the bumps that atomic runs apply later with their lockfile writes.
-    fn plan_config_bumps(
+    async fn plan_config_bumps(
         &self,
         run: &LockRun<'_>,
     ) -> Result<Vec<crate::toolset::outdated_info::ConfigBump>> {
@@ -2660,7 +2660,7 @@ impl Lock {
             } else if run.setup.atomic {
                 deferred_config_bumps = bumps.clone();
             } else {
-                crate::toolset::outdated_info::apply_config_bumps(run.setup.config, bumps)?;
+                crate::toolset::outdated_info::apply_config_bumps(run.setup.config, bumps).await?;
             }
         }
         Ok(deferred_config_bumps)
@@ -2781,7 +2781,10 @@ impl Lock {
         let mut migration = lockfile::MigrationCleanup::default();
         verify_generation_snapshots(config_snapshots.iter().chain(initial_lockfiles.iter()))?;
         publish_or_restore(rollbacks, |rollback| {
-            crate::toolset::outdated_info::apply_config_bumps(config, deferred_config_bumps)?;
+            crate::toolset::outdated_info::apply_config_bumps_already_locked(
+                config,
+                deferred_config_bumps,
+            )?;
             for prepared in prepared_writes.into_iter().flatten() {
                 graph_cleanups.push(prepared.publish_deferred()?);
             }
