@@ -166,6 +166,21 @@ fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
     }
 }
 
+/// Whether `error` says only that the index or nixpkgs could not be asked: mise is offline, or
+/// got no answer. Anything that was received and is wrong is a different error.
+pub(super) fn is_unreachable(error: &eyre::Report) -> bool {
+    error.is::<Stale>()
+        || super::flake::is_missing_input(error)
+        || error
+            .chain()
+            .any(|cause| cause.downcast_ref::<io::Error>().is_some_and(is_outage))
+}
+
+/// The saved index is too old to use, and there was no answer to a request for a newer one.
+#[derive(Debug, thiserror::Error)]
+#[error("the saved Nix index is too old, and no newer one can be downloaded now")]
+struct Stale;
+
 enum ReadPolicy {
     Strict,
     AutomaticOffline,
@@ -252,6 +267,11 @@ fn read<T>(
             // under its publication lock. No I/O error authorizes fallback.
             ClientError::Unfetched if matches!(policy, ReadPolicy::AutomaticOffline) => {
                 eyre::Report::new(error).wrap_err(Unavailable)
+            }
+            ClientError::Feed(jdix_index::feed::Error::Expired)
+                if matches!(policy, ReadPolicy::AutomaticOffline) =>
+            {
+                eyre::Report::new(error).wrap_err(Stale)
             }
             other => lookup_error(tool, system, other),
         })

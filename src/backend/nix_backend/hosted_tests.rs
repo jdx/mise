@@ -189,3 +189,26 @@ fn failed_index_validation_and_later_fetches_never_authorize_a_switch() {
     let error = lookup_error("hello", "x86_64-linux", error.into());
     assert!(!error.is::<Absent>() && !error.is::<Unavailable>());
 }
+
+#[test]
+fn only_a_source_without_an_answer_is_unreachable() {
+    use jdix_index::feed::Error;
+    let status = |code: u16| {
+        let code = reqwest::StatusCode::from_u16(code).unwrap();
+        ClientError::from(io::Error::other(install::HttpStatus(code)))
+    };
+    let unreachable = |e| is_unreachable(&lookup_error("other", "x86_64-linux", e));
+    assert!(unreachable(status(503)));
+    for error in [
+        status(404),
+        io::Error::other("certificate").into(),
+        io::Error::from(io::ErrorKind::PermissionDenied).into(),
+        jdix_index::Error::Missing.into(),
+        Error::Index(jdix_index::Error::Digest).into(),
+        Error::Signature.into(),
+        Error::Expired.into(),
+        Error::Rollback.into(),
+    ] {
+        assert!(!unreachable(error));
+    }
+}
