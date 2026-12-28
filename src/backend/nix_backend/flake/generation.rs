@@ -14,6 +14,10 @@ const ID: usize = 16;
 const NAME_MAX: usize = 255;
 /// The extension of the record of which version relocated a retained build.
 pub(super) const TRANSFORM: &str = "transform";
+/// Beside the generations of a build: its tool works, so [take_inputs] may take the inputs.
+const SPENT: &str = ".spent";
+/// Beside them once that began. What is left cannot make the build again.
+const EMPTIED: &str = ".emptied";
 pub(super) const OFFLINE_MISS: &str =
     "missing signed flake build receipt and no independent local build pin in offline mode";
 
@@ -46,6 +50,65 @@ fn read_pin(path: &Path) -> Result<Option<(String, [u8; 32])>> {
         "invalid local Nix generation"
     );
     Ok(Some((String::from_utf8(generation.to_vec())?, pin)))
+}
+
+/// Note that nothing needs the inputs of the finished build in `generations` any more. The
+/// caller still holds the root.
+pub(super) fn mark_spent(generations: &Path) -> Result<()> {
+    if generations.try_exists()? {
+        File::create(generations.join(SPENT))?;
+    }
+    Ok(())
+}
+
+pub(super) fn is_spent(generations: &Path) -> bool {
+    generations.join(SPENT).exists()
+}
+
+/// Move the compilers, sources and intermediate results of a [spent](mark_spent) build into
+/// `trash` under names that start with `prefix`. The caller holds the root exclusively, so
+/// no build reads them. What an unfinished build left is not touched.
+pub(super) fn take_inputs(
+    data: &Path,
+    generations: &Path,
+    (trash, prefix): (&Path, &str),
+) -> Result<Vec<PathBuf>> {
+    let key = generations.file_name().unwrap_or_default();
+    let mut taken = Vec::new();
+    if let Some((id, _)) = read_pin(&data.join("nix-local-pins").join(key))? {
+        let work = generations.join(&id);
+        roots::private(&work)?;
+        // First: from here on this is no longer complete.
+        File::create(generations.join(EMPTIED))?;
+        gc::sync_dir(generations)?;
+        for name in ["store", "builds"] {
+            let target = trash.join(format!("{prefix}{id}-{name}"));
+            match fs::rename(work.join(name), &target) {
+                Ok(()) => taken.push(target),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    fs::remove_file(generations.join(SPENT))?;
+    Ok(taken)
+}
+
+/// Forget a finished build whose inputs are gone, so that the next one starts from scratch.
+pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
+    if !generations.join(EMPTIED).try_exists()? {
+        return Ok(());
+    }
+    let id = read_pin(pin)?.map(|(id, _)| id);
+    if id.is_some() {
+        fs::remove_file(pin)?;
+        gc::sync_dir(pin.parent().unwrap())?;
+    }
+    if let Some(id) = id {
+        crate::file::remove_all(generations.join(id))?;
+    }
+    fs::remove_file(generations.join(EMPTIED))?;
+    Ok(())
 }
 
 // TempDir alone may leave read-only Nix store trees behind on failure.
@@ -180,11 +243,26 @@ impl Entry {
         roots::private(&work)?;
         let store = work.join("store");
         let builds = work.join("builds");
+        if self.is_emptied()? {
+            runtime::private_dir(&store)?;
+            runtime::private_dir(&builds)?;
+        }
         roots::private(&store)?;
         roots::private(&builds)?;
         let receipt = LocalBuildReceipt::open(&work.join("receipt"), pin)?;
 
         Ok(Some((receipt, store, builds)))
+    }
+
+    /// Whether only the relocated copy of the finished build is left.
+    pub(super) fn is_emptied(&self) -> Result<bool> {
+        Ok(self.generations.join(EMPTIED).try_exists()?)
+    }
+
+    /// Before a use that needs more than the relocated copy.
+    pub(super) fn need_inputs(&self, offline: bool) -> Result<()> {
+        ensure!(!offline || !self.is_emptied()?, OFFLINE_MISS);
+        forget_emptied(&self.pin, &self.generations)
     }
 
     pub(super) fn stage(&self) -> Result<(Staged, PathBuf, PathBuf)> {

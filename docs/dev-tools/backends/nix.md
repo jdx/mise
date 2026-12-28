@@ -220,7 +220,7 @@ your machine if `cache.nixos.org` does not have it:
 
 ```toml
 [tools]
-"nix:julia" = { version = "latest", build = true }
+"nix:pulumi-bin" = { version = "latest", build = true }
 ```
 
 mise still asks the cache first, and only builds if the cache has no such package. If it
@@ -235,7 +235,7 @@ nobody has signed the result. So:
 - Everyone who uses this lockfile needs `build = true`, and a mise that knows the option.
   Older versions refuse the entry.
 - `mise install --locked` never builds a tool that was locked as a signed package. Run
-  `mise lock nix:julia` to allow that.
+  `mise lock nix:pulumi-bin` to allow that.
 - If the cache gets the package later, mise downloads the signed one instead of building,
   and the lockfile stays valid. `mise lock` keeps the entry as it is.
 
@@ -245,7 +245,9 @@ learns their names, and checks them against the hash in nixpkgs. It respects `GO
 any name is sent. [Flakes](#local-builds) still need your approval for modules.
 
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
-After you uninstall the tool, the [cleanup](#cleanup) removes the build.
+When the tool works, mise deletes the compilers and other inputs of the build, unless
+`MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. After you uninstall the tool, the
+[cleanup](#cleanup) removes the finished build too.
 
 #### Unfree packages {#unfree-packages}
 

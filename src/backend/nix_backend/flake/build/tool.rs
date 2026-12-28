@@ -2,7 +2,7 @@
 //! after that is what `mise nix build` does with a flake of the user.
 use super::super::super::nixpkgs::Source;
 use super::super::{Evaluation, cache::Cache, dirs, ensure_enabled, project::Project};
-use super::super::{Target, evaluate_project, runtime};
+use super::super::{Target, evaluate_project, generation, runtime};
 use super::{Local, go, realize_held};
 use crate::backend::nix_backend::roots::{self, NixRoot};
 use eyre::{Result, ensure};
@@ -20,11 +20,33 @@ pub(in crate::backend::nix_backend) struct Package {
     pub(in crate::backend::nix_backend) record: Record,
 }
 
-/// As [super::build].
+/// The result of [super::build].
+pub(in crate::backend::nix_backend) struct Built {
+    pub(in crate::backend::nix_backend) path: PathBuf,
+    cleanup: Option<PathBuf>,
+    held: fs::File,
+    inputs: PathBuf,
+}
+
+impl Built {
+    /// The tool works and has a link to the build. Clean up what only the build needed.
+    pub(in crate::backend::nix_backend) fn finish(self) {
+        if let Err(err) = generation::mark_spent(&self.inputs) {
+            debug!("keeping the inputs of {}: {err:#}", self.path.display());
+        }
+        // Cleanup needs the root to itself.
+        drop(self.held);
+        if let Some(root) = self.cleanup {
+            super::clean_builds(&root);
+        }
+    }
+}
+
+/// Build as [super::build] does.
 pub(in crate::backend::nix_backend) async fn build(
     package: Package,
     go_env: BTreeMap<String, String>,
-) -> Result<(PathBuf, Option<PathBuf>, fs::File)> {
+) -> Result<Built> {
     ensure_enabled()?;
     ensure!(
         super::local_builds_enabled(false),
@@ -33,10 +55,7 @@ pub(in crate::backend::nix_backend) async fn build(
     tokio::task::spawn_blocking(move || build_blocking(&package, &go_env)).await?
 }
 
-fn build_blocking(
-    package: &Package,
-    go_env: &BTreeMap<String, String>,
-) -> Result<(PathBuf, Option<PathBuf>, fs::File)> {
+fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Result<Built> {
     let record = &package.record;
     // The environment of mise.toml first, as when mise runs Go.
     let go = go::Approvals::public(GoSettings::from_vars(|name| {
@@ -77,7 +96,15 @@ fn build_blocking(
                 fetched,
                 cache,
             };
-            realize_held((resolved, &record.output), root.path(), Some(local))
+            let inputs = local.generations(root.path(), (resolved, &record.output))?;
+            let (path, cleanup, held) =
+                realize_held((resolved, &record.output), root.path(), Some(local))?;
+            Ok(Built {
+                path,
+                cleanup,
+                held,
+                inputs,
+            })
         },
     )
 }

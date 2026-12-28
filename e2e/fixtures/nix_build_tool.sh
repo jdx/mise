@@ -10,9 +10,9 @@ fi
 require_cmd python3
 export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=nixpkgs MISE_LOCKFILE=1
 # The store path of the harness directory is too long to relocate into.
-MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
-export MISE_NIX_ROOT
-trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+nix_tmp=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT="$nix_tmp"
+trap 'chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
 mkdir -p "$MISE_DATA_DIR"
 chmod 700 "$MISE_DATA_DIR"
 
@@ -161,6 +161,7 @@ PY
   )"
   export MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH
 }
+# Ask for the tool $1 with the options $2 in version $3.
 tool() {
-  printf '[tools]\n"nix:%s" = { version = "latest"%s }\n' "$1" "${2:-}" >mise.toml
+  printf '[tools]\n"nix:%s" = { version = "%s"%s }\n' "$1" "${3:-latest}" "${2:-}" >mise.toml
 }

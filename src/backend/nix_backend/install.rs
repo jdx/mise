@@ -320,10 +320,11 @@ pub(super) async fn install_built(
         source,
         record: selected,
     };
-    let (path, cleanup, held) = super::flake::build_tool(package, env)
+    let built = super::flake::build_tool(package, env)
         .await
         .wrap_err_with(|| format!("building {name}"))?;
-    check_program(&path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
+    let path = built.path.as_path();
+    check_program(path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
     let prefix = path
         .ancestors()
         .nth(2)
@@ -331,17 +332,14 @@ pub(super) async fn install_built(
     fs::create_dir_all(slot)?;
     let link = slot.canonicalize()?.join(super::BUILT_LINK);
     // Recorded first: cleanup would remove a build whose link it does not know.
-    super::flake::keep_build(&path, Some(&link))?;
+    super::flake::keep_build(path, Some(&link))?;
     symlink(prefix, &link)?;
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
-    link_siblings(&path, slot)?;
+    link_siblings(path, slot)?;
     symlink(path.join("bin"), slot.join("bin"))?;
     gc::sync_dir(slot)?;
-    drop(held);
-    if let Some(root) = cleanup {
-        super::flake::clean_builds(&root);
-    }
+    built.finish();
     Ok(())
 }
 
