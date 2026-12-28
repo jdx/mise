@@ -472,6 +472,7 @@ assert "git -C $REMOTE show mise/upgrade-hex:sub/hex.lock" "sub"
 assert_contains "state '.notes[1].body'" '- [ ] <!-- mise rebase -->'
 git revert --no-edit HEAD >/dev/null
 git push -q "$REMOTE" HEAD:main
+mise upgrade --pr --group hex >/dev/null
 # A pull request from a fork is never redone.
 change pull 2 '{"from": "someone/app"}'
 assert_fail_contains "mise upgrade --pr --pr-rebase 2" "pull request #2 does not come from a branch of team/app"
