@@ -1030,7 +1030,18 @@ impl EnvResults {
         // One plugin session for every value a hardware identity decrypts.
         crate::agecrypt::prefetch_age_directives(filtered_input.iter().map(|(d, _)| d)).await;
 
+        // Every name the config gives a variable. Templates may use any of them for the current
+        // value, also after an unset and a new assignment under another spelling.
+        let mut written_names: BTreeSet<String> = BTreeSet::new();
         for (directive, source) in filtered_input {
+            if cfg!(windows)
+                && !resolve_opts.vars
+                && let EnvDirective::Val(k, ..)
+                | EnvDirective::Default(k, ..)
+                | EnvDirective::Required(k, _) = &directive
+            {
+                written_names.insert(k.clone());
+            }
             let mut tera = None;
             // trace!(
             //     "resolve: directive: {:?}, source: {:?}",
@@ -1048,10 +1059,7 @@ impl EnvResults {
                 .iter()
                 .map(|(k, (v, _))| (k.clone(), v.clone()))
                 .collect::<EnvMap>();
-            if !resolve_opts.vars {
-                // The names `default` and `required` use, also when the value came later.
-                add_caller_spellings(&mut env_vars, &r.caller_env_keys);
-            }
+            add_caller_spellings(&mut env_vars, &written_names);
             ctx.insert("env", &env_vars);
 
             let context_vars = Self::context_vars(&ctx);
@@ -1527,6 +1535,12 @@ impl EnvResults {
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect::<HashMap<_, _>>();
         ctx.insert("env", &env_vars);
+        // Task and tool templates find these names through `caller_env_keys`.
+        for name in written_names {
+            if !env.contains_key(&name) && env.keys().any(|k| env_key_eq(k, &name)) {
+                r.caller_env_keys.insert(name);
+            }
+        }
         for (k, (v, source)) in env {
             if let Some(source) = source {
                 r.env.insert(k, (v, source));
@@ -3347,6 +3361,36 @@ mod tests {
         let results = results.unwrap();
         assert_eq!(results.env["COPY"].0, "new");
         assert!(!results.env.contains_key("Api_Token"));
+    }
+
+    #[tokio::test]
+    async fn test_names_stay_readable_after_unset_and_assignment_on_windows() {
+        for first in [
+            EnvDirective::Required("Api_Token".into(), Default::default()),
+            default_directive("Api_Token", None),
+            val_directive("Api_Token", "old"),
+        ] {
+            let results = resolve_env(
+                &[],
+                vec![
+                    first,
+                    EnvDirective::Rm("API_TOKEN".into(), Default::default()),
+                    val_directive("API_TOKEN", "new"),
+                    val_directive("COPY", "{{ env.Api_Token | default(value='missing') }}"),
+                ],
+            )
+            .await;
+            if !cfg!(windows) {
+                // Two variables, so the unset and the assignment are about the other one.
+                assert!(results.is_err() || results.unwrap().env["COPY"].0 != "new");
+                continue;
+            }
+            let results = results.unwrap();
+            assert_eq!(results.env["COPY"].0, "new");
+            assert!(!results.env.contains_key("Api_Token"));
+            assert!(results.caller_env_keys.contains("Api_Token"));
+            assert!(!results.env_remove.contains("API_TOKEN"));
+        }
     }
 
     /// The caller's value is out of reach once a directive assigns the variable, so it is not a
