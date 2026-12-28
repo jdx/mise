@@ -1,6 +1,7 @@
 //! Asks the registries of Terraform and OpenTofu for versions, their dates, and
-//! the hashes a lock file holds. Every request is anonymous: a registry's reply
-//! can name any host, and gets nothing of the user's to send there.
+//! the hashes a lock file holds. A registry's reply can name any host, so no
+//! request has credentials for the registry; mise's own HTTP client sends a
+//! GitHub token or netrc login only to the host it is for.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::LazyLock;

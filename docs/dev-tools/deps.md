@@ -729,8 +729,8 @@ Not updated:
 
 - modules from Git or another address that is not a registry
 - a version that is not a plain string, or is in a `*.tf.json` file
-- packages in a registry that needs a login: mise asks without credentials. Leave
-  those out with `--exclude-package`.
+- packages in a registry that needs a login: mise does not use the tokens of
+  `terraform login`. Leave those out with `--exclude-package`.
 
 The new version of a module can need other providers, which mise does not look up.
 Run `terraform init` in a [`verify`](/dev-tools/update-groups.html) task, or in the
