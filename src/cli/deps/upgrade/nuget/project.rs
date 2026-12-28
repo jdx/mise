@@ -229,7 +229,7 @@ fn read(text: &str, path: &Path) -> Result<Read> {
             parent.is_some_and(|parent| parent.tag_name().name() == group)
         };
         // MSBuild ignores case in the names of items and properties alone.
-        if ITEMS.iter().any(|item| item.eq_ignore_ascii_case(name)) {
+        if ITEMS.iter().any(|item| item.eq_ignore_ascii_case(name)) && !in_group("PropertyGroup") {
             let ids = attribute(node, "Include").or_else(|| attribute(node, "Update"));
             let Some(ids) = ids else { continue };
             let ids = ids.value().split(';').map(str::trim);
@@ -732,6 +732,19 @@ mod tests {
                 ("E F", "5.0.0"),
             ])
         );
+    }
+
+    #[test]
+    fn the_version_of_the_package_itself_stays() {
+        let project = |own: &str| {
+            format!(
+                "<Project><PropertyGroup><V>1.0.0</V>{own}</PropertyGroup><ItemGroup><PackageReference Include=\"A\" Version=\"$(V)\" /></ItemGroup></Project>"
+            )
+        };
+        let versions = |own: &str| pins(&[("a.csproj", &project(own))]).len();
+        assert_eq!(versions(""), 1);
+        assert_eq!(versions("<PackageVersion>$(V)</PackageVersion>"), 0);
+        assert_eq!(versions("<Version>$(V)</Version>"), 0);
     }
 
     #[test]
