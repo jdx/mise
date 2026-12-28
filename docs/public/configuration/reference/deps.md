@@ -243,7 +243,7 @@ sources = ["Dockerfile"]
 # Optional installation hook, independent of the built-in upgrade command
 [deps.kubernetes]
 run = "kubectl apply -k k8s"
-sources = ["k8s/*.yaml"]
+sources = ["k8s/**/*.yaml", "k8s/**/*.yml"]
 ```
 
 ### `deps.<key>`
