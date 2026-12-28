@@ -786,16 +786,22 @@ impl ActionAdvisories {
     ) -> Vec<Fixed> {
         let mut fixed = vec![];
         for (name, from, to) in moved {
-            // Nothing says what a commit without a version has.
-            if Release::parse(ACTIONS, to).is_none() {
-                continue;
-            }
             let package = action_package(name);
             let others = used
                 .iter()
                 .filter(|(other, _)| action_repo(other).eq_ignore_ascii_case(&package.name));
             let versions = others.map(|(_, version)| version.as_str()).chain([to]);
-            let left = versions.flat_map(|version| self.possible(&package, version));
+            let versions = versions.collect_vec();
+            // Nothing says what a commit without a version has.
+            if versions
+                .iter()
+                .any(|version| Release::parse(ACTIONS, version).is_none())
+            {
+                continue;
+            }
+            let left = versions
+                .iter()
+                .flat_map(|version| self.possible(&package, version));
             let left = left.collect_vec();
             for advisory in self.affecting(&package, from) {
                 if !left.iter().any(|left| left.is_same(&advisory)) {
@@ -870,7 +876,7 @@ fn action_package(name: &str) -> OsvPackage {
 
 /// The advisories that updates of actions fix, given each one's name and the
 /// versions it moves from and to, and all that are in use after them. One that
-/// another use of the action still has is not fixed.
+/// another use of the action still has, or can have, is not fixed.
 pub(in crate::cli) async fn fixed_actions<'a>(
     moved: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
     used: &BTreeSet<(String, String)>,
@@ -1067,6 +1073,10 @@ mod tests {
         let init = ("acme/scan/init", "v3.28.3");
         assert_eq!(fixed(&[init, ("acme/files", "v45.0.7")]), "B");
         assert_eq!(fixed(&[init, ("Acme/scan/analyze", "v3.27.0")]), "");
+        // Nor when nothing says which version another use has.
+        let commit = "a".repeat(40);
+        assert_eq!(fixed(&[init, ("acme/scan/analyze", &commit)]), "");
+        assert_eq!(fixed(&[init, ("acme/files", &commit)]), "B");
     }
     #[test]
     fn aube_takes_fixes_and_keeps_the_ones_it_took() {

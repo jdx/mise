@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use async_trait::async_trait;
 use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
+use mise_util::yaml;
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
@@ -216,10 +217,51 @@ pub(in crate::cli) fn references(root: &Path) -> Result<BTreeSet<(String, String
         let path = path?;
         if workflow(&path) || is_action(&path) {
             let text = std::fs::read_to_string(root.join(&path))?;
-            let references = text.lines().filter_map(reference);
-            used.extend(references.map(|(name, version)| (name.to_string(), version.to_string())));
+            let found = references_in(&text);
+            used.extend(found.wrap_err_with(|| format!("could not read {}", path.display()))?);
         }
     }
+    Ok(used)
+}
+
+/// The actions that a workflow or composite action uses. The lines give the version
+/// in the comment next to a commit, and the YAML also has the ones that are not on
+/// a line of their own, such as `- {uses: a/b@v1}`.
+fn references_in(text: &str) -> Result<BTreeSet<(String, String)>> {
+    fn collect(value: &yaml::Value, found: &mut Vec<String>) {
+        for (key, value) in value.as_mapping().into_iter().flatten() {
+            if let (Some("uses"), Some(action)) = (key.as_str(), value.as_str()) {
+                found.push(action.to_string());
+            }
+            collect(value, found);
+        }
+        for value in value.as_sequence().into_iter().flatten() {
+            collect(value, found);
+        }
+    }
+    let mut found = vec![];
+    if let Some(value) = yaml::from_str::<Option<yaml::Value>>(text)? {
+        collect(&value, &mut found);
+    }
+    let mut used = BTreeSet::new();
+    for line in text.lines() {
+        let Some((name, version)) = reference(line) else {
+            continue;
+        };
+        used.insert((name.to_string(), version.to_string()));
+        let action = USE.captures(line).map(|m| format!("{}@{}", &m[2], &m[3]));
+        if let Some(at) = found
+            .iter()
+            .position(|found| Some(found) == action.as_ref())
+        {
+            found.swap_remove(at);
+        }
+    }
+    let others = found
+        .iter()
+        .filter(|action| !action.starts_with("./") && !action.starts_with("docker://"))
+        .filter_map(|action| action.split_once('@'));
+    used.extend(others.map(|(name, version)| (name.to_string(), version.to_string())));
     Ok(used)
 }
 
@@ -770,6 +812,44 @@ mod tests {
         ] {
             assert!(!is_config(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn every_way_to_write_a_use_is_found() {
+        let commit = "a".repeat(40);
+        let text = format!(
+            "jobs:
+  a:
+    uses: acme/flows/.github/workflows/a.yml@v1
+  b:
+    steps:
+      - uses: acme/scan/init@{commit} # v3.28.3
+      - {{uses: acme/scan/analyze@v3.27.0}}
+      - {{name: x, uses: \"acme/scan/init@{commit}\"}}
+      - uses:
+          acme/files@v45
+      # - uses: acme/old@v1
+      - uses: ./local
+      - uses: docker://alpine@sha256
+      - run: 'echo uses: acme/text@v1'
+"
+        );
+        let used = references_in(&text).unwrap();
+        let used = used
+            .iter()
+            .map(|(name, version)| format!("{name}@{version}"));
+        // Nothing gives the version of the commit in braces.
+        let unknown = format!("acme/scan/init@{commit}");
+        let expected = [
+            "acme/files@v45",
+            "acme/flows/.github/workflows/a.yml@v1",
+            "acme/scan/analyze@v3.27.0",
+            &unknown,
+            "acme/scan/init@v3.28.3",
+        ];
+        assert_eq!(used.collect_vec(), expected);
+        assert!(references_in("").unwrap().is_empty());
+        assert!(references_in("a: [").is_err());
     }
 
     #[test]
