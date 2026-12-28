@@ -74,6 +74,16 @@ assert_empty "mise deps upgrade nix --exclude-package other"
 assert_contains "mise deps upgrade nix" "flake.lock: other $other -> $new_other"
 assert_empty "mise deps upgrade nix"
 
+# An input that flake.nix no longer has leaves the lock.
+cp flake.nix ../saved.nix
+sed -i.bak '/inputs.other/d; s/other, //' flake.nix
+rm flake.nix.bak
+git add .
+assert "mise deps upgrade nix --dry-run --json | jq -r '.[] | .name, .from, .to'" "other
+$new_other
+none"
+cp ../saved.nix flake.nix
+
 # flake.nix can be a symlink in the project, but flake.lock is not followed.
 cp ../saved.lock flake.lock
 mv flake.nix real.nix

@@ -158,6 +158,11 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             at.map(|at| Pin::new(&at.address, at.last_modified))
         };
         let (from, to) = (pin(change.from.as_ref()), pin(change.to.as_ref()));
+        // Only the lock knows where an input was that flake.nix no longer has.
+        let from = match to {
+            None => from.or_else(|| locked_at(&lock, &change.input)),
+            Some(_) => from,
+        };
         let release = match (&from, &to) {
             (Some(from), Some(to)) => compare(from, to),
             _ => None,
@@ -187,6 +192,22 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         });
     }
     Ok(plan)
+}
+
+/// The pin `lock` has for the input at `path`, such as `utils/systems`. None
+/// for one that follows another.
+#[cfg_attr(not(nix_store), allow(dead_code))]
+fn locked_at(lock: &str, path: &str) -> Option<Pin> {
+    let lock: Value = serde_json::from_str(lock).ok()?;
+    let mut node = lock["root"].as_str()?;
+    for name in path.split('/') {
+        node = lock["nodes"][node]["inputs"][name].as_str()?;
+    }
+    let locked = &lock["nodes"][node]["locked"];
+    let rev = locked["rev"].as_str().filter(|rev| is_commit(rev));
+    let hash = locked["narHash"].as_str();
+    let commit = rev.or(hash.filter(|hash| hash.bytes().all(|b| b.is_ascii_graphic())))?;
+    Some(Pin::new(commit, locked["lastModified"].as_u64()))
 }
 
 /// What a locked address says of the input's version.
@@ -296,6 +317,30 @@ mod tests {
         assert!(root_inputs(r#"{"nodes":{"root":{}},"root":"root","version":7}"#)?.is_empty());
         assert!(root_inputs("not JSON").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn finds_the_pin_of_an_input() {
+        let lock = format!(
+            r#"{{
+              "nodes": {{
+                "systems": {{"locked": {{"rev": "{OLD}", "lastModified": 1788746152}}}},
+                "data": {{"locked": {{"narHash": "sha256-a="}}}},
+                "utils": {{"inputs": {{"systems": "systems", "pkgs": ["data"]}}}},
+                "root": {{"inputs": {{"data": "data", "utils": "utils"}}}}
+              }},
+              "root": "root"
+            }}"#
+        );
+        let shown = |path: &str| locked_at(&lock, path).map(|pin| pin.shown());
+        assert_eq!(
+            shown("utils/systems").as_deref(),
+            Some("42f17a5 (2026-09-07)")
+        );
+        assert_eq!(shown("data").as_deref(), Some("sha256-a="));
+        for none in ["utils", "utils/pkgs", "other"] {
+            assert_eq!(shown(none), None);
+        }
     }
 
     #[test]
