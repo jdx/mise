@@ -5525,6 +5525,21 @@ The shell hook that `mise activate` installs runs this command.
     flag --shell-pid hide=#true {
         arg <SHELL_PID>
     }
+    flag --env-only help="Print only what sets up tools and `[env]`" env=__MISE_HOOK_ENV_ONLY {
+        long_help #"""
+Print only what sets up tools and `[env]`
+
+Leaves out `[shell_alias]`, completions, `[hooks]` and `[[watch_files]]`, which are for a shell someone types in. For programs that run each command in a new shell.
+"""#
+    }
+    flag --session-dir help="Keep the result in this directory and print it again while nothing it depends on changes" env=__MISE_HOOK_ENV_SESSION_DIR {
+        long_help #"""
+Keep the result in this directory and print it again while nothing it depends on changes
+
+For programs that run each command in a new shell, which has no earlier result to compare with. Use a directory only you can write to, since a shell evaluates what is read from it. An environment with decrypted or redacted values is never written there. Requires `--env-only`.
+"""#
+        arg <DIR>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
 }
 cmd hook-not-found hide=#true help="[internal] Handle a command the shell could not find" effect=write {
@@ -7574,15 +7589,15 @@ NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well 
         }
         flag --json help="Print proposed changes with --dry-run for a planner or --bump"
         flag "-n --dry-run" help="Preview changes from planners and print other commands without running them"
-        flag --pr help="Commit the update to a branch and open a GitHub pull request for it" {
+        flag --pr help="Commit the update to a branch and open a GitHub pull request or GitLab merge request for it" {
             long_help #"""
-Commit the update to a branch and open a GitHub pull request for it
+Commit the update to a branch and open a GitHub pull request or GitLab merge request for it
 
-Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the files docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the files docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
 A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 
-Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Experimental.
+Needs a clean working tree and a GitHub or GitLab token, as `mise upgrade --pr` does. Experimental.
 """#
             conflicts "--dry-run" "--json"
         }
@@ -10553,9 +10568,9 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 Implies `--jobs=1`.
 """#
     }
-    flag --pr help="Commit the upgrade to a branch and open a GitHub pull request for it" {
+    flag --pr help="Commit the upgrade to a branch and open a GitHub pull request or GitLab merge request for it" {
         long_help #"""
-Commit the upgrade to a branch and open a GitHub pull request for it
+Commit the upgrade to a branch and open a GitHub pull request or GitLab merge request for it
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
@@ -10565,7 +10580,7 @@ With tool names, `--bump`, `--deps` or another flag that says what to upgrade, o
 
 With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups. A group that fails is reported and the others still run.
 
-Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
+Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html), or for a project on GitLab one of that server (see https://mise.jdx.dev/dev-tools/upgrade-prs.html#gitlab). Experimental.
 """#
         conflicts "--dry-run-code" "--global" "--local" "--inactive" "--prune"
     }

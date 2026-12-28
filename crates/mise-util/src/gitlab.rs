@@ -487,8 +487,126 @@ pub fn resolve_token(host: &str) -> Option<(String, TokenSource)> {
     resolve_token_inner(host, None)
 }
 
+/// The token to write to the GitLab server at `server` with. As
+/// [`resolve_token`], except that the environment variables, which name no
+/// host, count only for the server they are known to be for: the one
+/// [`env_server`] names, or gitlab.com when it names none. No token goes to a
+/// server where [`is_in_the_clear`].
+pub fn resolve_token_to_write(server: &url::Url) -> Option<(String, TokenSource)> {
+    let host = server.host_str()?;
+    if is_in_the_clear(server) {
+        return None;
+    }
+    let key = tokens::server_key(server)?;
+    resolve_token_from(host, &[key], Some(server), env_tokens_are_for(server))
+}
+
+/// Whether anyone on the way to `server` could read a token: it has plain http,
+/// is not on this computer, and `GITLAB_HOST` does not name it as such. That a CI
+/// job runs on it is not enough.
+pub fn is_in_the_clear(server: &url::Url) -> bool {
+    let named = env_host().and_then(|host| server_url(&host));
+    sent_in_the_clear(named.as_ref(), server)
+}
+
+fn sent_in_the_clear(named: Option<&url::Url>, server: &url::Url) -> bool {
+    let local = match server.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    server.scheme() != "https"
+        && !local
+        && named.is_none_or(|named| named.origin() != server.origin())
+}
+
+/// Whether the token environment variables are for the GitLab server at `server`.
+pub fn env_tokens_are_for(server: &url::Url) -> bool {
+    misnamed_env_server().is_none() && tokens_are_for(env_server().as_ref(), server)
+}
+
+fn tokens_are_for(named: Option<&url::Url>, server: &url::Url) -> bool {
+    match named {
+        Some(named) => named.origin() == server.origin(),
+        None => server.origin().ascii_serialization() == "https://gitlab.com",
+    }
+}
+
+/// The GitLab server the environment names: `GITLAB_HOST`, as the glab CLI
+/// reads it, or in a GitLab CI job the server that runs it.
+pub fn env_server() -> Option<url::Url> {
+    env_server_name().and_then(|(_, server)| server_url(&server))
+}
+
+/// The variable that should name the server and does not, with its value. No
+/// server may be assumed then, not even gitlab.com.
+pub fn misnamed_env_server() -> Option<(&'static str, String)> {
+    env_server_name().filter(|(_, server)| server_url(server).is_none())
+}
+
+/// The variable that names the server, and its value.
+fn env_server_name() -> Option<(&'static str, String)> {
+    if let Some(host) = env_host() {
+        return Some(("GITLAB_HOST", host));
+    }
+    env_var("GITLAB_CI")?;
+    Some(("CI_SERVER_URL", env_var("CI_SERVER_URL")?))
+}
+
+fn env_host() -> Option<String> {
+    env_var("GITLAB_HOST")
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// `server`, a URL or a host with or without a port, which https is for.
+fn server_url(server: &str) -> Option<url::Url> {
+    let url = match server.contains("://") {
+        true => server.to_string(),
+        false => format!("https://{server}"),
+    };
+    url::Url::parse(&url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
+/// Whether `server` is known to be a GitLab server: the environment names it, or
+/// mise or the glab CLI has a token for it. With `any_port`, another port of its
+/// host is enough.
+pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
+    let is_it = |name: &String| tokens::names_server(name, server, any_port);
+    env_server().is_some_and(|named| tokens::is_same_server(&named, server, any_port))
+        || MISE_GITLAB_TOKENS.keys().any(is_it)
+        || (Settings::get().gitlab.glab_cli_tokens && GLAB_HOSTS.keys().any(is_it))
+}
+
 /// [`resolve_token`] for a request to `url`, when the caller has one.
 fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, TokenSource)> {
+    // The name with the port is the closer one. It is for no server that would
+    // get the token in the clear.
+    let mut names = vec![host.to_string()];
+    if let Some(key) = url.and_then(tokens::server_key)
+        && url.and_then(|url| url.host_str()) == Some(host)
+        && key != host
+        && !url.is_some_and(is_in_the_clear)
+    {
+        names.insert(0, key);
+    }
+    resolve_token_from(host, &names, url, true)
+}
+
+/// [`resolve_token_inner`], reading the token environment variables only with
+/// `from_env`. Files are searched for each of `names` in turn, and a credential
+/// command is asked for the last.
+fn resolve_token_from(
+    host: &str,
+    names: &[String],
+    url: Option<&url::Url>,
+    from_env: bool,
+) -> Option<(String, TokenSource)> {
     // An origin that project config named in safe mode; see `untrusted_hosts`.
     let forge = crate::untrusted_hosts::Forge::GitLab;
     if match url {
@@ -498,7 +616,8 @@ fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, To
         return None;
     }
     if crate::testing::in_tests()
-        && let Some(token) = test_support::lookup_tokens_file_override(host)
+        && let Some(token) =
+            (names.iter()).find_map(|name| test_support::lookup_tokens_file_override(name))
     {
         return Some((token, TokenSource::TokensFile));
     }
@@ -507,13 +626,16 @@ fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, To
     let is_gitlab_com = host == "gitlab.com";
 
     // 1. Enterprise token (non-gitlab.com only)
-    if !is_gitlab_com && let Some(token) = env::scoped_var("MISE_GITLAB_ENTERPRISE_TOKEN") {
+    if from_env
+        && !is_gitlab_com
+        && let Some(token) = env::scoped_var("MISE_GITLAB_ENTERPRISE_TOKEN")
+    {
         return Some((token, TokenSource::EnvVar("MISE_GITLAB_ENTERPRISE_TOKEN")));
     }
 
     // 2. Standard env vars
     for var_name in &["MISE_GITLAB_TOKEN", "GITLAB_TOKEN"] {
-        if let Some(token) = env::scoped_var(var_name) {
+        if from_env && let Some(token) = env::scoped_var(var_name) {
             return Some((token, TokenSource::EnvVar(var_name)));
         }
     }
@@ -521,20 +643,21 @@ fn resolve_token_inner(host: &str, url: Option<&url::Url>) -> Option<(String, To
     // 3. credential_command
     let credential_command = &settings.gitlab.credential_command;
     if !credential_command.is_empty()
+        && let Some(name) = names.last()
         && let Some(token) =
-            tokens::get_credential_command_token("gitlab", credential_command, host)
+            tokens::get_credential_command_token("gitlab", credential_command, name)
     {
         return Some((token, TokenSource::CredentialCommand));
     }
 
     // 4. gitlab_tokens.toml
-    if let Some(token) = MISE_GITLAB_TOKENS.get(host) {
+    if let Some(token) = names.iter().find_map(|name| MISE_GITLAB_TOKENS.get(name)) {
         return Some((token.clone(), TokenSource::TokensFile));
     }
 
     // 5. glab CLI config.yml
     if settings.gitlab.glab_cli_tokens
-        && let Some(token) = GLAB_HOSTS.get(host)
+        && let Some(token) = names.iter().find_map(|name| GLAB_HOSTS.get(name))
     {
         return Some((token.clone(), TokenSource::GlabCli));
     }
@@ -696,6 +819,62 @@ fn find_expired_glab_tokens(contents: &str) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_tokens_go_only_to_the_server_they_are_for() {
+        let url = |url: &str| url::Url::parse(url).unwrap();
+        let named = |server: &str| server_url(server).unwrap();
+        for (env, server, expected) in [
+            (None, "https://gitlab.com", true),
+            (None, "http://gitlab.com", false),
+            (None, "https://gitlab.com:443", true),
+            (None, "https://gitlab.com:8443", false),
+            (None, "https://git.example.com", false),
+            (Some("git.example.com"), "https://git.example.com", true),
+            (Some("git.example.com"), "https://gitlab.com", false),
+            // Neither in the clear nor to another port of the host.
+            (Some("git.example.com"), "http://git.example.com", false),
+            (
+                Some("git.example.com"),
+                "https://git.example.com:8443",
+                false,
+            ),
+            (
+                Some("git.example.com:8443"),
+                "https://git.example.com:8443",
+                true,
+            ),
+            (Some("http://127.0.0.1:80"), "http://127.0.0.1", true),
+        ] {
+            let env = env.map(named);
+            assert_eq!(
+                tokens_are_for(env.as_ref(), &url(server)),
+                expected,
+                "{env:?} {server}"
+            );
+        }
+        assert!(server_url("ssh://git.example.com").is_none());
+        for (env, server, expected) in [
+            (None, "https://git.example.com", false),
+            (None, "http://git.example.com", true),
+            (Some("git.example.com"), "http://git.example.com", true),
+            (
+                Some("http://git.example.com"),
+                "http://git.example.com",
+                false,
+            ),
+            (None, "http://127.0.0.1:8080", false),
+            (None, "http://[::1]", false),
+            (None, "http://localhost:3000", false),
+        ] {
+            let env = env.map(named);
+            assert_eq!(
+                sent_in_the_clear(env.as_ref(), &url(server)),
+                expected,
+                "{env:?} {server}"
+            );
+        }
+    }
 
     #[test]
     fn cache_key_separates_names_kebab_case_collapses() {
@@ -956,6 +1135,26 @@ hosts:
         let release: GitlabRelease = serde_json::from_value(release_json("v1.0.0")).unwrap();
         assert_eq!(release.created_at, None);
         assert_eq!(release.published_at(), None);
+    }
+
+    #[test]
+    fn get_headers_takes_a_token_stored_for_the_port() {
+        let sent = |api_url: &str, stored| {
+            let _token = TokensFileOverrideGuard::set(stored);
+            let headers = get_headers(api_url, api_url).unwrap();
+            // Not one the environment has.
+            let auth = headers.get(reqwest::header::AUTHORIZATION);
+            auth.is_some_and(|auth| *auth == *format!("Bearer {TEST_TOKEN}"))
+        };
+        let https = "https://git.example.com:8443/api";
+        assert!(sent(https, "git.example.com:8443"));
+        assert!(sent(https, "git.example.com"));
+        assert!(!sent(https, "git.example.com:9443"));
+        assert!(!sent(
+            "http://git.example.com:8443/api",
+            "git.example.com:8443"
+        ));
+        assert!(sent("http://127.0.0.1:8080/api", "127.0.0.1:8080"));
     }
 
     #[test]
