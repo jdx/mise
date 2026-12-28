@@ -16,7 +16,7 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use super::submodules::{self, Gitlinks};
-use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes};
+use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes, terraform};
 
 /// Every planner, in the order mise's own groups run them.
 const PLANNERS: &[&dyn Planner] = &[
@@ -24,6 +24,7 @@ const PLANNERS: &[&dyn Planner] = &[
     &ci::docker::Docker,
     &submodules::Submodules,
     &flakes::Flake,
+    &terraform::Terraform,
 ];
 
 /// A provider that works out its edits ahead.
@@ -52,6 +53,12 @@ pub(super) trait Planner: Sync {
 
     /// What to change at `root`, which is canonical. It writes nothing there.
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan>;
+
+    /// Whether there are packages that only move with `--bump`, which `names`
+    /// then leaves out without it.
+    fn has_bump_only(&self) -> bool {
+        false
+    }
 
     /// The names of the packages an update could move, which the globs of a
     /// group match. One that can read them from the files does so here.
@@ -111,6 +118,7 @@ impl Change {
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     edits: BTreeMap<PathBuf, (String, String)>,
+    links: BTreeMap<PathBuf, PathBuf>,
     /// The commits to record for submodules, for a plan at the root of the
     /// repository.
     pub gitlinks: Gitlinks,
@@ -124,13 +132,19 @@ impl Plan {
         self.edits.insert(root.join(path), (before, after));
     }
 
+    /// Marks the symlink at `path`, relative to `root`, as an input that has to
+    /// lead to `target` when the plan is applied.
+    pub(super) fn link(&mut self, root: &Path, path: &Path, target: &Path) {
+        self.links.insert(root.join(path), root.join(target));
+    }
+
     fn into_planned(self) -> super::Planned {
         let changes = self.changes.into_iter().filter(|change| !change.deferred);
-        super::Planned::files(
-            changes.map(Change::into_planned).collect(),
-            self.edits,
-            self.gitlinks,
-        )
+        let changes = changes.map(Change::into_planned).collect();
+        super::Planned {
+            links: self.links,
+            ..super::Planned::files(changes, self.edits, self.gitlinks)
+        }
     }
 }
 
@@ -263,6 +277,7 @@ pub(super) async fn run(
     if opts.pr {
         return Ok(Some(plan.into_planned()));
     }
+    bump::check_links(&plan.links)?;
     bump::commit(&plan.edits)?;
     if !plan.gitlinks.is_empty() {
         submodules::apply(&dunce::canonicalize(".")?, &plan.gitlinks)?;
