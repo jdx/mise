@@ -1,5 +1,5 @@
 //! `mise upgrade --pr`: run the upgrade, then commit what it changed in the
-//! project's config and lockfiles to a branch and open (or update) a GitHub pull
+//! project's config and lockfiles to a branch and open (or update) a pull
 //! request for it.
 //!
 //! Every upgrade goes into one pull request on one branch. The config and the
@@ -29,10 +29,12 @@ use crate::toolset::{ConfigScope, ToolVersion, ToolsetBuilder};
 
 use super::deps::upgrade as deps_upgrade;
 
+mod api;
 mod closed;
 pub(super) mod dashboard;
 mod forge;
 mod github;
+mod gitlab;
 pub(super) mod links;
 pub(super) mod lock_changes;
 mod notes;
@@ -139,7 +141,7 @@ impl PrOptions {
 
 /// The branch every upgrade goes to unless `--pr-branch` names another.
 pub(super) const DEFAULT_BRANCH: &str = "mise/upgrade";
-/// The git remote that is pushed to and whose URL names the GitHub repository.
+/// The git remote that is pushed to and whose URL names the repository.
 const REMOTE: &str = "origin";
 /// Marks a pull request description as written by `mise upgrade --pr`.
 const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
@@ -219,7 +221,7 @@ pub(super) struct PrOptions {
     /// Set once the pull request is published, even if the run fails
     /// afterwards, as when the checkout cannot be put back.
     pub published: std::rc::Rc<std::cell::Cell<bool>>,
-    /// Turn on GitHub auto-merge for the pull request once it is published.
+    /// Turn on auto-merge for the pull request once it is published.
     pub automerge: bool,
     /// Whether to comment the release notes on the pull request. None goes by
     /// the project's `[upgrade_prs]`.
@@ -748,7 +750,7 @@ impl RebaseRequest {
         git.check_push_urls(&*repo)?;
         repo.check_token("--pr-rebase")?;
         let pull = repo.pull_branches(number).await?;
-        let refuse = |why: &str| eyre!("pull request #{number} {why}, so it was not rebased");
+        let refuse = |why: &str| eyre!("{} {why}, so it was not rebased", repo.label(number));
         if !pull.open {
             return Err(refuse("is not open"));
         }
@@ -775,7 +777,8 @@ impl RebaseRequest {
         let tip = git.fetch_tip(&*repo, &base, &tip)?;
         if git.head()?.commit != tip {
             bail!(
-                "this checkout is not at the latest {base} ({tip}), which the rebase of #{number} starts from; check out {base} and pull first"
+                "this checkout is not at the latest {base} ({tip}), which the rebase of {} starts from; check out {base} and pull first",
+                repo.reference(number)
             );
         }
         Ok(Self {
@@ -786,6 +789,11 @@ impl RebaseRequest {
             body,
             comments,
         })
+    }
+
+    /// What messages call the pull request.
+    pub(super) fn label(&self) -> String {
+        self.repo.label(self.number)
     }
 
     /// Whether the pull request changes a file under `.github/workflows`.
@@ -812,8 +820,8 @@ impl RebaseRequest {
         };
         if let Err(err) = untick.await {
             warn!(
-                "could not untick the rebase box of pull request #{}; untick it before ticking it again: {err:#}",
-                self.number
+                "could not untick the rebase box of {}; untick it before ticking it again: {err:#}",
+                self.label()
             );
         }
     }
@@ -1362,8 +1370,9 @@ where
                         }) =>
                 {
                     info!(
-                        "pull request #{} has commits besides mise's and its fixups that are not on {}, so it stays open",
-                        pull.number, target.base
+                        "{} has commits besides mise's and its fixups that are not on {}, so it stays open",
+                        repo.label(pull.number),
+                        target.base
                     );
                     None
                 }
@@ -1378,11 +1387,11 @@ where
                 && unchanged(git)?
             {
                 info!(
-                    "closing pull request #{}, which has nothing left to update",
-                    pull.number
+                    "closing {}, which has nothing left to update",
+                    repo.label(pull.number)
                 );
                 let Some(bodies) = repo.close(pull.number).await? else {
-                    info!("pull request #{} was closed already", pull.number);
+                    info!("{} was closed already", repo.label(pull.number));
                     return Ok(None);
                 };
                 // GitHub cannot make the close depend on the branch tips, so
@@ -1401,16 +1410,18 @@ where
                     }
                     Ok(false) => {
                         warn!(
-                            "{} changed while its pull request was being closed, so #{} was reopened",
-                            target.branch, pull.number
+                            "{} changed while its pull request was being closed, so {} was reopened",
+                            target.branch,
+                            repo.reference(pull.number)
                         );
                         repo.reopen(pull.number, &bodies).await?;
                     }
                     Err(err) => {
                         repo.reopen(pull.number, &bodies).await?;
                         return Err(err.wrap_err(format!(
-                            "could not check {} after closing #{}, so it was reopened",
-                            target.branch, pull.number
+                            "could not check {} after closing {}, so it was reopened",
+                            target.branch,
+                            repo.reference(pull.number)
                         )));
                     }
                 }
@@ -1420,8 +1431,8 @@ where
                 && let Some(pull) = open.filter(|pull| pull.merges_automatically)
             {
                 info!(
-                    "pull request #{} has fixup commits, so it is left for review rather than merged automatically",
-                    pull.number
+                    "{} has fixup commits, so it is left for review rather than merged automatically",
+                    repo.label(pull.number)
                 );
                 repo.disable_auto_merge(&pull).await?;
             }
@@ -1496,7 +1507,8 @@ where
         && open.is_none()
     {
         info!(
-            "pull request #{number} was closed during the run, so nothing was pushed to {}",
+            "{} was closed during the run, so nothing was pushed to {}",
+            repo.label(number),
             target.branch
         );
         return Ok(None);
@@ -1504,12 +1516,13 @@ where
     if opts.rebase.is_none()
         && open.is_none()
         && let Some(pull) = updates
-            .turned_down(repo, target, &opts.fixup_authors)
+            .turned_down(git, repo, target, &opts.fixup_authors)
             .await?
     {
         info!(
-            "pull request #{} with these updates was closed, so no other was opened; reopen it to have them after all, or wait for a newer version: {}",
-            pull.number, pull.html_url
+            "{} with these updates was closed, so no other was opened; reopen it to have them after all, or wait for a newer version: {}",
+            repo.label(pull.number),
+            pull.html_url
         );
         turned_down.set(Some(pull.number));
         return Ok(None);
@@ -1541,11 +1554,15 @@ where
     }
     // Committed before verification, so nothing the task writes can get in.
     git.check_head(&start.head)?;
+    let identity = match git.git(&["config", "user.email"]) {
+        Ok(_) => None,
+        Err(_) => repo.ci_identity().await?,
+    };
     let commit = git.commit_paths(
         &start.head.commit,
         (&files, &start.gitlinks),
         &message,
-        &target.branch,
+        (&target.branch, identity.as_ref()),
         !opts.upgrades.is_empty() && opts.verify.is_some(),
     )?;
 
@@ -1611,7 +1628,7 @@ where
         if !opts.upgrades.is_empty() || opts.group.is_some() {
             // The child reloads config and task env after it starts. Mark the
             // names as inherited secrets so task preparation strips them again.
-            let tokens = deps_upgrade::github_token_vars();
+            let tokens = deps_upgrade::publishing_token_vars();
             let keys = crate::env::INHERITED_SECRET_KEYS
                 .iter()
                 .map(String::as_str)
@@ -1713,8 +1730,8 @@ where
         // review: auto-merge an earlier run turned on goes off.
         if pull.is_mise() && pull.merges_automatically {
             info!(
-                "pull request #{} has fixup commits, so it is left for review rather than merged automatically",
-                pull.number
+                "{} has fixup commits, so it is left for review rather than merged automatically",
+                repo.label(pull.number)
             );
             repo.disable_auto_merge(&pull).await?;
         }
@@ -1754,8 +1771,9 @@ where
             .is_none_or(|now| now.number != open.number)
     {
         info!(
-            "pull request #{} was closed during the run, so nothing was pushed to {}",
-            open.number, target.branch
+            "{} was closed during the run, so nothing was pushed to {}",
+            repo.label(open.number),
+            target.branch
         );
         return Ok(None);
     }
@@ -1766,7 +1784,8 @@ where
         let open = repo.open_target_pull(target, opts.only).await?;
         if open.as_ref().map(|pr| pr.number) != Some(number) {
             bail!(
-                "pull request #{number} is no longer the open pull request of {}, so it was not rebased",
+                "{} is no longer the open pull request of {}, so it was not rebased",
+                repo.label(number),
                 target.branch
             );
         }
@@ -1790,7 +1809,8 @@ where
     {
         // Another one on the branch may merge automatically, so don't push.
         info!(
-            "pull request #{number} was closed during the run, so nothing was pushed to {}",
+            "{} was closed during the run, so nothing was pushed to {}",
+            repo.label(number),
             target.branch
         );
         return Ok(None);
@@ -1855,8 +1875,8 @@ async fn auto_merge(repo: &dyn Forge, pull: &PullRequest, head: &str) {
         Ok(1) => repo.enable_auto_merge(pull, head).await,
         Ok(_) => {
             info!(
-                "pull request #{} has commits besides mise's, so it is left for review rather than merged automatically",
-                pull.number
+                "{} has commits besides mise's, so it is left for review rather than merged automatically",
+                repo.label(pull.number)
             );
             if let Err(err) = repo.disable_auto_merge(pull).await {
                 warn!("{err:#}");
@@ -1864,8 +1884,8 @@ async fn auto_merge(repo: &dyn Forge, pull: &PullRequest, head: &str) {
         }
         Err(err) => {
             warn!(
-                "could not turn on auto-merge for pull request #{}: {err:#}",
-                pull.number
+                "could not turn on auto-merge for {}: {err:#}",
+                repo.label(pull.number)
             );
             // Without the count, auto-merge left on could merge others' commits.
             if let Err(err) = repo.disable_auto_merge(pull).await {
@@ -1879,6 +1899,40 @@ async fn auto_merge(repo: &dyn Forge, pull: &PullRequest, head: &str) {
 struct Target {
     branch: String,
     base: String,
+}
+
+/// The environment variable that hands git the token of [`sign_in`].
+const GIT_TOKEN: &str = "MISE_UPGRADE_PR_GIT_TOKEN";
+
+/// Lets the git command `cmd` sign in to the web server at `server`, and to no
+/// other, with `token`.
+fn sign_in(cmd: &mut Command, server: &str, token: &str) {
+    cmd.env(GIT_TOKEN, token).arg("-c").arg(format!(
+        "credential.{server}.helper=!f() {{ test \"$1\" = get && printf 'username=oauth2\\npassword=%s\\n' \"${GIT_TOKEN}\"; }}; f"
+    ));
+}
+
+/// `cmd` for a message, without the token [`sign_in`] gives it.
+fn shown(cmd: &Command) -> String {
+    if !cmd.get_envs().any(|(key, _)| key == GIT_TOKEN) {
+        return format!("{cmd:?}");
+    }
+    let words = std::iter::once(cmd.get_program()).chain(cmd.get_args());
+    words.map(|word| format!("{word:?}")).join(" ")
+}
+
+/// The environment variables that can hold the token pull requests are
+/// published with, besides the ones for GitHub: those of the service that
+/// hosts this checkout's repository.
+pub(super) fn token_vars() -> &'static [&'static str] {
+    static VARS: std::sync::OnceLock<&[&str]> = std::sync::OnceLock::new();
+    VARS.get_or_init(|| {
+        let find = || -> Result<_> {
+            let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
+            Ok(forge::from_remote_url(&git.remote_url(REMOTE)?)?.token_vars())
+        };
+        find().unwrap_or_default()
+    })
 }
 
 /// The files under a directory and their bytes.
@@ -2526,9 +2580,10 @@ fn dependency_rows(
 /// The comment that holds a pull request's rebase box. It is a comment rather
 /// than part of the description so that ticking it starts a workflow while the
 /// pull request has merge conflicts, when GitHub runs no `pull_request` one.
-fn rebase_box(base: &str) -> String {
+/// `setup` says what the box needs to work.
+fn rebase_box(base: &str, setup: &str) -> String {
     format!(
-        "- [ ] {REBASE_MARKER} Tick to have mise redo this pull request from the latest `{base}`, replacing any commits pushed to its branch (needs the workflow `mise generate github-action --upgrade-pr` writes)\n"
+        "- [ ] {REBASE_MARKER} Tick to have mise redo this pull request from the latest `{base}`, replacing any commits pushed to its branch ({setup})\n"
     )
 }
 
@@ -2668,9 +2723,13 @@ pub(super) async fn uses_workflow_token() -> bool {
     let ask = async || -> Result<bool> {
         let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
         let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
+        if repo.github().is_none() {
+            return Ok(false);
+        }
         let bot = User {
             login: "github-actions[bot]".into(),
             kind: "Bot".into(),
+            id: None,
         };
         repo.comments_as(Some(&bot)).await
     };
@@ -2691,6 +2750,12 @@ fn is_fixup(message: &str, author: &str, branch: &str, authors: &[String]) -> bo
         .iter()
         .map(|listed| listed.trim())
         .any(|listed| !listed.is_empty() && listed.eq_ignore_ascii_case(author.trim()))
+}
+
+/// Whether `message` carries the trailer mise writes for `branch`.
+fn names_branch(message: &str, branch: &str) -> bool {
+    let branch = format!("{TRAILER}: {branch}");
+    message.lines().any(|line| line.trim_end() == branch)
 }
 
 /// Whether `message` carries the trailers mise writes for `branch` and `tree`.
@@ -2882,7 +2947,7 @@ impl GitRepo {
 
     fn read(&self, mut cmd: Command, stdin: Option<&str>) -> Result<String> {
         use std::io::Write;
-        let shown = format!("{cmd:?}");
+        let shown = shown(&cmd);
         cmd.stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -3049,7 +3114,7 @@ impl GitRepo {
         head: &str,
         (files, gitlinks): (&[PathBuf], &deps_upgrade::submodules::Gitlinks),
         message: &str,
-        branch: &str,
+        (branch, identity): (&str, Option<&(String, String)>),
         verify_tree: bool,
     ) -> Result<String> {
         let tmp = tempfile::tempdir()?;
@@ -3100,24 +3165,12 @@ impl GitRepo {
         // Unsigned: a signing prompt has no terminal here, and the commit is
         // replaced by the next run anyway.
         commit.args(["commit-tree", "--no-gpg-sign", &tree, "-p", head, "-F", "-"]);
-        if self.git(&["config", "user.email"]).is_err()
-            && std::env::var_os("GITHUB_ACTIONS").is_some()
-        {
-            // GitHub Actions checks out with no identity; commit as its bot.
-            for (key, value) in [
-                ("GIT_AUTHOR_NAME", "github-actions[bot]"),
-                (
-                    "GIT_AUTHOR_EMAIL",
-                    "41898282+github-actions[bot]@users.noreply.github.com",
-                ),
-                ("GIT_COMMITTER_NAME", "github-actions[bot]"),
-                (
-                    "GIT_COMMITTER_EMAIL",
-                    "41898282+github-actions[bot]@users.noreply.github.com",
-                ),
-            ] {
-                commit.env(key, value);
-            }
+        if let Some((name, email)) = identity {
+            commit
+                .env("GIT_AUTHOR_NAME", name)
+                .env("GIT_AUTHOR_EMAIL", email)
+                .env("GIT_COMMITTER_NAME", name)
+                .env("GIT_COMMITTER_EMAIL", email);
         }
         self.read(commit, Some(&with_trailers(message, branch, &tree)))
     }
@@ -3191,6 +3244,50 @@ impl GitRepo {
             bail!("{branch} changed while mise was reading it; run again");
         }
         Ok(fetched)
+    }
+
+    /// Reads from git what the service did not say about `commits`, which are
+    /// in a pull request, open or not. One that can't be read stays as it is.
+    fn read_commits(&self, repo: &dyn Forge, commits: &mut [forge::PullCommit]) {
+        let unread = |commit: &&mut forge::PullCommit| {
+            commit.tree.is_none() && commit.sha.chars().all(|c| c.is_ascii_hexdigit())
+        };
+        let read = |sha: &str| self.git(&["cat-file", "commit", sha]);
+        let depth = commits.len() + 1;
+        let missing = commits
+            .iter_mut()
+            .filter(unread)
+            .filter(|commit| read(&commit.sha).is_err())
+            .map(|commit| commit.sha.clone())
+            .collect_vec();
+        if !missing.is_empty() {
+            let fetch = || -> Result<String> {
+                let mut cmd = self.remote_cmd(repo)?;
+                cmd.args(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules"]);
+                if self.git(&["rev-parse", "--is-shallow-repository"])? == "true" {
+                    cmd.arg(format!("--depth={depth}"));
+                }
+                cmd.arg(REMOTE).args(&missing);
+                self.read(cmd, None)
+            };
+            if let Err(err) = fetch() {
+                debug!("could not fetch the commits of a closed pull request: {err:#}");
+            }
+        }
+        for commit in commits.iter_mut().filter(unread) {
+            // The object itself, as a shallow checkout hides parents.
+            let Ok(object) = read(&commit.sha) else {
+                continue;
+            };
+            let head = object.lines().take_while(|line| !line.is_empty());
+            let ids = |name: &str| {
+                let lines = head.clone().filter_map(|line| line.split_once(' '));
+                let ids = lines.filter(|(key, _)| *key == name).map(|(_, id)| id);
+                ids.map(str::to_string).collect_vec()
+            };
+            commit.parents = ids("parent").len();
+            commit.tree = ids("tree").pop();
+        }
     }
 
     /// The files that differ between commits `from` and `to`.
@@ -3706,7 +3803,7 @@ mod tests {
 
     #[test]
     fn rebase_box_comment_is_found() {
-        let comment = rebase_box("main");
+        let comment = rebase_box("main", "needs a workflow");
         assert!(comment.contains("from the latest `main`"));
         assert!(has_rebase_box(&comment));
         assert!(!rebase_ticked(&comment));

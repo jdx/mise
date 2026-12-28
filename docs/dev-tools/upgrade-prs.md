@@ -4,9 +4,10 @@ description: "Keep tools, lockfiles and project dependencies current with pull r
 
 # Automated update pull requests <Badge type="warning" text="experimental" />
 
-Let mise open GitHub pull requests for the same tools and dependencies
-you update locally. Keep the policy in `mise.toml`, check the planned
-branches on your machine and let CI run the updates on a schedule.
+Let mise open pull requests on GitHub, or merge requests on GitLab, for the
+same tools and dependencies you update locally. Keep the policy in `mise.toml`,
+check the planned branches on your machine and let CI run the updates on a
+schedule.
 
 - **Trying it for the first time?** [Preview the built-in groups](#quick-start)
   and see [an example pull request](#example-pull-request).
@@ -15,9 +16,10 @@ branches on your machine and let CI run the updates on a schedule.
 - **Already running updates?** [Adjust groups and release age](/dev-tools/update-groups.html)
   or [automate review and fixes](/dev-tools/update-automation.html).
 
-Publishing works only on GitHub. On GitHub.com you can generate the
-workflow below. For GitHub Enterprise Server,
+On GitHub.com you can generate the workflow below. For GitHub Enterprise Server,
 [run the command in your own workflow](#local-runs-github-enterprise-server-and-read-only-tokens).
+On GitLab.com or a self-managed GitLab server, [add a CI job](#gitlab). This page
+says "pull request" for merge requests too.
 
 ::: warning Experimental
 Update pull requests are experimental. Enable them with `experimental = true`
@@ -222,6 +224,169 @@ The same tool that resolves dependencies locally can update the lockfile's
 download URLs, checksums and provenance across platforms. Keep the update
 policy next to the tools in `mise.toml`. The workflow runs with credentials
 you supply in your own repository.
+
+## GitLab {#gitlab}
+
+`mise upgrade --pr` and `mise deps upgrade --pr` open merge requests when the
+`origin` remote is on GitLab. Groups, breaking updates, release notes, the
+dashboard and the checks that protect your commits work as they do on GitHub.
+[What differs](#gitlab-differences) is listed below.
+
+### Token {#gitlab-token}
+
+Create a [project access token](https://docs.gitlab.com/user/project/settings/project_access_tokens/),
+or a personal access token of an account that only does this. GitLab.com offers
+project access tokens on paid plans; self-managed servers have them on every
+plan.
+
+- **Scope:** `api`. It covers the merge requests, their comments, the dashboard
+  issue and the push over HTTPS. No narrower scope can open a merge request.
+- **Role:** Developer. For [auto-merge](/dev-tools/update-automation.html#auto-merge),
+  a role that may merge into the default branch, which is Maintainer unless
+  you changed the branch's protection.
+
+Store it as a [masked and protected CI/CD variable](https://docs.gitlab.com/ci/variables/#add-a-cicd-variable-to-a-project)
+named `MISE_GITLAB_TOKEN`. The job's own `CI_JOB_TOKEN` cannot open merge
+requests.
+
+### Scheduled pipeline {#gitlab-ci}
+
+Add this job, and give it a stage if your pipeline needs one:
+
+```yaml [.gitlab-ci.yml]
+mise-upgrade:
+  image: ghcr.io/jdx/mise:2026.12.22-debian
+  # Runs that update merge requests wait for each other.
+  resource_group: mise-upgrade
+  interruptible: false
+  timeout: 30 minutes
+  rules:
+    - if: $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+      when: never
+    # Run pipeline, with the number of a merge request whose box is ticked.
+    - if: $CI_PIPELINE_SOURCE == "web" && $MISE_REBASE
+      variables:
+        MISE_UPGRADE_ARGS: --pr-rebase $MISE_REBASE
+    - if: $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"
+      variables:
+        MISE_UPGRADE_ARGS: --pr-base $CI_DEFAULT_BRANCH
+    # Merging one merge request can leave others with conflicts.
+    - if: $CI_PIPELINE_SOURCE == "push"
+      variables:
+        MISE_UPGRADE_ARGS: --pr-conflicts --pr-base $CI_DEFAULT_BRANCH
+  variables:
+    MISE_EXPERIMENTAL: "1"
+  script:
+    # The runner's checkout signs in as the job, which cannot push.
+    - git remote set-url origin "$CI_PROJECT_URL.git"
+    - mise upgrade --pr $MISE_UPGRADE_ARGS
+```
+
+Then:
+
+1. Set the image to the mise release you want, 2026.12.22 or later. Add the OS
+   packages your package managers need, or use an image of your own.
+2. Keep your other jobs out of these pipelines, with `rules` that leave out
+   `$CI_PIPELINE_SOURCE == "schedule"`, unless you want them to run.
+3. Under **Build > Pipeline schedules**, add a schedule for the default branch,
+   for example `0 6 * * 1` for every Monday.
+4. To get [release notes](#release-notes), also set a masked variable
+   `GITHUB_TOKEN` to a GitHub token without any permissions. They come from
+   GitHub, which answers only requests with a token.
+
+A CI checkout has no git identity, so mise commits as the token's user. Set
+`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and
+`GIT_COMMITTER_EMAIL` to use another.
+
+### Rebase box {#gitlab-rebase-box}
+
+mise comments the [rebase box](/dev-tools/update-automation.html#rebase-a-pull-request)
+on merge requests too. GitLab starts no pipeline when a comment changes, so
+tick the box and then go to **Build > Pipelines > New pipeline**, add the variable
+`MISE_REBASE` with the merge request's number, and run it on the default branch.
+On GitLab only the comment's author and people with the Maintainer role can tick
+it.
+
+To start the pipeline when the box is ticked, let a webhook do it:
+
+1. Under **Settings > CI/CD > Pipeline trigger tokens**, add a token.
+2. Under **Settings > Webhooks**, add a webhook for **Comments** with the URL
+   `https://gitlab.com/api/v4/projects/<project ID>/ref/<default branch>/trigger/pipeline?token=<token>`,
+   with your own server in place of `gitlab.com`.
+3. Add a second job:
+
+   ```yaml [.gitlab-ci.yml]
+   mise-rebase:
+     extends: mise-upgrade
+     rules:
+       - if: $CI_PIPELINE_SOURCE == "trigger" && $TRIGGER_PAYLOAD
+     script:
+       # Every comment in the project starts this, so look for a ticked box.
+       - |
+         number=$(mise exec jq -- jq -r '
+           select(.object_attributes.noteable_type == "MergeRequest")
+           | select(.object_attributes.note | contains("- [x] <!-- mise rebase -->"))
+           | .merge_request.iid' "$TRIGGER_PAYLOAD")
+         [ -n "$number" ] || exit 0
+         git remote set-url origin "$CI_PROJECT_URL.git"
+         mise upgrade --pr --pr-rebase "$number"
+   ```
+
+The payload decides only which merge request mise looks at. mise reads the
+merge request again and does nothing unless it opened that merge request and the
+box is ticked in its author's own comment.
+
+### Which token goes where {#gitlab-hosts}
+
+mise sends a GitLab token only to the server the token is for, and never follows
+a redirect with it:
+
+- `MISE_GITLAB_TOKEN`, `GITLAB_TOKEN` and `MISE_GITLAB_ENTERPRISE_TOKEN` name no
+  server. They go to the one `GITLAB_HOST` names, for example
+  `GITLAB_HOST=https://gitlab.example.com`. Without it, they go to the server that
+  runs the GitLab CI job, and outside of GitLab CI to gitlab.com
+  (`MISE_GITLAB_ENTERPRISE_TOKEN` never goes to gitlab.com).
+- Tokens from [`gitlab_tokens.toml`](/dev-tools/github-tokens.html),
+  the glab CLI, a [credential command](/dev-tools/github-tokens.html#credential-command)
+  or git's credential helpers belong to a host already.
+
+mise takes a self-managed server for GitLab when `GITLAB_HOST` names it, when it
+runs the CI job, or when `gitlab_tokens.toml` or glab has a token for it. For any
+other server set [`upgrade.pr_forge`](/configuration/settings.html#upgrade.pr_forge):
+
+```toml [mise.toml]
+[settings.upgrade]
+pr_forge = "gitlab"
+```
+
+Git pushes with its own credentials for an HTTPS remote if it has any, and
+otherwise with mise's token. With an SSH remote it uses your key, and the API is
+read at `https://<host>` unless `GITLAB_HOST` or the CI job says otherwise. A
+GitLab server under a path, such as `https://example.com/gitlab`, is not
+supported.
+
+### Differences from GitHub {#gitlab-differences}
+
+| Feature                               | GitHub                                                    | GitLab                                                                                    |
+| ------------------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Open, update and close                | Yes                                                       | Yes, as merge requests                                                                    |
+| Groups and split-off breaking updates | Yes                                                       | Yes                                                                                       |
+| Commits                               | Pushed with git, unsigned, with mise's trailers           | The same                                                                                  |
+| Protecting commits mise did not make  | Yes                                                       | Yes, by the same trailers and tree                                                        |
+| Closed pull requests stay closed      | Yes                                                       | Yes                                                                                       |
+| `automerge`                           | When required checks pass, or at once if there are none   | When the pipeline succeeds. Refused with a warning unless the project requires a pipeline |
+| Merge method                          | Squash, else merge commit, else rebase                    | What the project's merge request settings say                                             |
+| Redoing conflicts (`--pr-conflicts`)  | Yes                                                       | Yes                                                                                       |
+| Rebase box                            | Starts the generated workflow                             | Needs a [pipeline you start or a webhook](#gitlab-rebase-box)                             |
+| Whose rebase box or dashboard counts  | The pull request's author; owners, members, collaborators | The merge request's author; members with the Developer role or higher                     |
+| Release notes comment                 | From GitHub releases                                      | From GitHub releases, with a GitHub token                                                 |
+| Dependency dashboard                  | An issue                                                  | An issue                                                                                  |
+| Labels, reviewers, assignees          | No                                                        | No                                                                                        |
+| Generated CI configuration            | `mise generate github-action --upgrade-pr`                | Copy the [job above](#gitlab-ci)                                                          |
+
+GitLab runs lines that begin with a slash, such as `/merge`, as commands. mise
+escapes that slash in everything it writes, since some of the text comes from
+other projects.
 
 ## Split updates into groups {#split-updates-into-groups}
 
@@ -449,6 +614,9 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 - mise strips GitHub token environment variables from package managers and from
   verification tasks when updating project dependencies or running groups
   (tool-only single-PR runs with `--pr-verify` keep the environment's tokens).
+  For a repository on GitLab, it strips the GitLab ones too. `CI_JOB_TOKEN` stays,
+  as package registries in the same GitLab server need it; it cannot push unless
+  the project allows that.
 - When updating project dependencies, mise disables Git hooks while publishing.
 - Check out with `persist-credentials: false` in GitHub Actions so resolvers
   and verification tasks cannot read a persisted checkout credential. The
@@ -461,7 +629,12 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 ## What it does not do
 
 - It opens pull requests on GitHub (`github.com` or GitHub Enterprise Server)
-  only.
+  and merge requests on GitLab (`gitlab.com` or self-managed) only. Forgejo,
+  Gitea and Bitbucket are not supported.
+- It sets no labels, reviewers or assignees, and does not sign its commits.
+- On GitLab, it does not start a pipeline when a rebase box is ticked by itself;
+  [set that up](#gitlab-rebase-box). It cannot open merge requests with
+  `CI_JOB_TOKEN`.
 - The optional [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard)
   only reports. It has no checkboxes that start an update: run the workflow, or
   tick the rebase box on a pull request.

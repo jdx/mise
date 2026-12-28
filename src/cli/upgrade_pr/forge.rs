@@ -10,14 +10,134 @@ use async_trait::async_trait;
 use eyre::{Result, bail};
 use serde::Deserialize;
 
+use crate::config::Settings;
+
 use super::github::GithubRepo;
+use super::gitlab::GitlabRepo;
 use super::{
     BODY_MARKER, Target, closed, has_rebase_box, notes, rebase_box, rebase_ticked, untick_rebase,
 };
 
 /// The repository a git remote URL names, on the service that hosts it.
 pub(super) fn from_remote_url(remote: &str) -> Result<Box<dyn Forge>> {
-    Ok(Box::new(GithubRepo::from_remote_url(remote)?))
+    let address = Address::parse(remote);
+    Ok(match address.as_ref().map(service).transpose()? {
+        Some(Service::GitLab) => Box::new(GitlabRepo::from_remote_url(remote)?),
+        // It says what is wrong with a URL that names no repository.
+        Some(Service::GitHub) | None => Box::new(GithubRepo::from_remote_url(remote)?),
+    })
+}
+
+/// A kind of service that hosts repositories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Service {
+    GitHub,
+    GitLab,
+}
+
+/// The service at `address`. The public ones are what they are; any other
+/// server is what `upgrade.pr_forge` says, or a GitLab server mise knows of,
+/// or else a GitHub Enterprise Server.
+fn service(address: &Address) -> Result<Service> {
+    let host = address.host.as_str();
+    if host == "github.com" || host.ends_with(".ghe.com") {
+        return Ok(Service::GitHub);
+    }
+    if host == "gitlab.com" {
+        return Ok(Service::GitLab);
+    }
+    match Settings::get().upgrade.pr_forge.as_deref() {
+        Some("github") => Ok(Service::GitHub),
+        Some("gitlab") => Ok(Service::GitLab),
+        Some(other) => bail!("upgrade.pr_forge is `{other}`, not `github` or `gitlab`"),
+        None if crate::gitlab::is_known_host(host) => Ok(Service::GitLab),
+        None => Ok(Service::GitHub),
+    }
+}
+
+/// Where a git remote URL leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Address {
+    pub host: String,
+    /// The repository's path on the host, without a `.git` at its end.
+    pub path: String,
+    /// The user name in the URL.
+    pub user: Option<String>,
+    /// Whether the remote is an http(s) one, whose port is the web server's.
+    pub web: bool,
+    /// The origin of the web server. An ssh remote does not say its port, so
+    /// that is https on the usual one.
+    pub server: String,
+}
+
+impl Address {
+    /// Reads `https://host/owner/repo.git`, `ssh://git@host/owner/repo.git` and
+    /// `git@host:owner/repo.git`.
+    pub(super) fn parse(remote: &str) -> Option<Self> {
+        let (scheme, authority, path) = if let Some((scheme, rest)) = remote.split_once("://") {
+            let (authority, path) = rest.split_once('/')?;
+            (scheme.to_ascii_lowercase(), authority, path)
+        } else {
+            let (authority, path) = remote.split_once(':')?;
+            ("ssh".to_string(), authority, path)
+        };
+        // Leave out any user name or credentials in front of the host.
+        let (user, authority) = match authority.rsplit_once('@') {
+            Some((user, authority)) => (user.split(':').next(), authority),
+            None => (None, authority),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => (host, Some(port)),
+            _ => (authority, None),
+        };
+        // A scheme's own port is the same server as no port at all.
+        let port = port
+            .filter(|port| !matches!((scheme.as_str(), *port), ("https", "443") | ("http", "80")));
+        let host = match host.to_ascii_lowercase().as_str() {
+            // Their SSH endpoints over port 443.
+            "ssh.github.com" => "github.com".to_string(),
+            "altssh.gitlab.com" => "gitlab.com".to_string(),
+            host => host.to_string(),
+        };
+        let path = path.trim_end_matches('/');
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        let web = matches!(scheme.as_str(), "http" | "https");
+        let server = match port.filter(|_| web) {
+            Some(port) => format!("{scheme}://{host}:{port}"),
+            None if web => format!("{scheme}://{host}"),
+            None => format!("https://{host}"),
+        };
+        Some(Self {
+            host,
+            path: path.to_string(),
+            user: user.map(str::to_string),
+            web,
+            server,
+        })
+    }
+
+    /// Takes the web server's address from `known`, a server of the same host,
+    /// for an ssh remote, which does not say it.
+    pub(super) fn learn_server(&mut self, known: Option<&url::Url>) {
+        if let Some(known) = known
+            && !self.web
+            && known.host_str() == Some(self.host.as_str())
+        {
+            self.server = known.origin().ascii_serialization();
+        }
+    }
+
+    /// Whether both lead to one repository. Two http(s) remotes also have to
+    /// be on the same server; an ssh remote's port says nothing about the web
+    /// server's.
+    pub(super) fn same_repository(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.path.eq_ignore_ascii_case(&other.path)
+            && (!(self.web && other.web) || self.server == other.server)
+    }
 }
 
 /// A repository on the service that hosts it.
@@ -32,7 +152,37 @@ pub(super) trait Forge: std::fmt::Debug {
     fn page(&self) -> String;
 
     /// The GitHub repository this is, if it is one.
-    fn github(&self) -> Option<&GithubRepo>;
+    fn github(&self) -> Option<&GithubRepo> {
+        None
+    }
+
+    /// The number of a pull request as the service writes it, and links it.
+    fn reference(&self, number: u64) -> String {
+        format!("#{number}")
+    }
+
+    /// What messages call pull request `number`.
+    fn label(&self, number: u64) -> String {
+        format!("pull request {}", self.reference(number))
+    }
+
+    /// `text` as it is sent, with whatever the service would act on made
+    /// harmless. Writing what this returned again leaves it as it is.
+    fn harmless(&self, text: &str) -> String {
+        text.to_string()
+    }
+
+    /// What has to be set up for a ticked rebase box to do something.
+    fn rebase_setup(&self) -> &'static str;
+
+    /// The environment variables that can hold the token this run writes with.
+    fn token_vars(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The name and email address to commit as in a CI job whose checkout has
+    /// none.
+    async fn ci_identity(&self) -> Result<Option<(String, String)>>;
 
     /// Whether the git remote URL `remote` names this repository.
     fn is_at(&self, remote: &str) -> bool;
@@ -143,6 +293,9 @@ pub(super) struct User {
     pub login: String,
     #[serde(rename = "type", default)]
     pub kind: String,
+    /// The user's number, where the service names users by it.
+    #[serde(skip)]
+    pub id: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -218,7 +371,10 @@ pub(super) struct PullCommit {
     pub message: String,
     /// The email address of its author.
     pub author: String,
-    pub tree: String,
+    /// None where the service does not say; [`super::GitRepo::read_commits`]
+    /// asks git then.
+    pub tree: Option<String>,
+    /// Only right with `tree`.
     pub parents: usize,
 }
 
@@ -246,7 +402,8 @@ impl dyn Forge + '_ {
         };
         if body != seen {
             debug!(
-                "the description of pull request #{number} changed during the run, so its rebase box was left as it is"
+                "the description of {} changed during the run, so its rebase box was left as it is",
+                self.label(number)
             );
             return Ok(());
         }
@@ -313,7 +470,7 @@ impl dyn Forge + '_ {
         }
         let offer = async {
             let found = self.rebase_comment(pull.number, pull.user.as_ref()).await?;
-            let wanted = rebase_box(base);
+            let wanted = rebase_box(base, self.rebase_setup());
             if !found.own.is_empty() {
                 let stale = answered
                     .iter()
@@ -330,8 +487,8 @@ impl dyn Forge + '_ {
             // count.
             if found.other && !self.comments_as(pull.user.as_ref()).await? {
                 debug!(
-                    "pull request #{} has a rebase box its author did not comment, and this token is not theirs, so no other was added",
-                    pull.number
+                    "{} has a rebase box its author did not comment, and this token is not theirs, so no other was added",
+                    self.label(pull.number)
                 );
                 return Ok(());
             }
@@ -339,8 +496,8 @@ impl dyn Forge + '_ {
         };
         if let Err(err) = offer.await {
             warn!(
-                "could not update the rebase box of pull request #{}: {err:#}",
-                pull.number
+                "could not update the rebase box of {}: {err:#}",
+                self.label(pull.number)
             );
         }
     }
@@ -361,7 +518,7 @@ impl dyn Forge + '_ {
             .await?;
         if let Some(comment) = found.own.first() {
             let now = comment.body.as_deref().unwrap_or_default();
-            let body = body(now);
+            let body = self.harmless(&body(now));
             // GitHub can send a comment back without its last line break.
             return match now.replace("\r\n", "\n").trim_end() == body.trim_end() {
                 true => Ok(()),
@@ -425,7 +582,8 @@ impl dyn Forge + '_ {
                 Ok(pull) => pull.body.as_ref() == Some(after),
                 Err(err) => {
                     warn!(
-                        "could not read the description of #{number}, leaving it as it is: {err:#}"
+                        "could not read the description of {}, leaving it as it is: {err:#}",
+                        self.reference(number)
                     );
                     false
                 }
@@ -473,11 +631,13 @@ impl dyn Forge + '_ {
         {
             if rebase {
                 bail!(
-                    "pull request #{number} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit"
+                    "{} closed while it was rebased, so no pull request was opened or updated; {branch} already holds the rebased commit",
+                    self.label(number)
                 );
             }
             info!(
-                "pull request #{number} was closed while {branch} was pushed, so no other was opened"
+                "{} was closed while {branch} was pushed, so no other was opened",
+                self.label(number)
             );
             return Ok(None);
         }
@@ -486,12 +646,12 @@ impl dyn Forge + '_ {
             // description, so mise never marks one as its own.
             if !existing.is_mise() {
                 info!(
-                    "pull request #{} was not opened by mise, so its title and description were left as they are",
-                    existing.number
+                    "{} was not opened by mise, so its title and description were left as they are",
+                    self.label(existing.number)
                 );
                 return Ok(Some(existing));
             }
-            info!("updating pull request #{}", existing.number);
+            info!("updating {}", self.label(existing.number));
             let edit = PullEdit {
                 title: Some(title),
                 body: Some(body),

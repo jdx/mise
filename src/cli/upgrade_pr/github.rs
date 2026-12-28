@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use super::forge::{
-    Comment, Forge, PullBranches, PullCommit, PullEdit, PullRequest, User, is_mise_body,
+    Address, Comment, Forge, PullBranches, PullCommit, PullEdit, PullRequest, User, is_mise_body,
 };
 use super::{REMOTE, Target, notes};
 
@@ -47,6 +47,15 @@ impl From<ApiComment> for Comment {
             association: comment.author_association,
             updated_at: comment.updated_at,
         }
+    }
+}
+
+/// What to add to an error about `host`, which counts as GitHub unless mise is
+/// told otherwise.
+fn other_server(host: &str) -> &'static str {
+    match host == "github.com" || host.ends_with(".ghe.com") {
+        true => "",
+        false => ". If it is not a GitHub server, set upgrade.pr_forge",
     }
 }
 
@@ -130,7 +139,7 @@ impl From<ApiCommit> for PullCommit {
             sha: commit.sha,
             message: details.message,
             author: details.author.map(|a| a.email).unwrap_or_default(),
-            tree: details.tree.map(|t| t.sha).unwrap_or_default(),
+            tree: Some(details.tree.map(|t| t.sha).unwrap_or_default()),
             parents: commit.parents.len(),
         }
     }
@@ -154,38 +163,14 @@ impl GithubRepo {
     pub(super) fn from_remote_url(remote: &str) -> Result<Self> {
         // The URL can carry a token, which must not reach a log.
         let shown = mise_util::redactions::redact_url_userinfo_in_arg(remote);
-        let invalid =
-            || eyre!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}");
-        let (scheme, authority, path) = if let Some((scheme, rest)) = remote.split_once("://") {
-            let (authority, path) = rest.split_once('/').ok_or_else(invalid)?;
-            (
-                scheme.to_ascii_lowercase(),
-                authority.to_string(),
-                path.to_string(),
-            )
-        } else if let Some((authority, path)) = remote.split_once(':') {
-            ("ssh".to_string(), authority.to_string(), path.to_string())
-        } else {
-            return Err(invalid());
+        let invalid = |hint| {
+            eyre!("cannot read a GitHub repository from the {REMOTE} remote URL {shown}{hint}")
         };
-        // Leave out any user name or credentials in front of the host.
-        let authority = authority.rsplit('@').next().unwrap_or_default();
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if port.chars().all(|c| c.is_ascii_digit()) => (host, Some(port)),
-            _ => (authority, None),
-        };
-        // A scheme's own port is the same server as no port at all.
-        let port = port
-            .filter(|port| !matches!((scheme.as_str(), *port), ("https", "443") | ("http", "80")));
-        let mut host = host.to_ascii_lowercase();
-        // GitHub's SSH endpoint over port 443.
-        if host == "ssh.github.com" {
-            host = "github.com".to_string();
-        }
-        let path = path.trim_end_matches('/');
-        let path = path.strip_suffix(".git").unwrap_or(path);
-        let (owner, name) = path.split_once('/').ok_or_else(invalid)?;
-        if host.is_empty() || owner.is_empty() || name.is_empty() || name.contains('/') {
+        let address = Address::parse(remote).ok_or_else(|| invalid(""))?;
+        let host = address.host;
+        let invalid = || invalid(other_server(&host));
+        let (owner, name) = address.path.split_once('/').ok_or_else(invalid)?;
+        if owner.is_empty() || name.is_empty() || name.contains('/') {
             return Err(invalid());
         }
         let api_url = if host == "github.com" {
@@ -193,16 +178,10 @@ impl GithubRepo {
         } else if host.ends_with(".ghe.com") {
             format!("https://api.{host}")
         } else {
-            // An ssh remote's port is the ssh server's; the API is on https.
-            let (scheme, port) = match scheme.as_str() {
-                "http" | "https" => (scheme.as_str(), port),
-                _ => ("https", None),
-            };
-            let port = port.map(|p| format!(":{p}")).unwrap_or_default();
-            format!("{scheme}://{host}{port}{}", crate::github::API_PATH)
+            format!("{}{}", address.server, crate::github::API_PATH)
         };
         Ok(Self {
-            web: matches!(scheme.as_str(), "http" | "https"),
+            web: address.web,
             host,
             owner: owner.to_string(),
             name: name.to_string(),
@@ -447,14 +426,29 @@ impl Forge for GithubRepo {
         Some(self)
     }
 
+    fn rebase_setup(&self) -> &'static str {
+        "needs the workflow `mise generate github-action --upgrade-pr` writes"
+    }
+
+    /// GitHub Actions checks out with no identity; commit as its bot.
+    async fn ci_identity(&self) -> Result<Option<(String, String)>> {
+        Ok(std::env::var_os("GITHUB_ACTIONS").map(|_| {
+            (
+                "github-actions[bot]".to_string(),
+                "41898282+github-actions[bot]@users.noreply.github.com".to_string(),
+            )
+        }))
+    }
+
     fn is_at(&self, remote: &str) -> bool {
         Self::from_remote_url(remote).is_ok_and(|other| other.same_repository(self))
     }
 
     fn check_token(&self, what: &str) -> Result<()> {
         if crate::github::resolve_token_for_api_url(&self.api_url).is_none() {
+            let other = other_server(&self.host);
             bail!(
-                "{what} needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html",
+                "{what} needs a GitHub token for {}; set GITHUB_TOKEN or see https://mise.jdx.dev/dev-tools/github-tokens.html{other}",
                 self.host
             );
         }
