@@ -182,3 +182,11 @@ DOCKER
 assert "mise deps upgrade docker --dry-run --json --exclude-path ./ignored" "[]"
 assert "mise deps upgrade docker --dry-run --json --exclude-package alpine" "[]"
 assert_fail_contains "mise deps upgrade github-actions --exclude-path tests" "requires docker"
+
+# A provider of the project's that mise cannot read does not stop one of mise's.
+cat >>mise.toml <<'TOML'
+[deps.broken]
+sources = ["a"]
+run = "echo {{ oops"
+TOML
+assert "mise deps upgrade docker --dry-run --json --exclude-path ./ignored" "[]"
