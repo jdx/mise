@@ -458,6 +458,12 @@ impl Upgrade {
         !self.is_dry_run() && !self.raw && !self.for_auto_update
     }
 
+    // Resolving the current requests can already block on a remote lookup.
+    // Keep that first phase visible and only repeat the tools in verbose mode.
+    fn show_update_check_progress(&self) -> bool {
+        self.show_resolution_progress() && Settings::get().verbose
+    }
+
     /// How versions upgraded away from should be handled. Either flag wins over
     /// the settings, and `overrides_with` makes the later flag win.
     fn prune_mode(&self) -> Result<PruneMode> {
@@ -537,7 +543,7 @@ impl Upgrade {
                     filter_tools,
                     exclude_tools,
                     named_tools: (!self.tool.is_empty()).then_some(self.tool.as_slice()),
-                    show_progress: self.show_resolution_progress(),
+                    show_progress: self.show_update_check_progress(),
                     select: &|tv| !unrun.contains(&tv.request),
                 },
             )
@@ -1043,9 +1049,7 @@ impl Upgrade {
         let (plugins_upgraded, plugins_failed) = self.upgrade_plugins(&config).await?;
         let ts = self
             .toolset_builder()
-            // Report the remote update check below, without listing each
-            // tool a second time while building the current toolset.
-            .with_resolution_progress(self.show_resolution_progress() && Settings::get().verbose)
+            .with_resolution_progress(self.show_resolution_progress())
             .with_args(&self.tool)
             .build(&config)
             .await?;
@@ -1110,7 +1114,7 @@ impl Upgrade {
                     &opts,
                     Some(&explicit_filter_tools),
                     exclude_tools,
-                    self.show_resolution_progress(),
+                    self.show_update_check_progress(),
                 )
                 .await;
             let bare_filter_tools = self
@@ -1127,7 +1131,7 @@ impl Upgrade {
                         &opts,
                         Some(&bare_filter_tools),
                         exclude_tools,
-                        self.show_resolution_progress(),
+                        self.show_update_check_progress(),
                     )
                     .await,
                 );
