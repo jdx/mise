@@ -965,15 +965,26 @@ fn user_manager_socket_available(runtime_dir: &Path) -> bool {
 }
 
 /// Whether something accepts connections on a socket of the user manager. One
-/// that did not exit cleanly leaves its socket behind.
-#[cfg(unix)]
+/// that did not exit cleanly leaves its socket behind. The socket is the
+/// account's, so the check must not wait on it: a nonblocking connect fails
+/// at once when a manager that hangs has a full queue.
+#[cfg(target_os = "linux")]
 fn user_manager_listens(runtime_dir: &Path) -> bool {
-    ["systemd/private", "bus"]
-        .iter()
-        .any(|socket| std::os::unix::net::UnixStream::connect(runtime_dir.join(socket)).is_ok())
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
+    use std::os::fd::AsRawFd;
+
+    ["systemd/private", "bus"].iter().any(|name| {
+        let connected = || -> nix::Result<()> {
+            let address = UnixAddr::new(&runtime_dir.join(name))?;
+            let flags = SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC;
+            let socket = socket(AddressFamily::Unix, SockType::Stream, flags, None)?;
+            connect(socket.as_raw_fd(), &address)
+        };
+        connected().is_ok()
+    })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn user_manager_listens(_runtime_dir: &Path) -> bool {
     false
 }
@@ -1642,6 +1653,20 @@ mod tests {
         assert!(!user_manager_listens(dir.path()));
         let _bus = UnixListener::bind(dir.path().join("bus")).unwrap();
         assert!(user_manager_listens(dir.path()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_user_manager_with_a_full_queue_is_not_waited_for() {
+        use nix::sys::socket::{Backlog, listen};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bus = UnixListener::bind(dir.path().join("bus")).unwrap();
+        // a queue of one, which the first connection fills
+        listen(&bus, Backlog::new(0).unwrap()).unwrap();
+        let _waiting = UnixStream::connect(dir.path().join("bus")).unwrap();
+        assert!(!user_manager_listens(dir.path()));
     }
 
     #[test]
