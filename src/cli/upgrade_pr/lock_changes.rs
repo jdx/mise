@@ -33,6 +33,8 @@ pub(in crate::cli) struct LockChange {
     to: Vec<String>,
     /// The pages of the versions in `to` that have one.
     pages: BTreeMap<String, String>,
+    /// The public registry the versions in `to` came from.
+    source: Option<Source>,
 }
 
 impl LockChange {
@@ -51,6 +53,14 @@ impl LockChange {
 
     pub(super) fn to(&self) -> &[String] {
         &self.to
+    }
+
+    pub(super) fn from(&self) -> &[String] {
+        &self.from
+    }
+
+    pub(super) fn source(&self) -> Option<Source> {
+        self.source
     }
 }
 
@@ -147,6 +157,7 @@ pub(super) fn changes(path: &Path, before: &str, after: &str) -> Result<Vec<Lock
             (!from.is_empty() || !to.is_empty()).then(|| LockChange {
                 path: path.to_path_buf(),
                 name: name.clone(),
+                source: to.iter().find_map(|v| *new.get(v)?),
                 pages: to
                     .iter()
                     .filter_map(|v| Some((v.clone(), links::page((*new.get(v)?)?, name, v)?)))
@@ -719,6 +730,7 @@ mod tests {
         let changes: Vec<_> = (0..10)
             .map(|i| LockChange {
                 pages: BTreeMap::new(),
+                source: None,
                 path: PathBuf::from("Gemfile.lock"),
                 name: format!("g{i}"),
                 from: vec!["- [x] <!-- mise rebase -->".into()],
