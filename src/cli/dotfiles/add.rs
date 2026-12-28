@@ -578,51 +578,35 @@ impl DotfilesAdd {
                         || (item.mode == FileMode::SymlinkEach
                             && (item.already_managed.is_none() || item.group_capture));
                     if !self.no_apply && move_before_apply && !item.target.is_symlink() {
+                        // files the entry excludes stay in the target, since
+                        // apply would not link them back
+                        let deployed = if item.mode == FileMode::SymlinkEach && item.target.is_dir()
+                        {
+                            system::files::files_beside_excluded(
+                                &item.managed_request(&config_path),
+                                &item.target,
+                            )?
+                        } else {
+                            None
+                        };
                         let pending = journal::begin_changes(
                             "dotfiles",
                             &item.target_raw,
                             [item.target.clone(), item.source.clone()],
                         )?;
                         remove_path(&item.source)?;
-                        if let Some(parent) = item.source.parent() {
-                            file::create_dir_all(parent)?;
-                        }
-                        match file::try_rename(&item.target, &item.source) {
-                            Ok(()) => {
-                                moved_targets.push(MovedTarget {
-                                    target: item.target.clone(),
-                                    source: item.source.clone(),
-                                    recovery: None,
-                                });
+                        match deployed {
+                            Some(files) => {
+                                file::create_dir_all(&item.source)?;
+                                for rel in files {
+                                    move_target(
+                                        &item.target.join(&rel),
+                                        &item.source.join(&rel),
+                                        &mut moved_targets,
+                                    )?;
+                                }
                             }
-                            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                                let parent = item.target.parent().ok_or_else(|| {
-                                    eyre::eyre!(
-                                        "cannot stage target without a parent: {}",
-                                        item.target.display_user()
-                                    )
-                                })?;
-                                let recovery = tempfile::Builder::new()
-                                    .prefix(".mise-dotfiles-rollback-")
-                                    .tempdir_in(parent)?;
-                                let recovery_path = recovery.path().join("target");
-                                // Keep the original on its own filesystem until
-                                // the entire transaction succeeds. This makes
-                                // rollback an atomic rename instead of another
-                                // potentially failing recursive removal.
-                                file::rename(&item.target, &recovery_path)?;
-                                moved_targets.push(MovedTarget {
-                                    target: item.target.clone(),
-                                    source: item.source.clone(),
-                                    recovery: Some(recovery),
-                                });
-                                system::files::copy_path(&recovery_path, &item.source)?;
-                            }
-                            Err(err) => bail!(
-                                "failed rename: {} -> {}: {err}",
-                                item.target.display_user(),
-                                item.source.display_user()
-                            ),
+                            None => move_target(&item.target, &item.source, &mut moved_targets)?,
                         }
                         journal::commit_changes(pending);
                         info!(
@@ -792,6 +776,60 @@ impl DotfilesAdd {
     }
 }
 
+/// Move a live path into the source, recording it in `moved` so that a failed
+/// add can put it back.
+fn move_target(
+    target: &std::path::Path,
+    source: &std::path::Path,
+    moved: &mut Vec<MovedTarget>,
+) -> Result<()> {
+    if let Some(parent) = source.parent() {
+        file::create_dir_all(parent)?;
+    }
+    match file::try_rename(target, source) {
+        Ok(()) => {
+            moved.push(MovedTarget {
+                target: target.to_path_buf(),
+                source: source.to_path_buf(),
+                recovery: None,
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            let parent = target.parent().ok_or_else(|| {
+                eyre::eyre!(
+                    "cannot stage target without a parent: {}",
+                    target.display_user()
+                )
+            })?;
+            let recovery = tempfile::Builder::new()
+                .prefix(".mise-dotfiles-rollback-")
+                .tempdir_in(parent)?;
+            let recovery_path = recovery.path().join("target");
+            // Keep the original on its own filesystem until
+            // the entire transaction succeeds. This makes
+            // rollback an atomic rename instead of another
+            // potentially failing recursive removal.
+            file::rename(target, &recovery_path)?;
+            moved.push(MovedTarget {
+                target: target.to_path_buf(),
+                source: source.to_path_buf(),
+                recovery: Some(recovery),
+            });
+            if recovery_path.is_symlink() {
+                file::SavedLink::read(&recovery_path)?.write(source)?;
+            } else {
+                system::files::copy_path(&recovery_path, source)?;
+            }
+        }
+        Err(err) => bail!(
+            "failed rename: {} -> {}: {err}",
+            target.display_user(),
+            source.display_user()
+        ),
+    }
+    Ok(())
+}
+
 /// Whether a live copy-mode file no longer matches its source.
 fn is_changed(source: &std::path::Path, target: &std::path::Path) -> Result<bool> {
     Ok(file::read(source)? != file::read(target)?)
@@ -936,7 +974,7 @@ impl PlannedAdd {
             source: self.source.clone(),
             content: None,
             mode: self.mode,
-            exclude: vec![],
+            exclude: system::files::with_global_exclude(self.mode, vec![]),
             include: None,
             manifest: None,
             permissions: None,

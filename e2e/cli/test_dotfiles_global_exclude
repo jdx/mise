@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+
+# `dotfiles.exclude` skips the same names in every directory mise walks: each
+# group's tree, a group entry that walks a directory, and [dotfiles] entries.
+# A group's or entry's own `exclude` adds to it.
+DOTS="$HOME/.dotfiles"
+mkdir -p "$DOTS/foo/.config/foo/node_modules/dep" "$DOTS/bar/.config/bar/sub" \
+  "$DOTS/implicit" "$DOTS/plain" "$DOTS/copied/__pycache__"
+echo "foo" >"$DOTS/foo/.config/foo/foo.conf"
+echo "dep" >"$DOTS/foo/.config/foo/node_modules/dep/index.js"
+echo "store" >"$DOTS/foo/.DS_Store"
+echo "readme" >"$DOTS/foo/README.md"
+echo "bar" >"$DOTS/bar/.config/bar/bar.conf"
+echo "sub" >"$DOTS/bar/.config/bar/sub/sub.conf"
+echo "local" >"$DOTS/bar/.config/bar/sub/local.conf"
+echo "store" >"$DOTS/bar/.config/bar/sub/.DS_Store"
+echo "readme" >"$DOTS/bar/README.md"
+echo "implicit" >"$DOTS/implicit/.implicitrc"
+echo "store" >"$DOTS/implicit/.DS_Store"
+echo "plain" >"$DOTS/plain/plain.conf"
+echo "store" >"$DOTS/plain/.DS_Store"
+echo "copied" >"$DOTS/copied/copied.py"
+echo "cache" >"$DOTS/copied/__pycache__/copied.pyc"
+
+config() {
+  cat <<EOF >mise.toml
+[settings.dotfiles]
+exclude = $1
+
+[dotfile_groups.foo]
+
+[dotfile_groups.bar]
+exclude = ["README.md"]
+
+[dotfile_groups.bar.entries]
+"~/.config/bar/sub" = { exclude = ["local.conf"] }
+
+[dotfiles]
+"~/plain" = { source = "$DOTS/plain", mode = "symlink-each" }
+"~/copied" = { source = "$DOTS/copied", mode = "copy" }
+
+[bootstrap]
+dotfile_groups = ["foo", "bar", "implicit"]
+EOF
+}
+
+config '[".DS_Store", "node_modules", "__pycache__"]'
+assert_succeed "mise dot apply --yes"
+assert "readlink $HOME/.config/foo/foo.conf" "$DOTS/foo/.config/foo/foo.conf"
+assert "readlink $HOME/.config/bar/bar.conf" "$DOTS/bar/.config/bar/bar.conf"
+assert "readlink $HOME/.config/bar/sub/sub.conf" "$DOTS/bar/.config/bar/sub/sub.conf"
+assert "readlink $HOME/.implicitrc" "$DOTS/implicit/.implicitrc"
+assert "readlink $HOME/plain/plain.conf" "$DOTS/plain/plain.conf"
+assert "cat $HOME/copied/copied.py" "copied"
+# only bar excludes README.md
+assert "readlink $HOME/README.md" "$DOTS/foo/README.md"
+assert_fail "test -e $HOME/.DS_Store"
+assert_fail "test -e $HOME/.config/foo/node_modules"
+assert_fail "test -e $HOME/plain/.DS_Store"
+assert_fail "test -e $HOME/copied/__pycache__"
+# an entry's own list adds to the setting
+assert_fail "test -e $HOME/.config/bar/sub/.DS_Store"
+assert_fail "test -e $HOME/.config/bar/sub/local.conf"
+assert_succeed "mise dot status --missing"
+
+# A new pattern removes the links mise made for the files it now skips.
+config '[".DS_Store", "node_modules", "__pycache__", "plain.conf"]'
+assert_succeed "mise dot apply --yes"
+assert_fail "test -L $HOME/plain/plain.conf"
+
+# The environment variable takes a comma-separated list.
+config '[]'
+assert_contains "MISE_DOTFILES_EXCLUDE=.DS_Store,node_modules mise settings get dotfiles.exclude" "node_modules"
+
+# An invalid pattern is reported, and the rest of the list still applies.
+config '["[", ".DS_Store", "node_modules", "__pycache__"]'
+assert_contains "mise dot status 2>&1" "dotfiles.exclude: invalid pattern '['"
+assert_succeed "mise dot apply --yes"
+assert_fail "test -e $HOME/plain/.DS_Store"
+
+# Adding a directory captures the files its entry deploys, and leaves the ones
+# the setting skips in place.
+config '[".DS_Store", "node_modules"]'
+mkdir -p "$HOME/.config/app/node_modules" "$HOME/.config/app/nested"
+echo "app" >"$HOME/.config/app/app.conf"
+echo "nested" >"$HOME/.config/app/nested/nested.conf"
+echo "dep" >"$HOME/.config/app/node_modules/dep.js"
+assert_succeed "mise dot add --yes --mode symlink-each --source $DOTS/app $HOME/.config/app"
+assert "readlink $HOME/.config/app/app.conf" "$DOTS/app/app.conf"
+assert "readlink $HOME/.config/app/nested/nested.conf" "$DOTS/app/nested/nested.conf"
+assert "cat $HOME/.config/app/node_modules/dep.js" "dep"
+assert_fail "test -L $HOME/.config/app/node_modules/dep.js"
+assert_fail "test -e $DOTS/app/node_modules"
+
+# The same for a directory captured into a group.
+mkdir -p "$HOME/.config/tool/node_modules"
+echo "tool" >"$HOME/.config/tool/tool.conf"
+echo "dep" >"$HOME/.config/tool/node_modules/dep.js"
+assert_succeed "mise dot add --yes --group foo $HOME/.config/tool"
+assert "readlink $HOME/.config/tool/tool.conf" "$DOTS/foo/.config/tool/tool.conf"
+assert "cat $HOME/.config/tool/node_modules/dep.js" "dep"
+assert_fail "test -e $DOTS/foo/.config/tool/node_modules"
+
+# And for what the group's own list skips.
+mkdir -p "$HOME/.config/other"
+echo "other" >"$HOME/.config/other/other.conf"
+echo "readme" >"$HOME/.config/other/README.md"
+assert_succeed "mise dot add --yes --group bar $HOME/.config/other"
+assert "readlink $HOME/.config/other/other.conf" "$DOTS/bar/.config/other/other.conf"
+assert "cat $HOME/.config/other/README.md" "readme"
+assert_fail "test -e $DOTS/bar/.config/other/README.md"
+
+# A directory that holds nothing excluded is captured whole.
+config '[".DS_Store"]'
+mkdir -p "$HOME/.config/whole/node_modules"
+echo "dep" >"$HOME/.config/whole/node_modules/dep.js"
+assert_succeed "mise dot add --yes --mode symlink-each --source $DOTS/whole $HOME/.config/whole"
+assert "readlink $HOME/.config/whole/node_modules/dep.js" "$DOTS/whole/node_modules/dep.js"

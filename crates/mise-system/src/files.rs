@@ -3021,7 +3021,7 @@ fn merge_file_entry(
         source,
         content: None,
         mode,
-        exclude,
+        exclude: with_global_exclude(mode, exclude),
         // `include` applies only to `mode = "track"`, which returned above
         include: None,
         manifest,
@@ -5669,6 +5669,54 @@ pub(crate) fn rooted_pattern(pattern: &str) -> Option<&str> {
         .next()
         .filter(|c| std::path::is_separator(*c))
         .map(|_| chars.as_str())
+}
+
+/// An entry's own `exclude` list plus the `dotfiles.exclude` setting, which
+/// applies to every directory mise walks to deploy it. Both only skip paths,
+/// so an entry adds to the setting and cannot undo it. Tracked directories do
+/// not take it: `[history] exclude` is their global list.
+pub fn with_global_exclude(mode: FileMode, mut exclude: Vec<glob::Pattern>) -> Vec<glob::Pattern> {
+    if !matches!(mode, FileMode::SymlinkEach | FileMode::Copy) {
+        return exclude;
+    }
+    for pattern in &Settings::get().dotfiles.exclude {
+        match glob::Pattern::new(pattern) {
+            Ok(pattern) if exclude.contains(&pattern) => {}
+            Ok(pattern) => exclude.push(pattern),
+            Err(err) => {
+                warn_once!("dotfiles.exclude: invalid pattern '{pattern}', ignoring it: {err}");
+            }
+        }
+    }
+    exclude
+}
+
+/// The files in the live directory `path`, relative to it, that `req` deploys
+/// when it excludes something else there, and `None` when it excludes nothing.
+/// `path` is the target of `req` or a directory in it. Moving all of `path`
+/// into the source would take the excluded files away from the target, because
+/// apply does not link them back.
+pub fn files_beside_excluded(req: &FileRequest, path: &Path) -> Result<Option<Vec<PathBuf>>> {
+    if req.exclude.is_empty() {
+        return Ok(None);
+    }
+    let mut files = vec![];
+    let mut excluded = false;
+    let mut walk = walkdir::WalkDir::new(path).sort_by_file_name().into_iter();
+    while let Some(entry) = walk.next() {
+        let entry = entry?;
+        let rel = entry.path().strip_prefix(&req.target)?;
+        let source_rel = crate::dotfile_groups::source_rel_for(&req.source, rel, req.dot_prefix);
+        if !rel.as_os_str().is_empty() && is_excluded(&source_rel, &req.exclude) {
+            excluded = true;
+            if entry.file_type().is_dir() {
+                walk.skip_current_dir();
+            }
+        } else if !entry.file_type().is_dir() {
+            files.push(entry.path().strip_prefix(path)?.to_path_buf());
+        }
+    }
+    Ok(excluded.then_some(files))
 }
 
 /// Whether a source-relative (or entry-relative) path is dropped by the

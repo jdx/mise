@@ -2061,6 +2061,14 @@
               "type": "string",
               "enum": ["symlink", "symlink-each", "copy", "template"]
             },
+            "exclude": {
+              "default": [],
+              "description": "Glob patterns of source paths to skip in every dotfiles directory mise deploys.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "relative_symlinks": {
               "default": false,
               "description": "Create dotfile symlinks with relative targets instead of absolute ones.",
@@ -8896,7 +8904,7 @@
           },
           "exclude": {
             "type": "array",
-            "description": "glob patterns of source paths to skip, as for [dotfiles] exclude",
+            "description": "glob patterns of source paths to skip, as for [dotfiles] exclude, in addition to the dotfiles.exclude setting",
             "items": {
               "type": "string"
             }
