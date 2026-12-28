@@ -181,6 +181,12 @@ for value in '%NOT_SET%/index.json' ./unmounted; do
   assert_contains "$upgrade --dry-run 2>&1" "keeping Corp.Gone:"
 done
 assert_not_contains "cat $REQUESTS" "/org/"
+# Neither is a source for the whole machine passed over.
+rm nuget.config
+mkdir -p "$PWD/../machine/NuGet/Config"
+echo "<configuration><packageSources><add key='Corp' value='http://127.0.0.1:$HTTP_PORT/corp/v3/index.json' /></packageSources></configuration>" >../machine/NuGet/Config/corp.Config
+assert_contains "NUGET_COMMON_APPLICATION_DATA='$PWD/../machine' $upgrade --dry-run 2>&1" "keeping Corp.Gone: cannot ask the NuGet source Corp"
+assert_not_contains "cat $REQUESTS" "/org/"
 mv nuget.config.old nuget.config
 # Sources that MSBuild sets are not guessed at.
 echo '<Project><PropertyGroup><RestoreSources>x</RestoreSources></PropertyGroup></Project>' >Directory.Build.props
@@ -224,6 +230,13 @@ assert "diff ../before/packages.lock.json old/packages.lock.json" ""
 rm -r old
 cp ../before/* app/
 
+# An SDK can change what a lock has, and is in none itself.
+echo '{"msbuild-sdks": {"Acme.Tool": "1.0.0"}}' >global.json
+: >"$CALLS"
+$upgrade --package Acme.Tool
+assert "wc -l <$CALLS | tr -d ' '" "1"
+assert_contains "cat global.json" '"Acme.Tool": "1.0.1"'
+
 # mise's own groups take it, with each new major version on its own.
 cd ../project || exit
 git init -q -b main
@@ -232,3 +245,11 @@ git -c user.name=t -c user.email=t@example.com commit -qm init
 git remote add origin https://github.com/acme/app.git
 assert_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-nuget"
 assert_contains "mise upgrade --pr --dry-run 2>&1" "nuget Acme.Log 1.0.0 -> 2.0.0 (breaking)"
+# A group can name any of the packages that share a version.
+cat >mise.toml <<'TOML'
+[upgrade_prs.groups.sinks]
+nuget = ["Acme.Log.Sinks"]
+TOML
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm groups
+assert_contains "mise upgrade --pr --dry-run 2>&1" "nuget Acme.Log 1.0.0 -> 1.10.0"

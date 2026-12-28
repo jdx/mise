@@ -226,9 +226,10 @@ sources = ["Cargo.toml", "Cargo.lock"]
 ### `deps.nuget`
 
 ```toml
-# Run this provider before `mise exec` and `mise run` when it is stale
+# Optional installation hook, independent of the built-in upgrade command
 [deps.nuget]
-auto = true
+run = "dotnet restore"
+sources = ["**/*.csproj", "Directory.Packages.props", "nuget.config"]
 ```
 
 ### `deps.github-actions`

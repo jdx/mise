@@ -202,6 +202,23 @@ fn has(path: &Path, package: &str) -> std::io::Result<bool> {
     }))
 }
 
+/// Adds what another source has. A restore can take a version from either, so
+/// one that both have is as new as the newest of the two.
+fn combine(found: &mut Vec<Release>, more: Vec<Release>) {
+    for release in more {
+        let version = Version::parse(&release.version);
+        let same = |known: &&mut Release| Version::parse(&known.version) == version;
+        match found.iter_mut().find(same) {
+            Some(known) => {
+                let dates = known.published.zip(release.published);
+                known.published = dates.map(|(a, b)| a.max(b));
+                known.withdrawn &= release.withdrawn;
+            }
+            None => found.push(release),
+        }
+    }
+}
+
 /// The versions of `package`, or None to leave it as it is. A public source is
 /// asked only about a package that no other source has, and only when all of
 /// them said so: a private name is not for the public one, and neither is what
@@ -241,7 +258,7 @@ async fn find(settings: &Settings, package: &str, from: &Version) -> Result<Opti
                 }
             };
             match ask(source, feed, package, from).await {
-                Ok(Some(releases)) => found.get_or_insert_default().extend(releases),
+                Ok(Some(releases)) => combine(found.get_or_insert_default(), releases),
                 Ok(None) => {}
                 Err(err) if !source.is_public() || unavailable(&err) => {
                     warn_once!(

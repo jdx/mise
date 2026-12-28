@@ -335,6 +335,36 @@ pub(super) fn file_in(dir: &Path) -> Option<PathBuf> {
     files.into_iter().find(|path| path.is_file())
 }
 
+/// The configuration files in `dir`, in order.
+fn files_in(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let files = entries.map(|entry| entry.path()).filter(|path| {
+        let extension = path.extension();
+        extension.is_some_and(|extension| extension.eq_ignore_ascii_case("config"))
+    });
+    let mut files: Vec<_> = files.collect();
+    files.sort();
+    files
+}
+
+/// The files for everyone on this machine, which have the least say.
+fn machine_files() -> Vec<PathBuf> {
+    let dir = |name: &str| std::env::var_os(name).filter(|dir| !dir.is_empty());
+    let base = if cfg!(windows) {
+        dir("ProgramFiles(x86)").or_else(|| dir("ProgramFiles"))
+    } else {
+        dir("NUGET_COMMON_APPLICATION_DATA").or_else(|| {
+            let default = match cfg!(target_os = "macos") {
+                true => "/Library/Application Support",
+                false => "/etc/opt",
+            };
+            Some(default.into())
+        })
+    };
+    let dir = base.map(|base| PathBuf::from(base).join("NuGet/Config"));
+    dir.map(|dir| files_in(&dir)).unwrap_or_default()
+}
+
 /// The files of the user, the one that has the last say first. NuGet writes the
 /// first of them itself, with nuget.org in it.
 fn user_files() -> Vec<PathBuf> {
@@ -345,14 +375,7 @@ fn user_files() -> Vec<PathBuf> {
         None => (home.join(".nuget/NuGet"), home.join(".nuget/config")),
     };
     let mut files = vec![main.join("NuGet.Config")];
-    let entries = std::fs::read_dir(more).into_iter().flatten().flatten();
-    let more = entries.map(|entry| entry.path()).filter(|path| {
-        let extension = path.extension();
-        extension.is_some_and(|extension| extension.eq_ignore_ascii_case("config"))
-    });
-    let mut more: Vec<_> = more.collect();
-    more.sort();
-    files.extend(more);
+    files.extend(files_in(&more));
     files
 }
 
@@ -369,6 +392,7 @@ pub(super) fn read(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<S
     }
     let mut files: Vec<_> = dir.ancestors().filter_map(file_in).collect();
     files.extend(user.into_iter().filter(|file| file.is_file()));
+    files.extend(machine_files());
     // One closer to the project changes what the ones before it say.
     for file in files.iter().rev() {
         merged

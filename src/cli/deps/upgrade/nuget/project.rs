@@ -34,6 +34,13 @@ const SOURCES: [&str; 3] = [
     "RestoreConfigFile",
 ];
 
+/// The files MSBuild imports by itself, into the projects below them.
+pub(super) const IMPORTED: [&str; 3] = [
+    "Directory.Build.props",
+    "Directory.Build.targets",
+    "Directory.Packages.props",
+];
+
 /// The version of what the project itself publishes.
 const OWN: [&str; 3] = ["version", "versionprefix", "packageversion"];
 
@@ -42,6 +49,9 @@ pub(super) struct Project {
     pub pins: Vec<Pin>,
     /// The directories with projects that use each package, by lowercase id.
     used: BTreeMap<String, BTreeSet<PathBuf>>,
+    /// The packages, by lowercase id, that are SDKs: a lock file does not have
+    /// them, and they can add packages to it.
+    pub sdks: BTreeSet<String>,
     /// The files that say where packages come from in a way mise cannot follow.
     pub sources: Vec<PathBuf>,
     pub locks: Vec<PathBuf>,
@@ -58,11 +68,31 @@ pub(super) fn is_project(path: &Path) -> bool {
 
 pub(super) fn is_lock(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
-    name.is_some_and(|name| name.starts_with("packages.") && name.ends_with("lock.json"))
+    name.is_some_and(|name| {
+        let name = name.to_ascii_lowercase();
+        name.starts_with("packages.") && name.ends_with("lock.json")
+    })
 }
 
 fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new(""))
+}
+
+/// Whether what the shared file at `path` says can count in the file `user`.
+/// `dirs` are the ones with projects.
+fn reaches(path: &Path, user: &Path, dirs: &BTreeSet<PathBuf>) -> bool {
+    if is_project(path) {
+        return false;
+    }
+    let dir = parent(path);
+    let name = path.file_name().and_then(|name| name.to_str());
+    let is_imported =
+        name.is_some_and(|name| IMPORTED.iter().any(|n| n.eq_ignore_ascii_case(name)));
+    // Any project can import another one, or one with no project below it.
+    path.is_absolute()
+        || !is_imported
+        || user.starts_with(dir)
+        || !dirs.iter().any(|known| known.starts_with(dir))
 }
 
 /// A version in an item: one as it is, or the property that has it.
@@ -98,6 +128,7 @@ struct Read {
     /// Packages, with their version when the item has it.
     items: Vec<(String, Option<Wanted>)>,
     properties: Vec<(String, Value)>,
+    sdks: Vec<String>,
     own_sources: bool,
 }
 
@@ -125,7 +156,8 @@ fn read(text: &str) -> Result<Read> {
             let parent = node.parent().filter(Node::is_element);
             parent.is_some_and(|parent| parent.tag_name().name() == group)
         };
-        if ITEMS.contains(&name) {
+        // MSBuild ignores case in the names of items and properties alone.
+        if ITEMS.iter().any(|item| item.eq_ignore_ascii_case(name)) {
             let ids = attribute(node, "Include").or_else(|| attribute(node, "Update"));
             let Some(ids) = ids else { continue };
             let ids = ids.value().split(';').map(str::trim);
@@ -156,6 +188,7 @@ fn read(text: &str) -> Result<Read> {
             let id = attribute(node, if name == "Sdk" { "Name" } else { "Sdk" });
             let version = metadata(text, node, "Version").and_then(Wanted::read);
             if let (Some(id), Some(version)) = (id, version) {
+                read.sdks.push(id.value().to_string());
                 read.items.push((id.value().to_string(), Some(version)));
             }
         }
@@ -171,6 +204,7 @@ fn read(text: &str) -> Result<Read> {
                         span: at..at + version.len(),
                     });
                     if let Some(version) = version {
+                        read.sdks.push(id.trim().to_string());
                         read.items.push((id.trim().to_string(), Some(version)));
                     }
                 }
@@ -230,6 +264,7 @@ impl Project {
             files: BTreeMap::new(),
             pins: vec![],
             used: BTreeMap::new(),
+            sdks: BTreeSet::new(),
             sources: vec![],
             locks: vec![],
         };
@@ -247,9 +282,30 @@ impl Project {
             packages: [package].into(),
         };
         let mut properties: BTreeMap<String, Vec<(PathBuf, Value)>> = BTreeMap::new();
-        let mut wanted: Vec<(String, String)> = vec![];
+        let mut wanted: Vec<(PathBuf, String, String)> = vec![];
         let mut dirs = BTreeSet::new();
         let mut uses: Vec<(PathBuf, String)> = vec![];
+        let excluded = |path: &Path| {
+            exclude
+                .iter()
+                .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
+        };
+        // MSBuild looks for these above the project too.
+        for name in IMPORTED {
+            let mut above = root.ancestors().skip(1).map(|dir| dir.join(name));
+            let Some(path) = above.find(|path| path.is_file()) else {
+                continue;
+            };
+            let (text, _) = xml::decoded(std::fs::read(&path)?);
+            let read = read(&text).wrap_err_with(|| format!("reading {}", path.display()))?;
+            for (name, value) in read.properties {
+                let known = properties.entry(name).or_default();
+                known.push((path.clone(), value));
+            }
+            if read.own_sources {
+                project.sources.push(path);
+            }
+        }
         for path in included(root, &[])? {
             let name = path.file_name().and_then(|name| name.to_str());
             let name = name.unwrap_or_default().to_ascii_lowercase();
@@ -258,19 +314,24 @@ impl Project {
                 "dotnet-tools.json" => Some(tools as Reader),
                 _ => None,
             };
+            let name_is_global = name == "global.json";
             if is_lock(&path) {
                 project.locks.push(path.clone());
             }
             if json.is_none() && !is_project(&path) && !has_extension(&path, &SHARED) {
                 continue;
             }
-            let text = match std::fs::read_to_string(root.join(&path)) {
-                Ok(text) => text,
+            let (text, is_editable) = match std::fs::read(root.join(&path)) {
+                Ok(bytes) => xml::decoded(bytes),
                 Err(err) => {
                     warn_once!("not updating {}: {err}", path.display());
                     continue;
                 }
             };
+            // What it says still counts for the other files.
+            if !is_editable {
+                warn_once!("not updating {}: it is not UTF-8", path.display());
+            }
             if let Some(json) = json {
                 // One with comments is JSON to .NET alone.
                 match json(&text) {
@@ -278,6 +339,9 @@ impl Project {
                         for (name, value) in found {
                             if Version::parse(&value.text).is_some() {
                                 let name = id(name);
+                                if name_is_global {
+                                    project.sdks.insert(name.to_ascii_lowercase());
+                                }
                                 uses.push((path.clone(), name.clone()));
                                 pins.push(pin(&path, value, name));
                             }
@@ -285,7 +349,9 @@ impl Project {
                     }
                     Err(err) => warn_once!("not updating {}: {err}", path.display()),
                 }
-                project.files.insert(path, text);
+                if is_editable {
+                    project.files.insert(path, text);
+                }
                 continue;
             }
             let read = match read(&text) {
@@ -298,53 +364,64 @@ impl Project {
             if is_project(&path) {
                 dirs.insert(parent(&path).to_owned());
             }
-            if read.own_sources {
+            // What an excluded project does with its own packages is up to it.
+            if read.own_sources && !(is_project(&path) && excluded(&path)) {
                 project.sources.push(path.clone());
             }
             for (name, value) in read.properties {
                 let known = properties.entry(name).or_default();
                 known.push((path.clone(), value));
             }
+            let sdks = read.sdks.iter().map(|name| name.to_ascii_lowercase());
+            project.sdks.extend(sdks);
             for (name, version) in read.items {
                 let name = id(name);
                 uses.push((path.clone(), name.clone()));
                 match version {
                     Some(Wanted::Literal(value)) => pins.push(pin(&path, value, name)),
-                    Some(Wanted::Property(property)) => wanted.push((property, name)),
+                    Some(Wanted::Property(property)) => {
+                        wanted.push((path.clone(), property, name));
+                    }
                     None => {}
                 }
             }
-            project.files.insert(path, text);
+            if is_editable {
+                project.files.insert(path, text);
+            }
         }
-        for (property, name) in wanted {
+        for (user, property, name) in wanted {
+            let defined = properties.get(&property).into_iter().flatten();
+            // What a project defines is for itself alone. A shared file can be
+            // for projects that define another value.
+            let defined = defined.filter(|(path, _)| {
+                !is_project(&user) || *path == user || reaches(path, &user, &dirs)
+            });
             // Which of several counts is for MSBuild to say.
-            if let Some([(path, value)]) = properties.get(&property).map(Vec::as_slice)
+            if let [(path, value)] = defined.collect_vec().as_slice()
+                && (*path == user || reaches(path, &user, &dirs))
                 && let Some(Wanted::Literal(value)) = Wanted::read(value.clone())
             {
                 pins.push(pin(path, value, name));
             }
         }
-        // What a shared file has is for the projects below it.
         for (path, name) in uses {
             let used = project.used.entry(name.to_ascii_lowercase()).or_default();
-            used.insert(parent(&path).to_owned());
-            if has_extension(&path, &SHARED) {
-                let dir = parent(&path);
-                used.extend(dirs.iter().filter(|p| p.starts_with(dir)).cloned());
+            if !has_extension(&path, &SHARED) || dirs.is_empty() {
+                used.insert(parent(&path).to_owned());
+                continue;
             }
-        }
-        let excluded = |path: &Path| {
-            exclude
+            let reached = dirs
                 .iter()
-                .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
-        };
-        pins.retain(|pin| !excluded(&pin.path));
+                .filter(|dir| reaches(&path, &dir.join("_"), &dirs));
+            used.extend(reached.cloned());
+        }
+        pins.retain(|pin| !excluded(&pin.path) && project.files.contains_key(&pin.path));
         project.pins = pins::merged(pins);
         Ok(project)
     }
 
     pub(super) fn names(&self) -> BTreeSet<String> {
-        self.pins.iter().map(|pin| pin.name().to_string()).collect()
+        pins::names(&self.pins)
     }
 
     /// The directories whose sources `package` comes from.
@@ -360,8 +437,9 @@ impl Project {
         let name = path.file_name().and_then(|name| name.to_str());
         // Projects that share a directory have one each, with their name.
         let own = name.and_then(|name| {
+            let name = name.to_ascii_lowercase();
             let name = name.strip_prefix("packages.")?.strip_suffix(".lock.json")?;
-            Some(name.to_ascii_lowercase())
+            Some(name.to_string())
         });
         here.filter(|file| {
             let stem = file.file_stem().and_then(|stem| stem.to_str());
@@ -429,7 +507,7 @@ mod tests {
   <Sdk Name="Cake.Sdk" Version="5.0.0" />
   <ItemGroup>
     <PackageReference Include="A" Version="1.0.0" />
-    <PackageReference Include="B"><Version> 2.0 </Version></PackageReference>
+    <PackageReference Include="B"><Version>\r\n 2.0\r\n</Version></PackageReference>
     <PackageReference Update="C" version='[3.0.0]' />
     <PackageReference Include="D" VersionOverride="4.0.0-rc.1" />
     <PackageReference Include="E;F" Version="5.0.0" />
@@ -439,9 +517,10 @@ mod tests {
     <PackageReference Include="$(Name)" Version="1.0.0" />
     <!-- <PackageReference Include="Old" Version="1.0.0" /> -->
   </ItemGroup>
-</Project>"#;
+</Project>"#
+            .replace("\\r\\n", "\r\n");
         assert_eq!(
-            found(&[("a.csproj", text)]),
+            found(&[("a.csproj", &text)]),
             pairs(&[
                 ("MSTest.Sdk", "3.6.0"),
                 ("Cake.Sdk", "5.0.0"),
@@ -496,7 +575,87 @@ mod tests {
             ("other/other.csproj", empty),
         ]);
         let dirs = project.dirs("a");
-        assert_eq!(dirs, ["src", "src/app"].map(PathBuf::from).into());
+        assert_eq!(dirs, ["src/app"].map(PathBuf::from).into());
+    }
+
+    #[test]
+    fn a_shared_file_with_no_project_below_it_can_belong_to_any() {
+        let item = r#"<Project><ItemGroup><PackageVersion Include="A" Version="1.0.0" /></ItemGroup></Project>"#;
+        let files = [("build/a.props", item), ("src/a.csproj", "<Project />")];
+        assert_eq!(project(&files).dirs("a"), [PathBuf::from("src")].into());
+        assert_eq!(
+            project(&files[..1]).dirs("a"),
+            [PathBuf::from("build")].into()
+        );
+    }
+
+    #[test]
+    fn a_property_of_another_project_does_not_count() {
+        let define = |version: &str| format!("<PropertyGroup><V>{version}</V></PropertyGroup>");
+        let item = r#"<ItemGroup><PackageReference Include="A" Version="$(V)" /></ItemGroup>"#;
+        let file = |text: &str| format!("<Project>{text}</Project>");
+        let (user, other) = (file(item), file(&define("1.0.0")));
+        assert!(found(&[("a/a.csproj", &user), ("b/b.csproj", &other)]).is_empty());
+        let near = "a/Directory.Build.props";
+        let far = "b/Directory.Build.props";
+        let files = [("a/a.csproj", user.as_str()), ("b/b.csproj", "<Project />")];
+        let with = |more: &[(&str, &str)]| found(&[files.as_slice(), more].concat());
+        assert_eq!(with(&[(near, &other)]), pairs(&[("A", "1.0.0")]));
+        assert!(with(&[(far, &other)]).is_empty());
+        // Any project can import one with a name of its own.
+        assert_eq!(with(&[("b/v.props", &other)]), pairs(&[("A", "1.0.0")]));
+        let both = file(&(define("1.0.0") + item));
+        assert_eq!(
+            found(&[("a.csproj", &both), ("b.csproj", &other)]),
+            pairs(&[("A", "1.0.0")])
+        );
+    }
+
+    #[test]
+    fn an_excluded_project_keeps_its_sources_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let text =
+            "<Project><PropertyGroup><RestoreSources>x</RestoreSources></PropertyGroup></Project>";
+        std::fs::create_dir(dir.path().join("old")).unwrap();
+        std::fs::write(dir.path().join("old/old.csproj"), text).unwrap();
+        let sources = |exclude: &[PathBuf]| Project::read(dir.path(), exclude).unwrap().sources;
+        assert_eq!(sources(&[]).len(), 1);
+        assert!(sources(&["old".into()]).is_empty());
+        // What is above the project counts for it.
+        std::fs::write(dir.path().join(IMPORTED[0]), text).unwrap();
+        let below = Project::read(&dir.path().join("old"), &["old.csproj".into()]).unwrap();
+        assert_eq!(below.sources, [dir.path().join(IMPORTED[0])]);
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_counts_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str, wide: bool| {
+            let units = text.encode_utf16().flat_map(u16::to_le_bytes);
+            let bytes = match wide {
+                true => [0xff, 0xfe].into_iter().chain(units).collect(),
+                false => text.as_bytes().to_vec(),
+            };
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        };
+        let own = |text: &str| {
+            format!(
+                "<Project><PropertyGroup>{text}</PropertyGroup><ItemGroup><PackageReference Include='B' Version='1.0.0' /></ItemGroup></Project>"
+            )
+        };
+        let item = "<Project><PropertyGroup><V>1.0.0</V></PropertyGroup><ItemGroup><packagereference Include='A' Version='$(V)' /></ItemGroup></Project>";
+        write("a.csproj", item, false);
+        write(
+            "b.props",
+            &own("<V>2.0.0</V><RestoreSources>x</RestoreSources>"),
+            true,
+        );
+        let read = Project::read(dir.path(), &[]).unwrap();
+        assert!(read.pins.is_empty());
+        assert_eq!(read.sources, [PathBuf::from("b.props")]);
+        write("b.props", &own(""), true);
+        let read = Project::read(dir.path(), &[]).unwrap();
+        assert_eq!(read.names(), ["A".to_string()].into());
     }
 
     #[test]
@@ -507,11 +666,11 @@ mod tests {
             ("a/packages.lock.json", "{}"),
             ("b/x.csproj", empty),
             ("b/y.csproj", empty),
-            ("b/packages.y.lock.json", "{}"),
+            ("b/Packages.y.lock.json", "{}"),
         ]);
         let locked = |path: &str| project.locked_by(Path::new(path));
         assert_eq!(project.locks.len(), 2);
         assert_eq!(locked("a/packages.lock.json"), [Path::new("a/a.csproj")]);
-        assert_eq!(locked("b/packages.y.lock.json"), [Path::new("b/y.csproj")]);
+        assert_eq!(locked("b/Packages.y.lock.json"), [Path::new("b/y.csproj")]);
     }
 }

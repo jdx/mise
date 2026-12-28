@@ -52,6 +52,12 @@ pub(super) fn merged(pins: impl IntoIterator<Item = Pin>) -> Vec<Pin> {
     merged.into_values().collect()
 }
 
+/// Every package in `pins`: a group can name any of those that share a version.
+pub(super) fn names(pins: &[Pin]) -> BTreeSet<String> {
+    let packages = pins.iter().flat_map(|pin| &pin.packages);
+    packages.cloned().collect()
+}
+
 /// A version a repository has.
 #[derive(Debug, Clone)]
 pub(super) struct Release {

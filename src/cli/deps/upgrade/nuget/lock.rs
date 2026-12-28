@@ -11,7 +11,7 @@ use super::super::DepsUpgrade;
 use super::super::ci::walk;
 use super::super::tools::{self, Tools};
 use super::config;
-use super::project::Project;
+use super::project::{self, Project};
 
 /// A packages.lock.json: the packages of each target framework, by id.
 #[derive(Debug, Default, Deserialize)]
@@ -44,6 +44,16 @@ impl Lock {
     fn has(&self, packages: &BTreeSet<String>) -> bool {
         let mut names = self.dependencies.values().flat_map(BTreeMap::keys);
         names.any(|name| packages.contains(&name.to_ascii_lowercase()))
+    }
+
+    /// The packages that `new` no longer has for a framework both have.
+    fn lost(&self, new: &Self) -> Vec<String> {
+        let frameworks = self.dependencies.iter();
+        let lost = frameworks.filter_map(|(framework, packages)| {
+            let after = new.dependencies.get(framework)?;
+            Some(packages.keys().filter(|name| !after.contains_key(*name)))
+        });
+        lost.flatten().cloned().collect()
     }
 
     /// What `new` has that this one does not.
@@ -85,6 +95,8 @@ impl Lock {
 
 /// Copies the project at `root` to `to`, without what Git ignores.
 fn copy(root: &Path, to: &Path) -> Result<()> {
+    let inside = dunce::canonicalize(root)?;
+    let mut links = vec![];
     for entry in walk(root) {
         let entry = entry?;
         let Some(kind) = entry.file_type() else {
@@ -95,10 +107,20 @@ fn copy(root: &Path, to: &Path) -> Result<()> {
             std::fs::create_dir_all(dest)?;
         } else if kind.is_file() {
             std::fs::copy(entry.path(), dest)?;
-        } else if kind.is_symlink() && std::fs::read_link(entry.path())?.is_relative() {
-            // An absolute one would lead a write back into the project.
-            crate::file::SavedLink::read(entry.path())?.write(&dest)?;
+        } else if kind.is_symlink() {
+            // As it is, it could lead a write back into the project.
+            let Ok(target) = dunce::canonicalize(entry.path()) else {
+                continue;
+            };
+            if target.is_file() {
+                std::fs::copy(target, dest)?;
+            } else if let Ok(target) = target.strip_prefix(&inside) {
+                links.push((to.join(target), dest));
+            }
         }
+    }
+    for (target, link) in links {
+        crate::file::make_symlink(&target, &link)?;
     }
     Ok(())
 }
@@ -127,15 +149,23 @@ pub(super) fn refresh(
                         .to_ascii_lowercase()]))
                 })
         };
-        if lock.has(packages) && (!super::is_excluded(path, opts) || edits.keys().any(shares)) {
+        // An SDK is in no lock, and can add packages to any.
+        let is_touched = lock.has(packages)
+            || !packages.is_disjoint(&project.sdks) && !project.locked_by(path).is_empty();
+        if is_touched && (!super::is_excluded(path, opts) || edits.keys().any(shares)) {
             stale.push(path);
         }
     }
     if stale.is_empty() {
         return Ok(BTreeMap::new());
     }
-    // The copy is elsewhere, where NuGet would not find it.
-    if let Some(file) = root.ancestors().skip(1).find_map(config::file_in) {
+    // The copy is elsewhere, where NuGet and MSBuild would not find these.
+    let above = root.ancestors().skip(1).find_map(|dir| {
+        let imported = project::IMPORTED.map(|name| dir.join(name));
+        let imported = imported.into_iter().find(|file| file.is_file());
+        config::file_in(dir).or(imported)
+    });
+    if let Some(file) = above {
         bail!(
             "{} has to change too, and mise cannot refresh it with {} outside the project",
             stale[0].display(),
@@ -145,6 +175,26 @@ pub(super) fn refresh(
     let temp = super::super::private_tempdir()?;
     let copied = dunce::canonicalize(temp.path())?;
     copy(root, &copied)?;
+    // The sources mise asked are the ones to restore from, also when Git ignores
+    // the file that names them, which can have a login.
+    let dirs = project
+        .files
+        .keys()
+        .flat_map(|file| file.ancestors().skip(1));
+    for dir in dirs.collect::<BTreeSet<_>>() {
+        let Some(file) = config::file_in(&root.join(dir)) else {
+            continue;
+        };
+        let dest = copied.join(file.strip_prefix(root)?);
+        if !dest.exists() {
+            std::fs::copy(file, dest)?;
+        }
+    }
+    // As they are before the restore. If one changes in the project meanwhile,
+    // the update is refused rather than that change lost.
+    let locks = project.locks.iter();
+    let before = locks.map(|path| Ok((path, std::fs::read_to_string(copied.join(path))?)));
+    let before = before.collect::<Result<Vec<_>>>()?;
     for (path, text) in edits {
         std::fs::write(copied.join(path), text)?;
     }
@@ -178,8 +228,7 @@ pub(super) fn refresh(
     }
     // A restore writes the locks of the projects that one refers to as well.
     let mut refreshed = BTreeMap::new();
-    for path in &project.locks {
-        let before = std::fs::read_to_string(root.join(path))?;
+    for (path, before) in before {
         let after = std::fs::read_to_string(copied.join(path))?;
         if before != after {
             refreshed.insert(path.clone(), (before, after));
@@ -188,13 +237,27 @@ pub(super) fn refresh(
     Ok(refreshed)
 }
 
-/// Every package that moved in `refreshed`.
-pub(super) fn moved(refreshed: &BTreeMap<PathBuf, (String, String)>) -> Result<Vec<Moved>> {
-    let mut moved = vec![];
-    for (before, after) in refreshed.values() {
-        moved.extend(Lock::parse(before)?.moved(&Lock::parse(after)?));
+/// What a refresh did to one lock file.
+pub(super) struct Changed<'a> {
+    pub path: &'a Path,
+    pub moved: Vec<Moved>,
+    /// The packages it no longer has.
+    pub lost: Vec<String>,
+}
+
+/// What changed in each file of `refreshed`.
+pub(super) fn moved(refreshed: &BTreeMap<PathBuf, (String, String)>) -> Result<Vec<Changed<'_>>> {
+    let mut all = vec![];
+    for (path, (before, after)) in refreshed {
+        let (before, after) = (Lock::parse(before)?, Lock::parse(after)?);
+        let moved = before.moved(&after).into_iter().sorted().dedup();
+        all.push(Changed {
+            path,
+            moved: moved.collect(),
+            lost: before.lost(&after),
+        });
     }
-    Ok(moved.into_iter().sorted().dedup().collect())
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -238,11 +301,29 @@ mod tests {
         std::fs::write(root.join("a/x"), "1").unwrap();
         std::os::unix::fs::symlink("a/x", root.join("near")).unwrap();
         std::os::unix::fs::symlink(root.join("a/x"), root.join("far")).unwrap();
+        // Climbs to the root of the file system from anywhere.
+        let up = format!("{}{}", "../".repeat(40), root.join("a").display());
+        std::os::unix::fs::symlink(up, root.join("dir")).unwrap();
+        std::os::unix::fs::symlink("/", root.join("outside")).unwrap();
         copy(root, to.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(to.path().join("near")).unwrap(),
             "1"
         );
         assert!(!to.path().join("far").is_symlink());
+        std::fs::write(to.path().join("dir/x"), "2").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a/x")).unwrap(), "1");
+        assert!(!to.path().join("outside").exists());
+    }
+
+    #[test]
+    fn a_package_can_be_lost() {
+        let lock = |names: &[&str]| {
+            let packages = names.iter().map(|name| (*name, serde_json::json!({})));
+            let packages: BTreeMap<_, _> = packages.collect();
+            let lock = serde_json::json!({"dependencies": {"net8.0": packages}});
+            Lock::parse(&lock.to_string()).unwrap()
+        };
+        assert_eq!(lock(&["A", "B"]).lost(&lock(&["A", "C"])), ["B"]);
     }
 }

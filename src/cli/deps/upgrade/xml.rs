@@ -12,6 +12,23 @@ pub(super) struct Value {
     pub span: Range<usize>,
 }
 
+/// The text of a file, and whether mise can edit it, which takes UTF-8.
+pub(super) fn decoded(bytes: Vec<u8>) -> (String, bool) {
+    let wide = |unit: fn([u8; 2]) -> u16| {
+        let (units, _) = bytes[2..].as_chunks::<2>();
+        let units: Vec<_> = units.iter().map(|pair| unit(*pair)).collect();
+        (String::from_utf16_lossy(&units), false)
+    };
+    match bytes.as_slice() {
+        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
+        _ => match String::from_utf8(bytes) {
+            Ok(text) => (text, true),
+            Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), false),
+        },
+    }
+}
+
 /// Reads `text`. A document type is refused, and with it every entity a file
 /// could define: none of the files mise reads has one.
 pub(super) fn parse(text: &str) -> Result<Document<'_>> {
@@ -22,7 +39,8 @@ pub(super) fn parse(text: &str) -> Result<Document<'_>> {
 /// not have it as it is, but with a character written as an entity.
 fn literal(source: &str, span: Range<usize>, text: &str) -> Option<Value> {
     let raw = source.get(span.clone())?;
-    if raw != text {
+    // XML reads every line ending as a line feed.
+    if raw.replace("\r\n", "\n").replace('\r', "\n") != text {
         return None;
     }
     let start = span.start + (raw.len() - raw.trim_start().len());

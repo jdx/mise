@@ -160,7 +160,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 packages.collect::<Vec<_>>()
             });
             let checked: Vec<_> = checked.collect();
-            let late = late(&project, &sources, &rules, &packages, &checked, &locks).await?;
+            let late = late(root, &tools, &rules, &packages, &checked, &locks).await?;
             if late.is_empty() {
                 break;
             }
@@ -200,51 +200,52 @@ fn is_excluded(path: &Path, opts: &DepsUpgrade) -> bool {
 /// The ones of `packages` whose update brings along something too new, or that
 /// is excluded. A lock has the packages that others need as well.
 async fn late(
-    project: &Project,
-    sources: &Sources,
+    root: &Path,
+    tools: &Tools,
     rules: &Rules,
     packages: &BTreeSet<String>,
     checked: &[(String, Option<Version>)],
     locks: &BTreeMap<PathBuf, (String, String)>,
 ) -> Result<BTreeSet<String>> {
     let mut late = BTreeSet::new();
-    for moved in lock::moved(locks)? {
-        let package = &moved.package;
-        // What a version moved to is checked already. A range elsewhere can give
-        // the same package another one.
-        let version = Version::parse(&moved.version);
-        if checked.contains(&(package.to_ascii_lowercase(), version.clone())) {
-            continue;
+    for lock::Changed { path, moved, lost } in lock::moved(locks)? {
+        if let Some(package) = lost.iter().find(|package| rules.excludes(package)) {
+            eyre::bail!("the update removes {package}, which is excluded");
         }
-        let causes: BTreeSet<_> = moved.needed_by.intersection(packages).cloned().collect();
-        ensure!(
-            !rules.excludes(package),
-            "the update needs {package} {}, which is excluded",
-            moved.version
-        );
-        if !rules.has_deadline() {
-            continue;
+        // The project next to a lock says where what is in it comes from.
+        let dir = root.join(path.parent().unwrap_or(Path::new("")));
+        let settings = config::read(&dir, &|name| tools.var(name))?;
+        for moved in moved {
+            let package = &moved.package;
+            // What a version moved to is checked already. A range elsewhere can
+            // give the same package another one.
+            let version = Version::parse(&moved.version);
+            if checked.contains(&(package.to_ascii_lowercase(), version.clone())) {
+                continue;
+            }
+            ensure!(
+                !rules.excludes(package),
+                "the update needs {package} {}, which is excluded",
+                moved.version
+            );
+            if !rules.has_deadline() {
+                continue;
+            }
+            let releases = feed::releases(&settings, package, &moved.version).await?;
+            let mut releases = releases.unwrap_or_default().into_iter();
+            let release = releases.find(|release| Version::parse(&release.version) == version);
+            if rules.is_ripe(package, release.and_then(|release| release.published)) {
+                continue;
+            }
+            let causes: BTreeSet<_> = moved.needed_by.intersection(packages).cloned().collect();
+            ensure!(
+                !causes.is_empty(),
+                "refreshing {} moves {package} to {}, which is newer than the minimum release age allows",
+                path.display(),
+                moved.version
+            );
+            late.extend(causes);
         }
-        // Where it comes from is up to what needs it.
-        let settings = causes
-            .iter()
-            .find_map(|cause| sources.settings.get(cause)?.as_ref());
-        let releases = match settings {
-            Some(settings) => feed::releases(settings, package, &moved.version).await?,
-            None => None,
-        };
-        let mut releases = releases.unwrap_or_default().into_iter();
-        let release = releases.find(|release| Version::parse(&release.version) == version);
-        if rules.is_ripe(package, release.and_then(|release| release.published)) {
-            continue;
-        }
-        ensure!(
-            !causes.is_empty(),
-            "refreshing {} moves {package} to {}, which is newer than the minimum release age allows",
-            project.locks[0].display(),
-            moved.version
-        );
-        late.extend(causes);
     }
     Ok(late)
 }

@@ -601,7 +601,7 @@ nuget.org is never offered.
 If an update changes what a `packages.lock.json` holds, mise runs
 `dotnet restore --force-evaluate` in a copy of the project and takes the new lock
 files from there. This needs the .NET SDK, evaluates the project's MSBuild files,
-and downloads packages. The files Git ignores are not in the copy. `--dry-run`
+and downloads packages. Of the files Git ignores, the copy has only `nuget.config`. `--dry-run`
 skips this step, so it does not check the packages that others need.
 
 With a release cutoff, mise also checks the packages an update brings along. It
