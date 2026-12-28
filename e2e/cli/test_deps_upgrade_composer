@@ -23,6 +23,8 @@ INDEX = {
     "acme/tree": {"1.0.0": (900, {}), "1.1.0": (90, {"acme/new": "^1.0"})},
     "acme/new": {"1.0.0": (90, {"acme/undated": "^1.0"})},
     "acme/undated": {"1.0.0": (None, {})},
+    "symfony/flex": {"2.0.0": (900, {})},
+    "symfony/test": {"0.1.0": (900, {}), "0.1.1": (50, {}), "0.2.0": (40, {})},
     "acme/test": {"0.1.0": (900, {}), "0.1.1": (50, {}), "0.2.0": (40, {})},
 }
 args = [a for a in sys.argv[1:] if not re.match(r"--no-(interaction|ansi|plugins|scripts)$", a)]
@@ -53,13 +55,13 @@ except FileNotFoundError:
 
 
 def number(version):
-    return [int(n) for n in version.split(".")]
+    return [int(n) for n in version.split(".") if n != "*"]
 
 
 def allows(requirement, version):
     low, new = number(requirement.lstrip("^")), number(version)
     if not requirement.startswith("^"):
-        return new == low
+        return new[: len(low)] == low
     keep = 1 if low[0] else 2
     return new >= low and new[:keep] == low[:keep]
 
@@ -91,6 +93,10 @@ assert manifest["config"]["bump-after-update"] is False
 names = args[args.index("--") + 1 :]
 pins = dict(a[len("--with=") :].split(":") for a in args if a.startswith("--with="))
 others = "--with-all-dependencies" in args
+for name, version in pins.items():
+    if name in required and not allows(required[name], version.replace("*", "0")):
+        print(f'The temporary constraint "{version}" for "{name}" must be a subset of the constraint in your composer.json ({required[name]})', file=sys.stderr)
+        sys.exit(1)
 chosen = {}
 
 
@@ -239,6 +245,16 @@ assert "$upgrade --package acme/tree --dry-run --json | jq -r '.[].to'" "1.1.0"
 assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -c '.[] | [.name, .to, .deferred]'" '["acme/test","0.1.1",false]
 ["acme/util","2.0.0",false]
 ["acme/tree","1.0.0",true]'
+
+# What extra.symfony.require does not allow stays, and the rest is updated.
+reset
+sed -i.bak 's|acme/test|symfony/test|g' composer.json composer.lock
+jq '.extra.symfony.require = "0.1.*" | .require."symfony/flex" = "2.0.0"' composer.json >json.new && mv json.new composer.json
+jq '.packages += [{"name": "symfony/flex", "version": "2.0.0", "source": {"reference": "ref-2.0.0"}}]' composer.lock >lock.new && mv lock.new composer.lock
+assert_contains "$upgrade --bump --dry-run 2>&1" "keeping symfony/test ^0.1.0: other packages do not allow a newer one"
+assert "$upgrade --bump --dry-run --json 2>/dev/null | jq -r '.[] | .name + \" \" + .to'" "acme/log ^2.1
+acme/util 2.0.0
+symfony/test 0.1.1"
 
 # A failed update changes nothing and shows what Composer said.
 reset

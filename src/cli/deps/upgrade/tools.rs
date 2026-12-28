@@ -68,7 +68,7 @@ impl Tools {
 pub(super) struct Failed {
     what: String,
     pub status: ExitStatus,
-    said: String,
+    pub said: String,
 }
 
 /// Runs `cmd` and returns what it printed. A failure is a [`Failed`].

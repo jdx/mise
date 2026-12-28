@@ -456,9 +456,13 @@ struct Conflict(String);
 /// Whether `err` says that no versions fit together, and not that Composer
 /// could not tell, such as when a repository does not answer.
 fn is_conflict(err: &eyre::Report) -> bool {
-    // What Composer calls ERROR_DEPENDENCY_RESOLUTION_FAILED.
+    /// About a `--with` that leaves nothing of a requirement, found before
+    /// Composer looks for versions.
+    const APART: &str = "must be a subset of the constraint in your composer.json";
     let failed = err.downcast_ref::<tools::Failed>();
-    failed.is_some_and(|failed| failed.status.code() == Some(2)) || err.is::<Conflict>()
+    // 2 is what Composer calls ERROR_DEPENDENCY_RESOLUTION_FAILED.
+    let conflict = failed.is_some_and(|f| f.status.code() == Some(2) || f.said.contains(APART));
+    conflict || err.is::<Conflict>()
 }
 
 fn globs(names: &[String]) -> Result<GlobSet> {
