@@ -8,6 +8,7 @@ mod wrapper;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -22,7 +23,7 @@ use super::maven::repo::{self, Login, Package, Place, Repo};
 use super::maven::version as maven;
 use super::pins::{self, Choice, Pin, Registry, Release, Rules};
 use super::planner::{Plan, Planner, Takes};
-use super::tools::Tools;
+use super::tools::{Tools, is_there};
 use super::xml;
 
 const GOOGLE: &str = "https://dl.google.com/dl/android/maven2";
@@ -509,19 +510,37 @@ impl Repos {
         let home = tools
             .var("GRADLE_USER_HOME")
             .map_or_else(|| crate::dirs::HOME.join(".gradle"), PathBuf::from);
-        let own = std::fs::read(home.join("gradle.properties")).unwrap_or_default();
+        let own = home.join("gradle.properties");
+        // It can say where mavenLocal() is.
+        let (own, hidden) = match std::fs::read(&own) {
+            Ok(own) => (own, None),
+            Err(err) if err.kind() == ErrorKind::NotFound => (vec![], None),
+            Err(err) => (vec![], Some(format!("reading {}: {err}", own.display()))),
+        };
         let (own, _) = xml::decoded(own);
         let own = script::properties(&own);
         let mut set = project.variables.clone();
         let mut declared = project.repositories.clone();
         // Scripts of the user can add repositories to every project.
-        let scripts = std::fs::read_dir(home.join("init.d")).into_iter().flatten();
-        let scripts = scripts.flatten().map(|entry| entry.path());
-        let scripts = scripts.chain(["init.gradle", "init.gradle.kts"].map(|name| home.join(name)));
+        let dir = home.join("init.d");
+        let scripts = std::fs::read_dir(&dir).and_then(|dir| {
+            let paths = dir.map(|entry| Ok(entry?.path()));
+            paths.collect::<std::io::Result<Vec<_>>>()
+        });
+        let scripts = scripts.unwrap_or_else(|err| {
+            // It can have any.
+            if err.kind() != ErrorKind::NotFound {
+                declared.extend(unseen(format!("that {} may add", dir.display()), true));
+            }
+            vec![]
+        });
+        let scripts = scripts
+            .into_iter()
+            .chain(["init.gradle", "init.gradle.kts"].map(|name| home.join(name)));
         for path in scripts.filter(|path| is_script(path)).sorted() {
             let script = match std::fs::read(&path) {
                 Ok(bytes) => Script::read(&path, &xml::decoded(bytes).0),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
                 // It can name any.
                 Err(_) => Script {
                     applied: vec![String::new()],
@@ -560,6 +579,9 @@ impl Repos {
                         (Ok(local), _) => repos.local = local,
                         (Err(_), Some(_)) => {}
                         (Err(err), None) => repos.unclear = Some(format!("{err:#}")),
+                    }
+                    if hidden.is_some() {
+                        repos.unclear = hidden.clone();
                     }
                     repos.local.extend(named);
                     continue;
@@ -623,9 +645,18 @@ impl Repos {
             return None;
         }
         let built = Path::new(&package.dir()).join("maven-metadata-local.xml");
-        if self.local.iter().any(|local| local.join(&built).exists()) {
-            warn_once!("keeping {name}: it was built on this machine, for mavenLocal()");
-            return None;
+        for local in &self.local {
+            match is_there(&local.join(&built)) {
+                Ok(false) => {}
+                Ok(true) => {
+                    warn_once!("keeping {name}: it was built on this machine, for mavenLocal()");
+                    return None;
+                }
+                Err(err) => {
+                    warn_once!("keeping {name}: mise cannot look into mavenLocal(): {err:#}");
+                    return None;
+                }
+            }
         }
         let sources = match name {
             Name::Library(_) => &self.libraries,
