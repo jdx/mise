@@ -1957,6 +1957,7 @@ impl Run {
                 ts.install_missing_versions(&mut config, &opts),
             )
             .await?;
+            Box::pin(crate::shims::ensure_static_shims(&config)).await;
             // Lazy tools stay uninstalled until a task runs one of their commands, which
             // only works if their bootstrap shims exist. A hand-edited `lazy = true`
             // entry has none until the farm is rebuilt (discussion #12678).

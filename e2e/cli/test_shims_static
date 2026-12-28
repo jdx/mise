@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+
+# `shim = "static"` on a global tool: its shims start the global version without mise, except
+# where a project needs mise to pick.
+
+if [[ "$(uname)" == Darwin ]]; then
+  # The stand-in below is a copy of a system binary, which macOS refuses to run.
+  exit 0
+fi
+
+export MISE_EXPERIMENTAL=1
+shim_dir="$MISE_DATA_DIR/shims"
+config="$MISE_CONFIG_DIR/config.toml"
+mkdir -p "$MISE_CONFIG_DIR"
+export PATH="$shim_dir:$PATH"
+
+# A native command that can say where it was started from.
+fake_tool() { # tool version command
+  local src="src/$1-$2"
+  mkdir -p "$src/bin"
+  cp "$(command -v bash)" "$src/bin/$3"
+  mise link -f "$1@$2" "$src"
+}
+fake_tool jq 1.0.0 which-one
+fake_tool jq 2.0.0 which-one
+fake_tool jq 3.0.0 which-one
+
+runs() { # directory expected-version
+  assert_contains "cd '$1' && which-one -c 'echo \"\$BASH\"'" "/$2/"
+}
+is_static="grep -q '^# static\$' '$shim_dir/which-one'"
+
+write_global() {
+  cat >"$config" <<TOML
+[tools]
+jq = { version = "$1", shim = "static" }
+TOML
+}
+write_global 1.0.0
+
+# without the experimental setting nothing changes, and reshim says so
+assert_contains "MISE_EXPERIMENTAL=0 mise reshim 2>&1" "is experimental"
+assert_contains "MISE_EXPERIMENTAL=0 mise doctor 2>&1 || true" "is experimental"
+assert_fail "$is_static"
+runs . 1.0.0
+
+mise reshim
+assert_succeed "$is_static"
+runs . 1.0.0
+assert_empty "mise reshim 2>&1"
+assert_not_contains "mise doctor 2>&1 || true" "shims are missing"
+
+# arguments, stdin and the exit code pass through
+assert "echo in | which-one -c 'cat; echo \"\$#:\$1\"' x 'a b'" $'in\n1:a b'
+assert_fail "which-one -c 'exit 3'" ""
+
+# a project mise knows keeps its own version, below its directory too
+mkdir -p "proj ect/sub" "proj ect2"
+cat >"proj ect/mise.toml" <<'TOML'
+[tools]
+jq = "2.0.0"
+TOML
+mise trust -q "proj ect/mise.toml"
+# there is nothing to install, so no reshim follows, but the project is noticed
+mise -C "proj ect" install
+runs "proj ect" 2.0.0
+runs "proj ect/sub" 2.0.0
+runs "proj ect2" 1.0.0
+runs . 1.0.0
+# an edited config is noticed as well
+cat >"proj ect2/mise.toml" <<'TOML'
+[tools]
+TOML
+mise trust -q "proj ect2/mise.toml"
+mise -C "proj ect2" env >/dev/null
+runs "proj ect2" 1.0.0
+echo 'jq = "3.0.0"' >>"proj ect2/mise.toml"
+mise -C "proj ect2" env >/dev/null
+runs "proj ect2" 3.0.0
+# and a full rebuild finds the same projects
+mise reshim --force
+assert_succeed "$is_static"
+runs "proj ect" 2.0.0
+runs "proj ect2" 3.0.0
+runs . 1.0.0
+
+# the environment can still select a version
+assert_contains "MISE_JQ_VERSION=3.0.0 which-one -c 'echo \"\$BASH\"'" "/3.0.0/"
+
+# a project mise cannot read keeps going through mise when it names the tool
+echo 'oops = {{' >>"proj ect/mise.toml"
+mise reshim --force
+assert_fail "cd 'proj ect' && which-one -c true"
+runs . 1.0.0
+rm -r "proj ect" "proj ect2"
+
+# an untrusted project mise has not seen does not stop the global version
+mkdir untrusted
+echo '[env]
+A = "{{ exec(command=\"false\") }}"' >untrusted/mise.toml
+runs untrusted 1.0.0
+rm -r untrusted
+
+# changing the global version updates the shim
+mise use -g jq@2.0.0
+assert_contains "cat '$config'" 'shim = "static"'
+assert_succeed "$is_static"
+runs . 2.0.0
+
+# another tool that provides the command counts as well
+fake_tool gojq 9.0.0 which-one
+mkdir other
+cat >other/mise.toml <<'TOML'
+[tools]
+gojq = "9.0.0"
+TOML
+mise trust -q other/mise.toml
+mise -C other reshim
+runs . 2.0.0
+assert_succeed "grep -q other '$shim_dir/which-one'"
+rm -r other
+
+# a tool with a command that is a script keeps ordinary shims
+printf '#!/bin/sh\necho script\n' >src/jq-2.0.0/bin/jq-script
+chmod +x src/jq-2.0.0/bin/jq-script
+assert_contains "mise reshim 2>&1" "its command jq-script is a script"
+assert_fail "$is_static"
+runs . 2.0.0
+rm src/jq-2.0.0/bin/jq-script
+mise reshim
+assert_succeed "$is_static"
+
+# project config cannot ask for one
+mkdir project
+cat >project/mise.toml <<'TOML'
+[tools]
+jq = { version = "2.0.0", shim = "static" }
+TOML
+mise trust -q project/mise.toml
+assert_contains "mise -C project reshim 2>&1" "set it in global config"
+rm -r project
+
+# without the option the ordinary shim is back, and nothing is left behind
+echo '[tools]
+jq = "2.0.0"' >"$config"
+mise reshim
+assert_fail "$is_static"
+runs . 2.0.0
+assert_empty "find '$MISE_DATA_DIR/static-shims' -type l"

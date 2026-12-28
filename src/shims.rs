@@ -31,6 +31,11 @@ use path_absolutize::Absolutize;
 use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 
+mod static_shims;
+
+pub use static_shims::ensure_static_shims;
+use static_shims::{ProjectUse, Providers, StaticShims};
+
 #[cfg(any(windows, test))]
 const NATIVE_SHIM_MARKER: &[u8] = include_bytes!("assets/native-shim-marker");
 /// Opens the `mise-shim-version:<release>\n` tag `crates/mise-shim/build.rs` embeds, shared with it
@@ -588,6 +593,17 @@ pub async fn reshim_for(
     force: bool,
     requested_scope: ShimScope,
 ) -> Result<()> {
+    reshim_reporting(config, ts, force, requested_scope).await?;
+    Ok(())
+}
+
+/// [`reshim_for`], returning why tools that ask for static shims did not get them.
+pub async fn reshim_reporting(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    force: bool,
+    requested_scope: ShimScope,
+) -> Result<Vec<String>> {
     let user_shims = dirs::shims();
     let system_shims = dirs::system_shims();
     let collocated = file::storage_paths_eq(&user_shims, &system_shims);
@@ -613,7 +629,7 @@ pub async fn reshim_for(
         .lock();
 
     let Some(mise_bin) = shim_target()? else {
-        return Ok(());
+        return Ok(vec![]);
     };
 
     #[cfg(windows)]
@@ -664,9 +680,9 @@ pub async fn reshim_for(
             let configured = ConfiguredTools::load(config, &shims_dir, &mise_bin, scope).await?;
             let desired =
                 get_desired_shims(config, &configured, &mise_bin, ts, scope, force).await?;
-            (desired.into_iter().collect(), vec![])
+            (desired.names.into_iter().collect(), vec![])
         };
-        return crate::system_install::links(
+        crate::system_install::links(
             &shims_dir,
             desired
                 .into_iter()
@@ -674,20 +690,29 @@ pub async fn reshim_for(
                 .collect(),
             extra,
             vec![],
-        );
+        )?;
+        return Ok(vec![]);
     }
     file::create_dir_all(&shims_dir)?;
 
     let dedicated = is_dedicated_shims_dir(&shims_dir);
-    let (desired, launchers, shims_to_stage, known_owned, prune_entries) = if full_rebuild {
+    let (desired, launchers, statics, shims_to_stage, known_owned, prune_entries) = if full_rebuild
+    {
         let configured = ConfiguredTools::load(config, &shims_dir, &mise_bin, scope).await?;
         let desired = get_desired_shims(config, &configured, &mise_bin, ts, scope, force).await?;
+        let mut statics =
+            Box::pin(StaticShims::plan(config, &configured, &desired, &shims_dir)).await?;
+        let desired = desired.names;
         let launchers = plugin_launchers(scope, &desired, &configured.excluded)?;
+        for (name, _) in &launchers {
+            statics.remove(name);
+        }
         let shims_to_stage = desired.iter().cloned().collect();
         if dedicated {
             (
                 desired,
                 launchers,
+                statics,
                 shims_to_stage,
                 HashSet::new(),
                 HashSet::new(),
@@ -698,6 +723,7 @@ pub async fn reshim_for(
             (
                 desired,
                 launchers,
+                statics,
                 shims_to_stage,
                 actual.owned,
                 prune_entries,
@@ -708,6 +734,7 @@ pub async fn reshim_for(
         (
             diffs.desired,
             diffs.launchers,
+            diffs.statics,
             diffs.missing,
             diffs.owned,
             diffs.extra.into_iter().collect(),
@@ -718,6 +745,7 @@ pub async fn reshim_for(
         &mise_bin,
         &shims_to_stage,
         launchers,
+        &statics,
         &shim_mode,
         shim_version,
     )
@@ -735,9 +763,10 @@ pub async fn reshim_for(
     if matches!(requested_scope, ShimScope::User | ShimScope::Both) {
         let mode_marker = shims_dir.join(".mode");
         sync_command_wrapper_shims(config, ts, &mise_bin, full_rebuild, &mode_marker).await?;
+        statics.save(&shims_dir)?;
     }
 
-    Ok(())
+    Ok(statics.problems)
 }
 
 async fn stage_shim_farm(
@@ -745,6 +774,7 @@ async fn stage_shim_farm(
     mise_bin: &Path,
     to_stage: &BTreeSet<String>,
     launchers: Vec<(String, PathBuf)>,
+    statics: &StaticShims,
     shim_mode: &str,
     shim_version: &str,
 ) -> Result<tempfile::TempDir> {
@@ -759,7 +789,10 @@ async fn stage_shim_farm(
         })?;
     write_shim_metadata(staging.path(), shim_mode, shim_version)?;
     for shim in to_stage {
-        add_shim(mise_bin, &staging.path().join(shim), shim)?;
+        let path = staging.path().join(shim);
+        if !statics.write(shims_dir, shim, &path, mise_bin)? {
+            add_shim(mise_bin, &path, shim)?;
+        }
     }
     add_plugin_shims(staging.path(), launchers).await?;
     Ok(staging)
@@ -2150,8 +2183,16 @@ pub struct ShimDiffs {
     pub missing: BTreeSet<String>,
     pub extra: BTreeSet<String>,
     pub desired: HashSet<String>,
+    statics: StaticShims,
     launchers: Vec<(String, PathBuf)>,
     owned: HashSet<String>,
+}
+
+impl ShimDiffs {
+    /// Why tools that ask for static shims do not get them.
+    pub fn static_problems(&self) -> &[String] {
+        &self.statics.problems
+    }
 }
 
 struct ActualShims {
@@ -2224,17 +2265,30 @@ pub async fn get_shim_diffs(
         )
     );
     let (mut actual_shims, desired_shims) = (actual_shims?, desired_shims?);
+    let mut statics = Box::pin(StaticShims::plan(
+        config,
+        &configured,
+        &desired_shims,
+        shims_dir,
+    ))
+    .await?;
+    statics.keep_current(shims_dir);
+    let desired_shims = desired_shims.names;
     // A plugin launcher that reshim would no longer publish is not the shim its name needs.
     let launchers = plugin_launchers(scope, &desired_shims, &configured.excluded)?;
     let launcher_names: HashSet<String> = launchers
         .iter()
         .map(|(name, _)| shim_name_key(name))
         .collect();
+    for (name, _) in &launchers {
+        statics.remove(name);
+    }
     let stale: Vec<String> = desired_shims
         .iter()
         .filter(|name| {
             !launcher_names.contains(&shim_name_key(name))
-                && is_plugin_launcher(&shims_dir.join(name))
+                && (is_plugin_launcher(&shims_dir.join(name))
+                    || statics.is_stale(shims_dir, name, mise_bin))
         })
         .cloned()
         .collect();
@@ -2252,6 +2306,7 @@ pub async fn get_shim_diffs(
         missing,
         extra,
         desired: desired_shims,
+        statics,
         launchers,
         owned: actual_shims.owned,
     })
@@ -2511,6 +2566,32 @@ struct ConfiguredTools {
     /// Shims already in the directory that a lazy tool may need whose declaration this
     /// process cannot resolve. They are kept, never created.
     kept_lazy: HashSet<String>,
+    /// What the config of each project says, when global config asks for a static shim.
+    projects: Vec<ProjectUse>,
+}
+
+/// The tools of `cf`, and when some could not be resolved, the names of those left out.
+///
+/// A tool whose version uses a template (such as `{{ vars.x }}`) may need the project's own
+/// context; the tools that do not are still known.
+fn readable_tools(cf: &dyn ConfigFile) -> (ToolRequestSet, Option<Vec<String>>) {
+    match cf.to_tool_request_set() {
+        Ok(set) => (set, None),
+        Err(_) => match cf.to_tool_request_set_skipping_templated() {
+            Ok(set) => (set, Some(cf.templated_tool_backends())),
+            Err(err) => {
+                debug!("ignoring tools of {}: {err:#}", display_path(cf.get_path()));
+                (ToolRequestSet::default(), Some(cf.tool_backends()))
+            }
+        },
+    }
+}
+
+/// The shims a directory should have.
+struct DesiredShims {
+    names: HashSet<String>,
+    /// The tools that provide each command, whether or not it gets a shim for them.
+    providers: Providers,
 }
 
 impl ConfiguredTools {
@@ -2545,29 +2626,17 @@ impl ConfiguredTools {
                 .iter()
                 .filter(|(path, _)| !config.config_files.contains_key(*path)),
         );
-        let mut files = vec![];
+        let mut files: Vec<(PathBuf, Arc<dyn ConfigFile>, ToolRequestSet)> = vec![];
+        let mut left_out = vec![];
         let mut lazy = vec![];
         let mut unresolved = vec![];
         let global_aliases = global_aliases(config);
         let mut excluded = ExcludedToolBins::default();
         let has_say = |path: &Path| scope != ShimScope::System || is_system_config(path);
         for (path, cf) in config_files {
-            // A tool whose version uses a template (such as `{{ vars.x }}`) may need the
-            // project's own context; keep the tools that do not, so their shims survive.
-            // The tools left out exclude nothing, as their options are not known.
-            let mut read = || match cf.to_tool_request_set() {
-                Ok(set) => (set, vec![]),
-                Err(_) => {
-                    unresolved.push(path);
-                    match cf.to_tool_request_set_skipping_templated() {
-                        Ok(set) => (set, cf.templated_tool_backends()),
-                        Err(err) => {
-                            debug!("ignoring tools of {}: {err:#}", display_path(path));
-                            (ToolRequestSet::default(), cf.tool_backends())
-                        }
-                    }
-                }
-            };
+            // Keep the tools that can be resolved, so their shims survive. The tools left out
+            // exclude nothing, as their options are not known.
+            let read = || readable_tools(cf.as_ref());
             // This project's aliases say nothing about the tools of another one. A request
             // takes in the options of its alias when it is built.
             let other = (!config.config_files.contains_key(path)).then(|| {
@@ -2578,6 +2647,10 @@ impl ConfiguredTools {
                 Some(project) => project.scope(read),
                 None => read(),
             };
+            if unknown.is_some() {
+                unresolved.push(path);
+            }
+            let unknown = unknown.unwrap_or_default();
             for request in set.tools.values().flatten() {
                 let request = match &other {
                     Some(project) => Cow::Owned(request.clone().in_project(project)),
@@ -2595,12 +2668,13 @@ impl ConfiguredTools {
                     );
                 }
             }
-            for short in unknown.into_iter().filter(|_| has_say(path)) {
+            for short in unknown.iter().filter(|_| has_say(path)) {
                 let ba = BackendArg::from(short.as_str());
                 let ba = ba.with_registry_install().unwrap_or(ba);
                 excluded.add_entry(ba.installs_path(), &BTreeSet::new());
             }
             files.push((path.clone(), cf.clone(), set));
+            left_out.push(unknown);
         }
         // A project this process cannot read, such as one trusted only through another
         // process's `MISE_TRUSTED_CONFIG_PATHS`, may be using a command the others exclude.
@@ -2630,11 +2704,44 @@ impl ConfiguredTools {
             in_scope && (!Settings::safe_mode() || crate::config::is_global_config(path))
         });
         let kept_lazy = existing_lazy_shims(&unresolved, &global_aliases, shims_dir, mise_bin)?;
+        // Working out what every project says about each command takes a while, so do it only
+        // when something needs to know. System shims are never static.
+        let global_sets = files
+            .iter()
+            .filter(|(path, ..)| crate::config::is_global_config(path))
+            .map(|(_, _, set)| set);
+        let mut projects = vec![];
+        if scope != ShimScope::System && static_shims::any_requested(global_sets) {
+            for ((path, cf, set), unknown) in files.iter().zip(&left_out) {
+                if crate::config::is_global_config(path) {
+                    continue;
+                }
+                let requests = set.tools.values().flatten();
+                projects.push(if config.config_files.contains_key(path) {
+                    ProjectUse::new(cf.as_ref(), requests, unknown)
+                } else {
+                    let aliases =
+                        with_global_aliases(cf.aliases_without_versions(), &global_aliases);
+                    let project = other_project_tools(path, aliases);
+                    let requests = requests
+                        .map(|request| request.clone().in_project(&project))
+                        .collect_vec();
+                    project.scope(|| ProjectUse::new(cf.as_ref(), requests.iter(), unknown))
+                });
+            }
+            projects.extend(
+                unread
+                    .keys()
+                    .filter(|path| !config.config_files.contains_key(*path))
+                    .map(|path| static_shims::unread_project(path, &global_aliases)),
+            );
+        }
         Ok(Self {
             files,
             excluded,
             lazy,
             kept_lazy,
+            projects,
         })
     }
 }
@@ -2830,8 +2937,17 @@ async fn get_desired_shims(
     toolset: &Toolset,
     scope: ShimScope,
     strict_lazy_bins: bool,
-) -> Result<HashSet<String>> {
+) -> Result<DesiredShims> {
     let mut shims = HashSet::new();
+    let mut providers = Providers::new();
+    let mut provides = |tv: &ToolVersion, bins: &[String]| {
+        for bin in bins {
+            providers
+                .entry(shim_name_key(bin))
+                .or_default()
+                .insert(tv.ba().installs_path().to_path_buf());
+        }
+    };
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     // `enable_tools`, `disable_tools`, `enable_backends` and `disable_backends` narrow what
     // this process uses, but the shims directory serves every process. A tool they exclude
@@ -2856,6 +2972,7 @@ async fn get_desired_shims(
                 warn!("Error listing bin paths for {}: {:#}", tv, e);
                 Vec::new()
             });
+        provides(&tv, &bins);
         shims.extend(
             configured
                 .excluded
@@ -2953,6 +3070,7 @@ async fn get_desired_shims(
                 warn!("Error listing bin paths for {}: {:#}", tv, e);
                 Vec::new()
             });
+        provides(&tv, &bins);
         shims.extend(
             configured
                 .excluded
@@ -3014,7 +3132,10 @@ async fn get_desired_shims(
     if !excluded.is_empty() {
         shims.retain(|name| !shim_name_excluded(excluded, name));
     }
-    Ok(shims)
+    Ok(DesiredShims {
+        names: shims,
+        providers,
+    })
 }
 
 /// Normalize a shim name so every variant [`platform_shim_names`] can generate for a
