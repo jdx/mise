@@ -276,7 +276,7 @@ go_mod example.com/flawed v1.0.0 example.com/major v1.0.0 >go.mod
 mise trust -q
 mise x -- go mod tidy
 assert "mise upgrade --pr --pr-security --dry-run --json | jq -r '.[] | .branch + (.packages[] | \" \(.name) \(.to) \(.breaking)\")'" "mise/upgrade-go--security example.com/flawed null false
-mise/upgrade-go--security--go/example.com/major example.com/major v2.0.1+incompatible true"
+mise/upgrade-go--security--go/example.com-major-05686137 example.com/major v2.0.1+incompatible true"
 cd ..
 
 # Update groups wait as well, also mise's own.
