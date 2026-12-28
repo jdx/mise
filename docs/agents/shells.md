@@ -191,6 +191,15 @@ with the same safeguards the skill uses.
 __MISE_REQUIRE_EXPLICIT_TRUST=agent MISE_AUTO_INSTALL=0 mise exec -- sh -c 'echo "$NODE_ENV"'
 ```
 
+Codex [command rules](https://learn.chatgpt.com/docs/agent-configuration/rules)
+match the command as Codex writes it, and do not look inside `mise exec` or
+`mise run`. A rule that forbids `git push`, or asks before it, does not apply to
+`mise exec -- git push`. Adding a rule for `mise exec -- git push` does not close
+the gap, because variables set in front of the command, like the two above, also
+stop a rule from matching. The sandbox still applies. If you rely on a rule for a
+command, tell Codex in `AGENTS.md` to run that command directly, without mise or
+variables in front of it.
+
 ## GitHub Copilot CLI {#copilot-cli}
 
 ```sh
