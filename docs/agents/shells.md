@@ -37,8 +37,8 @@ in full when one of these changes:
 
 - the directory or a variable of the agent
 - the project's trust
-- something an activated shell's prompt would notice, such as an edited config or
-  a new tool
+- something an activated shell's prompt would notice, such as an edited config, a
+  new tool or a file that a template read with `read_file()`
 - whether a virtualenv that mise activates exists, for example after `uv sync`
 
 It also does once [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl)
@@ -156,10 +156,10 @@ parent project's.
   of the command before it, so without this every command loads the config and
   resolves the tools again. With it, `hook-env` prints the kept result until the
   directory, an environment variable or something an activated shell's prompt
-  would notice changes, such as an edited config or a new tool, or until a
-  virtualenv that mise activates is created or removed. It is also
-  dropped once [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has
-  passed. Like that prompt, mise misses a file replaced by one with an older
+  would notice changes, such as an edited config, a new tool or a file that a
+  template read with `read_file()`, or until a virtualenv that mise activates is
+  created or removed. It is also dropped once
+  [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl) has passed. Like that prompt, mise misses a file replaced by one with an older
   modification time, and changes to the files that a `_.source` script or an
   `exec()` command reads. If those change often, set `env_cache_ttl` to a shorter
   time in that project, or to `"0s"` to load it for every command. Changes to
@@ -168,9 +168,9 @@ parent project's.
 The directory holds your `[env]` values in files only you can read. mise does
 not keep an environment that has decrypted values, values marked
 `redact = true`, or a plugin that asks to run each time, so those projects load
-in full for every command. So does one with a config you have not trusted, and
-every project in a shell that direnv has set up. A
-secret written in plain text or printed by `exec()` is kept unless you mark it
+in full for every command. So does one with a config you have not trusted, one
+with a tool that fails to say what it sets, and every project in a shell that
+direnv has set up. A secret written in plain text or printed by `exec()` is kept unless you mark it
 with [`redact = true`](/environments/secrets/#redaction). If you mark one later,
 delete the directory, which for the plugin is the path in `$CLAUDE_ENV_FILE` with
 `.mise` added: mise removes the old result only where the next command runs. An

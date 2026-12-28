@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 use eyre::Result;
@@ -20,6 +21,14 @@ use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash,
 use crate::toolset::tool_request::ToolRequest;
 use crate::toolset::{Toolset, certificates};
 use crate::{dirs, env, file, github, parallel, uv};
+
+/// Whether a tool could not say what it adds to the environment. The command goes on without it,
+/// but the next one has to ask that tool again, so nothing is kept of this process's result.
+static TOOL_ENV_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn tool_env_failed() {
+    TOOL_ENV_FAILED.store(true, Ordering::Relaxed);
+}
 
 /// PATH without the mise-managed install dirs that would sit ahead of the ones mise adds.
 /// mise re-adds the current toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin`
@@ -612,9 +621,12 @@ impl Toolset {
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
 
+        let tool_failed = TOOL_ENV_FAILED.load(Ordering::Relaxed);
         // Save to cache if enabled and no uncacheable directives
         if self.env_cache_enabled_for(config) {
-            if env_results.has_uncacheable {
+            if tool_failed {
+                debug!("env_cache: not caching the environment: it lacks a tool that failed");
+            } else if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
                      (see env_cache_redacted) or a directive that is not cacheable"
@@ -645,7 +657,7 @@ impl Toolset {
                 .chain(env_results.env_files)
                 .chain(env_results.env_scripts)
                 .collect(),
-            cacheable: !env_results.has_uncacheable,
+            cacheable: !env_results.has_uncacheable && !tool_failed,
         };
         Ok((split, assigned))
     }
@@ -866,12 +878,16 @@ impl Toolset {
                     .collect::<Vec<_>>()),
                 Err(e) => {
                     warn!("Error running exec-env: {:#}", e);
+                    tool_env_failed();
                     Ok(Vec::new())
                 }
             }
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            tool_env_failed();
+            Vec::new()
+        });
 
         envs.into_iter()
             .flatten()

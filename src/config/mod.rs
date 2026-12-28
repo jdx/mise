@@ -24,7 +24,7 @@ use crate::file::display_path;
 use crate::remote_source::RemoteSource;
 use crate::shorthands::{Shorthands, get_shorthands};
 use crate::task::Task;
-use crate::tera::{BASE_CONTEXT, take_tera_accessed_files};
+use crate::tera::{BASE_CONTEXT, tera_accessed_files};
 use crate::toolset::{
     ResolveOptions, ResolvedToolOptions, ToolOptions, ToolRequest, ToolRequestSet,
     ToolRequestSetBuilder, ToolSource, ToolVersionOptions, Toolset, install_state,
@@ -620,10 +620,9 @@ impl Config {
 
         config.vars = vars;
         config.aliases = load_aliases(&config.config_files)?;
-        // Clear any previously tracked files before loading shell aliases
-        let _ = take_tera_accessed_files();
         config.shell_aliases = load_shell_aliases(&config.config_files)?;
-        config.tera_files = take_tera_accessed_files();
+        // With those that `[vars]` read. `EnvResults::watch_files` has those of `[env]`.
+        config.tera_files = tera_accessed_files();
         config.project_root = get_project_root(&config.config_files);
         config.repo_urls = load_plugins(&config.config_files)?;
         measure!("config::load validate", {

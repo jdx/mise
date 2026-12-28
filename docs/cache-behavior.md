@@ -98,7 +98,8 @@ The cache key covers config paths and modification times, resolved tool
 versions, relevant settings, the working directory, the base `PATH`, and the
 mise version, so each directory has its own entry. Entries
 expire after [`env_cache_ttl`](/configuration/settings.html#env_cache_ttl), and
-files that env plugins declare as watched invalidate them. Edits to dotenv files
+files that env plugins declare as watched, or that a template read with
+`read_file()`, invalidate them. Edits to dotenv files
 or `_.source` scripts can still leave a nested command with a cached
 environment; clear or disable the cache when such an edit does not show up.
 Changes in an external service, such as a rotated secret, are not file changes,

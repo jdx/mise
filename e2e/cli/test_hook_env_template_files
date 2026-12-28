@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+
+# A prompt loads [env] again when a file that one of its templates, or one of [vars], read has
+# changed. test_shell_alias_template_watch covers [shell_alias].
+echo env-1 >env.txt
+echo var-1 >var.txt
+cat >mise.toml <<'EOF'
+[vars]
+read = "{{ read_file(path='var.txt') | trim }}"
+[env]
+READ_ENV = "{{ read_file(path='env.txt') | trim }}"
+READ_VAR = "{{ vars.read }}"
+EOF
+prompt() {
+  eval "$(mise hook-env -s bash)"
+  assert "echo $READ_ENV $READ_VAR" "$1"
+}
+prompt "env-1 var-1"
+sleep 1
+echo env-2 >env.txt
+prompt "env-2 var-1"
+sleep 1
+echo var-2 >var.txt
+prompt "env-2 var-2"
+# With nothing changed since, the prompt does no work again.
+prompt "env-2 var-2"
+assert "mise hook-env -s bash" ""

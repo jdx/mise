@@ -51,21 +51,36 @@ const DIRENV_DIFF_ENV: &str = "DIRENV_DIFF";
 
 /// Why [`discard`] is called for an environment that is not [`SplitEnv::cacheable`].
 pub const NOT_CACHEABLE: &str =
-    "it has decrypted or redacted values or a directive that is not cacheable";
+    "a tool failed, or it has decrypted or redacted values or a directive that is not cacheable";
 
 /// Variables that differ between two shells, which would leave nothing to reuse. A config that
 /// reads one gets the value of the run that was kept.
 const IGNORED_ENV: [&str; 5] = ["_", "SHLVL", "OLDPWD", "TRACEPARENT", "TRACESTATE"];
 
-/// [`env_fingerprint`] of what this process was started with, before mise changed any of it.
-static INHERITED: OnceLock<String> = OnceLock::new();
+/// What this process started from, before it read a config.
+static START: OnceLock<Start> = OnceLock::new();
+
+struct Start {
+    at: SystemTime,
+    /// [`env_fingerprint`] before mise changed any of it.
+    env: String,
+}
+
+impl Start {
+    fn now() -> Self {
+        Self {
+            at: SystemTime::now(),
+            env: env_fingerprint(env::vars_safe()),
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Entry {
     v: u32,
     /// The mise version that wrote the entry.
     mise: String,
-    /// [`INHERITED`] of the run that wrote it.
+    /// [`Start::env`] of the run that wrote it.
     env: String,
     /// When to stop using it, in milliseconds since the epoch.
     expires: u128,
@@ -323,10 +338,10 @@ fn kept(dir: &Path, format: &str) -> Option<EnvDiffPatches> {
     if std::env::var_os("MISE_CD").is_some_and(|cd| !cd.is_empty()) {
         return None;
     }
-    let inherited = INHERITED.get_or_init(|| env_fingerprint(env::vars_safe()));
+    let start = START.get_or_init(Start::now);
     let raw = std::fs::read_to_string(entry_path(dir, format)?).ok()?;
     let entry: Entry = super::deserialize(raw).ok()?;
-    if !entry.is_current(inherited) {
+    if !entry.is_current(&start.env) {
         return None;
     }
     restore(entry.patches, &env::PRISTINE_ENV)
@@ -410,13 +425,16 @@ pub fn save(
         return discard(dir, format, "it has values from before mise");
     };
     // Not set when the command line has options a replay does not know.
-    let (Some(env), Some(path)) = (INHERITED.get(), entry_path(dir, format)) else {
+    let (Some(start), Some(path)) = (START.get(), entry_path(dir, format)) else {
         return;
     };
+    if super::session_files_changed_during_run(&session, start.at) {
+        return discard(dir, format, "a file it depends on was just written");
+    }
     let entry = Entry {
         v: ENTRY_VERSION,
         mise: env!("CARGO_PKG_VERSION").to_string(),
-        env: env.clone(),
+        env: start.env.clone(),
         expires: mtime_to_millis(SystemTime::now())
             .saturating_add(Settings::get().env_cache_ttl().as_millis()),
         session,

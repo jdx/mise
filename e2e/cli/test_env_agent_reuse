@@ -40,6 +40,8 @@ refused ""
 refused "CI=true MISE_YES=1"
 assert "test -e '$kept' || echo none" "none"
 assert_succeed "mise trust -q project/mise.toml"
+# The first mise on a machine fills in its data directory, which counts as a change.
+(cd project && mise env >/dev/null)
 settle
 expect "the first lookup" full one
 full="$(cd project && mise env --json)"
@@ -117,6 +119,50 @@ venv none
 rm project/mise.local.toml
 settle
 
+# So is a file that a template reads, also with the encrypted cache of `mise activate`.
+value() {
+  assert "cd project && ${3:-} mise env --json --require-trust | jq -r .$1" "$2"
+}
+echo env-1 >env-value
+echo var-1 >var-value
+echo tool-1 >tool-value
+cat >>project/mise.toml <<EOT
+[vars]
+read = "{{ read_file(path='$PWD/var-value') | trim }}"
+EOT
+cat >project/mise.local.toml <<EOT
+[env]
+READ_ENV = "{{ read_file(path='$PWD/env-value') | trim }}"
+READ_VAR = "{{ vars.read }}"
+READ_TOOL = { value = "{{ read_file(path='$PWD/tool-value') | trim }}", tools = true }
+EOT
+assert_succeed "mise trust -q project/mise.local.toml"
+settle
+expect "values from files" full two
+expect "those files unchanged" reused two
+for with in "" "MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="; do
+  value READ_ENV env-1 "$with"
+  # The encrypted cache compares whole seconds.
+  sleep 1.1
+  echo env-2 >env-value
+  value READ_ENV env-2 "$with"
+  value READ_VAR var-1 "$with"
+  value READ_TOOL tool-1 "$with"
+  sleep 1.1
+  echo var-2 >var-value
+  value READ_VAR var-2 "$with"
+  sleep 1.1
+  echo tool-2 >tool-value
+  value READ_TOOL tool-2 "$with"
+  sleep 1.1
+  echo env-1 >env-value
+  echo var-1 >var-value
+  echo tool-1 >tool-value
+done
+rm project/mise.local.toml
+write two
+settle
+
 # What an earlier command left is not used past its time.
 expect "a short ttl" full two MISE_ENV_CACHE_TTL=1s
 sleep 1.1
@@ -153,6 +199,48 @@ expect "a value from the caller" full three CALLER=caller-value
 expect "that value" reused three CALLER=caller-value
 assert_contains "python3 -c '$decode' '$kept'" "three"
 assert_not_contains "python3 -c '$decode' '$kept'" "caller-value"
+
+# A config edited while mise loads the old one is loaded by the next command.
+cat >probe.sh <<EOT
+echo run >>$log
+if [ "\$(cat $PWD/edit)" = now ]; then
+  echo done >$PWD/edit
+  echo 'LATE = "1"' >>$PWD/project/mise.toml
+fi
+echo five
+EOT
+echo now >edit
+cat >project/mise.toml <<EOT
+[env]
+PROBE = "{{ exec(command='sh $PWD/probe.sh') }}"
+EOT
+settle
+expect "an edit during the lookup" full five
+expect "the lookup after it" full five
+value LATE 1
+expect "nothing edited since" reused five
+
+# A tool that could not say what it sets is asked again.
+plugin="$MISE_DATA_DIR/plugins/flaky/bin"
+mkdir -p "$plugin" flaky/bin
+printf '#!/bin/sh\necho 1.0.0\n' >"$plugin/list-all"
+printf '#!/bin/sh\n' >"$plugin/install"
+printf '#!/bin/sh\n[ "$(cat %s)" = up ] || exit 1\nexport FLAKY=up\n' "$PWD/state" >"$plugin/exec-env"
+chmod +x "$plugin"/*
+echo down >state
+assert_succeed "mise link flaky@1.0.0 '$PWD/flaky'"
+write six
+echo 'tools.flaky = "1.0.0"' >project/mise.local.toml
+settle
+expect "a tool that fails" full six
+expect "that tool again" full six
+echo up >state
+expect "that tool working" full six
+value FLAKY up
+expect "nothing failed" reused six
+rm project/mise.local.toml
+write three
+settle
 
 # `mise cache clear` deletes what is kept.
 assert_succeed "mise cache clear"

@@ -400,6 +400,20 @@ fn session_files_changed(
         .any(|modified| mtime_to_millis(modified) > session.latest_update)
 }
 
+/// Whether something [`session_files_changed`] looks at was written since `start`, when the run
+/// that built `session` began. That run may have read it before. A file dated in the future was
+/// not necessarily written now.
+fn session_files_changed_during_run(session: &HookEnvSession, start: SystemTime) -> bool {
+    let modified = |path: &Path| path.metadata().and_then(|file| file.modified()).ok();
+    let run = start..=SystemTime::now();
+    session_files(session)
+        .filter(|path| !session.moved_to_share(path))
+        .filter_map(|path| modified(path))
+        .chain(modified(&dirs::DATA))
+        .chain(config_search_dir_mtimes())
+        .any(|modified| run.contains(&modified))
+}
+
 /// Whether the session the shell exported still describes this process: the
 /// same directory, the same `MISE_*` variables, and nothing it was built from
 /// changed on disk. The environment `hook-env` gave the shell is then the one
