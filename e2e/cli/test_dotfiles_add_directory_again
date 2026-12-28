@@ -363,6 +363,21 @@ for args in "" "--no-apply"; do
   assert "cat $HOME/two/x.conf" "second"
   assert "cat $HOME/shared/x.conf" "old"
 done
+# replacing a file by an identical one loses nothing, unless its mode differs
+echo linked >"$HOME/shared/y.conf"
+ln -s "$HOME/shared/y.conf" "$HOME/one/y.conf"
+ln -s "$HOME/shared/y.conf" "$HOME/two/y.conf"
+echo first >"$HOME/two/x.conf"
+chmod 755 "$HOME/one/x.conf"
+chmod 644 "$HOME/two/x.conf"
+assert_fail_contains "mise dot add --yes ~/one ~/two" "share the source"
+assert_succeed "test -x $HOME/one/x.conf"
+chmod 755 "$HOME/two/x.conf"
+assert_succeed "mise dot add --yes --no-apply ~/one ~/two"
+assert_succeed "test -x $HOME/shared/x.conf"
+assert "cat $HOME/shared/x.conf" "first"
+rm "$HOME/one/y.conf" "$HOME/two/y.conf"
+echo second >"$HOME/two/x.conf"
 mv mise.toml.bak mise.toml
 # the first directory can also be the one that creates the source
 rm -rf "$HOME/shared"

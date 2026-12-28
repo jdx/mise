@@ -459,7 +459,7 @@ impl Captured {
         };
         for (from, stored) in replaced {
             if let Some(first) = self.other(from, &stored)
-                && (moves || !from.is_some_and(|from| same_contents(from, &stored)))
+                && (moves || !from.is_some_and(|from| identical_files(from, &stored)))
             {
                 bail!(
                     "{} and {} share the source {}; add them one at a time",
@@ -522,13 +522,15 @@ impl Captured {
     }
 }
 
-/// Whether two regular files hold the same.
-fn same_contents(a: &Path, b: &Path) -> bool {
+/// Whether two regular files have the same contents and permissions.
+fn identical_files(a: &Path, b: &Path) -> bool {
     let read = |path: &Path| {
-        let is_file = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
-        is_file.then(|| std::fs::read(path).ok()).flatten()
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_file()
+            .then(|| Some((meta.permissions(), std::fs::read(path).ok()?)))
+            .flatten()
     };
-    read(a).is_some_and(|contents| read(b) == Some(contents))
+    read(a).is_some_and(|file| read(b) == Some(file))
 }
 
 /// The paths a capture of a whole `source` is known by: its own, and where it
