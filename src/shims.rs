@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -2423,6 +2424,8 @@ fn installed_as(request: &ToolRequest) -> BackendArg {
 struct ConfiguredTools {
     files: Vec<(PathBuf, Arc<dyn ConfigFile>, ToolRequestSet)>,
     excluded: ExcludedToolBins,
+    /// The lazy tools of all these configs, each as its own project resolves it.
+    lazy: Vec<ToolRequest>,
     /// Shims already in the directory that a lazy tool may need whose declaration this
     /// process cannot resolve. They are kept, never created.
     kept_lazy: HashSet<String>,
@@ -2461,7 +2464,9 @@ impl ConfiguredTools {
                 .filter(|(path, _)| !config.config_files.contains_key(*path)),
         );
         let mut files = vec![];
+        let mut lazy = vec![];
         let mut unresolved = vec![];
+        let global_aliases = global_aliases(config);
         let mut excluded = ExcludedToolBins::default();
         let has_say = |path: &Path| scope != ShimScope::System || is_system_config(path);
         for (path, cf) in config_files {
@@ -2483,7 +2488,18 @@ impl ConfiguredTools {
                     }
                 }
             };
+            // This project's aliases say nothing about the tools of another one.
+            let other = (!config.config_files.contains_key(path))
+                .then(|| other_project_tools(path, cf.aliases_without_versions(), &global_aliases));
             for request in set.tools.values().flatten() {
+                let request = match &other {
+                    Some(project) => Cow::Owned(request.clone().in_project(project)),
+                    None => Cow::Borrowed(request),
+                };
+                let request = request.as_ref();
+                if request.options().lazy == Some(true) && request.is_os_supported() {
+                    lazy.push(request.clone());
+                }
                 // Safe mode leaves out a project's `path:` tools, and their options with them.
                 if has_say(path) && request.is_os_supported() && !request.ignored_in_safe_mode() {
                     excluded.add_entry(
@@ -2526,31 +2542,46 @@ impl ConfiguredTools {
             // Safe mode gives the lazy tools of project config no shims.
             in_scope && (!Settings::safe_mode() || crate::config::is_global_config(path))
         });
-        let kept_lazy = existing_lazy_shims(config, &unresolved, shims_dir, mise_bin)?;
+        let kept_lazy = existing_lazy_shims(&unresolved, &global_aliases, shims_dir, mise_bin)?;
         Ok(Self {
             files,
             excluded,
+            lazy,
             kept_lazy,
         })
     }
 }
 
-/// How the project of the config at `path` resolves its tool names, given the config's own
-/// `aliases`. Global config applies to it as well.
-fn other_project_tools(config: &Config, path: &Path, mut aliases: AliasMap) -> Arc<ProjectTools> {
+/// Add what `lower`, of a config with less precedence, says about each tool.
+fn fill_aliases(aliases: &mut AliasMap, lower: AliasMap) {
+    for (short, alias) in lower {
+        aliases
+            .entry(short)
+            .or_default()
+            .fill_backend(alias.backend, alias.metadata);
+    }
+}
+
+/// The aliases of global config, which apply to every project.
+fn global_aliases(config: &Config) -> AliasMap {
+    let mut aliases = AliasMap::new();
     // The closest config comes first.
-    for (_, cf) in config
-        .config_files
-        .iter()
-        .filter(|(path, _)| crate::config::is_global_config(path))
-    {
-        for (short, alias) in cf.aliases().unwrap_or_default() {
-            aliases
-                .entry(short)
-                .or_default()
-                .fill_backend(alias.backend, alias.metadata);
+    for (path, cf) in &config.config_files {
+        if crate::config::is_global_config(path) {
+            fill_aliases(&mut aliases, cf.aliases_without_versions());
         }
     }
+    aliases
+}
+
+/// How the project of the config at `path` resolves its tool names, given the config's own
+/// `aliases` and those of global config.
+fn other_project_tools(
+    path: &Path,
+    mut aliases: AliasMap,
+    global_aliases: &AliasMap,
+) -> Arc<ProjectTools> {
+    fill_aliases(&mut aliases, global_aliases.clone());
     Arc::new(ProjectTools::new(
         path.to_path_buf(),
         aliases.into_iter().collect(),
@@ -2561,8 +2592,8 @@ fn other_project_tools(config: &Config, path: &Path, mut aliases: AliasMap) -> A
 
 /// The shims `shims_dir` already has that a lazy tool of one of `configs` may need.
 fn existing_lazy_shims(
-    config: &Config,
     configs: &[&PathBuf],
+    global_aliases: &AliasMap,
     shims_dir: &Path,
     mise_bin: &Path,
 ) -> Result<HashSet<String>> {
@@ -2572,7 +2603,7 @@ fn existing_lazy_shims(
     }
     let mut wanted = Some(HashSet::new());
     for path in configs {
-        match (written_lazy_bins(config, path), &mut wanted) {
+        match (written_lazy_bins(path, global_aliases), &mut wanted) {
             (Some(bins), Some(wanted)) => {
                 wanted.extend(
                     bins.iter()
@@ -2608,7 +2639,7 @@ fn existing_lazy_shims(
 
 /// The commands of the lazy tools written in a config that this process does not trust or
 /// cannot resolve, or `None` when the text does not tell. Nothing in it is rendered or run.
-fn written_lazy_bins(config: &Config, path: &Path) -> Option<BTreeSet<String>> {
+fn written_lazy_bins(path: &Path, global_aliases: &AliasMap) -> Option<BTreeSet<String>> {
     // This format cannot declare a lazy tool. Any other name can be a mise.toml: another
     // process may have chosen it with `MISE_OVERRIDE_CONFIG_FILENAMES`.
     if path.file_name().is_some_and(|name| {
@@ -2638,7 +2669,7 @@ fn written_lazy_bins(config: &Config, path: &Path) -> Option<BTreeSet<String>> {
     {
         return None;
     }
-    other_project_tools(config, path, aliases).scope(|| lazy_bins_in_toml(&written))
+    other_project_tools(path, aliases, global_aliases).scope(|| lazy_bins_in_toml(&written))
 }
 
 /// Whether `tool` sets a lazy option in brackets, as in `dummy[lazy=true]`.
@@ -2846,30 +2877,16 @@ async fn get_desired_shims(
     // The directory serves every project, so a lazy tool that only another tracked config
     // declares, or that this project's config overrides, keeps its bootstrap shims too. A
     // mistake in such a declaration is not this toolset's to report.
-    for (path, cf, set) in &configured.files {
-        // This project's aliases say nothing about the tools of another one.
-        let other = (!config.config_files.contains_key(path)).then(|| {
-            let aliases = cf.aliases().unwrap_or_default();
-            other_project_tools(config, path, aliases)
-        });
-        for request in set.tools.values().flatten() {
-            if !shim_scope_contains_request(scope, request) {
-                continue;
+    for request in &configured.lazy {
+        if !shim_scope_contains_request(scope, request) {
+            continue;
+        }
+        match request.lazy_bins() {
+            Ok(Some(bins)) => {
+                shims.extend(configured.excluded.lazy_shims(request, &bins, mise_bin));
             }
-            let own = match &other {
-                Some(project) => request.clone().in_project(project),
-                None => request.clone(),
-            };
-            if !own.is_os_supported() {
-                continue;
-            }
-            match own.lazy_bins() {
-                Ok(Some(bins)) => {
-                    shims.extend(configured.excluded.lazy_shims(request, &bins, mise_bin));
-                }
-                Ok(None) => {}
-                Err(err) => debug!("skipping lazy shim declaration: {err:#}"),
-            }
+            Ok(None) => {}
+            Err(err) => debug!("skipping lazy shim declaration: {err:#}"),
         }
     }
     shims.extend(configured.kept_lazy.iter().cloned());
@@ -3835,14 +3852,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn written_lazy_bins_go_by_content_except_for_tool_versions() {
-        let config = Config::get().await.unwrap();
+    #[test]
+    fn written_lazy_bins_go_by_content_except_for_tool_versions() {
+        let global = AliasMap::new();
         let dir = tempfile::tempdir().unwrap();
         let bins = |name: &str, text: &str| {
             let path = dir.path().join(name);
             fs::write(&path, text).unwrap();
-            written_lazy_bins(&config, &path)
+            written_lazy_bins(&path, &global)
         };
         assert_eq!(bins("project.conf", "include = ['x']\n"), None);
         assert_eq!(bins("mise.toml", "[tools\n"), None);
@@ -3858,7 +3875,7 @@ mod tests {
         let lazy_alias = "[tools]\na = '1'\n[tool_alias]\na = 'asdf:a[lazy=true]'\n";
         assert_eq!(bins("mise.toml", lazy_alias), None);
         // Not a regular file.
-        assert_eq!(written_lazy_bins(&config, dir.path()), None);
+        assert_eq!(written_lazy_bins(dir.path(), &global), None);
     }
 
     #[cfg(windows)]

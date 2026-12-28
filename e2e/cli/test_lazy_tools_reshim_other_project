@@ -56,7 +56,10 @@ assert_fail "test -e '$MISE_DATA_DIR/shims/other-os'"
 # An alias in proj-a can make its tool lazy, and its aliases are not those of proj-b.
 cat >proj-a/mise.toml <<'EOF2'
 [tool_alias]
-aliased = 'asdf:dummy[lazy=true,lazy_bins=["aliased-bin"]]'
+aliased = 'asdf:dummy[lazy=true,lazy_bins=["aliased-bin","aliased-excluded"],exclude_bins=["aliased-excluded"]]'
+
+[tool_alias.tiny.versions]
+broken = "{{ env.PROJECT_A_TINY }}"
 
 [tools]
 aliased = "1.0.0"
@@ -70,6 +73,7 @@ EOF2
 (cd proj-b && mise reshim --force)
 assert_succeed "test -e '$shim'"
 assert_succeed "test -e '$MISE_DATA_DIR/shims/aliased-bin'"
+assert_fail "test -e '$MISE_DATA_DIR/shims/aliased-excluded'"
 
 # A config this process does not trust keeps the shims its lazy tools have, and
 # gets no new ones. Shims nothing asks for are still removed.
