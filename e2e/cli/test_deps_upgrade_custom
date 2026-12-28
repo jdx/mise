@@ -236,3 +236,17 @@ files = ["mix.exs"]
 plugin = "../mix-test"
 TOML
 assert_fail_contains "mise deps upgrade hex" "installed plugin name"
+
+# One with the name of mise's own does not stop the project's others.
+# schema: invalid
+cat >mise.toml <<'TOML'
+[deps.docker.upgrade]
+files = ["missing"]
+run = "touch ran"
+[deps.hex.upgrade]
+files = ["mix.exs"]
+run = "echo next >mix.exs"
+TOML
+assert_contains "mise deps upgrade 2>&1" "[deps.docker.upgrade] is not used"
+assert "cat mix.exs" "next"
+assert_fail "test -e ran"

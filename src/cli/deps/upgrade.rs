@@ -253,6 +253,9 @@ impl DepsUpgrade {
             if !self.age_exclude.is_empty() && !planner.takes().release_age {
                 bail!("--age-exclude does not apply to {}", planner.name());
             }
+            // The warning reads the project's config, which can need the network.
+            planner::ensure_allowed()?;
+            custom::warn_unused(planner.name()).await;
             let planned = planner::run(planner, &self).await?;
             return Ok(planned.map(|planned| Upgrades {
                 planned: vec![planned],

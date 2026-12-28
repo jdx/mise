@@ -42,6 +42,13 @@ pub(super) trait Planner: Sync {
     /// downloaded, and no tool is run.
     fn used(&self, root: &Path) -> Result<bool>;
 
+    /// The files at `root` that hold the versions it moves, if it has files of
+    /// its own for that. When the project's own provider updates one of them,
+    /// mise's groups leave this one out.
+    fn locks(&self, _root: &Path) -> Result<Vec<PathBuf>> {
+        Ok(vec![])
+    }
+
     /// What to change at `root`, which is canonical. It writes nothing there.
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan>;
 
@@ -140,10 +147,19 @@ pub(super) fn excluding_paths() -> String {
     names_of(|takes| takes.exclude_path, " or ")
 }
 
-/// The planners with something to update at `root`, for mise's own groups.
-pub(super) fn found(root: &Path) -> Result<Vec<(&'static str, Takes)>> {
+/// The planners with something to update at `root`, for mise's own groups. Not
+/// the ones with a lock file that is `owned` by a provider of the project's.
+pub(super) fn found(
+    root: &Path,
+    owned: impl Fn(&Path) -> bool,
+) -> Result<Vec<(&'static str, Takes)>> {
     let root = dunce::canonicalize(root)?;
     let used = |planner: &&&dyn Planner| {
+        if let Ok(locks) = planner.locks(&root)
+            && locks.iter().any(|lock| owned(&root.join(lock)))
+        {
+            return false;
+        }
         // Files that cannot be read still get their group, which reports that
         // and leaves the others to run.
         planner.used(&root).unwrap_or_else(|err| {
@@ -178,17 +194,21 @@ fn check_options(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<()> {
     Ok(())
 }
 
-async fn plan(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<Plan> {
+/// Refuses to plan at all where the settings do.
+pub(super) fn ensure_allowed() -> Result<()> {
     Settings::get().ensure_experimental("project dependency upgrades")?;
-    Settings::ensure_not_safe("project dependency upgrades")?;
+    Settings::ensure_not_safe("project dependency upgrades")
+}
+
+async fn plan(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<Plan> {
+    ensure_allowed()?;
     check_options(planner, opts)?;
     planner.plan(&dunce::canonicalize(".")?, opts).await
 }
 
 /// The names of the packages the update could move.
 pub(super) async fn names(planner: &dyn Planner, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
-    Settings::get().ensure_experimental("project dependency upgrades")?;
-    Settings::ensure_not_safe("project dependency upgrades")?;
+    ensure_allowed()?;
     planner.names(&dunce::canonicalize(".")?, opts).await
 }
 
