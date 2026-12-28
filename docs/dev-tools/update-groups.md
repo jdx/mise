@@ -256,10 +256,12 @@ or [npm](https://docs.npmjs.com/cli/configuring-npm/package-json#dependencies)
 writes one. The group takes the newest release that is within the range and that
 the rest of the update allows: without `bump`, the manifest's requirement still
 applies, so `^5` stays on 5 with a range of `<7`. With `bump`,
-`breaking = "separate"` still gives a breaking release a pull request of its own. A prerelease counts as the release it leads to, so `<7` does
-not take `7.0.0-beta.1`. Only `cargo` and `npm` have ranges mise can read, so
-every provider the group takes must be one of the two. The ranges apply to that
-group only.
+`breaking = "separate"` still gives a breaking release a pull request of its own. A
+prerelease counts as the release it leads to, so `<7` does not take
+`7.0.0-beta.1`, unless the range names a prerelease of that release itself, such
+as `<7.0.0-beta.2`. Only `cargo` and `npm` have ranges mise can read, so every
+provider the group takes must be one of the two. The ranges apply to that group
+only.
 
 Both also hold for packages the project does not name itself. A package manager
 sometimes has to move one of those, because the new release of another package

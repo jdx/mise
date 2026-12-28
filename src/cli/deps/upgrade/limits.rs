@@ -24,25 +24,43 @@ pub(in crate::cli) struct Limits {
     allowed: Vec<(GlobMatcher, Range)>,
 }
 
-/// A version range as its ecosystem reads one.
+/// A version range, as written and as its ecosystem reads it.
 #[derive(Debug, Clone)]
-enum Range {
+struct Range {
+    text: String,
+    parsed: Parsed,
+}
+
+#[derive(Debug, Clone)]
+enum Parsed {
     Cargo(VersionReq),
     Npm(nodejs_semver::Range),
 }
 
 impl Range {
     /// Whether the range takes `version`. A prerelease counts as the release
-    /// it leads to: `<7` takes no `7.0.0-beta`.
+    /// it leads to: `<7` takes no `7.0.0-beta`. A range that names a prerelease
+    /// of that release, such as `<7.0.0-beta.2`, says itself which it takes.
     fn takes(&self, version: &str) -> bool {
-        let Ok(version) = Version::parse(version) else {
+        let Ok(mut version) = Version::parse(version) else {
             return false;
         };
-        let release = Version::new(version.major, version.minor, version.patch);
-        match self {
-            Self::Cargo(range) => range.matches(&release),
-            Self::Npm(range) => npm_satisfies(range, &release),
+        if !self.names_prerelease_of(&version) {
+            version = Version::new(version.major, version.minor, version.patch);
         }
+        match &self.parsed {
+            Parsed::Cargo(range) => range.matches(&version),
+            Parsed::Npm(range) => npm_satisfies(range, &version),
+        }
+    }
+
+    /// Read from the text: npm's parser adds prereleases of its own to the
+    /// ranges it prints.
+    fn names_prerelease_of(&self, version: &Version) -> bool {
+        let prerelease = format!("{}.{}.{}-", version.major, version.minor, version.patch);
+        self.text
+            .match_indices(&prerelease)
+            .any(|(at, _)| !self.text[..at].ends_with(|c: char| c.is_ascii_digit() || c == '.'))
     }
 }
 
@@ -72,10 +90,10 @@ impl Limits {
         for (pattern, range) in allowed {
             let parsed = match provider {
                 "cargo" => VersionReq::parse(range)
-                    .map(Range::Cargo)
+                    .map(Parsed::Cargo)
                     .map_err(|err| eyre!("{err}")),
                 "npm" => nodejs_semver::Range::parse(range)
-                    .map(Range::Npm)
+                    .map(Parsed::Npm)
                     .map_err(|err| eyre!("{err}")),
                 _ => bail!(
                     "only the cargo and npm providers can keep a package within a version range, not {provider}"
@@ -84,9 +102,13 @@ impl Limits {
             let parsed = parsed.wrap_err_with(|| {
                 format!("{range:?}, the allowed versions of {pattern}, is not a {provider} range")
             })?;
+            let range = Range {
+                text: range.clone(),
+                parsed,
+            };
             limits
                 .allowed
-                .push((Glob::new(pattern)?.compile_matcher(), parsed));
+                .push((Glob::new(pattern)?.compile_matcher(), range));
         }
         Ok(limits)
     }
@@ -515,6 +537,33 @@ mod tests {
             let limits = limits(provider, &[], &[("a", "<7")]).unwrap();
             assert!(!limits.allows("a", "7.0.0-beta.1"), "{provider}");
             assert!(limits.allows("a", "6.1.0-beta.1"), "{provider}");
+        }
+        // But not for a range that names a prerelease of it.
+        for (provider, range) in [
+            ("cargo", ">=6.0.0-beta.3, <7"),
+            ("npm", ">=6.0.0-beta.3 <7"),
+        ] {
+            let limits = limits(provider, &[], &[("a", range)]).unwrap();
+            for (version, allowed) in [
+                ("6.0.0-beta.2", false),
+                ("6.0.0-beta.3", true),
+                ("6.0.0", true),
+                ("6.1.0-beta.1", true),
+                ("7.0.0-beta.1", false),
+                ("16.0.0-beta.4", false),
+            ] {
+                assert_eq!(limits.allows("a", version), allowed, "{provider} {version}");
+            }
+            let before = "[[package]]\nname='a'\nversion='5.0.0'\nsource='registry+x'\n";
+            let after = before.replace("5.0.0", "6.0.0-beta.2");
+            let path = Path::new("Cargo.lock");
+            assert!(limits.check(path, before, &after).is_err(), "{provider}");
+        }
+        for provider in ["cargo", "npm"] {
+            let limits = limits(provider, &[], &[("a", "<6.0.0-beta.2")]).unwrap();
+            assert!(limits.allows("a", "6.0.0-beta.1"), "{provider}");
+            assert!(!limits.allows("a", "6.0.0-beta.2"), "{provider}");
+            assert!(!limits.allows("a", "6.0.0"), "{provider}");
         }
     }
 
