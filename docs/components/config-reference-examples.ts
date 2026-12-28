@@ -338,6 +338,26 @@ backend = "aqua:BurntSushi/ripgrep"
 lts = "22"
 stable = "24"
 `,
+  "tool_alias.<tool>.description": toml`
+# \`mise search\` and \`mise tool\` show it.
+[tool_alias.my-cli]
+backend = "github:my-org/my-cli"
+description = "Deploys our services"
+`,
+  "tool_alias.<tool>.url": toml`
+[tool_alias.my-cli]
+backend = "github:my-org/my-cli"
+url = "https://my-org.example.com/my-cli"
+`,
+  "tool_alias.<tool>.os": toml`
+[tool_alias.my-cli]
+backend = "github:my-org/my-cli"
+os = ["linux", "macos/arm64"]
+
+# Without a backend, it replaces the registry's list for the tool.
+[tool_alias.fish]
+os = ["linux", "macos", "android"]
+`,
 
   // ---------------------------------------------------------------- tasks
   tasks: toml`

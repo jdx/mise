@@ -61,7 +61,9 @@ pin = true
 
 Custom `github-actions` and `docker` groups pin actions to commit SHAs with
 version comments and Docker images to digests, just as
-`mise deps upgrade github-actions` and `mise deps upgrade docker` do. The
+`mise deps upgrade github-actions` and `mise deps upgrade docker` do. A `docker`
+group reads [Dockerfiles, Compose files and workflows](/dev-tools/deps.html#docker-images);
+use `exclude_paths` to leave out files it should not change. The
 `actions` group uses [arbitre](/dev-tools/deps.html#github-actions), and
 relocks `.github/workflows/actions.lock` with `gh-actions-lock` when the
 repository tracks one. mise installs the latest release of both when the project
@@ -95,6 +97,7 @@ mise generate github-action --upgrade-pr --token-secret UPGRADE_TOKEN --write
 | `fixup_authors`       | string[] | `[]`                                            | Commit author emails treated as [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request), matched case-insensitively |
 | `automerge`           | bool     | `false`                                         | Turn on [GitHub auto-merge](/dev-tools/update-automation.html#auto-merge) for every group that does not set its own `automerge`         |
 | `automerge_breaking`  | bool     | `false`                                         | With `automerge`, also turn it on for breaking updates split off by `breaking = "separate"`, in every group that does not set its own   |
+| `dashboard`           | bool     | `false`                                         | Keep [one issue](/dev-tools/update-automation.html#dependency-dashboard) with the state of each group                                   |
 | `groups`              | table    | `{}`                                            | Named groups under `[upgrade_prs.groups.<name>]`, matched in the order written                                                          |
 
 ### Group keys

@@ -736,10 +736,7 @@ fn project_tools(
     root: PathBuf,
     config_files: &ConfigMap,
 ) -> Result<Arc<ProjectTools>> {
-    let aliases = load_aliases(config_files)?
-        .into_iter()
-        .filter_map(|(name, alias)| Some((name, alias.backend?)))
-        .collect();
+    let aliases = load_aliases(config_files)?.into_iter().collect();
     let plugins = load_plugins(config_files)?;
     let config = config.with_config_files(config_files.clone());
     Ok(Arc::new(ProjectTools::new(
@@ -833,13 +830,26 @@ fn lockfile_of(config: &Config, source: &ToolSource) -> Option<PathBuf> {
 
 /// Whether two projects ask for the same thing by the same tool name.
 fn same_install(a: &ToolRequest, b: &ToolRequest) -> bool {
-    let other_project = [a, b]
-        .iter()
-        .any(|request| request.ba().project().is_some());
+    same_tool(a, b) && a.ba().os_limit() == b.ba().os_limit()
+}
+
+/// [`same_install`] for what is installed on this platform: how the OS limits of two
+/// projects differ elsewhere does not matter.
+fn same_install_here(a: &ToolRequest, b: &ToolRequest) -> bool {
+    same_tool(a, b) && a.ba().is_os_supported() == b.ba().is_os_supported()
+}
+
+fn same_tool(a: &ToolRequest, b: &ToolRequest) -> bool {
     a.ba() == b.ba()
         && a.version() == b.version()
         && a.options() == b.options()
-        && (!other_project || a.ba().full() == b.ba().full())
+        && (!other_project(a, b) || a.ba().full() == b.ba().full())
+}
+
+fn other_project(a: &ToolRequest, b: &ToolRequest) -> bool {
+    [a, b]
+        .iter()
+        .any(|request| request.ba().project().is_some())
 }
 
 const MONOREPO_LOCKFILE_WARN_AT: &str = "2026.12.0";

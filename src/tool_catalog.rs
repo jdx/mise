@@ -14,7 +14,7 @@ use crate::plugins::vfox_plugin::VfoxPlugin;
 use crate::registry::{REGISTRY, RegistryTool, tool_enabled};
 use crate::toolset::{install_state, tool_enabled_for_backend_in};
 use crate::{dirs, timeout};
-use mise_util::redactions::redact_url_credentials;
+use mise_util::redactions::redact_output_in_arg;
 
 const BACKEND_CATALOG_CONCURRENCY: usize = 8;
 /// Built-in backends whose package registry has a search API.
@@ -41,6 +41,8 @@ pub struct ToolCatalogEntry {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    /// The project page a `[tool_alias]` gives the tool.
+    pub url: Option<String>,
     pub source: ToolCatalogSource,
 }
 
@@ -54,8 +56,9 @@ impl ToolCatalogEntry {
 
     pub fn selector_description(&self) -> &str {
         match &self.source {
-            ToolCatalogSource::Registry(tool) => tool
+            ToolCatalogSource::Registry(tool) => self
                 .description
+                .as_deref()
                 .or_else(|| tool.backends().first().copied())
                 .unwrap_or_default(),
             ToolCatalogSource::Backend => self.description.as_deref().unwrap_or_default(),
@@ -83,6 +86,7 @@ pub async fn search(query: &str) -> Vec<ToolCatalogEntry> {
             id: short.to_string(),
             name: short.to_string(),
             description: tool.description.map(str::to_string),
+            url: None,
             source: ToolCatalogSource::Registry(tool),
         })
         .collect_vec();
@@ -157,6 +161,14 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
         }
     };
     catalog.retain(|tool| config.aliased_backend(&tool.id).is_none());
+    // An alias without a backend can still say more about a registry tool.
+    for tool in &mut catalog {
+        if config.alias_metadata(&tool.id).is_some() {
+            let (description, url) = alias_details(&BackendArg::from(tool.id.as_str()));
+            tool.description = description.or(tool.description.take());
+            tool.url = url;
+        }
+    }
     let settings = Settings::get();
     let enable_tools = settings.enable_tools();
     let disable_tools = settings.disable_tools();
@@ -181,19 +193,34 @@ pub async fn with_aliases(mut catalog: Vec<ToolCatalogEntry>) -> Vec<ToolCatalog
                 &disable_tools,
                 &ba,
             );
+            let (description, url) = alias_details(&ba);
             (usable && enabled).then(|| ToolCatalogEntry {
                 id: short.clone(),
                 name: short.clone(),
-                description: Some(single_line(&format!(
-                    "Alias for {}",
-                    redact_url_credentials(backend)
-                ))),
+                description: description.or_else(|| {
+                    Some(single_line(&format!(
+                        "Alias for {}",
+                        redacted_line(backend)
+                    )))
+                }),
+                url,
                 source: ToolCatalogSource::Backend,
             })
         })
         .sorted_by(|a, b| a.id.cmp(&b.id))
         .chain(catalog)
         .collect()
+}
+
+/// The description and URL a `[tool_alias]` gives `ba`, as they fit in a table row.
+fn alias_details(ba: &BackendArg) -> (Option<String>, Option<String>) {
+    let metadata = ba.alias_metadata();
+    let printable = |text: &Option<String>| {
+        text.as_deref()
+            .map(redacted_line)
+            .filter(|text| !text.is_empty())
+    };
+    (printable(&metadata.description), printable(&metadata.url))
 }
 
 /// The backends whose package registry `search_package_registry` can search with
@@ -313,10 +340,17 @@ async fn search_backend_registry(
 /// several lines, which would break table rows and completion output, and they
 /// and a project's aliases are written by others, so control characters could
 /// inject terminal escape sequences.
-fn single_line(text: &str) -> String {
+pub fn single_line(text: &str) -> String {
     text.split_whitespace()
         .join(" ")
         .replace(char::is_control, "")
+}
+
+/// [`single_line`] for text that can hold a secret. It is masked as written, since a
+/// registered value can have the characters that [`single_line`] changes, and again after,
+/// since dropping them can join the parts of one.
+pub fn redacted_line(text: &str) -> String {
+    redact_output_in_arg(&single_line(&redact_output_in_arg(text)))
 }
 
 fn backend_entries(
@@ -343,6 +377,7 @@ fn backend_entries(
                 .description
                 .map(|description| single_line(&description))
                 .filter(|description| !description.is_empty()),
+            url: None,
             source: ToolCatalogSource::Backend,
         })
     })
@@ -479,6 +514,20 @@ mod tests {
         assert!(!valid_tool_name("tool[option=true]"));
         assert!(!valid_tool_name("tool@version"));
         assert!(!valid_tool_name("@scope/tool@version"));
+    }
+
+    #[test]
+    fn test_redacted_line_masks_what_control_characters_split() {
+        for url in [
+            "https://user:hunter2@host/x",
+            "https\u{7}://user:hunter2@host/x",
+            "https://host/x?tok\u{7}en=hunter2",
+        ] {
+            let line = redacted_line(url);
+            assert!(!line.contains("hunter2"), "{line}");
+            assert!(!line.contains('\u{7}'), "{line}");
+        }
+        assert_eq!(redacted_line("a\n  plain\u{7} text"), "a plain text");
     }
 
     #[test]

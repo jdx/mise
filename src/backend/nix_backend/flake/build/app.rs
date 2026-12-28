@@ -1,5 +1,5 @@
 //! Select an app in the original store, without creating a host prefix.
-use super::{Local, go, output, runtime};
+use super::{Local, asked, go, output, runtime};
 use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
@@ -38,21 +38,39 @@ pub(in super::super) fn sandbox_program<R: Read>(
             .map_err(|err| runtime::replay_error(err, &selection))?;
         return Ok((program.into_program(), cache.lease));
     }
+    let mut no_answer = None;
     if offline {
         ensure!(
             local.is_some(),
             "missing signed sandboxed app receipt for {path} in offline mode"
         );
-    } else if let Some((program, receipt)) =
-        app.stage_recorded_concurrent(&cache.store, &[client], |_, key| {
-            fetch(key).map_err(|err| output::cache_error(key, err))
-        })?
-    {
-        cache.publish(&output::SignedOutput::from(SubstitutionReceipt::try_from(
-            receipt,
-        )?))?;
-        return Ok((program.into_program(), cache.lease));
+    } else {
+        let asked = asked::Asked::default();
+        let (found, unanswered) = asked.run(|| {
+            Ok(
+                app.stage_recorded_concurrent(&cache.store, &[client], |_, key| {
+                    asked
+                        .fetch(key, &fetch)
+                        .map_err(|err| output::cache_error(key, err))
+                })?,
+            )
+        });
+        match (found, &local) {
+            (Ok(Some((program, receipt))), _) => {
+                cache.publish(&output::SignedOutput::from(SubstitutionReceipt::try_from(
+                    receipt,
+                )?))?;
+                return Ok((program.into_program(), cache.lease));
+            }
+            (Ok(None), _) => {}
+            (Err(err), Some(policy)) if unanswered => {
+                no_answer = Some(policy.finished(root, (resolved, app.output()), err)?);
+            }
+            (Err(err), _) => return Err(err),
+        }
     }
+    // As with --offline from here on: no request, and no new build.
+    let offline = offline || no_answer.is_some();
 
     // Only a definite signed miss reaches a new build. Offline, the local
     // path can only reopen a previously pinned generation.
@@ -71,6 +89,10 @@ pub(in super::super) fn sandbox_program<R: Read>(
         offline,
         (fetch, go::get),
         |package| Ok(package.sandboxed_app(resolved)?),
-    )?;
+    );
+    let program = match no_answer {
+        Some(err) => asked::instead(path, &err, program),
+        None => program,
+    }?;
     Ok((program, lease))
 }

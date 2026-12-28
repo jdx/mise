@@ -60,7 +60,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-bundler`, `-uv` | The lockfile, within the versions the manifest allows                                                              |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                               |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
-| `mise/upgrade-docker`         | Images in Dockerfiles and workflows, by digest or numeric tag                                                      |
+| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                       |
 | `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                  |
 
 With these built-in groups:
@@ -242,6 +242,8 @@ permissions:
 
 - `contents: write` to push update branches
 - `pull-requests: write` to open, update, comment on, and close pull requests
+- `issues: write` if you turn on the
+  [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard)
 - `workflows: write` if any group updates files under `.github/workflows/`
 - `packages: read` if a Docker group checks release ages for `ghcr.io` images
   (mise reads package creation dates with the token it runs with; adding
@@ -392,5 +394,6 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 
 - It opens pull requests on GitHub (`github.com` or GitHub Enterprise Server)
   only.
-- There is no dependency dashboard; `mise upgrade --pr --dry-run --json` lists
-  what each group would open.
+- The optional [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard)
+  only reports. It has no checkboxes that start an update: run the workflow, or
+  tick the rebase box on a pull request.

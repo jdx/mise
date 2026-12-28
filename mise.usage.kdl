@@ -417,9 +417,11 @@ Set a backend alias or a version alias in the global config
 
 `mise tool-alias set TOOL BACKEND` makes TOOL install from BACKEND, written as
 `[tool_alias] TOOL = "BACKEND"`. `mise tool-alias set TOOL ALIAS VERSION` makes
-`TOOL@ALIAS` mean VERSION, written under `[tool_alias.TOOL.versions]`. Writes
-the global config (~/.config/mise/config.toml by default); add aliases to a
-project's mise.toml to share them.
+`TOOL@ALIAS` mean VERSION, written under `[tool_alias.TOOL.versions]`. Setting the
+backend of an entry that is a table keeps its other keys, such as description and
+os; edit them if they no longer fit. Writes the global config
+(~/.config/mise/config.toml by default); add aliases to a project's mise.toml to
+share them.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <TOOL> help="The tool to alias"
@@ -433,13 +435,13 @@ project's mise.toml to share them.
         long_help #"""
 Remove a backend alias or a version alias from the global config
 
-With only TOOL, removes the tool's backend alias. With TOOL and ALIAS,
-removes that version alias. Edits the global config
-(~/.config/mise/config.toml by default).
+With only TOOL, removes the tool's whole entry: its backend, version aliases,
+description, url and os. With TOOL and ALIAS, removes that version alias.
+Edits the global config (~/.config/mise/config.toml by default).
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <TOOL> help="The tool to remove the alias from"
-        arg "[ALIAS]" help="The version alias to remove; omit it to remove the backend alias" required=#false
+        arg "[ALIAS]" help="The version alias to remove; omit it to remove the whole entry" required=#false
         example "mise tool-alias unset ripgrep" help="Remove ripgrep's backend alias"
         example "mise tool-alias unset node project" help="Remove node's project version alias"
     }
@@ -7504,8 +7506,8 @@ such as `npm:lodash`.
         long_help #"""
 Refresh project dependencies using built-in or configured upgrade providers
 
-Select docker explicitly to pin Docker Hub and GHCR images in
-Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
+Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
+Compose files and GitHub workflows. Add --bump for numeric Hub tags.
 Select github-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh-actions-lock.
 Select nix explicitly to update the inputs in flake.lock, without Nix.
@@ -7552,7 +7554,7 @@ Requires an explicit provider. Keeps bare Cargo requirements that already accept
             long_help #"""
 Commit the update to a branch and open a GitHub pull request for it
 
-Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the workflows and Dockerfiles docker and github-actions edit, or flake.lock) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the workflows, Dockerfiles and Compose files docker and github-actions edit, or flake.lock) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
 
 A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 

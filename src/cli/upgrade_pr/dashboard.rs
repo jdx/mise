@@ -1,0 +1,603 @@
+//! The dependency dashboard: one issue that says, for each `[upgrade_prs]`
+//! group, what is open, what waits for its release age, what someone closed and
+//! what failed.
+//!
+//! The open pull requests are read from GitHub each time. The rest is what the
+//! last run of a group found, which a run of other groups has to keep, so the
+//! issue holds it as JSON in a hidden line and the text is written from that.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use eyre::{Result, bail};
+use itertools::Itertools;
+use serde::{Deserialize, Serialize};
+
+use super::{BODY_LIMIT, GithubRepo};
+
+/// Starts the issue that is the dashboard of the pull requests into `base`.
+/// Each base has its own: what one run found says nothing about another base.
+fn marker(base: &str) -> String {
+    format!("<!-- mise dashboard for {} -->", urlencoding::encode(base))
+}
+const TITLE: &str = "Dependency dashboard";
+/// Starts the line that holds what the runs found.
+const STATE: &str = "<!-- mise dashboard state: ";
+const STATE_END: &str = " -->";
+
+/// A release that is too young for its group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::cli) struct Waiting {
+    pub name: String,
+    pub version: String,
+    /// Whose package it is, since two providers can have one of the same name.
+    /// None for a tool of mise's.
+    pub provider: Option<String>,
+}
+
+/// What the last run of a group found.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(in crate::cli) struct Status {
+    pub waiting: Vec<Waiting>,
+    /// How many more wait than `waiting` has room for.
+    pub more_waiting: usize,
+    /// The pull requests someone closed that keep another from being opened.
+    pub closed: Vec<u64>,
+    pub failed: bool,
+    /// A branch of the group has commits of someone else or of another group,
+    /// so the run skipped it.
+    pub left_alone: bool,
+    /// The run skipped a branch it had updates for, and with it the look for
+    /// which tools wait and what is closed.
+    pub skipped: bool,
+    /// The providers for which the run could not find out what waits.
+    pub unchecked: BTreeSet<String>,
+    /// The run for the group did not say what it found.
+    pub unknown: bool,
+    /// The group had open pull requests after its last run. When they are gone,
+    /// only the next run can say whether their updates landed.
+    pub had_open: bool,
+    /// The GitHub Actions run that failed.
+    pub run: Option<u64>,
+}
+
+impl Status {
+    /// Keeps what `before` found and this run did not look at.
+    fn keep(&mut self, before: &Status) {
+        let nothing = self.failed || self.unknown;
+        let kept = before.waiting.iter().filter(|old| {
+            let missed = match &old.provider {
+                Some(provider) => self.unchecked.contains(provider),
+                None => self.skipped,
+            };
+            let found = |new: &Waiting| new.provider == old.provider && new.name == old.name;
+            (nothing || missed) && !self.waiting.iter().any(found)
+        });
+        let kept = kept.cloned().collect_vec();
+        self.wait(kept);
+        if nothing || self.skipped || !self.unchecked.is_empty() {
+            // The ones without a name may be among those this run named.
+            let known = before.waiting.len() + before.more_waiting;
+            let more = known.saturating_sub(self.waiting.len());
+            self.more_waiting = self.more_waiting.max(more.min(before.more_waiting));
+        }
+        if nothing || self.skipped {
+            self.closed.extend(&before.closed);
+            self.closed.sort_unstable();
+            self.closed.dedup();
+        }
+    }
+
+    fn waits(&self) -> bool {
+        !self.waiting.is_empty() || self.more_waiting > 0
+    }
+
+    /// Adds what waits, each release once.
+    pub(in crate::cli) fn wait(&mut self, waiting: Vec<Waiting>) {
+        for release in waiting {
+            if !self.waiting.contains(&release) {
+                self.waiting.push(release);
+            }
+        }
+    }
+}
+
+type Statuses = BTreeMap<String, Status>;
+
+/// The releases of tools held back since [`collect_held`], while someone asks.
+static HELD: Mutex<Option<Vec<Waiting>>> = Mutex::new(None);
+
+/// Starts to collect what [`note_held`] is told.
+pub(in crate::cli) fn collect_held() {
+    *HELD.lock().unwrap() = Some(vec![]);
+}
+
+/// What was held back since [`collect_held`].
+pub(in crate::cli) fn take_held() -> Vec<Waiting> {
+    HELD.lock().unwrap().take().unwrap_or_default()
+}
+
+/// Notes that a tool's release waits for its release age.
+pub(in crate::cli) fn note_held(name: &str, version: &str) {
+    if let Some(held) = HELD.lock().unwrap().as_mut() {
+        held.push(Waiting {
+            name: name.into(),
+            version: version.into(),
+            provider: None,
+        });
+    }
+}
+
+/// The id of the GitHub Actions run this is, if it is one of `repo`'s.
+fn run_id(repo: &GithubRepo) -> Option<u64> {
+    let ours = format!("{}/{}", repo.owner, repo.name);
+    let of = std::env::var("GITHUB_REPOSITORY").ok()?;
+    if !of.eq_ignore_ascii_case(&ours) {
+        return None;
+    }
+    std::env::var("GITHUB_RUN_ID").ok()?.parse().ok()
+}
+
+/// The repository and the branch a dashboard is for.
+pub(in crate::cli) struct Target {
+    repo: GithubRepo,
+    base: String,
+}
+
+impl Target {
+    /// The checkout's remote, and `base` or else its current branch.
+    pub(in crate::cli) fn find(base: Option<&str>) -> Result<Self> {
+        let (_, repo, base) = super::remote_repo(base, "the dependency dashboard")?;
+        Ok(Self { repo, base })
+    }
+}
+
+/// Writes the dashboard issue, or opens it. `groups` are all the project's, in
+/// order, `owner` says which one a branch belongs to, and `found` is what this
+/// run found for those it covered. Only warns when it cannot: the pull
+/// requests are what the run is for.
+pub(in crate::cli) async fn publish(
+    target: Result<Target>,
+    groups: &[String],
+    owner: impl Fn(&str) -> Option<String>,
+    mut found: BTreeMap<String, Status>,
+) {
+    let publish = async {
+        let Target { repo, base } = target?;
+        let mut open: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for (number, branch) in repo.open_mise_pulls(&base).await? {
+            if let Some(group) = owner(&branch) {
+                open.entry(group).or_default().push(number);
+            }
+        }
+        for numbers in open.values_mut() {
+            numbers.sort_unstable();
+        }
+        let run = run_id(&repo);
+        for status in found.values_mut().filter(|status| status.failed) {
+            status.run = run;
+        }
+        let runs = format!("{}/actions/runs", repo.page());
+        let now = repo.dashboard(&marker(&base)).await?;
+        let text = now.as_ref().map_or("", |(_, text)| text);
+        let body = body(text, &base, groups, &open, found, &runs)?;
+        match &now {
+            // GitHub can send the text back with other line ends.
+            Some((_, text)) if text.replace("\r\n", "\n").trim_end() == body.trim_end() => Ok(()),
+            Some((number, _)) => repo.edit_issue(*number, &body).await,
+            None => repo.open_issue(TITLE, &body).await,
+        }
+    };
+    if let Err(err) = publish.await {
+        warn!(
+            "could not update the dependency dashboard, which needs a token with write access to Issues: {err:#}"
+        );
+    }
+}
+
+/// What the runs before this one found, as `body` holds it. Nothing if someone
+/// changed it into something else: the next runs find it again.
+fn statuses(body: &str) -> Statuses {
+    body.lines()
+        .find_map(|line| line.trim_end().strip_prefix(STATE)?.strip_suffix(STATE_END))
+        .and_then(|state| serde_json::from_str(state).ok())
+        .unwrap_or_default()
+}
+
+/// The issue's text. `now` is the text it has, `groups` every group in the
+/// order it is written, `open` the open pull requests by group, and `found`
+/// what this run found for the groups it covered. A run's page is under `runs`.
+fn body(
+    now: &str,
+    base: &str,
+    groups: &[String],
+    open: &BTreeMap<String, Vec<u64>>,
+    found: Statuses,
+    runs: &str,
+) -> Result<String> {
+    let mut statuses = statuses(now);
+    for (name, mut status) in found {
+        if let Some(before) = statuses.get(&name) {
+            status.keep(before);
+        }
+        statuses.insert(name, status);
+    }
+    statuses.retain(|name, _| groups.contains(name));
+    for (name, status) in &mut statuses {
+        // One that was reopened is listed as open.
+        let open = open.get(name).map_or(&[][..], Vec::as_slice);
+        status.closed.retain(|number| !open.contains(number));
+        status.had_open |= !open.is_empty();
+    }
+    // As much of what waits as there is room for.
+    for limit in [100, 10, 0] {
+        let body = render(base, groups, open, &statuses, limit, runs)?;
+        if body.len() <= BODY_LIMIT {
+            return Ok(body);
+        }
+    }
+    bail!(
+        "the dashboard of {} groups does not fit in an issue",
+        groups.len()
+    )
+}
+
+fn render(
+    base: &str,
+    groups: &[String],
+    open: &BTreeMap<String, Vec<u64>>,
+    statuses: &Statuses,
+    limit: usize,
+    runs: &str,
+) -> Result<String> {
+    let mut body = format!(
+        "{}\nThe update pull requests of each `[upgrade_prs]` group into {}. Runs of `mise upgrade --pr` rewrite this issue.\n",
+        marker(base),
+        code(base)
+    );
+    let numbers = |numbers: &[u64]| numbers.iter().map(|n| format!("#{n}")).join(", ");
+    let mut kept = Statuses::new();
+    for name in groups {
+        body.push_str(&format!("\n### {name}\n\n"));
+        let open = open.get(name).map_or(&[][..], Vec::as_slice);
+        if !open.is_empty() {
+            body.push_str(&format!("- Open: {}\n", numbers(open)));
+        }
+        let Some(status) = statuses.get(name) else {
+            if open.is_empty() {
+                body.push_str("No run has covered this group yet.\n");
+            }
+            continue;
+        };
+        if status.failed {
+            let log = match status.run {
+                Some(id) => format!("[Its log]({runs}/{id}) says why."),
+                None => "The output of that run says why.".to_string(),
+            };
+            body.push_str(&format!("- The last run failed. {log}\n"));
+        }
+        if status.left_alone {
+            body.push_str(
+                "- A branch has commits that this group did not make, so the last run left it alone.\n",
+            );
+        }
+        if status.unknown || !status.unchecked.is_empty() {
+            body.push_str(
+                "- The last run could not check everything that waits for its release age.\n",
+            );
+        }
+        if status.waits() {
+            let shown = status.waiting.iter().take(limit);
+            let shown = shown.map(|w| format!("{} {}", code(&w.name), code(&w.version)));
+            let more = match status.more_waiting + status.waiting.len().saturating_sub(limit) {
+                0 => None,
+                more => Some(format!("{more} more")),
+            };
+            body.push_str(&format!(
+                "- Waiting for the minimum release age: {}\n",
+                shown.chain(more).join(", ")
+            ));
+        }
+        if !status.closed.is_empty() {
+            body.push_str(&format!(
+                "- Closed, so not opened again until a newer version: {}. Reopen one to take its updates.\n",
+                numbers(&status.closed)
+            ));
+        }
+        if open.is_empty()
+            && !status.failed
+            && !status.left_alone
+            && !status.unknown
+            && status.unchecked.is_empty()
+            && !status.waits()
+            && status.closed.is_empty()
+        {
+            body.push_str(match status.had_open {
+                true => {
+                    "Nothing is open. The next run of this group says whether it is up to date.\n"
+                }
+                false => "Up to date.\n",
+            });
+        }
+        let mut status = status.clone();
+        status.more_waiting += status.waiting.len().saturating_sub(limit);
+        status.waiting.truncate(limit);
+        kept.insert(name.clone(), status);
+    }
+    // JSON can write these characters as escapes, and without a `>` nothing in
+    // it ends the comment.
+    let state = serde_json::to_string(&kept)?
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    body.push_str(&format!("\n{STATE}{state}{STATE_END}\n"));
+    Ok(body)
+}
+
+/// `text`, which a registry may have written, as code: GitHub links nothing in
+/// it.
+fn code(text: &str) -> String {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '`' | '<' | '>'))
+        .collect();
+    format!("`{text}`")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    fn waiting(name: &str, version: &str) -> Status {
+        Status {
+            waiting: vec![Waiting {
+                name: name.into(),
+                version: version.into(),
+                provider: Some("npm".into()),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn write(
+        now: &str,
+        groups: &[String],
+        open: &BTreeMap<String, Vec<u64>>,
+        found: Statuses,
+    ) -> Result<String> {
+        body(
+            now,
+            "main",
+            groups,
+            open,
+            found,
+            "https://github.com/o/r/actions/runs",
+        )
+    }
+
+    fn section<'a>(body: &'a str, name: &str) -> &'a str {
+        let (_, rest) = body.split_once(&format!("### {name}\n\n")).unwrap();
+        rest.split("\n\n").next().unwrap().trim_end()
+    }
+
+    #[test]
+    fn a_run_forgets_only_what_it_looked_at() {
+        let groups = names(&["all"]);
+        let open = BTreeMap::new();
+        let wait = |name: &str, version: &str, provider: &str| Waiting {
+            name: name.into(),
+            version: version.into(),
+            provider: (provider != "tool").then(|| provider.into()),
+        };
+        // A tool and packages with one name.
+        let before = Status {
+            waiting: vec![
+                wait("buf", "1.1", "tool"),
+                wait("buf", "2.1", "npm"),
+                wait("buf", "3.1", "uv"),
+            ],
+            closed: vec![4],
+            ..Default::default()
+        };
+        let before = write("", &groups, &open, [("all".into(), before)].into()).unwrap();
+        let after = |status: Status| {
+            let body = write(&before, &groups, &open, [("all".into(), status)].into());
+            section(&body.unwrap(), "all").to_string()
+        };
+        let skipped = after(Status {
+            left_alone: true,
+            skipped: true,
+            waiting: vec![wait("buf", "2.2", "npm")],
+            closed: vec![6],
+            ..Default::default()
+        });
+        assert_eq!(
+            skipped,
+            "- A branch has commits that this group did not make, so the last run left it alone.\n\
+            - Waiting for the minimum release age: `buf` `2.2`, `buf` `1.1`\n\
+            - Closed, so not opened again until a newer version: #4, #6. Reopen one to take its updates."
+        );
+        let unchecked = after(Status {
+            unchecked: ["uv".to_string()].into(),
+            waiting: vec![wait("buf", "2.2", "npm")],
+            ..Default::default()
+        });
+        assert!(unchecked.ends_with("age: `buf` `2.2`, `buf` `3.1`"));
+        for status in [
+            Status {
+                failed: true,
+                ..Default::default()
+            },
+            Status {
+                unknown: true,
+                ..Default::default()
+            },
+        ] {
+            let after = after(status);
+            assert!(after.contains("age: `buf` `1.1`, `buf` `2.1`, `buf` `3.1`\n"));
+            assert!(after.contains("#4."));
+        }
+        // An old branch that only waits to be removed hides nothing.
+        let stale = after(Status {
+            left_alone: true,
+            ..Default::default()
+        });
+        assert!(!stale.contains("buf") && !stale.contains("#4"));
+        assert_eq!(after(Status::default()), "Up to date.");
+    }
+
+    #[test]
+    fn a_pull_request_that_is_gone_may_not_have_landed() {
+        let groups = names(&["tools"]);
+        let found = || Statuses::from([("tools".into(), Status::default())]);
+        let open = BTreeMap::from([("tools".to_string(), vec![7])]);
+        let body = write("", &groups, &open, found()).unwrap();
+        let body = write(&body, &groups, &BTreeMap::new(), Statuses::new()).unwrap();
+        assert!(section(&body, "tools").starts_with("Nothing is open."));
+        let body = write(&body, &groups, &BTreeMap::new(), found()).unwrap();
+        assert_eq!(section(&body, "tools"), "Up to date.");
+    }
+
+    #[test]
+    fn each_base_has_its_own_marker() {
+        assert_eq!(
+            marker("release/1"),
+            "<!-- mise dashboard for release%2F1 -->"
+        );
+        assert_eq!(marker("a-->b").matches("-->").count(), 1);
+    }
+
+    #[test]
+    fn repeating_a_failed_run_counts_nothing_twice() {
+        let groups = names(&["all"]);
+        let open = BTreeMap::new();
+        let status = |count: usize| Status {
+            failed: true,
+            waiting: (0..count)
+                .flat_map(|i| waiting(&format!("p{i}"), "1.0").waiting)
+                .collect(),
+            ..Default::default()
+        };
+        let mut body = String::new();
+        // The last one stopped before it found any.
+        for count in [150, 150, 150, 0] {
+            body = write(
+                &body,
+                &groups,
+                &open,
+                [("all".into(), status(count))].into(),
+            )
+            .unwrap();
+            assert!(section(&body, "all").contains(", 50 more"), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_count_alone_still_waits() {
+        let groups = names(&["tools"]);
+        let open = BTreeMap::new();
+        let found = [("tools".into(), waiting("node", "26.0.0"))].into();
+        // What a dashboard without room for any names keeps.
+        let short = render("main", &groups, &open, &found, 0, "").unwrap();
+        let expected = "- Waiting for the minimum release age: 1 more";
+        assert_eq!(section(&short, "tools"), expected);
+        let next = write(&short, &groups, &open, Statuses::new()).unwrap();
+        assert_eq!(section(&next, "tools"), expected);
+    }
+
+    #[test]
+    fn a_run_keeps_what_others_found() {
+        let groups = names(&["tools", "cargo", "npm"]);
+        let first = Statuses::from([
+            ("tools".into(), waiting("node", "26.0.0")),
+            (
+                "cargo".into(),
+                Status {
+                    closed: vec![4, 5],
+                    failed: true,
+                    run: Some(1),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let open = BTreeMap::from([("tools".to_string(), vec![7])]);
+        let body1 = write("", &groups, &open, first).unwrap();
+        assert!(body1.starts_with("<!-- mise dashboard for main -->\n"));
+        assert_eq!(
+            section(&body1, "tools"),
+            "- Open: #7\n- Waiting for the minimum release age: `node` `26.0.0`"
+        );
+        assert_eq!(
+            section(&body1, "cargo"),
+            "- The last run failed. [Its log](https://github.com/o/r/actions/runs/1) says why.\n- Closed, so not opened again until a newer version: #4, #5. Reopen one to take its updates."
+        );
+        assert_eq!(section(&body1, "npm"), "No run has covered this group yet.");
+
+        // A run of tools alone, after someone reopened #4. GitHub can send the
+        // text back with CRLF line ends.
+        let open = BTreeMap::from([("cargo".to_string(), vec![4])]);
+        let found = Statuses::from([("tools".into(), Status::default())]);
+        let body2 = write(&body1.replace('\n', "\r\n"), &groups, &open, found).unwrap();
+        assert_eq!(section(&body2, "tools"), "Up to date.");
+        assert!(section(&body2, "cargo").contains("- Open: #4\n"));
+        assert!(section(&body2, "cargo").contains("version: #5."));
+        // Nothing new changes nothing.
+        assert_eq!(
+            write(&body2, &groups, &open, Statuses::new()).unwrap(),
+            body2
+        );
+
+        // A group the project no longer has goes.
+        let body3 = write(&body2, &names(&["tools"]), &open, Statuses::new()).unwrap();
+        assert!(!body3.contains("cargo"));
+    }
+
+    #[test]
+    fn names_and_versions_cannot_write_markdown() {
+        let bad = "`@jdx` #1 --> <!-- x -->\n- [x] ";
+        let groups = names(&["tools"]);
+        let found = Statuses::from([("tools".into(), waiting(bad, bad))]);
+        let text = write("", &groups, &BTreeMap::new(), found.clone()).unwrap();
+        // Its marker and the line with the state are the only comments.
+        assert_eq!(text.matches("<!--").count(), 2);
+        assert_eq!(text.matches("-->").count(), 2);
+        assert!(!text.lines().any(|line| line.starts_with("- [x]")));
+        assert_eq!(statuses(&text), found);
+    }
+
+    #[test]
+    fn a_broken_state_starts_over() {
+        for state in ["", "<!-- mise dashboard state: {oops -->", "text"] {
+            assert_eq!(statuses(state), Statuses::new());
+        }
+    }
+
+    #[test]
+    fn long_lists_are_cut_to_fit() {
+        let groups = (0..60).map(|i| format!("g{i}")).collect_vec();
+        let long = Status {
+            waiting: (0..500)
+                .map(|i| Waiting {
+                    name: format!("package-{i}"),
+                    version: "1.0.0".into(),
+                    provider: Some("npm".into()),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let found = groups.iter().map(|g| (g.clone(), long.clone())).collect();
+        let text = write("", &groups, &BTreeMap::new(), found).unwrap();
+        assert!(text.len() <= BODY_LIMIT);
+        assert!(text.contains("490 more"));
+        assert!(text.contains("### g59\n"));
+        // The count outlives another run.
+        assert_eq!(
+            write(&text, &groups, &BTreeMap::new(), Statuses::new()).unwrap(),
+            text
+        );
+    }
+}
