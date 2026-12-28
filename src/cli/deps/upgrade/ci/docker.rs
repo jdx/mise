@@ -294,7 +294,9 @@ async fn oci(
         let published = match host {
             "ghcr.io" => published(repo, &digest).await,
             "quay.io" => quay_published(repo, name, &digest).await,
-            _ => tags.uploaded(&digest),
+            _ if google(host) => tags.uploaded(&digest),
+            // Any registry could send such a date, but only known ones count.
+            _ => None,
         };
         match published {
             Some(date) if date <= cutoff => return Ok(Some((name.to_owned(), digest))),
