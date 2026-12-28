@@ -1113,10 +1113,11 @@ mod tests {
             "module \"m\" {\n  version = \"1.0\"\n}\n",
         )?;
         assert_eq!(said(&[], false)?, ("1.0 4.0".into(), true));
-        assert_eq!(
-            said(&["main.tofu".into()], false)?,
-            ("1.0 4.0".into(), false)
-        );
+        // Terraform has no use for the one that is left out. For OpenTofu it still
+        // takes the place of `main.tf`.
+        let exclude = ["main.tofu".into()];
+        assert_eq!(said(&exclude, false)?, ("1.0 4.0".into(), true));
+        assert_eq!(said(&exclude, true)?, ("4.0".into(), false));
         Ok(())
     }
 
