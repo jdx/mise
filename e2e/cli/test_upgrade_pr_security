@@ -286,9 +286,8 @@ assert_succeed "$security --group gems"
 assert_not_contains "cat $API_LOG" '"state": "closed"'
 git push -q "$REMOTE" HEAD:main
 assert_succeed "$security --group gems"
-assert_contains "cat $API_LOG" '"path": "/api/v3/repos/acme/app/pulls/2", "body": {"state": "closed"'
+assert "jq -r 'select(.body.state == \"closed\") | .path' $API_LOG" "/api/v3/repos/acme/app/pulls/2"
 assert_contains "cat $API_LOG" "has a known vulnerability with a fix any more"
-assert_not_contains "cat $API_LOG" '"path": "/api/v3/repos/acme/app/pulls/3", "body": {"state": "closed"'
 
 # The release in the regular pull request got an advisory of its own since, so that
 # no longer counts as the fix.
