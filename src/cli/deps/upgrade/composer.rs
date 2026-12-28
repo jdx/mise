@@ -80,7 +80,15 @@ fn is_kept(root: &Path) -> bool {
         .build();
     let names = walk.filter_map(|entry| Some(entry.ok()?.file_name().to_owned()));
     let kept = names.filter(|name| name == MANIFEST || name == LOCK);
-    kept.count() == 2
+    if kept.count() == 2 {
+        return true;
+    }
+    // Git keeps a file that was added before, or in spite of, the rule that
+    // ignores it.
+    let mut git = super::submodules::git(root);
+    git.args(["ls-files", "--error-unmatch", "--", MANIFEST, LOCK]);
+    let tracked = git.output();
+    root.join(LOCK).is_file() && tracked.is_ok_and(|output| output.status.success())
 }
 
 /// A version as Composer orders them: up to four numbers, then a stability.
@@ -925,11 +933,19 @@ impl Update<'_> {
                 "Composer found no update that keeps to the minimum release age"
             );
         };
-        if let Some((name, ..)) = self
-            .moved(&resolved)
-            .find(|(name, ..)| self.excluded.is_match(name.as_str()))
-        {
-            bail!("the update needs another version of {name}, which is excluded");
+        let (before, after) = (&self.project.locked, &resolved.locked);
+        for name in before.keys().chain(after.keys()) {
+            if !self.excluded.is_match(name.as_str()) {
+                continue;
+            }
+            match (before.get(name), after.get(name)) {
+                (Some(old), Some(new)) => ensure!(
+                    old.is_same(new),
+                    "the update needs another version of {name}, which is excluded"
+                ),
+                (None, _) => bail!("the update adds {name}, which is excluded"),
+                (_, None) => bail!("the update removes {name}, which is excluded"),
+            }
         }
         let raised: BTreeMap<_, _> = raises.iter().map(|r| (&r.from.name, r)).collect();
         let mut plan = Plan::default();
