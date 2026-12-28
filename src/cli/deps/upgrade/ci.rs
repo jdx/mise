@@ -16,6 +16,18 @@ fn workflow(path: &Path) -> bool {
         )
 }
 
+/// The files under `root` in order, without the ones `--exclude-path` names.
+pub(super) fn included(root: &Path, exclude_path: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
+    paths.retain(|path| {
+        !exclude_path
+            .iter()
+            .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
+    });
+    paths.sort();
+    Ok(paths)
+}
+
 fn files(root: &Path, actions: bool) -> impl Iterator<Item = Result<PathBuf>> + '_ {
     ignore::WalkBuilder::new(root)
         .hidden(false)

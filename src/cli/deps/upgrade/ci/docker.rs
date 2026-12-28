@@ -19,7 +19,7 @@ use yaml_edit::YamlNode;
 use super::super::DepsUpgrade;
 use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
 use super::kubernetes;
-use super::{files, workflow};
+use super::{included, workflow};
 use crate::http::HTTP;
 
 /// The Docker Hub and GHCR images in Dockerfiles and workflows.
@@ -315,6 +315,67 @@ async fn quay_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp
     HTTP.json::<QuayTags, _>(url).await.ok()?.published(digest)
 }
 
+/// When Docker Hub received the image `tag` names.
+async fn hub_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp> {
+    let url = format!("https://hub.docker.com/v2/repositories/{repo}/tags/{tag}");
+    let tag: Tag = HTTP.json(url).await.ok()?;
+    tag.tag_last_pushed
+        .filter(|_| tag.digest.as_deref() == Some(digest))
+}
+
+/// A repository on a registry other than Docker Hub's own API.
+pub(in super::super) struct Hosted<'a> {
+    host: &'a str,
+    repo: &'a str,
+    registry: Registry,
+    tags: Tags,
+}
+
+impl<'a> Hosted<'a> {
+    pub(in super::super) async fn open(host: &'a str, repo: &'a str) -> Result<Self> {
+        Ok(Self {
+            host,
+            repo,
+            registry: Registry::open(host, repo).await?,
+            tags: Tags::default(),
+        })
+    }
+
+    /// Reads the tags. Google's registries date images there too.
+    pub(in super::super) async fn tags(&mut self) -> Result<Vec<String>> {
+        self.tags = self.registry.tags(self.repo).await?;
+        Ok(self.tags.names().to_vec())
+    }
+
+    async fn digest(&mut self, tag: &str) -> Result<String> {
+        self.registry.digest(self.repo, tag).await
+    }
+
+    /// When the registry received the image with `digest` that `tag` names,
+    /// or None, with a note why nothing moves, if it does not say.
+    async fn published(&self, tag: &str, digest: &str) -> Option<Timestamp> {
+        let (host, repo) = (self.host, self.repo);
+        let date = match host {
+            "ghcr.io" => published(repo, digest).await,
+            "quay.io" => quay_published(repo, tag, digest).await,
+            "registry-1.docker.io" | "index.docker.io" => hub_published(repo, tag, digest).await,
+            _ => self.tags.uploaded(digest),
+        };
+        if date.is_none() {
+            info!(
+                "{host} does not say when it received {repo}:{tag}, so its release age cannot be checked"
+            );
+        }
+        date
+    }
+
+    /// When the registry received what `tag` names.
+    pub(in super::super) async fn dated(&mut self, tag: &str) -> Result<Option<Timestamp>> {
+        let digest = self.digest(tag).await?;
+        Ok(self.published(tag, &digest).await)
+    }
+}
+
 /// Moves `tag` on a registry other than Docker Hub: to the newest one of its
 /// series with `bump`, or else to what it names now. None when that is too
 /// new, or when the registry does not say how old it is.
@@ -326,14 +387,13 @@ async fn oci(
     bump: bool,
     deadline: Option<Timestamp>,
 ) -> Result<Resolution> {
-    let mut registry = Registry::open(host, repo).await?;
+    let mut registry = Hosted::open(host, repo).await?;
     let bump = bump && series(tag).is_some();
-    let tags = match bump || (deadline.is_some() && google(host)) {
-        true => registry.tags(repo).await?,
-        false => Tags::default(),
+    let names = match bump || (deadline.is_some() && google(host)) {
+        true => registry.tags().await?,
+        false => vec![],
     };
-    let mut candidates: Vec<&str> = tags
-        .names()
+    let mut candidates: Vec<&str> = names
         .iter()
         .map(String::as_str)
         .filter(|name| bump && newer(repo, tag, name))
@@ -341,26 +401,16 @@ async fn oci(
     candidates.sort_by_key(|name| std::cmp::Reverse(series(name).map(|(_, parts)| parts)));
     candidates.push(tag);
     for name in candidates {
-        let digest = registry.digest(repo, name).await?;
+        let digest = registry.digest(name).await?;
         // A young tag already pinned to this digest requires no change.
         let unchanged = name == tag && pinned == Some(digest.as_str());
         let Some(cutoff) = deadline.filter(|_| !unchanged) else {
             return Ok(Some((name.to_owned(), digest)));
         };
-        let published = match host {
-            "ghcr.io" => published(repo, &digest).await,
-            "quay.io" => quay_published(repo, name, &digest).await,
-            _ => tags.uploaded(&digest),
-        };
-        match published {
+        match registry.published(name, &digest).await {
             Some(date) if date <= cutoff => return Ok(Some((name.to_owned(), digest))),
             Some(_) => {}
-            None => {
-                info!(
-                    "{host} does not say when it received {repo}:{name}, so its release age cannot be checked"
-                );
-                return Ok(None);
-            }
+            None => return Ok(None),
         }
     }
     Ok(None)
@@ -521,7 +571,7 @@ pub(super) fn scalar_image<'a>(text: &'a str, node: &YamlNode) -> Option<Image<'
 }
 
 /// Where the value of a YAML scalar is in `text`, without its quotes.
-pub(super) fn scalar_span(text: &str, node: &YamlNode) -> Option<Range<usize>> {
+pub(in super::super) fn scalar_span(text: &str, node: &YamlNode) -> Option<Range<usize>> {
     if !node.is_scalar() {
         return None;
     }
@@ -811,15 +861,8 @@ fn image_files(
     exclude_path: &[PathBuf],
     kind: KindOf,
 ) -> Result<Vec<(PathBuf, Kind)>> {
-    let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
-    paths.sort();
-    Ok(paths
+    Ok(included(root, exclude_path)?
         .into_iter()
-        .filter(|path| {
-            !exclude_path
-                .iter()
-                .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
-        })
         .filter_map(|path| kind(&path).map(|kind| (path, kind)))
         .collect())
 }

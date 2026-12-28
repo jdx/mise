@@ -6,6 +6,7 @@ mod ci;
 mod custom;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
+mod helm;
 mod inputs;
 pub(in crate::cli) mod planner;
 
@@ -39,6 +40,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Compose files and GitHub workflows. Add --bump for numeric tags.
 /// Select kubernetes explicitly to do the same in Kubernetes manifests and
 /// Kustomize files, which docker leaves alone.
+/// Select helm explicitly to update the charts in Chart.yaml and Chart.lock.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
@@ -82,11 +84,11 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with docker or kubernetes (repeatable)
+    /// Skip this project-relative file or directory with docker, kubernetes or helm (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Skip a named GitHub Action or Docker image (repeatable)
+    /// Skip a named GitHub Action, Docker image or Helm chart (repeatable)
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
@@ -95,7 +97,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, GitHub Actions repository or Docker image from --minimum-release-age (repeatable)
+    /// Exempt a crate, GitHub Actions repository, Docker image or Helm chart from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 

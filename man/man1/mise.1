@@ -11516,6 +11516,7 @@ Select docker explicitly to pin the container images in Dockerfiles,
 Compose files and GitHub workflows. Add \-\-bump for numeric tags.
 Select kubernetes explicitly to do the same in Kubernetes manifests and
 Kustomize files, which docker leaves alone.
+Select helm explicitly to update the charts in Chart.yaml and Chart.lock.
 Select github\-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh\-actions\-lock.
 Configure additional providers with [deps.<name>.upgrade] in mise.toml.
@@ -11547,13 +11548,13 @@ Requires an explicit provider. Keeps bare Cargo requirements that already accept
 Select packages for Bundler, Cargo, Go, planners or \-\-bump (repeatable)
 .TP
 \fB\-\-exclude\-path\fR \fI<PATH>\fR
-Skip this project\-relative file or directory with docker or kubernetes (repeatable)
+Skip this project\-relative file or directory with docker, kubernetes or helm (repeatable)
 .TP
 \fB\-\-exclude\-package\fR \fI<NAME>\fR
-Skip a named GitHub Action or Docker image (repeatable)
+Skip a named GitHub Action, Docker image or Helm chart (repeatable)
 .TP
 \fB\-\-age\-exclude\fR \fI<NAME>\fR
-Exempt a crate, GitHub Actions repository or Docker image from \-\-minimum\-release\-age (repeatable)
+Exempt a crate, GitHub Actions repository, Docker image or Helm chart from \-\-minimum\-release\-age (repeatable)
 .TP
 \fB\-\-json\fR
 Print proposed changes with \-\-dry\-run for a planner or \-\-bump

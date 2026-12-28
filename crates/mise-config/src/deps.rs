@@ -40,6 +40,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "github-actions",
     "docker",
     "kubernetes",
+    "helm",
 ];
 
 /// Refresh the project's dependencies in a temporary copy of the listed files.

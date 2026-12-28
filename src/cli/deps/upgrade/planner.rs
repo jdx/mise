@@ -15,13 +15,14 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 
-use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci};
+use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, helm};
 
 /// Every planner, in the order mise's own groups run them.
 const PLANNERS: &[&dyn Planner] = &[
     &ci::actions::Actions,
     &ci::docker::Docker,
     &ci::docker::Kubernetes,
+    &helm::Helm,
 ];
 
 /// A provider that works out its edits ahead.
@@ -222,7 +223,12 @@ pub(super) async fn run(
     for change in &plan.changes {
         let path = change.path.display();
         if change.deferred {
-            info!("{path}: keeping {}: no eligible release found", change.from);
+            // An image is written with its name, and a chart's version is not.
+            let kept = match change.from.starts_with(&change.name) {
+                true => change.from.clone(),
+                false => format!("{} {}", change.name, change.from),
+            };
+            info!("{path}: keeping {kept}: no eligible release found");
             continue;
         }
         let Change { name, from, to, .. } = change;

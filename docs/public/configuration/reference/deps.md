@@ -57,6 +57,7 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.github-actions` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.docker` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.kubernetes` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.helm` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.<key>` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 
 ## Examples
@@ -242,6 +243,14 @@ sources = ["Dockerfile"]
 ```toml
 # Run this provider before `mise exec` and `mise run` when it is stale
 [deps.kubernetes]
+auto = true
+```
+
+### `deps.helm`
+
+```toml
+# Run this provider before `mise exec` and `mise run` when it is stale
+[deps.helm]
 auto = true
 ```
 
