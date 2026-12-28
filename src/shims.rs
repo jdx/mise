@@ -2640,7 +2640,7 @@ fn existing_lazy_shims(
             kept.extend(
                 names
                     .into_iter()
-                    .filter(|name| can_name_a_shim(name, scripts)),
+                    .filter(|new| can_keep_shim_as(&name, new, scripts)),
             );
         }
     }
@@ -3042,6 +3042,12 @@ fn can_name_a_shim(name: &str, scripts: bool) -> bool {
                 && name
                     .chars()
                     .all(|c| c.is_alphanumeric() || "-_.+@".contains(c)))
+}
+
+/// Whether another project's shim `existing` may be kept under the name `new`. One that stays as
+/// it is always may: only a new name puts a command into a script that was not in it before.
+fn can_keep_shim_as(existing: &str, new: &str, scripts: bool) -> bool {
+    new == existing || can_name_a_shim(new, scripts)
 }
 
 /// The name [`shim_file_names`] gave a shim file for. Unlike [`shim_name_key`] it drops one
@@ -3927,6 +3933,17 @@ mod tests {
             assert!(can_name_a_shim(name, false), "{name:?}");
             assert!(!can_name_a_shim(name, true), "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_kept_shim_gets_no_new_script_with_an_unsafe_name() {
+        assert!(can_keep_shim_as("my tool", "my tool", true));
+        assert!(can_keep_shim_as("my tool.cmd", "my tool.cmd", true));
+        assert!(can_keep_shim_as("tool.exe", "tool.cmd", true));
+        assert!(can_keep_shim_as("my tool", "my tool.exe", false));
+        // From the "exe" mode to the "file" one.
+        assert!(!can_keep_shim_as("a&b.exe", "a&b", true));
+        assert!(!can_keep_shim_as("a&b.exe", "a&b.cmd", true));
     }
 
     #[test]
