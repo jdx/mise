@@ -335,8 +335,8 @@ assert_not_contains "cat $API_LOG $API_LOG.git" "test-token"
 git remote set-url origin http://forgejo.example/team/app.git
 assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_SERVER_URL=forgejo.example mise upgrade --pr --group hex" "http://forgejo.example has no https"
 # A misspelled one stops the run rather than count as none.
-assert_fail_contains "FORGEJO_SERVER_URL='forge jo' mise upgrade --pr --group hex" "FORGEJO_SERVER_URL is \`forge jo\`, which is not a host"
-assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_SERVER_URL='forge jo' mise upgrade --pr --group hex" "FORGEJO_SERVER_URL is \`forge jo\`, which is not a host"
+assert_fail_contains "FORGEJO_SERVER_URL='forge jo' mise upgrade --pr --group hex" 'FORGEJO_SERVER_URL is `forge jo`, which is not a host'
+assert_fail_contains "MISE_UPGRADE_PR_FORGE=forgejo FORGEJO_SERVER_URL='forge jo' mise upgrade --pr --group hex" 'FORGEJO_SERVER_URL is `forge jo`, which is not a host'
 git remote set-url origin "$ORIGIN"
 export FORGEJO_SERVER_URL="$SERVER"
 
