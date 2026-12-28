@@ -486,6 +486,8 @@ Some package managers have constraints on release-age filtering:
 
 When [OSV.dev](https://osv.dev) lists an advisory for a version the project
 uses, the release that fixes it is taken at any age. Later releases still wait.
+Only the age is waived: a fix that needs `bump = true`, or that
+`exclude_packages` or `allowed_versions` leaves out, is still not taken.
 This covers:
 
 | Provider         | What is looked up                                                     | How a fix gets through                                                                                 |

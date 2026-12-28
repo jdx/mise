@@ -76,6 +76,80 @@ pub(super) fn is_config(path: &Path) -> bool {
             .is_some_and(|name| CONFIGS.contains(&name))
 }
 
+/// What mise reads of arbitre's config file.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TagConfig {
+    extends: Vec<PathBuf>,
+    update: Option<TagUpdate>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "kebab-case")]
+struct TagUpdate {
+    include_tags: Option<Globs>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Globs {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// The deepest chain of config files that arbitre follows.
+const MAX_EXTENDS: usize = 10;
+
+/// `update.include-tags` of the arbitre config file at `path`, or else of the files
+/// it extends, the last one first.
+fn include_tags(path: &Path, depth: usize) -> Result<Option<Vec<String>>> {
+    if depth > MAX_EXTENDS {
+        bail!("{} extends too many files", path.display());
+    }
+    let read = || format!("reading {}", path.display());
+    let text = std::fs::read_to_string(path).wrap_err_with(read)?;
+    let config: Option<TagConfig> = mise_util::yaml::from_str(&text).wrap_err_with(read)?;
+    let config = config.unwrap_or_default();
+    match config.update.and_then(|update| update.include_tags) {
+        Some(Globs::One(glob)) => return Ok(Some(vec![glob])),
+        Some(Globs::Many(globs)) => return Ok(Some(globs)),
+        None => {}
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    for extended in config.extends.iter().rev() {
+        if let Some(globs) = include_tags(&dir.join(extended), depth + 1)? {
+            return Ok(Some(globs));
+        }
+    }
+    Ok(None)
+}
+
+/// The config file arbitre reads when a project has none.
+fn global_config() -> Option<PathBuf> {
+    let dir = crate::env::XDG_CONFIG_HOME.as_path();
+    let mut paths = CONFIGS.iter().map(|name| {
+        let program = name.split('.').next().unwrap_or_default();
+        dir.join(program).join(name)
+    });
+    paths.find(|path| path.is_file())
+}
+
+/// Which of `tags` the arbitre config file at `path` lets an update take. A tag
+/// given on the command line would replace that choice.
+fn allowed_tags(path: Option<&Path>, tags: [String; 2]) -> Result<Vec<String>> {
+    let globs = path.map(|path| include_tags(path, 0)).transpose()?;
+    let globs = globs.flatten().unwrap_or_default();
+    if globs.is_empty() {
+        return Ok(tags.into());
+    }
+    let mut set = globset::GlobSetBuilder::new();
+    for glob in &globs {
+        set.add(globset::Glob::new(glob)?);
+    }
+    let set = set.build()?;
+    Ok(tags.into_iter().filter(|tag| set.is_match(tag)).collect())
+}
+
 #[derive(Deserialize)]
 struct Finding {
     kind: String,
@@ -500,14 +574,36 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     // A release that fixes an advisory does not wait, so each gets a run of its
     // own that takes that release at any age, and no other.
     if deadline.is_some() {
+        let config = policy
+            .map(|(path, _)| root.join(path))
+            .or_else(global_config);
         for (repo, vulnerable, fix) in action_fixes(&files).await {
+            let tags = [format!("v{fix}"), fix.clone()];
+            let tags = match allowed_tags(config.as_deref(), tags) {
+                Ok(tags) if tags.is_empty() => {
+                    warn!(
+                        "{repo} {fix} fixes an advisory, but `include-tags` in the {tool} config leaves it out"
+                    );
+                    continue;
+                }
+                Ok(tags) => tags,
+                Err(err) => {
+                    warn!(
+                        "{repo} {fix} fixes an advisory, but waits for the release age, as mise cannot tell whether the {tool} config allows it: {err:#}"
+                    );
+                    continue;
+                }
+            };
             let mut update = arbitre();
             let name = regex::escape(&repo);
             update.args([
                 "--min-age=0".into(),
                 format!("--include-action=^{name}(/.*)?$"),
                 format!("--action-rule=^{name}[/@]=cooldown:0"),
-                format!("--include-tag={{v{fix},{fix}}}"),
+                match tags.as_slice() {
+                    [tag] => format!("--include-tag={tag}"),
+                    tags => format!("--include-tag={{{}}}", tags.join(",")),
+                },
             ]);
             if let Err(err) = run(tool, update) {
                 warn!(
@@ -642,5 +738,43 @@ mod tests {
         assert_eq!(reference(&line), Some(("a/b", "v1.0.0")));
         let line = "      - uses: a/b@v1.0.0 # 2026 upgrade\n";
         assert_eq!(reference(line), Some(("a/b", "v1.0.0")));
+    }
+
+    #[test]
+    fn a_fix_has_to_be_a_tag_the_project_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        };
+        let allowed = |name: &str| {
+            let tags = ["v1.1.0".to_string(), "1.1.0".to_string()];
+            allowed_tags(Some(&dir.path().join(name)), tags).ok()
+        };
+        let both = Some(vec!["v1.1.0".to_string(), "1.1.0".to_string()]);
+        let one = Some(vec!["v1.1.0".to_string()]);
+        write("none.yaml", "rules: {}\n");
+        write("empty.yaml", "");
+        assert_eq!(allowed("none.yaml"), both);
+        assert_eq!(allowed("empty.yaml"), both);
+        write("line.yaml", "update:\n  include-tags: v1.0.*\n");
+        assert_eq!(allowed("line.yaml"), Some(vec![]));
+        write("list.yaml", "update:\n  include-tags: ['v{1,2}.*']\n");
+        assert_eq!(allowed("list.yaml"), one);
+        // The last file it extends wins, and the file itself over all of them.
+        write(
+            "extends.yaml",
+            "extends: [list.yaml, line.yaml, none.yaml]\n",
+        );
+        assert_eq!(allowed("extends.yaml"), Some(vec![]));
+        write(
+            "own.yaml",
+            "extends: [line.yaml]\nupdate:\n  include-tags: v1.*\n",
+        );
+        assert_eq!(allowed("own.yaml"), one);
+        // Nothing says what one that cannot be read allows.
+        write("broken.yaml", "extends: [missing.yaml]\n");
+        assert_eq!(allowed("broken.yaml"), None);
+        write("loop.yaml", "extends: [loop.yaml]\n");
+        assert_eq!(allowed("loop.yaml"), None);
     }
 }

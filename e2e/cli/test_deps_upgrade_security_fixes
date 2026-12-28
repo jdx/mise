@@ -226,3 +226,9 @@ rm "$API_LOG.down"
 touch "$CALLS.refuse"
 assert_contains "$upgrade github-actions 2>&1" "could not take it before the release age: no provenance"
 assert_contains "cat $workflow" "owner/bad@v1.0.0"
+
+# A tag that the project's arbitre config leaves out is not taken either.
+rm "$CALLS.refuse"
+printf 'update:\n  include-tags: v1.0.0\n' >.github/arbitre.yaml
+assert_contains "$upgrade github-actions 2>&1" 'owner/bad 1.0.1 fixes an advisory, but `include-tags` in the arbitre config leaves it out'
+assert_contains "cat $workflow" "owner/bad@v1.0.0"
