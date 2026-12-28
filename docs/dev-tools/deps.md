@@ -685,8 +685,8 @@ is sent to that host too, as with other downloads.
 Registries use HTTPS, except loopback addresses and those in
 [`oci.insecure_registries`](/configuration/settings.html#oci.insecure_registries).
 [`url_replacements`](/configuration/settings.html#url_replacements) apply only
-to Docker Hub and `ghcr.io`. A saved login is not used for a `ghcr.io` that they
-replace.
+to Docker Hub and `ghcr.io`. A saved login is not used for `ghcr.io` while
+`url_replacements` is set.
 
 ### Kubernetes images {#kubernetes}
 
