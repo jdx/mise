@@ -614,7 +614,7 @@ impl ProjectLock {
     ) -> Result<bump::Plan> {
         let project = Project::read(self)?;
         let ceilings = project.manifests.with_ceiling(selected, &self.limits)?;
-        if ceilings.is_empty() || python::has_other_lock(self) {
+        if ceilings.is_empty() || python::has_other_lock(self, &project.manifests, &ceilings) {
             return Ok(bump::Plan::default());
         }
         if !project.unclear.is_empty() {
@@ -964,6 +964,26 @@ sibling = { path = "../sibling" }
         assert_eq!(copy(same).unwrap().len(), 1);
         let other = "{ name = 'corp', url = 'https://other.example/simple' }";
         assert!(copy(other).is_err());
+    }
+
+    #[test]
+    fn a_member_with_a_poetry_lockfile_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("api");
+        std::fs::create_dir_all(&member).unwrap();
+        let text = "[project]\nname = 'api'\ndependencies = ['django<5']\n";
+        std::fs::write(member.join("pyproject.toml"), text).unwrap();
+        let manifest = "[project]\nname = 'demo'\ndependencies = ['attrs<22']\n\
+             [tool.uv.workspace]\nmembers = ['api']\n";
+        let lock = project(dir.path(), manifest);
+        let project = Project::read(&lock).unwrap();
+        let has = |name| python::has_other_lock(&lock, &project.manifests, &[name].into());
+        assert!(!has("django"));
+        std::fs::write(member.join("poetry.lock"), "").unwrap();
+        assert!(has("django"));
+        assert!(!has("attrs"));
+        std::fs::write(dir.path().join("poetry.lock"), "").unwrap();
+        assert!(has("attrs"));
     }
 
     #[test]
