@@ -281,8 +281,9 @@ without writing `flake.lock`. In CI, verify that `flake.lock` matches
 mise nix lock --check
 ```
 
-Only `mise nix lock` and `mise nix update` write `flake.lock`, and safe mode
-refuses both. Every other flake command leaves the checkout untouched. Keep
+Only `mise nix lock`, `mise nix update` and
+[`mise deps upgrade nix`](/dev-tools/deps.html#nix-flakes) write `flake.lock`, and safe mode
+refuses all three. Every other flake command leaves the checkout untouched. Keep
 these limits in mind when locking with mise:
 
 - Give each input an explicit URL such as `github:NixOS/nixpkgs/nixos-unstable`.

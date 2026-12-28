@@ -1212,6 +1212,12 @@ sources = [".github/workflows/*.yml"]
 run = "docker build -t local-app ."
 sources = ["Dockerfile"]
 `,
+  "deps.nix": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.nix]
+run = "nix develop --command true"
+sources = ["flake.nix", "flake.lock"]
+`,
   "deps.cargo": toml`
 [deps.cargo]
 run = "cargo fetch --locked"
