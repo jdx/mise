@@ -256,8 +256,9 @@ Some package managers have constraints on release-age filtering:
   `minimum_release_age = "0s"` on Cargo groups instead.
 - `bundler` requires a Bundler version that supports `bundle lock --cooldown`
   (rounded up to whole days).
-- `docker` checks Docker Hub tag push times and GitHub Container Registry
-  package creation times; if a date cannot be verified, the update is deferred.
+- `docker` checks when the registry received an image, which
+  [not every registry says](/dev-tools/deps.html#image-registries). If a date
+  cannot be verified, the update is deferred; `age_exclude` lets that image move.
 
 ### Security fixes do not wait {#security-fixes}
 

@@ -16,11 +16,13 @@ flate2 = "1"
 futures-util = "0.3"
 indexmap = { version = "2", features = ["serde"] }
 jdx-tar = "1"
+jiff = "1"
 log = "0.4"
 mise-settings = { path = "../mise-settings", version = "2026" }
 mise-system = { path = "../mise-system", version = "0.1" }
 mise-ui = { path = "../mise-ui", version = "2026" }
 mise-util = { path = "../mise-util", version = "2026", default-features = false }
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = [
   "json",
   "form",

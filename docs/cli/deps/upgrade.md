@@ -11,8 +11,8 @@ description: "Refresh project dependencies using built-in or configured upgrade 
 
 Refresh project dependencies using built-in or configured upgrade providers
 
-Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
-Compose files and GitHub workflows. Add --bump for numeric Hub tags.
+Select docker explicitly to pin the container images in Dockerfiles,
+Compose files and GitHub workflows. Add --bump for numeric tags.
 Select github-actions explicitly to update workflow references with
 arbitre. Existing actions.lock files also require gh-actions-lock.
 Configure additional providers with [deps.&lt;name>.upgrade] in mise.toml.

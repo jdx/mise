@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 
-# `mise deps upgrade docker` against a stand-in for Docker Hub and GitHub
-# Container Registry. Each image is one the stand-in knows; anything else gets
+# `mise deps upgrade docker` against a stand-in for Docker Hub, GitHub Container
+# Registry and a self-hosted registry. Each image is one the stand-in knows; anything else gets
 # the answer a registry gives for an image it does not have.
 export MISE_EXPERIMENTAL=1
 unset GITHUB_TOKEN MISE_GITHUB_TOKEN GITHUB_API_TOKEN
 
 start_http_server --handler - <<'PY'
+import base64
 import hashlib
 import http.server
 import json
@@ -62,9 +63,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if "org/private" in query["scope"][0]:
                 return self.send(403, {"errors": [{"code": "DENIED"}]})
             return self.send(200, {"token": "anonymous"})
-        if path == "v2/org/app/manifests/v1":
-            return self.send(200, {}, Docker_Content_Digest=digest("org/app:v1"))
+        if path == "v2/org/app/tags/list":
+            return self.send(200, {"tags": ["latest", "v1", "v2"]})
+        if path in ("v2/org/app/manifests/v1", "v2/org/app/manifests/v2"):
+            return self.send(200, {}, Docker_Content_Digest=digest("org/app:" + path[-2:]))
         self.send(404, {})
+
+    # The OCI distribution API, on the server's own address. `team/open` lets
+    # anyone in with a token, and `team/closed` only the user who logged in.
+    def oci(self, path):
+        host = self.headers["Host"]
+        if path == "token":
+            scope = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)["scope"][0]
+            login = "Basic " + base64.b64encode(b"me:secret").decode()
+            if "team/closed" in scope and self.headers["Authorization"] != login:
+                return self.send(401, {})
+            return self.send(200, {"token": scope.split(":")[1]})
+        repo = "/".join(path.split("/")[1:3])
+        if self.headers["Authorization"] != f"Bearer {repo}":
+            challenge = f'Bearer realm="http://{host}/token",service="{host}"'
+            return self.send(401, {}, WWW_Authenticate=challenge)
+        if path == f"v2/{repo}/tags/list":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if "last" not in query:
+                link = f'<http://127.0.0.1:1/v2/{repo}/tags/list?last=v1.9.0>; rel="next"'
+                return self.send(200, {"tags": ["latest", "v1.9.0"]}, Link=link)
+            return self.send(200, {"tags": ["v1.10.0", "v1.11.0-rc.1", "1.12.0", "v2.0.0"]})
+        _, _, tag = path.partition("/manifests/")
+        self.send(200, {}, Docker_Content_Digest=digest(f"{repo}:{tag}"))
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -72,6 +98,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.hub(path.removeprefix("/hub/"))
         if path.startswith("/ghcr/"):
             return self.ghcr(path.removeprefix("/ghcr/"))
+        if path == "/token" or path.startswith("/v2/"):
+            return self.oci(path[1:])
         self.send(500, {"message": f"unexpected request {self.path}"})
 
     do_HEAD = do_GET
@@ -160,3 +188,37 @@ rm compose.override.yaml
 # A template that is not YAML yet is left alone, with a warning.
 printf 'services:\n  db: {{ image }\n  - {image: postgres:16}\n' >compose.dev.yaml
 assert_contains "$upgrade --dry-run 2>&1" "not updating images in compose.dev.yaml"
+rm compose.dev.yaml
+
+# GitHub Container Registry tags advance too.
+cp compose.orig compose.yaml
+$upgrade --bump --package ghcr.io/org/app
+assert_contains "cat compose.yaml" "image: ghcr.io/org/app:v2@sha256:$(digest org/app:v2)"
+
+# Any other registry, through the OCI distribution API. The next page of its
+# tags is read from the registry itself, whatever host the page names.
+registry="127.0.0.1:$HTTP_PORT"
+cat >compose.yaml <<YAML
+services:
+  open: {image: $registry/team/open:v1.9.0}
+  closed: {image: $registry/team/closed:v1.9.0}
+  podman: {image: localhost/team/open:v1.9.0}
+YAML
+cp compose.yaml compose.orig
+open="$registry/team/open:v2.0.0@sha256:$(digest team/open:v2.0.0)"
+assert "$upgrade --bump --dry-run --json | jq -r '.[] | .to + \" \" + (.deferred | tostring)'" "$registry/team/closed:v1.9.0 true
+$open false"
+# It does not say when it received an image, so a release age keeps the image.
+assert_contains "$upgrade --bump --minimum-release-age 7d --package $registry/team/open 2>&1" "does not say when it received team/open:v2.0.0"
+assert "cat compose.yaml" "$(cat compose.orig)"
+$upgrade --bump --minimum-release-age 7d --package "$registry/team/open" --age-exclude "$registry/team/open"
+assert_contains "cat compose.yaml" "$open"
+# A saved login is used for the registry it is for, and no other.
+mkdir docker-config
+echo "{\"auths\": {\"$registry\": {\"auth\": \"$(printf me:secret | base64)\"}}}" >docker-config/config.json
+DOCKER_CONFIG="$PWD/docker-config" $upgrade --package "$registry/team/closed"
+assert_contains "cat compose.yaml" "$registry/team/closed:v1.9.0@sha256:$(digest team/closed:v1.9.0)"
+# One that cannot be reached holds up no other.
+printf 'FROM 127.0.0.1:1/team/app:1.0\nFROM redis:7.2\n' >Dockerfile
+assert "MISE_HTTP_RETRIES=0 $upgrade --dry-run --json --exclude-path compose.yaml | jq -r '.[] | .name + \" \" + (.deferred | tostring)'" "redis false
+127.0.0.1:1/team/app true"

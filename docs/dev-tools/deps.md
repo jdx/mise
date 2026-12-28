@@ -623,9 +623,11 @@ tools and multiple providers, configure
 
 ### Docker images
 
-Run `mise deps upgrade docker` to pin or refresh digests for public Docker
-Hub and GitHub Container Registry images. This explicit provider looks for
-literal images in:
+Run `mise deps upgrade docker` to pin or refresh the digests of container
+images on Docker Hub, GitHub Container Registry, and any other
+[registry](#image-registries) that speaks the OCI distribution API, such as
+`quay.io`, `registry.k8s.io` or one of your own. This explicit provider looks
+for literal images in:
 
 - Dockerfiles: `FROM` and `# syntax=` lines, except build stages
 - Compose files (`compose.yaml`, `compose.*.yaml`, `docker-compose*.yaml`, and
@@ -638,7 +640,8 @@ literal images in:
   it there, leave the file that builds it out with `--exclude-path`
 - GitHub workflows: job containers and services
 
-It skips values with variables and images from other registries.
+It skips values with variables, and `localhost/` images, which are Podman's name
+for images on this machine.
 
 ```sh
 mise deps upgrade docker --dry-run --json
@@ -646,19 +649,46 @@ mise deps upgrade docker --package alpine --bump --minimum-release-age 7d
 mise deps upgrade docker --exclude-path tests --exclude-package postgres:16
 ```
 
-By default, mise keeps the tag. On Docker Hub, `--bump` can also advance
-numeric tags with the same number of components and date tags with the same
-codename. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
+By default, mise keeps the tag. `--bump` can also advance numeric tags with the
+same number of components, such as `1.27` or `v1.27`, and date tags with the same
+codename. A tag that starts with `v` moves only to others that do, and tags with
+a suffix, such as `3.14-slim`, stay. Ubuntu LTS tags stay on the LTS series. Repeat `--package` with
 an image name or `name:tag` to limit the scan. An image without a tag uses
 `latest` to resolve its digest.
 
-With a release cutoff, mise checks the Docker Hub tag push time or the
-GitHub package version creation time. Reading GitHub package versions
-can require a token with package read access. If mise cannot verify the
-date, the preview marks the update as `deferred` and keeps the current
-reference. Use `--age-exclude` to exempt a specific image. An image the
-registry does not have, or does not show without a login, is also kept and
-marked as `deferred`, with a warning, while the others are updated.
+An image the registry does not have, or does not show without a login, is kept
+and marked as `deferred`, with a warning, while the others are updated. So is an
+image on a registry that mise cannot reach, unless that is Docker Hub or GitHub
+Container Registry: then the command fails.
+
+#### Registries and release ages {#image-registries}
+
+With a release cutoff, mise asks the registry when it received the image:
+
+| Registry                                              | Date                                                                                                                 |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Docker Hub                                            | The tag's push time                                                                                                  |
+| `ghcr.io`                                             | The package version's creation time, which can require a token with `read:packages` (`packages: read` in a workflow) |
+| `quay.io`                                             | When the tag was moved to the image, for public repositories                                                         |
+| `registry.k8s.io`, `gcr.io`, `*.gcr.io`, `*.pkg.dev`  | The image's upload time                                                                                              |
+| Others, such as `mcr.microsoft.com`, `public.ecr.aws` | None: the OCI distribution API has no push date, and an image's own build date can be anything                       |
+
+If mise cannot verify the date, the preview marks the update as `deferred` and
+keeps the current reference. Use `--age-exclude` to exempt an image, or
+`age_exclude` in an [`[upgrade_prs]` group](/dev-tools/update-groups.html).
+
+mise reads Docker Hub and `ghcr.io` tags without a login. For another registry,
+or a `ghcr.io` package that is not public, it uses the login that `docker login` or `podman login` saved for that registry,
+if there is one, and reads anonymously otherwise. It looks where
+[`mise oci push`](/cli/oci/push.html) does, including credential helpers, and
+sends the login only to that registry and the token service the registry names.
+A login for the registry's host in your [netrc file](/configuration/settings.html#netrc)
+is sent to that host too, as with other downloads.
+Registries use HTTPS, except loopback addresses and those in
+[`oci.insecure_registries`](/configuration/settings.html#oci.insecure_registries).
+[`url_replacements`](/configuration/settings.html#url_replacements) apply only
+to Docker Hub and `ghcr.io`. A saved login is not used for `ghcr.io` while
+`url_replacements` is set.
 
 ### GitHub Actions
 
