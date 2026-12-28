@@ -22,7 +22,7 @@ NOW = datetime.datetime.now(datetime.timezone.utc)
 PLATFORMS = ["linux_amd64", "darwin_arm64", "windows_amd64"]
 # Days since each version was published.
 PROVIDERS = {
-    "hashicorp/azurerm": {"5.0.0": 900, "5.1.0": 400, "5.2.0": 100, "5.3.0": 1, "6.1.0": 50, "7.0.0-beta1": 40},
+    "hashicorp/azurerm": {"5.0.0": 900, "5.1.0": 400, "5.2.0": 100, "5.3.0": 1, "6.1.0-rc1": 60, "6.1.0": 50, "7.0.0-beta1": 40},
     "coder/coder": {"2.5.0": 100, "2.6.0": 90},
 }
 MODULES = {"acme/vpc/aws": {"5.0.0": 900, "5.1.0": 100, "6.2.0": 50}}
@@ -241,6 +241,20 @@ assert_succeed "mise deps upgrade terraform"
 versions=$(awk -F'"' '/^provider/ {entry = $2} /^  version/ {print entry, $2}' deploy/.terraform.lock.hcl)
 assert "echo '$versions'" "registry.opentofu.org/hashicorp/azurerm 5.3.0
 registry.terraform.io/hashicorp/azurerm 5.1.0"
+
+# From a prerelease, --bump goes to the release, for the platform the lock had.
+cat >deploy/main.tf <<'HCL'
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "6.1.0-rc1" }
+  }
+}
+HCL
+lock registry.terraform.io 6.1.0-rc1 "6.1.0-rc1" "$(h1 hashicorp/azurerm 6.1.0-rc1 darwin_arm64)" "$(zh hashicorp/azurerm 6.1.0-rc1 darwin_arm64)" >deploy/.terraform.lock.hcl
+assert_succeed "mise deps upgrade terraform --bump --package hashicorp/azurerm"
+lock registry.terraform.io 6.1.0 "6.1.0" "${new[@]:2}" >../expected
+assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
+assert_contains "cat deploy/main.tf" 'version = "6.1.0" }'
 
 # A constraint of a module that is elsewhere is in the lock alone, and holds.
 reset

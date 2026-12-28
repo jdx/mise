@@ -209,8 +209,8 @@ impl Registry {
         Ok(base.join(&format!("{}{rest}", package.path))?)
     }
 
-    /// Every release of `package`, newest first, without prereleases, which
-    /// Terraform only takes when a constraint names one.
+    /// Every release of `package`, newest first. Prereleases are among them, as a
+    /// lock file can be at one.
     pub(super) async fn releases(&self, package: &Package) -> Result<Vec<Release>> {
         if let Some(releases) = self.releases.lock().await.get(package) {
             return Ok(releases.clone());
@@ -231,7 +231,7 @@ impl Registry {
                 let version = Version::parse(listed.version.trim_start_matches('v')).ok()?;
                 let platforms = listed.platforms.into_iter();
                 let platforms = platforms.map(|p| format!("{}_{}", p.os, p.arch));
-                version.pre.is_empty().then(|| Release {
+                Some(Release {
                     version,
                     platforms: platforms.collect(),
                 })

@@ -594,7 +594,8 @@ enum Found {
 }
 
 impl Search<'_> {
-    /// The newest release after `current` that `fits`.
+    /// The newest release after `current` that `fits`. A prerelease is not one:
+    /// Terraform only takes those that a constraint names.
     async fn newest(
         &self,
         current: Option<&Version>,
@@ -604,6 +605,7 @@ impl Search<'_> {
         let newer = releases
             .into_iter()
             .map(|release| release.version)
+            .filter(|version| version.pre.is_empty())
             .filter(|version| current.is_none_or(|current| version > current) && fits(version));
         let mut found = Found::Current;
         for version in newer {
