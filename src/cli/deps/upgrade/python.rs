@@ -252,33 +252,39 @@ impl Found {
     }
 }
 
-/// Whether the project of `lock`, or a member of it that requires one of `names`,
-/// has a lockfile of another tool too, which would no longer match requirements
-/// that are raised for this one. Says so.
-pub(super) fn has_other_lock(
+/// Those of `names` to raise. A lockfile of another tool next to the one in `lock`
+/// would no longer match any of them, and one next to a member's manifest would not
+/// match what that member limits. Says so.
+pub(super) fn without_other_locks<'a>(
     lock: &ProjectLock,
     manifests: &Manifests,
-    names: &BTreeSet<&str>,
-) -> bool {
+    mut names: BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
     let other = match lock.provider {
         "uv" => "poetry.lock",
         _ => "uv.lock",
     };
-    let found = manifests.found.iter();
-    let found = found.filter(|found| names.contains(found.name.as_str()));
-    let mut paths = found.map(|found| &found.path).chain([&lock.lockfile]);
-    let path = paths.find_map(|path| {
-        let path = path.with_file_name(other);
-        path.exists().then_some(path)
-    });
-    if let Some(path) = &path {
+    if !names.is_empty() && lock.lockfile.with_file_name(other).exists() {
         warn!(
-            "not raising requirements for {}: {} would no longer match pyproject.toml",
-            lock.provider,
-            crate::file::display_path(path)
+            "not raising requirements for {}: {other} would no longer match pyproject.toml",
+            lock.provider
         );
+        return BTreeSet::new();
     }
-    path.is_some()
+    for found in &manifests.found {
+        let path = found.path.with_file_name(other);
+        if clauses::has_ceiling(&found.clauses)
+            && path.exists()
+            && names.remove(found.name.as_str())
+        {
+            warn!(
+                "not raising requirements of {}: {} would no longer match",
+                found.name,
+                crate::file::display_path(path)
+            );
+        }
+    }
+    names
 }
 
 /// The requirements of a project, as its manifests have them.

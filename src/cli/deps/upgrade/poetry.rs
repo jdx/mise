@@ -265,7 +265,8 @@ impl ProjectLock {
     ) -> Result<bump::Plan> {
         let manifests = read(self)?;
         let ceilings = manifests.with_ceiling(selected, &self.limits)?;
-        if ceilings.is_empty() || python::has_other_lock(self, &manifests, &ceilings) {
+        let ceilings = python::without_other_locks(self, &manifests, ceilings);
+        if ceilings.is_empty() {
             return Ok(bump::Plan::default());
         }
         let lockfile = std::fs::read_to_string(&self.lockfile)?;
