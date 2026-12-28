@@ -137,8 +137,14 @@ impl Repository {
         let digest = response
             .headers()
             .get("docker-content-digest")
-            .wrap_err_with(|| format!("{url} has no digest"))?;
-        Ok(digest.to_str()?.to_string())
+            .wrap_err_with(|| format!("{url} has no digest"))?
+            .to_str()?;
+        static SHA256: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("^sha256:[0-9a-f]{64}$").unwrap());
+        if !SHA256.is_match(digest) {
+            bail!("{url} has no SHA-256 digest");
+        }
+        Ok(digest.to_string())
     }
 
     /// Every tag of the repository.
