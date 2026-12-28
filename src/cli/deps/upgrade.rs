@@ -1595,6 +1595,7 @@ mod tests {
             age_exclude: Default::default(),
             fixes: Default::default(),
             security: Some(Default::default()),
+            selected: vec![],
             limits: Default::default(),
             cutoff: None,
             command: DepsCommand {
