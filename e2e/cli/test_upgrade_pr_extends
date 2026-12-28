@@ -224,6 +224,7 @@ cargo = ["*"]
 source_urls = ["https://example.test/*"]
 docker = ["*"]
 git-submodule = ["*"]
+nix = ["*"]
 exclude_paths = ["vendor"]
 exclude_packages = ["postgres"]
 minimum_release_age = "0s"
@@ -237,11 +238,13 @@ cp sub/mise.toml ../sub.toml
 cat >>sub/mise.toml <<'TOML'
 
 [deps.locks.upgrade]
-files = ["package-lock.json", "Cargo.lock"]
+files = ["package-lock.json", "Cargo.lock", "flake.lock"]
 run = "true"
 TOML
 echo '{}' >sub/package.json
 echo '{}' >sub/package-lock.json
+echo '{}' >sub/flake.nix
+echo '{}' >sub/flake.lock
 touch sub/Cargo.toml sub/Cargo.lock
 mise trust -q sub
 project_with <<<"[upgrade_prs]
@@ -259,7 +262,7 @@ groups.mixed.source_urls = ["https://example.test/*"]
 TOML
 assert_fail_contains "mise upgrade --pr --dry-run 2>&1" "source_urls applies only to cargo"
 mv ../sub.toml sub/mise.toml
-rm sub/package.json sub/package-lock.json sub/Cargo.toml sub/Cargo.lock
+rm sub/package.json sub/package-lock.json sub/Cargo.toml sub/Cargo.lock sub/flake.nix sub/flake.lock
 # One the project names itself still has to exist.
 project_with <<TOML
 [upgrade_prs]
