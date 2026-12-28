@@ -1218,6 +1218,12 @@ sources = ["Dockerfile"]
 run = "kubectl apply -k k8s"
 sources = ["k8s/**/*.yaml", "k8s/**/*.yml"]
 `,
+  "deps.nix": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.nix]
+run = "nix develop --command true"
+sources = ["flake.nix", "flake.lock"]
+`,
   "deps.cargo": toml`
 [deps.cargo]
 run = "cargo fetch --locked"

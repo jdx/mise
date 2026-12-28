@@ -41,6 +41,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "docker",
     "kubernetes",
     "git-submodule",
+    "nix",
 ];
 
 /// Refresh the project's dependencies in a temporary copy of the listed files.

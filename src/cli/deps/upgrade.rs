@@ -4,6 +4,7 @@ mod bump;
 mod cargo_lock;
 mod ci;
 mod custom;
+mod flakes;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod inputs;
@@ -44,6 +45,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
 /// Select git-submodule explicitly to move submodules to newer commits of
 /// their branch, or from one version tag to the next.
+/// Select nix explicitly to update the inputs in flake.lock, without Nix.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
@@ -81,7 +83,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, submodules, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, submodules, Nix inputs, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
@@ -89,7 +91,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
-    /// Skip a named GitHub Action, Docker image or git submodule (repeatable)
+    /// Skip a named GitHub Action, Docker image, git submodule or Nix flake input (repeatable)
     #[usage(long, value_name = "NAME")]
     exclude_package: Vec<String>,
 
@@ -116,14 +118,14 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, the files docker, kubernetes and github-actions edit, or
-    /// the commits git-submodule records) to the `mise/deps-<provider>`
-    /// branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to
-    /// the `origin` remote, and opens or updates a pull request against the
-    /// current branch (`--pr-base`). A change to any other tracked file stops
-    /// the pull request, and new files it does not own are left out. The tools
-    /// it runs do not see GitHub token variables. The checkout is left as it
-    /// was.
+    /// --bump edits, the files docker, kubernetes and github-actions edit,
+    /// flake.lock, or the commits git-submodule records) to the
+    /// `mise/deps-<provider>` branch, or `mise/deps` without a provider
+    /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
+    /// a pull request against the current branch (`--pr-base`). A change to any
+    /// other tracked file stops the pull request, and new files it does not own
+    /// are left out. The tools it runs do not see GitHub token variables. The
+    /// checkout is left as it was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
     /// that changes nothing closes the pull request mise opened once every

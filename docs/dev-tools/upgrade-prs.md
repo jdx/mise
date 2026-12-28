@@ -62,6 +62,7 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                         |
 | `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                       |
 | `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch             |
+| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                  |
 
 With these built-in groups:
 
@@ -74,7 +75,8 @@ With these built-in groups:
   [`minimum_release_age`](/configuration/settings.html#minimum_release_age)
   setting says. `go get` and custom providers with a `run` command run without
   mise's release-age filter (`go get` takes the newest release, while a custom
-  `run` command chooses its own versions). Cargo before 1.97 cannot hold back
+  `run` command chooses its own versions), and so do Nix flake inputs, which
+  follow the branch `flake.nix` names. Cargo before 1.97 cannot hold back
   releases either: it takes the newest release with a warning unless you set
   `minimum_release_age` explicitly, which it then reports as an error.
 - Images in Kubernetes manifests are left alone; [add a `kubernetes`
