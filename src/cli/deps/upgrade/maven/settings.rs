@@ -176,7 +176,10 @@ impl Settings {
     /// The settings of the user and those of the Maven installation, or the ones
     /// `.mvn/maven.config` names instead.
     pub(super) fn read(root: &Path, tools: &Tools) -> Result<Self> {
-        let config = match std::fs::read_to_string(root.join(".mvn/maven.config")) {
+        // Maven looks for that directory above a module too.
+        let mut above = root.ancestors();
+        let top = above.find(|dir| dir.join(".mvn").is_dir()).unwrap_or(root);
+        let config = match std::fs::read_to_string(top.join(".mvn/maven.config")) {
             Ok(config) => config,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(err) => return Err(err).wrap_err("reading .mvn/maven.config"),

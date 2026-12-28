@@ -291,6 +291,42 @@ assert_contains "$upgrade --bump --dry-run 2>&1" "keeping com.corp:auth: the mod
 assert_not_contains "cat $REQUESTS" "/central/com/corp"
 assert "$upgrade --package com.acme:log --dry-run --json | jq -r '.[].to'" "1.10"
 
+# A module reads the .mvn directory above it. Its settings can be written over lines.
+mkdir -p .mvn
+cat >.mvn/settings.xml <<XML
+<settings>
+  <!-- everything from here -->
+  <mirrors>
+    <mirror>
+      <!-- the one -->
+      <id>all</id>
+      <mirrorOf>*</mirrorOf>
+      <url>http://127.0.0.1:$HTTP_PORT/corp</url>
+    </mirror>
+  </mirrors>
+  <servers>
+    <server>
+      <id>all</id>
+      <username>me</username>
+      <password>secret</password>
+    </server>
+  </servers>
+</settings>
+XML
+printf -- '-s\n%s\n' "$PWD/.mvn/settings.xml" >.mvn/maven.config
+mkdir -p b
+cat >b/pom.xml <<'XML'
+<project>
+  <groupId>com.corp</groupId><artifactId>b</artifactId><version>1</version>
+  <dependencies>
+    <dependency><groupId>com.corp</groupId><artifactId>auth</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+XML
+: >"$REQUESTS"
+assert "cd b && $upgrade --bump --dry-run --json | jq -r '.[].to'" "1.1"
+assert_not_contains "cat $REQUESTS" "/central/"
+
 # Entities are not read.
 mkdir ../entity
 cd ../entity || exit

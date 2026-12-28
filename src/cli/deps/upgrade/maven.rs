@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
-use eyre::{OptionExt, Result};
+use eyre::{OptionExt, Result, WrapErr};
 use itertools::Itertools;
 use jiff::Timestamp;
 
@@ -88,7 +88,47 @@ fn plain(path: &Path) -> Option<PathBuf> {
     Some(plain)
 }
 
+/// The text of the file at `path`, whether mise can edit it, and what it says.
+fn read_pom(root: &Path, path: &Path) -> Result<(String, bool, Pom)> {
+    let (text, is_editable) = xml::decoded(std::fs::read(root.join(path))?);
+    let dir = root.join(path);
+    let dir = dir.parent().unwrap_or(root).display().to_string();
+    let pom = Pom::parse(&text, &dir)?;
+    Ok((text, is_editable, pom))
+}
+
 impl Project {
+    /// Adds the parents that the search for files leaves out: links, and what Git
+    /// ignores. What they say counts, and mise edits none of them.
+    fn add_missed(&mut self, root: &Path, paths: &[PathBuf]) -> Result<()> {
+        let mut next: Vec<_> = self.poms.keys().cloned().collect();
+        while let Some(path) = next.pop() {
+            let Some(parent) = &self.poms[&path].parent else {
+                continue;
+            };
+            let near = parent.path.as_ref();
+            let near = near.and_then(|near| plain(&path.parent()?.join(near)));
+            let Some(near) = near else { continue };
+            for file in [near.clone(), near.join("pom.xml")] {
+                let is_known = paths.contains(&file) || self.poms.contains_key(&file);
+                if is_known || !root.join(&file).is_file() {
+                    continue;
+                }
+                let read = read_pom(root, &file);
+                let (.., pom) = read.wrap_err_with(|| format!("reading {}", file.display()))?;
+                if pom.package.as_ref() != Some(&parent.package) {
+                    continue;
+                }
+                let own = self.own.entry(parent.package.clone());
+                own.or_insert_with(|| file.clone());
+                self.poms.insert(file.clone(), pom);
+                next.push(file);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn read(root: &Path, exclude: &[PathBuf]) -> Result<Self> {
         let mut project = Self {
             files: BTreeMap::new(),
@@ -97,18 +137,12 @@ impl Project {
             pins: vec![],
             used: BTreeMap::new(),
         };
-        for path in super::ci::included(root, &[])? {
+        let paths = super::ci::included(root, &[])?;
+        for path in paths.iter().cloned() {
             if !path.ends_with("pom.xml") && !path.ends_with(".mvn/extensions.xml") {
                 continue;
             }
-            let read = || -> Result<(String, bool, Pom)> {
-                let (text, is_editable) = xml::decoded(std::fs::read(root.join(&path))?);
-                let dir = root.join(&path);
-                let dir = dir.parent().unwrap_or(root).display().to_string();
-                let pom = Pom::parse(&text, &dir)?;
-                Ok((text, is_editable, pom))
-            };
-            match read() {
+            match read_pom(root, &path) {
                 Ok((text, is_editable, pom)) => {
                     if let Some(package) = &pom.package {
                         project.own.insert(package.clone(), path.clone());
@@ -124,6 +158,7 @@ impl Project {
                 Err(err) => warn_once!("not updating {}: {err}", path.display()),
             }
         }
+        project.add_missed(root, &paths)?;
         let mut pins = vec![];
         let mut used_by: BTreeMap<Taken, BTreeSet<_>> = BTreeMap::new();
         // The versions that have to stay, such as those of the project's modules.
@@ -729,6 +764,24 @@ mod tests {
             ]),
             []
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_that_is_a_link_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: String| std::fs::write(dir.path().join(path), text).unwrap();
+        std::fs::create_dir(dir.path().join("app")).unwrap();
+        write(
+            "shared.xml",
+            pom("parent", "<properties><v>1.0</v></properties>"),
+        );
+        std::os::unix::fs::symlink("shared.xml", dir.path().join("pom.xml")).unwrap();
+        let app = format!("{PARENT}{}", dependency("a:x", "${v}"));
+        write("app/pom.xml", pom("app", &app));
+        let project = Project::read(dir.path(), &[]).unwrap();
+        assert_eq!(project.chain("app/pom.xml".as_ref()).len(), 2);
+        assert!(project.pins.is_empty() && project.files.len() == 1);
     }
 
     #[test]
