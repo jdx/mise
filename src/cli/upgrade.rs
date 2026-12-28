@@ -1478,7 +1478,14 @@ impl Upgrade {
             {
                 let count = bump_outdated.len();
                 let noun = if count == 1 { "update" } else { "updates" };
-                info!("{count} {noun} outside configured version ranges (mise outdated --bump)");
+                let scope = match self.scope() {
+                    ConfigScope::GlobalOnly => " --global",
+                    ConfigScope::LocalOnly => " --no-global",
+                    ConfigScope::All | ConfigScope::SystemOnly => "",
+                };
+                info!(
+                    "{count} {noun} outside configured version ranges (mise outdated --bump{scope})"
+                );
             } else if !bump_outdated.is_empty() {
                 let hidden = bump_outdated.len().saturating_sub(MAX_OUT_OF_RANGE_UPDATES);
                 let mut updates = bump_outdated
