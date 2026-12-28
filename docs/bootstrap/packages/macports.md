@@ -72,8 +72,8 @@ itself.
 is not built yet when `macports.conf` sets `buildfromsource never`. When that
 happens, mise runs `port -N upgrade <port>` for each port in turn, so the others
 still upgrade, then exits with an error that names the ports that failed. mise
-does not use `port -p` for this, because MacPorts 2.12 can then deactivate the
-installed version of a port whose upgrade failed.
+does not use `port -p` for this, because up to MacPorts 2.11 it can exit
+successfully after a port failed.
 
 Only the active version of a port counts as installed. A port that is installed
 but inactive is reported as missing, and `port install` activates it again.

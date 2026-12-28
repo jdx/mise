@@ -107,9 +107,8 @@ fn run(port: &str, args: Vec<String>, opts: &InstallOpts) -> Result<()> {
 /// own so one bad port does not hold back the rest. Ports the first run already
 /// upgraded are no-ops in the second.
 ///
-/// `port -p` is meant for this but is not safe: in MacPorts 2.12 a port whose
-/// new version fails to install still has its old version deactivated, and up to
-/// 2.11 the exit status is that of the last port only.
+/// `port -p` also carries on after a failure, but up to MacPorts 2.11 its exit
+/// status is that of the last port only, so an earlier failure would be missed.
 fn upgrade_each_on_failure(
     pkgs: &[PackageRequest],
     mut run: impl FnMut(&[PackageRequest]) -> Result<()>,
