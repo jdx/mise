@@ -4,6 +4,7 @@ mod bump;
 mod cargo_lock;
 mod ci;
 mod custom;
+mod exempt;
 mod flakes;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
@@ -717,7 +718,7 @@ impl ProjectLock {
     }
 
     // Run the manager against copies, keeping partial writes out of the checkout.
-    fn refresh_isolated(
+    async fn refresh_isolated(
         &self,
         mut cmd: DepsCommand,
         env: &BTreeMap<String, String>,
@@ -751,6 +752,10 @@ impl ProjectLock {
                 .insert(1, format!("--lockfile={}", output.display()));
         }
         execute(&cmd)?;
+        if self.provider == "bundler" {
+            let copy = dir.join("Gemfile.lock");
+            self.take_gem_fixes(&cmd, &copy, &execute).await?;
+        }
         if tidy {
             // go get leaves checksums in go.sum that nothing uses any more.
             cmd.args = vec!["mod".into(), "tidy".into(), cmd.args.swap_remove(1)];
@@ -947,6 +952,8 @@ pub(in crate::cli) struct PlannedChange {
     /// The page of the release it moves to, where the name and version alone
     /// tell its address.
     pub release: Option<String>,
+    /// The provider that planned it, if a built-in one did.
+    pub planner: Option<&'static str>,
 }
 
 impl PlannedChange {
@@ -1418,7 +1425,8 @@ pub(in crate::cli) async fn run_updates(
             lock.check_files()
         };
         if matches!(lock.provider, "bundler" | "go") {
-            lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())?;
+            lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())
+                .await?;
         } else if lock.verifies_cargo() {
             let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
             let contents = lock.update_cargo(&cmd, accepted, execute).await?;
@@ -1450,6 +1458,8 @@ pub(in crate::cli) async fn run_updates(
             }
         } else if lock.provider == "npm" && !lock.limits.is_empty() {
             lock.update_npm(cmd, &env, &remove, execute).await?;
+        } else if lock.provider == "uv" {
+            lock.update_uv(&cmd, execute).await?;
         } else {
             execute(&cmd)?;
         }

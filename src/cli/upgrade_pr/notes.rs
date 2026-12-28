@@ -1374,6 +1374,7 @@ mod tests {
             to: "def".into(),
             shown: Some(("v4.0.0".into(), "v5.0.0".into())),
             release: Some("https://github.com/actions/cache/releases/tag/v5.0.0".into()),
+            planner: Some("github-actions"),
         };
         // Its own registry's packages are not looked up in the public one.
         let asked = |names: &[(&str, bool)]| {

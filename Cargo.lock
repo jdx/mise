@@ -7389,6 +7389,7 @@ dependencies = [
  "opentelemetry_sdk",
  "packslip",
  "path-absolutize",
+ "pep440_rs",
  "petgraph",
  "phf 0.14.0",
  "phf_codegen 0.14.0",

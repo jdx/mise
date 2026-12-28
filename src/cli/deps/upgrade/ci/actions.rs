@@ -1,5 +1,6 @@
 //! arbitre owns release selection and editing. Keep its work in a
 //! scratch repo until every workflow and the optional lockfile agree.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -10,10 +11,11 @@ use regex::Regex;
 use serde::Deserialize;
 use std::sync::{Arc, LazyLock};
 
-use super::super::DepsUpgrade;
 use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
+use super::super::{DepsUpgrade, advisories};
 use super::{files, workflow};
 use crate::args::ToolArg;
+use crate::audit::Release;
 use crate::cli::upgrade_pr::{SavedFiles, links, sidecar_dirs};
 use crate::config::Config;
 use crate::toolset::env_cache::CachedEnv;
@@ -80,12 +82,15 @@ struct Finding {
     message: String,
 }
 
-fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
-    static USE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
+/// A line that uses an action, with what is before it, its name, its reference
+/// and the version in the comment.
+static USE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
         r##"^([ \t]*(?:- )?uses:[ \t]*['"]?)([\w./-]+)@([^\s'"#]+)['"]?[ \t]*(?:#[ \t]*(v?[0-9][\w.+-]*))?"##
     ).unwrap()
-    });
+});
+
+fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     let (Some(before), Some(after)) = (USE.captures(old), USE.captures(new)) else {
         bail!("unexpected {tool} edit in {}", path.display());
     };
@@ -267,6 +272,83 @@ fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<
     Ok(())
 }
 
+/// Runs `update`, arbitre, which edits the workflows of its directory. It fails
+/// on an action whose releases arbitre could not verify.
+fn run(tool: &str, mut update: Command) -> Result<()> {
+    let output = update
+        .output()
+        .wrap_err_with(|| format!("running {tool} update"))?;
+    if !output.status.success() {
+        bail!("{tool} update failed with {}", output.status);
+    }
+    for finding in
+        serde_json::from_slice::<Option<Vec<Finding>>>(&output.stdout)?.unwrap_or_default()
+    {
+        if finding.kind == "update-unverified" {
+            bail!("{}", finding.message);
+        }
+    }
+    Ok(())
+}
+
+/// `current` with the lines of `updated` that `takes` accepts, given the change
+/// from `before` and the current line. All three have the same lines but for the
+/// versions of actions.
+fn merge(
+    tool: &str,
+    path: &Path,
+    [before, current, updated]: [&str; 3],
+    takes: impl Fn(&Change, &str) -> bool,
+) -> Result<String> {
+    if updated == current {
+        return Ok(updated.to_string());
+    }
+    let mut result = String::new();
+    let mut lines = updated.split_inclusive('\n');
+    for (old, current) in before
+        .split_inclusive('\n')
+        .zip(current.split_inclusive('\n'))
+    {
+        let Some(new) = lines.next() else {
+            bail!("{tool} removed workflow lines")
+        };
+        let is_taken = current != new && takes(&changed(tool, path, old, new)?, current);
+        result.push_str(if is_taken { new } else { current });
+    }
+    if lines.next().is_some() {
+        bail!("{tool} added workflow lines")
+    }
+    Ok(result)
+}
+
+/// The action a line uses, and its version: the one the comment next to a commit
+/// gives, or else the tag.
+fn reference(line: &str) -> Option<(&str, &str)> {
+    let uses = USE.captures(line)?;
+    let version = uses.get(4).or(uses.get(3))?;
+    Some((uses.get(2)?.as_str(), version.as_str()))
+}
+
+/// For each repository of actions, a version that `files` use, as the last of
+/// each has it, and the release that fixes an advisory for it. A failed lookup
+/// only means that the fixes wait.
+async fn action_fixes(files: &[(PathBuf, String, String)]) -> BTreeSet<(String, String, String)> {
+    let lines = files.iter().flat_map(|(_, _, after)| after.lines());
+    let used = lines.filter_map(reference);
+    let used = used.map(|(name, version)| (name.to_string(), version.to_string()));
+    let used: BTreeSet<_> = used.collect();
+    match advisories::ActionAdvisories::read().await {
+        Ok(Some(known)) => known.fixes(&used),
+        Ok(None) => BTreeSet::new(),
+        Err(err) => {
+            warn_once!(
+                "could not look up advisories for GitHub Actions, so releases that fix one wait for the release age too: {err:#}"
+            );
+            BTreeSet::new()
+        }
+    }
+}
+
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     let lock = root.join(LOCK);
     if lock.is_symlink() || (lock.try_exists()? && dunce::canonicalize(&lock)? != lock) {
@@ -351,25 +433,30 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     } else {
         "arbitre"
     };
-    let mut update = command(tool);
-    update.args(["update", "--apply", "--format=json"]);
-    // Without it, a reference that names a tag gets the new tag, and one that
-    // names a commit still gets a commit. The project's policy can ask for it.
-    if !opts.keep_tags {
-        update.arg("--freeze");
-    }
     let policy = configs.iter().min_by_key(|(path, _)| {
         CONFIGS
             .iter()
             .position(|name| path.file_name().is_some_and(|f| f == *name))
     });
-    if let Some((path, _)) = policy {
-        let mut arg = std::ffi::OsString::from("--config-file=");
-        arg.push(root.join(path));
-        update.arg(arg);
-    }
+    let arbitre = || {
+        let mut update = command(tool);
+        update.args(["update", "--apply", "--format=json"]);
+        // Without it, a reference that names a tag gets the new tag, and one that
+        // names a commit still gets a commit. The project's policy can ask for it.
+        if !opts.keep_tags {
+            update.arg("--freeze");
+        }
+        if let Some((path, _)) = policy {
+            let mut arg = std::ffi::OsString::from("--config-file=");
+            arg.push(root.join(path));
+            update.arg(arg);
+        }
+        update
+    };
+    let mut update = arbitre();
     let now = crate::duration::process_now();
-    if let Some(deadline) = cutoff(opts)? {
+    let deadline = cutoff(opts)?;
+    if let Some(deadline) = deadline {
         let day = 86_400_000_000_000_i128;
         let age = (now.as_nanosecond() - deadline.as_nanosecond()).max(0);
         update.arg(format!("--min-age={}", (age + day - 1) / day));
@@ -388,55 +475,65 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             regex::escape(name)
         ));
     }
-    let output = update
-        .output()
-        .wrap_err_with(|| format!("running {tool} update"))?;
-    if !output.status.success() {
-        bail!("{tool} update failed with {}", output.status);
+    run(tool, update)?;
+    let takes = |change: &Change| {
+        (opts.package.is_empty() || opts.package.contains(&change.name))
+            && !opts.exclude_package.contains(&change.name)
+            && (opts.bump || !change.breaking)
+    };
+    let mut files = Vec::new();
+    for (path, before) in inputs {
+        let copy = work.join(&path);
+        let updated = std::fs::read_to_string(&copy)?;
+        let after = merge(tool, &path, [&before, &before, &updated], |change, _| {
+            takes(change)
+        })?;
+        std::fs::write(copy, &after)?;
+        files.push((path, before, after));
     }
-    for finding in
-        serde_json::from_slice::<Option<Vec<Finding>>>(&output.stdout)?.unwrap_or_default()
-    {
-        if finding.kind == "update-unverified" {
-            bail!("{}", finding.message);
+    // A release that fixes an advisory does not wait, so each gets a run of its
+    // own that takes that release at any age, and no other.
+    if deadline.is_some() {
+        for (repo, vulnerable, fix) in action_fixes(&files).await {
+            let mut update = arbitre();
+            let name = regex::escape(&repo);
+            update.args([
+                "--min-age=0".into(),
+                format!("--include-action=^{name}(/.*)?$"),
+                format!("--action-rule=^{name}[/@]=cooldown:0"),
+                format!("--include-tag={{v{fix},{fix}}}"),
+            ]);
+            if let Err(err) = run(tool, update) {
+                warn!(
+                    "{repo} {fix} fixes an advisory, but {tool} could not take it before the release age: {err:#}"
+                );
+            }
+            for (path, before, after) in &mut files {
+                let copy = work.join(&*path);
+                let updated = std::fs::read_to_string(&copy)?;
+                *after = merge(tool, path, [before, after, &updated], |change, current| {
+                    takes(change)
+                        && advisories::action_repo(&change.name) == repo
+                        && reference(current).is_some_and(|(_, version)| version == vulnerable)
+                        && Release::parse("GitHub Actions", change.shown_to())
+                            == Release::parse("GitHub Actions", &fix)
+                })?;
+                std::fs::write(copy, &*after)?;
+            }
         }
     }
     let mut plan = Plan::default();
     // The policy chose these pins: stop if it changes before they are written.
-    for (path, text) in configs {
-        plan.edit(root, &path, text.clone(), text);
+    for (path, text) in &configs {
+        plan.edit(root, path, text.clone(), text.clone());
     }
-    for (path, before) in inputs {
-        let copy = work.join(&path);
-        let updated = std::fs::read_to_string(&copy)?;
-        if updated == before {
-            plan.edit(root, &path, before, updated);
-            continue;
-        }
-        let mut result = String::new();
-        let mut lines = updated.split_inclusive('\n');
-        for old in before.split_inclusive('\n') {
-            let Some(new) = lines.next() else {
-                bail!("{tool} removed workflow lines")
-            };
+    for (path, before, after) in files {
+        for (old, new) in before.lines().zip(after.lines()) {
             if old != new {
-                let change = changed(tool, &path, old, new)?;
-                if (opts.package.is_empty() || opts.package.contains(&change.name))
-                    && !opts.exclude_package.contains(&change.name)
-                    && (opts.bump || !change.breaking)
-                {
-                    plan.changes.push(change);
-                    result.push_str(new);
-                    continue;
-                }
+                plan.changes.push(changed(tool, &path, old, new)?);
             }
-            result.push_str(old);
         }
-        if lines.next().is_some() {
-            bail!("{tool} added workflow lines")
-        }
-        std::fs::write(copy, &result)?;
-        plan.edit(root, &path, before, result);
+        plan.edit(root, &path, before, after);
     }
     if !opts.dry_run && !plan.changes.is_empty() && root.join(LOCK).try_exists()? {
         let original = std::fs::read_to_string(root.join(LOCK))?;

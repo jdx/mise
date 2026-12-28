@@ -1,0 +1,553 @@
+//! How uv and Bundler take one release that fixes an advisory before it is old
+//! enough. Neither can name that release: uv moves one package's cutoff, and
+//! Bundler shortens its cooldown for a whole run. Both let in what else was
+//! published by then, so what they lock is checked, and put back when it is too
+//! young.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use eyre::{Result, bail, eyre};
+use itertools::Itertools;
+use jiff::Timestamp;
+use serde::Deserialize;
+
+use super::{DepsCommand, ProjectLock};
+use crate::audit::Release;
+use crate::cli::upgrade_pr::lock_changes::all_packages;
+use crate::http::HTTP;
+
+/// A name, a version, and when its first and last files were published.
+type Published = BTreeMap<(String, String), (Timestamp, Timestamp)>;
+
+/// What uv may take of one package after the cutoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Exemption {
+    version: String,
+    /// When the last file of that version was published.
+    published: Timestamp,
+    /// Whether uv is told to take no other version. That can conflict with a
+    /// requirement, so only when it took one that is too young.
+    pinned: bool,
+}
+
+type Exemptions = BTreeMap<String, Exemption>;
+
+impl ProjectLock {
+    /// Runs `cmd`, uv, with a later cutoff for the packages that have a fix, and
+    /// for the ones the lockfile already holds in a younger version. Without the
+    /// second, the run after a fix would move it back.
+    pub(super) async fn update_uv(
+        &self,
+        cmd: &DepsCommand,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<()> {
+        let Some(cutoff) = self.cutoff else {
+            return execute(cmd);
+        };
+        let before = std::fs::read_to_string(&self.lockfile)?;
+        let mut exemptions = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
+            // uv says itself what is wrong with it.
+            debug!("could not read {}: {err:#}", self.lockfile.display());
+            Default::default()
+        });
+        for (name, version) in self.newest_fixes() {
+            match pypi_release(&name, &version).await {
+                Ok((first, _)) if first <= cutoff => {}
+                Ok((_, published)) => {
+                    let exemption = Exemption {
+                        version,
+                        published,
+                        pinned: false,
+                    };
+                    exemptions.insert(name, exemption);
+                }
+                Err(err) => warn!(
+                    "{name} {version} fixes an advisory, but waits for the release age, as mise cannot tell when it was published: {err:#}"
+                ),
+            }
+        }
+        self.run_uv(cmd, &before, cutoff, exemptions, execute)
+    }
+
+    /// Runs uv until every version it locks is old enough or one of `exemptions`,
+    /// with fewer of them each time.
+    fn run_uv(
+        &self,
+        cmd: &DepsCommand,
+        before: &str,
+        cutoff: Timestamp,
+        mut exemptions: Exemptions,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            let result = execute(&exempted(cmd, &exemptions));
+            if exemptions.is_empty() {
+                return result;
+            }
+            let dropped = match result {
+                // A pin that no requirement takes, or a uv without the option.
+                Err(err) => {
+                    debug!("uv failed with releases exempt from the release age: {err:#}");
+                    let pinned = exemptions.values().any(|e| e.pinned);
+                    let names = exemptions.iter().filter(|(_, e)| !pinned || e.pinned);
+                    names.map(|(name, _)| name.clone()).collect_vec()
+                }
+                Ok(()) => {
+                    let after = std::fs::read_to_string(&self.lockfile)?;
+                    let young = self.too_young(before, &after, cutoff)?;
+                    if young.is_empty() {
+                        return Ok(());
+                    }
+                    // Whatever is too young came with an exemption: its own, or
+                    // else that of a package it is not known to belong to.
+                    let (own, other): (Vec<_>, Vec<_>) = young
+                        .into_iter()
+                        .partition(|name| exemptions.contains_key(name));
+                    let mut dropped = vec![];
+                    for name in own {
+                        let exemption = exemptions.get_mut(&name).expect("just looked up");
+                        if exemption.pinned {
+                            dropped.push(name);
+                        } else {
+                            exemption.pinned = true;
+                        }
+                    }
+                    if !other.is_empty() {
+                        dropped = exemptions.keys().cloned().collect();
+                    }
+                    if std::fs::read_to_string(&self.lockfile)? == after {
+                        crate::file::write_atomic(&self.lockfile, before)?;
+                    }
+                    dropped
+                }
+            };
+            self.check_files()?;
+            for name in dropped {
+                if let Some(exemption) = exemptions.remove(&name)
+                    && self.is_fix(&name, &exemption.version)
+                {
+                    warn!(
+                        "{name} {} fixes an advisory, but waits for the release age, as uv cannot take it without another release that is too young",
+                        exemption.version
+                    );
+                }
+            }
+        }
+    }
+
+    /// The newest fix of each package, as its registry names it.
+    fn newest_fixes(&self) -> impl Iterator<Item = (String, String)> {
+        let fixes = self.fixes.releases.iter();
+        fixes.filter_map(|(name, fixes)| Some((name.clone(), fixes.last()?.to_string())))
+    }
+
+    /// The versions that uv.lock holds although they were published after
+    /// `cutoff`. Not one with an advisory, which may move back.
+    fn locked_after(&self, contents: &str, cutoff: Timestamp) -> Result<Exemptions> {
+        let mut exemptions = Exemptions::new();
+        for ((name, version), (first, published)) in uv_dates(contents)? {
+            if first <= cutoff || self.fixes.is_affected(&name, &version) {
+                continue;
+            }
+            // Of several versions, the last cutoff lets in the others too.
+            let known = exemptions.get(&name);
+            if known.is_none_or(|known: &Exemption| known.published < published) {
+                let exemption = Exemption {
+                    version,
+                    published,
+                    pinned: false,
+                };
+                exemptions.insert(name, exemption);
+            }
+        }
+        Ok(exemptions)
+    }
+
+    /// The packages with a version in uv.lock that is neither old enough, nor a
+    /// fix, nor was there `before`.
+    fn too_young(&self, before: &str, after: &str, cutoff: Timestamp) -> Result<BTreeSet<String>> {
+        let before = all_packages(&self.lockfile, before)?;
+        let young = uv_dates(after)?
+            .into_iter()
+            .filter(|(package, (first, _))| {
+                *first > cutoff && !before.contains(package) && !self.is_fix(&package.0, &package.1)
+            });
+        Ok(young.map(|((name, _), _)| name).collect())
+    }
+
+    /// Moves the gems with a fix that `cmd`, an ordinary Bundler update, left at
+    /// an older version in the lockfile at `copy`. Each goes on its own, with a
+    /// cooldown that ends when the fix was published.
+    pub(super) async fn take_gem_fixes(
+        &self,
+        cmd: &DepsCommand,
+        copy: &Path,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<()> {
+        let Some(cutoff) = self.cutoff else {
+            return Ok(());
+        };
+        let named = cmd.args.iter().skip_while(|arg| *arg != "--update").skip(1);
+        let only: BTreeSet<_> = named.filter(|arg| !arg.starts_with('-')).collect();
+        let mut gems = Gems {
+            lock: self,
+            cmd,
+            copy,
+            cutoff,
+            dates: Default::default(),
+        };
+        for (name, fixes) in &self.fixes.releases {
+            if self.limits.excludes(name) || !(only.is_empty() || only.contains(name)) {
+                continue;
+            }
+            let before = std::fs::read_to_string(copy)?;
+            let current = all_packages(copy, &before)?
+                .into_iter()
+                .filter(|(gem, _)| gem == name)
+                .filter_map(|(_, version)| self.release(&version))
+                .min();
+            let Some(fix) = current.and_then(|at| fixes.iter().find(|fix| **fix > at)) else {
+                continue;
+            };
+            let reason = match gems.take(name, fix, &before, &execute).await {
+                Ok(true) => continue,
+                Ok(false) => "Bundler cannot take it without another release that is too young, or a requirement rules it out".to_string(),
+                Err(err) => format!("{err:#}"),
+            };
+            crate::file::write(copy, &before)?;
+            warn!(
+                "{name} {fix} fixes an advisory, but is not taken before the release age: {reason}"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Gems that move before the release age, in a copy of Gemfile.lock.
+struct Gems<'a> {
+    lock: &'a ProjectLock,
+    cmd: &'a DepsCommand,
+    copy: &'a Path,
+    cutoff: Timestamp,
+    /// When each version of a gem was published.
+    dates: BTreeMap<String, BTreeMap<String, Timestamp>>,
+}
+
+impl Gems<'_> {
+    /// Updates `name` to `fix`, and whatever that needs. False when Bundler does
+    /// not, which leaves something else in the lockfile.
+    async fn take(
+        &mut self,
+        name: &str,
+        fix: &Release,
+        before: &str,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<bool> {
+        let published = self.published(name, &fix.to_string()).await?;
+        if published <= self.cutoff {
+            // Its age did not hold it back, so nothing here can move it.
+            return Ok(true);
+        }
+        let days = Timestamp::now().duration_since(published).as_hours() / 24;
+        // The first keeps to the locked version's own line where it can. Several
+        // lines often get a fix on the same day.
+        for level in ["--patch", "--minor", "--major"] {
+            crate::file::write(self.copy, before)?;
+            if let Err(err) = execute(&gem_update(self.cmd, name, level, days)) {
+                debug!("bundler did not update {name}: {err:#}");
+                continue;
+            }
+            let after = std::fs::read_to_string(self.copy)?;
+            if self.is_taken(name, before, &after).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `name` moved to a fix, and nothing moved that is neither one nor
+    /// old enough.
+    async fn is_taken(&mut self, name: &str, before: &str, after: &str) -> Result<bool> {
+        if let Err(err) = self.lock.limits.check(self.copy, before, after) {
+            debug!("{err:#}");
+            return Ok(false);
+        }
+        let before = all_packages(self.copy, before)?;
+        let after = all_packages(self.copy, after)?;
+        let mut taken = false;
+        for (gem, version) in after.difference(&before) {
+            if self.lock.is_fix(gem, version) {
+                taken |= gem == name;
+                continue;
+            }
+            let version = version.split('-').next().unwrap_or_default();
+            // One that is not on rubygems.org has no date there.
+            match self.published(gem, version).await {
+                Ok(published) if published <= self.cutoff => {}
+                Ok(_) => return Ok(false),
+                Err(err) => {
+                    debug!("{err:#}");
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    async fn published(&mut self, name: &str, version: &str) -> Result<Timestamp> {
+        #[derive(Deserialize)]
+        struct Gem {
+            number: String,
+            created_at: Timestamp,
+        }
+        if !self.dates.contains_key(name) {
+            let url = format!("https://rubygems.org/api/v1/versions/{name}.json");
+            let gems: Vec<Gem> = HTTP.json(url).await?;
+            let mut dates = BTreeMap::new();
+            for gem in gems {
+                // Each platform has its own date. All have to be old enough.
+                let date = dates.entry(gem.number).or_insert(gem.created_at);
+                *date = gem.created_at.max(*date);
+            }
+            self.dates.insert(name.to_string(), dates);
+        }
+        let date = self.dates[name].get(version).copied();
+        date.ok_or_else(|| eyre!("rubygems.org does not say when {name} {version} was published"))
+    }
+}
+
+/// `cmd`, a Bundler update, for `name` alone, with a cooldown of `days`.
+fn gem_update(cmd: &DepsCommand, name: &str, level: &str, days: i64) -> DepsCommand {
+    let mut cmd = cmd.clone();
+    let options = cmd.args.iter().take_while(|arg| *arg != "--update");
+    let options = options.filter(|arg| !arg.starts_with("--cooldown="));
+    let mut args = options.cloned().collect_vec();
+    args.push(format!("--cooldown={days}"));
+    args.extend(["--update", name, "--conservative", level].map(str::to_string));
+    cmd.description =
+        format!("bundle lock --update {name} --conservative {level} (fixes an advisory)");
+    cmd.args = args;
+    cmd
+}
+
+/// `cmd`, an update with uv, with `exemptions` from its cutoff.
+fn exempted(cmd: &DepsCommand, exemptions: &Exemptions) -> DepsCommand {
+    let mut cmd = cmd.clone();
+    for (name, exemption) in exemptions {
+        let version = &exemption.version;
+        // The whole second after it: uv records this in uv.lock, and an index and
+        // the lockfile give a date with a different precision.
+        let until = Timestamp::from_second(exemption.published.as_second() + 1)
+            .unwrap_or(exemption.published);
+        cmd.args
+            .push(format!("--exclude-newer-package={name}={until}"));
+        if exemption.pinned {
+            cmd.args
+                .push(format!("--upgrade-package={name}=={version}"));
+        }
+    }
+    cmd
+}
+
+/// When PyPI got the first and the last file of a version.
+async fn pypi_release(name: &str, version: &str) -> Result<(Timestamp, Timestamp)> {
+    #[derive(Deserialize)]
+    struct Project {
+        urls: Vec<File>,
+    }
+    #[derive(Deserialize)]
+    struct File {
+        upload_time_iso_8601: Timestamp,
+    }
+    let url = format!("https://pypi.org/pypi/{name}/{version}/json");
+    let project: Project = HTTP.json(url).await?;
+    let dates = project.urls.iter().map(|file| file.upload_time_iso_8601);
+    match dates.minmax().into_option() {
+        Some(dates) => Ok(dates),
+        None => bail!("PyPI has no files of it"),
+    }
+}
+
+/// The versions in uv.lock with the dates of their files. An index need not give
+/// any.
+fn uv_dates(contents: &str) -> Result<Published> {
+    #[derive(Deserialize)]
+    struct Lock {
+        #[serde(default)]
+        package: Vec<Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+        version: Option<String>,
+        sdist: Option<File>,
+        #[serde(default)]
+        wheels: Vec<File>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct File {
+        upload_time: Option<String>,
+    }
+    let lock: Lock = toml::from_str(contents)?;
+    let packages = lock.package.into_iter().filter_map(|package| {
+        let files = package.sdist.iter().chain(&package.wheels);
+        let dates = files.filter_map(|file| file.upload_time.as_ref()?.parse().ok());
+        let dates = dates.minmax().into_option()?;
+        Some(((package.name, package.version?), dates))
+    });
+    Ok(packages.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::cli::deps::upgrade::advisories::Fixes;
+
+    const CUTOFF: &str = "2026-01-10T00:00:00Z";
+
+    fn uv_lock(packages: &[(&str, &str, &str)]) -> String {
+        let packages = packages.iter().map(|(name, version, date)| {
+            format!(
+                "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\nsdist = {{ url = \"x\", upload-time = \"{date}T00:00:00Z\" }}\n"
+            )
+        });
+        packages.collect()
+    }
+
+    fn lock(dir: &Path, fixes: &[(&str, &str)]) -> ProjectLock {
+        let mut found = Fixes::default();
+        for (name, version) in fixes {
+            let release = Release::parse("PyPI", version).unwrap();
+            let releases = found.releases.entry(name.to_string()).or_default();
+            releases.insert(release);
+        }
+        ProjectLock {
+            provider: "uv",
+            manifest: dir.join("pyproject.toml"),
+            lockfile: dir.join("uv.lock"),
+            age_exclude: Default::default(),
+            fixes: found.into(),
+            cutoff: Some(CUTOFF.parse().unwrap()),
+            limits: Default::default(),
+            command: DepsCommand {
+                program: "uv".into(),
+                args: vec!["lock".into(), "--upgrade".into()],
+                env: Default::default(),
+                cwd: None,
+                description: String::new(),
+                inline: false,
+            },
+        }
+    }
+
+    fn exemption(version: &str, date: &str) -> Exemption {
+        Exemption {
+            version: version.into(),
+            published: format!("{date}T00:00:00Z").parse().unwrap(),
+            pinned: false,
+        }
+    }
+
+    /// Runs uv, which locks what `resolve` gives for its arguments, and returns
+    /// the arguments of each run.
+    fn run(
+        lock: &ProjectLock,
+        before: &str,
+        exemptions: Exemptions,
+        resolve: impl Fn(&str) -> Result<String>,
+    ) -> Vec<String> {
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, before).unwrap();
+        let runs = RefCell::new(vec![]);
+        let execute = |cmd: &DepsCommand| {
+            // Each starts from the same lockfile.
+            assert_eq!(std::fs::read_to_string(&lock.lockfile)?, before);
+            let args = cmd.args[2..].join(" ");
+            runs.borrow_mut().push(args.clone());
+            Ok(std::fs::write(&lock.lockfile, resolve(&args)?)?)
+        };
+        let cutoff = lock.cutoff.unwrap();
+        lock.run_uv(&lock.command, before, cutoff, exemptions, execute)
+            .unwrap();
+        runs.into_inner()
+    }
+
+    #[test]
+    fn uv_takes_a_fix_and_no_other_young_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock(dir.path(), &[("a", "1.0.1")]);
+        let before = uv_lock(&[("a", "1.0.0", "2025-01-01")]);
+        let fixed = uv_lock(&[("a", "1.0.1", "2026-01-12")]);
+        let fixes = || Exemptions::from([("a".into(), exemption("1.0.1", "2026-01-12"))]);
+        let until = "--exclude-newer-package=a=2026-01-12T00:00:01Z";
+        let read = || std::fs::read_to_string(&lock.lockfile).unwrap();
+
+        assert_eq!(run(&lock, &before, fixes(), |_| Ok(fixed.clone())), [until]);
+        assert_eq!(read(), fixed);
+
+        // Another young release comes first, until uv has to take the fix.
+        let other = uv_lock(&[("a", "2.0.0", "2026-01-11")]);
+        let pinned = format!("{until} --upgrade-package=a==1.0.1");
+        let runs = run(&lock, &before, fixes(), |args| {
+            Ok(match args.contains("==") {
+                true => fixed.clone(),
+                false => other.clone(),
+            })
+        });
+        assert_eq!(runs, [until, &pinned]);
+        assert_eq!(read(), fixed);
+
+        // A requirement rules the fix out, so it waits like any other release.
+        let runs = run(&lock, &before, fixes(), |args| match args {
+            "" => Ok(before.clone()),
+            args if args.contains("==") => bail!("no solution"),
+            _ => Ok(other.clone()),
+        });
+        assert_eq!(runs, [until, &pinned, ""]);
+        assert_eq!(read(), before);
+    }
+
+    #[test]
+    fn uv_keeps_a_young_version_that_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = lock(dir.path(), &[]);
+        let contents = uv_lock(&[
+            ("a", "1.0.1", "2026-01-12"),
+            ("b", "1.0.0", "2026-01-01"),
+            ("c", "3.0.0", "2026-01-11"),
+        ]);
+        let mut fixes = Fixes::default();
+        fixes.affected.insert(("c".into(), "3.0.0".into()), vec![]);
+        lock.fixes = fixes.into();
+        let cutoff = lock.cutoff.unwrap();
+        // The advisory lets `c` move back to an older version.
+        assert_eq!(
+            lock.locked_after(&contents, cutoff).unwrap(),
+            Exemptions::from([("a".into(), exemption("1.0.1", "2026-01-12"))])
+        );
+    }
+
+    #[test]
+    fn bundler_updates_one_gem_with_a_shorter_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = lock(dir.path(), &[]).command;
+        let args = ["lock", "--lockfile=x", "--cooldown=7", "--update", "b"];
+        cmd.args = args.map(str::to_string).to_vec();
+        assert_eq!(
+            gem_update(&cmd, "a", "--patch", 2).args,
+            [
+                "lock",
+                "--lockfile=x",
+                "--cooldown=2",
+                "--update",
+                "a",
+                "--conservative",
+                "--patch"
+            ]
+        );
+    }
+}
