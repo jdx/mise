@@ -5704,6 +5704,8 @@ pub struct DirectoryCapture<'a> {
     nested: Vec<&'a FileRequest>,
     live: &'a Path,
     stored: &'a Path,
+    /// see [`Self::respelled`]
+    respelled: Vec<(PathBuf, PathBuf)>,
 }
 
 impl<'a> DirectoryCapture<'a> {
@@ -5724,12 +5726,15 @@ impl<'a> DirectoryCapture<'a> {
                     && other.target.starts_with(live)
             })
             .collect();
-        Self {
+        let mut capture = Self {
             request,
             nested,
             live,
             stored,
-        }
+            respelled: vec![],
+        };
+        capture.respelled = capture.plan_respelled();
+        capture
     }
 
     /// The excluded paths the source holds, relative to it: before a capture
@@ -5777,11 +5782,15 @@ impl<'a> DirectoryCapture<'a> {
             let entry = entry?;
             let rel = entry.path().strip_prefix(dir)?;
             let is_dir = entry.file_type().is_dir();
-            if !self.excludes(rel)? {
+            let live = if dir == self.stored {
+                self.live_path(rel)
+            } else {
+                self.live.join(rel)
+            };
+            if !self.excludes(rel, &live)? {
                 others |= !is_dir;
                 continue;
             }
-            let live = self.live.join(rel);
             let entry_inside = |e: &&FileRequest| e.target != live && e.target.starts_with(&live);
             if is_dir && self.nested.iter().any(entry_inside) {
                 // another entry deploys something in here, so each path beneath
@@ -5796,8 +5805,50 @@ impl<'a> DirectoryCapture<'a> {
         Ok((excluded, others))
     }
 
-    fn excludes(&self, rel: &Path) -> Result<bool> {
-        let live = self.live.join(rel);
+    /// Where the path `rel` in the source deploys to.
+    pub fn live_path(&self, rel: &Path) -> PathBuf {
+        self.live.join(target_rel(self.request, rel))
+    }
+
+    /// Where an excluded path the source held as `rel` belongs once the source
+    /// is replaced. A capture may have stored its directory `dot-name` as
+    /// `.name`, and one directory must not be kept under both names.
+    pub fn restored_path(&self, rel: &Path) -> Result<PathBuf> {
+        let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else {
+            return Ok(rel.to_path_buf());
+        };
+        if !self.request.dot_prefix {
+            return Ok(rel.to_path_buf());
+        }
+        let mut dir = PathBuf::new();
+        for component in parent.components() {
+            let kept = dir.join(component);
+            let other = component.as_os_str().to_str().and_then(|name| {
+                name.strip_prefix("dot-")
+                    .map(|rest| format!(".{rest}"))
+                    .or_else(|| name.strip_prefix('.').map(|rest| format!("dot-{rest}")))
+            });
+            dir = match other.map(|name| dir.join(name)) {
+                Some(other)
+                    if !self.stored.join(&kept).is_dir() && self.stored.join(&other).is_dir() =>
+                {
+                    other
+                }
+                _ => kept,
+            };
+        }
+        let restored = dir.join(name);
+        // a pattern may name the directory as it was spelled
+        if self.excludes(&restored, &self.live_path(&restored))? {
+            Ok(restored)
+        } else {
+            Ok(rel.to_path_buf())
+        }
+    }
+
+    /// Whether `rel`, in the directory or its source, is left out of a capture.
+    /// It deploys to `live`.
+    fn excludes(&self, rel: &Path, live: &Path) -> Result<bool> {
         let owner = self
             .nested
             .iter()
@@ -5806,23 +5857,34 @@ impl<'a> DirectoryCapture<'a> {
         if owner.is_some_and(|owner| !self.captures_source_of(owner)) {
             return Ok(true);
         }
-        // names are matched as the source holds them: a capture stores them as
-        // they are in the live directory, in a `dot_prefix` tree too
-        let (request, rel) = match owner {
+        let (request, depth) = match owner {
             Some(owner) if !matches!(owner.mode, FileMode::SymlinkEach | FileMode::Copy) => {
                 return Ok(false);
             }
-            Some(owner) => (*owner, live.strip_prefix(&owner.target)?.to_path_buf()),
-            None if rel.as_os_str().is_empty() => return Ok(false),
-            None => (
-                self.request,
-                self.stored.strip_prefix(&self.request.source)?.join(rel),
+            Some(owner) => (
+                *owner,
+                owner.target.strip_prefix(self.live)?.components().count(),
             ),
+            None => (self.request, 0),
         };
-        if rel.as_os_str().is_empty() {
+        if rel.components().count() == depth {
             return Ok(false);
         }
-        Ok(is_excluded(&rel, &request.exclude))
+        // names are matched as the source holds them: a capture stores them as
+        // they are in the live directory, in a `dot_prefix` tree too, until it
+        // is respelled
+        let prefix = match owner {
+            Some(_) => PathBuf::new(),
+            None => self
+                .stored
+                .strip_prefix(&self.request.source)?
+                .to_path_buf(),
+        };
+        let matches = |rel: &Path| {
+            let rel = prefix.join(rel.components().skip(depth).collect::<PathBuf>());
+            is_excluded(&rel, &request.exclude)
+        };
+        Ok(matches(rel) || matches(&self.respelled_path(rel)))
     }
 
     /// Whether capturing the live target of `entry` writes the source it
@@ -5856,31 +5918,75 @@ impl<'a> DirectoryCapture<'a> {
     /// A capture stores names as they are in the live directory. These are the
     /// paths in the source to rename, in order, for the entries that deploy
     /// from another spelling of one.
-    pub fn respelled(&self) -> Vec<(PathBuf, PathBuf)> {
-        let captured = self
+    pub fn respelled(&self) -> &[(PathBuf, PathBuf)] {
+        &self.respelled
+    }
+
+    /// A directory on the way to an entry's source is renamed as a whole, so
+    /// that what else is in it is not left under the other name.
+    fn plan_respelled(&self) -> Vec<(PathBuf, PathBuf)> {
+        let stored = lexical_normalize(self.stored);
+        let mut renames = vec![];
+        // where the renames so far leave each live path
+        let mut located = HashMap::from([(self.live.to_path_buf(), stored.clone())]);
+        for entry in self
             .nested
             .iter()
             .filter(|entry| self.captures_source_of(entry))
             .sorted_by_key(|entry| entry.target.components().count())
-            .collect_vec();
-        captured
-            .iter()
-            .filter_map(|entry| {
-                // an entry around this one was renamed before it
-                let (live, stored) = captured
-                    .iter()
-                    .rfind(|outer| {
-                        outer.target != entry.target && entry.target.starts_with(&outer.target)
-                    })
-                    .map_or((self.live, self.stored), |outer| {
-                        (outer.target.as_path(), outer.source.as_path())
-                    });
-                let stored = lexical_normalize(stored);
-                let to = lexical_normalize(&entry.source);
-                let from = stored.join(entry.target.strip_prefix(live).ok()?);
-                (from != to).then_some((from, to))
-            })
-            .collect()
+        {
+            let source = lexical_normalize(&entry.source);
+            let (Ok(live_rel), Ok(source_rel)) = (
+                entry.target.strip_prefix(self.live),
+                source.strip_prefix(&stored),
+            ) else {
+                continue;
+            };
+            let (mut live, mut wanted) = (self.live.to_path_buf(), stored.clone());
+            for (name, spelling) in live_rel.components().zip(source_rel.components()) {
+                let parent = located[&live].clone();
+                let in_place = parent == wanted;
+                live.push(name);
+                wanted.push(spelling);
+                let is_entry = live == entry.target;
+                if located.contains_key(&live) && !is_entry {
+                    continue;
+                }
+                let from = located
+                    .get(&live)
+                    .cloned()
+                    .unwrap_or_else(|| parent.join(name));
+                // two entries may spell the directory they share differently:
+                // the first decides, and the other's own path moves alone
+                let to = if in_place || is_entry {
+                    wanted.clone()
+                } else {
+                    from.clone()
+                };
+                if from != to {
+                    renames.push((from, to.clone()));
+                }
+                located.insert(live.clone(), to);
+            }
+        }
+        renames
+    }
+
+    /// The path the captured `rel` has once the source is respelled.
+    fn respelled_path(&self, rel: &Path) -> PathBuf {
+        let stored = lexical_normalize(self.stored);
+        let mut path = stored.join(rel);
+        for (from, to) in &self.respelled {
+            if let Ok(rest) = path.strip_prefix(from) {
+                path = if rest.as_os_str().is_empty() {
+                    to.clone()
+                } else {
+                    to.join(rest)
+                };
+            }
+        }
+        path.strip_prefix(&stored)
+            .map_or_else(|_| rel.to_path_buf(), Path::to_path_buf)
     }
 }
 

@@ -1685,7 +1685,7 @@ mod tests {
         let mut deployed: Vec<_> = deployed.iter().map(|entry| &entry.target).collect();
         deployed.sort();
         assert_eq!(deployed, [&live.join("own.bak"), &live.join("sub")]);
-        assert_eq!(capture.respelled(), vec![]);
+        assert!(capture.respelled().is_empty());
         file::rename(&live, &stored)?;
         let excluded = capture.excluded()?;
         let expected = [
@@ -1708,8 +1708,17 @@ mod tests {
         file::create_dir_all(live.join(".sub"))?;
         file::write(live.join(".rc"), "rc")?;
         file::write(live.join(".sub/.inner"), "inner")?;
+        file::create_dir_all(live.join(".foo"))?;
+        file::write(live.join(".foo/foo"), "foo")?;
+        // `.mid` has no entry, but what is in it does
+        file::create_dir_all(live.join(".mid"))?;
+        for name in ["a", "b", "c", "skipped"] {
+            file::write(live.join(".mid").join(name), name)?;
+        }
         let group: GroupToml = toml::from_str(&format!(
-            "root = {root:?}\ntarget = {target:?}\ndot_prefix = true\n[entries]\n{rc:?} = {{ mode = \"copy\" }}\n{sub:?} = {{}}\n{inner:?} = {{ mode = \"copy\" }}",
+            "root = {root:?}\ntarget = {target:?}\ndot_prefix = true\nexclude = [\"*.bak\", \"/app/dot-foo/anchored\", \"/app/dot-mid/skipped\"]\n[entries]\n{rc:?} = {{ mode = \"copy\" }}\n{sub:?} = {{ exclude = [\"local\"] }}\n{inner:?} = {{ mode = \"copy\" }}\n{a:?} = {{ mode = \"copy\" }}\n{b:?} = {{ source = \"app/.mid/b\", mode = \"copy\" }}",
+            a = live.join(".mid/a"),
+            b = live.join(".mid/b"),
             root = dir.path().join("root"),
             target = dir.path().join("home"),
             rc = live.join(".rc"),
@@ -1725,10 +1734,13 @@ mod tests {
         let (files, _) = expand_group("common", group, dir.path(), &origin, &None)?;
         let stored = dir.path().join("root/app");
         let capture = files::DirectoryCapture::new(&files[0], &files, &live, &stored);
-        assert_eq!(capture.deployed_entries().len(), 3);
-        let mut respelled = capture.respelled();
+        assert_eq!(capture.deployed_entries().len(), 5);
+        let mut respelled = capture.respelled().to_vec();
         respelled.sort();
         let mut expected = vec![
+            (stored.join(".mid"), stored.join("dot-mid")),
+            // its entry names another spelling of the directory
+            (stored.join("dot-mid/b"), stored.join(".mid/b")),
             (stored.join(".rc"), stored.join("dot-rc")),
             (stored.join(".sub"), stored.join("dot-sub")),
             (
@@ -1738,9 +1750,21 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(respelled, expected);
-        file::create_dir_all(dir.path().join("root"))?;
+        // what an earlier capture stored is judged by the same entries
+        file::create_dir_all(stored.join("dot-sub"))?;
+        file::write(stored.join("dot-sub/local"), "local")?;
+        file::write(stored.join("dot-sub/old"), "old")?;
+        file::write(stored.join("dot-rc"), "old")?;
+        assert_eq!(capture.excluded()?, [PathBuf::from("dot-sub/local")]);
+        file::remove_all(&stored)?;
         file::rename(&live, &stored)?;
-        assert_eq!(capture.excluded()?, Vec::<PathBuf>::new());
+        assert_eq!(capture.excluded()?, [PathBuf::from(".mid/skipped")]);
+        // an excluded file goes where its directory is now, unless only the
+        // old spelling is excluded
+        let restored = |rel: &str| capture.restored_path(Path::new(rel));
+        assert_eq!(restored("dot-foo/a.bak")?, Path::new(".foo/a.bak"));
+        assert_eq!(restored("dot-foo/anchored")?, Path::new("dot-foo/anchored"));
+        assert_eq!(restored("dot-gone/a.bak")?, Path::new("dot-gone/a.bak"));
         Ok(())
     }
 
