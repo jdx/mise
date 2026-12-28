@@ -27,11 +27,11 @@ pub(super) struct Fixes {
     /// For each package, the releases that fix an advisory for a version the
     /// lockfile holds.
     pub releases: BTreeMap<String, BTreeSet<Release>>,
-    /// The advisories for each package and version that has any.
-    pub affected: BTreeMap<(String, String), Vec<Advisory>>,
-    /// For npm, the locked versions without an advisory of packages that have
-    /// one for another version, such as a fix that an earlier run took.
+    /// For npm, the locked versions of packages with an advisory that an older one
+    /// would not be better than, such as a fix that an earlier run took.
     kept: BTreeMap<String, BTreeSet<Release>>,
+    /// The versions with an advisory that an older one may not have.
+    pub worse: BTreeSet<(String, String)>,
 }
 
 impl Fixes {
@@ -40,10 +40,11 @@ impl Fixes {
         self.releases.is_empty() && self.kept.is_empty()
     }
 
-    /// Whether `version` of `name` has an advisory.
-    pub(super) fn is_affected(&self, name: &str, version: &str) -> bool {
-        self.affected
-            .contains_key(&(name.to_string(), version.to_string()))
+    /// Whether `version` of `name` has an advisory that an older one may not have,
+    /// as a compromised release does.
+    pub(super) fn is_worse(&self, name: &str, version: &str) -> bool {
+        self.worse
+            .contains(&(name.to_string(), version.to_string()))
     }
 }
 
@@ -323,14 +324,31 @@ impl ProjectLock {
                 versions.push((version, held(ids)));
             }
         }
+        // A fix can have an advisory that the version before it had too.
+        let is_worse = |package: &OsvPackage, version: &str, ids: &Vec<String>| {
+            !ids.is_empty()
+                && Release::parse(&package.ecosystem, version).is_none_or(|version| {
+                    let advisories = held(ids);
+                    // One whose details are missing says nothing.
+                    advisories.len() < ids.len()
+                        || !advisories
+                            .iter()
+                            .all(|a| a.is_older_than(package, &version))
+                })
+        };
+        let worse = locked.iter().zip(&ids);
+        let worse = worse.filter(|((package, version), ids)| is_worse(package, version, ids));
+        let worse: BTreeSet<_> = worse
+            .map(|((package, version), _)| (package.name.clone(), version.clone()))
+            .collect();
         // Embedded aube moves a version back that is too young, but for these. The
         // others keep them, or say when one was published.
         let mut kept: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         if self.provider == "npm" {
             let packages = locked.iter().map(|(package, _)| package.clone());
             let packages = audit::known_packages(packages.unique().collect()).await?;
-            for ((package, version), ids) in locked.iter().zip(&ids) {
-                if ids.is_empty()
+            for (package, version) in &locked {
+                if !worse.contains(&(package.name.clone(), version.clone()))
                     && packages.contains(package)
                     && let Some(version) = self.release(version)
                 {
@@ -339,10 +357,6 @@ impl ProjectLock {
                 }
             }
         }
-        let affected = locked.iter().zip(&ids).filter(|(_, ids)| !ids.is_empty());
-        let affected = affected
-            .map(|((package, version), ids)| ((package.name.clone(), version.clone()), held(ids)))
-            .collect();
         let found = locked.into_iter().zip(&ids);
         let candidates = found.filter_map(|((package, version), ids)| {
             let locked = versions.get(&package).cloned().unwrap_or_default();
@@ -350,8 +364,8 @@ impl ProjectLock {
         });
         let mut candidates = candidates.collect_vec();
         let mut fixes = Fixes {
-            affected,
             kept,
+            worse,
             ..Default::default()
         };
         for _ in 0..MAX_ROUNDS {
@@ -560,6 +574,23 @@ impl ActionAdvisories {
     /// to its commit gives it. A short one such as `v4` is a tag that moves, so
     /// only what affects every release it can stand for counts.
     fn affecting(&self, package: &OsvPackage, version: &str) -> Vec<Advisory> {
+        self.of(package, version, Advisory::affects_all)
+    }
+
+    /// The advisories that an action at `version` can have: for a tag that moves,
+    /// also what affects some of the releases it can stand for.
+    fn possible(&self, package: &OsvPackage, version: &str) -> Vec<Advisory> {
+        self.of(package, version, Advisory::affects_any)
+    }
+
+    /// The advisories for an action at `version`, which `affects` tells for a tag
+    /// that moves, given the first and last release it can stand for.
+    fn of(
+        &self,
+        package: &OsvPackage,
+        version: &str,
+        affects: impl Fn(&Advisory, &OsvPackage, &Release, &Release) -> bool,
+    ) -> Vec<Advisory> {
         let Some(first) = Release::parse(ACTIONS, version) else {
             return vec![];
         };
@@ -571,9 +602,9 @@ impl ActionAdvisories {
             _ => None,
         };
         let last = last.and_then(|last| Release::parse(ACTIONS, &last));
-        let affects = |advisory: &&Advisory| {
-            advisory.affects(package, &first)
-                && last.iter().all(|last| advisory.affects(package, last))
+        let affects = |advisory: &&Advisory| match &last {
+            Some(last) => affects(advisory, package, &first, last),
+            None => advisory.affects(package, &first),
         };
         self.0.iter().filter(affects).cloned().collect()
     }
@@ -651,7 +682,7 @@ pub(in crate::cli) async fn fixed_actions<'a>(
     let mut fixed = vec![];
     for (name, from, to) in moved {
         let package = action_package(name);
-        let left = known.affecting(&package, to);
+        let left = known.possible(&package, to);
         // Nothing says what a commit without a version has.
         if Release::parse(ACTIONS, to).is_none() {
             continue;

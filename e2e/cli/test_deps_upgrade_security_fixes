@@ -110,7 +110,7 @@ cat >bin/bundle <<'SH'
 echo "$*" >>bundle.calls
 for arg; do case $arg in --lockfile=*) lock=${arg#*=} ;; esac; done
 case "$*" in
-  *"--cooldown=3 --update demo --conservative --patch") sed 's/demo (.*/demo (1.0.0.1)/' "$lock" >new && cat new >"$lock" ;;
+  *"--cooldown=3 --update demo --conservative --patch") sed 's/demo (.*/demo (1.0.0.1)/; s/internal (1.0.0)/internal (1.1.0)/' "$lock" >new && cat new >"$lock" ;;
   *"--cooldown=7 --update") ;;
   *) exit 1 ;;
 esac
@@ -166,6 +166,23 @@ assert_succeed "$upgrade bundler"
 assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
 assert "wc -l <bundle.calls | tr -d ' '" "2"
 
+# When the fix needs a gem from another source too, that has no date to go by, and
+# rubygems.org is not told its name.
+cat >Gemfile.lock <<'LOCK'
+GEM
+  remote: https://gems.corp.example/
+  specs:
+    internal (1.0.0)
+
+GEM
+  remote: https://rubygems.org/
+  specs:
+    demo (1.0.0)
+LOCK
+assert_contains "$upgrade bundler 2>&1" "demo 1.0.0.1 fixes an advisory, but is not taken before the release age"
+assert_contains "cat Gemfile.lock" "demo (1.0.0)"
+assert_not_contains "cat $API_LOG" "internal"
+
 # An action moves to the tag that has the fix, and others stay.
 mkdir -p .github/workflows
 workflow=.github/workflows/ci.yml
@@ -183,7 +200,8 @@ echo "$*" >>"$CALLS"
 case "$*" in
   *"--min-age=0 --include-action=^owner/bad(/.*)?$ --action-rule=^owner/bad[/@]=cooldown:0 --include-tag={v1.0.1,1.0.1}"*)
     # It could move more than it was asked to.
-    sed 's/@v[0-9.]*$/@v1.0.1/' .github/workflows/ci.yml >new && mv new .github/workflows/ci.yml ;;
+    sed 's/@v[0-9.]*$/@v1.0.1/' .github/workflows/ci.yml >new && mv new .github/workflows/ci.yml
+    [ ! -e "$CALLS.refuse" ] || exec echo '[{"kind": "update-unverified", "message": "no provenance"}]' ;;
   *--min-age=7*) ;;
   *) exit 1 ;;
 esac
@@ -203,3 +221,8 @@ touch "$API_LOG.down"
 assert_contains "$upgrade github-actions 2>&1" "could not look up advisories for GitHub Actions"
 assert_contains "cat $workflow" "owner/bad@v1.0.0"
 rm "$API_LOG.down"
+
+# What arbitre wrote before it refused the release does not count.
+touch "$CALLS.refuse"
+assert_contains "$upgrade github-actions 2>&1" "could not take it before the release age: no provenance"
+assert_contains "cat $workflow" "owner/bad@v1.0.0"

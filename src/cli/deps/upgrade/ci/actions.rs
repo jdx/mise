@@ -90,6 +90,11 @@ static USE: LazyLock<Regex> = LazyLock::new(|| {
     ).unwrap()
 });
 
+/// Whether what follows an action's `@` is a commit rather than a tag.
+fn is_commit(reference: &str) -> bool {
+    reference.len() == 40
+}
+
 fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     let (Some(before), Some(after)) = (USE.captures(old), USE.captures(new)) else {
         bail!("unexpected {tool} edit in {}", path.display());
@@ -97,7 +102,6 @@ fn changed(tool: &str, path: &Path, old: &str, new: &str) -> Result<Change> {
     if before[1] != after[1] || before[2] != after[2] {
         bail!("{tool} changed an action name in {}", path.display());
     }
-    let is_commit = |reference: &str| reference.len() == 40;
     let major = |m: &regex::Captures<'_>| {
         let version = match (m.get(4), is_commit(&m[3])) {
             (Some(comment), _) => comment.as_str(),
@@ -325,7 +329,9 @@ fn merge(
 /// gives, or else the tag.
 fn reference(line: &str) -> Option<(&str, &str)> {
     let uses = USE.captures(line)?;
-    let version = uses.get(4).or(uses.get(3))?;
+    // Next to a tag, a comment can say anything.
+    let comment = uses.get(4).filter(|_| is_commit(&uses[3]));
+    let version = comment.or(uses.get(3))?;
     Some((uses.get(2)?.as_str(), version.as_str()))
 }
 
@@ -507,6 +513,11 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
                 warn!(
                     "{repo} {fix} fixes an advisory, but {tool} could not take it before the release age: {err:#}"
                 );
+                // It can have written a release that it then refused.
+                for (path, _, after) in &files {
+                    std::fs::write(work.join(path), after)?;
+                }
+                continue;
             }
             for (path, before, after) in &mut files {
                 let copy = work.join(&*path);
@@ -622,5 +633,14 @@ mod tests {
         .unwrap();
         assert!(!change.breaking);
         assert_eq!(change.shown, Some(("aaaaaaa".into(), "v2.0.0".into())));
+    }
+
+    #[test]
+    fn a_comment_gives_the_version_of_a_commit_only() {
+        let commit = "a".repeat(40);
+        let line = format!("      - uses: a/b@{commit} # v1.0.0\n");
+        assert_eq!(reference(&line), Some(("a/b", "v1.0.0")));
+        let line = "      - uses: a/b@v1.0.0 # 2026 upgrade\n";
+        assert_eq!(reference(line), Some(("a/b", "v1.0.0")));
     }
 }

@@ -46,6 +46,21 @@ impl Release {
         Some(Self { text, order })
     }
 
+    /// The patch release after this one, for semver.
+    pub(super) fn next_patch(&self) -> Option<Self> {
+        let Order::Semver(version) = &self.order else {
+            return None;
+        };
+        let mut next = semver::Version::new(version.major, version.minor, version.patch);
+        if version.pre.is_empty() {
+            next.patch = next.patch.checked_add(1)?;
+        }
+        Some(Self {
+            text: next.to_string(),
+            order: Order::Semver(next),
+        })
+    }
+
     /// Whether a requirement for one of two versions usually accepts the other:
     /// they have the same major version, or the same minor version before 1.0.
     /// Python and Ruby requirements often have no upper bound, so there any does.
