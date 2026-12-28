@@ -240,9 +240,10 @@ sources = ["Dockerfile"]
 ### `deps.nix`
 
 ```toml
-# Run this provider before `mise exec` and `mise run` when it is stale
+# Optional installation hook, independent of the built-in upgrade command
 [deps.nix]
-auto = true
+run = "nix develop --command true"
+sources = ["flake.nix", "flake.lock"]
 ```
 
 ### `deps.<key>`
