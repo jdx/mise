@@ -259,13 +259,22 @@ fn resolution_key(ba: &crate::args::BackendArg, tv: &ToolVersion, platform: &Pla
     // Safe mode treats a global config's local artifact differently from a
     // project's, so the two never share a cached result.
     format!(
-        "{}\n{}\n{:?}\n{:?}\n{}\n{}",
+        "{}\n{}\n{:?}\n{:?}\n{}\n{}\n{:?}",
         ba.full(),
         tv.version,
         options,
         install_env,
         platform.to_key(),
         tv.request.is_global_config_tool(),
+        // Two lockfiles can have a `nix:` tool from different nixpkgs revisions. Which of them
+        // a platform is locked from also depends on the platforms that have an entry. An entry
+        // with another URL is not usable, or in safe mode is written with that URL.
+        (ba.backend_type() == BackendType::Nix).then(|| {
+            tv.lock_platforms
+                .iter()
+                .map(|(platform, info)| (platform, &info.nix_record, &info.checksum, &info.url))
+                .collect_vec()
+        }),
     )
 }
 
@@ -301,6 +310,32 @@ async fn resolve(
 }
 
 pub(crate) type Tool = (crate::args::BackendArg, ToolVersion);
+
+/// Give a `nix:` tool the platforms `previous` has for its version, so that they are locked
+/// again from the nixpkgs revision they came from. A newer mise pins another revision, which
+/// has another build of the version or only another version. Writing the lockfile does not
+/// install that build, so the tool would be missing.
+pub fn use_locked_nixpkgs(
+    previous: &Lockfile,
+    ba: &crate::args::BackendArg,
+    tv: &mut ToolVersion,
+    options: &BTreeMap<String, String>,
+) {
+    if ba.backend_type() != BackendType::Nix {
+        return;
+    }
+    tv.lock_platforms = previous
+        .tools_for(&ba.short)
+        .into_iter()
+        .flatten()
+        .find(|entry| {
+            entry.version == tv.version
+                && entry.options == *options
+                && entry.backend.as_deref() == Some(ba.stored_full().as_str())
+        })
+        .map(|entry| entry.platforms.clone().into())
+        .unwrap_or_default();
+}
 
 /// A conservative check for a complete, unfiltered warm install. Compare the
 /// resolved inputs, not file timestamps: environment-dependent options and
@@ -1406,7 +1441,7 @@ pub async fn generate(
     let semaphore = Arc::new(Semaphore::new(crate::jobs::normalize(jobs)));
     let mut tasks = JoinSet::new();
     let mut resolved = Vec::new();
-    for (ordinal, (ba, tv, platform, options)) in targets.into_iter().enumerate() {
+    for (ordinal, (ba, mut tv, platform, options)) in targets.into_iter().enumerate() {
         let actual = installed
             .iter()
             .find(|actual| {
@@ -1497,12 +1532,12 @@ pub async fn generate(
             ));
             continue;
         }
+        use_locked_nixpkgs(previous, &ba, &mut tv, &options);
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await?;
             let tool = ba.clone();
             let resolved = actual.is_none();
-            let platform_key = platform.to_key();
             let mut resolution = if let Some((info, conda)) = actual {
                 (
                     crate::toolset::install_state::state_short(&ba.short).into_owned(),
@@ -1517,22 +1552,6 @@ pub async fn generate(
             } else {
                 resolve(ba, tv.clone(), platform).await?
             };
-            // The pinned nixpkgs can have another version on that platform by now. The old
-            // record names its own nixpkgs, so it still installs the version of the entry if
-            // mise can still use that nixpkgs. One from the hosted catalog needs the version
-            // to be there. Safe mode does not evaluate nixpkgs, so it learned nothing about the
-            // old record, and an install checks it anyway.
-            if resolution.7 == LockResolutionStatus::Unsupported
-                && let Some(old) = &previous_info
-                && (old.nix_record.as_deref()).is_some_and(|r| r.starts_with("nixpkgs-v1-"))
-                && (Settings::safe_mode()
-                    || (tv.backend()?)
-                        .locked_entry_error(&tv, &platform_key, Some(old))
-                        .is_none())
-            {
-                resolution.4 = Ok(old.clone());
-                resolution.7 = LockResolutionStatus::Optional;
-            }
             if let Ok(info) = &mut resolution.4 {
                 // They all download the tool's artifacts, so they run in its
                 // safe mode scope, as its install does: a project tool's
@@ -2574,7 +2593,8 @@ pub(super) const RELEASE_CHECKSUM: &str = "the checksum its release lists";
 pub(super) const LOCKED_CHECKSUM: &str = "the checksum mise.lock pinned it by";
 
 /// A refreshed entry replaces the md5 or sha1 checksum `old` pinned an
-/// artifact by. When the artifact is still at the same URL, it is downloaded
+/// artifact by. When the artifact is still at the same URL, however it is
+/// spelled ([`is_lock_url`](crate::backend::static_helpers::is_lock_url)), it is downloaded
 /// and checked against that pin as well as the new checksum, so the refresh
 /// cannot move the pin to other bytes the URL now serves. Each artifact is
 /// downloaded through the logins of its configured URL and API URL, which the
@@ -2586,6 +2606,7 @@ async fn check_replaced_weak_pins(
     new: &PlatformInfo,
     verified: &[CheckedPin],
 ) -> Result<()> {
+    use crate::backend::static_helpers::is_lock_url;
     let checked = |artifact: Option<usize>, pin: &str| {
         verified
             .iter()
@@ -2597,8 +2618,8 @@ async fn check_replaced_weak_pins(
             .map(str::to_owned)
     };
     if let Some(url) = download_url(new)
-        && new.url.is_some()
-        && old.url == new.url
+        && let Some(new_url) = new.url.as_deref()
+        && is_lock_url(old.url.as_deref(), new_url)
         && let Some(pin) = replaced(&old.checksum, &new.checksum)
         && !checked(None, &pin)
     {
@@ -2617,8 +2638,8 @@ async fn check_replaced_weak_pins(
         let Some(pin) = old
             .additional_artifacts
             .iter()
-            .find(|old| old.url == artifact.url)
-            .and_then(|old| replaced(&old.checksum, &artifact.checksum))
+            .filter(|old| is_lock_url(Some(&old.url), &artifact.url))
+            .find_map(|old| replaced(&old.checksum, &artifact.checksum))
             .filter(|pin| !checked(Some(index), pin))
         else {
             continue;
@@ -3049,6 +3070,89 @@ mod tests {
             resolution_key(&ba, &version(["a", "b"]), &Platform::current()),
             resolution_key(&ba, &version(["b", "a"]), &Platform::current()),
         );
+    }
+
+    #[test]
+    fn a_nix_tool_is_locked_again_from_the_nixpkgs_of_its_version() {
+        let none = BTreeMap::new();
+        let locked = |backend: &str, wanted: &str| {
+            let ba = BackendArg::new(backend.into(), Some(backend.into()));
+            let mut previous = Lockfile::default();
+            previous.set_platform_info(
+                backend,
+                "1.0",
+                Some(backend),
+                &none,
+                "linux-x64",
+                PlatformInfo {
+                    checksum: Some("sha256:old".into()),
+                    nix_record: Some("nixpkgs-v1-sha256:old".into()),
+                    ..Default::default()
+                },
+            );
+            let request =
+                ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument).unwrap();
+            let mut tv = ToolVersion::new(request, wanted.into());
+            let platform = Platform::current();
+            let before = resolution_key(&ba, &tv, &platform);
+            use_locked_nixpkgs(&previous, &ba, &mut tv, &none);
+            let shared = before == resolution_key(&ba, &tv, &platform);
+            (tv.lock_platforms.contains_key("linux-x64"), shared)
+        };
+        // Two lockfiles can have different builds of the version, so they share no result.
+        assert_eq!(locked("nix:sample", "1.0"), (true, false));
+        assert_eq!(locked("nix:sample", "2.0"), (false, true));
+        assert_eq!(locked("aqua:owner/sample", "1.0"), (false, true));
+    }
+
+    #[test]
+    fn a_nix_result_is_not_shared_when_other_platforms_have_an_entry() {
+        let ba = BackendArg::new("nix:sample".into(), Some("nix:sample".into()));
+        let request =
+            ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument).unwrap();
+        let mut tv = ToolVersion::new(request, "1.0".into());
+        tv.lock_platforms.insert(
+            "linux-x64".into(),
+            PlatformInfo {
+                nix_record: Some("nixpkgs-v1-sha256:old".into()),
+                ..Default::default()
+            },
+        );
+        let platform = Platform::parse("macos-arm64").unwrap();
+        // macos-arm64 is locked from the build of linux-x64, but not if it has its own entry.
+        let missing = resolution_key(&ba, &tv, &platform);
+        tv.lock_platforms
+            .insert("macos-arm64".into(), PlatformInfo::default());
+        assert_ne!(missing, resolution_key(&ba, &tv, &platform));
+    }
+
+    #[test]
+    fn a_nix_result_is_not_shared_when_the_entries_differ_only_in_url() {
+        let ba = BackendArg::new("nix:sample".into(), Some("nix:sample".into()));
+        let request =
+            ToolRequest::new(Arc::new(ba.clone()), "latest", ToolSource::Argument).unwrap();
+        let mut tv = ToolVersion::new(request, "1.0".into());
+        let platform = Platform::parse("macos-arm64").unwrap();
+        let mut key = |url: Option<&str>| {
+            tv.lock_platforms.insert(
+                "macos-arm64".into(),
+                PlatformInfo {
+                    url: url.map(str::to_string),
+                    checksum: Some("sha256:same".into()),
+                    nix_record: Some("nixpkgs-v1-sha256:same".into()),
+                    ..Default::default()
+                },
+            );
+            resolution_key(&ba, &tv, &platform)
+        };
+        let keys = [
+            None,
+            Some("https://example.com/a"),
+            Some("https://example.com/b"),
+        ]
+        .map(&mut key);
+        assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 3);
+        assert_eq!(keys[1], key(Some("https://example.com/a")));
     }
 
     #[tokio::test]
@@ -4476,6 +4580,18 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        // So do other bytes when mise.lock spells the URL in another way.
+        let spelled = url.replacen("file:", "FILE:", 1);
+        let mut old = entry(&spelled, other);
+        for _ in ["primary", "additional"] {
+            assert!(
+                check_replaced_weak_pins(&tv.request, &old, &refreshed, &[])
+                    .await
+                    .is_err()
+            );
+            old.checksum = Some(sha256.clone());
+        }
 
         // A pin for another URL, or a strong one, says nothing about these bytes.
         let elsewhere = entry("file:///nonexistent/other", other);
