@@ -35,15 +35,19 @@ struct Exemption {
     is_locked: bool,
 }
 
-/// Why a fix is not taken that uv could lock.
-const TAKES_ANOTHER: &str = "uv cannot take it without another release that is too young";
-
 /// A version in uv.lock and the index it is from. Another version of a package, or the
 /// same one from another index, is another release.
 type LockedRelease = (String, String, Option<String>);
 
-/// For each package, what to try, the last one first.
-type Exemptions = BTreeMap<String, Vec<Exemption>>;
+/// What uv may take of each package.
+type Exemptions = BTreeMap<String, Exemption>;
+
+/// What uv made of uv.lock.
+struct UvUpdate {
+    contents: String,
+    /// What it brought that is too young, and not a fix.
+    young: BTreeSet<LockedRelease>,
+}
 
 impl ProjectLock {
     /// Runs `cmd`, uv, with a later cutoff for the packages that have a fix, and
@@ -58,25 +62,33 @@ impl ProjectLock {
             return execute(cmd);
         };
         let before = std::fs::read_to_string(&self.lockfile)?;
-        let mut exemptions = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
+        let held = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
             // uv says itself what is wrong with it.
             debug!("could not read {}: {err:#}", self.lockfile.display());
             Default::default()
         });
         let locked = all_packages(&self.lockfile, &before).unwrap_or_default();
         let public = public_packages(&self.lockfile, &before).unwrap_or_default();
-        for (name, fixes) in &self.fixes.releases {
+        let mut fixes = BTreeMap::<String, Vec<Exemption>>::new();
+        for (name, releases) in &self.fixes.releases {
             if !self.is_affected(&public, name) {
                 continue;
             }
-            // The newest fix last, to be tried first.
-            for fix in fixes {
+            for fix in releases {
                 let can_pin = self.can_pin(&locked, name, fix);
                 let version = fix.to_string();
                 match pypi_release(name, &version).await {
                     Ok((first, _)) if first <= cutoff => {}
                     Ok((_, published)) => {
-                        add_fix(&mut exemptions, name, version, published, can_pin)
+                        // A young version of it that uv.lock has stays possible.
+                        let kept = held.get(name).map(|held| held.published);
+                        fixes.entry(name.clone()).or_default().push(Exemption {
+                            version,
+                            published: kept.map_or(published, |kept| kept.max(published)),
+                            pinned: false,
+                            can_pin,
+                            is_locked: false,
+                        });
                     }
                     Err(err) => warn!(
                         "{name} {version} fixes an advisory, but waits for the release age, as mise cannot tell when it was published: {err:#}"
@@ -84,7 +96,7 @@ impl ProjectLock {
                 }
             }
         }
-        self.run_uv(cmd, &before, cutoff, exemptions, execute)
+        self.run_uv(cmd, &before, cutoff, held, fixes, execute)
     }
 
     /// Whether the `public` packages of the lockfile still have a version of `name`
@@ -108,238 +120,139 @@ impl ProjectLock {
         })
     }
 
-    /// Runs uv until every version it locks is old enough or one of `exemptions`,
-    /// with fewer of them each time. The fixes go first: without the others, a release
-    /// that uv.lock has already would move back.
+    /// Runs uv with the `held` versions, which uv.lock has already, and the `fixes` of
+    /// each package, the newest last. This is the rule:
+    ///
+    /// 1. All fixes go together, the newest of each package. Mostly that works.
+    /// 2. Otherwise uv runs without any. What is too young there comes in any case.
+    /// 3. Then the fixes go one at a time, by package name, and the newest of a package
+    ///    first. One that uv can take with those before it stays.
+    /// 4. Any other waits for the release age. It is not tried again, so one that needs
+    ///    a later one waits too.
+    ///
+    /// Nothing else that is too young gets in, unless step 2 has the same release.
     fn run_uv(
         &self,
         cmd: &DepsCommand,
         before: &str,
         cutoff: Timestamp,
-        mut exemptions: Exemptions,
+        held: Exemptions,
+        fixes: BTreeMap<String, Vec<Exemption>>,
         execute: impl Fn(&DepsCommand) -> Result<()>,
     ) -> Result<()> {
+        if held.is_empty() && fixes.is_empty() {
+            return execute(cmd);
+        }
         let locked = all_packages(&self.lockfile, before).unwrap_or_default();
         let locked = locked.into_iter().map(|(name, _)| name).collect();
-        loop {
-            let result = execute(&exempted(cmd, &exemptions, &locked));
-            if exemptions.is_empty() {
-                return result;
-            }
-            // What to try no more, and why.
-            let dropped: BTreeMap<String, String> = match result {
-                // A pin that no requirement takes, or a uv without the option.
-                Err(err) => {
-                    // Or anything else. The other updates go on without the fix, and
-                    // the next run tries it again.
-                    let why = format!("uv failed with it: {err:#}");
-                    let rank = |e: &[Exemption]| e.last().map(|e| (e.is_locked, !e.pinned));
-                    let first = exemptions.values().map(|e| rank(e)).min();
-                    let names = exemptions.iter().filter(|(_, e)| Some(rank(e)) == first);
-                    let names: Vec<_> = names.map(|(name, _)| name.clone()).collect();
-                    let mut dropped = BTreeMap::new();
-                    if names.len() > 1 {
-                        dropped =
-                            self.blamed(&names, Err(&why), &exemptions, before, cutoff, |e| {
-                                execute(&exempted(cmd, e, &locked))
-                            })?;
-                    }
-                    if dropped.is_empty() {
-                        dropped.extend(names.into_iter().map(|name| (name, why.clone())));
-                    }
-                    dropped
+        // Runs uv from the lockfile `before`, which it leaves in place. A package that
+        // moves to another young release is pinned and tried again.
+        let attempt = |exemptions: &mut Exemptions| -> Result<Result<UvUpdate>> {
+            loop {
+                let result = execute(&exempted(cmd, exemptions, &locked));
+                self.check_files()?;
+                let contents = std::fs::read_to_string(&self.lockfile)?;
+                if contents != before {
+                    crate::file::write_atomic(&self.lockfile, before)?;
                 }
-                Ok(()) => {
-                    let after = std::fs::read_to_string(&self.lockfile)?;
-                    let young = self.too_young(before, &after, cutoff)?;
-                    if young.is_empty() {
-                        return Ok(());
-                    }
-                    // Whatever is too young came with an exemption: its own, or
-                    // else that of a package it is not known to belong to.
-                    let (own, other): (BTreeSet<_>, BTreeSet<_>) = young
-                        .into_iter()
-                        .partition(|(name, ..)| exemptions.contains_key(name));
-                    let own: BTreeSet<_> = own.into_iter().map(|(name, ..)| name).collect();
-                    let mut dropped = BTreeMap::new();
-                    let mut has_new_pin = false;
-                    for name in own {
-                        match exemptions.get_mut(&name).and_then(|e| e.last_mut()) {
-                            Some(e) if e.can_pin && !e.pinned => {
-                                e.pinned = true;
-                                has_new_pin = true;
-                            }
-                            _ => {
-                                dropped.insert(name, TAKES_ANOTHER.into());
-                            }
-                        }
-                    }
-                    // A pin can keep the others out too, so that goes first.
-                    if !has_new_pin && dropped.is_empty() && !other.is_empty() {
-                        let fixes = exemptions.iter();
-                        let fixes = fixes.filter(|(_, e)| e.last().is_some_and(|e| !e.is_locked));
-                        let fixes: Vec<_> = fixes.map(|(name, _)| name.clone()).collect();
-                        dropped =
-                            self.blamed(&fixes, Ok(&other), &exemptions, before, cutoff, |e| {
-                                execute(&exempted(cmd, e, &locked))
-                            })?;
-                        // No fix brought it, so uv takes it in any case.
-                        if dropped.is_empty() {
-                            crate::file::write_atomic(&self.lockfile, after)?;
-                            return self.check_files();
-                        }
-                    }
-                    if std::fs::read_to_string(&self.lockfile)? == after {
-                        crate::file::write_atomic(&self.lockfile, before)?;
-                    }
-                    dropped
+                if let Err(err) = result {
+                    return Ok(Err(err));
                 }
-            };
-            self.check_files()?;
-            for (name, why) in dropped {
-                let Some(rest) = exemptions.get_mut(&name) else {
-                    continue;
-                };
-                let tried = rest.pop();
-                let has_other = rest.iter().any(|e| self.is_fix(&name, &e.version));
-                if rest.is_empty() {
-                    exemptions.remove(&name);
+                let young = self.too_young(before, &contents, cutoff)?;
+                let mut has_new_pin = false;
+                for (name, ..) in &young {
+                    if let Some(exemption) = exemptions.get_mut(name)
+                        && exemption.can_pin
+                        && !exemption.pinned
+                    {
+                        exemption.pinned = true;
+                        has_new_pin = true;
+                    }
                 }
-                if let Some(exemption) = tried
-                    && !has_other
-                    && self.is_fix(&name, &exemption.version)
-                {
-                    warn!(
-                        "{name} {} fixes an advisory, but waits for the release age, as {why}",
-                        exemption.version
-                    );
+                if !has_new_pin {
+                    return Ok(Ok(UvUpdate { contents, young }));
                 }
             }
-        }
-    }
-
-    /// Which of `names`, whose exemptions did not all work, are to blame, and why.
-    /// `along` are the young releases that came with all of them, or why uv failed.
-    /// Leaves the lockfile as it was `before`.
-    fn blamed(
-        &self,
-        names: &[String],
-        along: Result<&BTreeSet<LockedRelease>, &str>,
-        exemptions: &Exemptions,
-        before: &str,
-        cutoff: Timestamp,
-        run: impl Fn(&Exemptions) -> Result<()>,
-    ) -> Result<BTreeMap<String, String>> {
-        if names.is_empty() {
-            return Ok(Default::default());
-        }
-        let restore = || -> Result<()> {
-            if std::fs::read_to_string(&self.lockfile)? != before {
-                crate::file::write_atomic(&self.lockfile, before)?;
+        };
+        let finish = |update: UvUpdate| -> Result<()> {
+            if update.contents != before {
+                crate::file::write_atomic(&self.lockfile, update.contents)?;
             }
             Ok(())
         };
-        // The young releases that come with some exemptions, or why uv failed. One of a
-        // package that has an exemption counts too, unless a pin keeps it out.
-        let attempt =
-            |exemptions: &mut Exemptions| -> Result<Result<BTreeSet<LockedRelease>, String>> {
-                loop {
-                    let result = match run(exemptions) {
-                        Ok(()) => {
-                            let after = std::fs::read_to_string(&self.lockfile)?;
-                            Ok(self.too_young(before, &after, cutoff)?)
-                        }
-                        Err(err) => Err(format!("uv failed with it: {err:#}")),
-                    };
-                    self.check_files()?;
-                    restore()?;
-                    let mut has_new_pin = false;
-                    for (name, ..) in result.iter().flatten() {
-                        if let Some(e) = exemptions.get_mut(name).and_then(|e| e.last_mut())
-                            && e.can_pin
-                            && !e.pinned
-                        {
-                            e.pinned = true;
-                            has_new_pin = true;
-                        }
-                    }
-                    if !has_new_pin {
-                        return Ok(result);
-                    }
-                }
-            };
-        let blame = |names: &[String], why: &str| -> BTreeMap<String, String> {
-            let names = names.iter();
-            names.map(|name| (name.clone(), why.to_string())).collect()
+
+        let newest = fixes.iter();
+        let newest = newest.filter_map(|(name, known)| Some((name.clone(), known.last()?.clone())));
+        let mut all = held.clone();
+        all.extend(newest);
+        let mut together = None;
+        if !fixes.is_empty() {
+            match attempt(&mut all.clone())? {
+                Ok(update) if update.young.is_empty() => return finish(update),
+                result => together = Some(result),
+            }
+        }
+
+        let mut kept = held.clone();
+        let mut result = loop {
+            let result = attempt(&mut kept)?;
+            // uv may not be able to hold a version, or not know the option.
+            let has_pin = kept.values().any(|e| e.pinned);
+            let count = kept.len();
+            match &result {
+                Ok(update) => kept.retain(|name, _| update.young.iter().all(|(n, ..)| n != name)),
+                Err(_) => kept.retain(|_, e| has_pin && !e.pinned),
+            }
+            if kept.len() == count {
+                break result;
+            }
         };
-        // What uv wrote with all of them.
-        restore()?;
-        let mut kept = exemptions.clone();
-        for name in names {
-            leave_out(&mut kept, name);
+        if result.is_err() {
+            // The project may need a fix, so the held versions need not be the reason.
+            kept = held;
         }
-        // When uv fails without them too, one of them may be what it needs.
-        let usual = attempt(&mut kept)?.unwrap_or_default();
-        if along.is_ok_and(|along| along.is_subset(&usual)) {
-            return Ok(Default::default());
+        let usual = match &result {
+            Ok(update) => update.young.clone(),
+            Err(_) => Default::default(),
+        };
+        if let Some(Ok(update)) = together.take_if(|together| {
+            let together = together.as_ref();
+            together.is_ok_and(|update| update.young.is_subset(&usual))
+        }) {
+            return finish(update);
         }
-        if names.len() == 1 {
-            return Ok(blame(names, along.err().unwrap_or(TAKES_ANOTHER)));
-        }
-        // How many exemptions of a package there are without its fixes.
-        let least = |kept: &Exemptions, name: &str| kept.get(name).map_or(0, |known| known.len());
-        // Mostly it is one of them. The others can need each other, or an older fix of it,
-        // which is what is tried next. That goes last, as it can keep out the one that fails.
-        let without = names.iter().map(|name| (name, least(&kept, name)));
-        let older = names.iter().flat_map(|name| {
-            let lens = least(&kept, name) + 1..exemptions[name].len();
-            lens.rev().map(move |len| (name, len))
-        });
-        for (name, len) in without.chain(older) {
-            let mut others = exemptions.clone();
-            match len {
-                0 => others.remove(name),
-                _ => others.insert(name.clone(), exemptions[name][..len].to_vec()),
-            };
-            if attempt(&mut others)?.is_ok_and(|young| young.is_subset(&usual)) {
-                let why = along.err().unwrap_or(TAKES_ANOTHER);
-                return Ok(blame(std::slice::from_ref(name), why));
-            }
-        }
-        // Otherwise add them one by one. One that uv cannot take yet can need a later one.
-        let mut blamed = blame(names, "");
-        loop {
-            let mut has_added = false;
-            for name in names {
-                if !blamed.contains_key(name) {
-                    continue;
-                }
-                let known = &exemptions[name];
-                for len in (least(&kept, name) + 1..=known.len()).rev() {
-                    let mut more = kept.clone();
-                    more.insert(name.clone(), known[..len].to_vec());
-                    let is_newest = len == known.len();
-                    let why = match attempt(&mut more)? {
-                        Ok(young) if young.is_subset(&usual) => {
-                            kept = more;
-                            has_added = true;
-                            if is_newest {
-                                blamed.remove(name);
-                            }
-                            break;
-                        }
-                        Ok(_) => TAKES_ANOTHER.to_string(),
-                        Err(why) => why,
-                    };
-                    if is_newest {
-                        blamed.insert(name.clone(), why);
+
+        for (name, known) in fixes {
+            let mut waits = None;
+            for fix in known.into_iter().rev() {
+                let version = fix.version.clone();
+                let mut more = kept.clone();
+                more.insert(name.clone(), fix);
+                let tried = match together.take_if(|_| more == all) {
+                    Some(tried) => tried,
+                    None => attempt(&mut more)?,
+                };
+                let why = match tried {
+                    Ok(update) if update.young.is_subset(&usual) => {
+                        kept = more;
+                        result = Ok(update);
+                        waits = None;
+                        break;
                     }
-                }
+                    Ok(_) => {
+                        "uv cannot take it without another release that is too young".to_string()
+                    }
+                    Err(err) => format!("uv failed with it: {err:#}"),
+                };
+                waits.get_or_insert((version, why));
             }
-            if blamed.is_empty() || !has_added {
-                return Ok(blamed);
+            if let Some((version, why)) = waits {
+                warn!(
+                    "{name} {version} fixes an advisory, but waits for the release age, as {why}"
+                );
             }
         }
+        finish(result?)
     }
 
     /// The versions that uv.lock holds although they were published after
@@ -356,7 +269,7 @@ impl ProjectLock {
                 continue;
             }
             // Of several versions, the last cutoff lets in the others too.
-            let known = exemptions.get(&name).and_then(|known| known.last());
+            let known = exemptions.get(&name);
             if known.is_none_or(|known| known.published < published) {
                 let exemption = Exemption {
                     version,
@@ -365,7 +278,7 @@ impl ProjectLock {
                     can_pin: true,
                     is_locked: true,
                 };
-                exemptions.insert(name, vec![exemption]);
+                exemptions.insert(name, exemption);
             }
         }
         Ok(exemptions)
@@ -707,49 +620,12 @@ fn gem_update(cmd: &DepsCommand, name: &str, level: &str, days: i64) -> DepsComm
     cmd
 }
 
-/// Adds a fix of `name` to what to try before anything else. A young version of
-/// it that uv.lock has stays possible.
-fn add_fix(
-    exemptions: &mut Exemptions,
-    name: &str,
-    version: String,
-    published: Timestamp,
-    can_pin: bool,
-) {
-    let known = exemptions.entry(name.to_string()).or_default();
-    // Fixes come after it.
-    let kept = known.first().filter(|first| first.is_locked);
-    let fix = Exemption {
-        version,
-        published: kept.map_or(published, |kept| kept.published.max(published)),
-        pinned: false,
-        can_pin,
-        is_locked: false,
-    };
-    known.push(fix);
-}
-
-/// Leaves out what is tried of `name`. Without a fix, uv may still keep the young
-/// version that uv.lock has, which would move back otherwise.
-fn leave_out(exemptions: &mut Exemptions, name: &str) {
-    let Some(known) = exemptions.get_mut(name) else {
-        return;
-    };
-    if known.last().is_some_and(|last| last.is_locked) {
-        known.clear();
-    }
-    known.retain(|e| e.is_locked);
-    if known.is_empty() {
-        exemptions.remove(name);
-    }
-}
-
 /// `cmd`, an update with uv, with `exemptions` from its cutoff. The lockfile has
 /// the packages `locked`.
 fn exempted(cmd: &DepsCommand, exemptions: &Exemptions, locked: &BTreeSet<String>) -> DepsCommand {
     let mut cmd = cmd.clone();
     let is_held = |name: &str| {
-        let current = exemptions.get(name).and_then(|e| e.last());
+        let current = exemptions.get(name);
         current.is_some_and(|e| e.pinned && e.is_locked)
     };
     // uv leaves a package alone when it is told which others to upgrade. A pin
@@ -766,8 +642,7 @@ fn exempted(cmd: &DepsCommand, exemptions: &Exemptions, locked: &BTreeSet<String
             cmd.args.extend(others);
         }
     }
-    let current = exemptions.iter();
-    for (name, exemption) in current.filter_map(|(name, e)| Some((name, e.last()?))) {
+    for (name, exemption) in exemptions {
         let version = &exemption.version;
         // The whole second after it: uv records this in uv.lock, and an index and
         // the lockfile give a date with a different precision.
@@ -916,12 +791,30 @@ mod tests {
         }
     }
 
+    /// The fixes of each package, the newest last.
+    fn fixes(fixes: &[(&str, &str, &str)]) -> BTreeMap<String, Vec<Exemption>> {
+        let fixes = fixes.iter();
+        fixes
+            .map(|(name, version, date)| (name.to_string(), exemption(version, date)))
+            .into_group_map()
+            .into_iter()
+            .collect()
+    }
+
+    /// A package from an index that gives no dates, so it may be too young.
+    const UNDATED: &str = "[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = { registry = \"https://example.com/simple\" }\n";
+
+    fn read(lock: &ProjectLock) -> String {
+        std::fs::read_to_string(&lock.lockfile).unwrap()
+    }
+
     /// Runs uv, which locks what `resolve` gives for its arguments, and returns
     /// the arguments of each run.
     fn run(
         lock: &ProjectLock,
         before: &str,
-        exemptions: Exemptions,
+        held: Exemptions,
+        fixes: BTreeMap<String, Vec<Exemption>>,
         resolve: impl Fn(&str) -> Result<String>,
     ) -> Vec<String> {
         std::fs::write(&lock.manifest, "").unwrap();
@@ -936,7 +829,7 @@ mod tests {
             Ok(std::fs::write(&lock.lockfile, resolve(&args)?)?)
         };
         let cutoff = lock.cutoff.unwrap();
-        lock.run_uv(&lock.command, before, cutoff, exemptions, execute)
+        lock.run_uv(&lock.command, before, cutoff, held, fixes, execute)
             .unwrap();
         runs.into_inner()
     }
@@ -947,17 +840,24 @@ mod tests {
         let lock = lock(dir.path(), &[("a", "1.0.1")]);
         let before = uv_lock(&[("a", "1.0.0", "2025-01-01")]);
         let fixed = uv_lock(&[("a", "1.0.1", "2026-01-12")]);
-        let fixes = || Exemptions::from([("a".into(), vec![exemption("1.0.1", "2026-01-12")])]);
+        let fixes = || fixes(&[("a", "1.0.1", "2026-01-12")]);
         let until = "--exclude-newer-package=a=2026-01-12T00:00:01Z";
-        let read = || std::fs::read_to_string(&lock.lockfile).unwrap();
+        let read = || read(&lock);
+        let run =
+            |lock: &ProjectLock, before: &str, fixes, resolve: &dyn Fn(&str) -> Result<String>| {
+                run(lock, before, Default::default(), fixes, resolve)
+            };
 
-        assert_eq!(run(&lock, &before, fixes(), |_| Ok(fixed.clone())), [until]);
+        assert_eq!(
+            run(&lock, &before, fixes(), &|_| Ok(fixed.clone())),
+            [until]
+        );
         assert_eq!(read(), fixed);
 
         // Another young release comes first, until uv has to take the fix.
         let other = uv_lock(&[("a", "2.0.0", "2026-01-11")]);
         let pinned = format!("{until} --upgrade-package=a==1.0.1");
-        let runs = run(&lock, &before, fixes(), |args| {
+        let runs = run(&lock, &before, fixes(), &|args| {
             Ok(match args.contains("==") {
                 true => fixed.clone(),
                 false => other.clone(),
@@ -967,7 +867,7 @@ mod tests {
         assert_eq!(read(), fixed);
 
         // A requirement rules the fix out, so it waits like any other release.
-        let runs = run(&lock, &before, fixes(), |args| match args {
+        let runs = run(&lock, &before, fixes(), &|args| match args {
             "" => Ok(before.clone()),
             args if args.contains("==") => bail!("no solution"),
             _ => Ok(other.clone()),
@@ -979,14 +879,11 @@ mod tests {
         // is not from an index has no age.
         let along = format!("{fixed}[[package]]\nname = \"b\"\nversion = \"1.0.0\"\n");
         for (source, expected) in [
-            (
-                "registry = \"https://example.com/simple\"",
-                vec![until, "", ""],
-            ),
+            ("registry = \"https://example.com/simple\"", vec![until, ""]),
             ("git = \"https://example.com/b\"", vec![until]),
         ] {
             let along = format!("{along}source = {{ {source} }}\n");
-            let runs = run(&lock, &before, fixes(), |args| {
+            let runs = run(&lock, &before, fixes(), &|args| {
                 Ok(if args.is_empty() {
                     before.clone()
                 } else {
@@ -998,7 +895,7 @@ mod tests {
 
         // Another index has the version, which need not be the release with the fix.
         let elsewhere = fixed.replace("https://pypi.org/simple", "https://example.com/simple");
-        let runs = run(&lock, &before, fixes(), |args| {
+        let runs = run(&lock, &before, fixes(), &|args| {
             Ok(match args {
                 "" => before.clone(),
                 _ => elsewhere.clone(),
@@ -1028,226 +925,133 @@ mod tests {
         };
         assert_eq!(
             lock.locked_after(&contents, cutoff).unwrap(),
-            Exemptions::from([("a".into(), vec![locked])])
+            Exemptions::from([("a".into(), locked)])
         );
     }
 
     #[test]
-    fn a_fix_that_fails_does_not_move_a_young_locked_version_back() {
+    fn uv_keeps_the_locked_versions_when_a_fix_fails() {
         let dir = tempfile::tempdir().unwrap();
         let lock = lock(dir.path(), &[("a", "1.0.1")]);
         let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("b", "1.0.1", "2026-01-11")]);
-        let mut exemptions = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
-        let published = exemption("1.0.1", "2026-01-12").published;
-        add_fix(&mut exemptions, "a", "1.0.1".into(), published, true);
+        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let fixes = || fixes(&[("a", "1.0.1", "2026-01-12")]);
         let fix = "--exclude-newer-package=a=2026-01-12T00:00:01Z";
         let kept = "--exclude-newer-package=b=2026-01-11T00:00:01Z";
         let both = format!("{fix} {kept}");
-        let young = "[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = { registry = \"https://example.com/simple\" }\n";
         // uv fails with it, or takes another young release along.
         for brings_another in [false, true] {
-            let runs = run(&lock, &before, exemptions.clone(), |args| {
+            let runs = run(&lock, &before, held.clone(), fixes(), |args| {
                 match args.contains(fix) {
-                    true if brings_another => Ok(format!("{before}{young}")),
+                    true if brings_another => Ok(format!("{before}{UNDATED}")),
                     true => bail!("no solution"),
                     false => Ok(before.clone()),
                 }
             });
-            // It is run without the fix once to see what comes along anyway.
-            let without = if brings_another { 2 } else { 1 };
-            let expected: Vec<_> = [vec![both.as_str()], vec![kept; without]].concat();
-            assert_eq!(runs, expected);
+            assert_eq!(runs, [both.as_str(), kept]);
+            assert_eq!(read(&lock), before);
         }
-        // What comes without the fix as well is not held against either.
-        let runs = run(&lock, &before, exemptions, |_| {
-            Ok(format!("{before}{young}"))
+        // A young release of `a` in uv.lock stays too, so what only comes when that moves
+        // back does not come in any case.
+        let lock = self::lock(dir.path(), &[("a", "1.0.2")]);
+        let before = uv_lock(&[("a", "1.0.1", "2026-01-11")]);
+        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let fixes = self::fixes(&[("a", "1.0.2", "2026-01-12")]);
+        run(&lock, &before, held, fixes, |args| {
+            Ok(match args {
+                "" => format!("{}{UNDATED}", uv_lock(&[("a", "1.0.0", "2025-01-01")])),
+                args if args.contains("=2026-01-11") => before.clone(),
+                _ => format!("{}{UNDATED}", uv_lock(&[("a", "1.0.2", "2026-01-12")])),
+            })
         });
-        assert_eq!(runs, [both.as_str(), kept]);
+        assert_eq!(read(&lock), before);
     }
 
     #[test]
-    fn a_fix_that_uv_cannot_take_does_not_hold_back_another() {
+    fn uv_takes_the_fixes_that_work() {
         let dir = tempfile::tempdir().unwrap();
-        let lock = lock(
-            dir.path(),
-            &[("a", "1.0.1"), ("b", "1.0.1"), ("c", "1.0.1")],
-        );
+        let names = ["a", "b", "c"];
+        let lock = lock(dir.path(), &names.map(|name| (name, "1.0.1")));
         let locked = |fixed: &[&str]| {
-            let version = |name| match fixed.contains(&name) {
+            uv_lock(&names.map(|name| match fixed.contains(&name) {
                 true => (name, "1.0.1", "2026-01-12"),
                 false => (name, "1.0.0", "2025-01-01"),
-            };
-            uv_lock(&["a", "b", "c"].map(version))
+            }))
         };
         let before = locked(&[]);
-        let fixes = ["a", "b", "c"].map(|name| {
-            let fix = exemption("1.0.1", "2026-01-12");
-            (name.to_string(), vec![fix])
-        });
-        let young = "[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = { registry = \"https://example.com/simple\" }\n";
-        let read = || std::fs::read_to_string(&lock.lockfile).unwrap();
-        // uv fails with the fix for b, or takes another young release along.
-        for brings_another in [false, true] {
-            run(&lock, &before, fixes.clone().into(), |args| {
+        // What is locked when `resolve` gets the packages that uv may take a fix of, and
+        // how often uv runs.
+        let check = |resolve: &dyn Fn(&[&str]) -> Result<String>| {
+            let fixes = fixes(&names.map(|name| (name, "1.0.1", "2026-01-12")));
+            let runs = run(&lock, &before, Default::default(), fixes, |args| {
                 let has = |name: &&str| args.contains(&format!("-package={name}="));
-                let fixed = ["a", "b", "c"].into_iter().filter(has).collect_vec();
-                match fixed.contains(&"b") {
-                    true if brings_another => Ok(format!("{}{young}", locked(&fixed))),
-                    true => bail!("no solution"),
-                    false => Ok(locked(&fixed)),
-                }
+                resolve(&names.into_iter().filter(has).collect_vec())
             });
-            assert_eq!(read(), locked(&["a", "c"]));
-        }
-        // One that comes along anyway is no reason to drop any.
-        let runs = run(&lock, &before, fixes.clone().into(), |args| {
-            let has = |name: &&str| args.contains(&format!("-package={name}="));
-            let fixed = ["a", "b", "c"].into_iter().filter(has).collect_vec();
-            Ok(format!("{}{young}", locked(&fixed)))
-        });
-        assert_eq!(read(), format!("{}{young}", locked(&["a", "b", "c"])));
-        assert_eq!(runs.len(), 2);
-        // Some can need each other, or one with a later name, whatever else uv cannot take.
-        for (needs, bad) in [
-            (vec![("a", "c"), ("c", "a")], vec!["b"]),
-            (vec![("a", "d")], vec!["b", "c"]),
-        ] {
-            let names = ["a", "b", "c", "d"];
-            let locked = |fixed: &[&str]| {
-                let version = |name| match fixed.contains(&name) {
-                    true => (name, "1.0.1", "2026-01-12"),
-                    false => (name, "1.0.0", "2025-01-01"),
-                };
-                uv_lock(&names.map(version))
-            };
-            let fixes =
-                names.map(|name| (name.to_string(), vec![exemption("1.0.1", "2026-01-12")]));
-            let lock = self::lock(dir.path(), &names.map(|name| (name, "1.0.1")));
-            run(&lock, &locked(&[]), fixes.into(), |args| {
-                let has = |name: &&str| args.contains(&format!("-package={name}="));
-                let fixed = names.into_iter().filter(has).collect_vec();
-                let lacks =
-                    |(name, other): &(&str, &str)| fixed.contains(name) && !fixed.contains(other);
-                if bad.iter().any(|name| fixed.contains(name)) || needs.iter().any(lacks) {
-                    bail!("no solution");
-                }
-                Ok(locked(&fixed))
-            });
-            let good = names.into_iter().filter(|name| !bad.contains(name));
-            assert_eq!(read(), locked(&good.collect_vec()));
-        }
-        // The fix brings another version of what comes along anyway, which nothing vetted.
-        let fix = Exemptions::from([("a".into(), vec![exemption("1.0.1", "2026-01-12")])]);
-        let old = format!("{before}{young}");
-        run(&lock, &before, fix, |args| match args {
-            "" => Ok(old.clone()),
-            _ => Ok(format!(
-                "{}{}",
-                locked(&["a"]),
-                young.replace("1.0.0", "2.0.0")
-            )),
-        });
-        assert_eq!(read(), old);
-        // What comes only when the young version in uv.lock moves back does not come anyway.
-        let held = Exemption {
-            is_locked: true,
-            ..exemption("1.0.1", "2026-01-11")
+            (read(&lock), runs.len())
         };
-        let fix = Exemptions::from([("a".into(), vec![held, exemption("1.0.2", "2026-01-12")])]);
-        let holds = uv_lock(&[("a", "1.0.1", "2026-01-11")]);
-        let lock_a = self::lock(dir.path(), &[("a", "1.0.2")]);
-        run(&lock_a, &holds, fix, |args| {
-            if args.contains("=2026-01-11") {
-                return Ok(holds.clone());
-            }
-            let moved = match args.contains("=2026-01-12") {
-                true => ("a", "1.0.2", "2026-01-12"),
-                false => ("a", "1.0.0", "2025-01-01"),
-            };
-            Ok(format!("{}{young}", uv_lock(&[moved])))
+        assert_eq!(check(&|fixed| Ok(locked(fixed))), (locked(&names), 1));
+        // uv fails with the one for b, or takes another young release along.
+        let fails = check(&|fixed| match fixed.contains(&"b") {
+            true => bail!("no solution"),
+            false => Ok(locked(fixed)),
         });
-        assert_eq!(read(), holds);
-        // A fix can need another package's older one, when uv cannot take the newer.
-        let lock_c = self::lock(
-            dir.path(),
-            &[
-                ("a", "1.0.1"),
-                ("a", "1.0.2"),
-                ("b", "1.0.1"),
-                ("c", "1.0.1"),
-            ],
+        assert_eq!(fails, (locked(&["a", "c"]), 5));
+        let brings_another = check(&|fixed| match fixed.contains(&"b") {
+            true => Ok(format!("{}{UNDATED}", locked(fixed))),
+            false => Ok(locked(fixed)),
+        });
+        assert_eq!(brings_another, (locked(&["a", "c"]), 5));
+        // The same release comes without them too, so it is no reason to drop any.
+        let along = check(&|fixed| Ok(format!("{}{UNDATED}", locked(fixed))));
+        assert_eq!(along, (format!("{}{UNDATED}", locked(&names)), 2));
+        // Another version of it does not.
+        let other = UNDATED.replace("1.0.0", "2.0.0");
+        let changes = check(&|fixed| match fixed.contains(&"b") {
+            true => Ok(format!("{}{other}", locked(fixed))),
+            false => Ok(format!("{}{UNDATED}", locked(fixed))),
+        });
+        assert_eq!(changes.0, format!("{}{UNDATED}", locked(&["a", "c"])));
+        // The project needs the one for a, so uv fails without any too.
+        let needed = check(
+            &|fixed| match (fixed.contains(&"a"), fixed.contains(&"b")) {
+                (true, false) => Ok(locked(fixed)),
+                _ => bail!("no solution"),
+            },
         );
-        for bad_c in [false, true] {
-            let mut fixes = Exemptions::from(fixes.clone());
-            let newer = exemption("1.0.2", "2026-01-13");
-            fixes.get_mut("a").unwrap().push(newer);
-            run(&lock_c, &before, fixes, |args| {
-                let has = |name: &&str| args.contains(&format!("-package={name}="));
-                let fixed = ["a", "b", "c"].into_iter().filter(has).collect_vec();
-                let lacks_a = fixed.contains(&"b") && !fixed.contains(&"a");
-                if args.contains("a=2026-01-13") || lacks_a || bad_c && fixed.contains(&"c") {
-                    bail!("no solution");
-                }
-                Ok(locked(&fixed))
-            });
-            let good: &[&str] = if bad_c { &["a", "b"] } else { &["a", "b", "c"] };
-            assert_eq!(read(), locked(good));
-        }
-        // An older fix for a keeps out the one for b, which is what fails.
-        let mut two = Exemptions::from(fixes.clone());
-        two.remove("c");
-        two.get_mut("a")
-            .unwrap()
-            .push(exemption("1.0.2", "2026-01-13"));
-        let with_a = |version, date| {
-            let rest = ["b", "c"].map(|name| (name, "1.0.0", "2025-01-01"));
-            uv_lock(&[("a", version, date), rest[0], rest[1]])
-        };
-        run(&lock_c, &before, two, |args| {
-            let (older, newer) = (args.contains("a=2026-01-12"), args.contains("a=2026-01-13"));
-            match args.contains("-package=b=") {
-                true if !older => bail!("no solution"),
-                _ if newer => Ok(with_a("1.0.2", "2026-01-13")),
-                _ if older => Ok(with_a("1.0.1", "2026-01-12")),
-                _ => Ok(before.clone()),
-            }
+        assert_eq!(needed.0, locked(&["a", "c"]));
+        // Each is tried once, so one that needs a later one waits when another fails.
+        let needs_later = check(&|fixed| match fixed {
+            [] | ["c"] => Ok(locked(fixed)),
+            _ => bail!("no solution"),
         });
-        assert_eq!(read(), with_a("1.0.2", "2026-01-13"));
-        // The fix for b does not work alone either, as uv takes another young release of it.
-        let other_b = uv_lock(&[
-            ("a", "1.0.0", "2025-01-01"),
-            ("b", "1.0.2", "2026-01-12"),
-            ("c", "1.0.0", "2025-01-01"),
-        ]);
-        let mut two = Exemptions::from(fixes.clone());
-        two.remove("c");
-        run(&lock, &before, two, |args| {
-            let has = |name: &str| args.contains(&format!("-package={name}="));
-            match (has("a"), has("b")) {
-                (false, true) if !args.contains("==") => Ok(other_b.clone()),
-                (_, true) => bail!("no solution"),
-                (true, false) => Ok(locked(&["a"])),
-                (false, false) => Ok(before.clone()),
-            }
-        });
-        assert_eq!(read(), locked(&["a"]));
-        // The project needs the fix for a, so uv fails without any too.
-        run(&lock, &before, fixes.clone().into(), |args| {
-            let has = |name: &&str| args.contains(&format!("-package={name}="));
-            let fixed = ["a", "b", "c"].into_iter().filter(has).collect_vec();
-            if fixed.contains(&"b") || !fixed.contains(&"a") {
-                bail!("no solution");
-            }
-            Ok(locked(&fixed))
-        });
-        assert_eq!(read(), locked(&["a", "c"]));
-        // When uv fails in any case, it runs once more without them, and says so.
-        let runs = run(&lock, &before, fixes.into(), |args| match args {
-            "" => Ok(before.clone()),
+        assert_eq!(needs_later, (locked(&["c"]), 5));
+        // When none works, the update goes on without them.
+        let offline = check(&|fixed| match fixed {
+            [] => Ok(before.clone()),
             _ => bail!("offline"),
         });
-        assert_eq!(runs.last().unwrap(), "");
-        assert_eq!(read(), before);
+        assert_eq!(offline, (before.clone(), 5));
+    }
+
+    #[test]
+    fn uv_updates_without_the_held_versions_when_it_cannot_hold_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock(dir.path(), &[]);
+        let before = uv_lock(&[("a", "1.0.1", "2026-01-11")]);
+        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let after = uv_lock(&[("a", "1.0.0", "2025-01-01")]);
+        let runs = run(
+            &lock,
+            &before,
+            held,
+            Default::default(),
+            |args| match args {
+                "" => Ok(after.clone()),
+                _ => bail!("unexpected argument"),
+            },
+        );
+        assert_eq!(runs.len(), 2);
+        assert_eq!(read(&lock), after);
     }
 
     #[test]
@@ -1438,21 +1242,26 @@ mod tests {
     #[test]
     fn uv_tries_an_older_fix_when_it_cannot_take_the_newest() {
         let dir = tempfile::tempdir().unwrap();
-        let lock = lock(dir.path(), &[("a", "1.0.1"), ("a", "2.0.1")]);
-        let before = uv_lock(&[("a", "1.0.0", "2025-01-01")]);
-        let fixed = uv_lock(&[("a", "1.0.1", "2026-01-11")]);
-        let mut fixes = Exemptions::new();
-        for (version, date) in [("1.0.1", "2026-01-11"), ("2.0.1", "2026-01-12")] {
-            let published = exemption(version, date).published;
-            add_fix(&mut fixes, "a", version.into(), published, true);
-        }
-        let runs = run(&lock, &before, fixes, |args| match args {
-            args if args.contains("2.0.1") => bail!("no solution"),
-            args if args.contains("2026-01-12") => Ok(uv_lock(&[("a", "1.0.2", "2026-01-12")])),
-            _ => Ok(fixed.clone()),
+        let known = [("a", "1.0.1"), ("a", "2.0.1"), ("b", "1.0.1")];
+        let lock = lock(dir.path(), &known);
+        let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("b", "1.0.0", "2025-01-01")]);
+        let fixed = uv_lock(&[("a", "1.0.1", "2026-01-11"), ("b", "1.0.1", "2026-01-12")]);
+        let fixes = fixes(&[
+            ("a", "1.0.1", "2026-01-11"),
+            ("a", "2.0.1", "2026-01-13"),
+            ("b", "1.0.1", "2026-01-12"),
+        ]);
+        // The fix for b needs one for a.
+        run(&lock, &before, Default::default(), fixes, |args| {
+            let (has_a, has_b) = (args.contains("a=2026-01-11"), args.contains("b=2026-01-12"));
+            match (has_a, has_b) {
+                _ if args.contains("2026-01-13") => bail!("no solution"),
+                (true, true) => Ok(fixed.clone()),
+                (false, true) => bail!("no solution"),
+                _ => Ok(before.clone()),
+            }
         });
-        assert_eq!(runs.len(), 3);
-        assert_eq!(std::fs::read_to_string(&lock.lockfile).unwrap(), fixed);
+        assert_eq!(read(&lock), fixed);
     }
 
     #[test]
@@ -1511,18 +1320,20 @@ mod tests {
             ("a", "2.0.0", "2026-01-13"),
             ("b", "1.0.0", "2025-01-01"),
         ]);
-        let mut exemptions = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
-        let published = exemption("1.0.1", "2026-01-12").published;
-        add_fix(&mut exemptions, "a", "1.0.1".into(), published, false);
+        let held = lock.locked_after(&before, lock.cutoff.unwrap()).unwrap();
+        let mut fixes = fixes(&[("a", "1.0.1", "2026-01-13")]);
+        fixes.get_mut("a").unwrap()[0].can_pin = false;
         let until = "--exclude-newer-package=a=2026-01-13T00:00:01Z";
         // Both fit before the later date.
         let both = uv_lock(&[("a", "1.0.1", "2026-01-12"), ("a", "2.0.0", "2026-01-13")]);
         assert_eq!(
-            run(&lock, &before, exemptions.clone(), |_| Ok(both.clone())),
+            run(&lock, &before, held.clone(), fixes.clone(), |_| Ok(
+                both.clone()
+            )),
             [until]
         );
         // With another young release in the way, it leaves the package alone.
-        let runs = run(&lock, &before, exemptions, |args| {
+        let runs = run(&lock, &before, held, fixes, |args| {
             match args.contains("--upgrade-package=b") {
                 true => Ok(before.clone()),
                 false => Ok(uv_lock(&[("a", "1.0.9", "2026-01-13")])),
