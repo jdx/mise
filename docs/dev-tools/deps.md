@@ -621,7 +621,9 @@ A release cutoff needs Composer 2.11 or newer. mise sets its
 [cooldown](https://getcomposer.org/doc/06-config.md) to the same age, so it
 covers packages that other packages require too, and `--age-exclude` adds to the
 packages it ignores. Composer lets branches and releases without a date
-through, so mise checks each package that moved and leaves those as they are. On
+through, so mise checks each package that moved and leaves those as they are,
+unless `--age-exclude` names them. A branch has only the date of its newest
+commit, which does not say when it got there. On
 Packagist the date is when it got the release. A repository without such dates
 stops the update, unless `composer.json` sets `"require-published-time": false`
 for it.
