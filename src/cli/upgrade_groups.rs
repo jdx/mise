@@ -813,25 +813,37 @@ pub(super) async fn run(args: Args, declared: Declared) -> Result<()> {
         Some(number) => Some(super::upgrade_pr::RebaseRequest::check(number).await?),
         None => None,
     };
-    // Set once a run in a group's dir reports that it finished the request,
-    // even if it failed. One that stopped before that leaves it to this run.
+    // Set once the request is finished, by this run or by one in a group's dir
+    // that reports it, even if it failed. One that stopped before that leaves
+    // it to this run.
     let delegated = std::cell::Cell::new(false);
     // Set once the requested pull request is published, even if the run
     // fails afterwards.
     let rebased = std::rc::Rc::new(std::cell::Cell::new(false));
     let report = args.rebase_report.clone();
     let result = run_groups(args, declared, request.as_ref(), &delegated, &rebased).await;
-    if let Some(request) = &request
-        && !delegated.get()
-    {
-        request.finish(rebased.get()).await;
-        if let Some(report) = &report
-            && let Err(err) = std::fs::write(report, "finished")
-        {
-            warn!("could not tell the parent run the rebase request was finished: {err}");
-        }
-    }
+    finish(request.as_ref(), &delegated, &rebased, report.as_deref()).await;
     result
+}
+
+/// Finishes `request` unless that is already `done`, by this run or one in the
+/// group's dir.
+async fn finish(
+    request: Option<&super::upgrade_pr::RebaseRequest>,
+    done: &std::cell::Cell<bool>,
+    rebased: &std::cell::Cell<bool>,
+    report: Option<&Path>,
+) {
+    let Some(request) = request.filter(|_| !done.get()) else {
+        return;
+    };
+    request.finish(rebased.get()).await;
+    done.set(true);
+    if let Some(report) = report
+        && let Err(err) = std::fs::write(report, "finished")
+    {
+        warn!("could not tell the parent run the rebase request was finished: {err}");
+    }
 }
 
 /// Runs the selected groups.
@@ -1090,6 +1102,8 @@ async fn run_groups(
             warn!("could not tell the parent run what the dashboard lists: {err}");
         }
     } else if config.dashboard && !args.dry_run && !inherited {
+        // First, so that nothing about the dashboard can leave the box ticked.
+        finish(request, delegated, rebased, args.rebase_report.as_deref()).await;
         if !ctx.watch {
             statuses.clear();
         }
