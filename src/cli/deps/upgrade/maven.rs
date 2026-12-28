@@ -151,6 +151,12 @@ impl Project {
     }
 
     fn read(root: &Path, exclude: &[PathBuf]) -> Result<Self> {
+        let args = std::env::var(settings::ARGS).unwrap_or_default();
+        Self::read_with(root, exclude, &args)
+    }
+
+    /// Reads it with `args` for Maven.
+    fn read_with(root: &Path, exclude: &[PathBuf], args: &str) -> Result<Self> {
         let mut project = Self {
             files: BTreeMap::new(),
             poms: BTreeMap::new(),
@@ -158,7 +164,7 @@ impl Project {
             pins: vec![],
             used: BTreeMap::new(),
         };
-        let given = settings::given(root)?;
+        let given = settings::given(root, args)?;
         let paths = super::ci::included(root, &[])?;
         for path in paths.iter().cloned() {
             if !path.ends_with("pom.xml") && !path.ends_with(".mvn/extensions.xml") {
@@ -602,13 +608,17 @@ impl Registry for Repos {
 }
 
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
-    let project = Project::read(root, &opts.exclude_path)?;
+    let mut project = Project::read(root, &opts.exclude_path)?;
     let rules = Rules::new(opts)?;
     rules.check_named(&project.pins)?;
     if project.pins.is_empty() {
         return Ok(Plan::default());
     }
     let tools = Tools::load(opts.pr).await?;
+    // The config of the project can set it too.
+    if let Some(args) = tools.var(settings::ARGS) {
+        project = Project::read_with(root, &opts.exclude_path, &args)?;
+    }
     let repos = Repos::read(root, &project, &tools).await?;
     let choices = rules.choices(&project.pins, &repos).await?;
     Ok(pins::plan(
