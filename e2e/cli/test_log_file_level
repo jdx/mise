@@ -40,3 +40,8 @@ assert_not_contains "cat install.log" "exec_env"
 assert_contains "MISE_LOG_FILE=install-debug.log mise install --debug loud@2.0.0 2>&1" 'exec_env: ["LOUD_TOKEN"]'
 assert_contains "cat install-debug.log" 'exec_env: ["LOUD_TOKEN"]'
 assert_not_contains "cat install-debug.log" "hunter2"
+
+# nor does the record of the command line hold a value the command stores
+assert_succeed "MISE_LOG_FILE=set.log MISE_LOG_FILE_LEVEL=debug mise set TOKEN=hunter2"
+assert_contains "cat set.log" "set TOKEN=[redacted]"
+assert_not_contains "cat set.log" "hunter2"

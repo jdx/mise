@@ -435,6 +435,17 @@ pub(crate) enum Commands {
 }
 
 impl Commands {
+    /// The values given on the command line for the command to write to a config file.
+    fn stored_values(&self) -> Vec<&str> {
+        match self {
+            Self::Config(cmd) => cmd.stored_values(),
+            Self::Set(cmd) => cmd.stored_values(),
+            Self::Settings(cmd) => cmd.stored_values(),
+            Self::Tasks(cmd) => cmd.stored_values(),
+            _ => vec![],
+        }
+    }
+
     fn is_dry_run(&self) -> bool {
         match self {
             Self::Bootstrap(cmd) => cmd.is_dry_run(),
@@ -1538,7 +1549,12 @@ impl Cli {
             warn!("tool purgatory cleanup failed: {err:#}");
         }
 
-        debug!("ARGS: {}", display_args(args));
+        let stored = cli
+            .command
+            .as_ref()
+            .map(Commands::stored_values)
+            .unwrap_or_default();
+        debug!("ARGS: {}", display_args(args, &stored));
         trace!("MISE_BIN: {}", crate::env::MISE_BIN.display_user());
         if print_version {
             version::show_latest().await;
@@ -1823,13 +1839,34 @@ fn validate_cd_path(cd: &Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// The value of a `KEY VALUE` or `KEY=VALUE` command line.
+fn stored_value<'a>(key: &'a str, value: Option<&'a str>) -> Option<&'a str> {
+    value.or_else(|| key.split_once('=').map(|(_, value)| value))
+}
+
 /// `args` joined for the debug log. Each argument is redacted on its own:
 /// once joined, a space inside a URL's userinfo looks like an argument break,
 /// and registered secrets are matched in the argument as written, so one that
 /// is a whole URL is hidden whole.
-fn display_args(args: &[String]) -> String {
+///
+/// `stored` are the values the command writes to a config file. One can be a
+/// secret nobody registered, so they are hidden, alone or after a `KEY=`.
+fn display_args(args: &[String], stored: &[&str]) -> String {
     args.iter()
-        .map(|arg| mise_util::redactions::redact_output_in_arg(arg))
+        .map(|arg| {
+            let key = stored
+                .iter()
+                .filter(|value| !value.is_empty())
+                .filter_map(|value| arg.strip_suffix(value))
+                .find(|key| key.is_empty() || key.ends_with('='));
+            match key {
+                Some(key) => format!(
+                    "{}[redacted]",
+                    mise_util::redactions::redact_output_in_arg(key)
+                ),
+                None => mise_util::redactions::redact_output_in_arg(arg),
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1859,7 +1896,7 @@ mod tests {
         ]
         .map(str::to_string);
         assert_eq!(
-            display_args(&args),
+            display_args(&args, &[]),
             "mise x http:demo[url=https://[redacted]@host/x.tar.gz]@1 https://host:8080 me@example.com"
         );
     }
@@ -1874,7 +1911,62 @@ mod tests {
             *redactor = redactor.with_additional([url.to_string()]);
         }
         let args = ["mise", "x", url].map(str::to_string);
-        assert_eq!(display_args(&args), "mise x [redacted]");
+        assert_eq!(display_args(&args, &[]), "mise x [redacted]");
+    }
+
+    #[test]
+    fn display_args_hides_the_values_a_command_stores() {
+        for (args, expected) in [
+            (
+                &["mise", "set", "-g", "A=hunter2", "B=x=y", "C="][..],
+                "mise set -g A=[redacted] B=[redacted] C=",
+            ),
+            (&["mise", "set", "A"], "mise set A"),
+            (
+                &[
+                    "mise",
+                    "settings",
+                    "set",
+                    "task.cache.remote_token",
+                    "hunter2",
+                ],
+                "mise settings set task.cache.remote_token [redacted]",
+            ),
+            (
+                &["mise", "settings", "task.cache.remote_token=hunter2"],
+                "mise settings task.cache.remote_token=[redacted]",
+            ),
+            (
+                &["mise", "settings", "task.cache.remote_token", "hunter2"],
+                "mise settings task.cache.remote_token [redacted]",
+            ),
+            (
+                &["mise", "config", "set", "env.A", "hunter2"],
+                "mise config set env.A [redacted]",
+            ),
+            (
+                &[
+                    "mise",
+                    "tasks",
+                    "add",
+                    "t",
+                    "--env-var",
+                    "A=hunter2",
+                    "--",
+                    "ls",
+                ],
+                "mise tasks add t --env-var A=[redacted] -- ls",
+            ),
+            (
+                &["mise", "tasks", "set", "t", "--env-var=A=hunter2"],
+                "mise tasks set t --env-var=A=[redacted]",
+            ),
+        ] {
+            let cli = parse_cli(args).unwrap();
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            let stored = cli.command.as_ref().unwrap().stored_values();
+            assert_eq!(display_args(&args, &stored), expected);
+        }
     }
 
     #[test]
