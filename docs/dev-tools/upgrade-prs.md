@@ -355,7 +355,7 @@ a redirect with it:
   the glab CLI, a [credential command](/dev-tools/github-tokens.html#credential-command)
   or git's credential helpers belong to a host already.
 - A server with plain `http` gets none of them, unless it is on the same computer or
-  `GITLAB_HOST` names it with `http://`.
+  `GITLAB_HOST` names it with `http://`. A CI job on such a server needs that too.
 
 mise takes a self-managed server for GitLab when `GITLAB_HOST` names it, when it
 runs the CI job, or when `gitlab_tokens.toml` or glab has a token for it. For any
