@@ -222,8 +222,13 @@ pub(super) fn is_official_cask_request(name: &str) -> bool {
 
 /// Whether the cask's definition came from `homebrew/cask`. A dependency can be
 /// named without a tap and still come from its parent's, so the source counts.
+/// GitHub ignores case in repository names, and a tap URL may use any.
 pub(super) fn is_from_official_tap(cask: &Cask) -> bool {
-    cask.tap_name.is_none() && cask.raw_base.as_deref() == Some(HOMEBREW_CASK_RAW)
+    cask.tap_name.is_none()
+        && cask
+            .raw_base
+            .as_deref()
+            .is_some_and(|base| base.eq_ignore_ascii_case(HOMEBREW_CASK_RAW))
 }
 
 /// Whether the Homebrew metadata handoff applies to this cask.

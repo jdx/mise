@@ -597,6 +597,9 @@ fn receipt_records_whether_the_cask_is_official() -> Result<()> {
     let mut cask = test_cask("example", "1.0.0");
     cask.raw_base = Some(HOMEBREW_CASK_RAW.to_string());
     assert_eq!(recorded(&cask)?, Some(true));
+    cask.raw_base = Some(HOMEBREW_CASK_RAW.replace("Homebrew/", "homebrew/"));
+    assert_ne!(cask.raw_base.as_deref(), Some(HOMEBREW_CASK_RAW));
+    assert_eq!(recorded(&cask)?, Some(true));
     cask.tap_name = Some(("vendor".to_string(), "tools".to_string()));
     assert_eq!(recorded(&cask)?, Some(false));
     // A dependency resolved from its parent's tap has no tap name of its own.
