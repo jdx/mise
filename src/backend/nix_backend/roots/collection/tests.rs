@@ -564,7 +564,7 @@ fn a_cleanup_says_why_unused_objects_are_still_there() {
         assert!(text.contains("7 days"), "{text}");
     }
     let text = removed(BATCH);
-    assert!(text.contains("Run it again"), "{text}");
+    assert!(text.contains("Another run may remove more"), "{text}");
 }
 
 #[cfg(target_os = "linux")]
