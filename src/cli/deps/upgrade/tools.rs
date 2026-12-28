@@ -66,10 +66,15 @@ impl Tools {
         own.or_else(|| std::env::var(name).ok())
     }
 
+    /// Where the program `name` is.
+    pub(super) fn program(&self, name: &str) -> Option<PathBuf> {
+        crate::file::which_spawnable_in(name, &self.paths)
+    }
+
     /// The program `name`, run in `dir`, or None when the project and PATH both
     /// lack it.
     pub(super) fn command(&self, name: &str, dir: &Path) -> Option<Command> {
-        let program = crate::file::which_spawnable_in(name, &self.paths)?;
+        let program = self.program(name)?;
         let mut cmd = Command::new(program);
         cmd.envs(&self.env).current_dir(dir).stdin(Stdio::null());
         for key in &self.remove {

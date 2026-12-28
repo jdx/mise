@@ -1,0 +1,586 @@
+//! Updates the versions in pom.xml files: of dependencies, BOMs, plugins,
+//! extensions and parents. mise asks the repositories itself, so Maven does not
+//! run.
+mod pom;
+pub(super) mod repo;
+mod settings;
+pub(super) mod version;
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+
+use async_trait::async_trait;
+use eyre::{OptionExt, Result};
+use jiff::Timestamp;
+
+use self::pom::{Kind, Pom, Repositories, Wanted};
+use self::repo::{Package, Place, Repo};
+use self::settings::Settings;
+use super::DepsUpgrade;
+use super::pins::{self, Pin, Registry, Release, Rules};
+use super::planner::{Plan, Planner, Takes};
+use super::tools::Tools;
+use super::xml::{self, Value};
+
+/// How many parents a parent can have.
+const PARENTS: usize = 10;
+
+pub(super) struct Maven;
+
+#[async_trait(?Send)]
+impl Planner for Maven {
+    fn name(&self) -> &'static str {
+        "maven"
+    }
+
+    fn title(&self) -> &'static str {
+        "Update Maven dependencies"
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            bump: true,
+            release_age: true,
+            exclude_path: true,
+        }
+    }
+
+    fn used(&self, root: &Path) -> Result<bool> {
+        Ok(!Project::read(root, &[])?.pins.is_empty())
+    }
+
+    async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+        // The project chooses the hosts, so none of them gets a netrc login.
+        mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(plan(root, opts))).await
+    }
+
+    async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
+        Ok(pins::names(&Project::read(root, &opts.exclude_path)?.pins))
+    }
+}
+
+/// A place with a version, and a package that takes it from there.
+type Taken = (PathBuf, usize, String);
+
+struct Project {
+    files: BTreeMap<PathBuf, String>,
+    poms: BTreeMap<PathBuf, Pom>,
+    /// The packages the project itself builds, with where.
+    own: BTreeMap<Package, PathBuf>,
+    pins: Vec<Pin>,
+    /// The files that use each version, and as what.
+    used: BTreeMap<Taken, BTreeSet<(PathBuf, Kind)>>,
+}
+
+/// `path` without the `..` in it, or None when that leads out of the project.
+fn plain(path: &Path) -> Option<PathBuf> {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(part) => plain.push(part),
+            Component::CurDir => {}
+            Component::ParentDir if plain.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(plain)
+}
+
+impl Project {
+    fn read(root: &Path, exclude: &[PathBuf]) -> Result<Self> {
+        let mut project = Self {
+            files: BTreeMap::new(),
+            poms: BTreeMap::new(),
+            own: BTreeMap::new(),
+            pins: vec![],
+            used: BTreeMap::new(),
+        };
+        for path in super::ci::included(root, &[])? {
+            if !path.ends_with("pom.xml") && !path.ends_with(".mvn/extensions.xml") {
+                continue;
+            }
+            let read = || -> Result<(String, bool, Pom)> {
+                let (text, is_editable) = xml::decoded(std::fs::read(root.join(&path))?);
+                let dir = root.join(&path);
+                let dir = dir.parent().unwrap_or(root).display().to_string();
+                let pom = Pom::parse(&text, &dir)?;
+                Ok((text, is_editable, pom))
+            };
+            match read() {
+                Ok((text, is_editable, pom)) => {
+                    if let Some(package) = &pom.package {
+                        project.own.insert(package.clone(), path.clone());
+                    }
+                    // What it says still counts for the other files.
+                    match is_editable {
+                        true => drop(project.files.insert(path.clone(), text)),
+                        false => warn_once!("not updating {}: it is not UTF-8", path.display()),
+                    }
+                    project.poms.insert(path, pom);
+                }
+                // A template of a pom.xml is not one yet.
+                Err(err) => warn_once!("not updating {}: {err}", path.display()),
+            }
+        }
+        let mut pins = vec![];
+        let mut used_by: BTreeMap<Taken, BTreeSet<_>> = BTreeMap::new();
+        for (path, pom) in &project.poms {
+            for used in &pom.uses {
+                if project.own.contains_key(&used.package) {
+                    continue;
+                }
+                let place = match &used.version {
+                    Wanted::Literal(value) => Some((path.as_path(), value.clone())),
+                    Wanted::Property(name) => project.property(path, name),
+                };
+                let Some((at, value)) = place else {
+                    continue;
+                };
+                let package = used.package.to_string();
+                let taken = (at.to_owned(), value.span.start, package.clone());
+                let users = used_by.entry(taken).or_default();
+                users.insert((path.clone(), used.kind));
+                pins.push(Pin {
+                    path: at.to_owned(),
+                    span: value.span,
+                    version: value.text,
+                    packages: [package].into(),
+                });
+            }
+        }
+        pins.retain(|pin| {
+            let mut excluded = exclude.iter();
+            !excluded.any(|p| pin.path.starts_with(p.strip_prefix(".").unwrap_or(p)))
+                && project.files.contains_key(&pin.path)
+        });
+        project.pins = pins::merged(pins);
+        project.used = used_by;
+        Ok(project)
+    }
+
+    /// The file at `path` and the ones it inherits from in the project, closest
+    /// first.
+    fn chain<'a>(&'a self, path: &'a Path) -> Vec<(&'a Path, &'a Pom)> {
+        let mut chain: Vec<(&Path, &Pom)> = vec![];
+        let mut next = Some(path);
+        while let Some(path) = next.take() {
+            let Some(pom) = self.poms.get(path) else {
+                break;
+            };
+            if chain.iter().any(|(known, _)| *known == path) {
+                break;
+            }
+            chain.push((path, pom));
+            let Some(parent) = &pom.parent else { break };
+            next = self.own.get(&parent.package).map(PathBuf::as_path);
+            // Two files can build the same package; the one it points at counts.
+            if let Some(near) = &parent.path
+                && let Some(near) = plain(&path.parent().unwrap_or(Path::new("")).join(near))
+            {
+                let files = [near.clone(), near.join("pom.xml")];
+                let mut poms = files
+                    .iter()
+                    .filter_map(|file| self.poms.get_key_value(file));
+                let found = poms.find(|(_, pom)| pom.package.as_ref() == Some(&parent.package));
+                next = found.map(|(path, _)| path.as_path()).or(next);
+            }
+        }
+        chain
+    }
+
+    /// The version in the property `name` as the file at `path` has it, when one
+    /// place says so.
+    fn property<'a>(&'a self, path: &'a Path, name: &str) -> Option<(&'a Path, Value)> {
+        let mut chain = self.chain(path).into_iter();
+        let (path, values) =
+            chain.find_map(|(path, pom)| Some((path, pom.properties.get(name)?)))?;
+        // A profile can have another one.
+        let [value] = values.as_slice() else {
+            return None;
+        };
+        match pom::wanted(value.clone())? {
+            Wanted::Literal(value) => Some((path, value)),
+            Wanted::Property(_) => None,
+        }
+    }
+}
+
+/// The repositories of the project.
+struct Repos {
+    /// The repositories of each file that uses a package, or None when mise cannot
+    /// work them out.
+    known: BTreeMap<Taken, Option<Vec<Vec<Repo>>>>,
+}
+
+impl Repos {
+    async fn read(root: &Path, project: &Project, tools: &Tools) -> Result<Self> {
+        let settings = Settings::read(root, tools)?;
+        let mut of_files: BTreeMap<&(PathBuf, Kind), Option<Vec<Repo>>> = BTreeMap::new();
+        let mut known = BTreeMap::new();
+        let mut parents = Parents::new();
+        for (taken, users) in &project.used {
+            let mut all: Option<Vec<Vec<Repo>>> = Some(vec![]);
+            for user in users {
+                if !of_files.contains_key(user) {
+                    let found = of_file(project, &settings, &mut parents, &user.0, user.1);
+                    let found = found.await?;
+                    of_files.insert(user, found);
+                }
+                match (&mut all, &of_files[user]) {
+                    (Some(all), Some(repos)) if !all.contains(repos) => all.push(repos.clone()),
+                    (Some(_), Some(_)) => {}
+                    _ => all = None,
+                }
+            }
+            known.insert(taken.clone(), all);
+        }
+        Ok(Self { known })
+    }
+
+    fn of(&self, pin: &Pin, package: &str) -> Result<Option<&[Vec<Repo>]>> {
+        let taken = (pin.path.clone(), pin.span.start, package.to_string());
+        let repos = self.known.get(&taken);
+        Ok(repos
+            .ok_or_eyre("the package has no repositories")?
+            .as_deref())
+    }
+}
+
+/// `repositories` and Maven's own, as `settings` has them reached.
+fn reached(settings: &Settings, repositories: &Repositories, kind: Kind) -> Vec<Repo> {
+    let list = |repositories: &Repositories| match kind {
+        Kind::Plugin => repositories.plugins.clone(),
+        Kind::Package | Kind::Parent => repositories.packages.clone(),
+    };
+    let mut repos = list(&settings.repositories);
+    pom::inherit(&mut repos, list(repositories));
+    // One of that name takes its place.
+    if !repos.iter().any(|repo| repo.id == "central") {
+        repos.push(Repo::central());
+    }
+    repos
+        .into_iter()
+        .map(|repo| settings.applied(repo))
+        .collect()
+}
+
+/// The repositories for what the file at `path` uses.
+async fn of_file(
+    project: &Project,
+    settings: &Settings,
+    parents: &mut Parents,
+    path: &Path,
+    kind: Kind,
+) -> Result<Option<Vec<Repo>>> {
+    let chain = project.chain(path);
+    let mut repositories = Repositories::default();
+    for (_, pom) in &chain {
+        repositories.inherit(pom.repositories.clone());
+    }
+    // A parent comes from what its file and the settings say alone.
+    if kind != Kind::Parent
+        && let Some((top, pom)) = chain.last()
+        && let Some(parent) = &pom.parent
+    {
+        let version = match &parent.version {
+            Some(Wanted::Literal(value)) => Some(value.text.clone()),
+            Some(Wanted::Property(name)) => project.property(top, name).map(|(_, v)| v.text),
+            None => None,
+        };
+        let inherited = match version {
+            Some(version) => {
+                let places = |repos: &[Repo]| -> Vec<_> {
+                    let repos = repos.iter();
+                    repos
+                        .map(|repo| (repo.id.clone(), repo.place.clone()))
+                        .collect()
+                };
+                let key = (
+                    parent.package.clone(),
+                    version.clone(),
+                    places(&repositories.packages),
+                );
+                match parents.get(&key) {
+                    Some(known) => known.clone(),
+                    None => {
+                        let package = parent.package.clone();
+                        let found = inherited(settings, &repositories, package, version).await?;
+                        parents.insert(key, found.clone());
+                        found
+                    }
+                }
+            }
+            None => None,
+        };
+        let Some(inherited) = inherited else {
+            warn_once!(
+                "not updating {}: mise cannot read its parent {}, which may name repositories",
+                path.display(),
+                parent.package
+            );
+            return Ok(None);
+        };
+        repositories.inherit(inherited);
+    }
+    Ok(Some(reached(settings, &repositories, kind)))
+}
+
+/// What parents outside the project add, by which one and the repositories to
+/// look for it in. Modules often share theirs.
+type Parents = BTreeMap<(Package, String, Vec<(String, Place)>), Option<Repositories>>;
+
+/// The repositories that a parent outside the project adds, or None when it
+/// cannot be read.
+async fn inherited(
+    settings: &Settings,
+    known: &Repositories,
+    mut package: Package,
+    mut version: String,
+) -> Result<Option<Repositories>> {
+    let mut found = Repositories::default();
+    for _ in 0..PARENTS {
+        let mut all = known.clone();
+        all.inherit(found.clone());
+        let mut repos = reached(settings, &all, Kind::Parent);
+        repos.sort_by_key(Repo::is_public);
+        let file = format!(
+            "{}/{version}/{}-{version}.pom",
+            package.dir(),
+            package.artifact
+        );
+        let mut read = None;
+        for repo in &repos {
+            match repo.read(&file).await {
+                Ok(Some(text)) => {
+                    read = Some(text);
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) if repo.is_public() && !super::ci::docker::unavailable(&err) => {
+                    return Err(err.wrap_err(format!("reading the parent {package}")));
+                }
+                // A public one may have another package by that name.
+                Err(err) => {
+                    debug!("asking {} about {package}: {err:#}", repo.id);
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(text) = read else {
+            return Ok(None);
+        };
+        let pom = match Pom::parse(&text, "") {
+            Ok(pom) => pom,
+            Err(err) => {
+                debug!("reading {file}: {err:#}");
+                return Ok(None);
+            }
+        };
+        found.inherit(pom.repositories);
+        let Some(parent) = pom.parent else {
+            return Ok(Some(found));
+        };
+        let Some(Wanted::Literal(next)) = parent.version else {
+            return Ok(None);
+        };
+        (package, version) = (parent.package, next.text);
+    }
+    Ok(None)
+}
+
+#[async_trait(?Send)]
+impl Registry for Repos {
+    async fn releases(&self, pin: &Pin, package: &str) -> Result<Option<Vec<Release>>> {
+        match (self.of(pin, package)?, Package::parse(package)) {
+            (Some(all), Some(package)) => {
+                // Every file has to be able to get it.
+                let mut common: Option<Vec<Release>> = None;
+                for repos in all {
+                    let Some(mut releases) = repo::releases(repos, &package).await? else {
+                        return Ok(None);
+                    };
+                    if let Some(common) = common {
+                        releases.retain(|r| common.iter().any(|c| c.version == r.version));
+                    }
+                    common = Some(releases);
+                }
+                Ok(common)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn published(
+        &self,
+        pin: &Pin,
+        package: &str,
+        release: &Release,
+    ) -> Result<Option<Timestamp>> {
+        match (self.of(pin, package)?, Package::parse(package)) {
+            (Some(all), Some(package)) => {
+                let mut last = None;
+                for repos in all {
+                    let date = repo::published(repos, &package, &release.version).await?;
+                    if date.is_none() {
+                        return Ok(None);
+                    }
+                    last = last.max(date);
+                }
+                Ok(last)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn compare(&self, a: &str, b: &str) -> Ordering {
+        version::order(a, b)
+    }
+
+    fn follows(&self, from: &str, to: &str) -> bool {
+        version::follows(from, to)
+    }
+
+    fn breaking(&self, from: &str, to: &str) -> bool {
+        version::breaking(from, to)
+    }
+}
+
+async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
+    let project = Project::read(root, &opts.exclude_path)?;
+    let rules = Rules::new(opts)?;
+    rules.check_named(&project.pins)?;
+    if project.pins.is_empty() {
+        return Ok(Plan::default());
+    }
+    let tools = Tools::load(opts.pr).await?;
+    let repos = Repos::read(root, &project, &tools).await?;
+    let choices = rules.choices(&project.pins, &repos).await?;
+    Ok(pins::plan(
+        root,
+        &project.files,
+        &project.pins,
+        &choices,
+        &repos,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pom(artifact: &str, rest: &str) -> String {
+        format!(
+            "<project><groupId>com.acme</groupId><artifactId>{artifact}</artifactId>{rest}</project>"
+        )
+    }
+
+    fn dependency(package: &str, version: &str) -> String {
+        let (group, artifact) = package.split_once(':').unwrap();
+        format!(
+            "<dependencies><dependency><groupId>{group}</groupId><artifactId>{artifact}</artifactId><version>{version}</version></dependency></dependencies>"
+        )
+    }
+
+    const PARENT: &str = "<parent><groupId>com.acme</groupId><artifactId>parent</artifactId><version>1</version></parent>";
+
+    fn pins(files: &[(&str, String)]) -> Vec<(String, String, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let project = Project::read(dir.path(), &[]).unwrap();
+        let pins = project.pins.iter().map(|pin| {
+            let packages: Vec<_> = pin.packages.iter().cloned().collect();
+            assert_eq!(project.files[&pin.path][pin.span.clone()], pin.version);
+            let path = pin.path.to_string_lossy().replace('\\', "/");
+            (path, packages.join(" "), pin.version.clone())
+        });
+        pins.collect()
+    }
+
+    fn one(path: &str, packages: &str, version: &str) -> (String, String, String) {
+        (path.into(), packages.into(), version.into())
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_counts_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = pom("own", &dependency("a:x", "1.0"));
+        let own = own.replace("<project>", "<project><name>\u{e9}</name>");
+        std::fs::create_dir(dir.path().join("own")).unwrap();
+        let latin: Vec<u8> = own.chars().map(|c| c as u8).collect();
+        std::fs::write(dir.path().join("own/pom.xml"), latin).unwrap();
+        let user = pom("user", &dependency("com.acme:own", "1.0"));
+        std::fs::write(dir.path().join("pom.xml"), user).unwrap();
+        // Not even asked about, as the project builds it.
+        assert!(Project::read(dir.path(), &[]).unwrap().pins.is_empty());
+    }
+
+    #[test]
+    fn a_property_comes_from_the_closest_file() {
+        let shared =
+            "<properties><a.version>1.0</a.version><b.version>2.0</b.version></properties>";
+        let own = "<properties><b.version>3.0</b.version></properties>";
+        let found = pins(&[
+            ("pom.xml", pom("parent", shared)),
+            (
+                "one/pom.xml",
+                pom(
+                    "one",
+                    &format!("{PARENT}{}", dependency("a:x", "${a.version}")),
+                ),
+            ),
+            (
+                "two/pom.xml",
+                pom(
+                    "two",
+                    &format!("{PARENT}{own}{}", dependency("b:y", "${b.version}")),
+                ),
+            ),
+            (
+                "three/pom.xml",
+                pom(
+                    "three",
+                    &format!("{PARENT}{}", dependency("a:z", "${a.version}")),
+                ),
+            ),
+        ]);
+        assert_eq!(
+            found,
+            [
+                one("pom.xml", "a:x a:z", "1.0"),
+                one("two/pom.xml", "b:y", "3.0")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_profile_makes_a_property_ambiguous() {
+        let text = format!(
+            "<properties><v>1.0</v></properties><profiles><profile><properties><v>2.0</v></properties></profile></profiles>{}",
+            dependency("a:x", "${v}")
+        );
+        assert_eq!(pins(&[("pom.xml", pom("app", &text))]), []);
+    }
+
+    #[test]
+    fn the_packages_of_the_project_are_left_out() {
+        let found = pins(&[
+            ("pom.xml", pom("parent", &dependency("com.acme:lib", "1"))),
+            ("lib/pom.xml", pom("lib", PARENT)),
+        ]);
+        assert_eq!(found, []);
+    }
+
+    #[test]
+    fn paths_stay_in_the_project() {
+        assert_eq!(
+            plain(Path::new("a/b/../../pom.xml")),
+            Some("pom.xml".into())
+        );
+        assert_eq!(plain(Path::new("a/../../pom.xml")), None);
+    }
+}
