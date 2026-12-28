@@ -133,3 +133,6 @@ assert_fail_contains "mise upgrade --pr --dry-run --group gems" "commit nested/G
 git add nested/Gemfile
 git rm -q --cached nested/version.txt
 assert_fail_contains "mise upgrade --pr --dry-run --group gems" "commit nested/version.txt before updating"
+git -c user.name=t -c user.email=t@example.com commit -qm "remove a file"
+git add nested/version.txt
+assert_fail_contains "mise upgrade --pr --dry-run --group gems" "commit nested/version.txt before updating"
