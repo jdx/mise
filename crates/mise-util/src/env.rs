@@ -491,10 +491,10 @@ pub const MISE_SHIM_PATH_ENV: &str = "__MISE_SHIM_PATH";
 pub static MISE_SHIM_PATH: Lazy<RwLock<Option<PathBuf>>> =
     Lazy::new(|| RwLock::new(var_path(MISE_SHIM_PATH_ENV)));
 
-/// Set by `mise mcp` on the `mise run` it starts for a client: the run's arguments name tasks
-/// only, never the path of a script to run. Read once, then kept out of the environment the run
-/// gives its tasks (see `get_pristine_env`), so a `mise run ./script` that a task itself makes
-/// keeps working.
+/// Set by `mise mcp` on the `mise run` it starts for a client, and by `mise upgrade --pr` for a
+/// `verify` from a shared `[upgrade_prs]` file: the run's arguments name tasks only, never the
+/// path of a script to run. Read once, then kept out of the environment the run gives its tasks
+/// (see `get_pristine_env`), so a `mise run ./script` that a task itself makes keeps working.
 pub const MISE_TASK_NAMES_ONLY_ENV: &str = "__MISE_TASK_NAMES_ONLY";
 
 pub static MISE_TASK_NAMES_ONLY: Lazy<bool> = Lazy::new(|| {

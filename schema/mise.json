@@ -13745,6 +13745,10 @@
       "description": "[experimental] groups that split `mise upgrade --pr` into one pull request each",
       "additionalProperties": false,
       "properties": {
+        "extends": {
+          "type": "string",
+          "description": "a shared file to take `[upgrade_prs]` from, which this table adds to and overrides: a `git::` URL of a TOML file that holds only `[upgrade_prs]`, such as \"git::https://github.com/org/shared.git//upgrade-prs.toml\", with `?ref=` for a branch, a tag or a commit other than the default branch. A group here comes before the shared ones, or changes the keys it sets in the shared group of its name"
+        },
         "minimum_release_age": {
           "type": "string",
           "description": "only upgrade to releases older than this duration (7d) or published before this date, in every group that does not set its own"
@@ -13793,6 +13797,10 @@
             "type": "object",
             "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
             "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "false leaves the group out, such as one a shared file declares; what it would take goes to a later group"
+              },
               "tools": {
                 "type": "array",
                 "description": "globs of the tools this group upgrades, as named in [tools]; a tool goes to the first group with bump or pin that matches it and to the first without, and the one with bump then only changes its requirement",

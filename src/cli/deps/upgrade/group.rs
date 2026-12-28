@@ -112,6 +112,20 @@ pub(in crate::cli) struct Found {
 /// groups run: package managers with a manifest and a lockfile, the project's
 /// own `[deps.<name>.upgrade]` providers, and the ones that plan ahead.
 pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
+    find(root, None).await
+}
+
+/// Those of the providers `named` by groups that have something to take at `root`,
+/// which can be more than mise's own groups do. Other planners are not asked.
+pub(in crate::cli) async fn found_by_name(
+    root: &Path,
+    named: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let found = find(root, Some(named)).await?;
+    Ok(found.into_iter().map(|found| found.provider).collect())
+}
+
+async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found>> {
     let config = Config::get().await?;
     let custom = custom::found(&config, root).await?;
     // A project's own provider for a lockfile updates it instead.
@@ -141,7 +155,7 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
         release_age: plans,
     }));
     found.extend(
-        planner::found(root, owned)?
+        planner::found(root, named, owned)?
             .into_iter()
             .map(|(name, takes)| Found {
                 provider: name.to_string(),
@@ -150,6 +164,12 @@ pub(in crate::cli) async fn found(root: &Path) -> Result<Vec<Found>> {
             }),
     );
     Ok(found)
+}
+
+/// Whether `provider` is one of mise's own, which [`found`] knows in any
+/// directory, and not one that the config of a directory declares.
+pub(in crate::cli) fn is_built_in(provider: &str) -> bool {
+    custom::is_built_in(provider)
 }
 
 /// What the project's Cargo calls its version, when it is one that cannot

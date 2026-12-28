@@ -10591,7 +10591,7 @@ This is what ticking the rebase box mise comments on an upgrade pull request ask
         conflicts "--group" "--pr-base" "--dry-run"
         arg <NUMBER>
     }
-    flag --pr-rebase-report help="A file the run in a group's `dir` writes once it has finished the `--pr-rebase` request, so the parent run leaves the box to it" hide=#true requires=--pr-rebase {
+    flag --pr-rebase-report help="A file the run in a group's `dir` writes once it has published the `--pr-rebase` request; otherwise the parent run unticks the box" hide=#true requires=--pr-rebase {
         arg <PATH>
     }
     flag --pr-conflicts help="With --pr, only redo open pull requests that have merge conflicts" conflicts=--pr-rebase requires=--pr {

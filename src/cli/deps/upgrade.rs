@@ -246,6 +246,7 @@ impl DepsUpgrade {
             branch: Some(branch),
             base: pr.base,
             verify: pr.verify,
+            verify_task_only: false,
             title: Some(
                 pr.title
                     .unwrap_or_else(|| default_pr_title(provider.as_deref())),

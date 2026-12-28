@@ -46,6 +46,13 @@ pub(super) trait Planner: Sync {
     /// downloaded, and no tool of the project's is run.
     fn used(&self, root: &Path) -> Result<bool>;
 
+    /// Whether the project at `root` has anything a group that names this
+    /// provider updates, where that is more than mise's own group does. Like
+    /// `used`, it only reads the repository.
+    fn used_by_name(&self, root: &Path) -> Result<bool> {
+        self.used(root)
+    }
+
     /// The files at `root` that hold the versions it moves, if it has files of
     /// its own for that. When the project's own provider updates one of them,
     /// mise's groups leave this one out.
@@ -166,10 +173,12 @@ pub(super) fn excluding_paths() -> String {
     names_of(|takes| takes.exclude_path, " or ")
 }
 
-/// The planners with something to update at `root`, for mise's own groups. Not
-/// the ones with a lock file that is `owned` by a provider of the project's.
+/// The planners with something to update at `root`, for mise's own groups or, with
+/// `named`, those of them that groups name. Not the ones with a lock file that is
+/// `owned` by a provider of the project's.
 pub(super) fn found(
     root: &Path,
+    named: Option<&BTreeSet<String>>,
     owned: impl Fn(&Path) -> bool,
 ) -> Result<Vec<(&'static str, Takes)>> {
     let root = dunce::canonicalize(root)?;
@@ -181,7 +190,12 @@ pub(super) fn found(
         }
         // Files that cannot be read still get their group, which reports that
         // and leaves the others to run.
-        planner.used(&root).unwrap_or_else(|err| {
+        let used = match named {
+            Some(named) if !named.contains(planner.name()) => return false,
+            Some(_) => planner.used_by_name(&root),
+            None => planner.used(&root),
+        };
+        used.unwrap_or_else(|err| {
             debug!("looking for {} updates: {err:#}", planner.name());
             true
         })

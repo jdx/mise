@@ -17,7 +17,8 @@ runs on GitHub.com. GitHub Enterprise Server needs its own workflow.
 | What you rely on today                        | What to check before switching                                                                                                                            |
 | --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                        |
-| Shared presets or custom extraction rules     | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                   |
+| Shared presets                                | Translate the preset once into a [shared file](#shared-presets) that every repository extends.                                                            |
+| Custom extraction rules                       | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                   |
 | A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.         |
 | Non-GitHub PRs                                | Keep a service for these. The JSON preview reports groups locally.                                                                                        |
 | Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for Cargo and npm fixes apply when the workflow runs. |
@@ -94,6 +95,8 @@ Use the table to translate individual rules. mise reads the policy from
 
 | Renovate                                 | mise                                                                                                                                                                                                                                           |
 | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `extends` with a shared preset           | [`extends`](#shared-presets) under `[upgrade_prs]`                                                                                                                                                                                             |
+| `enabled: false` in `packageRules`       | `enabled = false` in a group leaves that group out                                                                                                                                                                                             |
 | `packageRules` with `groupName`          | A group under `[upgrade_prs.groups]`                                                                                                                                                                                                           |
 | `matchPackageNames`                      | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                                                                                                                                               |
 | `matchSourceUrls`                        | `source_urls`, globs of the repositories a group's cargo packages come from                                                                                                                                                                    |
@@ -119,6 +122,57 @@ Use the table to translate individual rules. mise reads the policy from
 | Closing a pull request to ignore it      | Closing it: [no run opens another](/dev-tools/upgrade-prs.html#closed-pull-requests) until something in it has a newer version                                                                                                                 |
 | `gitIgnoredAuthors`                      | `fixup_authors`, or a `Mise-Upgrade-Fixup: <branch>` trailer; see [fixups](/dev-tools/update-automation.html#let-a-ci-job-fix-a-pull-request)                                                                                                  |
 | Custom managers (`regexManagers`)        | A [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider, named in a group like any other                                                                                                                                            |
+
+### Shared presets {#shared-presets}
+
+Repositories that share a preset such as
+`"extends": ["github>myorg/renovate-config"]` can share their mise groups the
+same way. Translate the preset into one file, for example `upgrade-prs.toml` in
+the same repository:
+
+```toml [upgrade-prs.toml]
+[upgrade_prs]
+minimum_release_age = "7d"
+automerge = true
+
+[upgrade_prs.groups.tools]
+tools = ["*"]
+bump = true
+
+[upgrade_prs.groups.cargo]
+cargo = ["*"]
+bump = true
+breaking = "separate"
+
+[upgrade_prs.groups.actions]
+github-actions = ["*"]
+bump = true
+breaking = "separate"
+```
+
+Then each repository needs this:
+
+```toml [mise.toml]
+[settings]
+experimental = true
+
+[upgrade_prs]
+extends = "git::https://github.com/myorg/renovate-config.git//upgrade-prs.toml"
+```
+
+| Renovate preset                       | mise shared file                                                                                                        |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `github>myorg/repo`                   | `git::https://github.com/myorg/repo.git//upgrade-prs.toml`; the file name is always written out                         |
+| `github>myorg/repo#v1`                | The same with `?ref=v1`, or a full commit SHA                                                                           |
+| Rules for managers a repository lacks | Ignored there too: mise leaves out shared groups that have nothing to update                                            |
+| `packageRules` in the repository      | Groups in the repository, which match before the shared ones; the first match wins, where in Renovate the last one does |
+| `matchRepositories` in the preset     | None. A repository changes the shared group in its own `mise.toml`                                                      |
+| `schedule` in the preset              | None. Each repository's workflow has its own `cron`                                                                     |
+| Presets that extend other presets     | None. A repository extends one file, which cannot extend another                                                        |
+
+[How the two files merge](/dev-tools/update-groups.html#extends) has the exact
+rules, and what a private shared repository needs. Preview the merged groups
+with `mise upgrade --pr --dry-run --json` before you turn Renovate off.
 
 ## Coming from Dependabot
 
