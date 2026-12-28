@@ -812,6 +812,10 @@ mod tests {
         assert_eq!(app(&uses("b", "${w}")), 0);
         assert_eq!(app(&uses("${g}", "${v}")), 0);
         assert_eq!(app(&uses("b", "${v}<!-- x -->")), 0);
+        assert_eq!(
+            app("</dependencies><properties><x>${v}<!-- x --></x></properties><dependencies>"),
+            0
+        );
         let own = "<version>${v}</version><properties><v>1.0</v></properties>";
         let own = pom("app", &format!("{own}{}", dependency("a:x", "${v}")));
         assert_eq!(pins(&[("pom.xml", own)]), []);

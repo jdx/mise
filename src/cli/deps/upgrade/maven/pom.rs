@@ -209,9 +209,12 @@ impl Pom {
                         values.insert(value.trim().to_string());
                     }
                     // One that is not literal is still another definition.
-                    let value = xml::text(source, property).unwrap_or(Value {
-                        text: String::new(),
-                        span: property.range(),
+                    let value = xml::text(source, property).unwrap_or_else(|| {
+                        pom.parts.extend(properties_in(&xml::inner(property)));
+                        Value {
+                            text: String::new(),
+                            span: property.range(),
+                        }
                     });
                     if owner == Some("profile") {
                         pom.profiled.insert(name.clone());
