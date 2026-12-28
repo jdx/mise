@@ -336,11 +336,22 @@ impl ProjectLock {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    fn root() -> PathBuf {
+        // A drive makes it absolute on Windows.
+        PathBuf::from(if cfg!(windows) {
+            r"C:\project"
+        } else {
+            "/project"
+        })
+    }
 
     fn manifests(text: &str) -> Manifests {
         let mut manifests = Manifests::default();
-        let path = Path::new("/project/pyproject.toml");
+        let path = &root().join("pyproject.toml");
         add(&mut manifests, path, text).unwrap();
         manifests.texts.push((path.into(), text.into()));
         manifests.settle(false);
@@ -457,7 +468,7 @@ mkdocs = "^1.0"
         assert_eq!(dependencies["Django"].as_str(), Some(">=4.2"));
         assert_eq!(dependencies["attrs"].as_str(), Some(">=22"));
         assert_eq!(dependencies["celery"]["version"].as_str(), Some("~5.3"));
-        let local = Path::new("/project").join("../local");
+        let local = root().join("../local");
         assert_eq!(dependencies["local"]["path"].as_str(), local.to_str());
         let own = copy["project"]["optional-dependencies"]["web"][0].as_str();
         assert_eq!(own, Some("httpx (>=0.27)"));
