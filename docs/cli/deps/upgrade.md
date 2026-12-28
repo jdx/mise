@@ -36,7 +36,7 @@ make it unreadable by older clients such as npm 6.
   Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
 - **`--bump`** — Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions updates
 
-  Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and complex ranges.
+  Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges.
 - **`--package <NAME>`** — Select packages for Bundler, Cargo, Go, Terraform, planners or --bump (repeatable)
 - **`--exclude-path <PATH>`** — Skip this project-relative file or directory with docker or terraform (repeatable)
 - **`--exclude-package <NAME>`** — Skip a named GitHub Action, Docker image, or Terraform provider or module (repeatable)
