@@ -294,6 +294,11 @@ impl Backend for NixBackend {
             warn_once!("{message}");
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
+        #[cfg(nix_store)]
+        let output = output.map_err(|error| match hosted::is_unreachable(&error) {
+            true => error.wrap_err(crate::errors::Unreachable),
+            false => error,
+        });
         Ok(output?.lock())
     }
 

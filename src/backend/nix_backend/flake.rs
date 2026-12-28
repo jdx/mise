@@ -40,6 +40,12 @@ pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources>
     inputs::fetch_pinned(lock, &cache, Settings::get().offline())
 }
 
+/// Whether `error` says that an input could not be had: it isn't cached, and mise is offline
+/// or got no answer.
+pub(super) fn is_missing_input(error: &eyre::Report) -> bool {
+    inputs::is_missing(error)
+}
+
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::dirs;
 use crate::file::display_path;

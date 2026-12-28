@@ -7672,6 +7672,8 @@ pub enum LockResolutionStatus {
     Optional,
     Required,
     Unsupported,
+    /// The source could not be asked, see [`crate::errors::Unreachable`].
+    Unreachable,
 }
 
 /// Tools with no build for a platform the user asked for by name
@@ -7946,18 +7948,22 @@ pub async fn resolve_tool_lock_info(
                 error_is_fatal = LockResolutionStatus::Unsupported;
                 (Err(e.to_string()), options, BTreeMap::new())
             }
-            Err(e) => (
+            Err(e) => {
+                if e.is::<crate::errors::Unreachable>()
+                    && error_is_fatal == LockResolutionStatus::Optional
+                {
+                    error_is_fatal = LockResolutionStatus::Unreachable;
+                }
                 // `:#` keeps the causes: "lock-time provenance verification failed"
                 // alone hides that the download ran out of space (#16968).
-                Err(format!(
+                let message = format!(
                     "failed to resolve {} for {}: {:#}",
                     ba.short,
                     platform.to_key(),
                     e
-                )),
-                options,
-                BTreeMap::new(),
-            ),
+                );
+                (Err(message), options, BTreeMap::new())
+            }
         }
     } else {
         (
