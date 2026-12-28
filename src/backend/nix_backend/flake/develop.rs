@@ -19,6 +19,8 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod layer;
+#[cfg(target_os = "linux")]
+mod nested;
 mod prepared;
 #[cfg(any(target_os = "macos", test))]
 mod reuse;
@@ -298,6 +300,13 @@ impl Session<'_> {
                 }
             };
             running.finish()?;
+            // Bubblewrap's own status if it can't start.
+            if status.code() == Some(1)
+                && let inputs = plan.inputs().map(|object| object.path.as_path())
+                && let Some(reason) = nested::explain(&args[0], inputs)
+            {
+                warn!("{reason}");
+            }
             status
         };
         #[cfg(target_os = "macos")]

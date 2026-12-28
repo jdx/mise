@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1089,6 +1090,89 @@ pub fn leads_to_shim(path: &Path) -> bool {
             .and_then(|name| name.to_str())
             .is_some_and(is_mise_dispatcher_name)
         || same_file::is_same_file(&resolved, &*env::MISE_BIN).unwrap_or(false)
+}
+
+/// Whether `program` is a rustup `rust-analyzer` proxy. What it runs depends on whether the active
+/// toolchain has that component, see [`rust_analyzer_proxy_path`].
+pub fn is_rust_analyzer_proxy(program: &Path) -> bool {
+    // A bare name is one no lookup resolved. The files of that name in the working directory are
+    // not what it would run.
+    let is_path = program
+        .parent()
+        .is_some_and(|dir| !dir.as_os_str().is_empty());
+    is_path
+        && program
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| command_name_without_exe_suffix(name) == RUST_ANALYZER)
+        && crate::plugins::core::rust::is_rustup_proxy(program, &rustup_beside(program))
+}
+
+const RUST_ANALYZER: &str = "rust-analyzer";
+
+fn rustup_beside(program: &Path) -> PathBuf {
+    program.with_file_name(format!("rustup{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// The `PATH` to run `proxy`, a rustup `rust-analyzer` proxy, with when its toolchain has no
+/// rust-analyzer: `path` without the directories where that name is one of mise's shims. None
+/// when `proxy` can run with `path` as it is.
+///
+/// Such a proxy runs the first other `rust-analyzer` on `PATH`. For mise's shim that is no
+/// fallback: the shim resolves to the same proxy, and the two start each other until rustup gives
+/// up. A proxy whose toolchain has the component keeps the shims, which rust-analyzer's own
+/// children may need.
+///
+/// Asks rustup with this process's environment, so call it once that is the program's. `args` are
+/// the proxy's, whose first may select a toolchain, as in `rust-analyzer +nightly`. A `sandboxed`
+/// proxy goes without the shims either way: asking would run rustup outside the sandbox.
+pub fn rust_analyzer_proxy_path(
+    proxy: &Path,
+    args: &[OsString],
+    sandboxed: bool,
+    path: &OsStr,
+) -> Option<OsString> {
+    let shimless = path_without_shims_of(RUST_ANALYZER, path)?;
+    let toolchain = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix('+'));
+    if !sandboxed
+        && crate::plugins::core::rust::rustup_has_bin(
+            &rustup_beside(proxy),
+            toolchain,
+            RUST_ANALYZER,
+        )
+    {
+        return None;
+    }
+    debug!("hiding mise's rust-analyzer shim from rustup");
+    Some(shimless)
+}
+
+/// `path` without the directories where `name` is one of mise's shims, or None if it has none.
+/// Also None if it has no others: many programs take an empty `PATH` for the working directory.
+/// On Windows a shim is `name` with any of the extensions the shim modes give it.
+fn path_without_shims_of(name: &str, path: &OsStr) -> Option<OsString> {
+    let extensions: &[&str] = if cfg!(windows) {
+        &["", ".exe", ".cmd"]
+    } else {
+        &[""]
+    };
+    let dirs = std::env::split_paths(path).collect_vec();
+    let kept = dirs
+        .iter()
+        .filter(|dir| {
+            !extensions.iter().any(|ext| {
+                let bin = dir.join(format!("{name}{ext}"));
+                bin.is_file() && leads_to_shim(&bin)
+            })
+        })
+        .collect_vec();
+    if kept.is_empty() || kept.len() == dirs.len() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
 }
 
 /// Whether `path` is the native launcher of a `mise generate task-stubs` stub. The launcher is a
@@ -5347,5 +5431,40 @@ mod tests {
         {
             assert_eq!(found, None);
         }
+    }
+
+    #[test]
+    fn a_path_without_a_command_shim_keeps_the_other_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let [shims, other_shim, system] =
+            ["shims", "other-shim", "system"].map(|name| root.path().join(name));
+        for dir in [&shims, &other_shim, &system] {
+            fs::create_dir(dir).unwrap();
+        }
+        let write_shim = |dir: &Path, name: &str| {
+            if cfg!(windows) {
+                // What `windows_shim_mode = "file"` writes: no file has the proxy's `.exe` name.
+                let shim = format!("{GENERATED_WINDOWS_CMD_SHIM_HEADER}mise x -- {name} %*\r\n");
+                fs::write(dir.join(format!("{name}.cmd")), shim).unwrap();
+            } else {
+                file::make_symlink(&env::MISE_BIN, &dir.join(name)).unwrap();
+            }
+        };
+        write_shim(&shims, "rust-analyzer");
+        write_shim(&other_shim, "node");
+        let program = format!("rust-analyzer{}", std::env::consts::EXE_SUFFIX);
+        fs::write(system.join(program), "system").unwrap();
+
+        let path = std::env::join_paths([&shims, &other_shim, &system]).unwrap();
+        let kept = std::env::join_paths([&other_shim, &system]).unwrap();
+        assert_eq!(
+            path_without_shims_of("rust-analyzer", &path),
+            Some(kept.clone())
+        );
+        assert_eq!(path_without_shims_of("rust-analyzer", &kept), None);
+        assert_eq!(
+            path_without_shims_of("rust-analyzer", shims.as_os_str()),
+            None
+        );
     }
 }

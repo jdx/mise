@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# One damaged package in mise's Nix store must not keep the cleanup from
+# removing the rest. The packages are synthetic and nothing is downloaded.
+
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-* | macos-*) ;;
+  *) exit 0 ;;
+esac
+
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1
+unset MISE_NIX_ROOT
+umask 077
+chmod go-w "$HOME" .
+mkdir private-data
+MISE_DATA_DIR="$(cd private-data && pwd -P)"
+export MISE_DATA_DIR
+root="$MISE_DATA_DIR/nix"
+registry="$root/store/.mise-pkg-roots-v1"
+mkdir -p "$registry/links-v1" "$registry/quarantine-v1" "$registry/local-v1"
+printf '%s' "$MISE_DATA_DIR" >"$root/.mise-data"
+touch "$root/.mise-gc-v1"
+
+if [[ $(mise nix store gc --dry-run 2>&1) == *"on another file system"* ]]; then
+  echo "skipping: mise doesn't clean up a store on this file system"
+  exit 0
+fi
+
+# Prints the name of a package that is the file $2, recorded as a build of
+# this machine. The recorded hash is that of a file with the contents "data".
+package() {
+  local name file inode
+  name="$(printf "$1%.0s" {1..32})-example"
+  file="$root/store/$name"
+  printf '%s' "$2" >"$file"
+  chmod 444 "$file"
+  TZ=UTC touch -t 197001010000.01 "$file"
+  inode=$(python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_ino)' "$file")
+  printf 'mise-pkg local v1\n%s\n%s\n%s\n%s\n\n' "/nix/store/$name" \
+    sha256:1wqx8a5qs99r29xk5zqwq3gbm4f9ffq1g54wj3qwjckia6036l2m 120 "$inode" \
+    >"$registry/local-v1/${name%-example}.local"
+  echo "$name"
+}
+
+# Seven days pass: note every unused package as seen eight days earlier.
+pass_a_week() {
+  python3 - "$registry/grace-v1/checkpoint" <<'PY'
+import hashlib, struct, sys
+data = open(sys.argv[1], "rb").read()[:-32]
+last = struct.unpack(">Q", data[:8])[0]
+pairs = [data[at:at + 40] for at in range(8, len(data), 40)]
+body = data[:8] + b"".join(pair[:32] + struct.pack(">Q", last - 8 * 86400) for pair in pairs)
+open(sys.argv[1], "wb").write(body + hashlib.sha256(body).digest())
+PY
+}
+
+damaged=$(package 0 DATA)
+unused=$(package 1 data)
+
+# A dry run names it, and counts what a cleanup can remove.
+assert_contains "mise nix store gc --dry-run 2>&1" "up to 1 unused Nix objects"
+assert_contains "mise nix store gc --dry-run 2>&1" "mise nix store repair $root/store/$damaged"
+assert "mise nix store gc --dry-run 2>&1 | grep -c 'store/$damaged:'" "1"
+
+# The first cleanup removes nothing, as neither was unused for 7 days.
+assert_contains "mise nix store gc 2>&1" "removed 0 Nix objects"
+assert_succeed "test -e '$root/store/$unused' && test -e '$root/store/$damaged'"
+
+# The next one removes the other package and keeps the damaged one.
+pass_a_week
+assert_succeed "mise nix store gc >out 2>&1"
+assert_contains "cat out" "removed 1 Nix objects"
+assert_contains "cat out" "mise nix store repair $root/store/$damaged"
+assert_fail "test -e '$root/store/$unused'"
+assert "cat '$root/store/$damaged'" "DATA"
+
+# What it says to do helps.
+assert_contains "mise nix store repair '$root/store/$damaged' 2>&1" "moved the damaged"
+assert_not_contains "mise nix store gc 2>&1" "$damaged"
+
+# A registry that can't be read still stops everything.
+unused=$(package 2 data)
+assert_contains "mise nix store gc 2>&1" "removed 0 Nix objects"
+pass_a_week
+echo unknown >"$registry/unknown"
+assert_fail "mise nix store gc"
+assert_succeed "test -e '$root/store/$unused'"

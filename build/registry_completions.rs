@@ -5,6 +5,8 @@ pub(crate) struct Entry<'a> {
     pub file: bool,
     pub value: &'a str,
     pub shells: Vec<&'a str>,
+    /// Variables set for the command in `value`; always empty for a file.
+    pub env: Vec<(&'a str, &'a str)>,
 }
 
 pub(crate) fn parse<'a>(value: Option<&'a toml::Value>) -> Result<Vec<Entry<'a>>, String> {
@@ -29,7 +31,7 @@ pub(crate) fn parse<'a>(value: Option<&'a toml::Value>) -> Result<Vec<Entry<'a>>
         {
             return Err(format!("{key}: not the name of a command"));
         }
-        let mut add = |file, value: &'a toml::Value, shells| {
+        let mut add = |file, value: &'a toml::Value, shells, env| {
             let field = if file { "file" } else { "run" };
             let value = value
                 .as_str()
@@ -42,11 +44,12 @@ pub(crate) fn parse<'a>(value: Option<&'a toml::Value>) -> Result<Vec<Entry<'a>>
                 file,
                 value,
                 shells,
+                env,
             });
             Ok(())
         };
         match value {
-            toml::Value::String(_) => add(false, value, vec![])?,
+            toml::Value::String(_) => add(false, value, vec![], vec![])?,
             toml::Value::Table(options) if options.contains_key("files") => {
                 let files = options["files"]
                     .as_table()
@@ -58,13 +61,16 @@ pub(crate) fn parse<'a>(value: Option<&'a toml::Value>) -> Result<Vec<Entry<'a>>
                     if !SHELLS.contains(&shell.as_str()) {
                         return Err(format!("{key}.files: unknown shell {shell}"));
                     }
-                    add(true, path, vec![shell.as_str()])?;
+                    add(true, path, vec![shell.as_str()], vec![])?;
                 }
             }
             toml::Value::Table(options) => {
                 let file = options.contains_key("file");
                 let field = if file { "file" } else { "run" };
-                if let Some(other) = options.keys().find(|k| *k != field && *k != "shells") {
+                if let Some(other) = options
+                    .keys()
+                    .find(|k| *k != field && *k != "shells" && (file || *k != "env"))
+                {
                     return Err(format!("{key}: unknown key {other:?}"));
                 }
                 let source = options
@@ -91,7 +97,31 @@ pub(crate) fn parse<'a>(value: Option<&'a toml::Value>) -> Result<Vec<Entry<'a>>
                         return Err(format!("{key}.shells must not be empty"));
                     }
                 }
-                add(file, source, shells)?;
+                let mut env = vec![];
+                if let Some(vars) = options.get("env") {
+                    for (name, value) in vars
+                        .as_table()
+                        .ok_or_else(|| format!("{key}.env must be a table"))?
+                    {
+                        // What `[completions]` in mise.toml refuses: no process can be
+                        // given these, and mise sets PATH itself.
+                        if name.is_empty()
+                            || name.contains(['=', '\0'])
+                            || name.eq_ignore_ascii_case("PATH")
+                        {
+                            return Err(format!("{key}.env must not set {name:?}"));
+                        }
+                        let value =
+                            value
+                                .as_str()
+                                .filter(|v| !v.contains('\0'))
+                                .ok_or_else(|| {
+                                    format!("{key}.env.{name} must be a string without NUL")
+                                })?;
+                        env.push((name.as_str(), value));
+                    }
+                }
+                add(file, source, shells, env)?;
             }
             _ => return Err(format!("{key} must be a command or a table")),
         }

@@ -6,6 +6,7 @@ use eyre::{Result, bail};
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 use mise_ui::sudo;
+use mise_util::errors::ProcessError;
 
 /// Where the MacPorts installer puts `port`. It only adds `/opt/local/bin` to
 /// PATH in shell profiles, so a non-login shell, or a mise process started
@@ -100,6 +101,48 @@ fn run(port: &str, args: Vec<String>, opts: &InstallOpts) -> Result<()> {
         return Ok(());
     }
     sudo::run(port, &args, &[])
+}
+
+/// Upgrade `pkgs` in one `run`, and if `port` fails, upgrade each of them on its
+/// own so one bad port does not hold back the rest. Ports the first run already
+/// upgraded are no-ops in the second.
+///
+/// `port -p` also carries on after a failure, but it can exit with 0 even so: up
+/// to MacPorts 2.11 whenever the last port succeeds, and in 2.12 when a port
+/// fails before the upgrades start, such as one whose Portfile does not open.
+fn upgrade_each_on_failure(
+    pkgs: &[PackageRequest],
+    mut run: impl FnMut(&[PackageRequest]) -> Result<()>,
+    interrupted: impl Fn() -> bool,
+) -> Result<()> {
+    // Only `port` exiting with an error is worth another try: not a command
+    // that could not start, was killed, or was stopped with Ctrl-C. A refused
+    // sudo password also exits with 1, but it stops the `port sync` before this.
+    let port_failed =
+        |err: &eyre::Report| ProcessError::get_exit_status(err).is_some() && !interrupted();
+    match run(pkgs) {
+        Err(err) if pkgs.len() > 1 && port_failed(&err) => {
+            warn!("macports: {err}; upgrading each port separately");
+        }
+        result => return result,
+    }
+    let mut failed = vec![];
+    for pkg in pkgs {
+        // The runs block the async Ctrl-C handler, so it cannot stop this loop.
+        if interrupted() {
+            bail!("interrupted before upgrading {}", pkg.name);
+        }
+        if let Err(err) = run(std::slice::from_ref(pkg)) {
+            if !port_failed(&err) {
+                return Err(err);
+            }
+            failed.push(pkg.name.as_str());
+        }
+    }
+    if !failed.is_empty() {
+        bail!("port failed to upgrade {}", failed.join(", "));
+    }
+    Ok(())
 }
 
 /// Refresh the ports tree. Unlike `port selfupdate`, this leaves MacPorts
@@ -261,7 +304,11 @@ impl SystemPackageManager for MacportsManager {
         validate_names(pkgs)?;
         let port = port_path()?;
         sync(&port, opts)?;
-        run(&port, args("upgrade", pkgs), opts)
+        upgrade_each_on_failure(
+            pkgs,
+            |pkgs| run(&port, args("upgrade", pkgs), opts),
+            mise_util::cancel::is_cancelled,
+        )
     }
 
     fn supports_remove(&self) -> bool {
@@ -422,5 +469,91 @@ mod tests {
             args("install", &[req("git", None), req("bc", None)]),
             ["-N", "install", "git", "bc"]
         );
+    }
+
+    /// Run an upgrade of git, bc and ripgrep in which `port` exits with 1
+    /// whenever its arguments include one of `bad` or are exactly it, and Ctrl-C
+    /// arrives during run number `interrupted_in`. Returns the runs it made.
+    #[cfg(unix)]
+    fn upgrade_runs(bad: &[&str], interrupted_in: Option<usize>) -> (Vec<String>, Result<()>) {
+        use std::os::unix::process::ExitStatusExt;
+
+        let pkgs = ["git", "bc", "ripgrep"].map(|name| req(name, None));
+        let mut runs = vec![];
+        let interrupted = std::cell::Cell::new(false);
+        let result = upgrade_each_on_failure(
+            &pkgs,
+            |pkgs| {
+                let names = pkgs.iter().map(|pkg| pkg.name.as_str()).collect::<Vec<_>>();
+                let all = names.join(" ");
+                runs.push(all.clone());
+                if interrupted_in == Some(runs.len()) {
+                    interrupted.set(true);
+                }
+                if bad.contains(&all.as_str()) || names.iter().any(|name| bad.contains(name)) {
+                    let status = std::process::ExitStatus::from_raw(1 << 8);
+                    return Err(
+                        ProcessError::ScriptFailed("sudo".into(), Some(status), None).into(),
+                    );
+                }
+                Ok(())
+            },
+            || interrupted.get(),
+        );
+        (runs, result)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_port_does_not_hold_back_the_others() {
+        let (runs, result) = upgrade_runs(&[], None);
+        assert_eq!(runs, ["git bc ripgrep"]);
+        assert!(result.is_ok());
+
+        let (runs, result) = upgrade_runs(&["git", "ripgrep"], None);
+        assert_eq!(runs, ["git bc ripgrep", "git", "bc", "ripgrep"]);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "port failed to upgrade git, ripgrep"
+        );
+
+        // only the run with every port fails
+        let (runs, result) = upgrade_runs(&["git bc ripgrep"], None);
+        assert_eq!(runs, ["git bc ripgrep", "git", "bc", "ripgrep"]);
+        assert!(result.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_upgrade_is_not_retried() {
+        let (runs, result) = upgrade_runs(&["git"], Some(1));
+        assert_eq!(runs, ["git bc ripgrep"]);
+        assert!(result.is_err());
+
+        // during a retry that fails, then during one that still succeeds
+        let (runs, result) = upgrade_runs(&["git"], Some(2));
+        assert_eq!(runs, ["git bc ripgrep", "git"]);
+        assert!(result.is_err());
+        let (runs, result) = upgrade_runs(&["git"], Some(3));
+        assert_eq!(runs, ["git bc ripgrep", "git", "bc"]);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "interrupted before upgrading ripgrep"
+        );
+    }
+
+    #[test]
+    fn a_port_that_cannot_start_is_not_retried() {
+        let mut runs = 0;
+        let result = upgrade_each_on_failure(
+            &[req("git", None), req("bc", None)],
+            |_| {
+                runs += 1;
+                bail!("sudo not found")
+            },
+            || false,
+        );
+        assert_eq!(runs, 1);
+        assert_eq!(result.unwrap_err().to_string(), "sudo not found");
     }
 }

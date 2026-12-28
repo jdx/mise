@@ -1898,3 +1898,24 @@ fn a_busy_executable_is_given_up_on_after_about_ten_seconds() {
     let expired = super::BusyRetry::new(Some(std::time::Duration::ZERO)).delay(&busy);
     assert_eq!(expired, None);
 }
+
+#[test]
+fn a_command_does_not_inherit_overruled_certificates() {
+    const NIX: &str = crate::env::NIX_SSL_CERT_FILE;
+    const OURS: &str = crate::env::MACOS_CERTIFICATES;
+    let mut vars = crate::testing::EnvVarGuard::new();
+    vars.set(NIX, OURS)
+        .remove("SSL_CERT_FILE")
+        .remove("SSL_CERT_DIR");
+    let own = ("SSL_CERT_FILE", "/own.pem");
+    let new = || super::CmdLineRunner::new("true");
+    let removes = |cmd: super::CmdLineRunner| {
+        let mut set = cmd.cmd.as_std().get_envs();
+        set.any(|(key, value)| key == NIX && value.is_none())
+    };
+    assert_eq!(removes(new().envs([own])), cfg!(target_os = "macos"));
+    assert!(!removes(new().envs([("OTHER", "1")])));
+    // Decided for this command.
+    assert!(!removes(new().envs([own, (NIX, OURS)])));
+    assert!(!removes(new().env_clear().envs([own])));
+}

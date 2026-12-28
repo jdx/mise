@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use tokio::runtime::Handle;
 use tokio_util::io::{StreamReader, SyncIoBridge};
@@ -18,6 +19,42 @@ type Reader = Box<dyn Read>;
 #[derive(Debug, thiserror::Error)]
 #[error("Nix cache returned {0}")]
 pub(super) struct HttpStatus(pub(super) reqwest::StatusCode);
+
+/// The cache works, and it has no build of the output itself, which this names. A missing
+/// dependency, a refusal or a network failure is something else.
+#[derive(Debug, thiserror::Error)]
+#[error("the Nix cache has no build of {0}")]
+pub(super) struct NotBuilt(String);
+
+/// A definite narinfo 404 from the signed cache.
+pub(super) fn is_miss(key: &str, err: &io::Error) -> bool {
+    key.ends_with(".narinfo")
+        && err
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<HttpStatus>())
+            .is_some_and(|status| status.0 == reqwest::StatusCode::NOT_FOUND)
+}
+
+/// The start of a small text file in the cache.
+fn read_text(fetch: impl Fn(&str) -> io::Result<Reader>, key: &str) -> io::Result<String> {
+    let mut text = String::new();
+    fetch(key)?.take(65536).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Whether `fetch` reaches a binary cache, and not a server that has nothing at all.
+fn is_cache(fetch: impl Fn(&str) -> io::Result<Reader>) -> bool {
+    read_text(fetch, "nix-cache-info")
+        .is_ok_and(|text| text.lines().any(|line| line == "StoreDir: /nix/store"))
+}
+
+/// Whether the cache has a build of `store_path`. This only looks, installing verifies.
+pub(super) fn has_build(fetch: impl Fn(&str) -> io::Result<Reader>, store_path: &str) -> bool {
+    let wanted = format!("StorePath: {store_path}");
+    jdix_lib::narinfo_path(store_path)
+        .and_then(|key| read_text(fetch, &key).ok())
+        .is_some_and(|text| text.lines().any(|line| line == wanted))
+}
 
 pub(super) fn download(client: &reqwest::Client, origin: &str, key: &str) -> io::Result<Reader> {
     if Settings::get().offline() {
@@ -208,7 +245,24 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
         }
         Pin::Native(tool) => (&tool.output().record().store_path, None),
     };
-    let install = gc::install(&registry, &client, path, indexed, &mut infos, transport())?;
+    let cache = transport();
+    let missed = AtomicBool::new(false);
+    let root_key = jdix_lib::narinfo_path(path);
+    let fetch = |key: &str| {
+        cache(key).inspect_err(|err| {
+            if root_key.as_deref() == Some(key) && is_miss(key, err) {
+                missed.store(true, Ordering::Relaxed);
+            }
+        })
+    };
+    let install =
+        gc::install(&registry, &client, path, indexed, &mut infos, fetch).map_err(|err| {
+            // Only the catalog of native pins explains this. An indexed package keeps its error.
+            if matches!(pin, Pin::Native(_)) && missed.load(Ordering::Relaxed) && is_cache(&cache) {
+                return err.wrap_err(NotBuilt(path.clone()));
+            }
+            err
+        })?;
     let replay = |key: &str| gc::replay(&infos, key);
     let report = match pin {
         Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
@@ -566,6 +620,14 @@ pub(super) mod tests {
     pub(in super::super) fn signed_at(
         path: &str,
     ) -> Result<(jdix_lib::nix::Client, &str, String, Vec<u8>)> {
+        signed_with(path, &[])
+    }
+
+    /// A signed package at `path` that refers to the packages `references`.
+    pub(in super::super) fn signed_with<'a>(
+        path: &'a str,
+        references: &[&str],
+    ) -> Result<(jdix_lib::nix::Client, &'a str, String, Vec<u8>)> {
         use base64::{Engine, prelude::BASE64_STANDARD};
         use ed25519_dalek::{Signer, SigningKey};
         use jdix_lib::nix::Client;
@@ -590,10 +652,15 @@ pub(super) mod tests {
         }
         let hash = "sha256:1wqx8a5qs99r29xk5zqwq3gbm4f9ffq1g54wj3qwjckia6036l2m";
         let size = nar.len();
-        let sig = key.sign(format!("1;{path};{hash};{size};").as_bytes());
+        let sig = key.sign(format!("1;{path};{hash};{size};{}", references.join(",")).as_bytes());
+        let names: Vec<_> = references
+            .iter()
+            .map(|path| path.trim_start_matches("/nix/store/"))
+            .collect();
         let info = format!(
-            "StorePath: {path}\nURL: nar/{}.nar\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: \nSig: test:{}\n",
+            "StorePath: {path}\nURL: nar/{}.nar\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {}\nSig: test:{}\n",
             &hash[7..],
+            names.join(" "),
             BASE64_STANDARD.encode(sig.to_bytes())
         );
         Ok((client, path, info, nar))

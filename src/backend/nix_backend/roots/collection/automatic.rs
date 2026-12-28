@@ -7,7 +7,7 @@ use super::{
 use crate::backend::nix_backend::gc;
 use crate::dirs;
 use eyre::{Result, ensure};
-use jdix_lib::nix::Client;
+use jdix_lib::nix::{Client, gc::Collected};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -149,7 +149,8 @@ pub(super) fn run(
     client: &Client,
     now: SystemTime,
     volume: fn(&Path, &File) -> Result<()>,
-) -> Result<usize> {
+) -> Result<Collected> {
+    let nothing = || Ok(Collected::default());
     let marker = root.join(MARKER);
     let due = |meta: &fs::Metadata| -> io::Result<bool> {
         Ok(now
@@ -158,8 +159,8 @@ pub(super) fn run(
     };
     // No scan, checkpoint or lock until the timestamp is due.
     match marker.symlink_metadata() {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Ok(meta) if !meta.is_file() || !due(&meta)? => return Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return nothing(),
+        Ok(meta) if !meta.is_file() || !due(&meta)? => return nothing(),
         Ok(_) => (),
         Err(e) => return Err(e.into()),
     }
@@ -173,7 +174,7 @@ pub(super) fn run(
     validate_root(root)?;
     let parent = exclusive(root)?;
     if !Store::validate(data, root, Some(volume), &parent)? {
-        return Ok(0);
+        return nothing();
     }
     let mut file = File::options()
         .read(true)
@@ -181,7 +182,7 @@ pub(super) fn run(
         .open(&marker)?;
     let meta = file.metadata()?;
     if !due(&meta)? {
-        return Ok(0);
+        return nothing();
     }
     ensure!(
         meta.is_file()
@@ -208,15 +209,18 @@ pub(super) fn run(
     file.set_modified(now)?;
     let deadline = Instant::now() + MAX_SCAN;
     if !within_budget(root, deadline)? {
-        return Ok(0);
+        return nothing();
     }
     let locked = Store::locked(root, client, parent, Some(deadline))?;
     drop(registry);
     drop(store);
     if Instant::now() >= deadline {
-        return Ok(0);
+        return nothing();
     }
-    locked.reclaim_batch(client, now.duration_since(UNIX_EPOCH)?.as_secs(), BATCH)
+    let found = locked.reclaim_batch(client, now.duration_since(UNIX_EPOCH)?.as_secs(), BATCH)?;
+    // At most once a day, as this runs no more often.
+    locked.warn_kept(client, &found);
+    Ok(found)
 }
 
 // Reclaim hashes only the objects it may remove, but still verifies every
