@@ -1556,16 +1556,17 @@ mod tests {
             ],
         );
         let project = Project::read(&root, &[]).unwrap();
+        let shown = |path: &PathBuf| path.to_string_lossy().replace('\\', "/");
         assert_eq!(project.names().iter().join(" "), "a c d e");
         assert_eq!(
-            project.left.keys().map(|path| path.display()).join(" "),
+            project.left.keys().map(shown).join(" "),
             "hashed/requirements.txt up/requirements.txt"
         );
         let mut sets = project.sets();
         sets.sort();
         let sets = sets.iter().map(|set| {
             let edited = set.iter().filter(|path| project.is_edited(path));
-            edited.map(|path| path.display()).join(" ")
+            edited.map(shown).join(" ")
         });
         assert_eq!(
             sets.collect_vec(),
