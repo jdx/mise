@@ -217,7 +217,7 @@ mod tests {
     fn accepts_what_terraform_does() {
         let accepted = |constraint: &str, versions: &str| {
             let parts = parse(constraint).unwrap();
-            let versions = versions.split(' ').filter(|text| accepts(&parts, &v(text)));
+            let mut versions = versions.split(' ').filter(|text| accepts(&parts, &v(text)));
             versions.join(" ")
         };
         let versions = "4.9.0 5.0.0 5.1.0 5.1.9 5.2.0 6.0.0 6.0.0-beta1";

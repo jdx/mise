@@ -63,8 +63,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if parts[0] == "hash":
             path, version, platform = "/".join(parts[1:3]), parts[3], parts[4]
             return f"{unpacked_hash(path, version, platform)} zh:{zip_hash(path, version, platform)}".encode()
-        if parts[0] == "files":
-            return package("/".join(parts[1:3]), parts[3], parts[4])
+        if parts[1] == "files":
+            return package("/".join(parts[2:4]), parts[4], parts[5])
         if parts[0] == "tofu-docs":
             versions = PROVIDERS["/".join(parts[2:4])]
             return {"versions": [{"id": f"v{v}", "published": date(days)} for v, days in versions.items()]}
