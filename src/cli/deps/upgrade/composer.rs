@@ -388,7 +388,7 @@ impl Project {
         // Symfony has packages with version numbers of their own, which it
         // does not hold back. The others are at the version it names.
         let held = self.locked.iter().filter(|(name, locked)| {
-            name.starts_with("symfony/")
+            is_symfony(name)
                 && version(&locked.version).is_some_and(|version| single.allows(&version))
         });
         held.map(|(name, _)| format!("{name}:{limit}")).collect()
@@ -406,13 +406,19 @@ impl Project {
             return vec![];
         };
         let added = resolved.iter().filter(|(name, locked)| {
-            name.starts_with("symfony/")
+            is_symfony(name)
                 && !self.locked.contains_key(*name)
                 && version(&locked.version)
                     .is_some_and(|v| v.numbers[0] >= major && !single.allows(&v))
         });
         added.map(|(name, _)| format!("{name}:{limit}")).collect()
     }
+}
+
+/// Whether `name` can be a package that Symfony holds to one version. The two that
+/// are left out have numbers as high, and are not on its list.
+fn is_symfony(name: &str) -> bool {
+    name.starts_with("symfony/") && !matches!(name, "symfony/phpunit-bridge" | "symfony/models-dev")
 }
 
 /// A requirement `--bump` raises.
@@ -1219,6 +1225,7 @@ mod tests {
             package("symfony/console", "v7.3.2"),
             package("symfony/string", "v7.4.0"),
             package("symfony/service-contracts", "v3.6.0"),
+            package("symfony/phpunit-bridge", "v8.2.1"),
             package("symfony/process", "v7.3.2"),
         ]);
         assert_eq!(
