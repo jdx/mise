@@ -185,3 +185,19 @@ mise install --system dummy@1.0.0
 mise -C sysproject reshim --system
 assert_succeed "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy'"
 assert_fail "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy-exec-tiny'"
+
+# nor does a project mise cannot read keep one that system config takes away
+cat >"$MISE_SYSTEM_CONFIG_FILE" <<'TOML'
+[tools]
+dummy = "1.0.0"
+TOML
+mise -C sysproject reshim --system
+assert_succeed "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy-exec-tiny'"
+printf '[tools\n' >sysproject/mise.toml
+cat >"$MISE_SYSTEM_CONFIG_FILE" <<'TOML'
+[tools]
+dummy = { version = "1.0.0", exclude_bins = ["dummy-exec-tiny"] }
+TOML
+mise reshim --system
+assert_fail "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy-exec-tiny'"
+assert_succeed "test -e '$MISE_SYSTEM_SHIMS_DIR/dummy'"

@@ -10,8 +10,12 @@ Describe 'node' {
         $config = Join-Path $project 'mise.toml'
         $shims = Join-Path $env:MISE_DATA_DIR 'shims'
         $originalShimMode = [Environment]::GetEnvironmentVariable('MISE_WINDOWS_SHIM_MODE', 'Process')
+        $originalStateDir = [Environment]::GetEnvironmentVariable('MISE_STATE_DIR', 'Process')
         Push-Location $project
         try {
+            # Every tracked config that lists node has a say, and this repository's is one, so
+            # track only this project's.
+            $env:MISE_STATE_DIR = Join-Path $TestDrive 'exclude-bins-state'
             $env:MISE_WINDOWS_SHIM_MODE = 'exe'
             "[tools]`nnode = `"22.0.0`"" | Set-Content $config
             mise trust $config | Out-Null
@@ -27,6 +31,12 @@ Describe 'node' {
         finally {
             Pop-Location
             Remove-Item $project -Recurse -Force
+            if ($null -ne $originalStateDir) {
+                $env:MISE_STATE_DIR = $originalStateDir
+            }
+            else {
+                Remove-Item Env:\MISE_STATE_DIR -ErrorAction SilentlyContinue
+            }
             if ($null -ne $originalShimMode) {
                 $env:MISE_WINDOWS_SHIM_MODE = $originalShimMode
             }

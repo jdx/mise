@@ -334,9 +334,15 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
                 } else {
                     ShimScope::User
                 };
-                Box::pin(ConfiguredTools::load(&config, &shims_dir, &mise_bin, scope))
-                    .await?
-                    .excluded
+                match Box::pin(ConfiguredTools::load(&config, &shims_dir, &mise_bin, scope)).await {
+                    Ok(configured) => configured.excluded,
+                    // The other lazy tools need their shims all the same, so go by what
+                    // each request says.
+                    Err(err) => {
+                        debug!("reading exclude_bins of other configs: {err:#}");
+                        ExcludedToolBins::default()
+                    }
+                }
             } else {
                 ExcludedToolBins::default()
             };
@@ -2272,14 +2278,16 @@ fn shim_scope_contains_install(scope: ShimScope, install_path: &Path) -> bool {
     matches!(scope, ShimScope::System) == is_system
 }
 
+fn is_system_config(path: &Path) -> bool {
+    crate::config::provenance::ConfigProvenance::from_path(path).scope()
+        == crate::config::provenance::ConfigFileScope::System
+}
+
 fn shim_scope_contains_request(scope: ShimScope, request: &crate::toolset::ToolRequest) -> bool {
     if scope == ShimScope::Both {
         return true;
     }
-    let is_system = request.source().path().is_some_and(|path| {
-        crate::config::provenance::ConfigProvenance::from_path(path).scope()
-            == crate::config::provenance::ConfigFileScope::System
-    });
+    let is_system = request.source().path().is_some_and(is_system_config);
     matches!(scope, ShimScope::System) == is_system
 }
 
@@ -2305,15 +2313,14 @@ impl ExcludedToolBins {
             .or_insert(keys);
     }
 
-    /// Whether `request`'s tool gets no shim for `name`. A request of a task or the command
-    /// line, for a tool no config lists, decides for itself.
+    /// Whether `request`, of a config, a task or the command line, gets no shim for `name`:
+    /// it has to exclude the name itself, and so does every config that lists the tool.
     fn excludes(&self, request: &ToolRequest, name: &str) -> bool {
-        let ba = installed_as(request);
-        if self.by_tool.contains_key(ba.installs_path()) {
-            self.contains(&ba, name)
-        } else {
-            shim_name_excluded(&request.options().exclude_bins(), name)
+        if !shim_name_excluded(&request.options().exclude_bins(), name) {
+            return false;
         }
+        let ba = installed_as(request);
+        !self.by_tool.contains_key(ba.installs_path()) || self.contains(&ba, name)
     }
 
     fn contains(&self, ba: &BackendArg, name: &str) -> bool {
@@ -2364,8 +2371,8 @@ struct ConfiguredTools {
 }
 
 impl ConfiguredTools {
-    /// Read the configs, for the shims in `shims_dir`. Only system config excludes names from
-    /// the system shims, which serve every account.
+    /// Read the configs, for the shims in `shims_dir`. Only system config has a say in what
+    /// the system shims leave out, since they serve every account.
     async fn load(
         config: &Arc<Config>,
         shims_dir: &Path,
@@ -2386,6 +2393,7 @@ impl ConfiguredTools {
         );
         let mut files = vec![];
         let mut excluded = ExcludedToolBins::default();
+        let has_say = |path: &Path| scope != ShimScope::System || is_system_config(path);
         for (path, cf) in config_files {
             // A tool whose version uses a template (such as `{{ vars.x }}`) may need the
             // project's own context; keep the tools that do not, so their shims survive.
@@ -2401,16 +2409,15 @@ impl ConfiguredTools {
                 },
             };
             for request in set.tools.values().flatten() {
-                if request.is_os_supported()
-                    && (scope != ShimScope::System || shim_scope_contains_request(scope, request))
-                {
+                // Safe mode leaves out a project's `path:` tools, and their options with them.
+                if has_say(path) && request.is_os_supported() && !request.ignored_in_safe_mode() {
                     excluded.add_entry(
                         installed_as(request).installs_path(),
                         &request.options().exclude_bins(),
                     );
                 }
             }
-            for short in unknown {
+            for short in unknown.into_iter().filter(|_| has_say(path)) {
                 let ba = BackendArg::from(short.as_str());
                 let ba = ba.with_registry_install().unwrap_or(ba);
                 excluded.add_entry(ba.installs_path(), &BTreeSet::new());
@@ -2422,7 +2429,7 @@ impl ConfiguredTools {
         // Take no shim away until it can be read, as `sync_command_wrapper_shims` does.
         if let Some(path) = unread
             .keys()
-            .find(|path| !config.config_files.contains_key(*path))
+            .find(|path| has_say(path) && !config.config_files.contains_key(*path))
         {
             debug!(
                 "keeping the shims exclude_bins names: the tools of {} are unknown",

@@ -439,6 +439,8 @@ a project lists `java = "21"` without the option, the shims stay. Use
 While mise cannot read the config of a project it knows, because it is untrusted
 or invalid, shims that already exist stay; `mise --debug reshim` names the file.
 Only system config can exclude a command from a separate system shims directory.
+Set the option under `[tools]`: in a task's own `tools`, it covers only the shims
+of [lazy tools](#lazy-tools) that are not installed yet.
 
 Like `shims.exclude`, this affects only shims. Under `mise activate` without
 `--shims` the commands are still found in the tool's directory. The `github`,
