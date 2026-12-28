@@ -33,7 +33,15 @@ case "$*" in
   *) exit 1 ;;
 esac
 SH
-chmod +x bin/cargo
+cat >bin/go <<'SH'
+#!/bin/sh
+case "$*" in
+  "env GOVERSION GOTOOLCHAIN") printf 'go1.25.5\nlocal\n' ;;
+  "mod edit -json "*) echo '{"Require":[{"Path":"example.com/dep","Version":"v1.0.0"}]}' ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x bin/cargo bin/go
 cat >Cargo.toml <<'TOML'
 [package]
 name = "demo"
