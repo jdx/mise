@@ -135,9 +135,10 @@ impl ProjectLock {
                     let names: Vec<_> = names.map(|(name, _)| name.clone()).collect();
                     let mut dropped = BTreeMap::new();
                     if names.len() > 1 {
-                        dropped = self.blamed(&names, &exemptions, before, cutoff, |e| {
-                            execute(&exempted(cmd, e, &locked))
-                        })?;
+                        dropped =
+                            self.blamed(&names, Err(&why), &exemptions, before, cutoff, |e| {
+                                execute(&exempted(cmd, e, &locked))
+                            })?;
                     }
                     if dropped.is_empty() {
                         dropped.extend(names.into_iter().map(|name| (name, why.clone())));
@@ -152,7 +153,7 @@ impl ProjectLock {
                     }
                     // Whatever is too young came with an exemption: its own, or
                     // else that of a package it is not known to belong to.
-                    let (own, other): (Vec<_>, Vec<_>) = young
+                    let (own, other): (BTreeSet<_>, BTreeSet<_>) = young
                         .into_iter()
                         .partition(|name| exemptions.contains_key(name));
                     let mut dropped = BTreeMap::new();
@@ -173,9 +174,10 @@ impl ProjectLock {
                         let fixes = exemptions.iter();
                         let fixes = fixes.filter(|(_, e)| e.last().is_some_and(|e| !e.is_locked));
                         let fixes: Vec<_> = fixes.map(|(name, _)| name.clone()).collect();
-                        dropped = self.blamed(&fixes, &exemptions, before, cutoff, |e| {
-                            execute(&exempted(cmd, e, &locked))
-                        })?;
+                        dropped =
+                            self.blamed(&fixes, Ok(&other), &exemptions, before, cutoff, |e| {
+                                execute(&exempted(cmd, e, &locked))
+                            })?;
                         // No fix brought it, so uv takes it in any case.
                         if dropped.is_empty() {
                             crate::file::write_atomic(&self.lockfile, after)?;
@@ -211,20 +213,20 @@ impl ProjectLock {
         }
     }
 
-    /// Which of `names`, whose exemptions did not all work, are to blame, and why. Each
-    /// is added to the other exemptions on its own, and stays when uv takes it without
-    /// another young release, so that one does not hold back the rest. Leaves the
-    /// lockfile as it was `before`.
+    /// Which of `names`, whose exemptions did not all work, are to blame, and why.
+    /// `along` are the young releases that came with all of them, or why uv failed.
+    /// Leaves the lockfile as it was `before`.
     fn blamed(
         &self,
         names: &[String],
+        along: Result<&BTreeSet<String>, &str>,
         exemptions: &Exemptions,
         before: &str,
         cutoff: Timestamp,
         run: impl Fn(&Exemptions) -> Result<()>,
     ) -> Result<BTreeMap<String, String>> {
-        if let [name] = names {
-            return Ok([(name.clone(), TAKES_ANOTHER.into())].into());
+        if names.is_empty() {
+            return Ok(Default::default());
         }
         let restore = || -> Result<()> {
             if std::fs::read_to_string(&self.lockfile)? != before {
@@ -247,35 +249,58 @@ impl ProjectLock {
             restore()?;
             Ok(result)
         };
-        if names.is_empty() {
-            return Ok(Default::default());
-        }
+        let blame = |names: &[String], why: &str| -> BTreeMap<String, String> {
+            let names = names.iter();
+            names.map(|name| (name.clone(), why.to_string())).collect()
+        };
         // What uv wrote with all of them.
         restore()?;
         let mut kept = exemptions.clone();
         kept.retain(|name, _| !names.contains(name));
-        let along = match attempt(&kept)? {
-            Ok(along) => along,
+        let usual = match attempt(&kept)? {
+            Ok(young) => young,
             // None of them is the reason, so nothing tells them apart.
-            Err(why) => {
-                return Ok(names
-                    .iter()
-                    .map(|name| (name.clone(), why.clone()))
-                    .collect());
-            }
+            Err(why) => return Ok(blame(names, &why)),
         };
-        let mut blamed = BTreeMap::new();
-        for name in names {
-            kept.insert(name.clone(), exemptions[name].clone());
-            let why = match attempt(&kept)? {
-                Ok(young) if young.is_subset(&along) => continue,
-                Ok(_) => TAKES_ANOTHER.into(),
-                Err(why) => why,
-            };
-            kept.remove(name);
-            blamed.insert(name.clone(), why);
+        if along.is_ok_and(|along| along.is_subset(&usual)) {
+            return Ok(Default::default());
         }
-        Ok(blamed)
+        if names.len() == 1 {
+            return Ok(blame(names, along.err().unwrap_or(TAKES_ANOTHER)));
+        }
+        // Mostly it is one of them. The others can need each other.
+        for name in names {
+            let mut others = exemptions.clone();
+            others.remove(name);
+            if attempt(&others)?.is_ok_and(|young| young.is_subset(&usual)) {
+                let why = along.err().unwrap_or(TAKES_ANOTHER);
+                return Ok(blame(std::slice::from_ref(name), why));
+            }
+        }
+        // Otherwise add them one by one. One that uv cannot take yet can need a later one.
+        let mut blamed = blame(names, "");
+        loop {
+            let left = blamed.len();
+            for name in names {
+                if !blamed.contains_key(name) {
+                    continue;
+                }
+                kept.insert(name.clone(), exemptions[name].clone());
+                let why = match attempt(&kept)? {
+                    Ok(young) if young.is_subset(&usual) => {
+                        blamed.remove(name);
+                        continue;
+                    }
+                    Ok(_) => TAKES_ANOTHER.to_string(),
+                    Err(why) => why,
+                };
+                kept.remove(name);
+                blamed.insert(name.clone(), why);
+            }
+            if blamed.is_empty() || blamed.len() == left {
+                return Ok(blamed);
+            }
+        }
     }
 
     /// The versions that uv.lock holds although they were published after
@@ -897,7 +922,10 @@ mod tests {
         // is not from an index has no age.
         let along = format!("{fixed}[[package]]\nname = \"b\"\nversion = \"1.0.0\"\n");
         for (source, expected) in [
-            ("registry = \"https://example.com/simple\"", vec![until, ""]),
+            (
+                "registry = \"https://example.com/simple\"",
+                vec![until, "", ""],
+            ),
             ("git = \"https://example.com/b\"", vec![until]),
         ] {
             let along = format!("{along}source = {{ {source} }}\n");
@@ -968,9 +996,12 @@ mod tests {
                     false => Ok(before.clone()),
                 }
             });
-            assert_eq!(runs, [both.as_str(), kept]);
+            // It is run without the fix once to see what comes along anyway.
+            let without = if brings_another { 2 } else { 1 };
+            let expected: Vec<_> = [vec![both.as_str()], vec![kept; without]].concat();
+            assert_eq!(runs, expected);
         }
-        // What comes without the fix as well is not held against the kept version.
+        // What comes without the fix as well is not held against either.
         let runs = run(&lock, &before, exemptions, |_| {
             Ok(format!("{before}{young}"))
         });
@@ -1018,7 +1049,36 @@ mod tests {
             Ok(format!("{}{young}", locked(&fixed)))
         });
         assert_eq!(read(), format!("{}{young}", locked(&["a", "b", "c"])));
-        assert_eq!(runs.len(), 5);
+        assert_eq!(runs.len(), 2);
+        // Some can need each other, or one with a later name, whatever else uv cannot take.
+        for (needs, bad) in [
+            (vec![("a", "c"), ("c", "a")], vec!["b"]),
+            (vec![("a", "d")], vec!["b", "c"]),
+        ] {
+            let names = ["a", "b", "c", "d"];
+            let locked = |fixed: &[&str]| {
+                let version = |name| match fixed.contains(&name) {
+                    true => (name, "1.0.1", "2026-01-12"),
+                    false => (name, "1.0.0", "2025-01-01"),
+                };
+                uv_lock(&names.map(version))
+            };
+            let fixes =
+                names.map(|name| (name.to_string(), vec![exemption("1.0.1", "2026-01-12")]));
+            let lock = self::lock(dir.path(), &names.map(|name| (name, "1.0.1")));
+            run(&lock, &locked(&[]), fixes.into(), |args| {
+                let has = |name: &&str| args.contains(&format!("-package={name}="));
+                let fixed = names.into_iter().filter(has).collect_vec();
+                let lacks =
+                    |(name, other): &(&str, &str)| fixed.contains(name) && !fixed.contains(other);
+                if bad.iter().any(|name| fixed.contains(name)) || needs.iter().any(lacks) {
+                    bail!("no solution");
+                }
+                Ok(locked(&fixed))
+            });
+            let good = names.into_iter().filter(|name| !bad.contains(name));
+            assert_eq!(read(), locked(&good.collect_vec()));
+        }
         // When uv fails in any case, it runs once more without them, and says so.
         let runs = run(&lock, &before, fixes.into(), |args| match args {
             "" => Ok(before.clone()),
