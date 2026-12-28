@@ -48,7 +48,7 @@ mod monorepo;
 pub mod project;
 pub(crate) mod provenance;
 mod rebuild;
-mod remote_include;
+pub(crate) mod remote_include;
 pub use remote_include::apply as apply_includes;
 pub(crate) use remote_include::{
     is_readable_now as include_is_readable_now, skipped_files as skipped_include_files,

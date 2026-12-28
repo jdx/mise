@@ -929,6 +929,12 @@ impl TaskExecutor {
                             TaskCacheMissReason::DependencyWithoutKey
                         } else {
                             Self::check_interruption(allow_during_interruption)?;
+                            Box::pin(
+                                crate::task::task_source_checker::remove_superseded_baseline(
+                                    task, config,
+                                ),
+                            )
+                            .await?;
                             match cache.restore(task).await? {
                                 TaskCacheRestore::Hit(hit) => {
                                     self.cache_stats
@@ -1238,6 +1244,11 @@ impl TaskExecutor {
                 task, config,
             ))
             .await?;
+        }
+
+        if !parallel_script && !self.dry_run {
+            Box::pin(crate::task::task_source_checker::remove_superseded_baseline(task, config))
+                .await?;
         }
 
         let timer = std::time::Instant::now();

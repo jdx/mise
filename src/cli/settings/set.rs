@@ -158,6 +158,7 @@ pub(crate) fn set(
         );
     }
     file::create_dir_all(path.parent().unwrap())?;
+    let _lock = config::config_file::lock_for_edit(&path)?;
     let raw = file::read_to_string(&path).unwrap_or_default();
     let mut config: DocumentMut = raw.parse()?;
     if !config.contains_key("settings") {

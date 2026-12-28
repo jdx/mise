@@ -505,6 +505,10 @@ struct CaskReceipt {
     /// Absent from receipts written before mise recorded `zap` stanzas
     #[serde(default, skip_serializing_if = "Option::is_none")]
     zap: Option<CaskZapRecord>,
+    /// Whether the cask came from `homebrew/cask`. Absent from receipts written
+    /// before mise recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    official_tap: Option<bool>,
 }
 
 impl CaskReceipt {
@@ -1179,11 +1183,14 @@ impl BrewCaskManager {
         file::remove_all(stage)?;
         if manager_options.brew_cask_homebrew_metadata()
             && homebrew_handoff_applies(&cask, req)
+            && let Ok(appdir) = cask_target_app_dir(&cask)
+            && homebrew_keeps_app_dir(&cask, &appdir)
             && let Err(err) = write_homebrew_metadata(
                 &caskroom_token,
                 &cask.token,
                 &cask.version,
                 ancestry.tokens.is_empty() || ancestry.requested.contains(&cask.token),
+                &appdir,
             )
         {
             warn!(
@@ -1491,21 +1498,31 @@ impl SystemPackageManager for BrewCaskManager {
             if !matches!(homebrew_metadata_present(&cask.token), Ok(false)) {
                 continue;
             }
-            // The current appdir setting says nothing about where an existing install
-            // went; its receipt does. Homebrew would reinstall into /Applications.
-            if previous_receipt(&cask)?.is_some_and(|receipt| {
-                receipt.apps.iter().any(|app| {
-                    !app.starts_with(DEFAULT_APP_DIR) && !app.starts_with(input_method_dir())
-                })
-            }) {
+            let Some(receipt) = previous_receipt(&cask)? else {
+                continue;
+            };
+            // A third-party cask can share an official one's token and app names.
+            if receipt.official_tap == Some(false) {
+                info!(
+                    "brew-cask:{}: stays with mise: it was installed from a third-party tap",
+                    cask.token
+                );
                 continue;
             }
+            let Some(appdir) = installed_app_dir(&cask, &receipt) else {
+                info!(
+                    "brew-cask:{}: stays with mise: its installed apps are not where Homebrew would put them",
+                    cask.token
+                );
+                continue;
+            };
             if let Some(version) = mise_installed_cask_version(&cask)?
                 && let Err(err) = write_homebrew_metadata(
                     &caskroom_token_dir(cask.manager, &cask.token),
                     &cask.token,
                     &version,
                     true,
+                    &appdir,
                 )
             {
                 warn!(

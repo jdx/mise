@@ -1032,8 +1032,7 @@ fn desired_content(config: &Config, req: &EditRequest) -> Result<Option<String>>
         render_source(config, req, &raw)?
     } else if *template {
         let mut tera = crate::tool_path::dotfile_tera(&req.base);
-        let mut context = config.bootstrap_tera_ctx(&req.origin.config).clone();
-        crate::host_context::insert(&mut context);
+        let context = crate::host_context::dotfile_context(config, &req.origin.config);
         mise_util::tera::load_includes(&mut tera, &raw, &req.base)
             .and_then(|()| {
                 crate::host::render_config_str(&mut tera, &raw, &context, &req.origin.config)
@@ -2389,6 +2388,8 @@ pub fn print_diffs(config: &Config, requests: &[EditRequest]) -> Result<()> {
                 req.path.display_user(),
                 req.describe_op()
             ));
+        let current = config.redact(&current);
+        let output = config.redact(&output);
         let patch = opts.create_patch(&current, &output);
         miseprint!("{}", diffy::PatchFormatter::new().fmt_patch(&patch))?;
     }

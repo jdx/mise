@@ -38,7 +38,7 @@ use mise_config::bootstrap::BootstrapTomlConfig;
 use mise_config::dotfiles::DotfilesTomlConfig;
 
 use super::min_version::MinVersionSpec;
-use super::{ensure_tool_request_count, is_path_version};
+use super::{ToolDeclaration, ensure_tool_request_count, is_path_version};
 
 mod deferred;
 mod deserialize;
@@ -67,7 +67,7 @@ struct TemplateView {
 
 /// A loaded `mise.toml`: what it declares, deserialized through
 /// [`MiseTomlDecl`](mise_config::mise_toml::MiseTomlDecl), plus the state loading adds (its path,
-/// template context, hash and editable document).
+/// template context, text and editable document).
 #[derive(Default)]
 pub struct MiseToml {
     custom: Option<toml::Value>,
@@ -80,9 +80,8 @@ pub struct MiseToml {
     /// See [`ConfigFile::set_loaded_with_includes`].
     loaded_with_includes: std::sync::OnceLock<Arc<dyn ConfigFile>>,
     path: PathBuf,
-    /// Hash of the text this config was parsed from, so a command can tell that the
-    /// file changed after it was loaded.
-    loaded_hash: String,
+    /// See [`ConfigFile::loaded_text`]. Shared by the clones of this config.
+    loaded_text: Option<Arc<String>>,
     /// See [`ConfigFile::unknown_field`].
     unknown_field: Option<String>,
     include: Vec<String>,
@@ -316,7 +315,7 @@ impl ConfigFile for MiseToml {
         }
         let trusted_before = super::trusted_before_write(&self.path, &destination);
         file::write_atomic(&destination, &contents)?;
-        super::note_saved(&self.path);
+        super::note_saved(&self.path, &contents);
         trust_after_write(trusted_before, &contents)?;
         Ok(())
     }
@@ -354,8 +353,8 @@ impl ConfigFile for MiseToml {
         self.unknown_field.as_deref()
     }
 
-    fn loaded_hash(&self) -> Option<String> {
-        (!self.loaded_hash.is_empty()).then(|| self.loaded_hash.clone())
+    fn loaded_text(&self) -> Option<&str> {
+        self.loaded_text.as_ref().map(|text| text.as_str())
     }
 
     fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet> {
@@ -436,6 +435,18 @@ impl ConfigFile for MiseToml {
             }
         }
         backends
+    }
+
+    fn tool_declaration(&self, ba: &BackendArg) -> Option<ToolDeclaration> {
+        let tools = self.tools.lock().unwrap();
+        let (name, list) = tools.get_key_value(ba)?;
+        let versions = list.0.iter();
+        Some(ToolDeclaration {
+            name_options: name.opts.clone(),
+            versions: versions
+                .map(|tool| (tool.request.clone(), tool.options.clone()))
+                .collect(),
+        })
     }
 
     fn tool_backends(&self) -> Vec<String> {
@@ -894,7 +905,7 @@ impl Clone for MiseToml {
             min_version: self.min_version.clone(),
             context: self.context.clone(),
             path: self.path.clone(),
-            loaded_hash: self.loaded_hash.clone(),
+            loaded_text: self.loaded_text.clone(),
             unknown_field: self.unknown_field.clone(),
             include: self.include.clone(),
             included_paths: self.included_paths.clone(),

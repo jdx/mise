@@ -34,7 +34,7 @@ pub(super) fn for_plan(
     }
     fetch(project, cache, offline)
         .map(Some)
-        .wrap_err("verifying locked flake inputs for a local build")
+        .wrap_err(Unverified)
 }
 
 /// Restore a recorded build with the inputs that `load` gets from [for_plan],
@@ -92,6 +92,17 @@ fn uses_input(lock: &str, closure: &FlakeClosure) -> Result<bool> {
                 .iter()
                 .any(|hash| identity::nar(name, *hash, &[]).is_ok_and(|input| input == *path))
         }))
+}
+
+/// Not having the inputs of a build, whether they are missing or wrong.
+#[derive(Debug, thiserror::Error)]
+#[error("verifying locked flake inputs for a local build")]
+struct Unverified;
+
+/// Whether `err` is about an input that isn't what the lock says, so that a new
+/// build would need it, too.
+pub(super) fn is_wrong(err: &eyre::Report) -> bool {
+    err.is::<Unverified>() && !is_missing(err)
 }
 
 /// An input that is not cached, in offline mode.
@@ -299,6 +310,11 @@ mod tests {
         let cache = Cache::new(dir.path().join("inputs"))?;
         cache.store(&hash, &nar)?;
         let empty = Cache::new(dir.path().join("empty"))?;
+        let damaged = Cache::new(dir.path().join("damaged"))?;
+        damaged.store(&hash, &nar)?;
+        for file in std::fs::read_dir(dir.path().join("damaged"))? {
+            std::fs::write(file?.path(), "damaged")?;
+        }
         let inputs = fetch(&snapshot, &cache, true)?;
         for (name, used) in [
             ("tree", true),
@@ -316,11 +332,14 @@ mod tests {
             let planned = for_plan(&snapshot, &cache, closure, true)?;
             assert_eq!(planned.is_some(), used, "{name}");
             // Without the input, only a build that uses it fails.
-            assert_eq!(
-                for_plan(&snapshot, &empty, closure, true).is_err(),
-                used,
-                "{name}"
-            );
+            for (cache, wrong) in [(&empty, false), (&damaged, true)] {
+                let failed = for_plan(&snapshot, cache, closure, true).err();
+                assert_eq!(failed.is_some(), used, "{name}");
+                if let Some(err) = failed {
+                    let err = err.wrap_err("context");
+                    assert_eq!(is_wrong(&err), wrong, "{err:#}");
+                }
+            }
         }
         Ok(())
     }

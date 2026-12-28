@@ -1,7 +1,7 @@
 use eyre::{Result, eyre};
 
-use crate::config::Config;
-use crate::config::config_file::ConfigFile;
+use crate::config::config_file::{self, ConfigFile};
+use crate::config::{Config, global_config_path};
 
 /// Set a shell alias in the global config
 ///
@@ -34,7 +34,9 @@ impl ShellAliasSet {
                 (k.to_string(), v.to_string())
             }
         };
-        let mut global_config = Config::get().await?.global_config()?;
+        let config = Config::get().await?;
+        let _lock = config_file::lock_for_edit(&global_config_path())?;
+        let mut global_config = config.global_config()?;
         global_config.set_shell_alias(&alias, &command)?;
         global_config.save()
     }

@@ -201,10 +201,11 @@ impl Exec {
                 latest_versions: true,
                 latest_versions_for_arguments_only: true,
                 use_locked_version: false,
-                ..Default::default()
+                // `require_lock_entries` reports what the lockfile lacks.
+                ..ResolveOptions::without_lockfile_warnings()
             }
         } else {
-            Default::default()
+            ResolveOptions::without_lockfile_warnings()
         };
 
         // A native Windows shim runs `mise x -- <name>` in place of `handle_shim`, which also
@@ -254,6 +255,21 @@ impl Exec {
         {
             config = Config::reset().await?;
             ts = build(&config).await?;
+        }
+        if env::MISE_SHIM_PATH.read().unwrap().is_some() {
+            if let Some(command) = &self.command
+                && !super::shim::is_native_shim_completion(command)
+                && let Some(program) = command.first()
+            {
+                let name = crate::shims::command_name_without_exe_suffix(program);
+                super::shim::require_lock_entries_for_command(&config, &ts, name).await?;
+            }
+        } else {
+            // With tools on the command line, `mise x` installs only those, and so it
+            // requires only those.
+            ts.require_lock_entries(&config, |ba| {
+                self.tool.is_empty() || self.tool.iter().any(|arg| arg.ba.as_ref() == ba)
+            })?;
         }
 
         // The hook would run before the command with everything the command
@@ -1088,6 +1104,17 @@ impl Drop for ScrubOnDrop<'_> {
     }
 }
 
+/// Takes mise's shim out of the `PATH` this process hands to `proxy` when the proxy would run it in
+/// place of a component its toolchain lacks.
+#[cfg(not(test))]
+fn hide_shim_from_rust_analyzer_proxy(proxy: &std::path::Path, args: &[OsString], sandboxed: bool) {
+    if let Some(path) = std::env::var_os(&*env::PATH_KEY)
+        && let Some(path) = crate::shims::rust_analyzer_proxy_path(proxy, args, sandboxed, &path)
+    {
+        env::set_var(&*env::PATH_KEY, path);
+    }
+}
+
 /// What `exec_program` needs besides the command and its environment.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct ExecExtras<'a> {
@@ -1261,6 +1288,12 @@ where
             "recursive shim invocation detected: {}",
             program.to_string_lossy()
         ));
+    }
+    let program_path = std::path::Path::new(&program);
+    if crate::shims::is_rust_analyzer_proxy(program_path) {
+        // A replay would not notice the component being added to the toolchain or removed.
+        super::shim::replay::disarm("the rust-analyzer proxy depends on the toolchain");
+        hide_shim_from_rust_analyzer_proxy(program_path, &args, sandbox.is_active());
     }
     env::remove_var(env::MISE_SHIM_PATH_ENV);
     // `exec()` runs no destructors, so the guard in `main` would never delete them. Before
@@ -1522,6 +1555,9 @@ where
     }
     // What came from mise's own command line is a lossy copy: the program gets the originals.
     let args = env::args_as_given(args.into_iter().map(Into::into).collect());
+    if crate::shims::is_rust_analyzer_proxy(&program) {
+        hide_shim_from_rust_analyzer_proxy(&program, &args, sandbox.is_active());
+    }
     let (program, requested, args) = match script_command(&program, lookup_path.as_deref(), &cwd)? {
         Some((interpreter, name, mut script_args)) => {
             script_args.extend(args);

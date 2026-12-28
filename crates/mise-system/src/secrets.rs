@@ -347,8 +347,7 @@ impl SecretValues {
             TeraEngine::V2(tera) => self.register_v2(tera, deferred),
             TeraEngine::V1(tera) => self.register_v1(tera, deferred),
         };
-        let mut context = config.bootstrap_tera_ctx(config_path).clone();
-        crate::host_context::insert(&mut context);
+        let context = crate::host_context::dotfile_context(config, config_path);
         let rendered = load_includes(&mut tera, input, base)
             .and_then(|()| crate::host::render_config_str(&mut tera, input, &context, config_path));
         self.finish_render(Some(config), used, rendered)

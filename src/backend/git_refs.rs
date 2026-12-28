@@ -125,6 +125,14 @@ fn selects_unpublished_commit(selector: &str) -> bool {
     if !is_plain_name(git_ref) {
         return true;
     }
+    // Git refuses such a name, but a URL parser resolves it: uv reads `refs/heads/../pull/1/head`
+    // as `refs/pull/1/head`.
+    if git_ref
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+    {
+        return true;
+    }
     // Before `refs/tags/` counts as a tag: git reads any name with this ending as the commit.
     if is_describe_name(git_ref) {
         return true;
@@ -236,6 +244,9 @@ mod tests {
             "pypi:git+ssh://git@github.com/o/r.git@refs/pull/1/head",
             "pypi:git+https://github.com/o/r.git@v1@refs/pull/1/head",
             "pipx:o/r@refs/pull/1/head",
+            "pypi:git+https://github.com/o/r.git@refs/heads/../pull/1/head",
+            "pipx:o/r@heads/../../other/pull/1/head",
+            "npm:github:o/r#refs/tags/../pull/1/head",
         ] {
             assert!(key_names_unpublished_commit(tool), "{tool}");
         }
@@ -302,6 +313,12 @@ mod tests {
             "tag:v1.0.0-3-g5a457dc2a9",
             "refs/tags/v1.0.0-3-g5a457dc2a9",
             "refs/heads/x-1-g5a45",
+            // what a URL parser makes another ref of
+            "refs/heads/../pull/1/head",
+            "tags/../pull/1/head",
+            "main/../../other",
+            "refs/./pull/1/head",
+            "refs/heads/..",
         ] {
             assert!(may_be_unpublished_commit(version), "{version}");
         }
@@ -329,6 +346,8 @@ mod tests {
             "pkg@1.0.0",
             "v1.0.0+build",
             "v1.0.0-gamma",
+            "refs/heads/v1..x",
+            "feature/.x",
             "release-g5a",
             "main-g5a457dc-dirty",
         ] {

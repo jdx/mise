@@ -153,6 +153,17 @@ impl BootstrapConfig for Config {
         Config::bootstrap_tera_ctx(self, config_path)
     }
 
+    fn env(&self) -> EnvMap {
+        let mut env = crate::env::PRISTINE_ENV.clone();
+        // resolved when the config loads; views made from it have none, and render no dotfiles
+        if let Some(results) = self.env_results_cached() {
+            let set = results.env.iter().map(|(key, (value, _))| (key, value));
+            mise_util::env::overlay(&mut env, &results.env_remove, set);
+            crate::config::env_directive::add_caller_spellings(&mut env, &results.caller_env_keys);
+        }
+        env
+    }
+
     fn bootstrap_dry_run_unresolved_vars(&self, config_path: &Path) -> &IndexSet<String> {
         Config::bootstrap_dry_run_unresolved_vars(self, config_path)
     }
