@@ -163,7 +163,17 @@ impl ProjectLock {
                 "--recurse-submodules",
                 "--",
             ];
-            if run(&repo, &args, &[file])?.is_empty() {
+            // One that is only staged is not in a commit yet.
+            let staged = [
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=A",
+                "HEAD",
+                "--",
+            ];
+            if run(&repo, &args, &[file])?.is_empty() || !run(&repo, &staged, &[file])?.is_empty() {
                 bail!(
                     "commit {} before updating {} in a pull request",
                     file.display(),
@@ -227,32 +237,52 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
 }
 
 // The files with a Ruby version that a Gemfile names. Bundler has them next to it,
-// or in older releases next to the project's own. Fails for an include that
-// `gemfiles` does not see.
+// or in older releases next to the project's own. Fails for a name that has to be
+// computed, and for an include that `gemfiles` does not see.
 fn ruby_files(path: &Path, project: &Path) -> Result<Vec<PathBuf>> {
-    use regex::Regex;
+    use regex::{Captures, Regex};
     use std::sync::LazyLock;
     static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beval_gemfile\b").unwrap());
-    static RUBY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"\bruby\b.*(?:\bfile:|:file\s*=>)\s*(?:'([^'\\]+)'|"([^"\\#]+)")"#).unwrap()
+    // Strings and comments. One with Ruby in it is neither, so that stays in sight.
+    static INERT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"('(?:[^'\\]|\\.)*'|"(?:[^"\\#]|\\.|#[^{"])*")|#(?:[^{].*)?$"#).unwrap()
     });
-    let mut files = vec![];
-    for line in std::fs::read_to_string(path)?.lines().map(str::trim) {
-        if line.starts_with('#') {
-            continue;
-        }
-        if INCLUDE.find(line).is_some_and(|found| found.start() > 0) {
+    // The arguments can go on over several lines.
+    static RUBY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?m)^\s*ruby\b[\s(](?:[^()\n,]*,\s*)*(?:file:|:file\s*=>)\s*(?:'([^'\\]+)'|"([^"\\#]+)")?"#,
+        )
+        .unwrap()
+    });
+    let mut code = String::new();
+    for line in std::fs::read_to_string(path)?.lines() {
+        let bare = INERT.replace_all(line, "");
+        if INCLUDE
+            .find(bare.trim())
+            .is_some_and(|found| found.start() > 0)
+        {
             bail!(
                 "expected eval_gemfile at the start of a line in {}",
                 path.display()
             );
         }
-        if let Some(found) = RUBY.captures(line) {
-            let name = found.get(1).or_else(|| found.get(2)).expect("a file name");
-            let dirs = path.parent().into_iter().chain([project]);
-            let paths = dirs.map(|dir| dir.join(name.as_str()));
-            files.extend(paths.filter(|path| path.is_file()));
-        }
+        let string = |found: &Captures| found.get(1).map_or("", |s| s.as_str()).to_string();
+        code.push_str(&INERT.replace_all(line, string));
+        code.push('\n');
+    }
+    let mut files = vec![];
+    for found in RUBY.captures_iter(&code) {
+        let Some(name) = found.get(1).or_else(|| found.get(2)) else {
+            bail!(
+                "expected ruby with the literal name of a file in {}",
+                path.display()
+            );
+        };
+        let mut dirs = path.parent().into_iter().chain([project]);
+        files.extend(dirs.find_map(|dir| {
+            let path = dir.join(name.as_str());
+            path.is_file().then_some(path)
+        }));
     }
     Ok(files)
 }
@@ -716,6 +746,8 @@ mod tests {
             "ruby file: 'version.txt'",
             "  ruby(:file => \"version.txt\")",
             "eval_gemfile 'other'\nruby file: \"version.txt\"",
+            "ruby(\n  file: \"version.txt\" # not '3.4'\n)",
+            "ruby '3.4.1',\n  engine: 'ruby',\n  file: 'version.txt'",
         ] {
             assert_eq!(
                 read(text).unwrap(),
@@ -728,6 +760,30 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(read("if true; eval_gemfile 'x'; end").is_err());
+        for text in [
+            "gem 'rake' # not from eval_gemfile",
+            "puts 'eval_gemfile'",
+            r#"puts "an \"eval_gemfile\" #1""#,
+            "gem 'ruby', file: name",
+        ] {
+            assert!(read(text).unwrap().is_empty(), "{text}");
+        }
+        for text in [
+            "if true; eval_gemfile 'x'; end",
+            r##"puts "#{eval_gemfile 'x'}""##,
+            "ruby file: name",
+            "ruby(\n  file: File.join('a', 'b')\n)",
+        ] {
+            assert!(read(text).is_err(), "{text}");
+        }
+        // Older releases of Bundler have the file next to the project's Gemfile.
+        let own = dir.path().join("version.txt");
+        std::fs::write(&own, "3.4.1").unwrap();
+        assert_eq!(
+            read("ruby file: 'version.txt'").unwrap(),
+            std::slice::from_ref(&version)
+        );
+        std::fs::remove_file(&version).unwrap();
+        assert_eq!(read("ruby file: 'version.txt'").unwrap(), [own]);
     }
 }
