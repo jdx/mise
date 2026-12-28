@@ -736,12 +736,12 @@ mod tests {
 
     #[test]
     fn the_version_of_the_package_itself_stays() {
-        let project = |own: &str| {
+        let text = |own: &str| {
             format!(
                 "<Project><PropertyGroup><V>1.0.0</V>{own}</PropertyGroup><ItemGroup><PackageReference Include=\"A\" Version=\"$(V)\" /></ItemGroup></Project>"
             )
         };
-        let versions = |own: &str| pins(&[("a.csproj", &project(own))]).len();
+        let versions = |own: &str| project(&[("a.csproj", &text(own))]).pins.len();
         assert_eq!(versions(""), 1);
         assert_eq!(versions("<PackageVersion>$(V)</PackageVersion>"), 0);
         assert_eq!(versions("<Version>$(V)</Version>"), 0);
