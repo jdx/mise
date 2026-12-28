@@ -70,7 +70,7 @@
 //! logged the start: that task is owed its cleanup, which then runs with no
 //! owner in the log. Law 4 accepts such cleanup only after a failure ended, and
 //! only for an owner that could have been running when the stop came
-//! (`may_have_started_unlogged`); when an owner it accepts never started, the
+//! (`stop_explains`); when an owner it accepts never started, the
 //! wrong cleanup goes unseen, and so does cleanup that is missing for an owner
 //! killed this way.
 //! How many times a task runs when it is reached both through `depends` and
@@ -89,7 +89,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
-use std::ops::RangeInclusive;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -237,36 +236,61 @@ fn may_have_passed_before(
         && ends[t].iter().any(|&e| e < at)
 }
 
-/// Whether the stop may have killed a run of `owner` that mise had started but
-/// whose shell had not logged its start yet. `stop` covers the events mise can
-/// have noticed the first failure before.
+/// Whether one stop explains all the `orphans`, the starts of cleanup with no
+/// owner in the log: it killed owners that mise had started, but whose shells had
+/// not logged their start yet.
 ///
-/// At that moment, all the owner depends on or waits for had passed, and the
-/// owner held a job. So did the task that failed, which had logged its end, and
-/// each run in progress. The owner's run was not cleanup, which the stop leaves
-/// running. An owner that did log a start is judged by the log: its cleanup
-/// waits for every run of it.
-fn may_have_started_unlogged(
+/// The stop is the moment mise noticed the first failure, somewhere between the
+/// event `first_failure_end` and the first orphan. Cleanup of a task that failed or
+/// was killed comes after it too. At that moment, all that the unlogged owners
+/// depend on or wait for had passed, and each of them held a job. So did the task
+/// that failed, which had logged its end, and each run in progress. No unlogged
+/// owner was cleanup, which the stop leaves running. An owner that did log a start
+/// is judged by the log: its cleanup waits for every run of it.
+fn stop_explains(
     h: &History,
     m: &Model,
     starts: &[Vec<usize>],
     ends: &[Vec<usize>],
-    owner: usize,
-    mut stop: RangeInclusive<usize>,
+    first_failure_end: usize,
+    orphans: &[(usize, usize)],
 ) -> bool {
-    let spec = &h.tasks[owner];
+    let n = h.tasks.len();
+    let stopped_or_failed =
+        |o: usize| !starts[o].is_empty() && (h.tasks[o].fail || starts[o].len() > ends[o].len());
+    // Of a normal run and a cleanup run of one task, the stop comes before the later start.
+    let cleanup_starts = (0..n)
+        .filter(|&t| dependencies_pass(h, t))
+        .filter(|&t| (0..n).any(|o| stopped_or_failed(o) && is_cleanup_of(h, t, o)))
+        .filter_map(|t| starts[t].last().copied());
+    let last = orphans.iter().map(|&(_, s)| s).chain(cleanup_starts).min();
     let before = |marks: &[Vec<usize>], at| marks.iter().flatten().filter(|&&i| i < at).count();
-    m.reached_directly[owner]
-        && starts[owner].is_empty()
-        && stop.any(|at| {
+    let may_be_unlogged = |o: usize, at| {
+        let spec = &h.tasks[o];
+        m.reached_directly[o]
+            && starts[o].is_empty()
+            && spec
+                .depends
+                .iter()
+                .chain(spec.wait_for.iter().filter(|&&w| m.reached[w]))
+                .all(|&d| may_have_passed_before(h, starts, ends, d, at))
+    };
+    last.is_some_and(|last| {
+        (first_failure_end + 1..=last).any(|at| {
             let in_progress = before(starts, at) - before(ends, at);
-            in_progress + 2 <= usize::from(h.jobs)
-                && spec
-                    .depends
-                    .iter()
-                    .chain(spec.wait_for.iter().filter(|&&w| m.reached[w]))
-                    .all(|&d| may_have_passed_before(h, starts, ends, d, at))
+            let candidates: Vec<usize> = (0..n).filter(|&o| may_be_unlogged(o, at)).collect();
+            // Some of them, few enough for the jobs left, own all the orphans.
+            (0u32..1 << candidates.len()).any(|chosen| {
+                in_progress + 1 + chosen.count_ones() as usize <= usize::from(h.jobs)
+                    && orphans.iter().all(|&(t, _)| {
+                        candidates
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &o)| chosen & (1 << i) != 0 && is_cleanup_of(h, t, o))
+                    })
+            })
         })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -386,34 +410,36 @@ fn check(h: &History, obs: &Observation) -> Result<(), Violation> {
         .filter(|&t| h.tasks[t].fail)
         .flat_map(|t| ends[t].iter().copied())
         .min();
+    let mut orphans = Vec::new();
     for t in (0..n).filter(|&t| !m.reached_directly[t]) {
         for &s in &starts[t] {
-            // The events before which mise can have noticed the first failure.
-            let stop = first_failure_end
-                .filter(|&f| stopping && f < s)
-                .map(|f| f + 1..=s);
             let owned = (0..n).any(|owner| {
                 is_cleanup_of(h, t, owner)
-                    && (starts[owner].iter().any(|&o| {
+                    && starts[owner].iter().any(|&o| {
                         o < s
                             && match ends[owner].iter().find(|&&e| e > o) {
                                 Some(&e) => e < s,
-                                None => stop.is_some(),
+                                None => first_failure_end.is_some_and(|f| f < s),
                             }
-                    }) || stop.clone().is_some_and(|stop| {
-                        may_have_started_unlogged(h, &m, &starts, &ends, owner, stop)
-                    }))
+                    })
             });
             if !owned {
-                return fail(
-                    LAW4,
-                    format!(
-                        "{} ran as cleanup, but not after a run of one of its owners",
-                        name(t)
-                    ),
-                );
+                orphans.push((t, s));
             }
         }
+    }
+    let explained = first_failure_end
+        .is_some_and(|f| stopping && stop_explains(h, &m, &starts, &ends, f, &orphans));
+    if let Some(&(t, _)) = orphans.first()
+        && !explained
+    {
+        return fail(
+            LAW4,
+            format!(
+                "{} ran as cleanup, but not after a run of one of its owners",
+                name(t)
+            ),
+        );
     }
 
     // Laws 4 and 5: the cleanup owed to every run that started.
@@ -1325,6 +1351,44 @@ fn calibration_accepts_an_unlogged_owner_only_when_the_stop_can_have_killed_it()
     for killed in ["St0 St1 Et1 St0 Et0 St3 Et3", "St1 Et1 St0 Et0 St3 Et3"] {
         assert_eq!(rejected_by(&dependency_is_cleanup, killed, false), LAW4);
     }
+
+    // The first run of t0 can be the one t2 needs, if mise noticed the failure
+    // only after it passed; the second is then t1's cleanup.
+    accepts(&dependency_is_cleanup, "St1 Et1 St0 Et0 St0 St3 Et3 Et0");
+    // t1's cleanup started after the stop, so no run of t0 passed before the stop.
+    assert_eq!(
+        rejected_by(
+            &dependency_is_cleanup,
+            "St1 Et1 St0 St0 Et0 St3 Et3 Et0",
+            false
+        ),
+        LAW4
+    );
+
+    // t1 and t2 own a cleanup task each, t3 and t4, so with t0, which fails, they
+    // need three jobs at the stop.
+    let mut two_owners = graph(
+        &[
+            (true, 0, NONE, NONE, NONE),
+            (false, 0, NONE, &[3], NONE),
+            (false, 0, NONE, &[4], NONE),
+            (false, 0, NONE, NONE, NONE),
+            (false, 0, NONE, NONE, NONE),
+        ],
+        &[0, 1, 2],
+        false,
+    );
+    two_owners.jobs = 2;
+    assert_eq!(
+        rejected_by(&two_owners, "St0 Et0 St3 Et3 St4 Et4", false),
+        LAW4
+    );
+    two_owners.jobs = 3;
+    accepts(&two_owners, "St0 Et0 St3 Et3 St4 Et4");
+    // One owner of both needs only two.
+    two_owners.jobs = 2;
+    two_owners.tasks[1].depends_post = vec![3, 4];
+    accepts(&two_owners, "St0 Et0 St3 Et3 St4 Et4");
 
     // t3 becomes ready when t0 ends, but then t1, which fails, and t2 hold two
     // jobs until the stop. t4 is t3's cleanup.
