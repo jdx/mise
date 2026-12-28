@@ -56,7 +56,7 @@ assert_fail_contains "mise install --dry-run bat" "[tool_alias] lists $other"
 assert_fail_contains "mise install --dry-run mybat" "[tool_alias] lists $other"
 assert_not_contains "mise install --dry-run 2>&1" "bat@0.25.0"
 # `mise test-tool` skips what an install would.
-assert_not_contains "mise test-tool bat 2>&1 || true" "bat --version"
+assert_not_contains "mise test-tool bat 2>&1" "bat --version"
 assert_not_contains "mise install --dry-run $tool@1.0.0 2>&1 || true" "is not available on"
 
 # description and url show up where the registry's would.
