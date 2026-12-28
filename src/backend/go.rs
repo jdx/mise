@@ -1748,8 +1748,9 @@ async fn effective_go_routing(
 }
 
 /// The patterns of the modules that Go, run with `env` on top of the process
-/// environment without `removed`, does not ask the public proxy about. None when it cannot say, or uses another proxy, which can serve
-/// private modules that no pattern names.
+/// environment without `removed`, does not ask the public proxy about. One for
+/// every module when it uses another proxy, which can serve private modules
+/// that no pattern names. None when it cannot say.
 pub async fn private_modules(
     env: &BTreeMap<String, String>,
     removed: &BTreeSet<String>,
@@ -1761,7 +1762,7 @@ pub async fn private_modules(
         .collect();
     let routing = effective_go_routing(OsStr::new("go"), &env, GO_ENV_DEADLINE).await?;
     if routing.get("GOPROXY")? != DEFAULT_GOPROXY {
-        return None;
+        return Some(vec!["*".into()]);
     }
     let patterns = ["GOPRIVATE", "GONOPROXY"]
         .iter()

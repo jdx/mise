@@ -81,8 +81,8 @@ fn named_by(change: &LockChange) -> (PathBuf, String) {
 
 /// Which npm packages and Go modules in `changes` the project at `root` gets
 /// from the public registry or proxy. A lockfile does not always say so, and
-/// the name of any other is nobody else's to know. Empty when that cannot be
-/// told.
+/// the name of any other is nobody else's to know. Without those for which that
+/// cannot be told.
 async fn named(root: &Path, changes: &[LockChange]) -> Named {
     let changes = changes
         .iter()
@@ -91,36 +91,36 @@ async fn named(root: &Path, changes: &[LockChange]) -> Named {
     if changes.is_empty() {
         return Named::new();
     }
-    let named = async {
-        // `[env]` can choose the registry.
-        let (env, removed) = deps_upgrade::group::planning_env().await?;
-        let (npm, go): (Vec<_>, Vec<_>) = changes
-            .into_iter()
-            .partition(|change| change.source() == Some(Source::Npm));
-        let mut named = Named::new();
-        if !go.is_empty() {
-            // Without an answer from Go, any module could be private.
-            let private = go_private_modules(&env, &removed).await;
-            let private = private.and_then(|patterns| module_globs(&patterns));
-            named.extend(go.into_iter().map(|change| {
-                let is_public = private
-                    .as_ref()
-                    .is_some_and(|globs| !is_private_module(change.name(), globs));
-                (named_by(change), is_public)
-            }));
-        }
-        for (path, names) in npm.into_iter().map(named_by).into_group_map() {
-            let names: BTreeSet<_> = names.into_iter().collect();
-            let lockfile = root.join(&path);
-            let public =
-                names_from_public_registry(&env, &removed, &lockfile, names.clone()).await?;
-            named.extend(names.into_iter().map(|name| {
-                let is_public = public.contains(&name);
-                ((path.clone(), name), is_public)
-            }));
-        }
-        Ok::<_, eyre::Report>(named)
-    };
+    let named =
+        async {
+            // `[env]` can choose the registry.
+            let (env, removed) = deps_upgrade::group::planning_env().await?;
+            let (npm, go): (Vec<_>, Vec<_>) = changes
+                .into_iter()
+                .partition(|change| change.source() == Some(Source::Npm));
+            let mut named = Named::new();
+            if !go.is_empty() {
+                // Without an answer from Go, any module could be private.
+                let private = go_private_modules(&env, &removed).await;
+                match private.and_then(|patterns| module_globs(&patterns)) {
+                    Some(globs) => named.extend(go.into_iter().map(|change| {
+                        (named_by(change), !is_private_module(change.name(), &globs))
+                    })),
+                    None => debug!("could not tell which Go modules are public"),
+                }
+            }
+            for (path, names) in npm.into_iter().map(named_by).into_group_map() {
+                let names: BTreeSet<_> = names.into_iter().collect();
+                let lockfile = root.join(&path);
+                let public =
+                    names_from_public_registry(&env, &removed, &lockfile, names.clone()).await?;
+                named.extend(names.into_iter().map(|name| {
+                    let is_public = public.contains(&name);
+                    ((path.clone(), name), is_public)
+                }));
+            }
+            Ok::<_, eyre::Report>(named)
+        };
     match tokio::time::timeout(PATIENCE, named).await {
         Ok(Ok(named)) => named,
         Ok(Err(err)) => {
@@ -500,11 +500,11 @@ async fn releases_for(
     Ok((releases, listed))
 }
 
-/// Where cargo says the crates among `items` are developed. It reads the
+/// Where cargo says the crates in `changes` are developed. It reads the
 /// project's updated lockfile.
-async fn crate_urls(items: &[Item]) -> Option<BTreeMap<String, BTreeSet<String>>> {
-    let is_crate = |item: &Item| item.origin == Origin::Registry(Source::CratesIo);
-    if !items.iter().any(is_crate) {
+async fn crate_urls(changes: &[LockChange]) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let is_crate = |change: &LockChange| change.source() == Some(Source::CratesIo);
+    if !changes.iter().any(is_crate) {
         return None;
     }
     let urls = deps_upgrade::group::source_urls("cargo");
@@ -854,48 +854,55 @@ fn section_html(section: &Section, host: &str, limit: usize) -> Option<String> {
     Some(out)
 }
 
+/// What a pull request updates, whose notes are to be looked up.
+pub(super) struct Updates {
+    pub tools: Vec<ToolChange>,
+    pub changes: Vec<PlannedChange>,
+    pub lock_changes: Vec<LockChange>,
+    /// The packages the project's manifests require.
+    pub direct: BTreeSet<String>,
+}
+
 /// The notes a published pull request is to get, with all that takes the
 /// project's updated files to find out.
 pub(super) struct Pending {
     /// The commit they are for.
     head: String,
-    items: Vec<Item>,
-    /// How many more updates there are than `items`.
-    skipped: usize,
+    updates: Updates,
     cargo: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
-/// Prepares the notes for the pull request of `own` at `head`. The rest waits
-/// for others, so it can run once the checkout is as it was.
-pub(super) async fn prepare(
-    own: &GithubRepo,
-    head: String,
-    root: &Path,
-    (tools, changes, lock_changes): (&[ToolChange], &[PlannedChange], &[LockChange]),
-    direct: &BTreeSet<String>,
-) -> Pending {
-    let asked = named(root, lock_changes).await;
-    let mut items = items(own, tools, changes, lock_changes, direct, &asked);
-    let skipped = items.len().saturating_sub(MAX_ITEMS);
-    items.truncate(MAX_ITEMS);
-    let cargo = crate_urls(&items).await;
+/// Prepares the notes for the pull request at `head`. The rest waits for
+/// others, or runs what the project's `[env]` does, so it can come once the
+/// checkout is as it was.
+pub(super) async fn prepare(head: String, updates: Updates) -> Pending {
+    let cargo = crate_urls(&updates.lock_changes).await;
     Pending {
         head,
-        items,
-        skipped,
+        updates,
         cargo,
     }
 }
 
 /// Comments the `pending` notes on `pull`, or edits the comment that has them.
-/// Only warns when it cannot: the pull request is published either way.
-pub(super) async fn publish(own: &GithubRepo, pull: &PullRequest, pending: Pending) {
+/// `root` is the project's checkout. Only warns when it cannot: the pull
+/// request is published either way.
+pub(super) async fn publish(own: &GithubRepo, pull: &PullRequest, root: &Path, pending: Pending) {
     let Pending {
         head,
-        items,
-        skipped,
+        updates:
+            Updates {
+                tools,
+                changes,
+                lock_changes,
+                direct,
+            },
         cargo,
     } = pending;
+    let asked = named(root, &lock_changes).await;
+    let mut items = items(own, &tools, &changes, &lock_changes, &direct, &asked);
+    let skipped = items.len().saturating_sub(MAX_ITEMS);
+    items.truncate(MAX_ITEMS);
     let mut updates = items
         .iter()
         .map(|item| Update {

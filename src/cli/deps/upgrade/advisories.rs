@@ -518,6 +518,8 @@ mod tests {
             let globs = module_globs(&[pattern.to_string()]);
             globs.map(|globs| is_private_module("github.com/acme/lib", &globs))
         };
+        // What stands for every module.
+        assert_eq!(matches("*"), Some(true));
         for pattern in [
             "[!a]cme", "[ab]cme", "[a-c]cme", "[^b]cme", "?cme", r"\acme", "a*", "**/lib",
         ] {

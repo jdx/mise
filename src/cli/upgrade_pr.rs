@@ -672,7 +672,7 @@ where
         // Only now, so that a run stopped while it waits for others leaves the
         // checkout as it was.
         if let Some(pending) = notes.take() {
-            Box::pin(notes::publish(&repo, pr, pending)).await;
+            Box::pin(notes::publish(&repo, pr, &git.root, pending)).await;
         }
     }
     if !failures.is_empty() {
@@ -1826,9 +1826,13 @@ where
             .filter_map(|lock| lock.dependency_names().ok())
             .flatten()
             .collect();
-        let updates = (&tools[..], &changes[..], &lock_changes[..]);
-        let pending = notes::prepare(repo, commit, &git.root, updates, &direct);
-        notes.replace(Some(Box::pin(pending).await));
+        let updates = notes::Updates {
+            tools,
+            changes,
+            lock_changes,
+            direct,
+        };
+        notes.replace(Some(Box::pin(notes::prepare(commit, updates)).await));
     }
     Ok(Some(pull))
 }
