@@ -36,8 +36,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
-/// Select docker explicitly to pin Docker Hub and GHCR images in
-/// Dockerfiles and GitHub workflows. Add --bump for numeric Hub tags.
+/// Select docker explicitly to pin Docker Hub and GHCR images in Dockerfiles,
+/// Compose files and GitHub workflows. Add --bump for numeric Hub tags.
 /// Select github-actions explicitly to update workflow references with
 /// arbitre. Existing actions.lock files also require gh-actions-lock.
 /// Select terraform explicitly to update providers and modules in *.tf files
@@ -115,7 +115,7 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, the workflows and Dockerfiles docker and github-actions
+    /// --bump edits, the workflows, Dockerfiles and Compose files docker and github-actions
     /// edit, or the files terraform edits) to the `mise/deps-<provider>` branch, or `mise/deps` without a
     /// provider (`--pr-branch`), pushes it to the `origin` remote, and opens or
     /// updates a pull request against the current branch (`--pr-base`). A
@@ -636,7 +636,9 @@ impl ProjectLock {
     fn refresh_isolated(
         &self,
         mut cmd: DepsCommand,
-        execute: impl FnOnce(&DepsCommand) -> Result<()>,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
         for_pr: bool,
     ) -> Result<()> {
         let temp = private_tempdir()?;
@@ -648,6 +650,9 @@ impl ProjectLock {
             std::fs::write(&copy, &original)?;
             files.insert(dunce::canonicalize(path)?, (original, copy));
         }
+        // The same contents the update starts from: `commit` refuses to write
+        // over an edit made since.
+        let tidy = self.provider == "go" && self.is_tidy(&cmd, env, remove, &files)?;
         if self.provider == "go" {
             // Keep the module's original working directory for ./... and replace paths.
             cmd.args
@@ -662,6 +667,12 @@ impl ProjectLock {
                 .insert(1, format!("--lockfile={}", output.display()));
         }
         execute(&cmd)?;
+        if tidy {
+            // go get leaves checksums in go.sum that nothing uses any more.
+            cmd.args = vec!["mod".into(), "tidy".into(), cmd.args.swap_remove(1)];
+            cmd.description = "go mod tidy".into();
+            execute(&cmd)?;
+        }
         let mut edits = BTreeMap::new();
         for (path, (original, copy)) in files {
             if !copy.symlink_metadata()?.is_file() {
@@ -679,6 +690,43 @@ impl ProjectLock {
             edits.insert(path, (original, updated));
         }
         bump::commit(&edits)
+    }
+
+    /// Whether `go mod tidy` leaves the module in `files` as it is, asked on
+    /// copies. One that isn't kept tidy would get changes unrelated to the
+    /// update.
+    fn is_tidy(
+        &self,
+        cmd: &DepsCommand,
+        env: &BTreeMap<String, String>,
+        remove: &BTreeSet<String>,
+        files: &BTreeMap<PathBuf, (String, PathBuf)>,
+    ) -> Result<bool> {
+        let temp = private_tempdir()?;
+        let dir = dunce::canonicalize(temp.path())?;
+        let mut copies = vec![];
+        for (path, (original, _)) in files {
+            let copy = dir.join(path.file_name().unwrap());
+            std::fs::write(&copy, original)?;
+            copies.push((original, copy));
+        }
+        let modfile = format!("-modfile={}", dir.join("go.mod").display());
+        let root = self.manifest.parent().expect("absolute manifest path");
+        let output = probe(cmd, env, remove, root, &["mod", "tidy", &modfile])?;
+        if !output.status.success() {
+            debug!(
+                "go mod tidy failed before the update, so it is not run after it: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return Ok(false);
+        }
+        for (original, copy) in copies {
+            if std::fs::read_to_string(copy)? != *original {
+                debug!("the module is not tidy, so go mod tidy is not run after the update");
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // An earlier command (including a tool install) can replace either file
@@ -1259,7 +1307,7 @@ pub(in crate::cli) async fn run_updates(
             lock.check_files()
         };
         if matches!(lock.provider, "bundler" | "go") {
-            lock.refresh_isolated(cmd, execute, pr.is_some())?;
+            lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())?;
         } else if lock.provider == "cargo"
             && let Some(cutoff) = lock.cutoff
         {

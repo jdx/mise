@@ -2,9 +2,12 @@
 //! attribute, system, derivation, output, version and predicted main program.
 use super::super::{admission::admit, hosted, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
+use crate::backend::version_match::fuzzy_match_versions;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, ensure, eyre};
-use jdix_lib::nix::nixpkgs::{LargeSource, SelectError, Tool, select_tool};
+use jdix_lib::nix::nixpkgs::{
+    LargeSource, Record as NixpkgsRecord, SelectError, Tool, select_tool,
+};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -124,7 +127,7 @@ pub(super) fn replay(source: Source, info: Option<&PlatformInfo>) -> Result<bool
 }
 
 pub(super) async fn versions(name: &str, platform: &str) -> Result<CatalogVersions> {
-    let version = evaluate(name, platform, None, None)
+    let version = evaluate(name, platform, None, None, false)
         .await?
         .version()
         .to_owned();
@@ -236,35 +239,122 @@ impl Tools {
     }
 }
 
+/// The attributes that can have `version` where `attr` has another one, such as nodejs_22
+/// for nodejs@22 and python312 for python3@3.12. Exact ones first.
+fn versioned_names(attr: &str, version: &str) -> Vec<String> {
+    let base = attr.trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    // A request for v22 also matches 22.22.3.
+    let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
+    let numbers: Vec<_> = version
+        .split('.')
+        .take(2)
+        .take_while(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
+    (1..=numbers.len())
+        .rev()
+        .map(|count| &numbers[..count])
+        .flat_map(|numbers| {
+            [
+                format!("{base}_{}", numbers.join("_")),
+                format!("{base}{}", numbers.concat()),
+            ]
+        })
+        .filter(|name| !base.is_empty() && name != attr)
+        .collect()
+}
+
+/// Whether two packages have the same program in different versions. A name with a number
+/// says nothing: odin is a compiler and odin2 a synthesizer.
+fn same_program(a: &Tool, b: &Tool) -> bool {
+    let (one, two) = (a.record(), b.record());
+    if one.main_program == two.main_program {
+        return true;
+    }
+    // python3.14 and python3.12 are both of python3. boltctl of one bolt and bolt of another
+    // are of unrelated packages.
+    let stem = |program: &str| {
+        program
+            .replace(|c: char| c.is_ascii_digit() || "._-".contains(c), "")
+            .to_lowercase()
+    };
+    stem(&one.main_program) == stem(&two.main_program)
+        && package_name(&one.selection)
+            .is_some_and(|name| package_name(&two.selection).is_some_and(|other| name == other))
+}
+
+/// The name of a package without its version, if its store path has both.
+fn package_name(record: &NixpkgsRecord) -> Option<&str> {
+    let (_, name) = record
+        .store_path
+        .strip_prefix("/nix/store/")?
+        .split_once('-')?;
+    let (name, _) = name.split_once(&format!("-{}", record.version))?;
+    (!name.is_empty() && !record.version.is_empty()).then_some(name)
+}
+
+/// What to use instead of `tool` for `version`, which it doesn't have. Only for an error:
+/// this evaluates other packages.
+fn versioned_tool(
+    tool: &Tool,
+    version: &str,
+    select: impl Fn(&str) -> Option<Tool>,
+) -> Option<Tool> {
+    let selected = &tool.output().record().version;
+    versioned_names(&tool.record().selection.attr, version)
+        .into_iter()
+        .filter_map(|name| select(&name))
+        .find(|found| {
+            // nodejs_22 can lack 22.1, so match what was asked for, as a request does.
+            let has = &found.output().record().version;
+            has != selected
+                && !fuzzy_match_versions(vec![has.clone()], version, true).is_empty()
+                && same_program(tool, found)
+        })
+}
+
+/// If the package has another version and `suggest` is set, the error names a package that
+/// has `version`. That evaluates more packages.
 pub(super) async fn evaluate(
     name: &str,
     platform: &str,
     version: Option<&str>,
     locked: Option<&PlatformInfo>,
+    suggest: bool,
 ) -> Result<Output> {
     let (platform, system) = target(name, platform)?;
     let attr = name.to_owned();
     let source = locked.map(locked_source).transpose()?;
-    let (tool, url) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let wanted = version.filter(|_| suggest).map(str::to_owned);
+    let ((tool, instead), url) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
-            TOOLS.select(source, system, &attr)
+            let tool = TOOLS.select(source, system, &attr)?;
+            // Not kept in TOOLS, which has the tools that were asked for.
+            let candidate = |attr: &str| {
+                let _permit = admit();
+                select_tool(source, system, attr).ok()
+            };
+            let instead = wanted
+                .as_deref()
+                .filter(|version| *version != tool.output().record().version)
+                .and_then(|version| versioned_tool(&tool, version, candidate));
+            Ok((tool, instead))
         };
         if let Some(source) = source {
             Ok((source.with_source(lookup)?, source.url()))
         } else {
-            let tool = nixpkgs::with_source(lookup)?;
-            let pin = &tool.output().record().source_nar_hash;
+            let found = nixpkgs::with_source(lookup)?;
+            let pin = &found.0.output().record().source_nar_hash;
             ensure!(
                 pin == &nixpkgs::source_hash()?,
                 "nixpkgs source changed during selection"
             );
             let url = nixpkgs::locked_source(pin)?.url();
-            Ok((tool, url))
+            Ok((found, url))
         }
     })
     .await??;
-    from_tool(tool, platform, version, url)
+    from_tool(tool, platform, version, url, instead.as_ref())
 }
 
 /// Why `mise lock` leaves out `platform`, if `error` is that it cannot provide `version` of
@@ -290,7 +380,11 @@ pub(in super::super) async fn left_out(
     let (platform, _) = target(name, platform).ok()?;
     let mut elsewhere = false;
     for other in ["linux-x64", "linux-arm64", "macos-arm64"] {
-        if other != platform && Output::fetch(name, other, version, None).await.is_ok() {
+        if other != platform
+            && Output::fetch(name, other, version, None, false)
+                .await
+                .is_ok()
+        {
             elsewhere = true;
             break;
         }
@@ -300,7 +394,7 @@ pub(in super::super) async fn left_out(
     }
     let reason = if not_evaluated {
         "the hosted Nix index does not have it, and safe mode does not evaluate nixpkgs".into()
-    } else if let Ok(provided) = evaluate(name, platform, None, None).await {
+    } else if let Ok(provided) = evaluate(name, platform, None, None, false).await {
         format!(
             "pinned nixpkgs provides nix:{name}@{} there",
             provided.version()
@@ -318,6 +412,7 @@ fn from_tool(
     platform: &'static str,
     version: Option<&str>,
     url: Option<String>,
+    instead: Option<&Tool>,
 ) -> Result<Output> {
     let record = tool.record();
     let selected = &record.selection;
@@ -327,9 +422,16 @@ fn from_tool(
         selected.attr
     );
     if let Some(version) = version.filter(|v| *v != selected.version) {
+        let instead = instead.map_or_else(String::new, |tool| {
+            let selection = &tool.record().selection;
+            format!(
+                "use nix:{}, which provides {}, ",
+                selection.attr, selection.version
+            )
+        });
         return Err(Refused(format!(
             "nix:{attr}@{version} is not available: pinned nixpkgs provides nix:{attr}@{} on \
-             {platform}. Request that version, or use another backend for {version}",
+             {platform}. Request that version, {instead}or use another backend for {version}",
             selected.version,
             attr = selected.attr,
         ))
@@ -562,6 +664,7 @@ mod tests {
                 "linux-x64",
                 version,
                 url,
+                None,
             )
         };
         let output = resolve("d", None, None)?;
@@ -584,12 +687,82 @@ mod tests {
             "macos-arm64",
             None,
             None,
+            None,
         )?;
         assert!(other.check_lock(Some(&lock)).is_err());
         lock.nix_record = Some(format!("{PREFIX}{}", "0".repeat(64)));
         assert!(output.check_lock(Some(&lock)).is_err());
         lock.checksum = Some(format!("sha256:{}", "0".repeat(64)));
         assert!(replay(Source::Hosted, Some(&lock)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn another_version_names_the_package_that_has_it() -> Result<()> {
+        let module = r#"{ system, ... }:
+        let
+          package = name: version: program: derivation {
+            inherit system; name = "${name}-${version}"; builder = "/unused";
+          } // { inherit version; meta.mainProgram = program; };
+          mk = name: version: package name version name;
+        in {
+          node = mk "node" "24.15.0"; node_24 = mk "node" "24.15.0"; node_22 = mk "node" "22.22.3";
+          node_21 = throw "end of life"; node_2 = mk "node" "22.22.3";
+          python3 = package "python3" "3.13.1" "python3.13";
+          python312 = package "python3" "3.12.9" "python3.12";
+          jdk = package "zulu" "25.0.1+9" "java"; jdk21 = package "openjdk" "21.0.13+2" "java";
+          # Other programs whose names only look like versions.
+          odin = mk "odin" "2026-12"; odin2 = package "odin2" "2.4.1" "Odin2";
+          f3 = mk "f3" "10.0"; f2 = mk "f2" "2.2.2";
+          bolt = package "bolt" "0.9.10" "boltctl"; bolt_19 = mk "bolt" "19.1.7";
+        }"#;
+        let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])?;
+        let hash = jdix_store::source::nar_hash(&nar);
+        let source = LargeSource::verify(&nar, &hash)?;
+        let tools = Tools::new();
+        let select = |attr: &str| tools.select(&source, "x86_64-linux", attr);
+        for (attr, version, instead) in [
+            ("node", "22", Some("nix:node_22, which provides 22.22.3")),
+            ("node", "22.22", Some("nix:node_22, which provides 22.22.3")),
+            // The name fits, but not the version.
+            ("node", "22.1", None),
+            ("node", "22.1.0", None),
+            ("node", "22.2", None),
+            ("python312", "3.11", None),
+            ("node_24", "22", Some("nix:node_22, which provides 22.22.3")),
+            (
+                "python3",
+                "3.12",
+                Some("nix:python312, which provides 3.12.9"),
+            ),
+            ("jdk", "21", Some("nix:jdk21, which provides 21.0.13+2")),
+            // One that can't be used, has another version or has the same as the tool.
+            ("node", "21", None),
+            ("node", "2", None),
+            ("node", "24.1", None),
+            ("node", "20", None),
+            ("node", "lts", None),
+            ("odin", "2", None),
+            ("f3", "2", None),
+            ("bolt", "19", None),
+        ] {
+            let tool = select(attr)?;
+            let found = versioned_tool(&tool, version, |attr| {
+                select_tool(&source, "x86_64-linux", attr).ok()
+            });
+            let error = from_tool(tool, "linux-x64", Some(version), None, found.as_ref())
+                .map(|_| ())
+                .unwrap_err();
+            assert!(error.is::<Refused>());
+            let error = error.to_string();
+            let hint = instead.map_or_else(String::new, |instead| format!("use {instead}, "));
+            assert!(
+                error.ends_with(&format!(
+                    "Request that version, {hint}or use another backend for {version}"
+                )),
+                "{error}"
+            );
+        }
         Ok(())
     }
 

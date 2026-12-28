@@ -117,6 +117,15 @@ pub(crate) struct Set {
 }
 
 impl Set {
+    /// The keys and values given on the command line.
+    pub(crate) fn stored_values(&self) -> Vec<(&str, &str)> {
+        self.env_vars
+            .iter()
+            .flatten()
+            .filter_map(|var| Some((var.key.as_str(), var.value.as_deref()?)))
+            .collect()
+    }
+
     /// Decrypt a value if it's encrypted, otherwise return it as-is
     async fn decrypt_value_if_needed(
         key: &str,

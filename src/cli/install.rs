@@ -192,6 +192,16 @@ pub(crate) fn reject_os_excluded(requests: Vec<ToolRequest>) -> Result<Vec<ToolR
         }
         let os = tr.os().as_ref().map(|os| os.join(", ")).unwrap_or_default();
         if os.is_empty() {
+            if tr.os().is_none()
+                && let Some(os) = tr.ba().alias_metadata().os
+            {
+                eyre::bail!(
+                    "{} is not available on {}: the `os` of its [tool_alias] lists {}",
+                    tr.ba().short,
+                    *crate::platform::OS,
+                    os.join(", ")
+                );
+            }
             eyre::bail!(
                 "{} is not available on {}",
                 tr.ba().short,
