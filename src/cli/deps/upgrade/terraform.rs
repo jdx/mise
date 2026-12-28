@@ -94,9 +94,9 @@ fn paths(root: &Path) -> impl Iterator<Item = Result<(PathBuf, bool)>> + '_ {
 /// then has to suit them all.
 struct Module<'a> {
     path: &'a Path,
-    addresses: BTreeSet<&'a Address>,
-    /// The registries that they are in, for each tool that reads the file.
-    hosts: BTreeSet<&'a str>,
+    /// Each with its registry. One without a host is in that of each tool that
+    /// reads the file.
+    addresses: BTreeSet<Address>,
     literal: &'a Literal,
 }
 
@@ -354,30 +354,35 @@ impl Project {
         let known: Option<BTreeSet<bool>> = self.tools.values().copied().collect();
         let known = known.filter(|known| !known.is_empty());
         let known = known.unwrap_or_else(|| either.into());
+        let known = known.into_iter().map(|tool| (tool, false)).collect();
         // A directory is for the tools of the lock files whose modules lead to it.
-        let mut tools: BTreeMap<PathBuf, BTreeSet<bool>> = BTreeMap::new();
+        // With each, whether a lock file is surely its own.
+        let mut tools: BTreeMap<PathBuf, BTreeMap<bool, bool>> = BTreeMap::new();
         for (path, tool) in &self.tools {
             for opentofu in either
                 .into_iter()
                 .filter(|t| tool.is_none_or(|tool| tool == *t))
             {
                 for (dir, _) in self.reached(parent(path), opentofu).0 {
-                    tools.entry(dir).or_default().insert(opentofu);
+                    let here = tools.entry(dir).or_default();
+                    *here.entry(opentofu).or_default() |= tool.is_some();
                 }
             }
         }
         let files = self.configs.keys().chain(self.links.keys());
         let dirs: BTreeSet<&Path> = files.map(|path| parent(path)).collect();
-        // With only one of the tools here, all is for its registry.
-        let sure: BTreeSet<bool> = self.tools.values().flatten().copied().collect();
-        let own = |opentofu: bool| match sure.len() {
-            2 => REGISTRIES[usize::from(opentofu)],
-            _ => self.default_host,
-        };
         let mut providers = vec![];
         let mut modules: BTreeMap<(&Path, usize), Module<'_>> = BTreeMap::new();
         for dir in dirs {
-            for opentofu in tools.get(dir).unwrap_or(&known) {
+            let tools = tools.get(dir).unwrap_or(&known);
+            let sure = |tool: bool| tools.get(&tool) == Some(&true);
+            for opentofu in tools.keys() {
+                // One that may not even read this has no say in the registry.
+                let own = match (sure(*opentofu), sure(!*opentofu)) {
+                    (true, _) => REGISTRIES[usize::from(*opentofu)],
+                    (false, true) => REGISTRIES[usize::from(!*opentofu)],
+                    (false, false) => self.default_host,
+                };
                 let settled = self.settled(dir, *opentofu);
                 providers.extend(settled.providers);
                 for call in settled.calls {
@@ -388,12 +393,12 @@ impl Project {
                         let module = module.or_insert_with(|| Module {
                             path,
                             addresses: BTreeSet::new(),
-                            hosts: BTreeSet::new(),
                             literal,
                         });
-                        module.addresses.insert(address);
-                        let host = address.host.as_deref();
-                        module.hosts.insert(host.unwrap_or(own(*opentofu)));
+                        module.addresses.insert(Address {
+                            host: Some(address.host.as_deref().unwrap_or(own).to_owned()),
+                            path: address.path.clone(),
+                        });
                     }
                 }
             }
@@ -408,7 +413,7 @@ impl Project {
         let (providers, modules) = self.asked();
         let locked = self.locks.values().flat_map(|file| &file.says);
         let addresses = providers.iter().map(|(_, constraint)| &constraint.address);
-        let addresses = addresses.chain(modules.iter().flat_map(|m| m.addresses.iter().copied()));
+        let addresses = addresses.chain(modules.iter().flat_map(|m| &m.addresses));
         let addresses = addresses.chain(locked.map(|locked| &locked.address));
         addresses.map(Address::name).collect()
     }
@@ -614,12 +619,14 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         edits: Edits::new(),
         changes: vec![],
     };
-    let shared = updates.modules.iter().filter(|m| m.addresses.len() > 1);
     for Module {
         path, addresses, ..
-    } in shared.filter(|_| opts.bump)
+    } in updates.modules.iter().filter(|_| opts.bump)
     {
-        let sources = addresses.iter().map(|a| a.name()).unique().collect_vec();
+        let sources = addresses.iter().map(Address::name).unique().collect_vec();
+        if sources.len() < 2 {
+            continue;
+        }
         if sources.iter().any(selected) {
             warn!(
                 "{}: the version that {} share stays as it is, since it is for more than one module source",
@@ -675,15 +682,10 @@ struct Updates<'a> {
 
 impl Updates<'_> {
     fn search(&self, kind: Kind, address: &Address) -> Search<'_> {
-        self.search_in(self.project.default_host, kind, address)
-    }
-
-    /// `host` is the registry of an address without one.
-    fn search_in(&self, host: &str, kind: Kind, address: &Address) -> Search<'_> {
         let exempt = self.opts.age_exclude.contains(&address.name());
         Search {
             registry: &self.registry,
-            package: Package::new(kind, address, host),
+            package: Package::new(kind, address, self.project.default_host),
             cutoff: self.cutoff.filter(|_| !exempt),
         }
     }
@@ -871,23 +873,17 @@ impl Updates<'_> {
         for Module {
             path,
             addresses,
-            hosts,
             literal,
         } in &self.modules
         {
             // `plan` warns about the ones that several sources share.
-            let Some(address) = addresses
-                .iter()
-                .exactly_one()
-                .ok()
-                .filter(|a| a.name() == name)
-            else {
+            if addresses.iter().any(|address| address.name() != name) {
                 continue;
-            };
+            }
             let parts = constraint::parse(&literal.text)
                 .wrap_err_with(|| format!("reading {}", path.display()))?;
-            let hosts = hosts.iter();
-            let searches = hosts.map(|host| self.search_in(host, Kind::Module, address));
+            let searches = addresses.iter();
+            let searches = searches.map(|address| self.search(Kind::Module, address));
             let searches = searches.collect_vec();
             let base = constraint::base(&parts);
             let fits = |version: &Version| {
@@ -902,7 +898,9 @@ impl Updates<'_> {
                     constraint::raise(&literal.text, &target)?,
                     base.is_none_or(|base| constraint::is_breaking(base, &target)),
                     false,
-                    search_page(self.project, Kind::Module, address, &target),
+                    searches
+                        .first()
+                        .and_then(|search| search.package.page(&target)),
                 ),
             };
             if !deferred {
@@ -1084,7 +1082,7 @@ mod tests {
                         format!(
                             "{} {} {}",
                             m.path.display(),
-                            m.addresses.iter().map(|a| a.name()).join("|"),
+                            m.addresses.iter().map(Address::name).unique().join("|"),
                             m.literal.text
                         )
                     })
@@ -1145,7 +1143,8 @@ mod tests {
                 "module \"m\" {{\n  source = {rest}\n}}\nterraform {{\n  required_providers {{\n    aws = \"5.1.0\"\n  }}\n}}\n"
             )
         };
-        write(root, "m/main.tf", &module("\"a/b/c\"\n  version = \"1.0\""))?;
+        let called = module("\"a/b/c\"\n  version = \"1.0\"");
+        write(root, "m/main.tf", &called)?;
         for (dir, host, all) in [
             ("a", REGISTRIES[1], &REGISTRIES[1..]),
             ("b", REGISTRIES[0], &REGISTRIES[..]),
@@ -1156,11 +1155,18 @@ mod tests {
             let project = Project::read(root, &[])?;
             let (_, modules) = project.asked();
             assert_eq!(modules.len(), 1);
+            let hosts = modules[0].addresses.iter().flat_map(|a| a.host.as_deref());
             assert_eq!(
-                modules[0].hosts.iter().copied().sorted().collect_vec(),
+                hosts.sorted().collect_vec(),
                 all.iter().copied().sorted().collect_vec()
             );
         }
+        // One that no lock file leads to can be either tool's.
+        write(root, "other/main.tf", &called)?;
+        let project = Project::read(root, &[])?;
+        let (_, modules) = project.asked();
+        let other = modules.iter().find(|m| m.path.starts_with("other"));
+        assert_eq!(other.map(|module| module.addresses.len()), Some(1));
         Ok(())
     }
 
@@ -1200,8 +1206,24 @@ mod tests {
         let project = Project::read(root, &[LOCK.into()])?;
         let (_, modules) = project.asked();
         assert_eq!(modules.len(), 1);
-        let names = modules[0].addresses.iter().map(|address| address.name());
-        assert_eq!(names.collect_vec(), ["a/b/c", "d/e/f"]);
+        let names = || -> Result<Vec<String>> {
+            let project = Project::read(root, &[LOCK.into()])?;
+            let (_, modules) = project.asked();
+            Ok(modules[0]
+                .addresses
+                .iter()
+                .map(Address::name)
+                .unique()
+                .collect())
+        };
+        assert_eq!(names()?, ["a/b/c", "d/e/f"]);
+        // With and without its registry, it is one module.
+        write(
+            root,
+            "main.tofu",
+            &call("source = \"registry.terraform.io/a/b/c\""),
+        )?;
+        assert_eq!(names()?, ["a/b/c"]);
         // Which providers an excluded lock file has can stay unknown.
         assert!(project.kept[Path::new(LOCK)].is_none());
         Ok(())
