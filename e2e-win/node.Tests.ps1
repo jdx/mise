@@ -4,6 +4,51 @@ Describe 'node' {
         mise x node@22.0.0 -- node -v | Should -be "v22.0.0"
     }
 
+    It 'leaves out the shims exclude_bins names' {
+        $project = Join-Path $TestDrive 'exclude-bins'
+        New-Item -ItemType Directory -Path $project | Out-Null
+        $config = Join-Path $project 'mise.toml'
+        $shims = Join-Path $env:MISE_DATA_DIR 'shims'
+        $originalShimMode = [Environment]::GetEnvironmentVariable('MISE_WINDOWS_SHIM_MODE', 'Process')
+        $originalStateDir = [Environment]::GetEnvironmentVariable('MISE_STATE_DIR', 'Process')
+        Push-Location $project
+        try {
+            # Every tracked config that lists node has a say, and this repository's is one, so
+            # track only this project's.
+            $env:MISE_STATE_DIR = Join-Path $TestDrive 'exclude-bins-state'
+            $env:MISE_WINDOWS_SHIM_MODE = 'exe'
+            foreach ($name in 'nodevars', 'nodevars.bat') {
+                "[tools]`nnode = `"22.0.0`"" | Set-Content $config
+                mise trust $config | Out-Null
+                mise install | Out-Null
+                mise reshim --force | Out-Null
+                Test-Path (Join-Path $shims 'nodevars.exe') -PathType Leaf | Should -BeTrue
+
+                "[tools]`nnode = { version = `"22.0.0`", exclude_bins = [`"$name`"] }" | Set-Content $config
+                mise reshim | Out-Null
+                Test-Path (Join-Path $shims 'nodevars.exe') -PathType Leaf | Should -BeFalse
+                Test-Path (Join-Path $shims 'node.exe') -PathType Leaf | Should -BeTrue
+            }
+        }
+        finally {
+            Pop-Location
+            Remove-Item $project -Recurse -Force
+            if ($null -ne $originalStateDir) {
+                $env:MISE_STATE_DIR = $originalStateDir
+            }
+            else {
+                Remove-Item Env:\MISE_STATE_DIR -ErrorAction SilentlyContinue
+            }
+            if ($null -ne $originalShimMode) {
+                $env:MISE_WINDOWS_SHIM_MODE = $originalShimMode
+            }
+            else {
+                Remove-Item Env:\MISE_WINDOWS_SHIM_MODE -ErrorAction SilentlyContinue
+            }
+            mise reshim --force | Out-Null
+        }
+    }
+
     It 'forwards IPC through an exe shim' {
         # libuv records an IPC stdio entry in STARTUPINFO. The parent Node process here launches
         # the copied node.exe shim directly, so the assertion exercises both hops: shim -> mise
