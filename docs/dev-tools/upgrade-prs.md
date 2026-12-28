@@ -65,6 +65,8 @@ Otherwise, mise considers the following groups when their inputs exist.
 
 With these built-in groups:
 
+- A provider of your own that lists a lock file, such as `Cargo.lock`, in its
+  `files` updates it instead of the built-in group.
 - Each breaking package update, such as a new major version, gets a pull
   request of its own so the remaining updates can merge without it.
 - Releases must be at least 7 days old, or as old as your
