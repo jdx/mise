@@ -2,8 +2,9 @@
 
 Usage: nix_cache_proxy.py CERT KEY DIR. Writes the port to DIR/port. Each
 request gets the status in DIR/status, or a page that is no narinfo for 200.
-Every requested path is added to DIR/requests. Nothing accepts connections on
-the port in DIR/silent-port, as if the network dropped the packets.
+Every requested path is added to DIR/requests. The port in DIR/silent-port never
+answers. Linux doesn't complete a connection to it, as if the network dropped the
+packets. macOS does.
 """
 
 import socket
@@ -50,7 +51,7 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 silent = socket.create_server(("127.0.0.1", 0), backlog=0)
-# These fill its queue. Linux ignores further ones.
+# These fill its queue. Linux ignores further ones. macOS connects them, too.
 waiting = [socket.socket() for _ in range(3)]
 for connection in waiting:
     connection.setblocking(False)

@@ -3,8 +3,8 @@
 # What `mise nix build` and `mise nix run` built before still works while the
 # signed cache can't be reached. Only the first build needs a network, for the
 # static BusyBox that nixpkgs starts from (89 kB). Then a local proxy answers
-# for the cache. macOS has no such BusyBox and needs all of nixpkgs instead, so
-# it runs only with the slow tests.
+# for the cache. macOS has no such BusyBox and needs all of nixpkgs instead,
+# so there it runs only with TEST_ALL=1.
 detect_platform
 case $MISE_PLATFORM in
   linux-x64) ;;
@@ -28,7 +28,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout proxy/ca.key -out prox
   -subj "/CN=mise e2e" 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -keyout proxy/key -out proxy/csr -subj "/CN=cache" 2>/dev/null
 openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreateserial -days 2 \
-  -extfile <(echo "subjectAltName=DNS:cache.nixos.org") -out proxy/cert 2>/dev/null
+  -extfile <(printf "%s\n" "subjectAltName=DNS:cache.nixos.org" "extendedKeyUsage=serverAuth") -out proxy/cert 2>/dev/null
 python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
 proxy=$!
 trap 'kill $proxy; chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
@@ -118,32 +118,38 @@ fi
 
 built=$(mise nix build)
 assert "'$built/tool'" "it ran"
-assert "mise nix run" "it ran"
-assert "mise nix run --sandbox" "it ran"
+runs=("mise nix run")
+# Only Linux has it.
+[[ $MISE_PLATFORM_OS == linux ]] && runs+=("mise nix run --sandbox")
+for run in "${runs[@]}"; do
+  assert "$run" "it ran"
+done
 
 # Its output, and the warning that names the package.
 works() {
   local command expected said
-  while IFS='|' read -r command expected; do
+  for command in "mise nix build" "${runs[@]}"; do
+    [[ $command == "mise nix build" ]] && expected=$built || expected="it ran"
     assert "$command 2>../said" "$expected"
     said=$(<../said)
     [[ $said == *"using the finished build of /nix/store/"*"-mise-e2e-first: "* ]] ||
       fail "[$command] did not say what it used: $said"
-  done <<CASES
-mise nix build|$built
-mise nix run|it ran
-mise nix run --sandbox|it ran
-CASES
+  done
 }
 unset NO_PROXY no_proxy https_proxy ALL_PROXY all_proxy
 unreachable
 works
 answers 503
 works
-# A network that drops the packets.
+# A network that drops the packets, or on macOS a proxy that never answers.
 HTTPS_PROXY="http://127.0.0.1:$(cat ../proxy/silent-port)"
 # macOS has no timeout command.
-MISE_HTTP_TIMEOUT=1s assert "perl -e 'alarm shift; exec @ARGV' 20 mise nix build" "$built"
+start=${EPOCHREALTIME/./}
+MISE_HTTP_TIMEOUT=1s assert "perl -e 'alarm shift; exec @ARGV' 20 mise nix build 2>../said" "$built"
+# It waited for the second, and was not refused at once.
+((${EPOCHREALTIME/./} - start >= 1000000)) || fail "it did not wait"
+[[ $(<../said) == *": operation timed out"* || $(<../said) == *": deadline has elapsed"* ]] ||
+  fail "it was no timeout: $(<../said)"
 # The cache still doesn't have it: nothing to say.
 answers 404
 assert "mise nix build 2>&1" "$built"
@@ -156,7 +162,7 @@ assert "wc -l <../proxy/requests | tr -d ' '" "1"
 # What isn't built is not built now, and --no-build still wants a signed one.
 stops() {
   local command said
-  for command in "mise nix build" "mise nix run" "mise nix run --sandbox"; do
+  for command in "mise nix build" "${runs[@]}"; do
     said=$($command 2>&1) && fail "[$command] worked"
     [[ $said == *"$1"* && $said != *"finished build"* ]] || fail "[$command] said: $said"
   done
