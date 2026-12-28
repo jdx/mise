@@ -664,16 +664,17 @@ impl Forge for GitlabRepo {
 
     /// Counted on the branch: the merge request itself follows a push after a
     /// while.
-    async fn commit_count(&self, number: u64) -> Result<u64> {
+    async fn commit_count(&self, number: u64, head: &str) -> Result<u64> {
         #[derive(Deserialize)]
         struct Comparison {
             commits: Vec<serde::de::IgnoredAny>,
         }
         let request = self.merge_request(number).await?;
+        // Of the commit it is to merge, as the branch can move meanwhile.
         let mut url = self.url("repository/compare")?;
         url.query_pairs_mut()
             .append_pair("from", &request.target_branch)
-            .append_pair("to", &request.source_branch);
+            .append_pair("to", head);
         let comparison: Comparison = self.request(Method::GET, url, None).await?;
         Ok(comparison.commits.len() as u64)
     }

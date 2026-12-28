@@ -494,7 +494,7 @@ assert_contains "HEX=five MISE_LOG_LEVEL=info mise upgrade --pr --group hex 2>&1
 assert "state '.pulls[3].scheduled'" "null"
 git -C "$REMOTE" update-ref refs/heads/mise/upgrade-hex "$own"
 HEX=five mise upgrade --pr --group hex
-assert "state '.pulls[3].scheduled'" "$own"
+assert "state '.pulls[3].scheduled'" "$(git -C "$REMOTE" rev-parse mise/upgrade-hex)"
 # A fixup on top of mise's commit is for review: auto-merge goes off.
 git fetch -q "$REMOTE" mise/upgrade-hex
 git switch -q -c fixup FETCH_HEAD

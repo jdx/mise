@@ -197,8 +197,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 request = REQUESTS[int(number) - 1]
                 return self.merge_request(method, request, rest, body, first)
             case ("GET", "repository", "compare"):
-                base, head = (f"refs/heads/{query[side][0]}" for side in ("from", "to"))
-                return self.send(200, {"commits": between(base, head)})
+                # A commit, not the branch, which can move.
+                assert re.fullmatch("[0-9a-f]{40}", query["to"][0]), query
+                return self.send(200, {"commits": between(f"refs/heads/{query['from'][0]}", query["to"][0])})
             case ("GET", "repository", "branches", name):
                 return self.send(200, {"name": name, "commit": {"id": tip(name)}})
             case ("GET", "repository", "merge_base"):

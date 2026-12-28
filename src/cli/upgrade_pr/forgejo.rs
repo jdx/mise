@@ -698,9 +698,10 @@ impl Forge for ForgejoRepo {
         }))
     }
 
-    async fn commit_count(&self, number: u64) -> Result<u64> {
+    async fn commit_count(&self, number: u64, head: &str) -> Result<u64> {
         let pull = self.api_pull(number).await?;
-        self.ahead(&pull.base.name, &pull.head.name).await
+        // Of the commit it is to merge, as the branch can move meanwhile.
+        self.ahead(&pull.base.name, head).await
     }
 
     /// Where the branch is: the pull request itself follows a push after a
