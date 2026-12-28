@@ -1871,7 +1871,7 @@ async fn auto_merge(repo: &dyn Forge, pull: &PullRequest, head: &str) {
     if !pull.is_mise() {
         return;
     }
-    match repo.commit_count(pull.number).await {
+    match repo.commit_count(pull.number, head).await {
         Ok(1) => repo.enable_auto_merge(pull, head).await,
         Ok(_) => {
             info!(

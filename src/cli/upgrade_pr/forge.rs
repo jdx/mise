@@ -269,8 +269,9 @@ pub(super) trait Forge: std::fmt::Debug {
     /// they fill a page, which mise's commit and its fixups cannot.
     async fn pull_commits(&self, number: u64) -> Result<Option<Vec<PullCommit>>>;
 
-    /// How many commits pull request `number` has.
-    async fn commit_count(&self, number: u64) -> Result<u64>;
+    /// How many commits pull request `number` has, at `head` where the service
+    /// can count for a commit.
+    async fn commit_count(&self, number: u64, head: &str) -> Result<u64>;
 
     /// The commit pull request `number` is at.
     async fn head(&self, number: u64) -> Result<String>;

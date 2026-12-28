@@ -721,7 +721,7 @@ impl Forge for GithubRepo {
         Ok((commits.len() < 100).then(|| commits.into_iter().map(Into::into).collect()))
     }
 
-    async fn commit_count(&self, number: u64) -> Result<u64> {
+    async fn commit_count(&self, number: u64, _head: &str) -> Result<u64> {
         #[derive(Deserialize)]
         struct Commits {
             commits: u64,
