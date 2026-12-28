@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use eyre::{Result, WrapErr, bail};
 use toml::Value;
 
-use super::ProjectLock;
+use super::{ProjectLock, submodules};
 
 impl ProjectLock {
     pub(in crate::cli) fn manifests(&self, repo: &Path) -> Result<Vec<PathBuf>> {
@@ -108,6 +108,46 @@ impl ProjectLock {
             _ => unreachable!("only built-in package managers are discovered"),
         }
         Ok(files)
+    }
+
+    /// Fails when git does not have a file that updating this project reads. A
+    /// bump runs the package manager before the pull request looks at that, and
+    /// Bundler runs the Gemfiles.
+    pub(super) fn check_committed(&self) -> Result<()> {
+        let dir = self.manifest.parent().expect("absolute manifest path");
+        let run = |dir: &Path, args: &[&str], paths: &[&Path]| {
+            let mut cmd = submodules::git(dir);
+            cmd.args(args).args(paths);
+            let output = submodules::output(&mut cmd)?;
+            submodules::text(&mut cmd, output)
+        };
+        let repo = run(dir, &["rev-parse", "--show-toplevel"], &[])?;
+        let repo = dunce::canonicalize(repo)?;
+        let mut files = BTreeSet::new();
+        for file in self.manifests(&repo)? {
+            let real = dunce::canonicalize(&file)
+                .wrap_err_with(|| format!("reading {}", file.display()))?;
+            let path = real.strip_prefix(&repo);
+            let path =
+                path.wrap_err_with(|| format!("{} is outside the repository", file.display()))?;
+            files.insert(path.to_owned());
+        }
+        for file in &files {
+            let args = [
+                "--literal-pathspecs",
+                "ls-files",
+                "--recurse-submodules",
+                "--",
+            ];
+            if run(&repo, &args, &[file])?.is_empty() {
+                bail!(
+                    "commit {} before updating {} in a pull request",
+                    file.display(),
+                    self.lockfile.display()
+                );
+            }
+        }
+        Ok(())
     }
 }
 

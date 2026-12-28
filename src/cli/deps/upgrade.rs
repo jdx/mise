@@ -393,6 +393,7 @@ impl DepsUpgrade {
                     remove.insert(key);
                 }
                 lock.check_pr_env(&env, &remove)?;
+                lock.check_pr_inputs()?;
             }
             lock.workspace_command(&env, &remove)?;
             let plan = lock.plan(&self.package, &env, &remove).await?;
@@ -484,6 +485,15 @@ impl ProjectLock {
             bail!("unset {name} before updating {file} in a pull request");
         }
         Ok(())
+    }
+
+    /// Refuses a project with files that a pull request could not have, before a
+    /// package manager that can run code from them does.
+    fn check_pr_inputs(&self) -> Result<()> {
+        match self.provider {
+            "bundler" | "uv" => self.check_committed(),
+            _ => Ok(()),
+        }
     }
 
     /// Refresh only the parts that need to move to satisfy new requirements,

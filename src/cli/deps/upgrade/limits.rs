@@ -119,7 +119,7 @@ impl Limits {
         self.excluded.is_none() && self.allowed.is_empty()
     }
 
-    pub(super) fn excludes(&self, name: &str) -> bool {
+    pub(in crate::cli) fn excludes(&self, name: &str) -> bool {
         self.excluded.as_ref().is_some_and(|set| set.is_match(name))
     }
 
@@ -292,17 +292,17 @@ impl ProjectLock {
         Ok(true)
     }
 
-    /// Runs `execute`, which updates the lockfile, and puts that back when the
-    /// update fails or breaks a limit.
+    /// Runs `execute`, which updates the lockfile or fails without writing it, and
+    /// puts that back when the update breaks a limit.
     pub(super) fn update_within_limits(&self, execute: impl FnOnce() -> Result<()>) -> Result<()> {
         let before = std::fs::read_to_string(&self.lockfile)?;
-        let result = execute().and_then(|()| {
-            let after = std::fs::read_to_string(&self.lockfile)?;
-            self.limits.check(&self.lockfile, &before, &after)
-        });
-        if result.is_err() {
+        execute()?;
+        let after = std::fs::read_to_string(&self.lockfile)?;
+        let result = self.limits.check(&self.lockfile, &before, &after);
+        if result.is_err() && after != before {
             self.check_files()?;
-            if std::fs::read_to_string(&self.lockfile).ok().as_ref() != Some(&before) {
+            // What something else wrote meanwhile stays.
+            if std::fs::read_to_string(&self.lockfile)? == after {
                 crate::file::write_atomic(&self.lockfile, &before)?;
             }
         }

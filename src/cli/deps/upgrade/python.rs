@@ -140,10 +140,18 @@ pub(super) fn normalize_glob(glob: &str) -> String {
     let mut normalized = String::new();
     let mut at = 0;
     for class in CLASS.find_iter(glob) {
+        let end = class.end();
         normalized += &normalize(&glob[at..class.start()]);
-        // Each character in it is one that a name can have there.
-        normalized += &class.as_str().to_lowercase();
-        at = class.end();
+        // Each character in it is one that a name can have there. A lockfile has
+        // a hyphen for the other separators.
+        let class = class.as_str().to_lowercase();
+        let class = class.strip_suffix(']').expect("the end of a class");
+        normalized += class;
+        if class.contains(['_', '.']) {
+            normalized.push('-');
+        }
+        normalized.push(']');
+        at = end;
     }
     normalized + &normalize(&glob[at..])
 }
@@ -165,8 +173,9 @@ mod tests {
     fn globs_keep_their_classes() {
         for (glob, normalized) in [
             ("Acme_*", "acme-*"),
-            ("lib[0_9]*", "lib[0_9]*"),
-            ("[Dd]jango_[!_]x.y", "[dd]jango-[!_]x-y"),
+            ("lib[0_9]*", "lib[0_9-]*"),
+            ("foo[._]bar", "foo[._-]bar"),
+            ("[Dd]jango_[!_]x.y", "[dd]jango-[!_-]x-y"),
         ] {
             assert_eq!(normalize_glob(glob), normalized);
         }

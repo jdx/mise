@@ -632,8 +632,9 @@ impl Plan {
         pr: Option<(&Path, &BTreeSet<PathBuf>)>,
     ) -> Result<Option<(PathBuf, String)>> {
         lock.check_files()?;
-        // Bundler's lockfile is written last, and only over the one it read.
-        let isolated = lock.verifies_cargo() || lock.provider == "bundler";
+        // Bundler's lockfile is written last, and only over the one it read. uv
+        // writes its own only when it is done.
+        let isolated = lock.verifies_cargo() || matches!(lock.provider, "bundler" | "uv");
         let original = if isolated {
             None
         } else {

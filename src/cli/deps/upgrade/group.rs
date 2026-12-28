@@ -893,6 +893,7 @@ async fn plan_bump(
     while only.as_ref().is_none_or(|names| !names.is_empty()) {
         let (env, remove) = planning_env().await?;
         lock.check_pr_env(&env, &remove)?;
+        lock.check_pr_inputs()?;
         lock.workspace_command(&env, &remove)?;
         let plan = lock
             .plan(only.as_deref().unwrap_or_default(), &env, &remove)

@@ -48,6 +48,9 @@ struct Project {
     /// that its members take from different places. The copy has a stand-in for
     /// each, as the index they are not from is not to be asked for them.
     left_out: BTreeSet<String>,
+    /// The ones among them that uv would take from a place that depends on what
+    /// requires them, so that what they require is not known.
+    unclear: BTreeSet<String>,
     /// Where `[tool.uv.sources]` takes a package from.
     sources: BTreeMap<String, Item>,
     /// Packages mise cannot raise, with why.
@@ -116,7 +119,8 @@ fn requirement_lists(root: &dyn TableLike) -> Vec<&Array> {
 }
 
 /// The arrays of a member's manifest that hold requirements, each with whether it
-/// is of an extra or a group, and its name. None is for the member itself.
+/// is of an extra or a group, and its name. None is for the member itself. Two can
+/// have the same name, which uv takes for one list.
 type Named<'a> = (Option<(&'static str, String)>, &'a Array);
 
 fn named_lists(root: &dyn TableLike) -> Vec<Named<'_>> {
@@ -135,7 +139,7 @@ fn named_lists(root: &dyn TableLike) -> Vec<Named<'_>> {
         Some((Some((kind, normalize(name))), list.as_array()?))
     }));
     let dev = uv_table(root).and_then(|uv| uv.get("dev-dependencies")?.as_array());
-    lists.extend(dev.map(|list| (Some(("group", "uv-dev".to_string())), list)));
+    lists.extend(dev.map(|list| (Some(("group", "dev".to_string())), list)));
     lists
 }
 
@@ -165,6 +169,7 @@ impl Project {
             found: vec![],
             local: BTreeSet::new(),
             left_out: BTreeSet::new(),
+            unclear: BTreeSet::new(),
             sources: BTreeMap::new(),
             skipped: BTreeMap::new(),
         };
@@ -216,10 +221,13 @@ impl Project {
             let is_index = is_index(source) && !of_member;
             let mut source = normal_source(source);
             absolute_source(&mut source, path.parent().expect("absolute manifest path"));
-            let same = |known: &Item| known.to_string() == source.to_string();
+            let same = |known: &Item| is_same_source(known, &source);
             let is_same = self.sources.get(&name).is_none_or(same);
             if !is_index || !is_same {
                 self.local.insert(name.clone());
+            }
+            if !is_same || of_member {
+                self.unclear.insert(name.clone());
             }
             if !is_same || is_workspace(&source) || of_member {
                 self.left_out.insert(name);
@@ -344,7 +352,11 @@ impl Project {
                 if let Some(own) = own {
                     moved.insert((own.to_string(), kind), group.clone());
                 }
-                groups[&group] = toml_edit::value(Array::from_iter(list));
+                let list = list.collect_vec();
+                match groups.get_mut(&group).and_then(Item::as_array_mut) {
+                    Some(known) => known.extend(list),
+                    None => groups[&group] = toml_edit::value(Array::from_iter(list)),
+                }
             }
         }
 
@@ -462,6 +474,12 @@ fn normal_source(source: &Item) -> Item {
         value.decor_mut().clear();
     }
     source
+}
+
+/// Whether two sources say the same, however each is written.
+fn is_same_source(a: &Item, b: &Item) -> bool {
+    let parsed = |source: &Item| toml::from_str::<toml::Table>(&format!("source = {source}"));
+    matches!((parsed(a), parsed(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Whether `source` is one or more that are only for an extra or a group.
@@ -646,6 +664,12 @@ impl ProjectLock {
         let mut plan = bump::Plan::default();
         if relaxed.is_empty() {
             return Ok(plan);
+        }
+        if !project.unclear.is_empty() {
+            warn!(
+                "looking for releases without what {} may require: the workspace takes it from more than one place, or for one extra or group only",
+                project.unclear.iter().join(" and ")
+            );
         }
         let text = std::fs::read_to_string(&self.lockfile)?;
         let before = Lock::parse(&text)?;
@@ -927,7 +951,8 @@ sibling = { path = "../sibling" }
         let member = dir.path().join("api");
         std::fs::create_dir_all(&member).unwrap();
         let text = "[project]\nname = 'Api'\n[project.optional-dependencies]\n\
-             cpu = ['torch==2.4']\ngpu = ['torch==2.5']\nall = ['api[cpu]', 'rich']\n";
+             cpu = ['torch==2.4']\ngpu = ['torch==2.5']\nall = ['api[cpu]', 'rich']\n\
+             [dependency-groups]\ndev = ['ruff']\n[tool.uv]\ndev-dependencies = ['mypy']\n";
         std::fs::write(member.join("pyproject.toml"), text).unwrap();
         let manifest = "[project]\nname = 'demo'\n[project.optional-dependencies]\nx = []\n\
              [tool.uv]\nconflicts = [[{ package = 'api', extra = 'cpu' }, { package = 'api', extra = 'gpu' }], \
@@ -942,12 +967,38 @@ sibling = { path = "../sibling" }
             groups["mise-member-1-extra-all"].as_array().unwrap(),
             &vec!["rich".into()]
         );
+        assert_eq!(
+            groups["mise-member-1-group-dev"].as_array().unwrap(),
+            &vec!["ruff".into(), "mypy".into()]
+        );
         let expected: toml::Table = "conflicts = [\n\
              [{ group = 'mise-member-1-extra-cpu' }, { group = 'mise-member-1-extra-gpu' }],\n\
              [{ extra = 'x' }, { group = 'mise-member-1-extra-all' }]]"
             .parse()
             .unwrap();
         assert_eq!(copy["tool"]["uv"]["conflicts"], expected["conflicts"]);
+    }
+
+    #[test]
+    fn sources_are_compared_by_what_they_say() {
+        let dir = tempfile::tempdir().unwrap();
+        for (member, unclear) in [
+            ("{ editable = true, path='../lib' }", false),
+            ("{ path = '../lib' }", true),
+            ("{ path = '../lib', editable = true, extra = 'x' }", true),
+        ] {
+            for name in ["api", "lib"] {
+                std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            }
+            let text = format!("[project]\nname = 'api'\n[tool.uv.sources]\nlib = {member}\n");
+            std::fs::write(dir.path().join("api/pyproject.toml"), text).unwrap();
+            let manifest = "[project]\nname = 'demo'\ndependencies = ['lib', 'django<5']\n\
+                 [tool.uv.sources]\nlib = { path = 'lib', editable = true }\n\
+                 [tool.uv.workspace]\nmembers = ['api']\n";
+            let project = Project::read(&project(dir.path(), manifest)).unwrap();
+            assert_eq!(project.unclear.contains("lib"), unclear, "{member}");
+            assert!(project.sources.contains_key("lib"), "{member}");
+        }
     }
 
     #[test]
@@ -997,6 +1048,7 @@ sibling = { path = "../sibling" }
             overrides.unwrap().as_slice(),
             ["idna<4".into(), format!("api @ {stub}").into()]
         );
+        assert!(project.unclear.is_empty());
         let member = &groups["mise-member-of-1"];
         assert_eq!(
             member.as_array().unwrap().as_slice(),

@@ -664,8 +664,6 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 errors.push(format!("[upgrade_prs.groups.{name}] {err:#}"));
             }
         }
-        // A mistake in it is an error above.
-        let excluded = globs(name, "exclude_packages", &group.exclude_packages).ok();
         // Packages must also come from one of these repositories.
         let mut sources = None;
         if !group.source_urls.is_empty() {
@@ -791,7 +789,8 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     earlier.extend(matched.iter().cloned());
                     let whole = untouched && matched.len() == names.len();
                     if !deps_upgrade::group::is_planner(provider)
-                        && let Some(excluded) = &excluded
+                        && let Ok(excluded) =
+                            Limits::new(provider, &group.exclude_packages, &IndexMap::new())
                     {
                         let own = withheld.entry(provider.as_str()).or_default();
                         if !own.is_empty() {
@@ -802,12 +801,12 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         // nothing for, and those only other packages require.
                         let left_out = |name: &String| {
                             set.is_match(name.as_str())
-                                && excluded.is_match(name.as_str())
+                                && excluded.excludes(name)
                                 && from_source(name)
                                 && !reserved(name)
                         };
                         let own_before = own.len();
-                        own.extend(matched.extract_if(.., |name| excluded.is_match(name.as_str())));
+                        own.extend(matched.extract_if(.., |name| excluded.excludes(name)));
                         let all = universe.providers.get(provider).and_then(Option::as_ref);
                         for name in all.into_iter().flatten() {
                             if left_out(name) && earlier.insert(name.clone()) {
@@ -2742,6 +2741,14 @@ mod tests {
         let claims = claim(&[("git", &first), ("rest", &rest)], &universe);
         assert_eq!(claims[1].providers["cargo"], Selection::All);
         assert_eq!(claims[1].withheld["cargo"], ["from-git"]);
+        // uv.lock has the names in one way, however a group writes them.
+        let uv = Some(BTreeSet::from(["flask-login".to_string()]));
+        universe.providers.insert("uv".into(), uv);
+        let first = group("uv = [\"flask*\"]\nexclude_packages = [\"Flask_Login\"]");
+        let rest = group("uv = [\"*\"]");
+        let claims = claim(&[("flask", &first), ("rest", &rest)], &universe);
+        assert!(claims[0].providers.is_empty());
+        assert_eq!(claims[1].withheld["uv"], ["flask-login"]);
         // One that leaves out all it matches takes nothing.
         let none = group(
             r#"
