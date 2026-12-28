@@ -375,8 +375,7 @@ impl DirCapture {
     /// Move what is captured into the source. `backup` is a copy of the source
     /// from before the capture.
     pub(super) fn move_live(&self, backup: &Path, moved: &mut Vec<MovedTarget>) -> Result<()> {
-        self.store(|file| {
-            remove_path(&file.stored)?;
+        self.store(self.files.iter().collect(), |file| {
             if matches!(file.form, StoredForm::Same) {
                 return move_target(&file.live, &file.stored, moved);
             }
@@ -388,16 +387,17 @@ impl DirCapture {
     /// Copy what is captured into the source, leaving the live directory as it
     /// is. `backup` is a copy of the source from before the capture.
     pub(super) fn copy_live(&self, backup: &Path) -> Result<()> {
-        self.store(|file| {
-            let is_link = file::is_symlink_or_junction(&file.live);
-            // a socket or a pipe
-            if !is_link && !file.live.is_file() {
-                return Ok(());
-            }
-            remove_path(&file.stored)?;
+        let is_link = |file: &CapturedFile| file::is_symlink_or_junction(&file.live);
+        // not a socket or a pipe
+        let files = self
+            .files
+            .iter()
+            .filter(|file| is_link(file) || file.live.is_file())
+            .collect();
+        self.store(files, |file| {
             if !matches!(file.form, StoredForm::Same) {
                 file.write_form(backup)
-            } else if is_link {
+            } else if is_link(file) {
                 file::SavedLink::read(&file.live)?.write(&file.stored)
             } else {
                 system::files::copy_path(&file.live, &file.stored)
@@ -405,36 +405,45 @@ impl DirCapture {
         })
     }
 
-    fn store(&self, mut store_file: impl FnMut(&CapturedFile) -> Result<()>) -> Result<()> {
-        for path in &self.stale {
+    /// Write `files` and the directories to the source. The filesystem there can
+    /// take two live names for one, by rules of its own: it ignores case, or how
+    /// a letter is composed. So everything that is replaced goes first. What is
+    /// at a path after that was put there under another name.
+    fn store(
+        &self,
+        files: Vec<&CapturedFile>,
+        mut store_file: impl FnMut(&CapturedFile) -> Result<()>,
+    ) -> Result<()> {
+        let refuse = |stored: &Path| -> Result<()> {
+            bail!(
+                "another name in the same directory is the same file as {} to the filesystem of the source; rename one of them",
+                stored.display_user()
+            )
+        };
+        let kept: Vec<_> = self.kept.iter().filter(|path| occupied(path)).collect();
+        let dirs = self.dirs.iter().map(|(_, stored)| stored);
+        for path in self
+            .stale
+            .iter()
+            .chain(dirs)
+            .chain(files.iter().map(|file| &file.stored))
+        {
             remove_path(path)?;
         }
-        // the filesystem of the source can take two live names for one
-        let mut taken: HashSet<_> = self
-            .kept
-            .iter()
-            .filter_map(|path| spelled_id(path))
-            .collect();
-        let refuse_taken = |taken: &HashSet<_>, live: &Path, stored: &Path| -> Result<()> {
-            if spelled_id(stored).is_some_and(|id| taken.contains(&id)) {
-                bail!(
-                    "{} and another path beside it are both stored as {}, where the filesystem ignores case",
-                    live.display_user(),
-                    stored.display_user()
-                );
-            }
-            Ok(())
-        };
-        for (live, stored) in &self.dirs {
-            refuse_taken(&taken, live, stored)?;
-            remove_path(stored)?;
-            file::create_dir_all(stored)?;
-            taken.extend(spelled_id(stored));
+        if let Some(path) = kept.into_iter().find(|path| !occupied(path)) {
+            return refuse(path);
         }
-        for file in &self.files {
-            refuse_taken(&taken, &file.live, &file.stored)?;
+        for (_, stored) in &self.dirs {
+            if occupied(stored) {
+                return refuse(stored);
+            }
+            file::create_dir_all(stored)?;
+        }
+        for file in files {
+            if occupied(&file.stored) {
+                return refuse(&file.stored);
+            }
             store_file(file)?;
-            taken.extend(spelled_id(&file.stored));
         }
         self.retype_links()?;
         // last, so that a read-only directory can be filled first
@@ -469,32 +478,46 @@ impl DirCapture {
     }
 }
 
-/// What tells two spellings of one directory entry apart from two entries, as
-/// on a filesystem that ignores case.
-#[cfg(unix)]
-type EntryId = (u64, u64);
-#[cfg(not(unix))]
-type EntryId = String;
-
-/// The identity of the entry at `path`, not of what a link there leads to.
-fn entry_id(path: &Path) -> Option<EntryId> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        Some(path.to_string_lossy().to_lowercase())
-    }
+/// Whether something is at `path`, also a link that leads nowhere.
+fn occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
 }
 
-/// The identity of the entry at `path` with its name in lower case, which hard
-/// links to one file do not share.
-fn spelled_id(path: &Path) -> Option<(EntryId, String)> {
-    Some((entry_id(path)?, path.to_string_lossy().to_lowercase()))
+/// What two spellings of one path have in common, as on a filesystem that
+/// ignores case.
+#[cfg(unix)]
+type EntryId = (u64, u64);
+#[cfg(windows)]
+type EntryId = u64;
+
+/// The identity of what is at `path`, not of what a link there leads to.
+#[cfg(unix)]
+fn entry_id(path: &Path) -> Option<EntryId> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// The identity of what is at `path`, not of what a link there leads to.
+#[cfg(windows)]
+fn entry_id(path: &Path) -> Option<EntryId> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        // enough to read attributes, also of a file that is in use
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // the handle hashes as its volume and file index
+    let mut hasher = DefaultHasher::new();
+    same_file::Handle::from_file(file).ok()?.hash(&mut hasher);
+    Some(hasher.finish())
 }
 
 /// The source paths that one `add` has captured so far, each with the live path
@@ -735,10 +758,18 @@ mod tests {
     }
 
     #[test]
-    fn two_live_names_cannot_take_one_source_entry() -> Result<()> {
+    fn two_live_names_cannot_take_one_source_path() -> Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("source");
         file::create_dir_all(&source)?;
+        file::write(source.join("x.conf"), "old")?;
+        // a second name of every file, where the filesystem does not ignore case
+        let other = if source.join("X.conf").exists() {
+            "X.conf"
+        } else {
+            file::make_symlink(&source, &source.join("again"))?;
+            "again/x.conf"
+        };
         let capture = |names: &[&str], kept: &[&str]| DirCapture {
             root: source.clone(),
             canonical_root: source.clone(),
@@ -756,24 +787,24 @@ mod tests {
                 .collect(),
         };
         let store = |capture: &DirCapture| {
-            capture.store(|captured| {
-                remove_path(&captured.stored)?;
-                file::write(&captured.stored, "stored")?;
-                // the other spelling, where the filesystem does not ignore case
-                let other = source.join("X.conf");
-                if captured.stored.ends_with("x.conf") && !other.exists() {
-                    std::fs::hard_link(&captured.stored, other)?;
-                }
-                Ok(())
+            capture.store(capture.files.iter().collect(), |captured| {
+                assert!(!occupied(&captured.stored));
+                file::write(&captured.stored, captured.live.to_string_lossy().as_ref())
             })
         };
-        assert!(store(&capture(&["x.conf", "X.conf"], &[])).is_err());
+        assert!(store(&capture(&["x.conf", other], &[])).is_err());
+        // the first one is still there to roll back
+        assert!(file::read_to_string(source.join("x.conf"))?.ends_with("x.conf"));
         // a file that a live link keeps in the source
-        assert!(store(&capture(&["X.conf"], &["x.conf"])).is_err());
-        // another name of the same file is an entry of its own
+        assert!(store(&capture(&[other], &["x.conf"])).is_err());
+
+        // hard links are files of their own
+        file::write(source.join("x.conf"), "old")?;
         std::fs::hard_link(source.join("x.conf"), source.join("y.conf"))?;
         store(&capture(&["y.conf"], &["x.conf"]))?;
-        assert!(source.join("x.conf").exists());
+        store(&capture(&["x.conf", "y.conf"], &[]))?;
+        assert!(file::read_to_string(source.join("x.conf"))?.ends_with("x.conf"));
+        assert!(file::read_to_string(source.join("y.conf"))?.ends_with("y.conf"));
         Ok(())
     }
 }
