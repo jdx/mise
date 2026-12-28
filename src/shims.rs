@@ -336,11 +336,16 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
                 };
                 match Box::pin(ConfiguredTools::load(&config, &shims_dir, &mise_bin, scope)).await {
                     Ok(configured) => configured.excluded,
-                    // The other lazy tools need their shims all the same, so go by what
-                    // each request says.
+                    // The lazy tools need their shims all the same, so go by the configs
+                    // that are loaded.
                     Err(err) => {
                         debug!("reading exclude_bins of other configs: {err:#}");
-                        ExcludedToolBins::default()
+                        let none = TrackedConfigFiles {
+                            files: Default::default(),
+                            unread: Default::default(),
+                        };
+                        ConfiguredTools::from_files(&config, none, &shims_dir, &mise_bin, scope)?
+                            .excluded
                     }
                 }
             } else {
@@ -356,11 +361,7 @@ pub async fn ensure_lazy_shims(missing: &[ToolVersion]) -> Result<()> {
             // that unversioned shim through.
             let shims = tools
                 .iter()
-                .flat_map(|(bins, request)| {
-                    bins.iter()
-                        .flat_map(|bin| platform_shim_names(&mise_bin, bin))
-                        .filter(|name| !tool_excluded.excludes(request, name))
-                })
+                .flat_map(|(bins, request)| tool_excluded.lazy_shims(request, bins, &mise_bin))
                 .filter(|name| !shim_name_excluded(excluded, name))
                 .collect::<BTreeSet<String>>();
             match write_bootstrap_shims(&mise_bin, &shims_dir, &shims, false)? {
@@ -2299,7 +2300,7 @@ fn shim_scope_contains_request(scope: ShimScope, request: &crate::toolset::ToolR
 #[derive(Default)]
 struct ExcludedToolBins {
     by_tool: HashMap<PathBuf, BTreeSet<String>>,
-    /// Names that keep the shim they have although every known entry excludes them.
+    /// Names that keep the shim they have, whatever the known entries exclude.
     kept: HashSet<String>,
 }
 
@@ -2316,11 +2317,31 @@ impl ExcludedToolBins {
     /// Whether `request`, of a config, a task or the command line, gets no shim for `name`:
     /// it has to exclude the name itself, and so does every config that lists the tool.
     fn excludes(&self, request: &ToolRequest, name: &str) -> bool {
-        if !shim_name_excluded(&request.options().exclude_bins(), name) {
+        if self.kept.contains(&shim_name_key(name))
+            || !shim_name_excluded(&request.options().exclude_bins(), name)
+        {
             return false;
         }
         let ba = installed_as(request);
         !self.by_tool.contains_key(ba.installs_path()) || self.contains(&ba, name)
+    }
+
+    /// The bootstrap shims of a lazy `request` that provides `bins`.
+    ///
+    /// The option can name the command or its shim, which differ on Windows for a command
+    /// with a dot: the shim of `python3.12` is `python3.exe`.
+    fn lazy_shims(&self, request: &ToolRequest, bins: &[String], mise_bin: &Path) -> Vec<String> {
+        bins.iter()
+            .flat_map(|bin| {
+                let bin_excluded = self.excludes(request, bin);
+                platform_shim_names(mise_bin, bin)
+                    .into_iter()
+                    .filter(move |name| {
+                        !self.excludes(request, name)
+                            && (!bin_excluded || self.kept.contains(&shim_name_key(name)))
+                    })
+            })
+            .collect()
     }
 
     fn contains(&self, ba: &BackendArg, name: &str) -> bool {
@@ -2332,24 +2353,19 @@ impl ExcludedToolBins {
                 .is_some_and(|excluded| excluded.contains(&key))
     }
 
-    /// Keep the shims `shims_dir` already has for excluded names.
+    /// Let no option exclude a name that `shims_dir` already has a shim for.
     fn keep_existing(&mut self, shims_dir: &Path, mise_bin: &Path) -> Result<()> {
-        if !shims_dir.is_dir() || self.by_tool.values().all(|excluded| excluded.is_empty()) {
+        if !shims_dir.is_dir() {
             return Ok(());
         }
         for name in list_shims_in(shims_dir)? {
-            let key = shim_name_key(&name);
             let path = shims_dir.join(&name);
             // The directory can be shared with files that are not mise's.
-            if self
-                .by_tool
-                .values()
-                .any(|excluded| excluded.contains(&key))
-                && (is_mise_shim(&path, mise_bin)?
-                    || symlink_target_names_mise(&path)?
-                    || is_plugin_launcher(&path))
+            if is_mise_shim(&path, mise_bin)?
+                || symlink_target_names_mise(&path)?
+                || is_plugin_launcher(&path)
             {
-                self.kept.insert(key);
+                self.kept.insert(shim_name_key(&name));
             }
         }
         Ok(())
@@ -2379,13 +2395,24 @@ impl ConfiguredTools {
         mise_bin: &Path,
         scope: ShimScope,
     ) -> Result<Self> {
-        let TrackedConfigFiles {
-            files: tracked,
-            unread,
-        } = config
+        let tracked = config
             .get_tracked_config_files_quietly()
             .await
             .wrap_err("failed to load tracked configs for shims")?;
+        Self::from_files(config, tracked, shims_dir, mise_bin, scope)
+    }
+
+    fn from_files(
+        config: &Config,
+        tracked: TrackedConfigFiles,
+        shims_dir: &Path,
+        mise_bin: &Path,
+        scope: ShimScope,
+    ) -> Result<Self> {
+        let TrackedConfigFiles {
+            files: tracked,
+            unread,
+        } = tracked;
         let config_files = config.config_files.iter().chain(
             tracked
                 .iter()
@@ -2583,11 +2610,9 @@ async fn get_desired_shims(
             continue;
         }
         match request.lazy_bins() {
-            Ok(Some(bins)) => shims.extend(
-                bins.into_iter()
-                    .flat_map(|bin| platform_shim_names(_mise_bin, &bin))
-                    .filter(|name| !configured.excluded.excludes(request, name)),
-            ),
+            Ok(Some(bins)) => {
+                shims.extend(configured.excluded.lazy_shims(request, &bins, mise_bin));
+            }
             Ok(None) => {}
             Err(err) if strict_lazy_bins => return Err(err),
             Err(err) => warn!("Skipping invalid lazy shim declaration: {err:#}"),
@@ -2601,11 +2626,9 @@ async fn get_desired_shims(
         .filter(|request| shim_scope_contains_request(scope, request))
     {
         match request.lazy_bins() {
-            Ok(Some(bins)) => shims.extend(
-                bins.into_iter()
-                    .flat_map(|bin| platform_shim_names(_mise_bin, &bin))
-                    .filter(|name| !configured.excluded.excludes(request, name)),
-            ),
+            Ok(Some(bins)) => {
+                shims.extend(configured.excluded.lazy_shims(request, &bins, mise_bin));
+            }
             Ok(None) => {}
             Err(err) if strict_lazy_bins => return Err(err),
             Err(err) => warn!("Skipping invalid lazy shim declaration: {err:#}"),
@@ -2664,14 +2687,15 @@ pub(crate) fn lazy_bins_keep_a_shim(bins: &[String], tool_excluded: &BTreeSet<St
     } else {
         PathBuf::new()
     };
-    bins.iter()
-        .flat_map(|bin| platform_shim_names(&mise_bin, bin))
-        .any(|name| {
+    bins.iter().any(|bin| {
+        let bin_excluded = shim_name_excluded(tool_excluded, bin);
+        platform_shim_names(&mise_bin, bin).iter().any(|name| {
             // Another config can keep a shim this tool's own entry excludes.
-            !shim_name_excluded(excluded, &name)
-                && (!shim_name_excluded(tool_excluded, &name)
-                    || shim_farm_dirs().iter().any(|dir| dir.join(&name).exists()))
+            !shim_name_excluded(excluded, name)
+                && (!(bin_excluded || shim_name_excluded(tool_excluded, name))
+                    || shim_farm_dirs().iter().any(|dir| dir.join(name).exists()))
         })
+    })
 }
 
 /// Whether a list of excluded command names covers this shim name.
@@ -3410,6 +3434,49 @@ mod tests {
         assert!(!excluded.contains(&dummy, "c"));
         excluded.add_entry(dummy.installs_path(), &bins(&[]));
         assert!(!excluded.contains(&dummy, "b"));
+    }
+
+    fn lazy_request(exclude_bins: &str) -> ToolRequest {
+        let mut request = ToolRequest::new(
+            Arc::new(BackendArg::from("dummy")),
+            "1.0.0",
+            ToolSource::Argument,
+        )
+        .unwrap();
+        let mut options = request.options();
+        options.opts.insert(
+            "exclude_bins".to_string(),
+            toml::Value::String(exclude_bins.to_string()),
+        );
+        request.set_options(options);
+        request
+    }
+
+    #[test]
+    fn a_lazy_command_with_a_dot_is_excluded_by_its_own_name() {
+        // Windows writes its shim as `python3.exe`
+        let request = lazy_request("python3.12");
+        let bins = ["python3.12".to_string(), "pip".to_string()];
+        let shims = ExcludedToolBins::default().lazy_shims(&request, &bins, Path::new("mise"));
+        assert_eq!(shims, platform_shim_names(Path::new("mise"), "pip"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_shim_is_kept_for_a_tool_no_config_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mise_bin = dir.path().join("mise");
+        file::write(&mise_bin, "").unwrap();
+        let shims_dir = dir.path().join("shims");
+        file::create_dir_all(&shims_dir).unwrap();
+        std::os::unix::fs::symlink(&mise_bin, shims_dir.join("a")).unwrap();
+
+        let request = lazy_request("a,b");
+        let mut excluded = ExcludedToolBins::default();
+        assert!(excluded.excludes(&request, "a"));
+        excluded.keep_existing(&shims_dir, &mise_bin).unwrap();
+        assert!(!excluded.excludes(&request, "a"));
+        assert!(excluded.excludes(&request, "b"), "it has no shim to keep");
     }
 
     #[cfg(windows)]

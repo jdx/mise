@@ -137,6 +137,13 @@ rm "$shim_dir/dummy"
 mise -C lazyproject env >/dev/null
 assert_succeed "test -f '$shim_dir/dummy'"
 
+# even when the list of known configs cannot be read
+rm "$shim_dir/dummy"
+chmod 000 "$MISE_STATE_DIR/tracked-configs"
+mise -C lazyproject env >/dev/null
+chmod 755 "$MISE_STATE_DIR/tracked-configs"
+assert_succeed "test -f '$shim_dir/dummy'"
+
 # a project this process cannot read may need the command, so its shim stays
 rm "$MISE_CONFIG_DIR/config.toml"
 rm -r lazyproject
