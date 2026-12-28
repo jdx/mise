@@ -740,7 +740,10 @@ fn kept_override_patches(
         .iter()
         .filter_map(|old| {
             let key = patch_key(old);
-            if key == PATH_KEY.as_str() || patched.contains(key) || !is_declared(key) {
+            let is_patched = patched
+                .iter()
+                .any(|name| mise_util::env::env_key_eq(name, key));
+            if key == PATH_KEY.as_str() || is_patched || !is_declared(key) {
                 return None;
             }
             let value = pristine.get(key)?;
@@ -809,5 +812,17 @@ mod tests {
             &["Foovar", "OTHER"]
         };
         assert_eq!(caller, names(expected));
+    }
+
+    /// An override of the last run must not come after the value this run assigns.
+    #[test]
+    fn an_override_yields_to_a_new_patch_in_any_spelling_on_windows() {
+        let old = [EnvDiffOperation::Remove("ToKeN".into())];
+        let pristine = EnvMap::from([("ToKeN".to_string(), "user".to_string())]);
+        let kept =
+            |new: &[EnvDiffOperation]| kept_override_patches(&old, &pristine, new, |_| true).len();
+        assert_eq!(kept(&[]), 1);
+        let new = [EnvDiffOperation::Add("Token".into(), "fixed".into())];
+        assert_eq!(kept(&new), usize::from(!cfg!(windows)));
     }
 }

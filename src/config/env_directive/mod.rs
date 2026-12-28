@@ -900,8 +900,11 @@ impl EnvResults {
             .map(|(k, (v, _))| (k.clone(), v.clone()))
             .collect();
         for k in &self.caller_env_keys {
-            if let Some((_, v)) = caller_env.iter().find(|(name, _)| env_key_eq(name, k)) {
-                out.entry(k.clone()).or_insert_with(|| v.clone());
+            // An assignment, in any spelling, replaces the caller's value.
+            if !self.env.keys().any(|name| env_key_eq(name, k))
+                && let Some((_, v)) = caller_env.iter().find(|(name, _)| env_key_eq(name, k))
+            {
+                out.insert(k.clone(), v.clone());
             }
         }
         out
@@ -1205,6 +1208,9 @@ impl EnvResults {
                     }
                     for k in names {
                         env.shift_remove(&k);
+                        // What an env module set so far. Without this, a later module that sets
+                        // the same value again looks like it changed nothing.
+                        r.env.shift_remove(&k);
                         r.env_remove.insert(k);
                     }
                 }
@@ -1220,6 +1226,14 @@ impl EnvResults {
                     // Required directives only validate; they never assign. Record the key so
                     // redaction can resolve it against the caller environment.
                     r.caller_env_keys.extend(names);
+                    // As for `Default`: templates need the name written here.
+                    if !resolve_opts.vars
+                        && let Some(v) = env
+                            .iter()
+                            .find_map(|(name, (v, _))| env_key_eq(name, &k).then(|| v.clone()))
+                    {
+                        env.entry(k.clone()).or_insert((v, None));
+                    }
                     // A directive that assigns nothing expresses no redaction opinion unless
                     // `redact` is set explicitly, so an exclusion from an earlier assignment
                     // survives a later bare `required = true`.
@@ -3300,6 +3314,49 @@ mod tests {
         .await
         .unwrap();
         assert!(results.caller_env_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_required_name_is_readable_in_templates_on_windows() {
+        let results = resolve_env(
+            &[("API_TOKEN", "s")],
+            vec![
+                EnvDirective::Required("Api_Token".into(), Default::default()),
+                val_directive("COPY", "{{ env.Api_Token | default(value='missing') }}"),
+            ],
+        )
+        .await;
+        if !cfg!(windows) {
+            // Two variables, and the required one is not set.
+            assert!(results.is_err());
+            return;
+        }
+        let results = results.unwrap();
+        assert_eq!(results.env["COPY"].0, "s");
+        assert!(!results.env.contains_key("Api_Token"));
+    }
+
+    /// The caller's value is out of reach once a directive assigns the variable, so it is not a
+    /// value to mask.
+    #[tokio::test]
+    async fn test_replaced_caller_value_is_not_redactable() {
+        let caller = [("API_TOKEN", "1")];
+        for name in ["API_TOKEN", "Api_Token"] {
+            let results = resolve_env(
+                &caller,
+                vec![required_directive("API_TOKEN"), val_directive(name, "new")],
+            )
+            .await
+            .unwrap();
+            let caller = EnvMap::from([("API_TOKEN".to_string(), "1".to_string())]);
+            let values: Vec<_> = results.redactable_env(&caller).into_values().collect();
+            let expected: &[&str] = if cfg!(windows) || name == "API_TOKEN" {
+                &["new"]
+            } else {
+                &["1", "new"]
+            };
+            assert_eq!(values, expected);
+        }
     }
 
     /// The entry of an earlier spelling names the file its current value comes from.
