@@ -73,7 +73,10 @@ pub(super) struct Failed {
 
 /// Runs `cmd` and returns what it printed. A failure is a [`Failed`].
 pub(super) fn run(cmd: &mut Command, what: &str) -> Result<Output> {
-    debug!("$ {cmd:?}");
+    // Not `cmd` itself, which would show its environment, with logins in it.
+    let args = cmd.get_args().map(|arg| arg.to_string_lossy());
+    let args = args.collect::<Vec<_>>().join(" ");
+    debug!("$ {} {args}", cmd.get_program().to_string_lossy());
     let output = cmd.output().wrap_err_with(|| format!("running {what}"))?;
     if !output.status.success() {
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
