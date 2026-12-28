@@ -277,9 +277,10 @@ impl ProjectLock {
         // What aube last wrote, to undo that and nothing a different process did.
         let wrote = std::cell::RefCell::new(None);
         let execute = |cmd: &DepsCommand| -> Result<()> {
-            execute(cmd)?;
-            *wrote.borrow_mut() = Some(std::fs::read_to_string(&self.lockfile)?);
-            Ok(())
+            // It can write the lockfile and then fail.
+            let result = execute(cmd);
+            *wrote.borrow_mut() = std::fs::read_to_string(&self.lockfile).ok();
+            result
         };
         let run = || -> Result<()> {
             if pinned.is_empty() {
