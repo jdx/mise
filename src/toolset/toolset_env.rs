@@ -379,6 +379,8 @@ pub struct SplitEnv {
     pub tool_paths: Vec<PathBuf>,
     /// files whose changes invalidate this env
     pub watch_files: Vec<PathBuf>,
+    /// whether nothing in it is a decrypted or redacted value, or must be computed each time
+    pub cacheable: bool,
 }
 
 /// What `Toolset::task_base_env` builds for a task of another monorepo project.
@@ -574,6 +576,7 @@ impl Toolset {
                 user_paths: cached.user_paths,
                 tool_paths: cached.tool_paths,
                 watch_files: cached.watch_files,
+                cacheable: true,
             });
         }
 
@@ -627,6 +630,7 @@ impl Toolset {
             user_paths,
             tool_paths,
             watch_files: env_results.watch_files,
+            cacheable: !env_results.has_uncacheable,
         };
         Ok((split, assigned))
     }

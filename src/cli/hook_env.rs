@@ -10,7 +10,7 @@ use crate::toolset::{ResolveOptions, SplitEnv, Toolset, ToolsetBuilder};
 use crate::ui::style;
 use crate::{env, hook_env, hooks, watch_files};
 use console::truncate_str;
-use eyre::Result;
+use eyre::{Result, bail};
 use indexmap::IndexSet;
 use itertools::Itertools;
 use std::collections::{BTreeSet, HashSet};
@@ -47,10 +47,30 @@ pub(crate) struct HookEnv {
     status: bool,
     #[usage(long, hide = true)]
     shell_pid: Option<u32>,
+
+    /// Print only what sets up tools and `[env]`
+    ///
+    /// Leaves out `[shell_alias]`, completions, `[hooks]` and `[[watch_files]]`, which are for
+    /// a shell someone types in. For programs that run each command in a new shell.
+    #[usage(long, env = "__MISE_HOOK_ENV_ONLY")]
+    env_only: bool,
+
+    /// Keep the result in this directory and print it again while nothing it depends on changes
+    ///
+    /// For programs that run each command in a new shell, which has no earlier result to
+    /// compare with. Use a directory only you can write to, since a shell evaluates what is
+    /// read from it. An environment with decrypted or redacted values is never written there.
+    /// Requires `--env-only`.
+    #[usage(long, value_name = "DIR", env = "__MISE_HOOK_ENV_SESSION_DIR")]
+    session_dir: Option<PathBuf>,
 }
 
 impl HookEnv {
     pub(crate) async fn run(self) -> Result<()> {
+        if self.session_dir.is_some() && !self.env_only {
+            // Aliases, completions and hooks are not part of what is kept.
+            bail!("--session-dir requires --env-only");
+        }
         let shell = require_shell(
             self.shell,
             &format!("Name the shell: `mise hook-env --shell {EXAMPLE_SHELL}`."),
@@ -104,7 +124,9 @@ impl HookEnv {
         if self.force {
             // Activation forces its first run, which skips should_exit_early, but that
             // run is still the shell's entry into the current directory.
-            hook_env::schedule_dir_change_hooks();
+            if !self.env_only {
+                hook_env::schedule_dir_change_hooks();
+            }
         } else if hook_env::should_exit_early(slow_path_watch_files, self.reason) {
             trace!("should_exit_early true");
             return Ok(());
@@ -140,6 +162,7 @@ impl HookEnv {
             user_paths,
             tool_paths,
             watch_files: env_watch_files,
+            cacheable,
         } = ts.env_with_path_and_split(&config).await?;
         caller_env_keys.extend(config.env_results().await?.caller_env_keys.iter().cloned());
         caller_env_keys.retain(|key| !env_remove.contains(key));
@@ -213,11 +236,16 @@ impl HookEnv {
         diff.path.clone_from(&all_paths); // update __MISE_DIFF with the new paths for the next run
 
         // Get shell aliases from config
-        let new_aliases: indexmap::IndexMap<String, String> = config
-            .shell_aliases
-            .iter()
-            .map(|(k, (v, _))| (k.clone(), v.clone()))
-            .collect();
+        let new_aliases: indexmap::IndexMap<String, String> = if self.env_only {
+            // The session says which aliases the shell has, and this run sets none.
+            PREV_SESSION.aliases.clone()
+        } else {
+            config
+                .shell_aliases
+                .iter()
+                .map(|(k, (v, _))| (k.clone(), v.clone()))
+                .collect()
+        };
 
         // Include env watch_files in the session for the next prompt's fast-path check.
         // On cache miss, env_watch_files contains only plugin-returned watch_files.
@@ -303,9 +331,33 @@ impl HookEnv {
         }
         miseprint!("{daemon_commands}")?;
         if !self.quiet {
-            for notice in flake_notices {
+            for notice in &flake_notices {
                 warn!("{notice}");
             }
+        }
+        if self.env_only {
+            if let Some(dir) = &self.session_dir {
+                // A skipped config is reported by every command, not only the first.
+                let refused = if !untrusted_configs.is_empty() {
+                    Some("a config is not trusted")
+                } else if !cacheable {
+                    Some("it has decrypted or redacted values or a directive that is not cacheable")
+                } else if !daemon_commands.is_empty() {
+                    Some("it starts daemons")
+                } else {
+                    None
+                };
+                match refused {
+                    Some(reason) => debug!("hook-env: not keeping the environment: {reason}"),
+                    None => hook_env::replay::save(
+                        dir,
+                        &shell.to_string(),
+                        session,
+                        format!("{old_output}{output}"),
+                    ),
+                }
+            }
+            return Ok(());
         }
 
         // Build and output alias commands

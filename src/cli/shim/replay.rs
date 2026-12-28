@@ -40,7 +40,7 @@ struct Inherited {
     cwd: PathBuf,
     /// Hash of `__MISE_SESSION`, which changes whenever the prompt hook rebuilds the environment.
     session: String,
-    /// [`session_file_signatures`], taken before this process read any of those files.
+    /// [`hook_env::HookEnvSession::file_signatures`], taken before this process read any of those files.
     files: String,
 }
 
@@ -85,7 +85,7 @@ struct Plan {
     /// Variables whose inherited values `fingerprint` covers.
     watched: Vec<String>,
     fingerprint: String,
-    /// [`session_file_signatures`] as the dispatch found them.
+    /// [`hook_env::HookEnvSession::file_signatures`] as the dispatch found them.
     files: String,
 }
 
@@ -112,32 +112,6 @@ fn fingerprint(env: &EnvMap, keys: &[String]) -> String {
         &keys
             .iter()
             .map(|key| (key, env.get(key)))
-            .collect::<Vec<_>>(),
-    )
-}
-
-/// The identity of each file the shell's session was built from, as it is now.
-///
-/// The session check knows an edited file by a modification time later than the session's.
-/// A file put in place with an earlier one (`cp -p`, a restored backup, an unpacked archive)
-/// passes that check, and the prompt would not load it either, but a full dispatch does. A plan
-/// is therefore tied to the files it was made from. The change time is included because
-/// writing a file always moves it, whatever the modification time is set to afterwards.
-fn session_file_signatures() -> String {
-    use std::os::unix::fs::MetadataExt;
-    hash_to_str(
-        &hook_env::session_files()
-            .map(|path| {
-                let stat = path.metadata().ok().map(|stat| {
-                    (
-                        stat.ino(),
-                        stat.size(),
-                        (stat.mtime(), stat.mtime_nsec()),
-                        (stat.ctime(), stat.ctime_nsec()),
-                    )
-                });
-                (path, stat)
-            })
             .collect::<Vec<_>>(),
     )
 }
@@ -263,7 +237,7 @@ pub(crate) fn try_exec(args: &[String]) {
         env: env::vars_safe().collect(),
         cwd,
         session: hash_to_str(&session),
-        files: session_file_signatures(),
+        files: hook_env::PREV_SESSION.file_signatures(),
     });
     let shim = command_name_without_exe_suffix(bin_name);
     let Some(plan) = Plan::read(&plan_path(&inherited.cwd, shim)) else {

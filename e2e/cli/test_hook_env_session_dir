@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+
+# `hook-env --env-only --session-dir` is for programs that run each command in a new
+# shell: it prints its last result again while nothing that result depends on changed.
+# The template in PROBE leaves a line in a log each time mise resolves [env], which
+# tells a full run from a replay.
+log="$PWD/log"
+dir=project
+sessions="$PWD/sessions"
+mkdir -p project/sub
+cat >project/mise.toml <<EOT
+[env]
+PROBE = "{{ exec(command='echo run >>$log; echo one') }}"
+
+[shell_alias]
+probe_alias = "echo alias"
+
+[hooks]
+enter = "echo hook >>$PWD/hooks"
+EOT
+
+# Runs hook-env in a new shell in project/ and prints PROBE from its output.
+probe() {
+  (cd "$dir" && env "$@" bash -c 'eval "$(mise hook-env -s bash --env-only --session-dir "$0")"; echo "$PROBE"' "$sessions")
+}
+# expect <what this checks> full|reused <value of PROBE> [VAR=value...]
+expect() {
+  local why="$1" how="$2" value="$3" actual ran=reused
+  shift 3
+  : >"$log"
+  actual="$(probe "$@")"
+  if [[ -s $log ]]; then ran=full; fi
+  if [[ "$ran $actual" != "$how $value" ]]; then
+    fail "$why: expected $how $value, got $ran $actual"
+  fi
+  ok "$why: $ran"
+}
+settle() {
+  # What changed less than a second before a run is not kept.
+  sleep 1.5
+}
+
+# The first mise on a machine fills in its data directory, which counts as a change.
+(cd project && mise env >/dev/null)
+settle
+expect "the first shell" full one
+expect "the second shell" reused one
+expect "variables that differ between shells" reused one SHLVL=7 TRACEPARENT=x
+
+# Only tools and [env] are printed, and only the owner can read what is kept.
+out="$(cd project && mise hook-env -s bash --env-only)"
+assert_contains "echo '${out//\'/}'" "PROBE"
+assert_not_contains "echo '${out//\'/}'" "probe_alias"
+assert "test -e hooks || echo none" "none"
+assert "find sessions -type f -perm /077; find sessions -maxdepth 0 -perm /077" ""
+assert_contains "cd project && mise hook-env -s bash" "probe_alias"
+assert "cat hooks" "hook"
+
+# Another environment, another directory and a changed config each need a full run.
+expect "another variable" full one OTHER=1
+expect "back again" full one
+expect "kept again" reused one
+dir=project/sub
+expect "a subdirectory" full one
+dir=project
+expect "the parent directory keeps its own" reused one
+sed -i.bak 's/echo one/echo two/' project/mise.toml
+expect "an edited config" full two
+settle
+expect "a recent edit is not kept" full two
+expect "an older one is" reused two
+
+# An edit that keeps an old modification time still counts.
+sed 's/echo two/echo old/' project/mise.toml >new.toml
+touch -t 202001010000 new.toml
+settle
+mv new.toml project/mise.toml
+expect "a file moved in with an old time" full old
+
+# So does a config that appears, and an entry past its time.
+settle
+expect "kept" reused old
+echo 'env.EXTRA = "1"' >project/mise.local.toml
+expect "a new config" full old
+settle
+rm -r sessions
+expect "a short ttl" full old MISE_ENV_CACHE_TTL=1s
+settle
+expect "an expired entry" full old MISE_ENV_CACHE_TTL=1s
+
+# A damaged entry is replaced.
+for entry in sessions/*; do echo broken >"$entry"; done
+expect "a damaged entry" full old
+expect "its replacement" reused old
+
+# A redacted value is never written.
+rm -r sessions project/mise.local.toml
+cat >project/mise.toml <<EOT
+[env]
+PROBE = { value = "{{ exec(command='echo run >>$log; echo secret') }}", redact = true }
+EOT
+settle
+expect "a redacted value" full secret
+expect "a redacted value again" full secret
+assert "test -e sessions || echo none" "none"
+
+# An untrusted config is reported each time, not only by the first command.
+echo 'env.PROBE = "untrusted {{ 1 }}"' >project/mise.toml
+settle
+for _ in 1 2; do
+  assert_contains "cd project && MISE_TRUSTED_CONFIG_PATHS= MISE_YES=0 mise hook-env -s bash --env-only --session-dir '$sessions' 2>&1 >/dev/null" "not trusted"
+done
+
+# A directory mise cannot write to costs only the reuse.
+touch file
+assert_contains "cd project && mise hook-env -s bash --env-only --session-dir '$PWD/file/x'" "PROBE"
+assert_fail "mise hook-env -s bash --session-dir '$sessions'" "--session-dir requires --env-only"

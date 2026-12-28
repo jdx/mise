@@ -5525,6 +5525,21 @@ The shell hook that `mise activate` installs runs this command.
     flag --shell-pid hide=#true {
         arg <SHELL_PID>
     }
+    flag --env-only help="Print only what sets up tools and `[env]`" env=__MISE_HOOK_ENV_ONLY {
+        long_help #"""
+Print only what sets up tools and `[env]`
+
+Leaves out `[shell_alias]`, completions, `[hooks]` and `[[watch_files]]`, which are for a shell someone types in. For programs that run each command in a new shell.
+"""#
+    }
+    flag --session-dir help="Keep the result in this directory and print it again while nothing it depends on changes" env=__MISE_HOOK_ENV_SESSION_DIR {
+        long_help #"""
+Keep the result in this directory and print it again while nothing it depends on changes
+
+For programs that run each command in a new shell, which has no earlier result to compare with. Use a directory only you can write to, since a shell evaluates what is read from it. An environment with decrypted or redacted values is never written there. Requires `--env-only`.
+"""#
+        arg <DIR>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
 }
 cmd hook-not-found hide=#true help="[internal] Handle a command the shell could not find" effect=write {

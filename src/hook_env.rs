@@ -29,6 +29,8 @@ use crate::hash::hash_to_str;
 use crate::shell::Shell;
 use crate::{dirs, duration, env, file, hooks, watch_files};
 
+pub mod replay;
+
 /// Why the shell hook ran: before a prompt, or after a directory change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, usage_rs::ValueEnum)]
 #[usage(rename_all = "lowercase")]
@@ -311,10 +313,10 @@ fn check_exit_early_fast() -> bool {
     // run must reach build_session and refresh the session. A file moved in
     // keeps its old mtime, so the slow path would not see it as modified;
     // record it so its watch_files hook still runs.
-    if session_files_changed(watch_files::add_modified_file)
-        || deps_sources_changed()
-        || flake_changed()
-        || deps_reminder_due()
+    if PREV_SESSION.files_changed(watch_files::add_modified_file)
+        || PREV_SESSION.deps_sources_changed()
+        || PREV_SESSION.flake_changed()
+        || PREV_SESSION.deps_reminder_due()
     {
         return force_full_run();
     }
@@ -324,60 +326,6 @@ fn check_exit_early_fast() -> bool {
         write_last_full_check(now);
     }
     true
-}
-
-/// The files the session was built from: the loaded configs, the files a template read and
-/// the `[[watch_files]]` matches.
-pub fn session_files() -> impl Iterator<Item = &'static PathBuf> {
-    PREV_SESSION
-        .loaded_configs
-        .iter()
-        .chain(&PREV_SESSION.tera_files)
-        .chain(&PREV_SESSION.watch_files)
-}
-
-/// Whether the files the session was built from have changed since: a loaded
-/// config, a file a template read, a `[[watch_files]]` match, the trust state,
-/// the data directory, or a place a config file could appear. `new_watch_match`
-/// gets each file that now matches a `[[watch_files]]` pattern and did not
-/// when the session was written.
-fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
-    // A stale file must not skip the new-match check below, or a file moved in
-    // at the same time would never be recorded for its hook.
-    let stale = session_files().any(|path| PREV_SESSION.file_changed(path));
-    if !PREV_SESSION.watch_patterns.is_empty() {
-        let known: HashSet<&PathBuf> = PREV_SESSION.watch_files.iter().collect();
-        let new_matches: Vec<PathBuf> = PREV_SESSION
-            .watch_patterns
-            .iter()
-            .flat_map(|p| p.new_matches(&known))
-            .collect();
-        if !new_matches.is_empty() {
-            new_matches.into_iter().for_each(&mut new_watch_match);
-            return true;
-        }
-    }
-    if stale || skipped_include_readable() || have_trust_state_dirs_been_modified() {
-        return true;
-    }
-    // Check if data dir has been modified (new tools installed, etc.)
-    // Also check if it's been deleted - this requires a full update
-    if !dirs::DATA.exists() {
-        return true;
-    }
-    if let Ok(metadata) = dirs::DATA.metadata()
-        && let Ok(modified) = metadata.modified()
-        && mtime_to_millis(modified) > PREV_SESSION.latest_update
-    {
-        return true;
-    }
-    // Check if any directory in the config search path has been modified
-    // This catches new config files created anywhere in the hierarchy.
-    // The slow path has no equivalent check, which is exactly why the
-    // FAST_PATH_FORCED_FULL_RUN handshake exists.
-    config_search_dir_mtimes()
-        .into_iter()
-        .any(|modified| mtime_to_millis(modified) > PREV_SESSION.latest_update)
 }
 
 /// Whether the session the shell exported still describes this process: the
@@ -392,8 +340,8 @@ pub fn session_is_current() -> bool {
         && PREV_SESSION.dir == *dirs::CWD
         && !have_mise_env_vars_been_modified()
         && !has_untrusted_config_warning_marker()
-        && !session_files_changed(drop)
-        && !flake_changed()
+        && !PREV_SESSION.files_changed(drop)
+        && !PREV_SESSION.flake_changed()
 }
 
 /// Check if hook-env can exit early after config is loaded.
@@ -430,10 +378,10 @@ pub fn should_exit_early(
     if have_mise_env_vars_been_modified() {
         return false;
     }
-    if skipped_include_readable()
-        || deps_sources_changed()
-        || flake_changed()
-        || deps_reminder_due()
+    if PREV_SESSION.skipped_include_readable()
+        || PREV_SESSION.deps_sources_changed()
+        || PREV_SESSION.flake_changed()
+        || PREV_SESSION.deps_reminder_due()
     {
         return false;
     }
@@ -512,67 +460,6 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
     modified
 }
 
-/// Whether an include that safe mode skipped can be read now, also through a link that was
-/// changed.
-fn skipped_include_readable() -> bool {
-    PREV_SESSION
-        .missing_includes
-        .iter()
-        .any(|path| crate::config::include_is_readable_now(path))
-}
-
-/// Whether the files behind the deps sources the session recorded changed:
-/// one was edited, added or removed. They are fingerprinted rather than
-/// compared with `latest_update`, so a source dated in the future cannot
-/// hide a later edit to a config file.
-fn deps_sources_changed() -> bool {
-    let Some(deps) = &PREV_SESSION.deps_sources else {
-        return false;
-    };
-    let changed = crate::deps::source_fingerprint(&deps.paths, &deps.patterns) != deps.fingerprint;
-    if changed {
-        trace!("deps sources changed");
-    }
-    changed
-}
-
-/// Whether the project's flake shell was prepared again, or a file it was made
-/// from changed. Compares file stamps only.
-fn flake_changed() -> bool {
-    let changed = PREV_SESSION
-        .flake
-        .as_ref()
-        .is_some_and(|flake| flake.changed());
-    if changed {
-        trace!("flake shell changed");
-    }
-    changed
-}
-
-/// Whether it is time to repeat the stale deps warning, which takes a full run
-/// to check that a provider is still stale.
-fn deps_reminder_due() -> bool {
-    PREV_SESSION
-        .deps_reminder_at
-        .is_some_and(|at| mtime_to_millis(SystemTime::now()) >= at)
-}
-
-fn have_trust_state_dirs_been_modified() -> bool {
-    for path in [&*dirs::TRUSTED_CONFIGS, &*dirs::IGNORED_CONFIGS] {
-        if PREV_SESSION.watch_files.iter().any(|p| p == path) {
-            continue;
-        }
-        if let Ok(metadata) = path.metadata()
-            && let Ok(modified) = metadata.modified()
-            && mtime_to_millis(modified) > PREV_SESSION.latest_update
-        {
-            trace!("trust state dir modified: {:?}", path);
-            return true;
-        }
-    }
-    false
-}
-
 fn has_preclap_logging_flag(args: &[String]) -> bool {
     args.iter().any(|arg| {
         matches!(arg.as_str(), "-q" | "--quiet" | "--silent" | "--log-level")
@@ -645,6 +532,137 @@ pub struct HookEnvSession {
 }
 
 impl HookEnvSession {
+    /// The files the session was built from: the loaded configs, the files a template read and
+    /// the `[[watch_files]]` matches.
+    fn files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.loaded_configs
+            .iter()
+            .chain(&self.tera_files)
+            .chain(&self.watch_files)
+    }
+
+    /// The identity of each file the session was built from, as it is now.
+    ///
+    /// [`Self::files_changed`] knows an edited file by a modification time later than the
+    /// session's. A file put in place with an earlier one (`cp -p`, a restored backup, an
+    /// unpacked archive) passes that check, and the prompt would not load it either, but a run
+    /// that has no session does. What stands in for such a run is therefore tied to the files
+    /// it was made from. The change time is included because writing a file always moves it,
+    /// whatever the modification time is set to afterwards.
+    pub fn file_signatures(&self) -> String {
+        hash_to_str(
+            &self
+                .files()
+                .map(|path| {
+                    // Not looked at once it leads to a network share, see `moved_to_share`.
+                    let stat = (!self.moved_to_share(path))
+                        .then(|| path.metadata().ok())
+                        .flatten();
+                    (path, stat.as_ref().map(file_identity))
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Whether the files the session was built from have changed since: a loaded
+    /// config, a file a template read, a `[[watch_files]]` match, the trust state,
+    /// the data directory, or a place a config file could appear. `new_watch_match`
+    /// gets each file that now matches a `[[watch_files]]` pattern and did not
+    /// when the session was written.
+    fn files_changed(&self, mut new_watch_match: impl FnMut(PathBuf)) -> bool {
+        // A stale file must not skip the new-match check below, or a file moved in
+        // at the same time would never be recorded for its hook.
+        let stale = self.files().any(|path| self.file_changed(path));
+        if !self.watch_patterns.is_empty() {
+            let known: HashSet<&PathBuf> = self.watch_files.iter().collect();
+            let new_matches: Vec<PathBuf> = self
+                .watch_patterns
+                .iter()
+                .flat_map(|p| p.new_matches(&known))
+                .collect();
+            if !new_matches.is_empty() {
+                new_matches.into_iter().for_each(&mut new_watch_match);
+                return true;
+            }
+        }
+        if stale || self.skipped_include_readable() || self.trust_state_dirs_modified() {
+            return true;
+        }
+        // Check if data dir has been modified (new tools installed, etc.)
+        // The session lists it as a watch file when it existed, so `stale` covers one that
+        // was deleted. One that never existed is not a change: nothing is installed yet.
+        if let Ok(metadata) = dirs::DATA.metadata()
+            && let Ok(modified) = metadata.modified()
+            && mtime_to_millis(modified) > self.latest_update
+        {
+            return true;
+        }
+        // Check if any directory in the config search path has been modified
+        // This catches new config files created anywhere in the hierarchy.
+        // The slow path has no equivalent check, which is exactly why the
+        // FAST_PATH_FORCED_FULL_RUN handshake exists.
+        config_search_dir_mtimes()
+            .into_iter()
+            .any(|modified| mtime_to_millis(modified) > self.latest_update)
+    }
+
+    /// Whether an include that safe mode skipped can be read now, also through a link that was
+    /// changed.
+    fn skipped_include_readable(&self) -> bool {
+        self.missing_includes
+            .iter()
+            .any(|path| crate::config::include_is_readable_now(path))
+    }
+
+    /// Whether the files behind the deps sources the session recorded changed:
+    /// one was edited, added or removed. They are fingerprinted rather than
+    /// compared with `latest_update`, so a source dated in the future cannot
+    /// hide a later edit to a config file.
+    fn deps_sources_changed(&self) -> bool {
+        let Some(deps) = &self.deps_sources else {
+            return false;
+        };
+        let changed =
+            crate::deps::source_fingerprint(&deps.paths, &deps.patterns) != deps.fingerprint;
+        if changed {
+            trace!("deps sources changed");
+        }
+        changed
+    }
+
+    /// Whether the project's flake shell was prepared again, or a file it was made
+    /// from changed. Compares file stamps only.
+    fn flake_changed(&self) -> bool {
+        let changed = self.flake.as_ref().is_some_and(|flake| flake.changed());
+        if changed {
+            trace!("flake shell changed");
+        }
+        changed
+    }
+
+    /// Whether it is time to repeat the stale deps warning, which takes a full run
+    /// to check that a provider is still stale.
+    fn deps_reminder_due(&self) -> bool {
+        self.deps_reminder_at
+            .is_some_and(|at| mtime_to_millis(SystemTime::now()) >= at)
+    }
+
+    fn trust_state_dirs_modified(&self) -> bool {
+        for path in [&*dirs::TRUSTED_CONFIGS, &*dirs::IGNORED_CONFIGS] {
+            if self.watch_files.iter().any(|p| p == path) {
+                continue;
+            }
+            if let Ok(metadata) = path.metadata()
+                && let Ok(modified) = metadata.modified()
+                && mtime_to_millis(modified) > self.latest_update
+            {
+                trace!("trust state dir modified: {:?}", path);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether `path`, one of the files the session was built from, was edited or removed since.
     fn file_changed(&self, path: &Path) -> bool {
         self.moved_to_share(path)
@@ -663,6 +681,23 @@ impl HookEnvSession {
     pub(crate) fn moved_to_share(&self, path: &Path) -> bool {
         config_is_on_share(path) && !self.on_share.iter().any(|known| known == path)
     }
+}
+
+/// Tells a file from the one that was at its path before.
+#[cfg(unix)]
+fn file_identity(stat: &std::fs::Metadata) -> impl std::hash::Hash + use<> {
+    use std::os::unix::fs::MetadataExt;
+    (
+        stat.ino(),
+        stat.size(),
+        (stat.mtime(), stat.mtime_nsec()),
+        (stat.ctime(), stat.ctime_nsec()),
+    )
+}
+
+#[cfg(not(unix))]
+fn file_identity(stat: &std::fs::Metadata) -> impl std::hash::Hash + use<> {
+    (stat.len(), stat.modified().ok(), stat.created().ok())
 }
 
 /// Deps sources as configured, which stay few however many files they cover,
