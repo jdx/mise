@@ -31,6 +31,8 @@ impl EnvResults {
             && !super::is_templated(&input);
         for p in ctx.expand_path(&path) {
             if !p.exists() {
+                // Nothing to run until it is there.
+                ctx.results.watch_files.push(p);
                 continue;
             }
             if !operator_owned

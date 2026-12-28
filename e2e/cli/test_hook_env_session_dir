@@ -52,7 +52,7 @@ out="$(cd project && mise hook-env -s bash --env-only)"
 assert_contains "echo '${out//\'/}'" "PROBE"
 assert_not_contains "echo '${out//\'/}'" "probe_alias"
 assert "test -e hooks || echo none" "none"
-assert "ls -ld sessions sessions/* | cut -c5-10 | sort -u" "------"
+assert "set -o pipefail; ls -ld sessions sessions/* | cut -c5-10 | sort -u" "------"
 assert_contains "cd project && mise hook-env -s bash" "probe_alias"
 assert "cat hooks" "hook"
 
@@ -81,8 +81,10 @@ expect "a file moved in with an old time" full old
 settle
 expect "before a new config" full old
 expect "kept" reused old
-echo 'env.EXTRA = "1"' >project/mise.local.toml
-expect "a new config" full old
+echo 'env.EXTRA = "1"' >new.toml
+touch -t 202001010000 new.toml
+mv new.toml project/mise.local.toml
+expect "a new config with an old time" full old
 settle
 rm -r sessions
 expect "a short ttl" full old MISE_ENV_CACHE_TTL=1s
@@ -117,6 +119,26 @@ expect "a config that names TRACEPARENT" full x LOG="$log" TRACEPARENT=x
 expect "the same TRACEPARENT" reused x LOG="$log" TRACEPARENT=x
 expect "another TRACEPARENT" full y LOG="$log" TRACEPARENT=y
 
+# So does a file a config names before it exists.
+cat >project/mise.local.toml <<'EOT'
+env._.source = "later.sh"
+EOT
+settle
+expect "a missing script" full old
+expect "still missing" reused old
+# An activated shell has nothing to do at its next prompt either.
+assert "cd project && bash -c 'eval \"\$(mise hook-env -s bash)\"; mise hook-env -s bash | wc -c | tr -d \" \"'" "0"
+echo 'export LATER=1' >project/later.sh
+expect "the script added" full old
+cat >project/mise.local.toml <<'EOT'
+env._.file = "later.env"
+EOT
+settle
+expect "a missing env file that needs approval" full old MISE_PARANOID=env_files
+expect "it still missing" reused old MISE_PARANOID=env_files
+echo 'LATER=1' >project/later.env
+expect "that file added" full old MISE_PARANOID=env_files
+
 # What the shell held before mise is restored from the shell, not from the kept file.
 cat >project/mise.local.toml <<'EOT'
 env.CALLER = "project"
@@ -138,6 +160,23 @@ caller-value"
 both='eval "$(mise hook-env -s bash --env-only)"; eval "$(mise hook-env -s bash)"; alias probe_alias; mise hook-env -s bash | wc -c | tr -d " "'
 assert "cd project && bash -c '$both'" "alias probe_alias='echo alias'
 0"
+
+# The same goes for a shell that had them set up for another project.
+mkdir other
+echo 'shell_alias.other_alias = "echo other"' >other/mise.toml
+both='eval "$(mise hook-env -s bash)"; cd ../other; eval "$(mise hook-env -s bash --env-only)"; eval "$(mise hook-env -s bash)"; alias; mise hook-env -s bash | wc -c | tr -d " "'
+assert "cd project && bash -c '$both'" "alias other_alias='echo other'
+0"
+
+# What direnv holds is not written either.
+encode='import base64,json,os,zlib
+old = {"PATH": os.environ["PATH"], "TOKEN": "direnv-secret"}
+print(base64.urlsafe_b64encode(zlib.compress(json.dumps({"p": old, "n": old}).encode())).decode())'
+direnv_diff="$(python3 -c "$encode")"
+settle
+expect "a shell direnv set up" full old DIRENV_DIFF="$direnv_diff"
+expect "it again" reused old DIRENV_DIFF="$direnv_diff"
+assert_not_contains "python3 -c '$decode' '$sessions'" "direnv-secret"
 
 # Without --shell mise takes it from the environment, and still keeps the result.
 rm -r sessions

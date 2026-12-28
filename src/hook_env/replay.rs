@@ -13,6 +13,7 @@
 
 use super::{HookEnvSession, build_env_commands, clear_old_env_patches, session_paths};
 use crate::config::{Settings, SettingsExt};
+use crate::direnv::DirenvDiff;
 use crate::env::PATH_KEY;
 use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvDiffPatches, EnvMap};
 use crate::hash::hash_to_str;
@@ -31,6 +32,7 @@ const ENV_ONLY_ENV: &str = "__MISE_HOOK_ENV_ONLY";
 const SESSION_DIR_ENV: &str = "__MISE_HOOK_ENV_SESSION_DIR";
 
 const DIFF_ENV: &str = "__MISE_DIFF";
+const DIRENV_DIFF_ENV: &str = "DIRENV_DIFF";
 
 /// Set anew by the shell for each command it runs.
 const LAST_COMMAND_ENV: &str = "_";
@@ -43,6 +45,8 @@ struct Inherited {
     env: String,
     /// The same for [`VOLATILE_ENV`].
     volatile: String,
+    /// [`super::discovered_configs`]
+    configs: String,
     at: SystemTime,
 }
 
@@ -58,6 +62,8 @@ struct Entry {
     env: String,
     /// [`Inherited::volatile`], when one of the session's files names such a variable.
     volatile: Option<String>,
+    /// [`Inherited::configs`]
+    configs: String,
     /// When to stop using it, in milliseconds since the epoch.
     expires: u128,
     /// [`HookEnvSession::file_signatures`] of `session`.
@@ -81,6 +87,12 @@ enum Patch {
         #[serde(with = "session_paths")]
         path: Vec<PathBuf>,
     },
+    /// Set `DIRENV_DIFF` to the pristine one with these values of `PATH`. The rest of it is
+    /// what direnv set and what the shell had before that.
+    Direnv {
+        old_path: Option<String>,
+        new_path: Option<String>,
+    },
 }
 
 impl Patch {
@@ -100,6 +112,17 @@ impl Patch {
                         new: diff.new.into_iter().collect(),
                         path: diff.path,
                     }
+                } else if key == DIRENV_DIFF_ENV {
+                    let mut diff = DirenvDiff::parse(value).ok()?;
+                    let mut caller = DirenvDiff::parse(pristine.get(key)?).ok()?;
+                    let path = PATH_KEY.as_str();
+                    let (old_path, new_path) = (diff.old.remove(path), diff.new.remove(path));
+                    caller.old.remove(path);
+                    caller.new.remove(path);
+                    if (diff.old, diff.new) != (caller.old, caller.new) {
+                        return None;
+                    }
+                    Self::Direnv { old_path, new_path }
                 } else if key != PATH_KEY.as_str() && pristine.get(key) == Some(value) {
                     Self::Caller(key.clone())
                 } else {
@@ -131,6 +154,13 @@ impl Patch {
                 };
                 EnvDiffOperation::Add(DIFF_ENV.into(), super::serialize(&diff).ok()?)
             }
+            Self::Direnv { old_path, new_path } => {
+                let mut diff = DirenvDiff::parse(pristine.get(DIRENV_DIFF_ENV)?).ok()?;
+                let path = PATH_KEY.to_string();
+                diff.old.extend(old_path.map(|value| (path.clone(), value)));
+                diff.new.extend(new_path.map(|value| (path, value)));
+                EnvDiffOperation::Add(DIRENV_DIFF_ENV.into(), diff.dump().ok()?)
+            }
         })
     }
 }
@@ -142,6 +172,7 @@ impl Entry {
             && self.mise == env!("CARGO_PKG_VERSION")
             && self.shell == shell
             && self.env == inherited.env
+            && self.configs == inherited.configs
             && self
                 .volatile
                 .as_ref()
@@ -262,6 +293,7 @@ pub fn try_replay(args: &[String]) -> bool {
             cwd,
             env,
             volatile,
+            configs: super::discovered_configs(),
             at: SystemTime::now(),
         }
     });
@@ -299,8 +331,8 @@ fn print(output: &str) -> std::io::Result<()> {
     miseprint!("{output}")
 }
 
-/// Keeps `patches`, what this run set, in `dir` for the next shell that starts like this one. Failing to is not an
-/// error: a sandboxed agent may not be allowed to write there.
+/// Keeps `patches`, what this run set, in `dir` for the next shell that starts like this one.
+/// Failing to is not an error: a sandboxed agent may not be allowed to write there.
 pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &EnvDiffPatches) {
     let Some(inherited) = INHERITED.get() else {
         return;
@@ -314,7 +346,9 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
         .map(|op| Patch::new(op, &env::PRISTINE_ENV))
         .collect::<Option<Vec<_>>>()
     else {
-        debug!("hook-env: not keeping the environment: it undoes values the shell did not have");
+        debug!(
+            "hook-env: not keeping the environment: it has earlier values the shell does not hold"
+        );
         return;
     };
     let shell = shell.to_string();
@@ -325,6 +359,7 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
         shell,
         env: inherited.env.clone(),
         volatile: names_volatile_env(&session).then(|| inherited.volatile.clone()),
+        configs: inherited.configs.clone(),
         expires: super::mtime_to_millis(inherited.at)
             .saturating_add(Settings::get().env_cache_ttl().as_millis()),
         files: session.file_signatures(),
@@ -337,22 +372,26 @@ pub fn save(dir: &Path, shell: &dyn Shell, session: HookEnvSession, patches: &En
     }
 }
 
-/// Whether a file the session was built from mentions one of [`VOLATILE_ENV`]. A template that
-/// dumps the whole environment, or a program that reads one unasked, is not noticed.
+/// Whether a file the session was built from mentions one of [`VOLATILE_ENV`], or cannot be
+/// searched for one. A template that dumps the whole environment, or a program that reads a
+/// variable unasked, is not noticed.
 fn names_volatile_env(session: &HookEnvSession) -> bool {
-    const MAX_READ: u64 = 1024 * 1024;
     session
         .files()
-        .filter(|path| !session.moved_to_share(path))
-        .filter(|path| {
-            path.metadata()
-                .is_ok_and(|stat| stat.is_file() && stat.len() <= MAX_READ)
-        })
-        .filter_map(|path| std::fs::read(path).ok())
-        .any(|content| {
-            let content = String::from_utf8_lossy(&content);
-            VOLATILE_ENV.iter().any(|key| content.contains(key))
-        })
+        .filter(|path| !session.moved_to_share(path) && path.is_file())
+        .any(|path| may_name_volatile_env(path))
+}
+
+fn may_name_volatile_env(path: &Path) -> bool {
+    const MAX_READ: u64 = 1024 * 1024;
+    if path.metadata().is_ok_and(|stat| stat.len() > MAX_READ) {
+        return true;
+    }
+    let Ok(content) = std::fs::read(path) else {
+        return true;
+    };
+    let content = String::from_utf8_lossy(&content);
+    VOLATILE_ENV.iter().any(|key| content.contains(key))
 }
 
 /// Why a later run would not print what this one did, although the session looks the same.
@@ -458,6 +497,56 @@ mod tests {
         vars.iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_direnv_diff_keeps_only_its_paths() {
+        let diff = |old: &[(&str, &str)], new: &[(&str, &str)]| DirenvDiff {
+            old: map(old).into_iter().collect(),
+            new: map(new).into_iter().collect(),
+        };
+        let path = PATH_KEY.as_str();
+        let direnv = diff(
+            &[(path, "/bin"), ("TOKEN", "old-secret")],
+            &[(path, "/direnv:/bin"), ("TOKEN", "new-secret")],
+        );
+        let updated = diff(
+            &[(path, "/tool:/bin"), ("TOKEN", "old-secret")],
+            &[(path, "/tool:/direnv:/bin"), ("TOKEN", "new-secret")],
+        );
+        let pristine = map(&[(DIRENV_DIFF_ENV, &direnv.dump().unwrap())]);
+        let op = EnvDiffOperation::Change(DIRENV_DIFF_ENV.into(), updated.dump().unwrap());
+        let patch = Patch::new(&op, &pristine).unwrap();
+        assert_eq!(
+            patch,
+            Patch::Direnv {
+                old_path: Some("/tool:/bin".into()),
+                new_path: Some("/tool:/direnv:/bin".into()),
+            }
+        );
+        let Some(EnvDiffOperation::Add(_, value)) = patch.into_op(&pristine) else {
+            panic!("DIRENV_DIFF is not set");
+        };
+        let restored = DirenvDiff::parse(&value).unwrap();
+        assert_eq!(restored.old, updated.old);
+        assert_eq!(restored.new, updated.new);
+        // Nothing to take the other values from.
+        assert!(Patch::new(&op, &EnvMap::new()).is_none());
+    }
+
+    #[test]
+    fn a_file_too_large_to_search_may_name_a_volatile_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mise.toml");
+        for (content, expected) in [
+            ("[env]\nA = '1'".to_string(), false),
+            ("[env]\nA = '{{ env.TRACEPARENT }}'".to_string(), true),
+            ("#".repeat(1024 * 1024 + 1), true),
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(may_name_volatile_env(&path), expected);
+        }
+        assert!(may_name_volatile_env(&dir.path().join("missing")));
     }
 
     #[test]

@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 
 use crate::config::{
-    Config, DEFAULT_CONFIG_FILENAMES, Settings, config_file, config_is_on_share, moved_to_share,
-    skip_config_on_share,
+    Config, DEFAULT_CONFIG_FILENAMES, Settings, SettingsExt, config_file, config_is_on_share,
+    moved_to_share, skip_config_on_share,
 };
 use crate::env::PATH_KEY;
 use crate::env_diff::{
@@ -286,7 +286,7 @@ fn check_exit_early_fast() -> bool {
     };
 
     // Can't exit early if directory changed
-    if dir_change().is_some() {
+    if dir_change().is_some() || shell_setup_pending() {
         return false;
     }
     // Can't exit early if MISE_ env vars changed (cheap in-memory hash comparison)
@@ -361,7 +361,7 @@ pub fn should_exit_early(
         return false;
     }
     // Schedule hooks on directory change (can't do this in fast-path)
-    if schedule_dir_change_hooks() {
+    if schedule_dir_change_hooks() || shell_setup_pending() {
         return false;
     }
     // Check full watch_files list from config (may include more than config files)
@@ -409,11 +409,17 @@ pub fn schedule_dir_change_hooks() -> bool {
     true
 }
 
+/// Whether this run has to set up what `hook-env --env-only` left out.
+fn shell_setup_pending() -> bool {
+    PREV_SESSION.env_only && !replay::env_only_requested()
+}
+
 pub(crate) fn dir_change() -> Option<(Option<PathBuf>, PathBuf)> {
-    // `hook-env --env-only` set no aliases and ran no hooks, so for a run that does both the
-    // shell enters the directory now.
-    let entered = !PREV_SESSION.env_only || replay::env_only_requested();
-    let previous = PREV_SESSION.dir.as_ref().filter(|_| entered);
+    let previous = if shell_setup_pending() {
+        &PREV_SESSION.entered
+    } else {
+        &PREV_SESSION.dir
+    };
     match (previous, &*dirs::CWD) {
         (Some(old), Some(new)) if old != new => {
             trace!("dir change: {:?} -> {:?}", old, new);
@@ -528,9 +534,13 @@ pub struct HookEnvSession {
     dir: Option<PathBuf>,
     env_var_hash: String,
     latest_update: u128,
-    /// Whether the shell only got what `hook-env --env-only` prints.
+    /// Whether the last run was `hook-env --env-only`, which leaves the shell's aliases and
+    /// hooks for the next normal run.
     #[serde(default)]
-    pub env_only: bool,
+    env_only: bool,
+    /// With `env_only`, the directory of the last normal run, if the shell had one.
+    #[serde(default, with = "session_paths::option")]
+    entered: Option<PathBuf>,
     /// Whether the full run that wrote this session found `hook_env.chpwd_only`
     /// off and `hook_env.cache_ttl` unset, which lets the fast path skip
     /// loading settings. False in sessions from older mise versions.
@@ -569,6 +579,16 @@ impl HookEnvSession {
                 })
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Records that this run set no aliases and ran no hooks, so the next normal run has to.
+    pub fn leave_setup_pending(&mut self) {
+        self.env_only = true;
+        self.entered = if PREV_SESSION.env_only {
+            PREV_SESSION.entered.clone()
+        } else {
+            PREV_SESSION.dir.clone()
+        };
     }
 
     /// When the newest of the session's files last changed, in milliseconds since the epoch.
@@ -628,9 +648,9 @@ impl HookEnvSession {
         // This catches new config files created anywhere in the hierarchy.
         // The slow path has no equivalent check, which is exactly why the
         // FAST_PATH_FORCED_FULL_RUN handshake exists.
-        config_search_dir_mtimes()
+        config_search_mtimes()
             .into_iter()
-            .any(|modified| mtime_to_millis(modified) > self.latest_update)
+            .any(|(_, modified)| mtime_to_millis(modified) > self.latest_update)
     }
 
     /// Whether an include that safe mode skipped can be read now, also through a link that was
@@ -867,7 +887,18 @@ pub(crate) fn deserialize<T: serde::de::DeserializeOwned>(raw: String) -> Result
     Ok(rmp_serde::from_slice(&writer[..])?)
 }
 
-/// Collect mtimes for the places a config file could appear or change.
+/// Fingerprints which config files there are to find, so that one is noticed when it appears
+/// whatever its modification time is.
+fn discovered_configs() -> String {
+    let global: Vec<_> = [&*dirs::CONFIG, &*dirs::SYSTEM_CONFIG]
+        .into_iter()
+        .flat_map(|dir| [dir.to_path_buf(), dir.join("conf.d")])
+        .map(|dir| dir.metadata().and_then(|stat| stat.modified()).ok())
+        .collect();
+    hash_to_str(&(config_search_mtimes(), global, Settings::get().env_files()))
+}
+
+/// Collect paths and mtimes for the places a config file could appear or change.
 /// Used by both `should_exit_early_fast` and `build_session` to avoid divergence.
 ///
 /// For an ancestor directory itself this is the mtime of each candidate config
@@ -876,7 +907,7 @@ pub(crate) fn deserialize<T: serde::de::DeserializeOwned>(raw: String) -> Result
 /// editor swap files), and each one would otherwise force a full run at every
 /// prompt. Config subdirectories such as `.config/mise` are still compared by
 /// directory mtime, since a file added to one changes that directory's mtime.
-fn config_search_dir_mtimes() -> Vec<SystemTime> {
+fn config_search_mtimes() -> Vec<(PathBuf, SystemTime)> {
     let mut mtimes = Vec::new();
     if let Some(cwd) = &*dirs::CWD
         && let Ok(ancestor_dirs) = file::all_dirs(cwd, &env::MISE_CEILING_PATHS)
@@ -900,7 +931,7 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
                     continue;
                 }
                 if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
-                    mtimes.push(modified);
+                    mtimes.push((path, modified));
                 }
             }
             for name in &config_paths {
@@ -922,7 +953,7 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
                         continue;
                     }
                     if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
-                        mtimes.push(modified);
+                        mtimes.push((path, modified));
                     }
                 }
             }
@@ -942,7 +973,7 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
                         continue;
                     }
                     if let Ok(Ok(modified)) = check_dir.metadata().map(|m| m.modified()) {
-                        mtimes.push(modified);
+                        mtimes.push((check_dir, modified));
                     }
                 }
             }
@@ -970,7 +1001,10 @@ pub async fn build_session(
             })
         })
         .collect();
-    let resolved_watch_files = get_watch_files(watch_files)?;
+    let mut resolved_watch_files = get_watch_files(watch_files)?;
+    // A file named before it exists would count as deleted at each check. Its pattern above
+    // notices when it is there.
+    resolved_watch_files.retain(|path| moved_to_share(path) || path.exists());
     // A checkout can turn a file mise loaded into a link while mise runs, see `moved_to_share`.
     for cf in resolved_watch_files
         .iter()
@@ -994,7 +1028,7 @@ pub async fn build_session(
     if let Ok(Ok(modified)) = dirs::DATA.metadata().map(|m| m.modified()) {
         max_modtime = std::cmp::max(modified, max_modtime);
     }
-    for modified in config_search_dir_mtimes() {
+    for (_, modified) in config_search_mtimes() {
         max_modtime = std::cmp::max(modified, max_modtime);
     }
 
@@ -1070,6 +1104,7 @@ pub async fn build_session(
         config_paths,
         latest_update: mtime_to_millis(max_modtime),
         env_only: false,
+        entered: None,
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
     })
 }

@@ -286,9 +286,9 @@ impl HookEnv {
             Some(watch) => watch.show(&flake.notices, PREV_SESSION.flake.as_ref()),
             None => flake.notices.iter().map(String::as_str).collect(),
         };
-        // What a shell got from a full run stays set, so only a shell that never had one counts.
-        session.env_only =
-            self.env_only && (PREV_SESSION.env_only || PREV_SESSION.loaded_configs.is_empty());
+        if self.env_only {
+            session.leave_setup_pending();
+        }
         session.flake = flake.watch;
         session.flake_moved = in_original_path(flake_paths);
         patches.push(EnvDiffOperation::Add(

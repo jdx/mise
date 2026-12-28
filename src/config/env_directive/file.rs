@@ -252,6 +252,9 @@ impl EnvResults {
                 // there has nothing to trust.
                 if p.exists() {
                     ctx.results.has_uncacheable = true;
+                } else {
+                    // Once it is there, it has to be checked.
+                    ctx.results.watch_files.push(p);
                 }
                 continue;
             }
