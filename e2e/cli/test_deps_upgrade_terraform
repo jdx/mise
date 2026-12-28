@@ -30,8 +30,9 @@ MODULES = {"acme/vpc/aws": {"5.0.0": 900, "5.1.0": 100, "6.2.0": 50}}
 def package(path, version, platform):
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
-        archive.writestr("terraform-provider", f"{path} {version} {platform}")
-        archive.writestr("LICENSE", "text")
+        # ZipInfo has a fixed date, so the checksum is the same each time.
+        archive.writestr(zipfile.ZipInfo("terraform-provider"), f"{path} {version} {platform}")
+        archive.writestr(zipfile.ZipInfo("LICENSE"), "text")
     return data.getvalue()
 
 
