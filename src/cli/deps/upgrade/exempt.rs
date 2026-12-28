@@ -423,7 +423,17 @@ impl Gems<'_> {
         let before = all_packages(self.copy, before)?;
         let public = public_packages(self.copy, after)?;
         let after = all_packages(self.copy, after)?;
-        let mut has_new_fix = false;
+        let locked = |packages: &BTreeSet<(String, String)>| -> BTreeSet<String> {
+            let versions = packages.iter().filter(|(gem, _)| gem == name);
+            versions
+                .map(|(_, v)| split_platform(v).0.to_string())
+                .collect()
+        };
+        let (old, new) = (locked(&before), locked(&after));
+        let is_vulnerable = |release: &str| had.iter().any(|v| split_platform(v).0 == release);
+        let mut gone = before.difference(&after).filter(|(gem, _)| gem == name);
+        let is_safe_gone = gone.any(|(_, version)| !had.contains(version));
+        let mut renamed = false;
         for (gem, version) in after.difference(&before) {
             // Nothing says how old one from elsewhere is, or whether it has the fix,
             // and rubygems.org is not told its name.
@@ -434,21 +444,21 @@ impl Gems<'_> {
                 return Ok(None);
             }
             if self.lock.is_fix(gem, version) {
-                has_new_fix |= gem == name;
                 continue;
             }
-            // Bundler can lock the same release for other platforms than before. One
-            // that had another release has moved, though.
             let (release, platform) = split_platform(version);
-            let had = before.iter().filter(|(n, _)| n == gem);
-            let had: Vec<_> = had.map(|(_, v)| split_platform(v)).collect();
-            if had.iter().any(|(r, _)| *r == release) && had.iter().all(|(_, p)| *p != platform) {
-                continue;
-            }
-            // Only what was locked has been looked up, so this can have an advisory.
             if gem == name {
-                debug!("bundler moved {name} to {version}, which is not a fix");
-                return Ok(None);
+                let mut versions = before.iter().filter(|(gem, _)| gem == name);
+                let has_moved = versions.any(|(_, v)| split_platform(v).1 == platform);
+                // Bundler can lock a release for other platforms than before. Whether
+                // one moved to it from a safe release does not show. Another release
+                // can have an advisory, as only what was locked has been looked up.
+                let is_worse = is_vulnerable(release) && (has_moved || is_safe_gone);
+                if !old.contains(release) || is_worse {
+                    debug!("bundler moved {name} to {version}, which is not a fix");
+                    return Ok(None);
+                }
+                renamed = true;
             }
             match self.published(gem, release).await {
                 Ok(published) if published <= self.cutoff => {}
@@ -462,10 +472,14 @@ impl Gems<'_> {
         let left = self.vulnerable(&public, name);
         // Another platform can have the fix already.
         let mut versions = public.iter().filter(|(gem, ..)| gem == name);
-        let is_better = versions.any(|(_, version, _)| self.lock.is_fix(name, version))
-            && had.iter().any(|version| !left.contains(version))
-            && (has_new_fix || left.len() < had.len());
-        Ok(is_better.then_some(left))
+        let has_fix = versions.any(|(_, version, _)| self.lock.is_fix(name, version));
+        // Under other platforms, the number of versions says nothing.
+        let is_better = if renamed {
+            new != old
+        } else {
+            left.len() < had.len()
+        };
+        Ok((has_fix && is_better).then_some(left))
     }
 
     async fn published(&mut self, name: &str, version: &str) -> Result<Timestamp> {
@@ -875,12 +889,21 @@ mod tests {
             )
         };
         let before = ["1.0.0", "2.0.0"];
-        let checked = public_packages(&lock.lockfile, &contents(before)).unwrap();
         // What Bundler leaves with --patch, and with the other levels.
         let take = async |lock: &ProjectLock, before, patch, other| {
+            let checked = [["1.0.0", "2.0.0"], ["3.0.0", "4.0.0"]].map(contents);
+            let checked = checked.map(|text| public_packages(&lock.lockfile, &text).unwrap());
+            let checked = checked.concat();
             let published = "2026-01-12T00:00:00Z".parse().unwrap();
             let old = "2025-01-01T00:00:00Z".parse().unwrap();
-            let dates = [("0.9.0", old), ("1.0.1", published)];
+            let dates = [
+                ("0.9.0", old),
+                ("1.0.0", old),
+                ("1.0.1", published),
+                ("2.0.0", old),
+                ("3.0.0", old),
+                ("4.0.0", published),
+            ];
             let dates = dates.map(|(version, date)| (version.to_string(), date));
             let dates = BTreeMap::from(dates);
             let mut gems = Gems {
@@ -929,6 +952,21 @@ mod tests {
         // That alone fixes nothing.
         let renamed = ["1.0.0-x86_64-linux", "2.0.0"];
         assert_eq!(take(&lock, before, renamed, renamed).await.0, Taken::No);
+        // Nor when a fix that was locked already is renamed too.
+        let renamed = ["1.0.1-x86_64-linux", "2.0.0-x86"];
+        assert_eq!(take(&lock, one, renamed, renamed).await.0, Taken::No);
+        // Not when a platform can have moved there from a release that is safe.
+        // Another platform still has that one here.
+        let (safe, moved) = (
+            ["1.0.0", "3.0.0-arm)\n    a (3.0.0"],
+            ["1.0.0-x86", "3.0.0-arm)\n    a (1.0.1"],
+        );
+        assert_eq!(take(&lock, safe, moved, moved).await.0, Taken::No);
+        // A safe release can be renamed, unless its build is too young.
+        let (safe, renamed) = (["1.0.0", "3.0.0"], ["3.0.0-x86", "1.0.1"]);
+        assert_eq!(take(&lock, safe, renamed, renamed).await.0, Taken::Yes);
+        let (young, renamed) = (["1.0.0", "4.0.0"], ["4.0.0-x86", "1.0.1"]);
+        assert_eq!(take(&lock, young, renamed, renamed).await.0, Taken::No);
         // Not when a platform moves to the release of another one.
         let swapped = ["2.0.0", "2.0.1"];
         assert_eq!(take(&lock, before, swapped, swapped).await.0, Taken::No);
