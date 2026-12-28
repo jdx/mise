@@ -228,15 +228,25 @@ impl Settings {
 }
 
 /// Where Maven's folder on this machine can be. An error when the settings may
-/// name one that mise cannot make out.
+/// name one that mise cannot make out. Those of the installation only count when
+/// those of the user name none.
 pub(super) fn local(tools: &Tools) -> Result<Vec<PathBuf>> {
     let home = &*crate::dirs::HOME;
     let mut found = vec![home.join(".m2/repository")];
-    for path in [own()?, installed(tools)?].into_iter().flatten() {
+    for is_own in [true, false] {
+        let path = match is_own {
+            true => own()?,
+            false => installed(tools)?,
+        };
+        let Some(path) = path else { continue };
         let what = || format!("reading {}", path.display());
         let (text, _) = xml::decoded(std::fs::read(&path).wrap_err_with(what)?);
         let named = local_in(&text, home, &|name| tools.var(name));
-        found.extend(named.wrap_err_with(what)?);
+        let named = named.wrap_err_with(what)?;
+        if !named.is_empty() {
+            found.extend(named);
+            break;
+        }
     }
     Ok(found)
 }

@@ -460,11 +460,20 @@ struct Repos {
 /// The value of the property `name`, which Gradle looks for in the environment,
 /// then in the user's gradle.properties, then in the project's.
 fn property(name: &str, tools: &Tools, own: &[Variable], shared: &[Variable]) -> Option<String> {
-    let find = |variables: &[Variable]| one(name, variables);
     tools
         .var(&format!("ORG_GRADLE_PROJECT_{name}"))
-        .or_else(|| find(own))
-        .or_else(|| find(shared))
+        .or_else(|| in_files(name, own, shared))
+}
+
+/// The same without the environment. One that is empty counts too.
+fn in_files(name: &str, own: &[Variable], shared: &[Variable]) -> Option<String> {
+    // In one file, the last one counts.
+    if let Some(own) = own.iter().rfind(|variable| variable.name == name) {
+        return Some(own.value.clone());
+    }
+    let mut shared = shared.iter().filter(|variable| variable.name == name);
+    let first = shared.next()?;
+    shared.next().is_none().then(|| first.value.clone())
 }
 
 /// The value of the variable `name`, when `variables` have one that is written out.
@@ -485,6 +494,20 @@ fn in_text(name: &str, set: &[Variable], property: Option<String>) -> Option<Str
     let mut others = set.map(|variable| &variable.value).chain(&property);
     let is_one = others.all(|other| *other == first.value) && !first.value.is_empty();
     is_one.then(|| first.value.clone())
+}
+
+/// The same for a script of the project. Scripts of the user, which set `users`, can
+/// change what it has for `name`, but their variables are not its own.
+fn in_project(
+    name: &str,
+    set: &[Variable],
+    users: &[Variable],
+    property: Option<String>,
+) -> Option<String> {
+    if property.is_none() && !set.iter().any(|variable| variable.name == name) {
+        return None;
+    }
+    in_text(name, &[set, users].concat(), property)
 }
 
 /// `text` with the variables in it, such as `$host` and `${host}`, written out.
@@ -519,8 +542,12 @@ impl Repos {
         };
         let (own, _) = xml::decoded(own);
         let own = script::properties(&own);
-        let mut set = project.variables.clone();
-        let mut declared = project.repositories.clone();
+        // Each with the variables of the script of the user that it is in.
+        let mut users: Vec<Variable> = vec![];
+        let shared = project.repositories.iter().cloned();
+        let mut declared: Vec<(Declared, Option<Vec<Variable>>)> =
+            shared.map(|declared| (declared, None)).collect();
+        let any = |kind: String| unseen(kind, true).into_iter().map(|any| (any, None));
         // Scripts of the user can add repositories to every project.
         let dir = home.join("init.d");
         let scripts = std::fs::read_dir(&dir).and_then(|dir| {
@@ -530,7 +557,7 @@ impl Repos {
         let scripts = scripts.unwrap_or_else(|err| {
             // It can have any.
             if err.kind() != ErrorKind::NotFound {
-                declared.extend(unseen(format!("that {} may add", dir.display()), true));
+                declared.extend(any(format!("that {} may add", dir.display())));
             }
             vec![]
         });
@@ -547,23 +574,30 @@ impl Repos {
                     ..Default::default()
                 },
             };
-            declared.extend(script.repositories);
-            set.extend(script.variables);
+            let set = &script.variables;
+            let found = script.repositories.into_iter();
+            declared.extend(found.map(|declared| (declared, Some(set.clone()))));
+            users.extend(script.variables);
             if !script.applied.is_empty() {
-                let kind = format!("that {} may add", path.display());
-                declared.extend(unseen(kind, true));
+                declared.extend(any(format!("that {} may add", path.display())));
             }
         }
-        let value = |name: &str| property(name, tools, &own, &project.properties);
-        let written = |name: &str| in_text(name, &set, value(name));
-        let value = |name: &str| value(name).or_else(|| one(name, &set));
+        let property = |name: &str| property(name, tools, &own, &project.properties);
         let mut repos = Self {
             libraries: vec![],
             plugins: vec![],
             local: vec![],
             unclear: None,
         };
-        for declared in declared {
+        for (declared, set) in declared {
+            let written = |name: &str| match &set {
+                Some(set) => in_text(name, set, property(name)),
+                None => in_project(name, &project.variables, &users, property(name)),
+            };
+            let value = |name: &str| {
+                let set = set.as_ref().unwrap_or(&project.variables);
+                property(name).or_else(|| one(name, set))
+            };
             let url = |default: &str| match &declared.url {
                 Some(url) => expanded(url, &written).unwrap_or_else(|| url.clone()),
                 None => default.to_string(),
@@ -573,7 +607,8 @@ impl Repos {
                 "google" => Repo::new("google", &url(GOOGLE)),
                 "gradlePluginPortal" => Repo::new("gradlePluginPortal", &url(PLUGINS)),
                 "mavenLocal" if declared.url.is_none() => {
-                    let named = value("systemProp.maven.repo.local").map(PathBuf::from);
+                    let named = property("systemProp.maven.repo.local");
+                    let named = named.filter(|path| !path.is_empty()).map(PathBuf::from);
                     // The property counts over the settings.
                     match (super::maven::local(tools), &named) {
                         (Ok(local), _) => repos.local = local,
@@ -1110,6 +1145,34 @@ dependencies { implementation("a:y:$a-jre") }"#;
     fn the_version_of_the_project_is_its_own() {
         let build = "version = \"1.0\"\ndependencies { implementation(\"a:x:$version\") }";
         assert!(pins(&read(&[("build.gradle.kts", build)])).is_empty());
+    }
+
+    #[test]
+    fn an_empty_property_of_the_user_counts() {
+        let read = |text: &str| script::properties(text);
+        let shared = read("path=legacy\n");
+        assert_eq!(in_files("path", &[], &shared).as_deref(), Some("legacy"));
+        assert_eq!(
+            in_files("path", &read("path=\n"), &shared).as_deref(),
+            Some("")
+        );
+        let twice = read("path=a\npath=b\n");
+        assert_eq!(in_files("path", &twice, &shared).as_deref(), Some("b"));
+        assert_eq!(in_files("path", &[], &twice), None);
+        assert_eq!(in_files("path", &[], &[]), None);
+    }
+
+    #[test]
+    fn a_variable_of_a_script_of_the_user_is_not_one_of_the_project() {
+        let read = |text: &str| Script::read("build.gradle".as_ref(), text).variables;
+        let (a, b) = (read("def host = 'a'"), read("def host = 'b'"));
+        let own = Some("a".to_string());
+        assert_eq!(in_project("host", &[], &a, None), None);
+        assert_eq!(in_project("host", &a, &[], None), own);
+        assert_eq!(in_project("host", &a, &a, None), own);
+        assert_eq!(in_project("host", &a, &b, None), None);
+        assert_eq!(in_project("host", &[], &b, own.clone()), None);
+        assert_eq!(in_project("host", &[], &[], own.clone()), own);
     }
 
     #[test]
