@@ -201,6 +201,10 @@ fn relaxed(manifests: &Manifests, relaxed: &BTreeSet<&str>) -> Result<String> {
         text.replace_range(found.specifier.clone(), &found.without_ceiling());
     }
     let mut doc: DocumentMut = text.parse()?;
+    // Poetry reads the file with the license, which the copy does not have.
+    if let Some(project) = doc.get_mut("project").and_then(Item::as_table_like_mut) {
+        project.remove("license");
+    }
     let tool = doc.entry("tool").or_insert(Item::Table(Table::new()));
     let Some(tool) = tool.as_table_like_mut() else {
         bail!("tool is not a table");
@@ -261,7 +265,7 @@ impl ProjectLock {
     ) -> Result<bump::Plan> {
         let manifests = read(self)?;
         let ceilings = manifests.with_ceiling(selected, &self.limits)?;
-        if ceilings.is_empty() {
+        if ceilings.is_empty() || python::has_other_lock(self) {
             return Ok(bump::Plan::default());
         }
         let lockfile = std::fs::read_to_string(&self.lockfile)?;

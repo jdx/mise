@@ -354,8 +354,12 @@ impl Project {
         if requirement.is_url {
             // A path without a scheme would lead elsewhere from the copy.
             let root = self.manifests.texts[0].0.parent()?.to_string_lossy();
-            let is_absolute = text.contains("://");
-            return is_absolute.then(|| text.replace("${PROJECT_ROOT}", &root));
+            let text = text.replace("${PROJECT_ROOT}", &root);
+            let place = text.split_once('@')?.1.trim_start();
+            // A drive has one letter.
+            let scheme = place.split_once(':').map_or("", |(scheme, _)| scheme);
+            let is_absolute = scheme.len() > 1 && !scheme.contains(['/', '\\']);
+            return is_absolute.then_some(text);
         }
         if !relaxed.contains(name) {
             return Some(text.to_string());
@@ -540,7 +544,7 @@ impl ProjectLock {
     ) -> Result<bump::Plan> {
         let project = Project::read(self)?;
         let ceilings = project.manifests.with_ceiling(selected, &self.limits)?;
-        if ceilings.is_empty() {
+        if ceilings.is_empty() || python::has_other_lock(self) {
             return Ok(bump::Plan::default());
         }
         if !project.unclear.is_empty() {
@@ -843,6 +847,22 @@ sibling = { path = "../sibling" }
             let project = Project::read(&project(dir.path(), manifest)).unwrap();
             assert_eq!(project.unclear.contains("lib"), unclear, "{member}");
             assert!(project.sources.contains_key("lib"), "{member}");
+        }
+    }
+
+    #[test]
+    fn a_reference_to_a_place_stays_if_it_leads_there_from_anywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Project::read(&project(dir.path(), "[project]\nname = 'demo'\n")).unwrap();
+        for (reference, stays) in [
+            ("lib @ file:/src/lib", true),
+            ("lib[x] @ file:///src/lib ; python_version > '3'", true),
+            ("lib @ git+ssh://git@example.com/lib", true),
+            ("lib @ ../lib", false),
+            ("lib @ C:\\lib", false),
+        ] {
+            let copied = project.relax(reference, &BTreeSet::new(), None);
+            assert_eq!(copied.as_deref(), stays.then_some(reference));
         }
     }
 

@@ -72,6 +72,7 @@ gem "third", version
 gem "local", path: "local"
 if false
   gem "first", "~> 1.0"
+  gem "unused", "~> 1.0"
 end
 eval_gemfile "nested/Gemfile"
 RUBY
@@ -90,6 +91,7 @@ assert_json "mise deps upgrade bundler --bump --dry-run --json" '[
 ]'
 assert "cmp Gemfile Gemfile.before && cmp Gemfile.lock Gemfile.lock.before"
 assert_contains "mise deps upgrade bundler --bump --dry-run 2>&1" "leaving third as it is: mise cannot edit its requirement on line 10 of the Gemfile"
+assert_contains "mise deps upgrade bundler --bump --dry-run 2>&1" "leaving unused as it is: Gemfile.lock does not have it"
 assert_fail_contains "mise deps upgrade bundler --bump --package third" "no supported requirement for third"
 
 mise deps upgrade bundler --bump --package second

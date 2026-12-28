@@ -13,6 +13,7 @@ use pep440_rs::{Version, VersionSpecifiers};
 use regex::Regex;
 use toml_edit::{Array, Item, TableLike, Value};
 
+use super::ProjectLock;
 use super::bump;
 pub(super) use super::clauses::Target;
 use super::clauses::{self, Clause};
@@ -249,6 +250,23 @@ impl Found {
     pub(super) fn target(&self, versions: &[&str]) -> Option<Target> {
         target_from(&self.without_ceiling(), self.syntax, versions)
     }
+}
+
+/// Whether the project of `lock` has a lockfile of another tool too, which would no
+/// longer match requirements that are raised for this one. Says so.
+pub(super) fn has_other_lock(lock: &ProjectLock) -> bool {
+    let other = match lock.provider {
+        "uv" => "poetry.lock",
+        _ => "uv.lock",
+    };
+    let has_other = lock.lockfile.with_file_name(other).exists();
+    if has_other {
+        warn!(
+            "not raising requirements for {}: {other} would no longer match pyproject.toml",
+            lock.provider
+        );
+    }
+    has_other
 }
 
 /// The requirements of a project, as its manifests have them.
