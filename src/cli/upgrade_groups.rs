@@ -265,6 +265,9 @@ struct Universe {
     /// Providers whose names for a group with `bump` could not be listed,
     /// which fails only the groups with `bump`.
     bump_failed: BTreeMap<String, String>,
+    /// The packages npm's lockfile holds, which `providers` lists only the
+    /// required ones of. Read when a group excludes packages.
+    locked: BTreeMap<String, BTreeSet<String>>,
     /// Each package's source repository URL, by provider, for the providers a
     /// group with `source_urls` takes.
     sources: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
@@ -518,8 +521,29 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         if !own.is_empty() {
                             claims.withheld.insert(provider.clone(), own.clone());
                         }
-                        // A later group does not get them either.
+                        // A later group does not get them either, nor those
+                        // this one could not have taken: the ones a bump has
+                        // nothing for, and those only other packages require.
+                        let left_out = |name: &String| {
+                            set.is_match(name.as_str())
+                                && excluded.is_match(name.as_str())
+                                && from_source(name)
+                                && !reserved(name)
+                        };
+                        let own_before = own.len();
                         own.extend(matched.extract_if(.., |name| excluded.is_match(name.as_str())));
+                        let all = universe.providers.get(provider).and_then(Option::as_ref);
+                        for name in all.into_iter().flatten() {
+                            if left_out(name) && earlier.insert(name.clone()) {
+                                own.push(name.clone());
+                            }
+                        }
+                        for name in universe.locked.get(provider).into_iter().flatten() {
+                            if left_out(name) && !earlier.contains(name) && !own.contains(name) {
+                                own.push(name.clone());
+                            }
+                        }
+                        own[own_before..].sort();
                     }
                     if matched.is_empty() {
                         continue;
@@ -1252,6 +1276,18 @@ async fn universe(groups: &[(&str, &UpgradePrGroup)]) -> Result<(Universe, Vec<S
                     .insert(Universe::key(provider, &[]), format!("{err:#}"));
             }
         }
+        if provider == "npm" && uses.iter().any(|group| !group.exclude_packages.is_empty()) {
+            match deps_upgrade::group::npm_locked_names().await {
+                Ok(names) => {
+                    universe.locked.insert(provider.to_string(), names);
+                }
+                Err(err) => {
+                    universe
+                        .failed
+                        .insert(Universe::key(provider, &[]), format!("{err:#}"));
+                }
+            }
+        }
         if uses.iter().any(|group| !group.source_urls.is_empty()) {
             match deps_upgrade::group::source_urls(provider).await {
                 Ok(Some(urls)) => {
@@ -1958,6 +1994,7 @@ mod tests {
             )]),
             failed: BTreeMap::new(),
             bump_failed: BTreeMap::new(),
+            locked: BTreeMap::new(),
             sources: BTreeMap::from([(
                 "cargo".into(),
                 [
@@ -2121,6 +2158,27 @@ mod tests {
         // A group that takes the provider whole still does, but for them.
         let claims = claim(&[("rest", &rest)], &universe());
         assert_eq!(claims[0].providers["cargo"], Selection::All);
+        // What a bump has nothing for, and what only other packages require,
+        // is left out for the later group too.
+        let bump = group(
+            r#"
+            cargo = ["aube*"]
+            bump = true
+            exclude_packages = ["aube-lock", "once_cell"]
+            "#,
+        );
+        let mut universe = universe();
+        let claims = claim(&[("bump", &bump), ("rest", &rest)], &universe);
+        assert_eq!(claims[1].providers["cargo"], only(&["serde"]));
+        assert_eq!(claims[1].withheld["cargo"], ["aube-lock"]);
+        let npm = [("npm".to_string(), Some(BTreeSet::from(["vue".to_string()])))];
+        universe.providers.extend(npm);
+        let locked = BTreeSet::from(["vue", "vue-core", "csstype"].map(String::from));
+        universe.locked.insert("npm".into(), locked);
+        let first = group("npm = [\"vue*\"]\nexclude_packages = [\"*-core\", \"csstype\"]");
+        let rest = group("npm = [\"*\"]\nbump = true");
+        let claims = claim(&[("vue", &first), ("rest", &rest)], &universe);
+        assert_eq!(claims[1].withheld["npm"], ["vue-core"]);
         // One that leaves out all it matches takes nothing.
         let none = group(
             r#"
@@ -2128,7 +2186,7 @@ mod tests {
             exclude_packages = ["*"]
             "#,
         );
-        let claims = claim(&[("none", &none)], &universe());
+        let claims = claim(&[("none", &none)], &universe);
         assert!(claims[0].providers.is_empty() && claims[0].error.is_none());
     }
 

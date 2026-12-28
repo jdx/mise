@@ -129,6 +129,7 @@ assert "mise deps upgrade cargo --bump --dry-run --json --minimum-release-age 0s
 aws-config 0.9 -> 2"
 assert "mise deps upgrade cargo --bump --dry-run --json --minimum-release-age 0s --exclude-package tokio --allowed-version 'aws-config=<2' | $changes" "aws-config 0.9 -> 1"
 assert "mise deps upgrade cargo --bump --dry-run --json --package tokio --exclude-package tokio" "[]"
+assert_empty "mise deps upgrade cargo --package rand@1.0.0 --package 'registry+https://github.com/rust-lang/crates.io-index#rand@1.0.0' --exclude-package rand 2>&1"
 
 # What cannot be kept to is an error.
 assert_fail_contains "mise deps upgrade cargo --allowed-version rand" "NAME=RANGE"

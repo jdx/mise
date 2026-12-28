@@ -326,7 +326,9 @@ impl DepsUpgrade {
         }
         // --exclude-package wins over --package.
         let named = !self.package.is_empty();
-        self.package.retain(|name| !limits.excludes(name));
+        let cargo = self.provider.as_deref() == Some("cargo");
+        self.package
+            .retain(|spec| !limits.excludes(if cargo { cargo_spec_name(spec) } else { spec }));
         if named && self.package.is_empty() {
             if self.json {
                 miseprintln!("[]");
@@ -1353,6 +1355,12 @@ pub(in crate::cli) async fn run_updates(
         }
     }
     Ok(verified)
+}
+
+/// The package a Cargo package spec that mise takes names.
+fn cargo_spec_name(spec: &str) -> &str {
+    let package = spec.rsplit_once('#').map_or(spec, |(_, package)| package);
+    package.split_once('@').map_or(package, |(name, _)| name)
 }
 
 /// Whether `spec` is a Cargo package spec mise passes to `cargo update`:

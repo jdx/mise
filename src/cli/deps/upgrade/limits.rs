@@ -274,6 +274,13 @@ impl ProjectLock {
         let pinned = self
             .pinned_manifests(&before, refresh, afresh, env, remove)
             .await?;
+        // What aube last wrote, to undo that and nothing a different process did.
+        let wrote = std::cell::RefCell::new(None);
+        let execute = |cmd: &DepsCommand| -> Result<()> {
+            execute(cmd)?;
+            *wrote.borrow_mut() = Some(std::fs::read_to_string(&self.lockfile)?);
+            Ok(())
+        };
         let run = || -> Result<()> {
             if pinned.is_empty() {
                 execute(&cmd)?;
@@ -286,13 +293,15 @@ impl ProjectLock {
                 keep_locked(&mut relock);
                 execute(&relock)?;
             }
-            let after = std::fs::read_to_string(&self.lockfile)?;
-            self.limits.check(&self.lockfile, &before, &after)
+            let after = wrote.borrow();
+            let after = after.as_deref().unwrap_or(&before);
+            self.limits.check(&self.lockfile, &before, after)
         };
         let result = run();
         if result.is_err() {
             self.check_files()?;
-            if std::fs::read_to_string(&self.lockfile).ok().as_ref() != Some(&before) {
+            let wrote = wrote.into_inner().filter(|text| *text != before);
+            if wrote.is_some() && std::fs::read_to_string(&self.lockfile).ok() == wrote {
                 crate::file::write_atomic(&self.lockfile, &before)?;
             }
         }

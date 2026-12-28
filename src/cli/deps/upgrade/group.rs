@@ -208,6 +208,17 @@ pub(in crate::cli) async fn package_names(
     })
 }
 
+/// Every package the project's npm lockfile holds, also those only other
+/// packages require.
+pub(in crate::cli) async fn npm_locked_names() -> Result<BTreeSet<String>> {
+    let upgrades = discover(Some("npm"), None).await?;
+    let path = &upgrades.locks[0].lockfile;
+    let text =
+        std::fs::read_to_string(path).wrap_err_with(|| format!("reading {}", path.display()))?;
+    let packages = crate::cli::upgrade_pr::lock_changes::all_packages(path, &text)?;
+    Ok(packages.into_iter().map(|(name, _)| name).collect())
+}
+
 /// Where each of `provider`'s packages is developed, by name: the
 /// `repository` each locked package of that name names in its published
 /// manifest, as `cargo metadata` reads it. None for a provider mise cannot
