@@ -7616,6 +7616,7 @@ dependencies = [
  "mise-ui",
  "mise-util",
  "mockito",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

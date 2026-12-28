@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use eyre::{ContextCompat, Result, WrapErr, bail};
 use jiff::Timestamp;
-use mise_oci::tags::{MANIFESTS, Repository, Tags, next_page};
+use mise_oci::tags::{MANIFESTS, MAX_PAGES, Repository, Tags, next_page};
 use mise_util::yaml::Value;
 use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -60,7 +60,7 @@ fn newer(name: &str, current: &str, candidate: &str) -> bool {
     prefix == other
         && old.len() == new.len()
         && new > old
-        && !(name == "library/ubuntu" && lts(&old) && !lts(&new))
+        && !(name.rsplit('/').next() == Some("ubuntu") && lts(&old) && !lts(&new))
 }
 
 fn eligible(tag: &Tag, deadline: Option<Timestamp>) -> bool {
@@ -165,11 +165,18 @@ impl Registry {
         if host != "ghcr.io" {
             return Ok(Self::Oci(Repository::open(host, repo).await?));
         }
-        let response: Token = HTTP
+        let response: Result<Token> = HTTP
             .json(format!(
                 "https://ghcr.io/token?scope=repository:{repo}:pull&service=ghcr.io"
             ))
-            .await?;
+            .await;
+        let response = match response {
+            // A private package, which a saved login may be able to read.
+            Err(err) if unavailable(&err) && Repository::login_saved(host) => {
+                return Ok(Self::Oci(Repository::open(host, repo).await?));
+            }
+            response => response?,
+        };
         let mut headers = HeaderMap::new();
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", response.token))?;
         authorization.set_sensitive(true);
@@ -194,14 +201,17 @@ impl Registry {
         match self {
             Self::Ghcr(headers) => {
                 let mut all = Tags::default();
-                let mut query = Some("n=1000".to_string());
-                while let Some(page) = query.take() {
-                    let url = format!("https://ghcr.io/v2/{repo}/tags/list?{page}");
+                let mut query = "n=1000".to_string();
+                for _ in 0..MAX_PAGES {
+                    let url = format!("https://ghcr.io/v2/{repo}/tags/list?{query}");
                     let (tags, links) = HTTP.json_headers_with_headers(url, headers).await?;
                     all.extend(tags);
-                    query = next_page(&links).filter(|next| *next != page);
+                    match next_page(&links) {
+                        Some(next) if next != query => query = next,
+                        _ => return Ok(all),
+                    }
                 }
-                Ok(all)
+                bail!("ghcr.io/{repo} has more than {MAX_PAGES} pages of tags")
             }
             Self::Oci(repository) => repository.tags().await,
         }
@@ -268,7 +278,14 @@ async fn oci(
     candidates.sort_by_key(|name| std::cmp::Reverse(series(name).map(|(_, parts)| parts)));
     candidates.push(tag);
     for name in candidates {
-        let digest = registry.digest(repo, name).await?;
+        let digest = match registry.digest(repo, name).await {
+            // A listed tag can be gone, or its image never finished.
+            Err(err) if name != tag && unavailable(&err) => {
+                debug!("passing over {host}/{repo}:{name}: {err:#}");
+                continue;
+            }
+            digest => digest?,
+        };
         // A young tag already pinned to this digest requires no change.
         let unchanged = name == tag && pinned == Some(digest.as_str());
         let Some(cutoff) = deadline.filter(|_| !unchanged) else {
@@ -1047,6 +1064,7 @@ mod tests {
         assert!(newer("library/alpine", "3.9", "3.10"));
         assert!(!newer("library/alpine", "3.9", "3.10.1"));
         assert!(!newer("library/ubuntu", "24.04", "25.04"));
+        assert!(!newer("team/ubuntu", "24.04", "24.10"));
         assert!(newer("library/ubuntu", "24.04", "26.04"));
         assert!(newer("library/ubuntu", "noble-20260101", "noble-20260201"));
         assert!(!newer("library/ubuntu", "noble-20260101", "next-20260201"));

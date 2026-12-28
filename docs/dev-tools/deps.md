@@ -674,8 +674,8 @@ If mise cannot verify the date, the preview marks the update as `deferred` and
 keeps the current reference. Use `--age-exclude` to exempt an image, or
 `age_exclude` in an [`[upgrade_prs]` group](/dev-tools/update-groups.html).
 
-mise reads Docker Hub and `ghcr.io` tags without a login. For another registry
-it uses the login that `docker login` or `podman login` saved for that registry,
+mise reads Docker Hub and `ghcr.io` tags without a login. For another registry,
+or a `ghcr.io` package that is not public, it uses the login that `docker login` or `podman login` saved for that registry,
 if there is one, and reads anonymously otherwise. It looks where
 [`mise oci push`](/cli/oci/push.html) does, including credential helpers, and
 sends the login only to that registry and the token service the registry names.
