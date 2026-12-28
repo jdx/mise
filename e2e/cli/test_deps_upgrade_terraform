@@ -323,6 +323,18 @@ sed -i.bak 's/~> 5.0/>= 5.0/' deploy/main.tf
 rm deploy/*.bak
 assert "mise deps upgrade terraform --dry-run --exclude-path deploy/versions.tf" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
 
+# A version that different modules share stays, for whichever is selected.
+reset
+mkdir shared
+printf 'module "m" {\n  source = "a/b/c"\n}\n' >shared/main.tf
+printf 'module "m" {\n  source = "d/e/f"\n}\n' >shared/main.tofu
+printf 'module "m" {\n  version = "1.0"\n}\n' >shared/override.tf
+for package in a/b/c d/e/f; do
+  assert_contains "mise deps upgrade terraform --bump --package $package 2>&1" "shared/override.tf: the version that a/b/c and d/e/f share stays as it is"
+done
+assert_contains "cat shared/override.tf" '"1.0"'
+rm -r shared
+
 # A provider of the project's with this name no longer runs.
 reset
 # schema: invalid

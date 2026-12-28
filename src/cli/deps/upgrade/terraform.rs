@@ -90,7 +90,8 @@ fn paths(root: &Path) -> impl Iterator<Item = Result<(PathBuf, bool)>> + '_ {
 }
 
 /// A version constraint on a module, and the file it is in. An override file can
-/// give one to calls that take the module from different places.
+/// give one to calls that take the module from different places, and no version
+/// then has to suit them all.
 struct Module<'a> {
     path: &'a Path,
     addresses: BTreeSet<&'a Address>,
@@ -581,6 +582,20 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         edits: Edits::new(),
         changes: vec![],
     };
+    let shared = updates.modules.iter().filter(|m| m.addresses.len() > 1);
+    for Module {
+        path, addresses, ..
+    } in shared.filter(|_| opts.bump)
+    {
+        let sources = addresses.iter().map(|a| a.name()).unique().collect_vec();
+        if sources.iter().any(selected) {
+            warn!(
+                "{}: the version that {} share stays as it is, since it is for more than one module source",
+                path.display(),
+                sources.join(" and ")
+            );
+        }
+    }
     for name in names.iter().filter(|name| selected(name)) {
         let update = async {
             updates.providers(name).await?;
@@ -816,41 +831,32 @@ impl Updates<'_> {
             literal,
         } in &self.modules
         {
-            let excluded = &self.opts.exclude_package;
-            let done = self.edits.get(*path);
-            let Some(address) = addresses.iter().find(|address| address.name() == name) else {
+            // `plan` warns about the ones that several sources share.
+            let Some(address) = addresses
+                .iter()
+                .exactly_one()
+                .ok()
+                .filter(|a| a.name() == name)
+            else {
                 continue;
             };
-            // All that share it move together, or not at all.
-            if addresses
-                .iter()
-                .any(|address| excluded.contains(&address.name()))
-                || done.is_some_and(|edits| edits.iter().any(|(span, _)| *span == literal.span))
-            {
-                continue;
-            }
             let parts = constraint::parse(&literal.text)
                 .wrap_err_with(|| format!("reading {}", path.display()))?;
-            let searches = addresses.iter();
-            let searches = searches.map(|address| self.search(Kind::Module, address));
-            let searches = searches
-                .unique_by(|search| search.package.clone())
-                .collect_vec();
+            let search = self.search(Kind::Module, address);
             let base = constraint::base(&parts);
             let fits = |version: &Version| {
                 base.is_none_or(|base| version > base)
                     && !constraint::accepts(&parts, version)
                     && constraint::reaches(&parts, version)
             };
-            let found = newest_in_all(&searches, fits).await?;
-            let (to, breaking, deferred, release) = match found {
+            let (to, breaking, deferred, release) = match search.newest(base, fits).await? {
                 Found::Current => continue,
                 Found::Wait => (literal.text.clone(), false, true, None),
                 Found::Move(target) => (
                     constraint::raise(&literal.text, &target)?,
                     base.is_none_or(|base| constraint::is_breaking(base, &target)),
                     false,
-                    search_page(self.project, Kind::Module, address, &target),
+                    search.package.page(&target),
                 ),
             };
             if !deferred {
