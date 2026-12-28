@@ -47,9 +47,10 @@ impl Planner for Helm {
     }
 
     fn locks(&self, root: &Path) -> Result<Vec<PathBuf>> {
-        let charts = charts(root, &[])?.into_iter();
-        let files = charts.flat_map(|chart| [Some(chart.manifest), chart.lock]);
-        Ok(files.flatten().map(|file| file.path).collect())
+        // By name, so that a chart mise cannot read still counts.
+        let mut files = included(root, &[])?;
+        files.retain(|path| path.ends_with("Chart.yaml") || path.ends_with("Chart.lock"));
+        Ok(files)
     }
 
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
