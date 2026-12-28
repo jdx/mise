@@ -371,6 +371,17 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 deps_upgrade::group::excluding_packages()
             ));
         }
+        if !group.exclude_paths.is_empty()
+            && !group
+                .providers
+                .keys()
+                .any(|provider| deps_upgrade::group::excludes_paths(provider))
+        {
+            errors.push(format!(
+                "[upgrade_prs.groups.{name}] exclude_paths applies only to {}, which this group does not take",
+                deps_upgrade::group::excluding_paths()
+            ));
+        }
         // Packages must also come from one of these repositories.
         let mut sources = None;
         if !group.source_urls.is_empty() {
