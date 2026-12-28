@@ -628,14 +628,6 @@ pub(super) mod tests {
         path: &'a str,
         references: &[&str],
     ) -> Result<(jdix_lib::nix::Client, &'a str, String, Vec<u8>)> {
-        use base64::{Engine, prelude::BASE64_STANDARD};
-        use ed25519_dalek::{Signer, SigningKey};
-        use jdix_lib::nix::Client;
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let client = Client::new(&format!(
-            "test:{}",
-            BASE64_STANDARD.encode(key.verifying_key().to_bytes())
-        ))?;
         let mut nar = Vec::new();
         for token in [
             "nix-archive-1",
@@ -650,7 +642,25 @@ pub(super) mod tests {
             nar.extend_from_slice(token.as_bytes());
             nar.resize(nar.len().next_multiple_of(8), 0);
         }
-        let hash = "sha256:1wqx8a5qs99r29xk5zqwq3gbm4f9ffq1g54wj3qwjckia6036l2m";
+        let (client, info) = signed_nar(path, references, &nar)?;
+        Ok((client, path, info, nar))
+    }
+
+    /// A client and the narinfo that it accepts for `nar` at `path`.
+    pub(in super::super) fn signed_nar(
+        path: &str,
+        references: &[&str],
+        nar: &[u8],
+    ) -> Result<(jdix_lib::nix::Client, String)> {
+        use base64::{Engine, prelude::BASE64_STANDARD};
+        use ed25519_dalek::{Signer, SigningKey};
+        use jdix_lib::nix::Client;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let client = Client::new(&format!(
+            "test:{}",
+            BASE64_STANDARD.encode(key.verifying_key().to_bytes())
+        ))?;
+        let hash = nix32_hash(nar);
         let size = nar.len();
         let sig = key.sign(format!("1;{path};{hash};{size};{}", references.join(",")).as_bytes());
         let names: Vec<_> = references
@@ -663,7 +673,21 @@ pub(super) mod tests {
             names.join(" "),
             BASE64_STANDARD.encode(sig.to_bytes())
         );
-        Ok((client, path, info, nar))
+        Ok((client, info))
+    }
+
+    /// The SHA-256 of `bytes` as a narinfo spells it.
+    fn nix32_hash(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        const DIGITS: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let digest = Sha256::digest(bytes);
+        let digit = |n: usize| {
+            let (byte, bit) = (n * 5 / 8, n * 5 % 8);
+            let next = digest.get(byte + 1).copied().unwrap_or_default();
+            let pair = u16::from_le_bytes([digest[byte], next]);
+            char::from(DIGITS[usize::from(pair >> bit & 31)])
+        };
+        format!("sha256:{}", (0..52).rev().map(digit).collect::<String>())
     }
 
     #[test]

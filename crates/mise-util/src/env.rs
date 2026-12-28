@@ -1083,13 +1083,22 @@ pub const NIX_SSL_CERT_FILE: &str = "NIX_SSL_CERT_FILE";
 /// `/etc/ssl/cert.pem`. People write it that way. jdix uses this spelling too, so each knows
 /// the other's value when nested.
 pub const MACOS_CERTIFICATES: &str = "/private/etc/ssl/cert.pem";
+/// Its value once a `nix:` tool is installed there: the certificates of nixpkgs, which are
+/// newer. Always this path, so that a running shell finds the list that replaces it.
+pub static NIX_CERTIFICATES: Lazy<PathBuf> =
+    Lazy::new(|| MISE_DATA_DIR.join("nix-certificates.pem"));
 /// With one of these, the user or the project chose certificates. OpenSSL uses
 /// [NIX_SSL_CERT_FILE] before the first and in addition to the second.
 pub const CERTIFICATES_CHOSEN_BY: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
 
+/// Whether [NIX_SSL_CERT_FILE] with this value comes from mise or jdix.
+pub fn is_own_certificates(value: &OsStr) -> bool {
+    value == MACOS_CERTIFICATES || value == NIX_CERTIFICATES.as_os_str()
+}
+
 /// Whether mise's own certificates would win over chosen ones in the environment `get`.
 pub fn overrules_certificates(get: impl Fn(&str) -> Option<OsString>) -> bool {
-    get(NIX_SSL_CERT_FILE).is_some_and(|value| value == MACOS_CERTIFICATES)
+    get(NIX_SSL_CERT_FILE).is_some_and(|value| is_own_certificates(&value))
         && CERTIFICATES_CHOSEN_BY
             .iter()
             .any(|name| get(name).is_some())
@@ -2927,10 +2936,12 @@ mod tests {
                     .map(|(_, value)| OsString::from(value))
             })
         };
-        let ours = (NIX_SSL_CERT_FILE, MACOS_CERTIFICATES);
-        assert!(!overrules(&[ours]));
-        assert!(overrules(&[ours, ("SSL_CERT_FILE", "/own.pem")]));
-        assert!(overrules(&[ours, ("SSL_CERT_DIR", "/own")]));
+        for file in [MACOS_CERTIFICATES, NIX_CERTIFICATES.to_str().unwrap()] {
+            let ours = (NIX_SSL_CERT_FILE, file);
+            assert!(!overrules(&[ours]));
+            assert!(overrules(&[ours, ("SSL_CERT_FILE", "/own.pem")]));
+            assert!(overrules(&[ours, ("SSL_CERT_DIR", "/own")]));
+        }
         // The user's own value stays.
         let own = (NIX_SSL_CERT_FILE, "/own.pem");
         assert!(!overrules(&[own, ("SSL_CERT_FILE", "/other.pem")]));
