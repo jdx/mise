@@ -208,7 +208,8 @@ pub(super) fn normalize_glob(glob: &str) -> String {
         let class = class.as_str().to_lowercase();
         let class = class.strip_suffix(']').expect("the end of a class");
         normalized += class;
-        if class.contains(['_', '.']) {
+        // One at the end is a hyphen already, and two would be a range.
+        if class.contains(['_', '.']) && !class.ends_with('-') {
             normalized.push('-');
         }
         normalized.push(']');
@@ -497,9 +498,12 @@ mod tests {
             ("Acme_*", "acme-*"),
             ("lib[0_9]*", "lib[0_9-]*"),
             ("foo[._]bar", "foo[._-]bar"),
+            ("foo[._-]bar", "foo[._-]bar"),
+            ("foo[a-z_]bar", "foo[a-z_-]bar"),
             ("[Dd]jango_[!_]x.y", "[dd]jango-[!_-]x-y"),
         ] {
             assert_eq!(normalize_glob(glob), normalized);
+            globset::Glob::new(normalized).unwrap();
         }
     }
 
