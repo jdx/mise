@@ -6,7 +6,7 @@ use std::sync::{LazyLock, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
 
-use super::{Backend, VersionCacheManager, version_info::VersionInfo};
+use super::{Backend, VersionCacheManager, backend_type::BackendType, version_info::VersionInfo};
 use crate::args::BackendArg;
 use crate::config::{Settings, SettingsExt};
 use crate::duration::parse_into_timestamp;
@@ -301,12 +301,16 @@ pub(super) fn unchecked_release_cutoff(tool: &str, version: &str) -> Option<Time
 
 /// Warn that `version` is about to be installed although the release-age cutoff
 /// could not check it, because its backend returned no release date for it.
-/// Silent for a version resolution did not pick under a cutoff.
+/// Silent for a version resolution did not pick under a cutoff. `nix:` tools never have a
+/// date, so they share one warning.
 pub(crate) fn warn_if_release_date_unchecked(ba: &BackendArg, version: &str) {
     let backend = ba.full();
     match unchecked_release(&ba.short, version) {
         Some((before, Some(err))) => warn_once!(
             "{backend}@{version}: could not read its release date to check the {before} cutoff, allowing it: {err} (exclude it with minimum_release_age_excludes to silence this)"
+        ),
+        Some((_, None)) if ba.backend_type() == BackendType::Nix => warn_once!(
+            "nixpkgs has no release dates, so minimum_release_age cannot be checked for nix: tools and they are allowed (add \"nix:*\" to minimum_release_age_excludes to silence this)"
         ),
         Some((before, None)) => warn_once!(
             "{backend}@{version} has no release date, so the {before} cutoff cannot be checked and it is allowed (exclude it with minimum_release_age_excludes to silence this)"

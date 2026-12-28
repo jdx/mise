@@ -38,7 +38,8 @@ A backend can filter only versions it knows a release date for:
 Versions without a release date are not filtered. When mise installs one it
 warns that the cutoff could not be checked, so you know that version was not held
 back. Switch to a backend that reports dates, or exclude the tool to silence the
-warning.
+warning. No `nix:` tool has a release date, so mise warns once for all of them.
+Exclude `nix:*` to silence that.
 
 How release dates are sourced per backend:
 
