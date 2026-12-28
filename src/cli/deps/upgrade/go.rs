@@ -547,8 +547,7 @@ impl ProjectLock {
                 reason,
             });
         }
-        // Go can have used an installed release that is newer than the project's,
-        // and go.mod then asks everyone for it.
+        // Everyone who builds the project gets the Go release go.mod asks for.
         let toolchain = after_mod.toolchain.trim_start_matches("go");
         let asked = [
             (after_mod.go != before_mod.go).then_some(after_mod.go.as_str()),
@@ -556,15 +555,21 @@ impl ProjectLock {
         ];
         let running = go.toolchain.as_ref().and_then(|t| t.running.as_ref());
         for (number, release) in asked.into_iter().flatten().filter_map(go_release) {
-            if running.is_none_or(|running| number > running.0)
-                && let Some(reason) = self.young_go(go, &release)?
-            {
-                refused.push(Refused {
-                    node: format!("go@{}", after_mod.go),
-                    reason,
-                });
-                break;
+            let date = go_date(go, &release)?;
+            let Some(reason) = self.young_go(&release, date) else {
+                continue;
+            };
+            // The project already uses one that is at least as new. Module proxies
+            // do not have all of the old ones.
+            if date.is_none() && running.is_some_and(|running| number <= running.0) {
+                warn!("{reason}; go.mod asks for it now");
+                continue;
             }
+            refused.push(Refused {
+                node: format!("go@{}", after_mod.go),
+                reason,
+            });
+            break;
         }
         Ok(refused)
     }
@@ -626,22 +631,18 @@ impl ProjectLock {
                 "it needs Go {release}, which GOTOOLCHAIN={setting} does not download"
             )));
         }
-        self.young_go(go, release)
+        Ok(self.young_go(release, go_date(go, release)?))
     }
 
-    /// Why this Go release is not old enough, if so.
-    fn young_go(&self, go: &Go, release: &str) -> Result<Option<String>> {
-        // Every release has this one, and all of them the same date.
-        let query = format!("golang.org/toolchain@v0.0.1-go{release}.linux-amd64");
-        let found = go.list(&[], &[query])?;
-        let date = found.first().and_then(Module::date);
+    /// Why a Go release with this date is not old enough, if so.
+    fn young_go(&self, release: &str, date: Option<Timestamp>) -> Option<String> {
         if self.old_enough("go", date) {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(match date {
+        Some(match date {
             Some(date) => too_young(&format!("Go {release}"), date),
             None => format!("the release date of Go {release} is unknown"),
-        }))
+        })
     }
 
     /// Has the targets that need a refused version go to an older release, or
@@ -671,6 +672,14 @@ impl ProjectLock {
         });
         self.step_down(go, targets, &names.into_iter().collect_vec())
     }
+}
+
+/// The date of a Go release.
+fn go_date(go: &Go, release: &str) -> Result<Option<Timestamp>> {
+    // Every release has this one, and all of them the same date.
+    let query = format!("golang.org/toolchain@v0.0.1-go{release}.linux-amd64");
+    let found = go.list(&[], &[query])?;
+    Ok(found.first().and_then(Module::date))
 }
 
 fn too_young(release: &str, date: Timestamp) -> String {

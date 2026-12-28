@@ -115,7 +115,7 @@ cat >bin/go <<'SH'
 for arg; do case "$arg" in -modfile=*) mod=${arg#-modfile=} ;; esac; done
 one='"Path":"example.org/one"'
 case "$*" in
-"env GOVERSION GOTOOLCHAIN") printf 'go1.25.3\npath\n' ;;
+"env GOVERSION GOTOOLCHAIN") printf '%s\npath\n' "${RUNS:-go1.25.3}" ;;
 "mod edit -json"*) echo "{\"Go\":\"$(sed -n 's/^go //p' "$4")\",\"Require\":[{$one}]}" ;;
 "list "*" golang.org/toolchain@v0.0.1-go1.26.0.linux-amd64") echo "{\"Time\":\"$GO_DATE\"}" ;;
 "list "*" -u "*) echo "{$one,\"Version\":\"v1.0.0\",\"Update\":{\"Version\":\"v1.1.0\",\"Time\":\"2020-01-01T00:00:00Z\"}}" ;;
@@ -131,6 +131,9 @@ aged="mise deps upgrade go --minimum-release-age 2026-01-01T00:00:00Z 2>&1"
 assert_contains "GO_DATE=2026-02-10T00:00:00Z $aged" "holding back example.org/one: Go 1.26.0 is from 2026-02-10T00:00:00Z"
 assert_empty "cmp go.before go.mod"
 assert_contains "GO_DATE=0001-01-01T00:00:00Z $aged" "the release date of Go 1.26.0 is unknown"
+assert_empty "cmp go.before go.mod"
+# That this computer runs a newer one does not make it any older.
+assert_contains "RUNS=go1.27.1 GO_DATE=2026-02-10T00:00:00Z $aged" "holding back example.org/one: Go 1.26.0 is from 2026-02-10T00:00:00Z"
 assert_empty "cmp go.before go.mod"
 GO_DATE=2025-12-01T00:00:00Z mise deps upgrade go --minimum-release-age 2026-01-01T00:00:00Z
 assert_contains "cat go.mod" "go 1.26"
