@@ -2,7 +2,7 @@
 //! group, what is open, what waits for its release age, what someone closed and
 //! what failed.
 //!
-//! The open pull requests are read from GitHub each time. The rest is what the
+//! The open pull requests are read from the service each time. The rest is what the
 //! last run of a group found, which a run of other groups has to keep, so the
 //! issue holds it as JSON in a hidden line and the text is written from that.
 
@@ -63,7 +63,7 @@ pub(in crate::cli) struct Status {
     /// The group had open pull requests after its last run. When they are gone,
     /// only the next run can say whether their updates landed.
     pub had_open: bool,
-    /// The GitHub Actions run that failed.
+    /// The CI run that failed.
     pub run: Option<u64>,
 }
 
@@ -187,9 +187,13 @@ pub(in crate::cli) async fn publish(
             status.run = run;
         }
         let runs = repo.ci_runs_page();
+        let places = Places {
+            runs: &runs,
+            reference: &|number| repo.reference(number),
+        };
         let now = repo.dashboard(&marker(&base)).await?;
         let text = now.as_ref().map_or("", |(_, text)| text);
-        let body = body(text, &base, groups, &open, found, &runs)?;
+        let body = repo.harmless(&body(text, &base, groups, &open, found, &places)?);
         match &now {
             // GitHub can send the text back with other line ends.
             Some((_, text)) if text.replace("\r\n", "\n").trim_end() == body.trim_end() => Ok(()),
@@ -213,16 +217,24 @@ fn statuses(body: &str) -> Statuses {
         .unwrap_or_default()
 }
 
+/// How the issue points to other pages of the service.
+struct Places<'a> {
+    /// The address that the id of a CI run follows.
+    runs: &'a str,
+    /// The number of a pull request as a link.
+    reference: &'a dyn Fn(u64) -> String,
+}
+
 /// The issue's text. `now` is the text it has, `groups` every group in the
 /// order it is written, `open` the open pull requests by group, and `found`
-/// what this run found for the groups it covered. A run's page is under `runs`.
+/// what this run found for the groups it covered.
 fn body(
     now: &str,
     base: &str,
     groups: &[String],
     open: &BTreeMap<String, Vec<u64>>,
     found: Statuses,
-    runs: &str,
+    places: &Places<'_>,
 ) -> Result<String> {
     let mut statuses = statuses(now);
     for (name, mut status) in found {
@@ -240,7 +252,7 @@ fn body(
     }
     // As much of what waits as there is room for.
     for limit in [100, 10, 0] {
-        let body = render(base, groups, open, &statuses, limit, runs)?;
+        let body = render(base, groups, open, &statuses, limit, places)?;
         if body.len() <= BODY_LIMIT {
             return Ok(body);
         }
@@ -257,14 +269,14 @@ fn render(
     open: &BTreeMap<String, Vec<u64>>,
     statuses: &Statuses,
     limit: usize,
-    runs: &str,
+    places: &Places<'_>,
 ) -> Result<String> {
     let mut body = format!(
         "{}\nThe update pull requests of each `[upgrade_prs]` group into {}. Runs of `mise upgrade --pr` rewrite this issue.\n",
         marker(base),
         code(base)
     );
-    let numbers = |numbers: &[u64]| numbers.iter().map(|n| format!("#{n}")).join(", ");
+    let numbers = |numbers: &[u64]| numbers.iter().map(|n| (places.reference)(*n)).join(", ");
     let mut kept = Statuses::new();
     for name in groups {
         body.push_str(&format!("\n### {name}\n\n"));
@@ -280,7 +292,7 @@ fn render(
         };
         if status.failed {
             let log = match status.run {
-                Some(id) => format!("[Its log]({runs}/{id}) says why."),
+                Some(id) => format!("[Its log]({}/{id}) says why.", places.runs),
                 None => "The output of that run says why.".to_string(),
             };
             body.push_str(&format!("- The last run failed. {log}\n"));
@@ -400,7 +412,10 @@ mod tests {
             groups,
             open,
             found,
-            "https://github.com/o/r/actions/runs",
+            &Places {
+                runs: "https://github.com/o/r/actions/runs",
+                reference: &|number| format!("#{number}"),
+            },
         )
     }
 
@@ -528,7 +543,11 @@ mod tests {
         let open = BTreeMap::new();
         let found = [("tools".into(), waiting("node", "26.0.0"))].into();
         // What a dashboard without room for any names keeps.
-        let short = render("main", &groups, &open, &found, 0, "").unwrap();
+        let places = Places {
+            runs: "",
+            reference: &|number| format!("#{number}"),
+        };
+        let short = render("main", &groups, &open, &found, 0, &places).unwrap();
         let expected = "- Waiting for the minimum release age: 1 more";
         assert_eq!(section(&short, "tools"), expected);
         let next = write(&short, &groups, &open, Statuses::new()).unwrap();

@@ -92,7 +92,10 @@ token = "ghp_yyyyyyyyyyyy"
 ```
 
 The GitLab and Forgejo files use the same layout, keyed by hosts such as
-`gitlab.com` and `codeberg.org`. Use a token file when you do not use the
+`gitlab.com` and `codeberg.org`. For GitLab, an entry can
+name a port, such as `"gitlab.example.com:8443"`, and mise prefers it to the one
+for the host. [Update pull requests](/dev-tools/upgrade-prs.html#gitlab-hosts) use
+only that one for a server on a port of its own. Use a token file when you do not use the
 provider's CLI, when the CLI's token is scoped too narrowly for mise (for
 example, an organization-scoped token in a cloud development environment), or
 when you want tokens that only mise reads. The files hold plaintext
