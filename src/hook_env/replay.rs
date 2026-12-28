@@ -151,6 +151,8 @@ impl Entry {
             && self.mise == env!("CARGO_PKG_VERSION")
             && self.env == inherited
             && mtime_to_millis(SystemTime::now()) < self.expires
+            // Beside variables this covers which certificates there are on macOS.
+            && self.session.env_var_hash == super::get_mise_env_vars_hashed()
             && !super::session_files_changed(&self.session, drop)
             && !super::deps_sources_changed(&self.session)
             && !super::flake_changed(&self.session)
