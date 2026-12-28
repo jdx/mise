@@ -250,9 +250,11 @@ sources = ["k8s/*.yaml"]
 ### `deps.helm`
 
 ```toml
-# Run this provider before `mise exec` and `mise run` when it is stale
+# Optional installation hook, independent of the built-in upgrade command
 [deps.helm]
-auto = true
+run = "helm dependency build chart"
+sources = ["chart/Chart.lock"]
+outputs = ["chart/charts/"]
 ```
 
 ### `deps.<key>`
