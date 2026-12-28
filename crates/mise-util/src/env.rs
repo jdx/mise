@@ -1424,6 +1424,25 @@ pub const PROJECT_TOOLS_ONLY_ENV: &str = "__MISE_PROJECT_TOOLS_ONLY";
 /// granted secrets: a comma-separated list of variable names, never values.
 pub const SECRET_KEYS_MARKER: &str = "__MISE_SECRET_KEYS";
 
+/// Changes `env` as a config does: without the variables `removed` names, and with those of `set`.
+/// Names match as in [`env_key_eq`]. An inherited variable that `set` spells differently gets the
+/// new value under both spellings, as a template looks a name up exactly.
+pub fn overlay<'a>(
+    env: &mut EnvMap,
+    removed: &BTreeSet<String>,
+    set: impl IntoIterator<Item = (&'a String, &'a String)>,
+) {
+    env.retain(|key, _| !removed.iter().any(|name| env_key_eq(name, key)));
+    for (name, value) in set {
+        for (key, inherited) in env.iter_mut() {
+            if env_key_eq(name, key) {
+                inherited.clone_from(value);
+            }
+        }
+        env.insert(name.clone(), value.clone());
+    }
+}
+
 /// Whether two environment variable names are the same variable: exact on
 /// Unix, case-insensitive on Windows.
 #[cfg(not(windows))]
@@ -2877,5 +2896,39 @@ mod tests {
             uv_data_dir(true, xdg, None, home),
             home.join("AppData").join("Roaming").join("uv")
         );
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    fn map(vars: &[(&str, &str)]) -> EnvMap {
+        vars.iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn overlay_matches_names_by_the_platforms_rules() {
+        let mut env = map(&[("GONE", "shell"), ("KEPT", "shell"), ("SET", "shell")]);
+        let removed = ["Gone".to_string()].into();
+        overlay(&mut env, &removed, &map(&[("Set", "config")]));
+        let expected: &[_] = if cfg!(windows) {
+            &[("KEPT", "shell"), ("SET", "config"), ("Set", "config")]
+        } else {
+            &[
+                ("GONE", "shell"),
+                ("KEPT", "shell"),
+                ("SET", "shell"),
+                ("Set", "config"),
+            ]
+        };
+        assert_eq!(env, map(expected));
+
+        let removed = ["KEPT".to_string()].into();
+        overlay(&mut env, &removed, &map(&[("SET", "again")]));
+        assert!(!env.contains_key("KEPT"));
+        assert_eq!(env["SET"], "again");
     }
 }

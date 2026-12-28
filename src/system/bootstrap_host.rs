@@ -157,12 +157,8 @@ impl BootstrapConfig for Config {
         let mut env = crate::env::PRISTINE_ENV.clone();
         // resolved when the config loads; views made from it have none, and render no dotfiles
         if let Some(results) = self.env_results_cached() {
-            for key in &results.env_remove {
-                env.remove(key);
-            }
-            for (key, (value, _)) in &results.env {
-                env.insert(key.clone(), value.clone());
-            }
+            let set = results.env.iter().map(|(key, (value, _))| (key, value));
+            mise_util::env::overlay(&mut env, &results.env_remove, set);
         }
         env
     }
