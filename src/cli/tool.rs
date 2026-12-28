@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::args::BackendArg;
 use crate::config::Config;
-use crate::tool_catalog::single_line;
+use crate::tool_catalog::redacted_line;
 use crate::toolset::{ToolSource, ToolVersionOptions, ToolsetBuilder, redact_tool_options};
 use crate::ui::table;
 use mise_util::redactions::redact_output_in_arg;
@@ -109,7 +109,7 @@ impl Tool {
         let (description, security) = if let Some(backend) = &backend {
             (
                 match ba.alias_metadata().description {
-                    Some(description) => Some(single_line(&redact_output_in_arg(&description))),
+                    Some(description) => Some(redacted_line(&description)),
                     None => backend.description().await,
                 },
                 backend.security_info().await,
@@ -124,7 +124,7 @@ impl Tool {
         let info = ToolInfo {
             backend: redact(&ba.full()),
             description: description.map(|d| redact(&d)),
-            url: ba.url().map(|url| single_line(&redact(&url))),
+            url: ba.url().map(|url| redacted_line(&url)),
             deprecated: ba
                 .registry_deprecation()
                 .map(|(_, reason)| reason.to_string()),

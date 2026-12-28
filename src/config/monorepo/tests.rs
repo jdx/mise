@@ -369,6 +369,10 @@ apollo-ios = "github:apollographql/apollo-ios"
     let moved = kit.clone().provided_by(&other);
     assert_eq!(moved.ba().full(), "github:owner/kit");
     assert_eq!(moved.ba().os_limit(), limit);
+    // It has no project anymore, but still counts for other platforms than `other` does.
+    assert!(moved.ba().project().is_none());
+    assert!(!same_install(&moved, &other));
+    assert!(same_install(&moved, &moved.clone()));
     assert_eq!(other.provided_by(&kit).ba().os_limit(), None);
     let recorded = kit.with_recorded_backend("github:owner/kit");
     assert_eq!(recorded.ba().os_limit(), limit);

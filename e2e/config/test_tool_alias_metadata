@@ -123,3 +123,18 @@ description = "Deploys with hunter2hunter2"
 EOF
 assert_not_contains "mise tool --description deploy" "hunter2"
 assert_not_contains "mise search --match-type equal deploy" "hunter2"
+
+# Also one that is only whole once the control characters are gone.
+cat >mise.toml <<'EOF'
+[env]
+DEPLOY_KEY = { value = "hunter2hunter2", redact = true }
+
+[tool_alias.deploy]
+backend = "aqua:sharkdp/bat"
+description = "Deploys with hunter2\u0007hunter2"
+url = "https://acme.example/hunter2\u0007hunter2"
+EOF
+assert_not_contains "mise tool deploy" "hunter2"
+assert_not_contains "mise tool --url deploy" "hunter2"
+assert_not_contains "mise search --match-type equal deploy" "hunter2"
+assert_contains "mise tool --url deploy" "https://acme.example/"

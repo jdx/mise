@@ -830,7 +830,7 @@ fn lockfile_of(config: &Config, source: &ToolSource) -> Option<PathBuf> {
 
 /// Whether two projects ask for the same thing by the same tool name.
 fn same_install(a: &ToolRequest, b: &ToolRequest) -> bool {
-    same_tool(a, b) && (!other_project(a, b) || a.ba().os_limit() == b.ba().os_limit())
+    same_tool(a, b) && a.ba().os_limit() == b.ba().os_limit()
 }
 
 /// [`same_install`] for what is installed on this platform: how the OS limits of two
