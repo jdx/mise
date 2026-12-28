@@ -100,6 +100,9 @@ lock() {
 }
 young=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 case "$*" in
+  *--exclude-newer-package=*) [ ! -e uv-fails ] || exit 1 ;;
+esac
+case "$*" in
   *--upgrade-package=demo==1.0.1*) lock 1.0.1 "$young" ;;
   *--exclude-newer-package=demo=*) [ -e only-fix ] && lock 1.0.1 "$young" || lock 0.9.9 "$young" ;;
   *) lock 1.0.0 2020-01-01T00:00:00Z ;;
@@ -139,6 +142,13 @@ uv_lock
 assert_succeed "$upgrade uv"
 assert_contains "cat uv.lock" 'version = "1.0.1"'
 assert_contains "tail -1 uv.calls" "--upgrade-package=demo==1.0.1"
+
+# When uv fails with the exception, the update runs without it and says why.
+touch uv-fails
+uv_lock
+assert_contains "$upgrade uv 2>&1" "demo 1.0.1 fixes an advisory, but waits for the release age, as uv failed with it: updating "
+assert_contains "cat uv.lock" 'version = "1.0.0"'
+rm uv-fails
 
 # Without an answer from OSV every release waits, and the update still runs.
 touch "$API_LOG.down"
