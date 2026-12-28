@@ -164,7 +164,7 @@ $(printf '    "%s",\n' "${@:4}")
 }
 HCL
 }
-old=(5.1.0 "~> 5.0, >= 5.0.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.1.0 darwin_arm64)" "$(zh hashicorp/azurerm 5.1.0 darwin_arm64)")
+old=(5.1.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.1.0 darwin_arm64)" "$(zh hashicorp/azurerm 5.1.0 darwin_arm64)")
 lock registry.terraform.io "${old[@]}" >deploy/.terraform.lock.hcl
 cp -R deploy modules "$HOME"
 reset() {
@@ -178,7 +178,7 @@ assert "mise deps upgrade terraform --dry-run --json" '[{"path":"deploy/.terrafo
 assert_not_contains "cat $REQUESTS" "download"
 assert "mise deps upgrade terraform --minimum-release-age 7d" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
 # The new hashes are for the platform the lock had, not for this one.
-new=(5.2.0 "~> 5.0, >= 5.0.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.2.0 darwin_arm64)" "$(zh hashicorp/azurerm 5.2.0 darwin_arm64)")
+new=(5.2.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.2.0 darwin_arm64)" "$(zh hashicorp/azurerm 5.2.0 darwin_arm64)")
 lock registry.terraform.io "${new[@]}" >../expected
 assert_succeed "diff ../expected deploy/.terraform.lock.hcl"
 assert_succeed "diff $HOME/deploy/main.tf deploy/main.tf"
@@ -213,12 +213,12 @@ assert "mise deps upgrade terraform --bump --dry-run --package hashicorp/azurerm
 sed -i.bak '/^module "vpc"/,/^}/d' deploy/main.tf
 rm deploy/*.bak
 assert "mise deps upgrade terraform" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.3.0"
-assert_contains "cat deploy/.terraform.lock.hcl" 'constraints = "~> 5.0, >= 5.0.0, < 6.0.0"'
+assert_contains "cat deploy/.terraform.lock.hcl" 'constraints = ">= 5.0.0, ~> 5.0, < 6.0.0"'
 
 # A lock from OpenTofu has the hashes of its registry, which it serves.
 reset
 rm -r deploy/.terraform
-old=(5.1.0 "~> 5.0, >= 5.0.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.1.0 linux_amd64)" "$(zh hashicorp/azurerm 5.1.0 linux_amd64)")
+old=(5.1.0 ">= 5.0.0, ~> 5.0, < 6.0.0" "$(h1 hashicorp/azurerm 5.1.0 linux_amd64)" "$(zh hashicorp/azurerm 5.1.0 linux_amd64)")
 lock registry.opentofu.org "${old[@]}" >deploy/.terraform.lock.hcl
 : >"$REQUESTS"
 assert "mise deps upgrade terraform --minimum-release-age 7d" "deploy/.terraform.lock.hcl: hashicorp/azurerm 5.1.0 -> 5.2.0"
