@@ -314,6 +314,31 @@ pub(in crate::cli) fn normalize_source_url(url: &str) -> String {
     }
 }
 
+/// The names a group without `bump` takes `provider`'s packages by, where they
+/// are fewer than `package_names`: a later group with `bump` gets the rest.
+pub(in crate::cli) async fn refreshable_names(
+    provider: &str,
+    exclude_paths: &[PathBuf],
+) -> Result<Option<BTreeSet<String>>> {
+    let Some(planner) = planner::find(provider).filter(|planner| planner.has_bump_only()) else {
+        return Ok(None);
+    };
+    let opts = options(&Request {
+        provider: provider.to_string(),
+        selection: Selection::All,
+        bump: false,
+        minimum_release_age: Some("0s".into()),
+        age_exclude: vec![],
+        exclude_paths: exclude_paths.to_vec(),
+        exclude_packages: vec![],
+        keep_tags: false,
+        dry_run: true,
+        breaking: None,
+        held: vec![],
+    });
+    Ok(Some(planner::names(planner, &opts).await?))
+}
+
 /// The names a group with `bump` takes `provider`'s packages by, where they
 /// differ from `package_names`: the packages a `plan` command updates with a
 /// bump. A cargo or npm group with `bump` takes every package, since it also

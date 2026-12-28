@@ -330,6 +330,7 @@ mkdir -p "$HOME/.config/mise"
 cat >"$HOME/.config/mise/config.toml" <<TOML
 [settings.url_replacements]
 "https://registry.terraform.io" = "$url/terraform"
+"https://registry.opentofu.org" = "$url/tofu"
 "https://localhost" = "http://localhost:$HTTP_PORT"
 [settings.http.credentials."localhost:$HTTP_PORT"]
 command = "echo secret"
@@ -365,6 +366,24 @@ for package in a/b/c d/e/f; do
 done
 assert_contains "cat shared/override.tf" '"1.0"'
 rm -r shared
+
+# A module's changes stay together, so all of them are breaking when one is.
+reset
+cat >>deploy/main.tf <<'HCL'
+module "pinned" {
+  source  = "acme/vpc/aws"
+  version = "6.1.0"
+}
+HCL
+assert "mise deps upgrade terraform --bump --package acme/vpc/aws --dry-run --json | jq -r '.[] | \"\\(.from) -> \\(.to) \\(.breaking)\"'" "~> 5.0 -> ~> 6.2 true
+6.1.0 -> 6.2.0 true"
+
+# Only OpenTofu loads this directory, whatever the lock file of another says.
+reset
+mkdir only-tofu
+printf 'module "vpc" {\n  source  = "acme/vpc/aws"\n  version = "~> 5.0"\n}\n' >only-tofu/main.tofu
+assert_contains "mise deps upgrade terraform --bump --package acme/vpc/aws --dry-run" "only-tofu/main.tofu: acme/vpc/aws ~> 5.0 -> ~> 6.2"
+rm -r only-tofu
 
 # With --bump too, also when another file has the same constraint.
 reset

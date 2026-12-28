@@ -53,6 +53,12 @@ pub(super) trait Planner: Sync {
     /// What to change at `root`, which is canonical. It writes nothing there.
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan>;
 
+    /// Whether there are packages that only move with `--bump`, which `names`
+    /// then leaves out without it.
+    fn has_bump_only(&self) -> bool {
+        false
+    }
+
     /// The names of the packages an update could move, which the globs of a
     /// group match. One that can read them from the files does so here.
     async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {

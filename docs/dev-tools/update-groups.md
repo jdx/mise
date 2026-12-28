@@ -170,6 +170,8 @@ and lists globs of package names:
   packages for `cargo`, `bundler`, `go`, `github-actions`, `docker`,
   `git-submodule`, `terraform`, and `plan` providers; `npm` refreshes its lockfile whole and requires `bump = true` for
   a subset.
+- A `terraform` group without `bump` takes only the providers in lock files. Modules
+  and other providers go to a later group with `bump = true`.
 - A `cargo` or `npm` group with `bump = true` raises requirements where a newer
   release needs it and also refreshes within existing requirements (`cargo`
   refreshes each crate the group takes; `npm` refreshes the lockfile when the

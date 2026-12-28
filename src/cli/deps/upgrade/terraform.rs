@@ -61,8 +61,16 @@ impl Planner for Terraform {
         mise_util::untrusted_hosts::with_untrusted_url_scope(Box::pin(plan(root, opts))).await
     }
 
+    fn has_bump_only(&self) -> bool {
+        true
+    }
+
     async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
-        Ok(Project::read(root, &opts.exclude_path)?.names())
+        let project = Project::read(root, &opts.exclude_path)?;
+        Ok(match opts.bump {
+            true => project.names(),
+            false => project.locked_names(),
+        })
     }
 }
 
@@ -407,7 +415,7 @@ impl Project {
     fn readers(&self) -> Vec<(&Path, bool, &'static str)> {
         let either = [false, true];
         let known = self.known_tools().into_iter();
-        let known = known.map(|tool| (tool, false)).collect();
+        let known: BTreeMap<bool, bool> = known.map(|tool| (tool, false)).collect();
         // A directory is for the tools of the lock files whose modules lead to it.
         // With each, whether a lock file is surely its own.
         let mut tools: BTreeMap<PathBuf, BTreeMap<bool, bool>> = BTreeMap::new();
@@ -424,6 +432,20 @@ impl Project {
         }
         let files = self.configs.keys().chain(self.links.keys());
         let dirs: BTreeSet<&Path> = files.map(|path| parent(path)).collect();
+        // One without a lock file that has nothing for those tools is for the
+        // other, and so are the modules it calls.
+        let is_for = |dir: &Path, tool: bool| self.settled(dir, tool).any;
+        let other = either.into_iter().find(|tool| !known.contains_key(tool));
+        let is_others = |dir: &&&Path| {
+            let mut known = known.keys();
+            !tools.contains_key(**dir) && !known.any(|tool| is_for(dir, *tool))
+        };
+        let roots = dirs.iter().filter(is_others).collect_vec();
+        for (dir, other) in roots.into_iter().cartesian_product(other) {
+            for (dir, _) in self.reached(dir, other).0 {
+                tools.entry(dir).or_default().insert(other, true);
+            }
+        }
         let mut readers = vec![];
         for dir in dirs {
             let tools = tools.get(dir).unwrap_or(&known);
@@ -482,6 +504,13 @@ impl Project {
         providers.sort_by_key(place);
         providers.dedup_by_key(|provider| place(provider));
         (providers, modules.into_values().collect())
+    }
+
+    /// The names of the providers that lock files have, which are all that
+    /// changes without `--bump`.
+    fn locked_names(&self) -> BTreeSet<String> {
+        let locked = self.locks.values().flat_map(|file| &file.says);
+        locked.map(|locked| locked.address.name()).collect()
     }
 
     fn names(&self) -> BTreeSet<String> {
@@ -733,7 +762,9 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     for name in names.iter().filter(|name| selected(name)) {
         let update = async {
             updates.providers(name).await?;
-            updates.modules(name).await
+            updates.modules(name).await?;
+            updates.together(name);
+            Ok::<_, eyre::Report>(())
         };
         update
             .await
@@ -988,13 +1019,16 @@ impl Updates<'_> {
                 release,
             });
         }
-        // One package's changes go into one pull request, breaking or not.
+        Ok(())
+    }
+
+    /// Puts the changes of `name` into one pull request, breaking or not.
+    fn together(&mut self, name: &str) {
         let ours = self.changes.iter_mut().filter(|change| change.name == name);
         let mut ours = ours.filter(|change| !change.deferred).collect_vec();
         let breaking = ours.iter().any(|change| change.breaking);
         ours.iter_mut()
             .for_each(|change| change.breaking = breaking);
-        Ok(())
     }
 
     /// Raises the constraints on the module `name`. Terraform has no lock for
