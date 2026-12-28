@@ -98,6 +98,7 @@ pub async fn relock(config: Arc<Config>, inputs: Vec<String>) -> Result<Relock> 
         let Some(before) = read(&path)? else {
             bail!(outdated(&project, &dir, false));
         };
+        warn_untracked(&project, &dir)?;
         let source = project.snapshot(ClosureProfile::Nixpkgs)?;
         let declared = flake_nix(&project, &source)?;
         let locker = FlakeLocker::new(&declared, Some(&before)).update_inputs(&inputs);

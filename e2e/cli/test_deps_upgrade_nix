@@ -70,9 +70,27 @@ assert "locked dep" "$new_dep"
 assert "locked other" "$other"
 assert_succeed "jq -S . flake.lock | cmp - flake.lock"
 assert_contains "mise nix lock --check 2>&1" "flake.lock is up to date"
-assert "mise deps upgrade nix --exclude-package other" ""
+assert_empty "mise deps upgrade nix --exclude-package other"
 assert_contains "mise deps upgrade nix" "flake.lock: other $other -> $new_other"
-assert "mise deps upgrade nix" ""
+assert_empty "mise deps upgrade nix"
+
+# flake.nix can be a symlink in the project, but flake.lock is not followed.
+cp ../saved.lock flake.lock
+mv flake.nix real.nix
+ln -s real.nix flake.nix
+git add .
+assert_contains "mise deps upgrade nix" "flake.lock: other $other -> $new_other"
+rm flake.nix
+mv real.nix flake.nix
+mv flake.lock real.lock
+ln -s real.lock flake.lock
+assert_fail_contains "mise deps upgrade nix" "is a symlink"
+rm flake.lock real.lock
+
+# A flake in Git cannot use a lock that is not in the index.
+cp ../saved.lock flake.lock
+git rm -q --cached flake.lock
+assert_contains "mise deps upgrade nix --dry-run 2>&1" "not in the Git index"
 
 # mise's own groups have one for it, which does not wait for a release age.
 cp ../saved.lock flake.lock

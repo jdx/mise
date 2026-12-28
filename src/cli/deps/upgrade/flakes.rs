@@ -66,6 +66,10 @@ fn read_lock(root: &Path) -> Result<String> {
         }
     }
     let path = root.join(LOCK);
+    // It could lead out of the project, which is not trusted yet.
+    if path.symlink_metadata()?.is_symlink() {
+        bail!("{} is a symlink, which mise does not follow", path.display());
+    }
     std::fs::read_to_string(&path).wrap_err_with(|| format!("reading {}", path.display()))
 }
 
@@ -130,10 +134,12 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     };
     let config = crate::config::Config::get().await?;
     let relock = relock(config, names).await?;
-    // The new lock is for these declarations.
+    // The new lock is for these declarations, which flake.nix can have in
+    // another file of the project.
+    let flake = dunce::canonicalize(root.join(FLAKE))?;
     plan.edit(
         root,
-        Path::new(FLAKE),
+        &flake,
         relock.declared.clone(),
         relock.declared,
     );
