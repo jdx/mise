@@ -730,22 +730,24 @@ fn requirements(text: &str) -> Vec<String> {
     let mut found = vec![];
     let mut block = None;
     for line in text.lines() {
+        // Go also takes `require(` for the start of a block.
         let line = line.split("//").next().unwrap_or_default();
+        let line = line.replace('(', " ( ");
         let words = line.split_whitespace().collect_vec();
-        let (verb, rest) = match (block, words.as_slice()) {
+        let (is_require, rest) = match (block, words.as_slice()) {
             (None, [verb, "("]) => {
-                block = Some(*verb);
+                block = Some(*verb == "require");
                 continue;
             }
             (Some(_), [")"]) => {
                 block = None;
                 continue;
             }
-            (Some(verb), rest) => (verb, rest),
-            (None, [verb, rest @ ..]) => (*verb, rest),
+            (Some(is_require), rest) => (is_require, rest),
+            (None, [verb, rest @ ..]) => (*verb == "require", rest),
             (None, []) => continue,
         };
-        if verb == "require"
+        if is_require
             && let [path, version] = rest
             && let (Some(path), Some(version)) = (go_unquote(path), go_unquote(version))
         {
@@ -880,7 +882,7 @@ mod tests {
 
     #[test]
     fn requirements_are_read_in_both_forms() {
-        let text = "module example.com/a\n\ngo 1.21\n\nrequire \"example.com/b\" v1.0.0 // indirect\nrequire (\n\texample.com/c v0.0.0-20200101000000-abcdefabcdef\n\texample.com/d v2.0.0+incompatible\n)\nexclude example.com/e v1.0.0\nexclude (\n\texample.com/e v1.1.0\n)\nreplace example.com/f => ../f\n";
+        let text = "module example.com/a\n\ngo 1.21\n\nrequire \"example.com/b\" v1.0.0 // indirect\nrequire(\n\texample.com/c v0.0.0-20200101000000-abcdefabcdef\n\texample.com/d v2.0.0+incompatible\n)\nexclude example.com/e v1.0.0\nexclude (\n\texample.com/e v1.1.0\n)\nreplace example.com/f => ../f\n";
         assert_eq!(
             requirements(text),
             [
