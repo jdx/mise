@@ -40,7 +40,8 @@ pub(super) mod links;
 pub(super) mod lock_changes;
 mod notes;
 
-use forge::{Comment, Forge, PullRequest, User};
+pub(super) use forge::Comment;
+use forge::{Forge, PullRequest, User};
 
 impl PrOptions {
     /// Use the same repository-relative paths as git status, even when
@@ -800,6 +801,16 @@ impl RebaseRequest {
             body,
             comments,
         })
+    }
+
+    /// The comments with the ticked box, as the check read them.
+    pub(super) fn boxes(&self) -> &[Comment] {
+        &self.comments
+    }
+
+    /// Answers the `boxes` that another run checked, and none ticked since.
+    pub(super) fn answer(&mut self, boxes: Vec<Comment>) {
+        self.comments = boxes;
     }
 
     /// The request, for the run that redoes the pull request.

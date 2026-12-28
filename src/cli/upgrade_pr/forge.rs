@@ -8,7 +8,7 @@ use std::process::Command;
 
 use async_trait::async_trait;
 use eyre::{Result, WrapErr, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Settings;
 
@@ -348,12 +348,15 @@ pub(super) struct User {
     pub id: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct Comment {
+/// A run in a group's `dir` gets those whose box it answers as JSON.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(in crate::cli) struct Comment {
     pub id: u64,
     pub body: Option<String>,
+    #[serde(skip)]
     pub user: Option<User>,
     /// What the author is to the repository, where the service says so.
+    #[serde(skip)]
     pub association: String,
     pub updated_at: Option<String>,
 }

@@ -434,6 +434,38 @@ assert "git -C $REMOTE log -1 --format=%s mise/upgrade-hex" "someone's commit"
 assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-rebase 2 2>&1" "replacing the commits mise did not make on mise/upgrade-hex"
 assert_fail "git -C $REMOTE cat-file -e mise/upgrade-hex:someone.txt"
 assert_contains "state '.notes[1].body'" '- [ ] <!-- mise rebase -->'
+# Nor does the run in a group's directory, which checks later, take a box that
+# changed since for the one that started the rebase.
+mkdir sub ../bin
+printf '[deps.hex.upgrade]\nfiles = ["hex.lock"]\nrun = "echo sub >hex.lock"\n' >sub/mise.toml
+echo start >sub/hex.lock
+sed -i.bak 's/^\[upgrade_prs.groups.hex\]$/&\ndir = "sub"/' mise.toml
+rm mise.toml.bak
+mise trust -q sub
+git add mise.toml sub
+git commit -qm "a group in a directory"
+git push -q "$REMOTE" HEAD:main
+# The run looks up the directory's repository between the two checks.
+cat >../bin/git <<SH
+#!/usr/bin/env bash
+if [[ "\$1 \$2 \$3" == "-C "*"/sub rev-parse" && ! -e "$PWD/../edited" ]]; then
+  touch "$PWD/../edited"
+  sh "$PWD/../edit.sh" >/dev/null
+fi
+exec "$(command -v git)" "\$@"
+SH
+chmod +x ../bin/git
+tick 2
+change edit 2 '{"updated_at": "sooner"}'
+tip="$(git -C "$REMOTE" rev-parse mise/upgrade-hex)"
+assert_fail_contains "PATH=\"$PWD/../bin:\$PATH\" mise upgrade --pr --pr-rebase 2 2>&1" "the rebase box of merge request !2 changed during the run, so it was not rebased"
+assert "test -e ../edited && git -C $REMOTE rev-parse mise/upgrade-hex" "$tip"
+assert_contains "state '.notes[1].body'" '- [x] <!-- mise rebase -->'
+assert_contains "mise upgrade --pr --pr-rebase 2" "/2"
+assert "git -C $REMOTE show mise/upgrade-hex:sub/hex.lock" "sub"
+assert_contains "state '.notes[1].body'" '- [ ] <!-- mise rebase -->'
+git revert --no-edit HEAD >/dev/null
+git push -q "$REMOTE" HEAD:main
 # A merge request from a fork is never redone.
 change request 2 '{"source_project_id": 5}'
 assert_fail_contains "mise upgrade --pr --pr-rebase 2" "merge request !2 does not come from a branch of team/sub/app"
