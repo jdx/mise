@@ -41,6 +41,11 @@ template writes its rendered content and gives the target the source file's
 permissions, or the ones [`permissions`](/dotfiles/lifecycle.html#permissions) sets. A later apply
 also repairs changed permissions.
 
+`env` holds the environment mise started with, plus the values your config sets
+in [`[env]`](/environments/), which win when both set a variable. Entries with
+[`tools = true`](/environments/#lazy-eval) are not included. A
+project's `[env]` also applies to your global dotfiles when you run mise there.
+
 `exec()` finds the installed tools of your [`[tools]`](/dev-tools/) on `PATH`,
 even when the shell you run mise from has not activated them. It also gets the
 variables those tools set, such as `JAVA_HOME`, but not your `[env]`. A tool that is not

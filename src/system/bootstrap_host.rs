@@ -153,6 +153,22 @@ impl BootstrapConfig for Config {
         Config::bootstrap_tera_ctx(self, config_path)
     }
 
+    fn env(&self) -> EnvMap {
+        let mut env = crate::env::PRISTINE_ENV.clone();
+        // a view of the loaded config, such as one a dry run simulates, has not resolved its own
+        // env, which can run commands
+        let loaded = Config::maybe_get();
+        let results = self
+            .env_results_cached()
+            .or_else(|| loaded.as_ref()?.env_results_cached());
+        if let Some(results) = results {
+            env.retain(|key, _| !results.env_remove.contains(key));
+            let set = results.env.iter();
+            env.extend(set.map(|(key, (value, _))| (key.clone(), value.clone())));
+        }
+        env
+    }
+
     fn bootstrap_dry_run_unresolved_vars(&self, config_path: &Path) -> &IndexSet<String> {
         Config::bootstrap_dry_run_unresolved_vars(self, config_path)
     }

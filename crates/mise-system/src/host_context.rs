@@ -6,10 +6,13 @@
 //! reads it back and adds the host's own hostname and login user. A local
 //! bootstrap, which has no inventory entry, describes this machine instead.
 
+use std::path::Path;
 use std::sync::{LazyLock, RwLock};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+
+use crate::host::Config;
 
 /// The environment variable that carries an inventory entry to its host.
 pub const ENV_VAR: &str = "MISE_BOOTSTRAP_HOST";
@@ -101,6 +104,15 @@ static HOST: LazyLock<RwLock<TemplateHost>> = LazyLock::new(|| {
 pub(crate) fn insert(context: &mut tera::Context) {
     let host = HOST.read().unwrap_or_else(|err| err.into_inner());
     context.insert("bootstrap", &serde_json::json!({ "host": &*host }));
+}
+
+/// The context the content of a dotfile renders with, as the config at `config_path` declares it:
+/// the bootstrap context, with `[env]` in `env`.
+pub(crate) fn dotfile_context(config: &Config, config_path: &Path) -> tera::Context {
+    let mut context = config.bootstrap_tera_ctx(config_path).clone();
+    context.insert("env", &config.env());
+    insert(&mut context);
+    context
 }
 
 /// Whether `mise bootstrap remote` started this bootstrap, so `bootstrap.host.name` is an
