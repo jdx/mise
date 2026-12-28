@@ -58,6 +58,12 @@ pub enum Error {
     },
 }
 
+/// What a backend resolves a tool from did not answer, or was not asked because mise is
+/// offline. Nothing was received that could be wrong.
+#[derive(Debug, Error)]
+#[error("its source can't be reached")]
+pub(crate) struct Unreachable;
+
 /// Why a config file is refused, carried by [`Error::UntrustedConfig`] so the places that skip an
 /// untrusted config can say what to do about it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

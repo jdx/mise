@@ -42,8 +42,8 @@ use serde::{Deserialize, Serialize};
 use super::deps::upgrade as deps_upgrade;
 use super::deps::upgrade::group::{Package, Request, Selection};
 use super::deps::upgrade::limits::Limits;
-use super::upgrade_pr::Outcome;
 use super::upgrade_pr::dashboard::{self, Status, Waiting};
+use super::upgrade_pr::{Comment, Outcome};
 use crate::args::ToolArg;
 use crate::config::config_file::config_root::spelled_project;
 use crate::config::shared_upgrade_prs::{self, SharedSource};
@@ -95,6 +95,11 @@ pub(super) struct Declared {
     /// file to write what the dashboard says about that group to.
     #[serde(default)]
     status_report: Option<PathBuf>,
+    /// Handed down by the run that started this one in a group's `dir`: the
+    /// ticked rebase boxes that it answers. This run checks later, and could
+    /// find newer ones.
+    #[serde(default)]
+    rebase_boxes: Vec<Comment>,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
@@ -121,6 +126,7 @@ impl Declared {
             shared_providers: Default::default(),
             left_out: Default::default(),
             status_report: None,
+            rebase_boxes: vec![],
             inherited: false,
         })
     }
@@ -423,6 +429,7 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             left_out: Default::default(),
             config: table,
             status_report: None,
+            rebase_boxes: vec![],
             inherited: false,
         })
     });
@@ -1145,10 +1152,15 @@ fn excluded_actions(groups: &[(&str, &UpgradePrGroup)]) -> Vec<String> {
 /// can be a request made since.
 pub(super) async fn run(
     args: Args,
-    declared: Declared,
-    request: Option<super::upgrade_pr::RebaseRequest>,
+    mut declared: Declared,
+    mut request: Option<super::upgrade_pr::RebaseRequest>,
 ) -> Result<()> {
     Settings::get().ensure_experimental(mise_config::experimental::UPGRADE_PRS.what)?;
+    if args.rebase_report.is_some()
+        && let Some(request) = &mut request
+    {
+        request.answer(std::mem::take(&mut declared.rebase_boxes));
+    }
     // Set once the request is finished: by this run, or by one in a group's dir
     // that reports it published it, even if it failed afterwards. Otherwise
     // unticking is up to this run.
@@ -1249,6 +1261,7 @@ async fn run_groups(
         shared_providers,
         left_out,
         status_report,
+        rebase_boxes: _,
         inherited,
     } = declared
         // A rebase goes by the branch, so it can be for any group.
@@ -1478,6 +1491,7 @@ async fn run_groups(
                     shared_providers: shared_providers.clone(),
                     left_out: left_out.clone(),
                     status_report: None,
+                    rebase_boxes: request.map_or_else(Vec::new, |request| request.boxes().to_vec()),
                     inherited: true,
                 },
                 name,
@@ -2104,7 +2118,7 @@ fn package_title(package: &Package) -> String {
     match (&package.to, package.provider.as_str()) {
         // A requirement reads well in a title; what another provider moves to
         // may be a digest.
-        (Some(to), "cargo" | "npm") => format!("Update {} to {to}", package.name),
+        (Some(to), "cargo" | "npm" | "go") => format!("Update {} to {to}", package.name),
         _ => format!("Update {}", package.name),
     }
 }
@@ -2185,7 +2199,8 @@ async fn publish_job(
     let rebase = ctx
         .rebase
         .filter(|rebase| rebase.branch == job.branch)
-        .map(|rebase| rebase.number);
+        .map(|rebase| rebase.asked());
+    let rebases = rebase.is_some();
     // A breaking update split off has a branch of its own.
     let automerge = if job.branch == group_branch(ctx.config, name) {
         ctx.config.automerge(group)
@@ -2220,9 +2235,9 @@ async fn publish_job(
         only,
         fixup_authors: ctx.config.fixup_authors.clone(),
         // Only the requested pull request answers the request.
-        published: match rebase {
-            Some(_) => ctx.rebased.clone(),
-            None => Default::default(),
+        published: match rebases {
+            true => ctx.rebased.clone(),
+            false => Default::default(),
         },
         automerge,
         release_notes: Some(ctx.config.release_notes()),
