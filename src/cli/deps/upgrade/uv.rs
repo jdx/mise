@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use regex::Regex;
 use serde::Deserialize;
 use toml_edit::{Array, Document, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
@@ -44,6 +45,57 @@ struct Locked {
     version: Option<String>,
     #[serde(default)]
     source: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    metadata: Metadata,
+}
+
+/// What uv found that a package of the project requires.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case", default)]
+struct Metadata {
+    requires_dist: Vec<Requires>,
+}
+
+#[derive(Deserialize)]
+struct Requires {
+    name: String,
+    #[serde(default)]
+    extras: Vec<String>,
+    marker: Option<String>,
+    specifier: Option<String>,
+    url: Option<String>,
+    /// Where it is, if that is not an index.
+    #[serde(flatten)]
+    place: BTreeMap<String, toml::Value>,
+}
+
+impl Requires {
+    /// Whether it is from a place that `requirement` cannot say.
+    fn is_elsewhere(&self) -> bool {
+        let mut kinds = ["git", "path", "directory", "editable", "virtual"].iter();
+        kinds.any(|kind| self.place.contains_key(*kind))
+    }
+
+    /// The extra it is for, if any, and how a manifest would have it.
+    fn requirement(&self) -> (Option<String>, String) {
+        static EXTRA: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?: and )?\bextra == '([^']*)'(?: and )?").unwrap());
+        let mut text = self.name.clone();
+        if !self.extras.is_empty() {
+            text.push_str(&format!("[{}]", self.extras.join(",")));
+        }
+        match &self.url {
+            Some(url) => text.push_str(&format!(" @ {url}")),
+            None => text.push_str(self.specifier.as_deref().unwrap_or_default()),
+        }
+        let marker = self.marker.as_deref().unwrap_or_default();
+        let extra = EXTRA.captures(marker).map(|found| normalize(&found[1]));
+        let marker = EXTRA.replace_all(marker, "");
+        if !marker.is_empty() {
+            text.push_str(&format!(" ; {marker}"));
+        }
+        (extra, text)
+    }
 }
 
 impl Lock {
@@ -55,16 +107,42 @@ impl Lock {
         let packages = self.package.iter().filter(|package| package.name == name);
         packages.filter_map(|p| p.version.as_deref()).collect()
     }
+
+    /// What the build backend of the project in `manifest` told uv that it requires,
+    /// each with the extra it is for. The manifest only says that there can be some,
+    /// and to ask again would run code of the project.
+    fn dynamic(&self, manifest: &dyn TableLike) -> Vec<(Option<String>, String, &Requires)> {
+        let project = manifest.get("project").and_then(Item::as_table_like);
+        let get = |key| project.and_then(|project| project.get(key));
+        let keys = get("dynamic").and_then(Item::as_array);
+        let keys = keys.into_iter().flatten().filter_map(Value::as_str);
+        let keys: BTreeSet<_> = keys.collect();
+        let name = get("name").and_then(Item::as_str).map(normalize);
+        let mut packages = self.package.iter();
+        let own = packages.find(|package| Some(&package.name) == name.as_ref() && package.is_own());
+        let all = own.into_iter().flat_map(|own| &own.metadata.requires_dist);
+        let all = all.map(|requires| (requires.requirement(), requires));
+        all.filter(|((extra, _), _)| match extra {
+            None => keys.contains("dependencies"),
+            Some(_) => keys.contains("optional-dependencies"),
+        })
+        .map(|((extra, text), requires)| (extra, text, requires))
+        .collect()
+    }
+}
+
+impl Locked {
+    /// Whether it is a directory, as those of the project are.
+    fn is_own(&self) -> bool {
+        let mut own = ["editable", "virtual", "directory"].iter();
+        own.any(|kind| self.source.contains_key(*kind))
+    }
 }
 
 /// The packages the uv.lock in `text` holds, but for the project's own.
 pub(super) fn locked_names(text: &str) -> Result<BTreeSet<String>> {
     let packages = Lock::parse(text)?.package.into_iter();
-    let is_own = |package: &Locked| {
-        let mut own = ["editable", "virtual", "directory"].iter();
-        own.any(|kind| package.source.contains_key(*kind))
-    };
-    let others = packages.filter(|package| !is_own(package));
+    let others = packages.filter(|package| !package.is_own());
     Ok(others.map(|package| package.name).collect())
 }
 
@@ -225,8 +303,16 @@ impl Project {
         }
         let dependencies = own.and_then(|own| own.get("dependencies"));
         let dependencies = dependencies.and_then(Item::as_array);
-        project["dependencies"] = toml_edit::value(dependencies.map(rewrite).unwrap_or_default());
-        let extras = rewrite_all(own.and_then(|own| own.get("optional-dependencies")));
+        let mut dependencies = dependencies.map(rewrite).unwrap_or_default();
+        let mut extras = rewrite_all(own.and_then(|own| own.get("optional-dependencies")));
+        // No edit can raise what the build backend gives, so it stays a limit.
+        for (extra, list) in self.dynamic(lock, doc.as_table(), own_name)? {
+            match extra {
+                None => dependencies.extend(list),
+                Some(extra) => extras[&extra] = toml_edit::value(Array::from_iter(list)),
+            }
+        }
+        project["dependencies"] = toml_edit::value(dependencies);
         project["optional-dependencies"] = Item::Table(extras);
 
         let mut groups = rewrite_all(doc.get("dependency-groups"));
@@ -249,14 +335,23 @@ impl Project {
                 .and_then(|project| project.get("name"));
             let name = name.and_then(Item::as_str).map(normalize);
             let own = name.as_deref();
+            let is_other = |text: &str| {
+                let requirement = Requirement::parse(text);
+                own.is_none() || requirement.is_none_or(|r| Some(r.name.as_str()) != own)
+            };
+            let mut lists = vec![];
             for (kind, list) in named_lists(member) {
                 let list = list.iter().filter_map(Value::as_str);
                 // A group a member includes is a list of its own here already.
-                let list = list.filter(|text| {
-                    let requirement = Requirement::parse(text);
-                    own.is_none() || requirement.is_none_or(|r| Some(r.name.as_str()) != own)
-                });
+                let list = list.filter(|text| is_other(text));
                 let list = list.flat_map(|text| self.relax(text, relaxed, None));
+                lists.push((kind, list.collect_vec()));
+            }
+            for (extra, mut list) in self.dynamic(lock, member, None)? {
+                list.retain(|text| is_other(text));
+                lists.push((extra.map(|extra| ("extra", extra)), list));
+            }
+            for (kind, list) in lists {
                 let group = match &kind {
                     None => format!("{prefix}-{i}"),
                     Some((kind, name)) => format!("{prefix}-{i}-{kind}-{name}"),
@@ -264,7 +359,6 @@ impl Project {
                 if let Some(own) = own {
                     moved.insert((own.to_string(), kind), group.clone());
                 }
-                let list = list.collect_vec();
                 match groups.get_mut(&group).and_then(Item::as_array_mut) {
                     Some(known) => known.extend(list),
                     None => groups[&group] = toml_edit::value(Array::from_iter(list)),
@@ -344,6 +438,29 @@ impl Project {
         copy["dependency-groups"] = Item::Table(groups);
         copy["tool"] = Item::Table(tool);
         Ok(copy.to_string())
+    }
+
+    /// What the build backend of the project in `manifest` says it requires, as the
+    /// copy has it, by the extra it is for.
+    fn dynamic(
+        &self,
+        lock: &Lock,
+        manifest: &dyn TableLike,
+        own: Option<&str>,
+    ) -> Result<BTreeMap<Option<String>, Vec<String>>> {
+        let mut found: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (extra, text, requires) in lock.dynamic(manifest) {
+            // An index could have another package of that name.
+            if requires.is_elsewhere() && !self.manifests.local.contains(&requires.name) {
+                bail!(
+                    "cannot look for releases: only the build backend of the project says where {} is",
+                    requires.name
+                );
+            }
+            let list = found.entry(extra).or_default();
+            list.extend(self.relax(&text, &BTreeSet::new(), own));
+        }
+        Ok(found)
     }
 
     /// `text`, a requirement, as the copy has it, if it does.
@@ -844,6 +961,62 @@ sibling = { path = "../sibling" }
         assert_eq!(skipped.collect_vec(), ["numpy", "odd"]);
         let local = project.manifests.local.iter().map(String::as_str);
         assert_eq!(local.collect_vec(), ["demo", "direct", "sibling"]);
+    }
+
+    #[test]
+    fn what_a_build_backend_requires_limits_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let manifest = "[project]\nname = 'My_App'\ndynamic = ['dependencies', 'optional-dependencies']\n[dependency-groups]\ndev = ['django==4.2']\n";
+        let copy = |manifest: &str, requires: &str| {
+            let project = Project::read(&project(&root, manifest)).unwrap();
+            let lock = format!(
+                "[[package]]\nname = 'my-app'\nsource = {{ editable = '.' }}\n[package.metadata]\nrequires-dist = [{requires}]"
+            );
+            let lock = Lock::parse(&lock).unwrap();
+            let copy = project.relaxed(&["django"].into(), &lock, &std::env::temp_dir());
+            copy.map(|copy| copy.parse::<toml::Table>().unwrap())
+        };
+        let list = |table: &toml::Table, key: &str| {
+            let list = table["project"].get(key).cloned();
+            list.map(|list| list.to_string()).unwrap_or_default()
+        };
+        let requires = r#"
+            { name = "django", extras = ["argon2"], specifier = "<6" },
+            { name = "six", marker = "python_full_version < '3.12'", specifier = ">=1" },
+            { name = "direct", url = "https://example.com/direct.whl" },
+            { name = "attrs", marker = "python_full_version < '3.12' and extra == 'Old_One'", specifier = "<25" },
+            { name = "idna", marker = "extra == 'Old_One'", specifier = "<3" },
+        "#;
+        let all = copy(manifest, requires).unwrap();
+        assert_eq!(
+            all["project"]["dependencies"],
+            toml::Value::from(vec![
+                "django[argon2]<6",
+                "six>=1 ; python_full_version < '3.12'",
+                "direct @ https://example.com/direct.whl",
+            ])
+        );
+        assert_eq!(
+            all["project"]["optional-dependencies"]["old-one"],
+            toml::Value::from(vec!["attrs<25 ; python_full_version < '3.12'", "idna<3"])
+        );
+        assert!(
+            all["dependency-groups"]["dev"]
+                .to_string()
+                .contains(">=4.2")
+        );
+        // The manifest has what is not dynamic.
+        let own = manifest.replace("'dependencies', ", "");
+        assert_eq!(list(&copy(&own, requires).unwrap(), "dependencies"), "[]");
+        let git = "{ name = 'tool', git = 'https://example.com/tool' }";
+        assert!(copy(manifest, git).is_err());
+        let named =
+            format!("{manifest}[tool.uv.sources]\ntool = {{ git = 'https://example.com/tool' }}\n");
+        assert_eq!(
+            list(&copy(&named, git).unwrap(), "dependencies"),
+            r#"["tool"]"#
+        );
     }
 
     #[test]
