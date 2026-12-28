@@ -12,7 +12,7 @@ use tokio::sync::OnceCell;
 use url::Url;
 
 use super::super::ci::docker::unavailable;
-use super::super::pins::Release;
+use super::super::pins::{Release, status};
 use super::super::xml;
 use crate::http::{HTTP, same_server};
 
@@ -141,7 +141,7 @@ impl Repo {
             .await;
         match reply {
             Ok(text) => Ok(Some(text)),
-            Err(err) if crate::http::error_code(&err) == Some(404) => Ok(None),
+            Err(err) if status(&err) == Some(404) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -173,11 +173,7 @@ impl Repo {
         let reply = match reply {
             Ok(reply) => reply,
             // A version without a date waits. Not every server takes a HEAD.
-            Err(err)
-                if !self.is_public()
-                    || unavailable(&err)
-                    || crate::http::error_code(&err) == Some(405) =>
-            {
+            Err(err) if !self.is_public() || unavailable(&err) || status(&err) == Some(405) => {
                 debug!("asking {} for a date: {err:#}", self.id);
                 return Ok(None);
             }

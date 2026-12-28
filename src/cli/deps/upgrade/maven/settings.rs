@@ -18,11 +18,13 @@ struct Mirror {
     of: Vec<String>,
 }
 
+/// In a list of profiles, stands for all of them.
+const ANY: &str = "*";
+
 #[derive(Default)]
 pub(super) struct Settings {
     mirrors: Vec<Mirror>,
     logins: BTreeMap<String, Login>,
-    active: Vec<String>,
     pub repositories: pom::Repositories,
 }
 
@@ -75,7 +77,19 @@ impl Mirror {
 }
 
 impl Settings {
-    /// Reads `text`, in which the profiles in `active` are active too.
+    /// The profiles that `text` turns on, in any of the files.
+    fn active(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<String>> {
+        let doc = xml::parse(text)?;
+        let lists = xml::children(doc.root_element(), "activeProfiles");
+        let names = lists.flat_map(|list| xml::children(list, "activeProfile"));
+        let names = names.filter_map(|node| node.text());
+        // Any profile can be the one with a name that is not known.
+        Ok(names
+            .map(|name| expand(name.trim(), env).unwrap_or_else(|| ANY.into()))
+            .collect())
+    }
+
+    /// Reads `text`, with the repositories of the profiles in `active`.
     fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>, active: &[String]) -> Result<Self> {
         let doc = xml::parse(text)?;
         let root = doc.root_element();
@@ -126,9 +140,7 @@ impl Settings {
             }
             settings.logins.insert(id, login);
         }
-        let own = entries("activeProfiles", "activeProfile");
-        let own = own.filter_map(|node| Some(node.text()?.trim().to_string()));
-        settings.active = own.chain(active.iter().cloned()).collect();
+        let is_active = |id: String| active.iter().any(|name| *name == id || name == ANY);
         for profile in entries("profiles", "profile") {
             // By the machine or a property, which mise does not work out, counts as
             // active: without its repositories, the name of a private package could
@@ -139,7 +151,7 @@ impl Settings {
                     node.tag_name().name() != "activeByDefault"
                         || node.text().is_some_and(|text| text.trim() == "true")
                 });
-            if by_itself || value(profile, "id").is_some_and(|id| settings.active.contains(&id)) {
+            if by_itself || value(profile, "id").is_some_and(is_active) {
                 let expanded = |url: &str| expand(url, env).unwrap_or_else(|| url.to_string());
                 let found = pom::repositories(profile, &expanded);
                 settings.repositories.extend(found);
@@ -173,19 +185,19 @@ impl Settings {
             Some(path) => Some(root.join(path)),
             None => installed(tools),
         };
-        let mut settings = Self {
-            active: profiles(&config),
-            ..Self::default()
-        };
+        let env = |name: &str| tools.var(name);
+        let mut active = profiles(&config);
+        let mut texts = vec![];
         for path in [user, global].into_iter().flatten() {
-            let read = || -> Result<Self> {
-                let (text, _) = xml::decoded(std::fs::read(&path)?);
-                Self::parse(&text, &|name| tools.var(name), &settings.active)
-            };
-            let read = read().wrap_err_with(|| format!("reading {}", path.display()))?;
-            let active = read.active.clone();
-            settings.extend(read);
-            settings.active = active;
+            let what = || format!("reading {}", path.display());
+            let (text, _) = xml::decoded(std::fs::read(&path).wrap_err_with(what)?);
+            active.extend(Self::active(&text, &env).wrap_err_with(what)?);
+            texts.push((path, text));
+        }
+        let mut settings = Self::default();
+        for (path, text) in texts {
+            let read = Self::parse(&text, &env, &active);
+            settings.extend(read.wrap_err_with(|| format!("reading {}", path.display()))?);
         }
         Ok(settings)
     }
@@ -218,9 +230,35 @@ fn installed(tools: &Tools) -> Option<PathBuf> {
     files.into_iter().find(|file| file.is_file())
 }
 
+/// The arguments in a maven.config. Maven 3.9 has one in each line, and older ones
+/// have any number, so what follows one that is no flag belongs to it.
+fn args(config: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec![];
+    for line in config
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+    {
+        for (at, word) in line.split_whitespace().enumerate() {
+            match args.last_mut() {
+                Some(last) if at > 0 && !word.starts_with('-') => {
+                    if last.starts_with('-') && !last.contains('=') {
+                        args.push(word.to_string());
+                    } else {
+                        last.push(' ');
+                        last.push_str(word);
+                    }
+                }
+                _ => args.push(word.to_string()),
+            }
+        }
+    }
+    args
+}
+
 /// The profiles that a maven.config turns on.
 fn profiles(config: &str) -> Vec<String> {
-    let mut args = config.split_whitespace();
+    let args = args(config);
+    let mut args = args.iter().map(String::as_str);
     let mut profiles = vec![];
     while let Some(arg) = args.next() {
         let list = match arg {
@@ -238,7 +276,8 @@ fn profiles(config: &str) -> Vec<String> {
 
 /// The settings file that a maven.config names with one of `flags`.
 fn named(config: &str, flags: [&str; 2]) -> Option<PathBuf> {
-    let mut args = config.split_whitespace();
+    let args = args(config);
+    let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         if flags.contains(&arg) {
             return args.next().map(PathBuf::from);
@@ -271,10 +310,30 @@ mod tests {
   <activeProfiles><activeProfile>on</activeProfile></activeProfiles>
 </settings>"#;
 
+    /// `text`, with the profiles it turns on and `more`.
+    fn read(text: &str, env: &dyn Fn(&str) -> Option<String>, more: &[String]) -> Settings {
+        let mut active = Settings::active(text, env).unwrap();
+        active.extend_from_slice(more);
+        Settings::parse(text, env, &active).unwrap()
+    }
+
+    #[test]
+    fn a_profile_can_be_on_by_a_variable() {
+        let text = SETTINGS.replace("<activeProfile>on<", "<activeProfile>${env.P}<");
+        let count = |value: Option<&str>| {
+            let settings = read(&text, &|_| value.map(str::to_string), &[]);
+            settings.repositories.packages.len()
+        };
+        assert_eq!(count(Some("off")), 1);
+        assert_eq!(count(Some("none")), 0);
+        // It can be any of them.
+        assert_eq!(count(None), 2);
+    }
+
     #[test]
     fn a_mirror_takes_the_place_of_a_repository() {
         let env = |name: &str| (name == "TOKEN").then(|| "secret".to_string());
-        let settings = Settings::parse(SETTINGS, &env, &[]).unwrap();
+        let settings = read(SETTINGS, &env, &[]);
         let applied = |id: &str, url: &str| settings.applied(Repo::new(id, url));
         let central = settings.applied(Repo::central());
         assert_eq!(central.id, "one");
@@ -289,21 +348,21 @@ mod tests {
 
     #[test]
     fn the_user_comes_before_the_installation() {
-        let read = |text: &str, active: &[String]| Settings::parse(text, &|_| None, active);
+        let read = |text: &str, active: &[String]| read(text, &|_| None, active);
         let mirrors = |id: &str, url: &str| {
             format!(
                 "<settings><mirrors><mirror><id>{id}</id><mirrorOf>*</mirrorOf><url>{url}</url></mirror></mirrors></settings>"
             )
         };
-        let mut user = read(&mirrors("a", "https://user.example"), &[]).unwrap();
-        user.extend(read(&mirrors("a", "https://global.example"), &[]).unwrap());
+        let mut user = read(&mirrors("a", "https://user.example"), &[]);
+        user.extend(read(&mirrors("a", "https://global.example"), &[]));
         let repo = user.applied(Repo::central());
         assert!(repo.place == Repo::new("a", "https://user.example").place);
         // The user can turn on a profile that the installation has.
-        let global = read(SETTINGS, &["off".into()]).unwrap();
+        let global = read(SETTINGS, &["off".into()]);
         assert_eq!(global.repositories.packages.len(), 2);
         let blocked = "<settings><mirrors><mirror><id>no</id><mirrorOf>external:http:*</mirrorOf><url>http://0.0.0.0/</url><blocked>true</blocked></mirror></mirrors></settings>";
-        let blocked = read(blocked, &[]).unwrap();
+        let blocked = read(blocked, &[]);
         let repo = blocked.applied(Repo::new("x", "http://corp.example"));
         assert!(matches!(repo.place, Place::Unknown(_)));
         assert!(blocked.applied(Repo::central()).is_public());
@@ -313,7 +372,7 @@ mod tests {
     fn a_profile_can_be_on_without_being_listed() {
         let count = |activation: &str, active: &[String]| {
             let text = SETTINGS.replace("<id>off</id>", &format!("<id>off</id>{activation}"));
-            let settings = Settings::parse(&text, &|_| None, active).unwrap();
+            let settings = read(&text, &|_| None, active);
             settings.repositories.packages.len()
         };
         let when = |text: &str| format!("<activation>{text}</activation>");
@@ -337,6 +396,9 @@ mod tests {
     #[test]
     fn a_config_can_name_the_settings() {
         let user = |config: &str| named(config, ["-s", "--settings"]);
+        assert_eq!(user("# -s old.xml\n-T4"), None);
+        assert_eq!(user("-T 4 -s\nmy own.xml"), Some("my own.xml".into()));
+        assert_eq!(user("-s my own.xml -B"), Some("my own.xml".into()));
         assert_eq!(
             user("-T4\n-s .mvn/settings.xml"),
             Some(".mvn/settings.xml".into())

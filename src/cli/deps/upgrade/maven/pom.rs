@@ -80,6 +80,10 @@ pub(super) struct Pom {
     pub parent: Option<Parent>,
     /// Every place that defines each property.
     pub properties: BTreeMap<String, Vec<Value>>,
+    /// The properties that a profile sets.
+    pub profiled: BTreeSet<String>,
+    /// The properties that are a part of a version.
+    pub parts: BTreeSet<String>,
     pub uses: Vec<Use>,
     pub repositories: Repositories,
 }
@@ -106,6 +110,13 @@ pub(super) fn wanted(value: Value) -> Option<Wanted> {
         && text.bytes().any(|b| b.is_ascii_digit())
         && !text.to_ascii_uppercase().ends_with("-SNAPSHOT");
     is_version.then_some(Wanted::Literal(value))
+}
+
+/// The names of the properties in `text`.
+fn properties_in(text: &str) -> Vec<String> {
+    let names = text.split("${").skip(1);
+    let names = names.filter_map(|rest| rest.split_once('}'));
+    names.map(|(name, _)| name.to_string()).collect()
 }
 
 /// The repositories that `node`, a project or a profile, adds. `expanded` writes
@@ -197,6 +208,9 @@ impl Pom {
                         text: String::new(),
                         span: property.range(),
                     });
+                    if owner == Some("profile") {
+                        pom.profiled.insert(name.clone());
+                    }
                     pom.properties.entry(name).or_default().push(value);
                 }
             }
@@ -232,8 +246,15 @@ impl Pom {
                 continue;
             }
             let group = (name == "plugin").then_some("org.apache.maven.plugins");
-            let version = child(node, "version");
-            let version = version.and_then(|version| wanted(xml::text(source, version)?));
+            let version = child(node, "version").and_then(|version| xml::text(source, version));
+            let names = version
+                .iter()
+                .flat_map(|version| properties_in(&version.text));
+            let names: Vec<_> = names.collect();
+            let version = version.and_then(wanted);
+            if version.is_none() {
+                pom.parts.extend(names);
+            }
             if let (Some(package), Some(version)) = (package(node, group), version) {
                 pom.uses.push(Use {
                     kind,

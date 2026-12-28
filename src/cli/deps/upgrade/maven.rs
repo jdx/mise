@@ -125,11 +125,11 @@ impl Project {
         }
         let mut pins = vec![];
         let mut used_by: BTreeMap<Taken, BTreeSet<_>> = BTreeMap::new();
+        // The versions that modules of the project have.
+        let mut own = BTreeSet::new();
         for (path, pom) in &project.poms {
             for used in &pom.uses {
-                if project.own.contains_key(&used.package) {
-                    continue;
-                }
+                let is_own = project.own.contains_key(&used.package);
                 let place = match &used.version {
                     Wanted::Literal(value) => Some((path.as_path(), value.clone())),
                     Wanted::Property(name) => project.property(path, name),
@@ -137,6 +137,10 @@ impl Project {
                 let Some((at, value)) = place else {
                     continue;
                 };
+                if is_own {
+                    own.insert((at.to_owned(), value.span.start));
+                    continue;
+                }
                 let package = used.package.to_string();
                 let taken = (at.to_owned(), value.span.start, package.clone());
                 let users = used_by.entry(taken).or_default();
@@ -153,6 +157,7 @@ impl Project {
             let mut excluded = exclude.iter();
             !excluded.any(|p| pin.path.starts_with(p.strip_prefix(".").unwrap_or(p)))
                 && project.files.contains_key(&pin.path)
+                && !own.contains(&(pin.path.clone(), pin.span.start))
         });
         project.pins = pins::merged(pins);
         project.used = used_by;
@@ -196,9 +201,17 @@ impl Project {
     /// The version in the property `name` as the file at `path` has it, when one
     /// place says so.
     fn property<'a>(&'a self, path: &'a Path, name: &str) -> Option<(&'a Path, Value)> {
+        // It would change a version that mise does not check.
+        if self.poms.values().any(|pom| pom.parts.contains(name)) {
+            return None;
+        }
         let mut chain = self.chain(path).into_iter();
-        let (path, values) =
-            chain.find_map(|(path, pom)| Some((path, pom.properties.get(name)?)))?;
+        let (path, pom, values) =
+            chain.find_map(|(path, pom)| Some((path, pom, pom.properties.get(name)?)))?;
+        // Without the profile, it is what a parent says.
+        if pom.profiled.contains(name) {
+            return None;
+        }
         // A profile can have another one.
         let [value] = values.as_slice() else {
             return None;
@@ -441,6 +454,11 @@ impl Registry for Repos {
         version::order(a, b)
     }
 
+    /// A version is a part of the address, so the text counts.
+    fn same(&self, a: &str, b: &str) -> bool {
+        a == b
+    }
+
     fn follows(&self, from: &str, to: &str) -> bool {
         version::follows(from, to)
     }
@@ -584,6 +602,35 @@ mod tests {
             dependency("a:x", "${v}")
         );
         assert_eq!(pins(&[("pom.xml", pom("app", &text))]), []);
+    }
+
+    #[test]
+    fn a_property_that_more_depends_on_stays() {
+        let own = "<properties><v>1.0</v></properties>";
+        // A profile of the child sets it, and without that it is the parent's.
+        let child = "<profiles><profile><properties><v>2.0</v></properties></profile></profiles>";
+        let files = |child: &str, more: &str| {
+            let uses = dependency("a:x", "${v}");
+            pins(&[
+                ("pom.xml", pom("parent", own)),
+                ("app/pom.xml", pom("app", &format!("{PARENT}{child}{uses}"))),
+                (
+                    "lib/pom.xml",
+                    pom("lib", &format!("<version>1.0</version>{more}")),
+                ),
+            ])
+        };
+        assert_eq!(files("", "").len(), 1);
+        assert_eq!(files(child, ""), []);
+        assert_eq!(files("", &dependency("a:y", "${v}-beta")), []);
+        let both = format!("{}{own}", dependency("com.acme:lib", "${v}"));
+        assert_eq!(
+            pins(&[
+                ("pom.xml", pom("app", &(both + &dependency("a:x", "${v}")))),
+                ("lib/pom.xml", pom("lib", "<version>1.0</version>")),
+            ]),
+            []
+        );
     }
 
     #[test]
