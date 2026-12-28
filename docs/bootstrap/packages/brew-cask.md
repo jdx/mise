@@ -256,9 +256,9 @@ installed.
 This hands the cask to Homebrew, as [casks installed by
 Homebrew](#casks-installed-by-homebrew) describes: mise leaves it alone from then
 on, and `apply`, `upgrade` and `prune` skip it. A cask mise installed earlier
-gets the metadata on the next `apply`. Casks from third-party taps stay with
-mise, because Homebrew's record names only the token and would look it up in
-`homebrew/cask`.
+gets the metadata on the next `apply`, or after `upgrade` updates it. Casks from
+third-party taps stay with mise, because Homebrew's record names only the token
+and would look it up in `homebrew/cask`.
 
 The [application directory](#overriding-the-application-directory) carries over.
 mise records where it put the app in `.metadata/config.json`, as
