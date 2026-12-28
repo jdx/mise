@@ -9,6 +9,19 @@ use toml_edit::{Document, Item, TableLike};
 use super::script::{Found, Name};
 use crate::cli::deps::upgrade::maven::repo::Package;
 
+/// A version that packages of a catalog share.
+pub(super) struct Shared {
+    /// The name that scripts use for it, after `versions.`.
+    pub accessor: String,
+    pub version: String,
+    pub span: Range<usize>,
+}
+
+pub(super) struct Catalog {
+    pub found: Vec<Found>,
+    pub versions: Vec<Shared>,
+}
+
 /// A version and where it is, when it is written out.
 fn version(text: &str, item: &Item) -> Option<(String, Range<usize>)> {
     let item = match item.as_table_like() {
@@ -63,7 +76,7 @@ fn plugin(item: &Item) -> Option<Name> {
     Name::plugin(id)
 }
 
-pub(super) fn read(text: &str) -> Result<Vec<Found>> {
+pub(super) fn read(text: &str) -> Result<Catalog> {
     let doc = Document::parse(text)?;
     let section = |name: &str| doc.get(name).and_then(Item::as_table_like);
     let versions: BTreeMap<&str, _> = section("versions")
@@ -100,7 +113,16 @@ pub(super) fn read(text: &str) -> Result<Vec<Found>> {
             }
         }
     }
-    Ok(found)
+    let versions = versions.into_iter();
+    let versions = versions.map(|(name, (version, span))| Shared {
+        accessor: name.replace(['-', '_'], "."),
+        version,
+        span,
+    });
+    Ok(Catalog {
+        found,
+        versions: versions.collect(),
+    })
 }
 
 #[cfg(test)]
@@ -129,7 +151,7 @@ managed = { module = "a:managed" }
 kotlin = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
 spotless = "com.diffplug.spotless:6.25.0"
 "#;
-        let found = read(text).unwrap().into_iter().map(|found| {
+        let found = read(text).unwrap().found.into_iter().map(|found| {
             assert_eq!(text[found.span.clone()], found.version);
             format!("{} {}", found.name, found.version)
         });

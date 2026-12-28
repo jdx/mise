@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -296,6 +297,28 @@ pub(super) struct Script {
     pub repositories: Vec<Declared>,
     /// The other scripts it takes something from, empty when that is worked out.
     pub applied: Vec<String>,
+    /// The versions of a catalog in it, with what has them. None is for something else.
+    pub catalog: Vec<(Option<Name>, String)>,
+}
+
+/// The names of the versions of a catalog in `text`, such as `log` in
+/// `libs.versions.log.get()`.
+fn accessors(text: &str) -> Vec<String> {
+    static ACCESSOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b\w+\.versions\.([\w.]+)").unwrap());
+    let found = ACCESSOR.captures_iter(text).map(|caps| {
+        let name = caps[1].trim_end_matches('.');
+        name.strip_suffix(".get").unwrap_or(name).to_string()
+    });
+    found.collect()
+}
+
+/// The same when it is all of `text`.
+fn accessor(text: &str) -> Option<String> {
+    let text = text.strip_suffix("()").unwrap_or(text);
+    let plain = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let found = accessors(text).pop();
+    found.filter(|_| text.chars().all(plain))
 }
 
 /// The variable that is all of `text`, as `$name` or `${name}`.
@@ -330,9 +353,14 @@ fn names_in(text: &str) -> Vec<String> {
 impl Script {
     fn add(&mut self, name: Option<Name>, version: &str, dynamic: bool, start: usize) {
         let Some(name) = name else {
-            self.parts.extend(names_in(version));
+            self.count(version);
             return;
         };
+        let inner = version.strip_prefix("${").and_then(|v| v.strip_suffix('}'));
+        if let Some(accessor) = inner.filter(|_| dynamic).and_then(accessor) {
+            self.catalog.push((Some(name), accessor));
+            return;
+        }
         if is_version(version) {
             self.found.push(Found {
                 name,
@@ -345,8 +373,15 @@ impl Script {
                 variable: variable.to_string(),
             });
         } else if dynamic {
-            self.parts.extend(names_in(version));
+            self.count(version);
         }
+    }
+
+    /// Records what is in `text`.
+    fn count(&mut self, text: &str) {
+        self.parts.extend(names_in(text));
+        let found = accessors(text).into_iter();
+        self.catalog.extend(found.map(|accessor| (None, accessor)));
     }
 
     /// What `value` says for the version of `name`.
@@ -435,25 +470,35 @@ impl Script {
 
     /// Records the names from `at` to the end of the statement.
     fn count_rest(&mut self, tokens: &[Token], at: usize) {
-        let mut last = &tokens[at];
+        let mut last = tokens.get(at);
+        // The words with what is between them, to find those of a catalog.
+        let mut code = String::new();
         for (i, token) in tokens.iter().enumerate().skip(at) {
             if *token == Token::Mark('\n') {
                 let next = tokens[i..]
                     .iter()
                     .find(|token| **token != Token::Mark('\n'));
                 let goes_on = |token: &Token| matches!(token, Token::Mark('+' | '.' | ','));
-                if !goes_on(last) && !next.is_some_and(goes_on) {
+                if !last.is_some_and(goes_on) && !next.is_some_and(goes_on) {
                     break;
                 }
                 continue;
             }
             match token {
-                Token::Word(word) => self.parts.extend([word.clone()]),
-                Token::Text(text, ..) => self.parts.extend(names_in(text)),
-                Token::Mark(_) => {}
+                Token::Word(word) => {
+                    self.parts.extend([word.clone()]);
+                    code.push_str(word);
+                }
+                Token::Text(text, ..) => {
+                    self.count(text);
+                    code.push(' ');
+                }
+                Token::Mark(mark) => code.push(*mark),
             }
-            last = token;
+            last = Some(token);
         }
+        let found = accessors(&code).into_iter();
+        self.catalog.extend(found.map(|accessor| (None, accessor)));
     }
 
     /// Whether the text at `at` is a part of one that the script puts together. What
@@ -476,12 +521,21 @@ impl Script {
         match &tokens[at] {
             Token::Text(text, ..) if text.contains(':') && self.is_joined(tokens, at) => {}
             Token::Text(text, dynamic, start) => {
+                // One without a version, or with something else in it.
+                if *dynamic && text.matches(':').count() == 1 {
+                    self.count(text);
+                }
                 let mut parts = text.splitn(3, ':');
                 if let (Some(group), Some(artifact), Some(rest)) =
                     (parts.next(), parts.next(), parts.next())
                 {
                     // A classifier or a type can follow.
                     let version = rest.split([':', '@']).next().unwrap_or_default();
+                    if *dynamic {
+                        for part in [group, artifact, &rest[version.len()..]] {
+                            self.count(part);
+                        }
+                    }
                     let start = start + text.len() - rest.len();
                     let name = Package::new(group, artifact).map(Name::Library);
                     self.add(name, version, *dynamic, start);
@@ -561,9 +615,21 @@ impl Script {
             && line.next() == Some(&Token::Word("version".into()))
         {
             let version = line.next();
+            let name = Name::plugin(&format!("{prefix}{id}"));
+            // libs.versions.name.get()
+            let words = [version].into_iter().flatten().chain(line.clone());
+            let words = words.map_while(|token| match token {
+                Token::Word(word) => Some(word.as_str()),
+                _ => None,
+            });
+            let words = words.collect::<Vec<_>>().join(".");
+            if let (Some(name), Some(accessor)) = (&name, accessor(&words)) {
+                self.catalog.push((Some(name.clone()), accessor));
+                return;
+            }
             match line.next() {
                 Some(Token::Mark('+')) => self.count_rest(tokens, at),
-                _ => self.add_value(Name::plugin(&format!("{prefix}{id}")), version),
+                _ => self.add_value(name, version),
             }
         }
     }
@@ -1247,6 +1313,7 @@ apply from: 'https://c.example/more.gradle'
             "/*",
             "'\\",
             "a = ",
+            "version",
         ] {
             Script::parse(source);
         }

@@ -8,7 +8,7 @@ mod wrapper;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use eyre::Result;
@@ -83,20 +83,45 @@ fn is_script(path: &Path) -> bool {
     name.is_some_and(|name| name.ends_with(".gradle") || name.ends_with(".gradle.kts"))
 }
 
+/// `path` without the `..` in it, or None when that leads out of the project.
+fn plain(path: &Path) -> Option<PathBuf> {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(part) => plain.push(part),
+            Component::CurDir => {}
+            Component::ParentDir if plain.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(plain)
+}
+
 /// Whether `applied`, which the script at `path` takes something from, is one of the
 /// `known` files, which are all in the project at `root`.
 fn is_known(applied: &str, path: &Path, root: &Path, known: &[PathBuf]) -> bool {
     // It can start with the directory of a project, such as `$rootDir/`.
-    let named = applied.starts_with('$').then(|| applied.split_once('/'));
-    let rest = named.flatten().map_or(applied, |(_, rest)| rest);
+    let rest = match applied
+        .strip_prefix('$')
+        .and_then(|rest| rest.split_once('/'))
+    {
+        Some((dir, rest)) => {
+            let dir = dir.trim_start_matches('{').trim_end_matches('}');
+            let dir = dir.rsplit('.').next().unwrap_or_default();
+            if !matches!(dir, "rootDir" | "projectDir" | "settingsDir") {
+                return false;
+            }
+            rest
+        }
+        None => applied,
+    };
     if rest.is_empty() || rest.contains(['$', ':']) {
         return false;
     }
     let dir = path.parent().unwrap_or(Path::new(""));
     let files = [dir.join(rest), PathBuf::from(rest)];
-    let is_read = |file: &PathBuf| {
-        super::maven::plain(file).is_some_and(|file| is_script(&file) && known.contains(&file))
-    };
+    let is_read =
+        |file: &PathBuf| plain(file).is_some_and(|file| is_script(&file) && known.contains(&file));
     let mut missed = files.iter().filter(|file| !is_read(file));
     files.iter().any(is_read) && !missed.any(|file| root.join(file).exists())
 }
@@ -164,6 +189,9 @@ impl Project {
         // The variables that count in a way mise cannot follow, by user.
         let mut loose: Vec<(PathBuf, String)> = vec![];
         let mut variables: Vec<(PathBuf, Variable)> = vec![];
+        // The versions of the catalogs, and the scripts' own uses of those.
+        let mut shared_versions = vec![];
+        let mut catalog_uses = vec![];
         let mut plugin_dirs = vec![];
         for path in &paths {
             let is_catalog = path.to_string_lossy().ends_with(".versions.toml");
@@ -182,7 +210,11 @@ impl Project {
             let mut found = vec![];
             if is_catalog {
                 match catalog::read(&text) {
-                    Ok(read) => found = read,
+                    Ok(read) => {
+                        found = read.found;
+                        let versions = read.versions.into_iter();
+                        shared_versions.extend(versions.map(|version| (path.clone(), version)));
+                    }
                     Err(err) => warn_once!("not updating {}: {err}", path.display()),
                 }
             } else if is_wrapper {
@@ -201,6 +233,7 @@ impl Project {
             } else {
                 let script = Script::read(path, &text);
                 found = script.found;
+                catalog_uses.extend(script.catalog);
                 let uses = script.named.into_iter();
                 named.extend(uses.map(|named| (path.clone(), named)));
                 loose.extend(script.parts.into_iter().map(|name| (path.clone(), name)));
@@ -236,6 +269,23 @@ impl Project {
                 false => warn_once!("not updating {}: it is not UTF-8", path.display()),
             }
         }
+        // A version of a catalog that a script puts in something else stays.
+        let mut held = BTreeSet::new();
+        for (name, accessor) in catalog_uses {
+            let versions = shared_versions.iter();
+            for (path, shared) in versions.filter(|(_, v)| v.accessor == accessor) {
+                match &name {
+                    Some(name) => pins.push(Pin {
+                        path: path.clone(),
+                        span: shared.span.clone(),
+                        version: shared.version.clone(),
+                        packages: [name.to_string()].into(),
+                    }),
+                    None => drop(held.insert((path.clone(), shared.span.start))),
+                }
+            }
+        }
+        pins.retain(|pin| !held.contains(&(pin.path.clone(), pin.span.start)));
         let mut shared = vec![];
         for (user, named) in named {
             // That is the version of the project itself.
@@ -622,6 +672,29 @@ mod tests {
         Project::read(dir.path(), &[]).unwrap()
     }
 
+    #[test]
+    fn a_script_can_use_the_versions_of_a_catalog() {
+        let catalog = r#"[versions]
+my-log = "1.0"
+[libraries]
+log = { module = "a:log", version.ref = "my-log" }"#;
+        let pins = |script: &str| {
+            pins(&read(&[
+                ("gradle/libs.versions.toml", catalog),
+                ("build.gradle.kts", script),
+            ]))
+        };
+        let log = "gradle/libs.versions.toml a:log 1.0";
+        assert_eq!(pins(""), [log]);
+        let both = ["gradle/libs.versions.toml a:log,a:y 1.0"];
+        let used = |version: &str| format!("dependencies {{ api(\"a:y:{version}\") }}");
+        assert_eq!(pins(&used("${libs.versions.my.log.get()}")), both);
+        assert_eq!(pins(&used("${libs.versions.my.log.get()}-jre")), [""; 0]);
+        assert_eq!(pins(&used("${libs.versions.other.get()}")), [log]);
+        let plugin = "plugins { id(\"b\") version libs.versions.my.log.get() }";
+        assert_eq!(pins(plugin), ["gradle/libs.versions.toml a:log,b 1.0"]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn settings_that_are_a_link_can_name_repositories() {
@@ -654,6 +727,7 @@ mod tests {
             "private.gradle",
             "$x",
             "$a/$b",
+            "$outside/gradle/a.gradle",
             "../../gradle/a.gradle",
             "https://a.example/gradle/a.gradle",
         ] {
@@ -758,6 +832,15 @@ dependencies { implementation("a:y:$a-jre") }"#;
         assert_eq!(count("version = \"3.0\"", ""), 1);
         let map = r#"dependencies { implementation(group: "a", name: "z", version: "$a") }"#;
         assert_eq!(count(map, ""), 1);
+        // So does what is in a name.
+        assert_eq!(
+            count(r#"dependencies { implementation("a:y-$a:2.0") }"#, ""),
+            0
+        );
+        assert_eq!(
+            count(r#"dependencies { implementation("a:y:2.0:$a") }"#, ""),
+            1
+        );
     }
 
     #[test]
