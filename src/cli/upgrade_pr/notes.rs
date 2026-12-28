@@ -329,7 +329,10 @@ async fn source_of(
 
 /// The tags a release of `version` of the package `name` may have. The ones
 /// that name the package come first: a repository can hold several.
-fn tags(name: &str, version: &str) -> Vec<String> {
+fn tags(source: Source, name: &str, version: &str) -> Vec<String> {
+    if source == Source::Go {
+        return vec![go_tag(name, version)];
+    }
     let short = name.rsplit('/').next().unwrap_or(name);
     let bare = bare(version);
     let mut tags = vec![];
@@ -340,6 +343,21 @@ fn tags(name: &str, version: &str) -> Vec<String> {
     }
     tags.extend([format!("v{bare}"), bare.to_string()]);
     tags
+}
+
+/// The one tag Go reads `version` of the github.com module `name` from: the
+/// module's directory in the repository, without the one a major version adds
+/// to its path, comes before the version.
+fn go_tag(name: &str, version: &str) -> String {
+    static MAJOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^v(?:[2-9]|[1-9][0-9]+)$").unwrap());
+    // The host, the owner and the repository come before the directory.
+    let mut directory = name.split('/').skip(3).collect_vec();
+    if directory.last().is_some_and(|last| MAJOR.is_match(last)) {
+        directory.pop();
+    }
+    let version = format!("v{}", bare(version));
+    directory.into_iter().chain([version.as_str()]).join("/")
 }
 
 /// A release as GitHub's GraphQL API describes it.
@@ -363,8 +381,10 @@ impl Release {
     }
 }
 
-/// `version` without the `v` some write before it.
+/// `version` without the `v` some write before it, and without what Go adds to
+/// a major version that the module's path does not name.
 fn bare(version: &str) -> &str {
+    let version = version.strip_suffix("+incompatible").unwrap_or(version);
     version.strip_prefix('v').unwrap_or(version)
 }
 
@@ -544,7 +564,11 @@ async fn sections(
                         return None;
                     }
                 };
-                let tags = item.to.iter().map(|to| tags(&item.name, to)).collect_vec();
+                let tags = item
+                    .to
+                    .iter()
+                    .map(|to| tags(*source, &item.name, to))
+                    .collect_vec();
                 (repo, tags)
             }
         };
@@ -1183,10 +1207,30 @@ mod tests {
 
     #[test]
     fn a_package_has_its_own_tags_first() {
-        let tags = tags("@babel/core", "7.1.0");
+        let tags = tags(Source::Npm, "@babel/core", "7.1.0");
         assert_eq!(tags[0], "@babel/core@7.1.0");
         assert!(tags.contains(&"core-v7.1.0".to_string()));
         assert_eq!(tags[tags.len() - 2..], ["v7.1.0", "7.1.0"]);
+    }
+
+    #[test]
+    fn a_go_module_has_the_tag_of_its_directory() {
+        for (name, version, tag) in [
+            ("github.com/acme/repo", "v1.2.0", "v1.2.0"),
+            ("github.com/acme/repo/v2", "v2.0.0", "v2.0.0"),
+            ("github.com/acme/repo/sub", "v1.2.0", "sub/v1.2.0"),
+            ("github.com/acme/repo/sub/v2", "v2.0.0", "sub/v2.0.0"),
+            ("github.com/acme/repo/a/b/v12", "v12.1.0", "a/b/v12.1.0"),
+            // Not a major version's directory.
+            ("github.com/acme/repo/api/v1", "v0.3.0", "api/v1/v0.3.0"),
+            ("github.com/acme/repo", "v3.1.0+incompatible", "v3.1.0"),
+        ] {
+            assert_eq!(tags(Source::Go, name, version), [tag], "{name}");
+        }
+        assert_eq!(
+            old_tag("v2.0.0+incompatible", "v3.1.0+incompatible", "v3.1.0").as_deref(),
+            Some("v2.0.0")
+        );
     }
 
     #[test]
