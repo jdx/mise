@@ -394,8 +394,9 @@ impl Gems<'_> {
         vulnerable.map(|(_, version, _)| version.clone()).collect()
     }
 
-    /// The versions of `name` that still have an advisory `after` it moved to a fix.
-    /// None when it did not, or something moved that is neither a fix nor old enough.
+    /// The versions of `name` that still have an advisory `after` others moved to a
+    /// fix. None when none did, when another version has one now, or when something
+    /// moved that is neither a fix nor old enough.
     /// A gem can be locked at another version for another platform.
     async fn left(&mut self, name: &str, before: &str, after: &str) -> Result<Option<Vec<String>>> {
         if let Err(err) = self.lock.limits.check(self.copy, before, after) {
@@ -406,7 +407,6 @@ impl Gems<'_> {
         let before = all_packages(self.copy, before)?;
         let public = public_packages(self.copy, after)?;
         let after = all_packages(self.copy, after)?;
-        let mut taken = false;
         for (gem, version) in after.difference(&before) {
             // Nothing says how old one from elsewhere is, or whether it has the fix,
             // and rubygems.org is not told its name.
@@ -417,7 +417,6 @@ impl Gems<'_> {
                 return Ok(None);
             }
             if self.lock.is_fix(gem, version) {
-                taken |= gem == name;
                 continue;
             }
             let version = version.split('-').next().unwrap_or_default();
@@ -431,7 +430,12 @@ impl Gems<'_> {
             }
         }
         let left = self.vulnerable(&public, name);
-        Ok((taken && left.len() < had.len()).then_some(left))
+        // Another platform can have the fix already.
+        let mut versions = public.iter().filter(|(gem, ..)| gem == name);
+        let is_better = versions.any(|(_, version, _)| self.lock.is_fix(name, version))
+            && left.len() < had.len()
+            && left.iter().all(|version| had.contains(version));
+        Ok(is_better.then_some(left))
     }
 
     async fn published(&mut self, name: &str, version: &str) -> Result<Timestamp> {
@@ -875,6 +879,25 @@ mod tests {
             (Taken::Partly(vec!["2.0.0-java".into()]), contents(one))
         );
         assert_eq!(take(&lock, before, before, before).await.0, Taken::No);
+        // Both can end at one version.
+        let same = ["1.0.1", "1.0.1"];
+        assert_eq!(take(&lock, one, same, same).await.0, Taken::Yes);
+        // Not when a platform moves to another version with an advisory.
+        let mut fixes = Fixes::clone(&lock.fixes);
+        fixes.affected.insert(("a".into(), "0.9.0".into()));
+        let mut worse = lock.clone();
+        worse.fixes = fixes.into();
+        let mut published = BTreeMap::from([("0.9.0".to_string(), CUTOFF.parse().unwrap())]);
+        published.insert("1.0.1".into(), "2026-01-12T00:00:00Z".parse().unwrap());
+        let mut gems = Gems {
+            lock: &worse,
+            cmd: &worse.command,
+            copy: &worse.lockfile,
+            cutoff: worse.cutoff.unwrap(),
+            dates: BTreeMap::from([("a".to_string(), published)]),
+        };
+        let left = gems.left("a", &contents(before), &contents(["1.0.1", "0.9.0"]));
+        assert_eq!(left.await.unwrap(), None);
         // One that is locked already can have an advisory that nothing fixes.
         let mut fixes = Fixes::clone(&lock.fixes);
         fixes.affected.insert(("a".into(), "1.0.1".into()));
