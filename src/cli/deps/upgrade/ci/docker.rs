@@ -173,7 +173,7 @@ impl Registry {
         let response = match response {
             // A private package, which a saved login may be able to read. A
             // mirror of `url_replacements` does not get that login.
-            Err(err) if unavailable(&err) && !mirrored(host) && Repository::login_saved(host) => {
+            Err(err) if unavailable(&err) && !mirrored(repo) && Repository::login_saved(host) => {
                 return Ok(Self::Oci(Repository::open(host, repo).await?));
             }
             response => response?,
@@ -219,14 +219,21 @@ impl Registry {
     }
 }
 
-/// Whether `url_replacements` sends requests for `host` somewhere else.
-fn mirrored(host: &str) -> bool {
-    let Ok(url) = url::Url::parse(&format!("https://{host}/v2/")) else {
-        return false;
-    };
-    let mut replaced = url.clone();
-    apply_url_replacements(&mut replaced);
-    replaced != url
+/// Whether `url_replacements` sends requests for `repo` on `ghcr.io` elsewhere.
+fn mirrored(repo: &str) -> bool {
+    let token = format!("token?scope=repository:{repo}:pull&service=ghcr.io");
+    let paths = [
+        token,
+        format!("v2/{repo}/tags/list"),
+        format!("v2/{repo}/manifests/latest"),
+    ];
+    paths.iter().any(|path| {
+        url::Url::parse(&format!("https://ghcr.io/{path}")).is_ok_and(|url| {
+            let mut replaced = url.clone();
+            apply_url_replacements(&mut replaced);
+            replaced != url
+        })
+    })
 }
 
 /// Google's registries, whose tag listings say when each image was uploaded.

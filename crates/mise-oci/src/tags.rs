@@ -63,10 +63,11 @@ impl Tags {
 pub fn next_page(headers: &HeaderMap) -> Option<String> {
     // One header can have several links. A comma inside <> is part of a URL.
     static LINKS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"<([^>]*)>((?:\s*;\s*[^\s=;,]+=(?:"[^"]*"|[^\s;,]*))*)"#).unwrap()
+        Regex::new(r#"<([^>]*)>((?:\s*;\s*[^\s=;,]+=(?:"(?:\\.|[^"\\])*"|[^\s;,]*))*)"#).unwrap()
     });
-    static PARAM: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#";\s*([^\s=;,]+)=(?:"([^"]*)"|([^\s;,]*))"#).unwrap());
+    static PARAM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#";\s*([^\s=;,]+)=(?:"((?:\\.|[^"\\])*)"|([^\s;,]*))"#).unwrap()
+    });
     let is_next = |params: &str| {
         PARAM.captures_iter(params).any(|param| {
             let value = param.get(2).or(param.get(3)).map_or("", |v| v.as_str());
@@ -205,6 +206,11 @@ mod tests {
         );
         assert_eq!(
             next("<?last=1>; title=\"a; rel=next;\"; rel=\"prev\", <?last=2>; rel=\"last next\"")
+                .as_deref(),
+            Some("last=2")
+        );
+        assert_eq!(
+            next(r#"<?last=1>; title="a \"; rel=next; b"; rel="prev", <?last=2>; title="\""; rel="next""#)
                 .as_deref(),
             Some("last=2")
         );
