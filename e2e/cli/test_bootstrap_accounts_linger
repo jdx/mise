@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "skipping: lingering is a systemd-logind setting"
+  exit 0
+fi
+
+group="miseling$$_g"
+user="miseling$$_u"
+
+write_config() {
+  cat <<EOF >mise.toml
+[bootstrap.groups.$group]
+
+[bootstrap.users.$user]
+group = "$group"
+create_home = false
+linger = $1
+EOF
+}
+
+# The plan action of the user; assert runs it in a new shell.
+user_action="mise bootstrap plan --json | jq -r '.resources[] | select(.id.kind == \"user\" and .id.name == \"$user\") | .action'"
+
+write_config true
+assert_contains "mise bootstrap plan" "linger true"
+assert "$user_action" "create"
+
+# Turning lingering on needs a running systemd-logind, which containers lack.
+if [[ ! -d /run/systemd/system ]] || ! sudo -n loginctl list-users >/dev/null 2>&1; then
+  echo "skipping the rest: it needs systemd and passwordless sudo"
+  exit 0
+fi
+
+cleanup_accounts() {
+  sudo loginctl disable-linger "$user" >/dev/null 2>&1 || true
+  sudo loginctl terminate-user "$user" >/dev/null 2>&1 || true
+  for _ in {1..30}; do
+    id "$user" >/dev/null 2>&1 || break
+    sudo userdel "$user" >/dev/null 2>&1 && break
+    sleep 1
+  done
+  sudo groupdel "$group" >/dev/null 2>&1 || true
+}
+trap cleanup_accounts EXIT
+
+# A new user lingers, and its user manager runs when the command returns.
+assert_succeed "mise bootstrap accounts apply --yes"
+assert_succeed "test -e /var/lib/systemd/linger/$user"
+assert "systemctl is-active user@\$(id -u $user).service" "active"
+assert "$user_action" "noop"
+
+# Without the setting, mise leaves lingering alone.
+write_config true
+sed -i '/^linger/d' mise.toml
+assert "$user_action" "noop"
+assert_not_contains "mise bootstrap plan" "linger"
+
+# A dry run changes nothing.
+write_config false
+assert "$user_action" "update"
+assert_succeed "mise bootstrap accounts apply --dry-run"
+assert_succeed "test -e /var/lib/systemd/linger/$user"
+
+assert_succeed "mise bootstrap accounts apply --yes"
+assert_fail "test -e /var/lib/systemd/linger/$user"
+assert "$user_action" "noop"

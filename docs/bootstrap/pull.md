@@ -186,11 +186,17 @@ the account. An entry with `state = "absent"` is removed the same way.
 
 This needs the account's systemd user manager to be running. systemd starts it
 when the account logs in and stops it after the last session ends, so on a
-server where nobody logs in as the account, enable lingering once:
+server where nobody logs in as the account, turn on
+[lingering](/bootstrap/accounts.html#linger) in the configuration:
 
-```sh
-sudo loginctl enable-linger admin
+```toml
+[bootstrap.users.admin]
+group = "admin"
+linger = true
 ```
+
+mise applies accounts first, so the same run then applies the units.
+`sudo loginctl enable-linger admin` does the same by hand.
 
 Without a running user manager, mise leaves these units and services as they
 are, applies everything else, and lists what it skipped in the follow-up
@@ -198,7 +204,7 @@ summary at the end of `pull.log`:
 
 ```text
 bootstrap: follow-up
-  - systemd: 2 unit(s) skipped (no systemd user manager runs for admin; `loginctl enable-linger admin` keeps one running)
+  - systemd: 2 unit(s) skipped (no systemd user manager runs for admin; `linger = true` in [bootstrap.users.admin] keeps one running)
 ```
 
 The commit still counts as applied. Once the user manager runs, apply it again

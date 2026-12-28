@@ -80,6 +80,37 @@ config.
 - mise does not change the UID 0 user or the GID 0 group. One that differs from
   its declaration is reported as `unknown`, and apply fails.
 
+## Lingering {#linger}
+
+systemd runs a user's [units](/bootstrap/systemd.html) and
+[services](/bootstrap/services.html#user-services) in that user's own manager,
+which starts at login and stops after the last session ends. On Linux,
+`linger = true` keeps it running from boot, so an account that nobody logs in
+to can run them:
+
+```toml
+[bootstrap.groups.deploy]
+
+[bootstrap.users.deploy]
+group = "deploy"
+linger = true
+```
+
+mise runs `loginctl enable-linger` and waits for the user manager to start.
+Accounts come first in a run, so [pull mode](/bootstrap/pull.html#user-units)
+applies the account's units in the same run that turns lingering on.
+`mise bootstrap plan` shows the user's current setting next to the declared one.
+
+`linger = false` runs `loginctl disable-linger`. If the user has no session,
+systemd then stops the user manager and every unit in it. Without `linger`,
+mise leaves the current setting alone.
+
+`userdel` refuses to remove a user whose manager is running. To remove a user
+that lingers, first apply `linger = false`, then declare `state = "absent"`.
+
+`linger` needs systemd-logind, and it fails on macOS, where a
+[LaunchDaemon](/bootstrap/launchd.html#launchdaemons) runs without a login session.
+
 ## Sub-UIDs and sub-GIDs
 
 Rootless containers, such as Podman's, map a range of host IDs into each
@@ -241,6 +272,7 @@ User fields:
 | `hidden`           | Not managed                             | macOS only: hide the user from the login window and user lists            |
 | `subuids`          | Not managed                             | Linux only: the user's only `/etc/subuid` range, as `{ start, count }`    |
 | `subgids`          | Not managed                             | Linux only: the user's only `/etc/subgid` range, as `{ start, count }`    |
+| `linger`           | Not managed                             | Linux only: keep the user's systemd manager running without a login       |
 
 Group fields:
 
@@ -303,13 +335,13 @@ owns. The account differs from one that macOS creates for a person:
 
 ### Field differences on macOS
 
-| Field or action                                                                | Behavior on macOS                                                                                                                                                                      |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `uid`, `gid` on create                                                         | Required, because `dscl` does not pick or deduplicate IDs. Apple accounts use IDs below 500 and add new ones in OS updates; human accounts start at 501. A taken ID reports `unknown`. |
-| `uid`, `gid` on update                                                         | Never changed on an existing account. A declaration whose ID differs from the account's reports `unknown`, and apply fails.                                                            |
-| `groups`                                                                       | Compares and adds direct memberships listed in `GroupMembership`. Implicit macOS memberships, such as `everyone` and `localaccounts`, are neither listed nor compared.                 |
-| Removing accounts                                                              | Removing a user removes it from every group that lists it. Removing a group fails while it is still a user's primary group.                                                            |
-| `system`, `exclusive_groups`, `move_home`, `remove_home`, `subuids`, `subgids` | Fail on macOS rather than being ignored. Conversely, `hidden` fails on Linux.                                                                                                          |
+| Field or action                                                                          | Behavior on macOS                                                                                                                                                                      |
+| ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `uid`, `gid` on create                                                                   | Required, because `dscl` does not pick or deduplicate IDs. Apple accounts use IDs below 500 and add new ones in OS updates; human accounts start at 501. A taken ID reports `unknown`. |
+| `uid`, `gid` on update                                                                   | Never changed on an existing account. A declaration whose ID differs from the account's reports `unknown`, and apply fails.                                                            |
+| `groups`                                                                                 | Compares and adds direct memberships listed in `GroupMembership`. Implicit macOS memberships, such as `everyone` and `localaccounts`, are neither listed nor compared.                 |
+| Removing accounts                                                                        | Removing a user removes it from every group that lists it. Removing a group fails while it is still a user's primary group.                                                            |
+| `system`, `exclusive_groups`, `move_home`, `remove_home`, `subuids`, `subgids`, `linger` | Fail on macOS rather than being ignored. Conversely, `hidden` fails on Linux.                                                                                                          |
 
 ### Creation rollback and pre-write checks
 

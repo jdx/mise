@@ -44,6 +44,9 @@ const MACOS_NO_HOME: &str = "/var/empty";
 /// Held by the privileged helper while it checks and writes accounts.
 const ACCOUNTS_LOCK: &str = "/var/run/mise-bootstrap-accounts.lock";
 
+/// Where systemd-logind records the users that linger, one file per name.
+const LINGER_DIR: &str = "/var/lib/systemd/linger";
+
 #[derive(Clone, Debug)]
 pub struct GroupRequest {
     pub name: String,
@@ -73,6 +76,9 @@ pub struct UserRequest {
     /// Declared `subuids` and `subgids`, with what `/etc/subuid` and
     /// `/etc/subgid` hold for the user now. Linux only.
     pub subordinate_ids: Vec<subordinate_ids::Declared>,
+    /// Whether systemd keeps the user's manager running without a login
+    /// session. Linux only.
+    pub linger: Option<bool>,
     /// GID of `group`: its declared or current GID when bootstrap manages it,
     /// otherwise the existing group's. macOS stores the number on the user.
     primary_gid: Option<u32>,
@@ -160,6 +166,7 @@ enum UserInspection {
         shell: PathBuf,
         comment: String,
         hidden: bool,
+        linger: bool,
     },
     IdCollision {
         uid: u32,
@@ -203,6 +210,8 @@ enum AccountAction {
         /// default ranges and mise gives them after every other change.
         #[serde(default)]
         defer_default_subordinate_ids: bool,
+        #[serde(default)]
+        linger: Option<bool>,
     },
     UpdateUser {
         name: String,
@@ -228,6 +237,9 @@ enum AccountAction {
         /// made since into the planned one.
         #[serde(default)]
         inspected_uid: Option<u32>,
+        /// Set only when it differs from what the plan saw.
+        #[serde(default)]
+        linger: Option<bool>,
     },
     RemoveUser {
         name: String,
@@ -253,6 +265,8 @@ enum AccountStep {
     /// Create a macOS home directory owned by the new user. `useradd` does
     /// this itself on Linux.
     CreateHome { path: PathBuf, uid: u32, gid: u32 },
+    /// Turn lingering on or off through `loginctl`. Linux only.
+    Linger { user: String, enable: bool },
     /// Leave each declared range as the user's only one in `/etc/subuid` or
     /// `/etc/subgid`, through `usermod`. Linux only.
     SubordinateIds {
@@ -647,6 +661,7 @@ impl UserRequest {
             remove_home: false,
             hidden: None,
             subordinate_ids: vec![],
+            linger: None,
             primary_gid: None,
             nonlocal_groups: vec![],
             platform: Platform::current(),
@@ -675,7 +690,8 @@ impl UserRequest {
                 || config.move_home
                 || config.hidden.is_some()
                 || config.subuids.is_some()
-                || config.subgids.is_some())
+                || config.subgids.is_some()
+                || config.linger.is_some())
         {
             bail!("absent bootstrap user '{name}' may only set state and remove_home");
         }
@@ -774,6 +790,7 @@ impl UserRequest {
             remove_home: config.remove_home,
             hidden: config.hidden,
             subordinate_ids: declared_ids,
+            linger: config.linger,
             primary_gid: None,
             nonlocal_groups: vec![],
             platform,
@@ -861,6 +878,7 @@ impl UserRequest {
                     shell,
                     comment,
                     hidden,
+                    linger,
                 },
                 AccountState::Present,
             ) => {
@@ -889,6 +907,7 @@ impl UserRequest {
                         .as_ref()
                         .is_none_or(|desired| desired == comment)
                     && self.hidden.is_none_or(|desired| desired == *hidden)
+                    && self.linger.is_none_or(|desired| desired == *linger)
                     && self
                         .subordinate_ids
                         .iter()
@@ -907,6 +926,9 @@ impl UserRequest {
                 let mut current = describe_user(*uid, primary_group, groups, home, shell, comment);
                 if self.platform == Platform::Macos {
                     current.push_str(&format!("; hidden {hidden}"));
+                }
+                if self.linger.is_some() {
+                    current.push_str(&format!("; linger {linger}"));
                 }
                 for declared in &self.subordinate_ids {
                     current.push_str(&format!(
@@ -1064,6 +1086,9 @@ impl UserRequest {
         if let Some(hidden) = self.hidden {
             parts.push(format!("hidden {hidden}"));
         }
+        if let Some(linger) = self.linger {
+            parts.push(format!("linger {linger}"));
+        }
         for declared in &self.subordinate_ids {
             parts.push(format!("{} {}", declared.kind.key(), declared.desired));
         }
@@ -1098,6 +1123,7 @@ impl UserRequest {
                 hidden: self.hidden,
                 subordinate_ids: self.declared_subordinate_ids(),
                 defer_default_subordinate_ids: false,
+                linger: self.linger,
             })),
             ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
                 name: self.name.clone(),
@@ -1123,6 +1149,9 @@ impl UserRequest {
                     UserInspection::Present { uid, .. } => Some(*uid),
                     _ => None,
                 },
+                linger: self.linger.filter(|desired| {
+                    !matches!(&self.inspection, UserInspection::Present { linger, .. } if linger == desired)
+                }),
             })),
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
@@ -1187,6 +1216,11 @@ fn validate_user_for_platform(
                         "bootstrap user '{name}' sets {field}, which only applies on Linux: macOS has no /etc/subuid or /etc/subgid"
                     );
                 }
+            }
+            if config.linger.is_some() {
+                bail!(
+                    "bootstrap user '{name}' sets linger, which only applies on Linux: macOS has no systemd"
+                );
             }
         }
     }
@@ -1317,7 +1351,15 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
         shell: user.shell,
         comment: user.gecos.to_string_lossy().into_owned(),
         hidden,
+        linger: lingers_in(Path::new(LINGER_DIR), name),
     })
+}
+
+/// Whether systemd-logind, which keeps an empty file per lingering user in
+/// `dir`, lists the user. `loginctl show-user` has no answer for one that is
+/// not logged in, and needs logind to be running.
+fn lingers_in(dir: &Path, name: &str) -> bool {
+    dir.join(name).exists()
 }
 
 #[cfg(target_os = "linux")]
@@ -1667,13 +1709,15 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     result
 }
 
-/// Run a Linux plan in three passes. Every account command runs first, so a
+/// Run a Linux plan in passes. Every account command runs first, so a
 /// new user exists before an old one whose range it takes is removed. The
 /// sub-ID changes follow in plan order, which puts each user that releases a
 /// range before the one taking it over. New users' default ranges come last,
 /// and run even when something before them failed: the users created before
 /// it have none, and a later run would not add them, since mise does not
-/// manage ranges a user does not declare.
+/// manage ranges a user does not declare. Lingering is last of all, and only
+/// when the rest succeeded, since it starts the user's units, which may run
+/// containers that need the user's sub-IDs.
 fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
     let mut passes = linux_passes(actions);
     // Defaults also stay off every range held when the run began, which a
@@ -1723,7 +1767,8 @@ fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
             "giving new users default sub-IDs also failed: {defaults}"
         ))),
         (result, defaults) => result.and(defaults),
-    }
+    }?;
+    passes.linger.into_iter().try_for_each(AccountStep::run)
 }
 
 /// A Linux plan's steps, each pass in plan order.
@@ -1737,6 +1782,8 @@ struct LinuxPasses {
     /// `useradd` that creates the user, and with every declared range
     /// reserved.
     defaults: Vec<(usize, AccountStep)>,
+    /// The lingering changes.
+    linger: Vec<AccountStep>,
 }
 
 fn linux_passes(actions: Vec<AccountAction>) -> LinuxPasses {
@@ -1747,6 +1794,7 @@ fn linux_passes(actions: Vec<AccountAction>) -> LinuxPasses {
             match step {
                 AccountStep::SubordinateIds { .. } => passes.ranges.push(step),
                 AccountStep::DefaultSubordinateIds { .. } => passes.defaults.push((command, step)),
+                AccountStep::Linger { .. } => passes.linger.push(step),
                 _ => passes.commands.push(step),
             }
         }
@@ -1796,8 +1844,25 @@ impl AccountAction {
 
     /// The shadow-utils commands for this action: the account command, then
     /// for a user with `subuids` or `subgids`, the step that sets them, which
-    /// must follow `useradd` since that may give a new user default ranges.
+    /// must follow `useradd` since that may give a new user default ranges,
+    /// and last the lingering change.
     fn linux_steps(self) -> Vec<AccountStep> {
+        let linger = match &self {
+            Self::CreateUser {
+                name,
+                linger: Some(enable),
+                ..
+            }
+            | Self::UpdateUser {
+                name,
+                linger: Some(enable),
+                ..
+            } => Some(AccountStep::Linger {
+                user: name.clone(),
+                enable: *enable,
+            }),
+            _ => None,
+        };
         let ranges = match &self {
             Self::CreateUser {
                 name,
@@ -1854,6 +1919,7 @@ impl AccountAction {
             .chain(std::iter::once(self.linux_step()))
             .chain(ranges)
             .chain(defaults)
+            .chain(linger)
             .collect()
     }
 
@@ -1888,6 +1954,7 @@ impl AccountAction {
                 hidden: _,
                 subordinate_ids,
                 defer_default_subordinate_ids,
+                linger: _,
             } => {
                 let mut args = vec![];
                 // Skip useradd's default range of each declared kind, or of
@@ -1947,6 +2014,7 @@ impl AccountAction {
                 subordinate_ids: _,
                 planned_uid: _,
                 inspected_uid: _,
+                linger: _,
             } => {
                 let mut args = vec![];
                 if let Some(uid) = uid {
@@ -2034,9 +2102,10 @@ impl AccountAction {
                 primary_gid,
                 hidden,
                 system: _,
-                // Planning refuses sub-IDs on macOS.
+                // Planning refuses sub-IDs and lingering on macOS.
                 subordinate_ids: _,
                 defer_default_subordinate_ids: _,
+                linger: _,
             } => {
                 let uid = uid.ok_or_else(|| eyre!("bootstrap user '{name}' needs uid on macOS"))?;
                 let gid = primary_gid
@@ -2112,6 +2181,7 @@ impl AccountAction {
                 subordinate_ids: _,
                 planned_uid: _,
                 inspected_uid: _,
+                linger: _,
             } => {
                 let gid = primary_gid
                     .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
@@ -2295,6 +2365,10 @@ impl AccountStep {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
             Self::CheckUid { user, uid } => format!("checking that {user} has UID {uid}"),
+            Self::Linger { user, enable } => format!(
+                "{} lingering for {user}",
+                if *enable { "enabling" } else { "disabling" }
+            ),
             Self::DefaultSubordinateIds { user, kinds, .. } => format!(
                 "giving {user} default {}",
                 kinds
@@ -2335,6 +2409,7 @@ impl AccountStep {
                 }
                 Ok(None)
             }
+            Self::Linger { user, enable } => set_linger(&user, enable).map(|()| None),
             Self::SubordinateIds { user, uid, ranges } => {
                 subordinate_ids::apply(&user, uid, &ranges, &|args| {
                     run_account_command("usermod", args)
@@ -2583,6 +2658,31 @@ fn run_account_command(program: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Turn lingering for `user` on or off. Enabling it only asks systemd to start
+/// the user manager, so wait for that: the user units later in this run need
+/// it.
+fn set_linger(user: &str, enable: bool) -> Result<()> {
+    let verb = if enable {
+        "enable-linger"
+    } else {
+        "disable-linger"
+    };
+    run_account_command("loginctl", &[verb.to_string(), user.to_string()])?;
+    if !enable {
+        return Ok(());
+    }
+    let Some(account) = mise_util::unix_accounts::user_by_name(user)? else {
+        bail!("user {user} was removed while mise enabled lingering for it");
+    };
+    let unit = format!("user@{}.service", account.uid.as_raw());
+    // Lingering is on either way, and a user manager that does not start is
+    // reported again by the units that need it.
+    if let Err(error) = run_account_command("systemctl", &["start".to_string(), unit]) {
+        warn!("lingering is enabled for {user}, but its user manager did not start: {error}");
+    }
+    Ok(())
+}
+
 /// An account command that exited unsuccessfully.
 #[derive(Debug)]
 struct AccountCommandFailed {
@@ -2654,6 +2754,7 @@ mod tests {
             remove_home: false,
             hidden: None,
             subordinate_ids: vec![],
+            linger: None,
             primary_gid: None,
             nonlocal_groups: vec![],
             platform,
@@ -2693,6 +2794,7 @@ mod tests {
             shell: PathBuf::from("/usr/bin/false"),
             comment: String::new(),
             hidden: false,
+            linger: false,
         }
     }
 
@@ -2810,6 +2912,91 @@ mod tests {
         let error = validate_user_for_platform(Platform::Linux, "example", &config).unwrap_err();
         assert!(error.to_string().contains("only applies on macOS"));
         assert!(validate_user_for_platform(Platform::Macos, "example", &config).is_ok());
+    }
+
+    #[test]
+    fn linger_is_linux_only() {
+        let config = UserTomlConfig {
+            group: Some("example".to_string()),
+            linger: Some(false),
+            ..Default::default()
+        };
+        let error = validate_user_for_platform(Platform::Macos, "example", &config).unwrap_err();
+        assert!(error.to_string().contains("only applies on Linux"));
+        assert!(validate_user_for_platform(Platform::Linux, "example", &config).is_ok());
+    }
+
+    #[test]
+    fn an_absent_user_takes_no_linger() {
+        let error = UserRequest::from_toml(
+            Platform::Linux,
+            "example".to_string(),
+            UserTomlConfig {
+                state: AccountState::Absent,
+                linger: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("may only set state"), "{error}");
+    }
+
+    #[test]
+    fn a_linger_file_names_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!lingers_in(dir.path(), "example"));
+        std::fs::write(dir.path().join("example"), "").unwrap();
+        assert!(lingers_in(dir.path(), "example"));
+        assert!(!lingers_in(&dir.path().join("missing"), "example"));
+    }
+
+    #[test]
+    fn linger_is_compared_and_changed_last() {
+        let linger = |enable| AccountStep::Linger {
+            user: "example".to_string(),
+            enable,
+        };
+        let mut request = user(Platform::Linux, present_user(1500, &[]));
+        // Not declared, so neither compared nor shown.
+        assert!(!request.plan().current.contains("linger"));
+        request.linger = Some(false);
+        assert_eq!(request.plan().action, ResourceAction::Noop);
+        request.linger = Some(true);
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Update);
+        assert!(plan.current.ends_with("linger false"), "{plan:?}");
+        assert!(plan.desired.ends_with("linger true"), "{plan:?}");
+        assert_eq!(
+            request.action().unwrap().unwrap().linux_steps(),
+            vec![
+                run("usermod", &["--gid", "example", "example"]),
+                linger(true)
+            ]
+        );
+
+        // A change to something else leaves lingering alone.
+        request.linger = Some(false);
+        request.comment = Some("Example".to_string());
+        assert_eq!(
+            request.action().unwrap().unwrap().linux_steps(),
+            vec![run(
+                "usermod",
+                &["--gid", "example", "--comment", "Example", "example"]
+            )]
+        );
+
+        // A new user may have the name of a removed one that lingered.
+        request.inspection = UserInspection::Missing;
+        let steps = request.action().unwrap().unwrap().linux_steps();
+        assert_eq!(steps.last(), Some(&linger(false)));
+
+        // The user manager starts units that may need the sub-IDs.
+        let mut request = user_with_subuids(UserInspection::Missing, "");
+        request.linger = Some(true);
+        let passes = linux_passes(vec![request.action().unwrap().unwrap()]);
+        assert_eq!(passes.commands.len(), 1);
+        assert_eq!(passes.ranges.len(), 1);
+        assert_eq!(passes.linger, vec![linger(true)]);
     }
 
     #[test]

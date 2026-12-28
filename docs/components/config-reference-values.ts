@@ -743,6 +743,7 @@ export const values: Record<string, string> = {
     "users.<key>.subgids": "{ start = 1000000, count = 2097152 }",
     "users.<key>.subgids.start": "1000000",
     "users.<key>.subgids.count": "2097152",
+    "users.<key>.linger": "true",
   }),
 };
 

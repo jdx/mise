@@ -12668,6 +12668,10 @@
                   }
                 },
                 "required": ["start", "count"]
+              },
+              "linger": {
+                "type": "boolean",
+                "description": "keep the user's systemd user manager running from boot, without a login session; Linux only"
               }
             },
             "allOf": [
@@ -12693,6 +12697,7 @@
                     "hidden": false,
                     "subuids": false,
                     "subgids": false,
+                    "linger": false,
                     "exclusive_groups": {
                       "const": false
                     },

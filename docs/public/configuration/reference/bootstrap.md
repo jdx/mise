@@ -563,6 +563,7 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.users.<key>.subgids` (`table`): the user's only sub-GID range in /etc/subgid, for rootless containers; Linux only.
 - `bootstrap.users.<key>.subgids.start` (`integer`): first ID of the range.
 - `bootstrap.users.<key>.subgids.count` (`integer`): number of IDs in the range.
+- `bootstrap.users.<key>.linger` (`boolean`): keep the user's systemd user manager running from boot, without a login session; Linux only.
 - `bootstrap.ssh` (`table`): SSH trust: the keys that may log in as each user, and the current user's client Host entries.
 - `bootstrap.ssh.authorized_keys` (`table`): the public keys that may log in as each user, keyed by user name; written to that user's ~/.ssh/authorized_keys.
 - `bootstrap.ssh.authorized_keys.<key>` (`table`): the public keys that may log in as one user.
