@@ -38,13 +38,12 @@ helper = "^1.0"
 requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"
 TOML
-mkdir lib/lib && touch lib/lib/__init__.py LICENSE
+mkdir lib/lib && touch lib/lib/__init__.py
 cat >pyproject.toml <<TOML
 [project]
 name = "app"
 version = "1.0"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
 dynamic = ["dependencies"]
 
 [project.optional-dependencies]
@@ -107,11 +106,11 @@ assert_contains "mise deps upgrade poetry --bump --dry-run 2>&1" "leaving the re
 
 # Only the requirements change, and only their packages move.
 mise deps upgrade poetry --bump --package Django --package packaging --minimum-release-age 7d
-assert "diff original.toml pyproject.toml || true" '10c10
+assert "diff original.toml pyproject.toml || true" '9c9
 <     "Django (>=4.2,<5)",  # the framework
 ---
 >     "Django (>=6.1,<7)",  # the framework
-17c17
+16c16
 < packaging = "~23.0"   # keep
 ---
 > packaging = "~26.4"   # keep'
@@ -158,6 +157,11 @@ touch uv.lock
 assert_contains "mise deps upgrade poetry --bump --dry-run 2>&1" "uv.lock would no longer match"
 assert "mise deps upgrade poetry --bump --dry-run --json" "[]"
 rm uv.lock
+
+# Poetry reads the file of a license whenever it loads the project.
+perl -pi -e 's/^(version = "1.0")$/$1\nlicense = { file = "LICENSE" }/' pyproject.toml
+touch LICENSE
+assert_contains "mise deps upgrade poetry --bump --dry-run" "django"
 
 # A group, and mise's own one, which keeps breaking updates apart.
 reset
