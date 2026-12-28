@@ -425,7 +425,8 @@ impl Updates<'_> {
                     .registry
                     .hashes(&search.package, &locked.version, &version, &locked.hashes)
                     .await?;
-                let constraints = (stale || !raised.is_empty()).then(|| constraint::normal(&wanted));
+                let constraints =
+                    (stale || !raised.is_empty()).then(|| constraint::normal(&wanted));
                 let edits = locked.edits(&version, constraints, &hashes);
                 self.edits.entry(path.clone()).or_default().extend(edits);
             }
