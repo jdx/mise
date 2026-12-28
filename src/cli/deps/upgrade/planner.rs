@@ -37,6 +37,13 @@ pub(super) trait Planner: Sync {
     /// downloaded, and no tool is run.
     fn used(&self, root: &Path) -> Result<bool>;
 
+    /// The files at `root` that hold the versions it moves, if it has files of
+    /// its own for that. When the project's own provider updates one of them,
+    /// mise's groups leave this one out.
+    fn locks(&self, _root: &Path) -> Result<Vec<PathBuf>> {
+        Ok(vec![])
+    }
+
     /// What to change at `root`, which is canonical. It writes nothing there.
     async fn plan(&self, root: &Path, opts: &DepsUpgrade) -> Result<Plan>;
 
@@ -135,10 +142,19 @@ pub(super) fn excluding_paths() -> String {
     names_of(|takes| takes.exclude_path, " or ")
 }
 
-/// The planners with something to update at `root`, for mise's own groups.
-pub(super) fn found(root: &Path) -> Result<Vec<(&'static str, Takes)>> {
+/// The planners with something to update at `root`, for mise's own groups. Not
+/// the ones with a lock file that is `owned` by a provider of the project's.
+pub(super) fn found(
+    root: &Path,
+    owned: impl Fn(&Path) -> bool,
+) -> Result<Vec<(&'static str, Takes)>> {
     let root = dunce::canonicalize(root)?;
     let used = |planner: &&&dyn Planner| {
+        if let Ok(locks) = planner.locks(&root)
+            && locks.iter().any(|lock| owned(&root.join(lock)))
+        {
+            return false;
+        }
         // Files that cannot be read still get their group, which reports that
         // and leaves the others to run.
         planner.used(&root).unwrap_or_else(|err| {
