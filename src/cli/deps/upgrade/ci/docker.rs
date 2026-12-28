@@ -268,6 +268,7 @@ fn replaces_urls() -> bool {
 
 /// Google's registries, whose tag listings say when each image was uploaded.
 fn google(host: &str) -> bool {
+    let host = host.strip_suffix(":443").unwrap_or(host);
     matches!(host, "gcr.io" | "registry.k8s.io")
         || host.ends_with(".gcr.io")
         || host.ends_with(".pkg.dev")
@@ -1032,7 +1033,7 @@ mod tests {
         assert!(image("localhost/app:1", 0).is_none());
         assert!(image("https://quay.io/app:1", 0).is_none());
         assert!(image("quay.io:$PORT/app:1", 0).is_none());
-        assert!(google("us-docker.pkg.dev") && google("eu.gcr.io"));
+        assert!(google("us-docker.pkg.dev") && google("eu.gcr.io") && google("gcr.io:443"));
         assert!(!google("evilgcr.io") && !google("gcr.io.example.com"));
     }
 
