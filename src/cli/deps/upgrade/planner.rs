@@ -16,13 +16,14 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use super::submodules::{self, Gitlinks};
-use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes, terraform};
+use super::{DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, flakes, helm, terraform};
 
 /// Every planner, in the order mise's own groups run them.
 const PLANNERS: &[&dyn Planner] = &[
     &ci::actions::Actions,
     &ci::docker::Docker,
     &ci::docker::Kubernetes,
+    &helm::Helm,
     &submodules::Submodules,
     &flakes::Flake,
     &terraform::Terraform,
@@ -261,7 +262,12 @@ pub(super) async fn run(
     for change in &plan.changes {
         let path = change.path.display();
         if change.deferred {
-            info!("{path}: keeping {}: no eligible release found", change.from);
+            // An image is written with its name, and a chart's version is not.
+            let kept = match change.from.starts_with(&change.name) {
+                true => change.from.clone(),
+                false => format!("{} {}", change.name, change.from),
+            };
+            info!("{path}: keeping {kept}: no eligible release found");
             continue;
         }
         let Change { name, from, to, .. } = change;

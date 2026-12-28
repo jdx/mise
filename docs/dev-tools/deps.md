@@ -618,7 +618,7 @@ mise deps upgrade --pr      # every detected lockfile, on mise/deps
 
 The commit holds only the files that update owns: the lockfile, the files a
 custom provider declares, the manifests `--bump` raises, the workflows,
-Dockerfiles, Compose files, Kubernetes manifests and `actions.lock` the CI providers edit, `flake.lock`,
+Dockerfiles, Compose files, Kubernetes manifests and `actions.lock` the CI providers edit, Helm's `Chart.yaml` and `Chart.lock`, `flake.lock`,
 the Terraform files, or the submodules' commits. A change to any other tracked file stops the pull request,
 and a new file the update does not own is left out. Because `git status` cannot
 show changes to a file the index marks `assume-unchanged` or `skip-worktree`, the
@@ -749,6 +749,45 @@ It reads:
 
 Values with variables or templates stay as they are, and a file that is not YAML
 until it is rendered, like most Helm chart templates, is skipped.
+
+### Helm charts {#helm}
+
+`mise deps upgrade helm` updates the charts that a Helm chart depends on: the
+`dependencies` in `Chart.yaml`, and the versions and digest in `Chart.lock`.
+Helm does not have to be installed, and no chart is downloaded.
+
+```sh
+mise deps upgrade helm --dry-run --json
+mise deps upgrade helm --bump --minimum-release-age 7d --package postgresql
+```
+
+Without `--bump`, mise moves `Chart.lock` to the newest releases the
+requirements in `Chart.yaml` allow. `--bump` also raises requirements, and keeps
+their form: `^1.2.0` becomes `^2.0.0`, and `1.2.x` becomes `2.0.x`. A
+requirement with more than one part, such as `>=1.0.0 <2.0.0` or `1.0.0 - 2.0.0`,
+is not rewritten. A dependency whose requirement uses `!=` stays as it is.
+mise does not add a `Chart.lock` to a chart without one. There, a range that would
+also allow a release newer than the cutoff is `deferred`, since Helm would take it.
+
+It reads charts from HTTP repositories (`https://`) and OCI registries
+(`oci://`), with the same [logins](#image-registries) as for images on the
+latter. It leaves these alone:
+
+- dependencies with a `file://` repository, none, or a repository name from
+  `helm repo add` (`@name`), which only your machine knows
+- charts with the packages they depend on committed in `charts/`, and charts
+  whose `Chart.lock` does not match `Chart.yaml`. mise prints a warning; run
+  `helm dependency update` for these
+- charts whose `Chart.lock` is ignored by Git, excluded or a symbolic link
+- images in `values.yaml`, since which values are images is up to each chart
+
+With a release cutoff, mise uses the `created` date in the index of an HTTP
+repository, which whoever publishes the repository writes. An OCI registry gives
+the date [it received the chart](#image-registries), and an update without a date
+is `deferred`. `ghcr.io` can require a token for it.
+
+A new major version of a chart, or a new minor version before 1.0, counts as
+breaking.
 
 ### GitHub Actions
 

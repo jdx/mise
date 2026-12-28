@@ -19,7 +19,7 @@ use yaml_edit::YamlNode;
 use super::super::DepsUpgrade;
 use super::super::planner::{Change, Plan, Planner, Takes, cutoff};
 use super::kubernetes;
-use super::{files, workflow};
+use super::{included, workflow};
 use crate::config::Settings;
 use crate::http::HTTP;
 
@@ -236,7 +236,7 @@ impl Registry {
         struct Token {
             token: String,
         }
-        if host != "ghcr.io" {
+        if known(host) != "ghcr.io" {
             return Ok(Self::Oci(Repository::open(host, repo).await?));
         }
         let response: Result<Token> = HTTP
@@ -248,7 +248,12 @@ impl Registry {
             // A private package, which a saved login may be able to read. That
             // reads `ghcr.io` itself, so not where `url_replacements` can
             // name a mirror.
-            Err(err) if unavailable(&err) && !replaces_urls() && Repository::login_saved(host) => {
+            Err(err) if unavailable(&err) && Repository::login_saved(host) => {
+                if replaces_urls() {
+                    return Err(err.wrap_err(
+                        "the saved ghcr.io login is not used while url_replacements is set",
+                    ));
+                }
                 return Ok(Self::Oci(Repository::open(host, repo).await?));
             }
             response => response?,
@@ -302,6 +307,26 @@ fn replaces_urls() -> bool {
         .is_some_and(|urls| !urls.is_empty())
 }
 
+/// `host` without the default port, where that is a registry mise treats in a
+/// way of its own. Only to tell which one it is: a login can be saved under
+/// the name with the port.
+fn known(host: &str) -> &str {
+    match host {
+        "ghcr.io:443" => "ghcr.io",
+        "quay.io:443" => "quay.io",
+        host => host,
+    }
+}
+
+/// The names of Docker Hub's registry. An image on `docker.io` is looked up
+/// without them, but a Helm chart's repository can give any of the three.
+fn docker_hub(host: &str) -> bool {
+    matches!(
+        host,
+        "docker.io" | "registry-1.docker.io" | "index.docker.io"
+    )
+}
+
 /// Google's registries, whose tag listings say when each image was uploaded.
 fn google(host: &str) -> bool {
     let host = host.strip_suffix(":443").unwrap_or(host);
@@ -337,6 +362,69 @@ async fn quay_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp
     HTTP.json::<QuayTags, _>(url).await.ok()?.published(digest)
 }
 
+/// When Docker Hub received the image `tag` names.
+async fn hub_published(repo: &str, tag: &str, digest: &str) -> Option<Timestamp> {
+    let url = format!("https://hub.docker.com/v2/repositories/{repo}/tags/{tag}");
+    let tag: Tag = HTTP.json(url).await.ok()?;
+    tag.tag_last_pushed
+        .filter(|_| tag.digest.as_deref() == Some(digest))
+}
+
+/// A repository on a registry other than Docker Hub's own API.
+pub(in super::super) struct Hosted<'a> {
+    host: &'a str,
+    repo: &'a str,
+    registry: Registry,
+    tags: Tags,
+}
+
+impl<'a> Hosted<'a> {
+    pub(in super::super) async fn open(host: &'a str, repo: &'a str) -> Result<Self> {
+        Ok(Self {
+            host,
+            repo,
+            registry: Registry::open(host, repo).await?,
+            tags: Tags::default(),
+        })
+    }
+
+    /// Reads the tags. Google's registries date images there too.
+    pub(in super::super) async fn tags(&mut self) -> Result<Vec<String>> {
+        self.tags = self.registry.tags(self.repo).await?;
+        Ok(self.tags.names().to_vec())
+    }
+
+    async fn digest(&mut self, tag: &str) -> Result<String> {
+        self.registry.digest(self.repo, tag).await
+    }
+
+    /// When the registry received the image with `digest` that `tag` names,
+    /// or None, with a note why nothing moves, if it does not say.
+    async fn published(&self, tag: &str, digest: &str) -> Option<Timestamp> {
+        let (host, repo) = (self.host, self.repo);
+        let date = match known(host) {
+            "ghcr.io" => published(repo, digest).await,
+            "quay.io" => quay_published(repo, tag, digest).await,
+            host if docker_hub(host) => hub_published(repo, tag, digest).await,
+            _ if google(host) => self.tags.uploaded(digest),
+            // Any registry could send such a date, but only known ones count.
+            _ => None,
+        };
+        if date.is_none() {
+            info!(
+                "{host} does not say when it received {repo}:{tag}, so its release age cannot be checked"
+            );
+        }
+        date
+    }
+
+    /// When the registry received what `tag` names.
+    pub(in super::super) async fn dated(&mut self, tag: &str) -> Result<Option<Timestamp>> {
+        let digest = self.digest(tag).await?;
+        Ok(self.published(tag, &digest).await)
+    }
+}
+
 /// Moves `tag` on a registry other than Docker Hub: to the newest one of its
 /// series with `bump`, or else to what it names now. None when that is too
 /// new, or when the registry does not say how old it is.
@@ -348,14 +436,13 @@ async fn oci(
     bump: bool,
     deadline: Option<Timestamp>,
 ) -> Result<Resolution> {
-    let mut registry = Registry::open(host, repo).await?;
+    let mut registry = Hosted::open(host, repo).await?;
     let bump = bump && series(tag).is_some();
-    let tags = match bump || (deadline.is_some() && google(host)) {
-        true => registry.tags(repo).await?,
-        false => Tags::default(),
+    let names = match bump || (deadline.is_some() && google(host)) {
+        true => registry.tags().await?,
+        false => vec![],
     };
-    let mut candidates: Vec<&str> = tags
-        .names()
+    let mut candidates: Vec<&str> = names
         .iter()
         .map(String::as_str)
         .filter(|name| bump && newer(repo, tag, name))
@@ -363,7 +450,7 @@ async fn oci(
     candidates.sort_by_key(|name| std::cmp::Reverse(series(name).map(|(_, parts)| parts)));
     candidates.push(tag);
     for name in candidates {
-        let digest = match registry.digest(repo, name).await {
+        let digest = match registry.digest(name).await {
             // A listed tag can be gone, or its image never finished.
             Err(err) if name != tag && unavailable(&err) => {
                 debug!("passing over {host}/{repo}:{name}: {err:#}");
@@ -376,25 +463,13 @@ async fn oci(
         let Some(cutoff) = deadline.filter(|_| !unchanged) else {
             return Ok(Some((name.to_owned(), digest)));
         };
-        let published = match host {
-            "ghcr.io" => published(repo, &digest).await,
-            "quay.io" => quay_published(repo, name, &digest).await,
-            _ if google(host) => tags.uploaded(&digest),
-            // Any registry could send such a date, but only known ones count.
-            _ => None,
-        };
-        match published {
+        match registry.published(name, &digest).await {
             Some(date) if date <= cutoff => return Ok(Some((name.to_owned(), digest))),
             Some(_) => {}
             // The listing has the dates of the others. Elsewhere a missing one
             // can mean that the lookup failed, which says nothing about them.
             None if google(host) => debug!("passing over {host}/{repo}:{name}, which has no date"),
-            None => {
-                info!(
-                    "{host} does not say when it received {repo}:{name}, so its release age cannot be checked"
-                );
-                return Ok(None);
-            }
+            None => return Ok(None),
         }
     }
     Ok(None)
@@ -555,7 +630,7 @@ pub(super) fn scalar_image<'a>(text: &'a str, node: &YamlNode) -> Option<Image<'
 }
 
 /// Where the value of a YAML scalar is in `text`, without its quotes.
-pub(super) fn scalar_span(text: &str, node: &YamlNode) -> Option<Range<usize>> {
+pub(in super::super) fn scalar_span(text: &str, node: &YamlNode) -> Option<Range<usize>> {
     if !node.is_scalar() {
         return None;
     }
@@ -931,15 +1006,8 @@ fn image_files(
     exclude_path: &[PathBuf],
     kind: KindOf,
 ) -> Result<Vec<(PathBuf, Kind)>> {
-    let mut paths = files(root, false).collect::<Result<Vec<_>>>()?;
-    paths.sort();
-    Ok(paths
+    Ok(included(root, exclude_path)?
         .into_iter()
-        .filter(|path| {
-            !exclude_path
-                .iter()
-                .any(|p| path.starts_with(p.strip_prefix(".").unwrap_or(p)))
-        })
         .filter_map(|path| kind(&path).map(|kind| (path, kind)))
         .collect())
 }
@@ -991,7 +1059,7 @@ fn names(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<BTreeSet<Strin
 
 /// Whether the registry answered that there is no such image, or none it
 /// shows without a login, such as one that is only built on this machine.
-fn unavailable(err: &eyre::Report) -> bool {
+pub(in super::super) fn unavailable(err: &eyre::Report) -> bool {
     err.chain()
         .filter_map(|err| err.downcast_ref::<reqwest::Error>()?.status())
         .any(|status| matches!(status.as_u16(), 401 | 403 | 404))
@@ -1030,7 +1098,8 @@ async fn plan(root: &Path, opts: &DepsUpgrade, kind: KindOf) -> Result<Plan> {
                         // nor must a registry this machine cannot reach.
                         Err(err)
                             if unavailable(&err)
-                                || r.registry().is_some_and(|(host, _)| host != "ghcr.io") =>
+                                || r.registry()
+                                    .is_some_and(|(host, _)| known(host) != "ghcr.io") =>
                         {
                             warn!("keeping {}: {err:#}", image.text);
                             None
@@ -1168,7 +1237,20 @@ mod tests {
         assert!(image("https://quay.io/app:1", 0).is_none());
         assert!(image("quay.io:$PORT/app:1", 0).is_none());
         assert!(google("us-docker.pkg.dev") && google("eu.gcr.io") && google("gcr.io:443"));
+        assert_eq!(
+            (known("ghcr.io:443"), known("ghcr.io:8443")),
+            ("ghcr.io", "ghcr.io:8443")
+        );
         assert!(!google("evilgcr.io") && !google("gcr.io.example.com"));
+    }
+
+    #[test]
+    fn names_of_docker_hub() {
+        for host in ["docker.io", "registry-1.docker.io", "index.docker.io"] {
+            assert!(docker_hub(host), "{host}");
+        }
+        assert!(!docker_hub("registry.example.com"));
+        assert!(!docker_hub("docker.io.example.com"));
     }
 
     #[test]
