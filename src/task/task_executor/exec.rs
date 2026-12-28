@@ -469,7 +469,7 @@ impl TaskExecutor {
         let (env, env_remove) = if changes {
             let mut e = env.clone();
             let mut r = env_remove.clone();
-            certificates.retract(&mut e, &mut r, sandbox.is_active());
+            certificates.retract(&mut e, &mut r, sandbox.effective_deny_env());
             // a nested `mise run` keeps refusing grants, as it does under hooks
             if let Some(denied) = self.secrets_denied {
                 e.insert(

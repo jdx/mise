@@ -668,7 +668,7 @@ impl Exec {
         // or diff. `mise x` keeps its inherited environment, so the marker names what this
         // command was handed and what it already held.
         let mut scrub_on_failure: Vec<String> = vec![];
-        certificates.retract(&mut env, &mut env_remove, sandbox.is_active());
+        certificates.retract(&mut env, &mut env_remove, sandbox.effective_deny_env());
         if let Some(secrets) = &secrets {
             secrets.apply(&mut env, &mut env_remove);
             env.insert(

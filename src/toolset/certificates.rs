@@ -53,7 +53,7 @@ pub struct Fallback {
 
 /// What [Fallback::decide] reads besides the child's environment.
 struct Inherited<'a> {
-    /// The caller has a variable, not counting [SYSTEM].
+    /// The caller chose certificates with this variable, see [is_choice].
     caller_has: &'a dyn Fn(&str) -> bool,
     /// This process got [SYSTEM] from another mise, or from jdix.
     supplied: bool,
@@ -79,19 +79,21 @@ impl Fallback {
             return;
         }
         let caller = &env::PRISTINE_ENV;
-        let ours = |name: &str| caller.get(name).is_some_and(|value| value == SYSTEM);
+        let ours = caller
+            .get(NIX_SSL_CERT_FILE)
+            .is_some_and(|value| !is_choice(NIX_SSL_CERT_FILE, value));
         self.decide_with(
             env,
             removed,
             Inherited {
                 // A value that is no text is in neither map.
                 caller_has: &|name| {
-                    (caller.contains_key(name) && !ours(name))
+                    caller.get(name).is_some_and(|value| is_choice(name, value))
                         || env::var_os(name).is_some_and(|value| value.to_str().is_none())
                 },
                 supplied: env::var_os(NIX_SSL_CERT_FILE).is_some_and(|value| value == SYSTEM),
-                jdix: ours(NIX_SSL_CERT_FILE),
-                keep: ours(NIX_SSL_CERT_FILE) && only_system_file(),
+                jdix: ours,
+                keep: ours && only_system_file(),
             },
         );
     }
@@ -122,7 +124,8 @@ impl Fallback {
     }
 
     /// Takes back what [Self::decide] did, to decide again after another layer.
-    /// If that layer is a sandbox (`filtered`), what it took out stays out.
+    /// If that layer is a sandbox that denies variables (`filtered`), what it took out
+    /// stays out.
     pub fn retract(&mut self, env: &mut EnvMap, removed: &mut BTreeSet<String>, filtered: bool) {
         // With `unset`, a sandbox can have copied it from mise's environment.
         let kept = (self.supplied || self.unset) && env.remove(NIX_SSL_CERT_FILE).is_some();
@@ -164,6 +167,12 @@ impl Fallback {
             command.env_remove(key);
         }
     }
+}
+
+/// Whether the caller's shell chose certificates with this variable. Only mise and jdix
+/// set `NIX_SSL_CERT_FILE` to [SYSTEM]; the others never come from them.
+fn is_choice(name: &str, value: &str) -> bool {
+    name != NIX_SSL_CERT_FILE || value != SYSTEM
 }
 
 /// Whether `key` is the variable and this process got it from another mise: only
@@ -284,6 +293,14 @@ mod tests {
         // The path of macOS, but from the user.
         let explicit = [EXPLICIT, OWN];
         assert_eq!(PLAIN.child(&explicit, &[]), (map(&explicit), names(&[])));
+    }
+
+    #[test]
+    fn the_file_of_macos_is_a_choice_in_other_variables() {
+        assert!(!is_choice(NIX_SSL_CERT_FILE, SYSTEM));
+        assert!(is_choice(NIX_SSL_CERT_FILE, "/own.pem"));
+        assert!(is_choice(SSL_CERT_FILE, SYSTEM));
+        assert!(is_choice(SSL_CERT_DIR, SYSTEM));
     }
 
     #[test]
