@@ -254,7 +254,7 @@ sources = ["k8s/**/*.yaml", "k8s/**/*.yml"]
 [deps.helm]
 run = "helm dependency build chart"
 sources = ["chart/Chart.lock"]
-outputs = ["chart/charts/"]
+outputs = ["chart/charts/*.tgz"]
 ```
 
 ### `deps.<key>`
