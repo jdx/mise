@@ -6,6 +6,7 @@
 //! mise never has to ask an index for a package, or know which one has it.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
