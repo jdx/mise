@@ -46,7 +46,11 @@ assert_contains "cat mise.lock" 'unsupported_platforms = ["windows-x64"]'
 cp mise.lock kept.lock
 
 # Nor is another address in a kept entry asked. That would fail here.
-sed "0,/^nix_record = /s|^nix_record = |additional_artifacts = [{ url = \"https://example.com/other\" }]\n&|" kept.lock >mise.lock
+python3 - <<'PY'
+other = 'additional_artifacts = [{ url = "https://example.com/other" }]\nnix_record = '
+text = open("kept.lock").read()
+open("mise.lock", "w").write(text.replace("nix_record = ", other, 1))
+PY
 assert_contains "cat mise.lock" "https://example.com/other"
 assert_contains "mise install 2>&1" "kept lockfile entries without checking them"
 cp kept.lock mise.lock
