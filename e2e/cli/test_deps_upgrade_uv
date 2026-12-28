@@ -212,9 +212,23 @@ assert_json "mise deps upgrade uv --bump --dry-run --json" '[
   {"path":"pyproject.toml","name":"django","from":"==4.2","to":"==6.1.2","breaking":true},
   {"path":"packages/member/pyproject.toml","name":"helper","from":"~=1.0","to":"~=2.0","breaking":true}
 ]'
-# Extras of a member that uv locks apart are looked up apart.
 cp pyproject.toml plain.toml
 cp packages/member/pyproject.toml member.toml
+# An index that only the member defines is the one its source names.
+sed -i.bak 's/"helper~=1.0"/&, "internal~=1.0"/' packages/member/pyproject.toml
+cat >>packages/member/pyproject.toml <<TOML
+[tool.uv.sources]
+internal = { index = "corp" }
+[[tool.uv.index]]
+name = "corp"
+url = "$URL/private/simple"
+explicit = true
+TOML
+mise x -- uv lock
+assert "locked internal" "1.5"
+assert_contains "mise deps upgrade uv --bump --dry-run" "internal ~=1.0 -> ~=2.0"
+cp member.toml packages/member/pyproject.toml
+# Extras of a member that uv locks apart are looked up apart.
 cat >>packages/member/pyproject.toml <<'TOML'
 [project.optional-dependencies]
 old = ["numpy==1.26"]
