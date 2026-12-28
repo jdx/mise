@@ -118,6 +118,10 @@ Tera v2 also has slices (`parts[0:2]`, `parts[-1]`), spread
 | `tools`                                                                | Active tools that are installed (see below)                                                                                                                                                                   | Tasks, and `[env]` directives with `tools = true`                                |
 | `usage`                                                                | Parsed task arguments; see [Task arguments](#task-arguments)                                                                                                                                                  | Task `run` scripts                                                               |
 
+`[bootstrap]` values and the paths of `[dotfiles]` entries get `env` without the
+`[env]` values. The [content of dotfiles](/dotfiles/content.html#templates) gets
+both.
+
 Task fields other than `env`, such as `run` and `dir`, and file task headers
 have `config_root` but not `config_source`.
 

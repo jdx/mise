@@ -474,6 +474,22 @@ PWSH
   assert_contains 'cat pwsh-fallback.out' 'second:original'
 fi
 
+# An entry can set variables for the command, with {shell} replaced: bun reads
+# the shell from SHELL, whatever shell the user runs.
+mkdir -p bun-1.0.0/bin registry-env
+cat >bun-1.0.0/bin/bun <<'EOF'
+#!/bin/sh
+echo "complete -W '$1-$SHELL' bun"
+EOF
+chmod +x bun-1.0.0/bin/bun
+mise link bun@1.0.0 "$PWD/bun-1.0.0"
+cat >registry-env/mise.toml <<'EOF'
+[tools]
+bun = "1.0.0"
+EOF
+assert "SHELL=/bin/other mise -C registry-env completion bash --tool bun" "complete -W 'completions-bash' bun"
+assert "SHELL=/bin/other mise -C registry-env completion fish --tool bun" "complete -W 'completions-fish' bun"
+
 # --install only writes a file: the tool that prints the script is not run.
 rm -f calls
 assert_not_contains "mise -C probe-broken completion bash --tool probe --install --force 2>&1" "will not complete yet"

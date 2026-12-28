@@ -168,7 +168,7 @@ impl<'de> de::Deserialize<'de> for Tasks {
 }
 
 impl MiseToml {
-    /// A file's declarations, with the state loading adds (its path, hash and document) empty.
+    /// A file's declarations, with the state loading adds (its path, text and document) empty.
     fn from_decl(decl: MiseTomlDecl<MiseTomlTool, SettingsPartial>) -> Self {
         let tools: IndexMap<BackendArg, MiseTomlToolList> = decl
             .tools
