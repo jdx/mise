@@ -106,6 +106,7 @@ assert "mise upgrade --pr --dry-run --json | jq -r '.[1].settings | .commit_mess
 assert_contains "mise upgrade --pr --dry-run 2>&1" "[upgrade_prs] extends $url at $commit"
 assert_contains "mise upgrade --pr --dry-run 2>&1" "leaving out the shared group cargo"
 assert_contains "mise upgrade --pr --dry-run 2>&1" "leaving out the shared group docs"
+assert "mise upgrade --pr --dry-run --json --group cargo,docs" "[]"
 
 echo "=== own groups first, changed groups in their shared place ==="
 project_with <<TOML
@@ -183,6 +184,10 @@ assert_contains "mise upgrade --pr --dry-run 2>&1" "leaving out the shared group
 # Also in a run that starts in that directory.
 assert "cd sub && plan" "both sub dummy false 0s"
 assert "cd sub && mise upgrade --pr --dry-run --json --group both | jq length" "1"
+# Naming a group that is left out selects nothing, wherever the run starts.
+assert "mise upgrade --pr --dry-run --json --group only" "[]"
+assert "cd sub && mise upgrade --pr --dry-run --json --group only" "[]"
+assert_fail_contains "mise upgrade --pr --dry-run --group nope 2>&1" "matches no group"
 cp sub/mise.toml ../sub.toml
 cat >>sub/mise.toml <<'TOML'
 

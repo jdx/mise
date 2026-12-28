@@ -79,6 +79,10 @@ pub(super) struct Declared {
     /// the group's own directory can declare, so the run there looks for them.
     #[serde(default)]
     shared_providers: BTreeMap<String, Vec<String>>,
+    /// The shared groups this project has nothing for. `--group` can still
+    /// name one, as the same command can run in every project.
+    #[serde(default)]
+    left_out: BTreeSet<String>,
     /// Handed down by the run that started this one in a group's `dir`.
     #[serde(skip)]
     inherited: bool,
@@ -102,6 +106,7 @@ impl Declared {
             shared: None,
             shared_verify: Default::default(),
             shared_providers: Default::default(),
+            left_out: Default::default(),
             inherited: false,
         })
     }
@@ -218,15 +223,15 @@ impl Declared {
             }
         }
         self.config.groups.retain(|name, _| !absent.contains(name));
+        self.left_out.extend(absent);
         Ok(())
     }
 
     /// For the groups whose `dir` this run is in, drops the shared providers
-    /// that the config here does not declare. Returns those left with nothing.
-    async fn leave_out_here(&mut self) -> Result<BTreeSet<String>> {
-        let mut absent = BTreeSet::new();
+    /// that the config here does not declare, and the groups left with nothing.
+    async fn leave_out_here(&mut self) -> Result<()> {
         if self.shared_providers.is_empty() {
-            return Ok(absent);
+            return Ok(());
         }
         let root = canonical(&self.root);
         let cwd = canonical(&std::env::current_dir()?);
@@ -255,11 +260,14 @@ impl Declared {
                     display_path(&cwd),
                     lacks.iter().join(", ")
                 );
-                absent.insert(name.clone());
+                self.left_out.insert(name.clone());
             }
         }
-        self.config.groups.retain(|name, _| !absent.contains(name));
-        Ok(absent)
+        let left_out = &self.left_out;
+        self.config
+            .groups
+            .retain(|name, _| !left_out.contains(name));
+        Ok(())
     }
 
     /// Without groups in the table, or without the table, gives the project
@@ -374,6 +382,7 @@ pub(super) async fn declared(config: &Config) -> Result<Option<Declared>> {
             shared: None,
             shared_verify: Default::default(),
             shared_providers: Default::default(),
+            left_out: Default::default(),
             config: table,
             inherited: false,
         })
@@ -1043,17 +1052,7 @@ async fn run_groups(
     // run too, and those must not read the token from this process.
     #[cfg(target_os = "linux")]
     mise_util::sandbox::hide_environment_from_children()?;
-    let absent = Box::pin(declared.leave_out_here()).await?;
-    // The parent asks for one group by its name.
-    if declared.inherited
-        && request.is_none()
-        && args.groups.iter().any(|name| absent.contains(name))
-    {
-        if args.json {
-            miseprintln!("[]");
-        }
-        return Ok(());
-    }
+    Box::pin(declared.leave_out_here()).await?;
     let Declared {
         root,
         mut config,
@@ -1063,6 +1062,7 @@ async fn run_groups(
         shared,
         shared_verify,
         shared_providers,
+        left_out,
         inherited,
     } = declared
         // A rebase goes by the branch, so it can be for any group.
@@ -1087,7 +1087,7 @@ async fn run_groups(
     }
     let mut selected = match request {
         Some(request) => vec![owning_group(&config, &request.branch)?],
-        None => select(config.groups.keys(), &args.groups)?,
+        None => select(config.groups.keys(), &left_out, &args.groups)?,
     };
     let mut conflicting = None;
     if args.conflicts {
@@ -1266,6 +1266,7 @@ async fn run_groups(
                     shared: shared.clone(),
                     shared_verify: shared_verify.clone(),
                     shared_providers: shared_providers.clone(),
+                    left_out: left_out.clone(),
                     inherited: true,
                 },
                 name,
@@ -1304,9 +1305,11 @@ async fn run_groups(
 
 /// The groups whose names match any of `patterns`, in the order they are
 /// written; every group without patterns. A pattern can be a comma-separated
-/// list of globs, as `--group a,b` and a workflow input are written.
+/// list of globs, as `--group a,b` and a workflow input are written. One that
+/// matches only groups in `left_out` selects nothing.
 fn select<'a>(
     names: impl Iterator<Item = &'a String> + Clone,
+    left_out: &'a BTreeSet<String>,
     patterns: &[String],
 ) -> Result<Vec<String>> {
     if patterns.is_empty() {
@@ -1325,7 +1328,7 @@ fn select<'a>(
     for pattern in &patterns {
         let glob = Glob::new(pattern).wrap_err_with(|| format!("--group {pattern:?}"))?;
         let one = glob.compile_matcher();
-        if !names.clone().any(|name| one.is_match(name)) {
+        if !names.clone().chain(left_out).any(|name| one.is_match(name)) {
             bail!(
                 "--group {pattern:?} matches no group in [upgrade_prs]; the groups are {}",
                 names.clone().join(", ")
@@ -2772,10 +2775,15 @@ mod tests {
     #[test]
     fn groups_are_selected_by_glob_in_written_order() {
         let names = ["tools", "cargo-aube", "cargo-usage", "cargo"].map(String::from);
-        let picked = select(names.iter(), &["cargo-*".into()]).unwrap();
+        let none = BTreeSet::new();
+        let picked = select(names.iter(), &none, &["cargo-*".into()]).unwrap();
         assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
-        assert_eq!(select(names.iter(), &[]).unwrap().len(), 4);
-        assert!(select(names.iter(), &["nope".into()]).is_err());
+        assert_eq!(select(names.iter(), &none, &[]).unwrap().len(), 4);
+        assert!(select(names.iter(), &none, &["nope".into()]).is_err());
+        // A group that was left out can be named, and gives nothing.
+        let left_out = BTreeSet::from(["nope".to_string()]);
+        let picked = select(names.iter(), &left_out, &["nope".into()]).unwrap();
+        assert!(picked.is_empty());
     }
 
     #[test]
@@ -2787,24 +2795,25 @@ mod tests {
     #[test]
     fn a_group_pattern_can_be_a_comma_separated_list() {
         let names = ["tools", "cargo-aube", "cargo-usage", "cargo"].map(String::from);
-        let picked = select(names.iter(), &["cargo, tools".into()]).unwrap();
+        let none = BTreeSet::new();
+        let picked = select(names.iter(), &none, &["cargo, tools".into()]).unwrap();
         assert_eq!(picked, ["tools", "cargo"]);
-        let picked = select(names.iter(), &["cargo-{aube,usage},tools".into()]).unwrap();
+        let picked = select(names.iter(), &none, &["cargo-{aube,usage},tools".into()]).unwrap();
         assert_eq!(picked, ["tools", "cargo-aube", "cargo-usage"]);
-        assert!(select(names.iter(), &["tools,nope".into()]).is_err());
+        assert!(select(names.iter(), &none, &["tools,nope".into()]).is_err());
         assert_eq!(split_globs(" a ,, {b,c} ,"), ["a", "{b,c}"]);
         // A value with no globs in it fails rather than select every group.
-        assert!(select(names.iter(), &[",".into()]).is_err());
-        assert!(select(names.iter(), &["tools".into(), " ".into()]).is_err());
+        assert!(select(names.iter(), &none, &[",".into()]).is_err());
+        assert!(select(names.iter(), &none, &["tools".into(), " ".into()]).is_err());
         // A comma inside a character class belongs to the glob.
         assert_eq!(split_globs("cargo-[a,u]*,tools"), ["cargo-[a,u]*", "tools"]);
-        let picked = select(names.iter(), &["cargo-[a,u]*".into()]).unwrap();
+        let picked = select(names.iter(), &none, &["cargo-[a,u]*".into()]).unwrap();
         assert_eq!(picked, ["cargo-aube", "cargo-usage"]);
         // So does one after a class's literal `]`, and an unfinished glob
         // is kept whole for globset to reject.
         assert_eq!(split_globs("cargo-[]a,]*,tools"), ["cargo-[]a,]*", "tools"]);
         assert_eq!(split_globs("tools,cargo-{a,b"), ["tools", "cargo-{a,b"]);
-        assert!(select(names.iter(), &["tools,cargo-{a,b".into()]).is_err());
+        assert!(select(names.iter(), &none, &["tools,cargo-{a,b".into()]).is_err());
     }
 
     #[test]

@@ -154,7 +154,8 @@ and the commit it was read at.
 - A shared group can name things that only some repositories have. mise leaves
   out a shared group whose `dir` does not exist, and a provider the project has
   no files for (a manifest and a lockfile for a package manager). `cargo = ["*"]`
-  in the shared file is then no error in a repository without Rust. A `dir` or
+  in the shared file is then no error in a repository without Rust, and
+  `--group cargo` updates nothing there. A `dir` or
   provider that the repository's own file sets still has to exist.
 - A repository's group that takes nothing and has no shared group to change is an
   error, so a renamed shared group does not go unnoticed.
@@ -164,9 +165,9 @@ and the commit it was read at.
 
 The file holds one `[upgrade_prs]` table. Any other key, such as `[tools]`,
 `[env]`, `[hooks]` or `[tasks]`, is an error, and so is an `extends` of its own.
-`verify` can only name a task, which the repository has to define itself; a task
-from your global config, or the path of a script such as `./scripts/check.sh`,
-does not run. The
+`verify` can only name a task, which the repository has to define itself. If it
+names a task from your global config, or the path of a script such as
+`./scripts/check.sh`, the group fails and opens no pull request. The
 `commit_message` template cannot run commands or read the environment.
 
 It does decide what merges without review, how long releases wait, and with
