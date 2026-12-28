@@ -334,13 +334,14 @@ fn compose_images<'a>(text: &'a str, built: &Built) -> Result<Vec<Image<'a>>> {
     }
     let mut results = Vec::new();
     for doc in yaml_edit::YamlFile::parse(text).to_result()?.documents() {
-        let Some(services) = doc.get("services") else {
+        let anchors = yaml_edit::AnchorRegistry::from_document(&doc);
+        let services = doc.get("services");
+        let Some(services) = services.and_then(|node| merged(node, &anchors)) else {
             continue;
         };
-        let anchors = yaml_edit::AnchorRegistry::from_document(&doc);
         for name in &pulled {
-            let node = services.get(*name);
-            let node = node.and_then(|service| service_image(service, &anchors));
+            let service = services.get(*name).and_then(|node| merged(node, &anchors));
+            let node = service.and_then(|service| service.get("image"));
             results.extend(node.and_then(|node| scalar_image(text, &node)));
         }
     }
@@ -411,20 +412,17 @@ impl Built {
     }
 }
 
-/// Where the image of a Compose `service` is written: there, or where an alias
-/// or a merge key takes it from.
-fn service_image(
-    service: yaml_edit::YamlNode,
+/// The mapping `node` is or names by an alias, with what its merge keys add.
+/// Its values are the nodes where they are written.
+fn merged(
+    node: yaml_edit::YamlNode,
     anchors: &yaml_edit::AnchorRegistry,
-) -> Option<yaml_edit::YamlNode> {
-    let service = match service.as_alias() {
+) -> Option<yaml_edit::MergedMapping<'_>> {
+    let node = match node.as_alias() {
         Some(alias) => anchors.resolve_alias(alias).ok()?,
-        None => service,
+        None => node,
     };
-    let service = service.as_mapping()?.clone();
-    yaml_edit::MergedMapping::new(service, anchors)
-        .ok()?
-        .get("image")
+    yaml_edit::MergedMapping::new(node.as_mapping()?.clone(), anchors).ok()
 }
 
 /// A Compose service with those it extends in the same file, nearest first.
@@ -901,6 +899,12 @@ mod tests {
             spans.collect::<Vec<_>>(),
             ["postgres:16", "redis:7.2", "nginx:1"]
         );
+        for input in [
+            "x-services: &svc\n  db: {image: postgres:16}\nservices: *svc\n",
+            "x-services: &svc\n  db: {image: postgres:16}\nservices:\n  <<: *svc\n",
+        ] {
+            assert_eq!(compose_images(input, &Built::default()).unwrap().len(), 1);
+        }
         // One that a service builds is left alone there too.
         let input =
             "x-app: &app {image: 'redis:7.2'}\nservices:\n  a: *app\n  b: {<<: *app, build: .}\n";
