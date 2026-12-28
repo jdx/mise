@@ -1818,7 +1818,10 @@ mod tests {
             &root,
             &[
                 ("pyproject.toml", "[project]\nname = 'app'\n"),
-                ("requirements/base.txt", "a==1.0 --config-settings=x=y\nb>=2\n-f wheels\n-e .\n"),
+                (
+                    "requirements/base.txt",
+                    "a==1.0 --config-settings=x=y\nb>=2\n-f wheels\n-e .\n",
+                ),
                 (
                     "requirements/dev.txt",
                     "-r base.txt\n-c ../limits.txt\nc==1.0\n",
