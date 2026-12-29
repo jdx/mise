@@ -1641,6 +1641,7 @@ where
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
     advisories.extend(fixed_action_advisories(&root, &changes).await);
+    advisories.extend(fixed_nuget_advisories(&changes).await);
     let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
     // A planned change names its file relative to the project.
     let project = canonical(&std::env::current_dir()?);
@@ -2809,7 +2810,7 @@ fn lockfile_changes(
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
 ) -> Vec<lock_changes::LockChange> {
-    changed_lockfiles(git, base, files, locks)
+    changed_lockfiles(git, base, files, locks, lock_changes::is_supported)
         .into_iter()
         .flat_map(|(file, before, after)| {
             lock_changes::changes(&file, &before, &after).unwrap_or_else(|err| {
@@ -2831,24 +2832,25 @@ fn only_relists_dependencies(
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
 ) -> bool {
-    let changed = changed_lockfiles(git, base, files, locks);
+    let changed = changed_lockfiles(git, base, files, locks, lock_changes::is_supported);
     changed.len() == files.len()
         && changed.iter().all(|(file, before, after)| {
             lock_changes::only_relists_dependencies(file, before, after)
         })
 }
 
-/// Each lockfile mise can read that changed since `base`, as it was and as it
+/// Each lockfile that `is_wanted` and changed since `base`, as it was and as it
 /// is. One the update created has nothing to compare with.
 fn changed_lockfiles(
     git: &GitRepo,
     base: &str,
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
+    is_wanted: fn(&Path) -> bool,
 ) -> Vec<(PathBuf, String, String)> {
     files
         .iter()
-        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
+        .filter(|file| locks.contains(*file) && is_wanted(file))
         .filter_map(|file| {
             let read = || -> Result<Option<(String, String)>> {
                 // A path in a tree is written with `/` on every platform.
@@ -2881,7 +2883,8 @@ async fn fixed_package_advisories(
     locks: &BTreeSet<PathBuf>,
 ) -> Vec<FixedAdvisory> {
     let mut fixed = vec![];
-    for (file, before, after) in changed_lockfiles(git, base, files, locks) {
+    let changed = changed_lockfiles(git, base, files, locks, lock_changes::has_packages);
+    for (file, before, after) in changed {
         match deps_upgrade::advisories::fixed(&git.root.join(&file), &before, &after).await {
             Ok(found) => fixed.extend(found.into_iter().map(|found| FixedAdvisory {
                 id: found.advisory.id,
@@ -2921,23 +2924,34 @@ async fn fixed_action_advisories(
         let used = deps_upgrade::action_references(root)?;
         deps_upgrade::advisories::fixed_actions(actions, &used).await
     };
-    match fixed.await {
-        Ok(found) => found
-            .into_iter()
-            .map(|found| FixedAdvisory {
-                id: found.advisory.id,
-                tool: found.package,
-                version: found.version,
-                lockfile: None,
-                summary: found.advisory.summary,
-                url: found.advisory.url,
-            })
-            .collect(),
-        Err(err) => {
-            warn!("could not look up advisories for GitHub Actions: {err:#}");
-            vec![]
-        }
-    }
+    unlocked("GitHub Actions", fixed.await)
+}
+
+/// The same for the NuGet packages in project files.
+async fn fixed_nuget_advisories(changes: &[deps_upgrade::PlannedChange]) -> Vec<FixedAdvisory> {
+    let fixed = async {
+        let project = std::env::current_dir()?;
+        deps_upgrade::advisories::fixed_nuget(&project, changes).await
+    };
+    unlocked("NuGet packages", fixed.await)
+}
+
+/// `fixed`, for versions that are in no lockfile. A failed lookup leaves them out
+/// rather than the pull request.
+fn unlocked(what: &str, fixed: Result<Vec<deps_upgrade::advisories::Fixed>>) -> Vec<FixedAdvisory> {
+    let fixed = fixed.unwrap_or_else(|err| {
+        warn!("could not look up advisories for {what}: {err:#}");
+        vec![]
+    });
+    let fixed = fixed.into_iter().map(|found| FixedAdvisory {
+        id: found.advisory.id,
+        tool: found.package,
+        version: found.version,
+        lockfile: None,
+        summary: found.advisory.summary,
+        url: found.advisory.url,
+    });
+    fixed.collect()
 }
 
 /// Whether `body` has its rebase box ticked.

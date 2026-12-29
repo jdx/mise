@@ -533,6 +533,8 @@ This covers:
 | `uv`             | pypi.org packages in `uv.lock`                                                                       | A later `--exclude-newer-package` date for the package. Needs a uv version that has the option         |
 | `bundler`        | rubygems.org gems in `Gemfile.lock`                                                                  | A second `bundle lock --update` for the gem, with a shorter cooldown                                   |
 | `go`             | Modules in `go.mod` that `GOPRIVATE` and `GONOPROXY` do not cover. None with a `GOPROXY` of your own | Only that release, when what it requires is old enough                                                 |
+| `composer`       | Releases on Packagist in `composer.lock`                                                             | Only that release, as an exception to Composer's cooldown                                              |
+| `nuget`          | Packages from nuget.org with a version in the project's files                                        | Only that release                                                                                      |
 | `github-actions` | Actions named by a version tag, or by a commit with a version comment                                | A second arbitre run for the action, which takes only the tag with the full version, such as `v46.0.1` |
 
 uv and Bundler cannot name a single release, so mise checks the lockfile they
@@ -548,6 +550,12 @@ that did not work, can wait too.
 Bundler counts in whole days, so that can
 happen when a gem has another release on the day of its fix.
 
+Composer and NuGet packages can need others with a fix. If that brings in a release
+that is too young, the fix waits. So does one for a NuGet package that shares its
+version with others, unless they are all old enough at that version or it fixes them
+too. A NuGet package that only `packages.lock.json` has is not looked up. When a fix
+is not taken, mise warns.
+
 An action on a moving tag such as `v4` gets fixes when the tag moves. mise treats
 it as vulnerable only when every `v4` release is.
 
@@ -555,14 +563,15 @@ A fix that has an advisory of its own, one the locked version does not have,
 waits too, unless a later release fixes both. If a lookup fails, mise warns, every
 release waits, and other updates go on. Later runs do not move a fix back while it
 is younger than the release age, unless it has an advisory that older releases may
-not have. With the other providers, such as `composer`, `nuget`, `maven` and `gradle`, every release
-waits.
+not have. With the other providers, such as `maven` and `gradle`, every release waits.
 
 mise sends OSV.dev the names and versions of the locked packages that come from
 public registries, and no others. An npm package with a scope can be private, so
-mise first asks the npm registry, without a token, whether anyone can see it. For
-GitHub Actions mise downloads every advisory there is and compares the versions
-itself, so it sends no names. If
+mise first asks the npm registry, without a token, whether anyone can see it. A
+NuGet package counts as public when nuget.org has that version of it and none of the
+project's other [sources](/dev-tools/deps.html#nuget-sources) has the package. If one of those cannot be asked,
+the package is not looked up. For GitHub Actions mise downloads every advisory there
+is and compares the versions itself, so it sends no names. If
 [`url_replacements`](/configuration/settings.html#url_replacements) sends these
 lookups to a mirror, its answers decide which releases skip the wait.
 
