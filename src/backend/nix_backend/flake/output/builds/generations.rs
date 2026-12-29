@@ -281,8 +281,7 @@ fn unneeded<'a>(
     let needed = needed(&linked, selections, now);
     due.retain(|(selection, reason, _)| {
         matches!(reason, Reason::Unpinned)
-            || !(selection.may_be_linked(root, records)
-                || needed.contains(&*selection.dir))
+            || !(selection.may_be_linked(root, records) || needed.contains(&*selection.dir))
     });
     Ok(due)
 }

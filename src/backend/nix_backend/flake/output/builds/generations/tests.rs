@@ -617,3 +617,33 @@ fn a_build_for_a_tool_goes_once_nothing_links_to_it() -> Result<()> {
     assert!(!tool.exists() && !fixture.pin(&tool).exists() && flake.exists());
     Ok(())
 }
+
+#[test]
+fn an_interrupted_removal_of_a_build_without_inputs_is_finished() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let id = "a".repeat(16);
+    // Stopped after the pin of the build.
+    let emptied = |key| -> Result<PathBuf> {
+        let dir = fixture.finished(key)?;
+        generation::mark_spent(&dir)?;
+        super::super::remove_inputs(&fixture.root, &fixture.data, Pass::Automatic)?;
+        fs::remove_file(fixture.pin(&dir))?;
+        assert!(dir.join(&id).join("receipt").exists() && dir.join(".emptied").exists());
+        Ok(dir)
+    };
+    // The pin of its output is still there, and leads the next pass to it.
+    let dir = emptied(1)?;
+    let build = fixture.pin(&dir).with_extension("build");
+    let output = "b".repeat(roots::ID_LEN);
+    write_private(&build, output.as_bytes())?;
+    super::super::forget(&fixture.root, &fixture.data, &output, "/nix/store/none")?;
+    assert!(!build.exists() && !dir.join(&id).exists() && !dir.join(".emptied").exists());
+    // With no pin at all, it goes when it is old enough.
+    let dir = emptied(2)?;
+    fs::File::open(dir.join(&id))?.set_modified(fixture.now)?;
+    assert_eq!(fixture.collect()?, 0);
+    fs::File::open(dir.join(&id))?.set_modified(fixture.now - DAY * 8)?;
+    assert_eq!(fixture.collect()?, 1);
+    assert!(!dir.join(&id).exists());
+    Ok(())
+}

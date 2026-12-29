@@ -569,11 +569,12 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
         let meta = path.symlink_metadata()?;
         ensure!(meta.is_file(), "invalid local Nix build prefix pin");
         if fs::read(&path)?.starts_with(id.as_bytes()) {
+            // This was all that was left of it. First, as the next pass finds the rest by `path`
+            // if this is interrupted.
+            generation::forget_emptied(&path.with_extension(""), &runtime.join("local").join(key))?;
             fs::remove_file(&path)?;
             // Without the pin it says nothing.
             let _ = fs::remove_file(path.with_extension(TRANSFORM));
-            // This was all that was left of it.
-            generation::forget_emptied(&path.with_extension(""), &runtime.join("local").join(key))?;
             gc::sync_dir(&pins)?;
         }
     }
