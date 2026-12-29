@@ -715,7 +715,8 @@ By default, mise keeps Nix objects in a private directory owned by your user,
 either `~/.local/share/mise/nix` or `~/.mpkg`, and relocates downloaded
 binaries so they run without `/nix/store`. mise chooses the shorter `~/.mpkg`
 path automatically when your data directory path is too long for ELF path
-relocation.
+relocation. In a project whose config has `nix:` tools, `nix:` packages or `[flake]`, [`mise doctor`](/cli/doctor.html)
+shows which folder it uses, the free space there, and whether something is wrong with it.
 
 If your home directory path is still too long for a package closure, mise tells
 you to set `MISE_NIX_ROOT` to a shorter private directory you own outside `/nix`
