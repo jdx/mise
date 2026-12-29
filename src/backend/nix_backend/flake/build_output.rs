@@ -329,9 +329,10 @@ fn has_unusual_secret(line: &str, text: &str) -> bool {
     redactor.patterns_arc().iter().any(|secret| {
         if secret.contains(|c: char| c.is_control() && !matches!(c, '\t' | '\r')) {
             // An escape sequence in it does not end up as one if the builder splits it.
-            return [without_controls(secret), visible(secret)]
-                .iter()
-                .any(|left| !left.is_empty() && text.contains(left));
+            let left = [without_controls(secret), visible(secret)];
+            if (left.iter()).any(|left| !left.is_empty() && text.contains(left)) {
+                return true;
+            }
         }
         // A shorter one, such as a number, can be within a color.
         line != text
@@ -552,11 +553,13 @@ mod tests {
     const RETURN: &str = "carriage-head\rcarriage-tail";
     const SHORT: &str = "alice";
     const LONG: &str = "aliceTOP_SECRET_VALUE";
+    const BELL: &str = "head\u{7}credential-tail";
     const ESCAPE: &str = "escape-\u{1b}[31mhead\u{8}escape-tail";
 
     fn register_unusual_secrets() {
         let mut redactor = GLOBAL_REDACTOR.lock().unwrap();
-        *redactor = redactor.with_additional([RETURN, SHORT, LONG, ESCAPE].map(str::to_string));
+        *redactor =
+            redactor.with_additional([RETURN, SHORT, LONG, BELL, ESCAPE].map(str::to_string));
     }
 
     /// Each character in a color of its own.
@@ -589,7 +592,24 @@ mod tests {
         for line in [ESCAPE.to_string(), color(ESCAPE)] {
             assert_eq!(show(&format!("a {line} b")), "[redacted]");
         }
-        assert_eq!(show("\u{1b}[0;aliceTOP_SECRET_VALUE"), "[redacted]");
+        // The start of the secret ends an escape sequence.
+        for secret in [LONG, BELL] {
+            let ones = "1".repeat(MAX_LINE);
+            for line in [secret.to_string(), color("before ") + secret] {
+                let line = line.replace(secret, &format!("\u{1b}[0;{secret}"));
+                assert_eq!(show(&line), "[redacted]");
+                assert_eq!(show(&(line + &ones)[..MAX_LINE]), "[redacted]");
+            }
+            // It does not if each character has a color.
+            let line = format!("\u{1b}[0;{}", color(secret));
+            let hidden = if secret == LONG {
+                ";[redacted]"
+            } else {
+                "[redacted]"
+            };
+            assert_eq!(show(&line), hidden);
+            assert!(show(&(line + &ones)[..MAX_LINE]).starts_with(hidden));
+        }
     }
 
     #[test]
