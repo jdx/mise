@@ -493,7 +493,8 @@ fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
     };
     let dirs = spent()?;
     for dir in &dirs {
-        let built = generation::Origin::read(dir).and_then(|(origin, _)| origin.output);
+        let origin = generation::Origin::read(dir).ok().flatten();
+        let built = origin.and_then(|(origin, _)| origin.output);
         let built = built.unwrap_or_else(|| dir.display().to_string());
         pass.log(root, format!("what only the build of {built} needed"));
     }
@@ -685,7 +686,12 @@ fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
     if !meta.is_dir() || meta.ino() != record.ino {
         return Ok(false);
     }
-    Ok(fs::read(prefix.join(MARKER)).is_ok_and(|bytes| bytes == record.logical.as_bytes()))
+    match fs::read(prefix.join(MARKER)) {
+        Ok(bytes) => Ok(bytes == record.logical.as_bytes()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        // The record goes if it is about another one, and with it the links it knows.
+        Err(err) => Err(err).wrap_err_with(|| format!("reading {}", prefix.join(MARKER).display())),
+    }
 }
 
 /// Whether following `link` passes through `prefix`, which covers relative and
@@ -1390,6 +1396,23 @@ mod tests {
         let errors = vec![err("first"), err("second"), err("first")];
         let text = all_done(errors).unwrap_err().to_string();
         assert_eq!(text, "cannot clean up: first\ncannot clean up: second");
+    }
+
+    #[test]
+    fn an_output_whose_mark_cannot_be_read_keeps_its_record() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let output = fixture.build()?;
+        let (mark, record) = (output.join(MARKER), fixture.record(&output));
+        fs::remove_file(&mark)?;
+        // Reading a folder fails, also for root.
+        fs::create_dir(&mark)?;
+        let err = fixture.collect_after(LATER).unwrap_err().to_string();
+        assert!(err.contains(mark.to_str().unwrap()), "{err}");
+        assert!(output.exists() && record.exists());
+        fs::remove_dir(&mark)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(output.exists() && !record.exists());
+        Ok(())
     }
 
     #[test]
