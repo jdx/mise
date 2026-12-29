@@ -532,20 +532,25 @@ mkdocs = "^1.0"
 
     #[test]
     fn several_locked_releases_can_be_a_breaking_update() {
-        let is_breaking = |old: &[&'static str], new: &[&'static str]| {
-            let manifests = manifests("[project]\nname = 'app'\ndependencies = ['demo <2']\n");
+        let is_breaking = |from: &str, old: &[&'static str], new: &[&'static str]| {
+            let manifests = manifests(&format!(
+                "[project]\nname = 'app'\ndependencies = ['demo {from}']\n"
+            ));
             let names = ["demo"].into();
             let plan =
                 manifests.raise(manifests.root(), &names, |_| old.to_vec(), |_| new.to_vec());
             plan.unwrap().changes[0].breaking
         };
-        assert!(!is_breaking(&["2.0", "2.5"], &["2.0", "2.6"]));
+        assert!(!is_breaking("<2", &["2.0", "2.5"], &["2.0", "2.6"]));
         // One went from 1.x to 2.x, next to one that was there already.
-        assert!(is_breaking(&["1.9", "2.5"], &["2.0", "2.6"]));
-        assert!(is_breaking(&["1.9"], &["1.9", "2.6"]));
-        assert!(!is_breaking(&["1.9", "2.5"], &["1.9", "2.6"]));
-        assert!(!is_breaking(&["1.9rc1", "2.5"], &["1.9", "2.6"]));
-        assert!(is_breaking(&[], &["2.6"]));
+        assert!(is_breaking("<2", &["1.9", "2.5"], &["2.0", "2.6"]));
+        assert!(is_breaking("<2", &["1.9"], &["1.9", "2.6"]));
+        assert!(!is_breaking("<2", &["1.9", "2.5"], &["1.9", "2.6"]));
+        assert!(!is_breaking("<2", &["1.9rc1", "2.5"], &["1.9", "2.6"]));
+        assert!(is_breaking("<2", &[], &["2.6"]));
+        // 1.9 is for a Python version that this requirement is not for.
+        let floor = ">=2.0,<2.6";
+        assert!(!is_breaking(floor, &["1.9", "2.5"], &["1.9", "2.6"]));
     }
 
     #[test]
