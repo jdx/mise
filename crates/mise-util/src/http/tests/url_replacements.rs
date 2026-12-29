@@ -54,7 +54,7 @@ fn test_protocol_specific_replacement() {
 }
 
 #[test]
-fn a_token_goes_where_a_replacement_on_its_host_leads() {
+fn a_token_goes_where_a_replacement_on_its_server_leads() {
     let replacements = IndexMap::from([
         (
             "http://git.example.com".to_string(),
@@ -63,6 +63,10 @@ fn a_token_goes_where_a_replacement_on_its_host_leads() {
         (
             "http://old.example.com".to_string(),
             "http://mirror.example.com".to_string(),
+        ),
+        (
+            "http://moved.example.com".to_string(),
+            "http://moved.example.com:8080".to_string(),
         ),
     ]);
     with_test_settings(replacements, || {
@@ -74,8 +78,9 @@ fn a_token_goes_where_a_replacement_on_its_host_leads() {
                 "http://git.example.com/a",
                 Some("https://git.example.com/a"),
             ),
-            // Another host gets no token.
+            // Another host or port gets no token.
             ("http://old.example.com/a", None),
+            ("http://moved.example.com/a", None),
             (
                 "http://other.example.com/a",
                 Some("http://other.example.com/a"),

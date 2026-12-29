@@ -717,11 +717,11 @@ pub fn sent_in_the_clear(named: Option<&url::Url>, server: &url::Url) -> bool {
 }
 
 /// Where a request to `url` that carries a token goes once `url_replacements`
-/// are applied. None when that is another host, which does not get the token.
+/// are applied. None when that is another server, which does not get the token.
 pub fn token_destination(url: &url::Url) -> Option<url::Url> {
     let mut to = url.clone();
     crate::http::apply_url_replacements(&mut to);
-    (to.host_str() == url.host_str()).then_some(to)
+    crate::http::same_server(url, &to).then_some(to)
 }
 
 /// Warns that a token of `forge` goes to `server` in the clear, which `variable`
