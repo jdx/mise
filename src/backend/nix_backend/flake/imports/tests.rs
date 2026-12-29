@@ -56,7 +56,7 @@ fn approved_generator_replays_only_the_pinned_source_offline() -> Result<()> {
             let approved = Generator::approve(graph, std::slice::from_ref(&request), None).unwrap();
             approved
                 .load(
-                    project.path(),
+                    (project.path(), b""),
                     &snapshot,
                     (data.path(), root.path()),
                     (&client, super::super::fetches::none(), &inputs),
@@ -113,7 +113,7 @@ pub(in super::super) fn git_generator(
         let approved = Generator::approve(producer, approvals, sources)?;
         let key = jdix_lib::narinfo_path(approved.logical).unwrap();
         approved.load(
-            project,
+            (project, b""),
             snapshot,
             paths,
             (&client, super::super::fetches::none(), &inputs),

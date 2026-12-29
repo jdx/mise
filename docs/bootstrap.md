@@ -292,6 +292,14 @@ the files on disk, so an `exec()` call in one of them runs during the dry run,
 as it does for `mise bootstrap plan` and `mise bootstrap status`. See
 [Templates that run commands](#templates-that-run-commands).
 
+A dry run is not a way to look at a config without running its code. It loads
+the config like every other mise command, and that runs the `exec()` calls in
+`[vars]` and `[env]`, `_.source` scripts, and env plugins. The preview needs
+their values, for example to list the version that
+<code v-pre>node = "{{ vars.node_version }}"</code> installs. Keep those commands
+free of side effects, and read a config you don't trust before you
+[trust](/security.html#configuration-trust) it.
+
 ### Plan declarative resources
 
 `mise bootstrap plan` lists the changes to declarative resources in dependency
@@ -469,9 +477,12 @@ Each command runs with the shell from
 (or
 [`windows_default_inline_shell_args`](/configuration/settings.html#windows_default_inline_shell_args)),
 as inline tasks do. A failing hook stops the run, and a dry run prints each
-command instead of running it. A dry run never calls `exec()`, so it prints a
-hook whose template calls `exec()`, or reads a var computed with it, as written,
-along with the render error.
+command instead of running it. A dry run does not call `exec()` in a hook
+command, so it prints a hook that calls it as written, along with the render
+error. A hook that reads a var computed with `exec()` shows the var's value,
+because [loading the config computes it](#previewing-changes). The exception is
+a var that the `[dotfiles]` step would add or change by writing mise config: a
+dry run does not compute it, and prints the hook as written.
 
 Hooks run in mise's own environment, not a task environment, so a command that
 needs tools from `[tools]` should go through `mise exec --`, as above, or move
@@ -609,13 +620,14 @@ Compose values render the same way for `status`, `plan`, `--dry-run`, and
 `apply`, so mise leaves `exec()` out of them to keep those commands from running
 anything. File content templates do not have that protection: mise renders them
 to compare their output with the file on disk, and their `exec()` calls run
-then:
+then. `[vars]` and `[env]` are rendered when the config loads:
 
-| Template                     | Read-only commands that render it                                                                                        |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `[bootstrap.files]` content  | `mise bootstrap status`, `mise bootstrap plan`, and `mise bootstrap --dry-run`                                           |
-| `[dotfiles]` content         | `mise bootstrap status` and `mise dot status`, but not a dry run                                                         |
-| `[bootstrap.hooks]` commands | A dry run, with `exec()` disabled; a hook that calls it, or reads a var that needs it, is printed unrendered with a note |
+| Template                     | Read-only commands that render it                                                         |
+| ---------------------------- | ----------------------------------------------------------------------------------------- |
+| `[vars]` and `[env]`         | Every command that loads the config, a dry run included                                   |
+| `[bootstrap.files]` content  | `mise bootstrap status`, `mise bootstrap plan`, and `mise bootstrap --dry-run`            |
+| `[dotfiles]` content         | `mise bootstrap status` and `mise dot status`, but not a dry run                          |
+| `[bootstrap.hooks]` commands | A dry run, with `exec()` disabled; a hook that calls it is printed unrendered with a note |
 
 ## Next steps
 
