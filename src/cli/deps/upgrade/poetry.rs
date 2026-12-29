@@ -225,7 +225,12 @@ fn relaxed(manifests: &Manifests, relaxed: &BTreeSet<&str>) -> Result<String> {
     let found = found.filter(|found| relaxed.contains(found.name.as_str()));
     let mut text = text.clone();
     for found in found.sorted_by_key(|found| std::cmp::Reverse(found.specifier.start)) {
-        text.replace_range(found.specifier.clone(), &found.without_ceiling());
+        let mut any = found.without_ceiling();
+        if any.is_empty() {
+            // Poetry does not read `django ()`, which others do.
+            any = ">=0".into();
+        }
+        text.replace_range(found.specifier.clone(), &any);
     }
     let mut doc: DocumentMut = text.parse()?;
     // Poetry reads the file with the license, which the copy does not have.
@@ -500,6 +505,11 @@ mkdocs = "^1.0"
         assert_eq!(dependencies["local"]["path"].as_str(), local.to_str());
         let own = copy["project"]["optional-dependencies"]["web"][0].as_str();
         assert_eq!(own, Some("httpx (>=0.27)"));
+
+        let only_ceiling = PROJECT.replace("httpx (>=0.27,<0.28)", "httpx (<0.28)");
+        assert_ne!(only_ceiling, PROJECT);
+        let copy = relaxed(&self::manifests(&only_ceiling), &["httpx"].into()).unwrap();
+        assert!(copy.contains("httpx (>=0)"));
     }
 
     #[test]
