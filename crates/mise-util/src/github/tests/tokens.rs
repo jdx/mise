@@ -685,6 +685,13 @@ fn settings_name_an_enterprise_server() {
         &hosts,
         API_URL
     ));
+    // The same host with its root dot.
+    assert!(named(
+        "https://github.mycompany.com.",
+        false,
+        &hosts,
+        API_URL
+    ));
     assert!(!named("https://git.example.com", true, &hosts, API_URL));
     assert!(!named(server, true, &[], API_URL));
 

@@ -2653,7 +2653,8 @@ fn is_named_server(
 ) -> bool {
     enterprise_hosts.iter().any(|listed| {
         let listed = listed.trim().trim_end_matches('.');
-        (server.host_str()).is_some_and(|host| listed.eq_ignore_ascii_case(host))
+        (server.host_str())
+            .is_some_and(|host| listed.eq_ignore_ascii_case(host.trim_end_matches('.')))
     }) || url::Url::parse(oauth_api_url)
         .is_ok_and(|api| tokens::is_same_server(&api, server, any_port))
 }
