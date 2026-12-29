@@ -41,7 +41,7 @@ impl UserRequest {
 
 /// The users whose lingering is turned off later; there are none here.
 #[derive(Debug, Default)]
-pub struct HeldLinger;
+pub struct HeldLinger {}
 
 impl HeldLinger {
     pub fn is_empty(&self) -> bool {
@@ -67,7 +67,7 @@ impl AccountRequests {
 
     /// The users whose lingering is turned off later: none here.
     pub fn hold_linger_off(&mut self) -> HeldLinger {
-        HeldLinger
+        HeldLinger {}
     }
 }
 
