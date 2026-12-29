@@ -7935,7 +7935,12 @@
           }
         },
         "composer": {
-          "$ref": "#/$defs/deps_provider"
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
         },
         "dart": {
           "$ref": "#/$defs/deps_provider"
@@ -7952,6 +7957,14 @@
           }
         },
         "cargo": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
+        },
+        "nuget": {
           "type": "object",
           "$ref": "#/$defs/deps_provider",
           "unevaluatedProperties": false,
@@ -13800,7 +13813,7 @@
           "description": "the groups, each opening its own pull request on the branch named after it",
           "additionalProperties": {
             "type": "object",
-            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
+            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, composer, nuget, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
             "properties": {
               "enabled": {
                 "type": "boolean",
@@ -13856,21 +13869,21 @@
               },
               "age_exclude": {
                 "type": "array",
-                "description": "packages exempt from minimum_release_age: crates, npm packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
+                "description": "packages exempt from minimum_release_age: crates, npm, Composer and NuGet packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_paths": {
                 "type": "array",
-                "description": "project-relative files or directories the docker, kubernetes, helm and terraform providers skip",
+                "description": "project-relative files or directories the nuget, docker, kubernetes, helm and terraform providers skip",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_packages": {
                 "type": "array",
-                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, uv and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. Custom `run` providers update everything, so a group that takes one cannot set it",
+                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, uv and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. Custom `run` providers update everything, so a group that takes one cannot set it",
                 "items": {
                   "type": "string"
                 }
