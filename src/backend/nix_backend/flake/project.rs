@@ -122,7 +122,7 @@ impl Project {
         )
         .wrap_err("snapshotting the local flake")?
         .with_closure_profile(profile);
-        match self.repository.as_ref() {
+        let root = match self.repository.as_ref() {
             Some(repo) if root.requests_submodules()? => {
                 drop(root);
                 submodules::expand(repo, &self.root, flake_dir, profile)
@@ -130,8 +130,15 @@ impl Project {
             }
             Some(repo) => revision::attach(repo, root, &self.gitlinks, self.replaced_gitlink)
                 .wrap_err("checking the flake's Git revision"),
-            None => Ok(root),
+            None => return Ok(root),
+        }?;
+        // `explain` has the command for a lock that Git doesn't track.
+        let lock = self.flake_dir.join("flake.lock");
+        if !self.includes(&lock) && self.root.join(&lock).exists() {
+            return Ok(root);
         }
+        // For an error about another file that Git doesn't track. Evaluation doesn't read it.
+        Ok(root.with_checkout(self.root.clone()))
     }
 
     fn path(root: PathBuf, explicit_path: bool) -> Self {

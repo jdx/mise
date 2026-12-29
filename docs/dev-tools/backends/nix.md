@@ -100,10 +100,12 @@ When you resolve a `nix:` tool, mise checks two sources in order:
    evaluation.
 2. For packages outside the catalog, and for every package on Linux arm64, which
    the catalog does not cover yet, the pinned `nixpkgs` revision embedded in
-   your mise release. The first lookup evaluates the attribute locally and
-   usually provides a single version.
+   your mise release. The first lookup downloads this `nixpkgs` once, which can
+   take 10 seconds or more. mise then evaluates the attribute locally, which
+   provides a single version.
 
-Run `mise ls-remote nix:jq` to list the versions available on your platform.
+`mise ls-remote nix:jq` lists the versions you can request on your platform.
+That is usually only one, so older versions do not appear there.
 Requesting a version that is not available fails and names what is available.
 nixpkgs keeps older releases of some tools in packages of their own. The error names
 such a package if it has the version of the same program, for example `nix:nodejs_22` for `nix:nodejs@22`.
@@ -122,6 +124,9 @@ git add mise.toml mise.lock
 
 Teammates and CI then install the exact locked outputs with
 `mise install --locked`.
+
+To go back to an earlier version, restore both files from Git and run
+`mise install`, for example after `git checkout HEAD~1 -- mise.toml mise.lock`.
 
 One `nixpkgs` revision can give a package a different version on each platform, such as
 `openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. `mise lock` then locks the platforms
@@ -171,10 +176,24 @@ does not provide, select another backend explicitly.
 Programs from nixpkgs that use its OpenSSL or GnuTLS, such as Git, curl, Python,
 Node.js, and Cargo, look for a certificate file that a Mac without Nix doesn't
 have. While a `nix:` tool or a flake shell is active, mise therefore sets
-`NIX_SSL_CERT_FILE` to `/private/etc/ssl/cert.pem`, the file you may know as
-`/etc/ssl/cert.pem`. It comes with macOS, and Apple's own `curl`, `git`,
-`openssl`, and `python3` trust it too. Only programs from nixpkgs, and Nix
-itself, read the variable.
+`NIX_SSL_CERT_FILE`. Only programs from nixpkgs, and Nix itself, read it.
+
+- It names `nix-certificates.pem` in
+  [mise's data directory](/directories.html). That is the list of the `cacert`
+  package of nixpkgs, which nixpkgs takes from Mozilla. mise downloads it from
+  the signed Nix cache, also with `--locked`, and replaces it when a new mise
+  has a newer list. It isn't part of `mise.lock`.
+- Without that file it names `/private/etc/ssl/cert.pem`, the file you may know
+  as `/etc/ssl/cert.pem`. It comes with macOS, and Apple's own `curl`, `git`,
+  `openssl`, and `python3` trust it too. It is from 2021, so programs that use
+  it refuse some websites, such as `https://example.com`.
+
+mise downloads the list when it installs a `nix:` tool, fetches or builds a
+flake shell, or runs a flake's app with `mise nix run`. `mise install` also gets
+it for tools and shells that an older mise installed. Activation, shims, and
+commands that install nothing never download it. If the download fails,
+everything else works as before, with a warning, and `mise install` tries again.
+Don't edit the file, as mise replaces it.
 
 mise leaves the variable alone if you set `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`,
 or `SSL_CERT_DIR` yourself, in your shell or in `[env]`, and if
@@ -197,7 +216,9 @@ it for every website, and its fingerprint is the one your company gave you. Then
 make a file with it and the public authorities, and name that one in `[env]`:
 
 ```sh
-cat /etc/ssl/cert.pem ~/.config/company-only.pem >~/.config/company-ca.pem
+public=~/.local/share/mise/nix-certificates.pem
+[ -f "$public" ] || public=/etc/ssl/cert.pem
+cat "$public" ~/.config/company-only.pem >~/.config/company-ca.pem
 ```
 
 ```toml
@@ -375,6 +396,10 @@ Then trust the project, and prepare the shell once:
 mise trust
 mise install
 ```
+
+`mise install`, `mise exec`, and `mise run` can
+[trust the project themselves](/security.html#implicit-trust), without a
+question. Read a flake from somebody else before you run them in its folder.
 
 From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
 the project and unloads it when you leave, and `mise exec`, `mise run`, and
@@ -789,6 +814,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Cleanup removes nothing                       | Unused store objects stay for 7 days, and their cleanup needs ext4, XFS or APFS. See [Remove tools and reclaim space](#cleanup).                |
 | Evaluation hits memory or recursion limits    | Pass `--large-eval` on `mise nix` commands after reviewing the flake (can use over 2 GiB of memory).                                            |
 | Store object damaged                          | Stop other mise commands, run `mise nix store repair <PATH>`, and reinstall listed tools with `mise install --force <tool>@<version>`.          |
+| Store `is not owned by` this installation     | `rm -rf` on mise's data leaves read-only packages. The message has a command to remove them. `mise implode` deletes all data properly.          |
 | Flake receipt verification failed             | Confirm the failure is expected, then run `mise nix store forget-receipt <SELECTION>` with the selection printed in the error and rerun online. |
 
 Implementation: [`src/backend/nix_backend.rs`](https://github.com/jdx/mise/blob/main/src/backend/nix_backend.rs).
