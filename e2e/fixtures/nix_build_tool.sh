@@ -176,9 +176,8 @@ own_store() {
   export HOME="$home" MISE_DATA_DIR="$home/data"
   mkdir -m 700 "$home" "$MISE_DATA_DIR"
   local_builds="$home/.mpkg/runtime/local"
-  records="$home/.mpkg/runtime/builds"
-  # shellcheck disable=SC2034
-  slot="$MISE_DATA_DIR/installs/nix-sample"
+  # shellcheck disable=SC2034 # The tests use both.
+  records="$home/.mpkg/runtime/builds" slot="$MISE_DATA_DIR/installs/nix-sample"
 }
 # Count everything that only builds need, in all generations.
 inputs() {
