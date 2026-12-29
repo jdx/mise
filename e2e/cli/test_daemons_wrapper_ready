@@ -50,8 +50,17 @@ done
 kill "$start"
 assert "status" "running"
 assert "test -e ready || echo not yet" "not yet"
-# The daemon gets ready only during the call.
-(sleep 3 && touch gate) &
-assert_contains "timeout 60 mycli hi" "ready:yes args:hi"
+# The daemon gets ready only once the call is seen waiting for it.
+timeout 60 mycli hi >out.txt 2>err.txt &
+call=$!
+for _ in $(seq 300); do
+  grep -q "waiting for command" err.txt && break
+  sleep 0.1
+done
+assert_contains "cat err.txt" "waiting for command"
+assert "cat out.txt" ""
+touch gate
+wait "$call"
+assert "cat out.txt" "ready:yes args:hi"
 # Once it is ready, a call says nothing about it.
 assert_not_contains "mycli again 2>&1" "already running"

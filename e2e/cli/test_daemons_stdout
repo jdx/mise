@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# What pitchfork prints for a wrapper's daemons does not mix with the output of the command
+# What pitchfork prints when a wrapper or a task starts daemons does not mix with the output of
+# the command
 export MISE_EXPERIMENTAL=1
 
 mise install pitchfork@2.42.0 --minimum-release-age 0s
@@ -32,9 +33,18 @@ ready_cmd = "test -e ready"
 [wrappers.mycli]
 command = "mycli"
 daemons = "api"
+
+[tasks.hello]
+run = "echo hello"
+daemons = "api"
 TOML
 mise reshim
 eval "$(mise activate bash --shims)"
 
 assert "mycli hi 2>stderr.txt" "args:hi"
+assert_contains "cat stderr.txt" "http://"
+
+mise daemons stop api
+rm ready
+assert "mise run hello 2>stderr.txt" "hello"
 assert_contains "cat stderr.txt" "http://"
