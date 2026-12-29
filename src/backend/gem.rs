@@ -586,6 +586,8 @@ pub async fn reinstall_after_ruby_upgrade(
         let style = tv.style();
         let result = if crate::tool_purgatory::needs_sudo_to_remove(&install_path) {
             Err(jdx_err::err!("replacing it needs sudo"))
+        } else if env::install_path_category(&install_path) != env::InstallPathCategory::Local {
+            Err(jdx_err::err!("it is in a shared install directory"))
         } else if from_unconfigured_source(config, &tv).await? {
             Err(jdx_err::err!(
                 "it may have come from another gem `source` than the current config sets"
