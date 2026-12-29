@@ -461,7 +461,7 @@ jobs:
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    container: ghcr.io/jdx/mise:rpm@sha256:2d2d275906e67db01c4d18b4943382d9fb96d8dedd8755e910b23f85c0afa1d9
+    container: ghcr.io/jdx/mise:rpm@sha256:98ad31b5f07060af0b1bf702742cfcfa3a60350a6a913a9ac118f0d9f1e21a9e
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -487,7 +487,7 @@ jobs:
     needs: [gate, build-tarball-linux]
     if: needs.gate.outputs.build == 'true'
     runs-on: ubuntu-latest
-    container: ghcr.io/jdx/mise:deb@sha256:0407ccdcc5bc8ed4967e8332578b8b5028c5968ba5e998ba0c0cf0ee96f374a7
+    container: ghcr.io/jdx/mise:deb@sha256:f59ae1ddc33b3256451c3a3208710ac4cf553b96bb12a8b282771db62606808b
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
