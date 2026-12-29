@@ -746,12 +746,14 @@ impl ProjectLock {
             "bundler" | "go" => return Ok(cmd),
             "poetry" => {
                 // An older Poetry ignores the variable that asks for this.
-                if self.cutoff.is_some_and(|cutoff| age::days(cutoff) > 0)
-                    && query(root, &["config", "solver.min-release-age"]).is_err()
-                {
-                    bail!(
-                        "--minimum-release-age requires Poetry 2.4 or newer; upgrade it or use --minimum-release-age 0s"
-                    );
+                if self.cutoff.is_some_and(|cutoff| age::days(cutoff) > 0) {
+                    let asked = query(root, &["config", "solver.min-release-age"]);
+                    asked.map_err(|err| match format!("{err:#}").contains("There is no") {
+                        true => eyre::eyre!(
+                            "--minimum-release-age requires Poetry 2.4 or newer; upgrade it or use --minimum-release-age 0s"
+                        ),
+                        false => err,
+                    })?;
                 }
                 return Ok(cmd);
             }

@@ -190,4 +190,8 @@ assert_not_contains "jq -r '.[].branch' <<<'$plan'" "internal"
 # An older Poetry would ignore the release age.
 mise use pipx:poetry@2.3.2
 assert_fail_contains "mise deps upgrade poetry --minimum-release-age 7d" "requires Poetry 2.4"
+# Another failure is not taken for that.
+echo "[" >poetry.toml
+assert_fail_contains "mise deps upgrade poetry --minimum-release-age 7d" "Invalid TOML file"
+rm poetry.toml
 mise deps upgrade poetry --minimum-release-age 0s
