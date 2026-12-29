@@ -93,6 +93,7 @@ impl MajorPlan {
                 to: major.to.clone(),
                 shown: None,
                 release: links::page(links::Source::Go, &major.new, &major.to),
+                planner: None,
             })
             .collect()
     }
