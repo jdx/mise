@@ -8,6 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use jdx_err::WrapErr;
+
 use super::Backend;
 use super::install::removes_with_sudo;
 use crate::args::BackendArg;
@@ -109,7 +111,11 @@ impl PreviousInstall {
         let hooks = hooks
             .as_ref()
             .map_or(Ok(()), |hooks| file::write_atomic(record, hooks));
-        receipt.and(artifacts).and(links).and(hooks)?;
+        receipt
+            .wrap_err("could not restore its receipt")
+            .and(artifacts.wrap_err("could not restore its checksum in the installs catalog"))
+            .and(links.wrap_err("could not restore its version links"))
+            .and(hooks.wrap_err("could not restore its uninstall hooks"))?;
         // Last: it was complete when it was moved, and is again from here on.
         install_state::clear_incomplete_marker(&self.ba, &self.state_key)
     }
@@ -125,6 +131,11 @@ impl Drop for PreviousInstall {
         install_state::reset_tools();
         match restored {
             Ok(()) => info!("{}: kept the previous installation", self.name),
+            Err(err) if self.aside.symlink_metadata().is_err() => warn!(
+                "{}: the previous installation is back in {}, but marked incomplete, so the next install replaces it: {err:#}",
+                self.name,
+                display_path(&self.install_path)
+            ),
             Err(err) => warn!(
                 "{}: could not put the previous installation back from {}: {err:#}",
                 self.name,
