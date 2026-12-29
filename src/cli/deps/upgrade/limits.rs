@@ -13,7 +13,9 @@ use indexmap::IndexMap;
 use jdx_err::{Result, WrapErr, bail, err};
 use semver::{Prerelease, Version, VersionReq};
 
-use super::{DepsCommand, ProjectLock, bump, group, install_instead_of_update, probe, python, uv};
+use super::{
+    DepsCommand, ProjectLock, bump, group, install_instead_of_update, poetry, probe, python, uv,
+};
 use crate::audit::Release;
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
@@ -117,10 +119,10 @@ impl Limits {
         if !exclude.is_empty() {
             let mut set = GlobSetBuilder::new();
             for pattern in exclude {
-                // As uv.lock has the names.
-                let pattern = match provider {
-                    "uv" => python::normalize_glob(pattern),
-                    _ => pattern.clone(),
+                // As the lockfile has the names.
+                let pattern = match python::names(provider) {
+                    true => python::normalize_glob(pattern),
+                    false => pattern.clone(),
                 };
                 set.add(Glob::new(&pattern)?);
             }
@@ -347,9 +349,13 @@ impl ProjectLock {
                 let text = read(&self.lockfile)?;
                 (all_packages(&self.lockfile, &text)?, text)
             }
-            "uv" => {
+            "uv" | "poetry" => {
                 let text = read(&self.lockfile)?;
-                let names = uv::locked_names(&text)?.into_iter();
+                let names = match self.provider {
+                    "uv" => uv::locked_names(&text)?,
+                    _ => poetry::locked_names(&text)?,
+                };
+                let names = names.into_iter();
                 (names.map(|name| (name, String::new())).collect(), text)
             }
             "go" => {
@@ -810,6 +816,14 @@ mod tests {
         assert!(err.to_string().contains("aws-config is excluded"), "{err}");
         let err = check(&before, &[("rand", "0.9.1")]).unwrap_err();
         assert!(err.to_string().contains("0.9.1 is not an allowed"), "{err}");
+        // Poetry can write a name as its package does.
+        let lock = |version: &str| {
+            format!("[[package]]\nname = \"Flask_Login\"\nversion = \"{version}\"\n")
+        };
+        let limits = self::limits("poetry", &["flask-*"], &[]).unwrap();
+        let path = Path::new("poetry.lock");
+        assert!(limits.check(path, &lock("0.6"), &lock("0.6")).is_ok());
+        assert!(limits.check(path, &lock("0.6"), &lock("0.7")).is_err());
     }
 
     #[test]

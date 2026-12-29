@@ -13,7 +13,7 @@
 //! that moves is no different. Paranoid mode binds trust to content, so there
 //! an include must be pinned: the including file's hash then covers it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,9 +28,10 @@ use crate::config::windows_share::{leads_to_network_share, note_off_share};
 use crate::config::{ConfigMap, Settings, SettingsExt, is_global_config, resolve_in_safe_mode};
 use crate::file;
 use crate::http::BodyTooLarge;
-use crate::remote_source::RemoteSource;
+use crate::remote_source::{RemoteGitSource, RemoteSource};
 use crate::task::task_file_providers::{
-    OCI_INCLUDE_PREFIX, TaskFileProvidersBuilder, ZIP_INCLUDE_PREFIX,
+    OCI_INCLUDE_PREFIX, TaskFileArtifact, TaskFileProvidersBuilder, ZIP_INCLUDE_PREFIX,
+    read_cached_git_file, validate_remote_git_path,
 };
 use crate::tera::contains_template_syntax;
 use crate::{dirs, hash};
@@ -56,8 +57,9 @@ pub async fn apply(cf: Arc<dyn ConfigFile>, cwd: Option<&Path>) -> Result<Arc<dy
         return Ok(cf);
     }
     let mut fragments = Vec::with_capacity(references.len());
+    let mut checkouts = Checkouts::default();
     for reference in references {
-        let fragment = load(cf.get_path(), &reference, None)
+        let fragment = load(cf.get_path(), &reference, Source::Providers(&mut checkouts))
             .await
             .wrap_err_with(|| format!("failed to load config include {reference}"))?;
         fragments.push(fragment);
@@ -271,7 +273,7 @@ impl SafeInclude {
             }
             Self::GitHub(source) => {
                 let before = allowance.load(Ordering::Relaxed);
-                match load(parent, reference, Some((&source, allowance))).await {
+                match load(parent, reference, Source::GitHub(&source, allowance)).await {
                     Ok(fragment) => {
                         // A cached copy was not fetched, so nothing has counted it yet.
                         if allowance.load(Ordering::Relaxed) == before {
@@ -363,14 +365,16 @@ fn check_fragment(body: &str, parent: &Path, reference: &str) -> Result<()> {
         .wrap_err_with(|| format!("invalid config include {reference}"))
 }
 
-/// The cached copy of a fragment, refreshed first when it is due. With `github`, the file
-/// `reference` names and how many bytes may be fetched, safe mode is on and it is fetched
-/// from there.
-async fn load(
-    parent: &Path,
-    reference: &str,
-    github: Option<(&GitHubFile, &AtomicU64)>,
-) -> Result<(PathBuf, String)> {
+/// Where [`load`] fetches a fragment from when it is due.
+enum Source<'a> {
+    /// What the reference names, with the checkouts to share between the includes of one file.
+    Providers(&'a mut Checkouts),
+    /// Safe mode: the file the reference names, and how many bytes may be fetched.
+    GitHub(&'a GitHubFile, &'a AtomicU64),
+}
+
+/// The cached copy of a fragment, refreshed first from `source` when it is due.
+async fn load(parent: &Path, reference: &str, source: Source<'_>) -> Result<(PathBuf, String)> {
     if is_local(reference) {
         return load_local(parent, reference);
     }
@@ -394,7 +398,10 @@ async fn load(
     // Per including file, so each one has a file of its own to be keyed by. Safe mode has
     // copies of its own: one that git fetched may come from a repository that only the
     // operator's git credentials can read.
-    let fetched_by = if github.is_some() { "\nsafe mode" } else { "" };
+    let fetched_by = match source {
+        Source::GitHub(..) => "\nsafe mode",
+        Source::Providers(_) => "",
+    };
     let key = hash::hash_sha256_to_str(&format!("{}\n{reference}{fetched_by}", parent.display()));
     let cache = dirs::CACHE
         .join("config-includes")
@@ -416,8 +423,8 @@ async fn load(
     file::create_dir_all(cache.parent().unwrap())?;
     // A body is only cached once it is known to load, so a bad edit upstream
     // can never replace a copy that works.
-    let fetched = match github {
-        Some((source, allowance)) => match source.fetch(allowance, parent).await {
+    let fetched = match source {
+        Source::GitHub(file, allowance) => match file.fetch(allowance, parent).await {
             // Not the parser's message: it quotes the file, which only the operator's
             // token may be able to read, and the project's author may see this output.
             Ok(body) if check_fragment(&body, parent, reference).is_err() => Err(err!(
@@ -425,7 +432,7 @@ async fn load(
             )),
             other => other,
         },
-        None => fetch(reference)
+        Source::Providers(checkouts) => Box::pin(fetch(reference, pin, checkouts))
             .await
             .and_then(|body| check_fragment(&body, parent, reference).map(|()| body)),
     };
@@ -514,21 +521,45 @@ fn is_due(pin: Pin, age: Option<Duration>, ttl: Option<Duration>) -> bool {
     }
 }
 
-async fn fetch(reference: &str) -> Result<String> {
-    // The providers' own cache is bypassed: it is keyed by reference and never
+/// The fresh clones of branches and tags that the includes of one config file share, by
+/// repository URL and ref. Each is removed when this is dropped.
+type Checkouts = HashMap<(String, Option<String>), TaskFileArtifact>;
+
+async fn fetch(reference: &str, pin: Pin, checkouts: &mut Checkouts) -> Result<String> {
+    let git = RemoteSource::parse_git(reference);
+    // A commit never changes, so every file at one commit, and the task includes from it,
+    // share the cached clone that task includes use.
+    if pin == Pin::Immutable
+        && let Some(git) = git
+    {
+        return read_cached_git_file(git);
+    }
+    // The providers' own cache is bypassed for the rest: it is keyed by reference and never
     // refreshed. The artifact is temporary and removed when it is dropped.
+    if let Some(git) = &git
+        && let Some(checkout) = checkouts.get(&checkout_key(git))
+    {
+        let path = checkout.path.join(&git.path);
+        validate_remote_git_path(&checkout.path, &path)?;
+        return read_fragment(&path);
+    }
     let providers = TaskFileProvidersBuilder::new().with_cache(false).build();
     let Some(provider) = providers.get_provider(reference) else {
         bail!("unsupported config include: {reference}");
     };
     let artifact = provider.get_local_artifact(reference).await?;
-    let path =
-        if reference.starts_with(OCI_INCLUDE_PREFIX) || reference.starts_with(ZIP_INCLUDE_PREFIX) {
-            artifact.path.join(FRAGMENT_FILE)
-        } else {
-            artifact.path.clone()
-        };
-    read_fragment(&path)
+    let Some(git) = git else {
+        // An oci:: or zip:: include is a directory that holds the fragment.
+        return read_fragment(&artifact.path.join(FRAGMENT_FILE));
+    };
+    if let Some(root) = artifact.cleanup_path() {
+        checkouts.insert(checkout_key(&git), artifact.with_path(root.to_path_buf()));
+    }
+    read_fragment(&artifact.path)
+}
+
+fn checkout_key(git: &RemoteGitSource) -> (String, Option<String>) {
+    (git.url.clone(), git.git_ref.clone())
 }
 
 fn read_fragment(path: &Path) -> Result<String> {

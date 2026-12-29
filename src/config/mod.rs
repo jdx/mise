@@ -180,7 +180,9 @@ use crate::hooks::Hook;
 use crate::plugins::PluginType;
 use crate::watch_files::WatchFile;
 use crate::wildcard::wildcard_match;
-pub use command_wrapper::{CommandWrapper, CommandWrapperOptions};
+pub use command_wrapper::{
+    CommandWrapper, CommandWrapperOptions, WrapperDaemonCondition, WrapperDaemons,
+};
 use mise_util::env::env_key_eq;
 
 pub(crate) type AliasMap = IndexMap<String, Alias>;

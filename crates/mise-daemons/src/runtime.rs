@@ -675,17 +675,39 @@ impl Runtime {
     /// Whether pitchfork has `id` up. None when it cannot say, so that a
     /// caller never takes a failed probe for a stopped daemon.
     pub async fn is_up(&self, root: &Path, id: &str) -> Option<bool> {
+        let status = self.status_of(root, id).await?;
+        Some(matches!(
+            status.as_str(),
+            "running" | "waiting" | "stopping"
+        ))
+    }
+
+    /// Whether `id` runs, ready or not: pitchfork's status does not tell. Unlike
+    /// [`Self::is_up`], a daemon that is stopping or waiting does not count.
+    pub async fn is_running(&self, root: &Path, id: &str) -> bool {
+        self.status_of(root, id).await.as_deref() == Some("running")
+    }
+
+    /// Whether the daemons that `args` starts, which all run, are ready too. Pitchfork
+    /// answers a start of a ready daemon at once and waits for any other, so one that
+    /// takes longer, or fails, is left to a start whose output the user sees.
+    pub async fn already_ready(&self, root: &Path, args: &[String]) -> bool {
+        self.raw_output_within(root, args, Duration::from_secs(2))
+            .await
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// The status pitchfork gives `id`, empty for one it does not know. None when
+    /// it cannot say.
+    async fn status_of(&self, root: &Path, id: &str) -> Option<String> {
         let args = ["status".into(), id.into(), "--json".into()];
         let output = self.raw_output(root, &args).await.ok()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return super::prune::names_this_as_unknown(&stderr, id).then_some(false);
+            return super::prune::names_this_as_unknown(&stderr, id).then(String::new);
         }
         let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-        Some(matches!(
-            status["status"].as_str()?,
-            "running" | "waiting" | "stopping"
-        ))
+        Some(status["status"].as_str()?.to_string())
     }
 
     /// Stop `ids`. Unlike [`Self::exec`] the command is not tracked, so it
@@ -1246,13 +1268,18 @@ impl Runtime {
     /// reads `pitchfork exited with non-zero status`, then the version and a
     /// pointer to `--verbose`, none of which the user can act on.
     pub async fn exec(&self, root: &Path, args: Vec<String>) -> Result<()> {
+        self.exec_with(root, args, false).await
+    }
+
+    async fn exec_with(&self, root: &Path, args: Vec<String>, to_stderr: bool) -> Result<()> {
         let mut runner = CmdLineRunner::new(&self.bin)
             .args(args)
             .envs(&self.env)
             .env_remove("PITCHFORK_CONFIG")
             .env_remove(mise_util::env::PROJECT_TOOLS_ONLY_ENV)
             .current_dir(root)
-            .raw(true);
+            .raw(true)
+            .raw_stdout_to_stderr(to_stderr);
         for k in inherited_secret_env_names() {
             runner = runner.env_remove(k);
         }
@@ -1274,14 +1301,18 @@ impl Runtime {
     /// project recorded. Pitchfork reports a busy port in its own words, which
     /// cannot know that mise chose the number and that it can be pinned
     /// somewhere else, so mise adds that once pitchfork has said its part.
+    ///
+    /// Pitchfork prints the URLs of what it started to stdout. With `to_stderr` they go to
+    /// stderr, for a caller whose stdout belongs to a command that runs next.
     pub async fn start(
         &self,
         root: &Path,
         args: Vec<String>,
         ids: &[String],
         ports: &BTreeMap<String, PortClaim>,
+        to_stderr: bool,
     ) -> Result<()> {
-        let result = self.exec(root, args).await;
+        let result = self.exec_with(root, args, to_stderr).await;
         if result.is_err() {
             for (name, claim) in self.taken_auto_ports(root, ids, ports).await {
                 warn!(

@@ -435,7 +435,7 @@ the other providers, run the package manager directly, for example
 
 Run `mise deps upgrade` in the directory that owns the lockfiles. It finds
 each pair below, even without a `[deps]` entry, and runs the package manager
-in the mise environment. Install Bundler, Cargo, Go and uv first if you use them. Each manager uses its own update and release age policy. Go can also update the manifest.
+in the mise environment. Install Bundler, Cargo, Go, Poetry and uv first if you use them. Each manager uses its own update and release age policy. Go can also update the manifest.
 To have these updates arrive as pull requests on a schedule, see
 [update pull requests](/dev-tools/upgrade-prs.html).
 
@@ -444,6 +444,7 @@ To have these updates arrive as pull requests on a schedule, see
 | `bundler` | `Gemfile`        | `Gemfile.lock`                           | `bundle lock --update` |
 | `cargo`   | `Cargo.toml`     | `Cargo.lock`                             | `cargo update`         |
 | `npm`     | `package.json`   | First matching JavaScript lockfile below | Embedded aube          |
+| `poetry`  | `pyproject.toml` | `poetry.lock`                            | `poetry update --lock` |
 | `uv`      | `pyproject.toml` | `uv.lock`                                | `uv lock --upgrade`    |
 
 The `npm` provider uses the copy of aube bundled with mise. It updates the
@@ -597,6 +598,94 @@ mise deps upgrade uv --bump --dry-run     # raise requirements too
 
 uv may run a package's build code to learn its dependencies when the package has
 no wheel. Set `no-build = true` under `[tool.uv]` to prevent that.
+
+### Python packages with Poetry {#poetry}
+
+`mise deps upgrade poetry` refreshes `poetry.lock` within the requirements in
+`pyproject.toml`, and installs nothing. To update only some packages, or all but
+some, name them:
+
+```sh
+mise deps upgrade poetry --package django
+mise deps upgrade poetry --exclude-package 'pytest*'
+mise deps upgrade poetry --bump --dry-run     # raise requirements too
+```
+
+Poetry may run a package's build code to learn its dependencies when the package
+has no wheel, and it installs and loads the plugins that
+`tool.poetry.requires-plugins` names.
+
+### Pinned Python requirements {#requirements}
+
+`mise deps upgrade pip` moves the `==` pins in requirements files to newer
+releases, including new major versions:
+
+```sh
+mise deps upgrade pip --dry-run
+mise deps upgrade pip --package django
+mise deps upgrade pip --exclude-package 'pytest*' --exclude-path docs
+```
+
+It reads the files whose name has `requirements` or `constraints` in it and ends in
+`.txt` or `.pip`. A `-`, `_` or `.` has to separate that word from others, as in
+`dev-requirements.txt` or `requirements-3.txt`. It also reads every `.txt` file in a directory called `requirements`, and the files
+they include with `-r` and `-c`. Files that Git ignores are left out.
+
+- **Files you write yourself:** pip looks for releases that fit together, with a
+  copy in which each pin is a lower bound, and mise changes only the versions.
+  Extras, markers, comments and line endings stay. A range such as `>=2,<3` stays
+  too, and limits what the pins can move to. Nothing is installed.
+- **Files that `pip-compile` or `uv pip compile` wrote:** mise runs the command
+  that the file names again, from the directory where its inputs are, with an
+  option to upgrade. Hashes are written anew. With
+  `--package`, `pip-compile` keeps every other version, so also name a package
+  that has to move along; uv moves it by itself. A command with an option that can
+  run something else, such as `--pip-args`, is not run, and the file is left as
+  it is.
+- **Files with hashes that nobody generated,** and files that another program
+  generated: mise leaves them as they are and says so.
+
+pip, `pip-compile` or uv does every lookup, with its own configuration and the
+options in the files, so private indexes and their credentials work as usual.
+mise never asks an index itself. pip picks versions for the Python and the platform it runs on,
+so a pin whose marker does not match them stays. In files that you write yourself, a package
+that is pinned more than once, for different environments, stays in all of them. uv updates
+such pins in a file that it wrote. mise leaves a file alone that `pip-compile`
+wrote with another version of Python.
+
+Editable installs, paths, Git repositories and URLs stay as they are, and what
+they require limits the update only when another package needs them. pip may then
+run their build code to read that, also for a preview. mise leaves a file, and those it
+includes, alone when it cannot tell what such a package is called, because pip could
+then take one of that name from an index. For a file that
+`pip-compile` or uv wrote, they do so whenever its input names such a package, or
+is a `pyproject.toml` with dynamic dependencies. All of them may also run the build
+code of a package from an index that has no wheel. A line `--only-binary :all:` in the
+file prevents that. For a file that a tool wrote, the option has to be in the input
+or in the command that the file names.
+
+A constraints file that you write yourself is left alone when no requirements file
+includes it, because pip finds versions only for something to install. When one
+generated file is made from another, such as `dev.in` with `-c requirements.txt`, mise
+updates them in that order, and moves the versions they share in both.
+In a group with `breaking = "separate"`, the ordinary pull request leaves a generated
+file as it is when its update would also take a breaking release of a package that the
+group does not list. When a listed package has a breaking update in the file too, the
+separate pull request has both.
+
+mise's built-in [update pull requests](/dev-tools/upgrade-prs.html) leave these
+files alone, because they wait for releases to age and many systems have an older
+pip. Add a group to update them:
+
+```toml
+[upgrade_prs.groups.python]
+pip = ["*"]
+breaking = "separate"
+```
+
+`--minimum-release-age` needs an index that says when a release was uploaded. For
+files that you write yourself or that `pip-compile` wrote, it also needs pip 26.0
+or newer.
 
 ### PHP packages {#composer}
 
@@ -829,7 +918,7 @@ A new major version, or a new minor version before 1.0, counts as breaking.
 
 ### Raise version requirements
 
-Use `--bump` with `cargo`, `npm`, `bundler` or `uv` to change the manifest and refresh the
+Use `--bump` with `cargo`, `npm`, `bundler`, `poetry` or `uv` to change the manifest and refresh the
 lockfile together. Preview the changes first, especially major releases.
 
 ```sh
@@ -851,7 +940,7 @@ and resolutions.
 
 #### Gemfile and pyproject.toml {#bump-python-ruby}
 
-For `bundler` and `uv`, mise raises a requirement only when a newer release is
+For `bundler`, `poetry` and `uv`, mise raises a requirement only when a newer release is
 past it, and keeps the number of components and everything around it:
 
 | Before          | Newest release | After           |
@@ -859,9 +948,14 @@ past it, and keeps the number of components and everything around it:
 | `>=4.2,<5`      | 6.1.4          | `>=6.1,<7`      |
 | `==23.0`        | 26.4           | `==26.4`        |
 | `~=7.0`         | 9.2.0          | `~=9.2`         |
+| `^4.2`          | 6.1.4          | `^6.1`          |
 | `"~> 2.2"`      | 3.2.9          | `"~> 3.2"`      |
 | `">= 5", "< 6"` | 6.1.0          | `">= 6", "< 7"` |
 | `>=2.0`         | 3.1            | unchanged       |
+
+In a project with both `poetry.lock` and `uv.lock`, mise raises nothing in
+`pyproject.toml`: the other lockfile would no longer match it. A refresh without
+`--bump` still works for both.
 
 The package manager finds the newest releases itself, in a temporary copy of the
 project, and picks ones that work together. Your indexes, gem sources and their
@@ -873,11 +967,16 @@ the first one that is not zero.
 - In `pyproject.toml`, `--bump` covers `project.dependencies`,
   `optional-dependencies`, `dependency-groups` and `tool.uv.dev-dependencies`,
   in workspace members too. It takes the newest release that supports every Python version
-  in `requires-python`. It never raises packages from Git, a URL or a path, `===`,
+  in `requires-python`. A requirement without a lower limit, such as `<2.1`, moves to the newest
+  one that is locked for any of them, when it still allows the older ones. It never raises packages from Git, a URL or a path, `===`,
   requirements that name a prerelease or local version, and a package with
   several requirements for different environments.
   A requirement with a marker can stay as it is when uv locks an older release
   for the environments that the marker leaves out.
+- With Poetry, it covers `project.dependencies`, `optional-dependencies` and
+  `dependency-groups`, as well as the `dependencies` of `tool.poetry` and its
+  groups. The same requirements stay as they are as with uv, and so do those with
+  `||`.
 - In a `Gemfile`, it covers `gem` lines that give the name and requirement as
   plain strings on one line. It names the others, such as `gem "rails", VERSION`
   or those in a file loaded with `eval_gemfile`, and leaves them alone.
@@ -902,7 +1001,7 @@ mise deps upgrade npm --bump --allowed-version 'typescript=<7'
 ```
 
 `--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `composer`,
-`nuget`, `maven`, `gradle`, `uv` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
+`nuget`, `maven`, `gradle`, `poetry`, `uv` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
 providers. If another package's update needs an excluded package to move, or a
 version that is not allowed, mise reports it and keeps the previous lockfile.
 The Maven and Gradle providers do not look at what an update brings along, and the NuGet one
@@ -931,6 +1030,9 @@ each provider does it.
   still apply. uv keeps a locked release that is younger than the cutoff, unless
   it has an advisory. aube may choose an older release than a locked one that is
   too young, except for a package with an advisory for another version.
+- Poetry 2.4 or newer receives the age in days, rounded up, as
+  `solver.min-release-age`. Its own exclusions still apply, and it takes a release
+  when the index does not say when it was uploaded.
 - With Cargo 1.97 or newer, mise resolves into a temporary lockfile. It checks new registry entries, including
   transitive dependencies, against crates.io and asks Cargo to resolve again
   with an eligible version when necessary. If that fails, a new external

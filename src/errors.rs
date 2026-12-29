@@ -64,6 +64,12 @@ pub enum Error {
 #[error("its source can't be reached")]
 pub(crate) struct Unreachable;
 
+/// Why mise can't tell whether a tool has a build for another platform than its own. The
+/// platform may well have one, so it is not an [`Error::UnsupportedTarget`].
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub(crate) struct NotKnown(pub(crate) String);
+
 /// Why a config file is refused, carried by [`Error::UntrustedConfig`] so the places that skip an
 /// untrusted config can say what to do about it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
