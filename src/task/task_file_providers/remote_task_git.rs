@@ -139,7 +139,7 @@ impl RemoteTaskGit {
             Err(err) => return Self::read_unlocked(&checkout, &repo_structure.path, err),
         };
         if path.symlink_metadata().is_err() {
-            if Self::commit_lacks_path(repo_structure, &checkout) {
+            if Self::is_complete(&checkout) {
                 jdx_err::bail!(
                     "{} does not exist in {} at {}",
                     repo_structure.path,
@@ -172,18 +172,11 @@ impl RemoteTaskGit {
         }
     }
 
-    /// Whether the checkout has the wanted commit and that commit lacks the path, so that a new
-    /// clone would not have it either. A checkout can also lack a file that was pruned.
-    fn commit_lacks_path(repo_structure: &GitRepoStructure, checkout: &Path) -> bool {
-        let Some(commit) = &repo_structure.branch else {
-            return false;
-        };
-        if !checkout.join(".git").exists() {
-            return false;
-        }
-        let git = git::Git::new(checkout);
-        matches!(git.resolve_commit(commit), Ok(Some(_)))
-            && matches!(git.lacks_path(commit, &repo_structure.path), Ok(true))
+    /// Whether nothing is missing from the checkout, so that another clone of the same commit
+    /// would be no different. Pruning the cache can remove single files.
+    fn is_complete(checkout: &Path) -> bool {
+        checkout.join(".git").join("index").exists()
+            && matches!(git::Git::new(checkout).has_deleted_files(), Ok(false))
     }
 
     fn read_from_checkout(checkout: &Path, path: &Path) -> Result<String> {

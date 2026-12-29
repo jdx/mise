@@ -645,22 +645,9 @@ impl Git {
         Ok((!id.is_empty()).then_some(id))
     }
 
-    /// Whether a checkout of `revision` would have nothing at `path`. Unlike
-    /// [`Self::object_at`], this follows symlinks inside the repository.
-    pub fn lacks_path(&self, revision: &str, path: &str) -> Result<bool> {
-        validate_revision("revision", revision)?;
-        // The request is one line.
-        if path.contains('\n') {
-            return Ok(false);
-        }
-        let output = git_cmd!(&self.dir, "cat-file", "--batch-check", "--follow-symlinks")
-            .stdin_bytes(format!("{revision}:{path}\n"))
-            .read()
-            .wrap_err("git cat-file failed")?;
-        let answer = output.lines().next().unwrap_or_default();
-        Ok(answer.ends_with(" missing")
-            || answer.starts_with("dangling ")
-            || answer.starts_with("notdir "))
+    /// Whether files that the index lists are missing from the working tree.
+    pub fn has_deleted_files(&self) -> Result<bool> {
+        Ok(!git_cmd_read!(&self.dir, "ls-files", "--deleted")?.is_empty())
     }
 
     /// Returns the working tree of the repository that has `self.dir` as a submodule, or

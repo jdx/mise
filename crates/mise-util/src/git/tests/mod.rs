@@ -50,8 +50,7 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/release
 }
 
 #[test]
-#[cfg(unix)]
-fn a_missing_path_is_looked_up_through_links() {
+fn finds_files_deleted_from_the_working_tree() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let run = |args: &[&str]| {
@@ -59,21 +58,14 @@ fn a_missing_path_is_looked_up_through_links() {
         assert!(status.unwrap().success(), "git {args:?} failed");
     };
     run(&["-c", "init.defaultBranch=main", "init", "-q"]);
-    run(&["config", "user.email", "test@example.com"]);
-    run(&["config", "user.name", "Test"]);
-    std::fs::create_dir(root.join("base")).unwrap();
-    std::fs::write(root.join("base/file"), "x\n").unwrap();
-    std::os::unix::fs::symlink("base", root.join("linked")).unwrap();
+    std::fs::write(root.join("file"), "x\n").unwrap();
     run(&["add", "."]);
-    run(&["commit", "-q", "-m", "first"]);
-    std::fs::remove_file(root.join("base/file")).unwrap();
 
-    let lacks = |path: &str| Git::new(root).lacks_path("HEAD", path).unwrap();
-    assert!(!lacks("base/file"));
-    assert!(!lacks("linked/file"));
-    for path in ["none", "base/none", "linked/none", "base/file/none"] {
-        assert!(lacks(path), "{path}");
-    }
+    let git = Git::new(root);
+    std::fs::write(root.join("file"), "changed\n").unwrap();
+    assert!(!git.has_deleted_files().unwrap());
+    std::fs::remove_file(root.join("file")).unwrap();
+    assert!(git.has_deleted_files().unwrap());
 }
 
 #[test]

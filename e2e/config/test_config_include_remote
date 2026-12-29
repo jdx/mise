@@ -126,7 +126,8 @@ cat >gitsrc/tasks/shared.toml <<'TOML'
 run = "echo shared"
 TOML
 ln -s base gitsrc/linked
-git -C gitsrc add base/other.toml tasks/shared.toml linked
+ln -s /nonexistent gitsrc/outside
+git -C gitsrc add base/other.toml tasks/shared.toml linked outside
 git -C gitsrc -c user.email=e2e@example.com -c user.name=e2e commit -q -m other
 GIT_SHA="$(git -C gitsrc rev-parse HEAD)"
 clones() {
@@ -154,6 +155,9 @@ cat >missing/mise.toml <<TOML
 include = ["git::https://example.test/org/platform.git//base/missing.toml?ref=$GIT_SHA"]
 TOML
 assert_fail_contains "mise -C missing ls" "base/missing.toml does not exist in"
+assert_not_contains "MISE_DEBUG=1 mise -C missing ls 2>&1 || true" "cloning https://example.test"
+sed -i.bak 's#base/missing#outside/missing#' missing/mise.toml
+assert_fail_contains "mise -C missing ls" "outside/missing.toml does not exist in"
 assert_not_contains "MISE_DEBUG=1 mise -C missing ls 2>&1 || true" "cloning https://example.test"
 rm -r missing
 rm -r "$MISE_CACHE_DIR/config-includes"
