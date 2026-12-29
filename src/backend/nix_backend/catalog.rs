@@ -148,7 +148,9 @@ pub(super) fn only_hosted() -> bool {
 /// [Output::lock] writes: locking downloads any other artifact without a strong checksum, and
 /// in safe mode nobody has reviewed the URLs of the entry.
 pub(super) fn unevaluated(info: &PlatformInfo) -> Option<PlatformInfo> {
-    check_pin(Some(info), "nixpkgs-v1-sha256:").ok()?;
+    ["nixpkgs-v1-sha256:", "nixpkgs-build-v1-sha256:"]
+        .into_iter()
+        .find(|prefix| check_pin(Some(info), prefix).is_ok())?;
     Some(PlatformInfo {
         url: info.url.clone(),
         checksum: info.checksum.clone(),

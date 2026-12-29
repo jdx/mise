@@ -213,13 +213,11 @@ pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
     if !generations.join(EMPTIED).try_exists()? {
         return Ok(());
     }
-    let id = read_pin(pin)?.map(|(id, _)| id);
-    if id.is_some() {
+    if let Some((id, _)) = read_pin(pin)? {
+        // The pin last: without it nobody finds the build again after an interruption.
+        crate::file::remove_all(generations.join(id))?;
         fs::remove_file(pin)?;
         gc::sync_dir(pin.parent().unwrap())?;
-    }
-    if let Some(id) = id {
-        crate::file::remove_all(generations.join(id))?;
     }
     fs::remove_file(generations.join(EMPTIED))?;
     Ok(())

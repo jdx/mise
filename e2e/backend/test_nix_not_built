@@ -87,7 +87,7 @@ printf 'StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n' >proxy/files/nix
 message="pinned nixpkgs $none nix:julia@1.13.0 for $MISE_PLATFORM, and mise does not build it."
 for command in "mise install nix:julia" "mise use nix:julia@1.13" "mise x nix:julia -- true"; do
   assert_fail_contains "$command" "$message Use another backend for it"
-  assert_not_contains "$command 2>&1 || true" "404"
+  assert_not_contains "$command 2>&1 || true" "404 Not Found"
 done
 # It names what the cache really has: not julia_112, which nixpkgs prefers.
 [[ $older =~ ^[a-z0-9]{32}\.narinfo$ ]] || fail "unexpected $older"

@@ -59,11 +59,14 @@ fn may_build(tv: &ToolVersion) -> Result<bool> {
 
 #[cfg(nix_store)]
 fn build_option(value: Option<&toml::Value>) -> Result<bool> {
-    let Some(value) = value else {
-        return Ok(false);
-    };
-    crate::backend::options::parse_bool_value(value)
-        .ok_or_else(|| eyre!("the `build` option must be true or false, not {value}"))
+    match value {
+        None => Ok(false),
+        Some(toml::Value::Boolean(build)) => Ok(*build),
+        // As `mise use` writes it. A number is text by now too, and 1 is not true here.
+        Some(toml::Value::String(text)) if text.eq_ignore_ascii_case("true") => Ok(true),
+        Some(toml::Value::String(text)) if text.eq_ignore_ascii_case("false") => Ok(false),
+        Some(value) => eyre::bail!("the `build` option must be true or false, not {value}"),
+    }
 }
 
 #[derive(Debug)]
@@ -416,7 +419,13 @@ impl Backend for NixBackend {
         );
         let output = self.fetch(&platform, &tv.version, locked, true).await?;
         #[cfg(nix_store)]
-        let output = self.choose_build(_ctx, &tv, locked, output).await?;
+        let output = {
+            // Before choose_build may replace the entry with one for a build.
+            if locked.is_some() {
+                output.check_lock(locked)?;
+            }
+            self.choose_build(_ctx, &tv, locked, output).await?
+        };
         output.ensure_native()?;
         ensure!(
             !tv.install_path_is_explicit,
@@ -473,7 +482,12 @@ impl Backend for NixBackend {
             let path = tv.install_path();
             let lock = output.lock();
             if output.is_build() {
-                let env = self.dependency_env(&_ctx.config).await?;
+                let mut env = self.dependency_env(&_ctx.config).await?;
+                // Go's settings can be here too. False unsets a variable, and to Go an empty
+                // one is the same.
+                for (name, value) in tv.install_env() {
+                    env.insert(name, value.into_string().unwrap_or_default());
+                }
                 install::install_built(&output, &path, env).await?;
                 tv.lock_platforms.insert(platform, lock);
                 return Ok(tv);
@@ -554,7 +568,8 @@ mod tests {
         for value in [
             "yes".into(),
             "".into(),
-            2.into(),
+            "1".into(),
+            1.into(),
             toml::Value::Array(vec![]),
         ] {
             let err = build_option(Some(&value)).unwrap_err().to_string();

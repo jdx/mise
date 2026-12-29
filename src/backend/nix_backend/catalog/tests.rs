@@ -298,6 +298,11 @@ fn an_unevaluated_entry_has_nothing_left_to_download() {
         ..Default::default()
     };
     assert_eq!(unevaluated(&entry), Some(entry.clone()));
+    let build = PlatformInfo {
+        nix_record: Some(format!("nixpkgs-build-v1-sha256:{hex}")),
+        ..entry.clone()
+    };
+    assert_eq!(unevaluated(&build), Some(build.clone()));
     let more = PlatformInfo {
         additional_artifacts: vec![Default::default()],
         ..entry.clone()
