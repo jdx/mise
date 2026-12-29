@@ -3646,7 +3646,7 @@ impl GitRepo {
             if merged.is_none() && has_trailers(message, branch, tree) {
                 let mut start = parent.to_string();
                 for (_, tree, [ours, theirs]) in merges.iter().rev() {
-                    if !self.merges_to(&start, ours, theirs, tree) {
+                    if !self.merges_to(&start, ours, theirs, tree)? {
                         return Ok(None);
                     }
                     start.clone_from(theirs);
@@ -3686,8 +3686,18 @@ impl GitRepo {
     /// The tree that merging `theirs`, which started from `start`, into `ours` leaves.
     /// None when there are conflicts, or when Git cannot say.
     fn merge(&self, start: &str, ours: &str, theirs: &str) -> Option<String> {
+        self.merge_with(self.cmd(), start, ours, theirs)
+    }
+
+    /// What [`Self::merge`] does, with the options `cmd` already has.
+    fn merge_with(
+        &self,
+        mut cmd: Command,
+        start: &str,
+        ours: &str,
+        theirs: &str,
+    ) -> Option<String> {
         let start = format!("--merge-base={start}");
-        let mut cmd = self.cmd();
         cmd.args(["merge-tree", "--write-tree", &start, ours, theirs]);
         let (code, output) = match cmd.output() {
             Ok(output) => (output.status.code(), output),
@@ -3714,18 +3724,36 @@ impl GitRepo {
     }
 
     /// Whether merging `a` and `b`, whose changes started from `start`, leaves
-    /// `tree`. Asked both ways, as a merge driver from the checkout's config
-    /// that keeps one side, such as `ours`, would drop the changes of the other.
-    fn merges_to(&self, start: &str, a: &str, b: &str, tree: &str) -> bool {
-        self.merge(start, a, b).as_deref() == Some(tree)
-            && self.merge(start, b, a).as_deref() == Some(tree)
+    /// `tree` without conflicts. A merge driver from the checkout's config can
+    /// settle a conflict on its own, so each one fails here, which leaves a
+    /// conflict in a file both changed. Asked both ways, as Git's own `union`
+    /// driver needs no config and depends on the order.
+    fn merges_to(&self, start: &str, a: &str, b: &str, tree: &str) -> Result<bool> {
+        let config = self.git(&["config", "--list", "--name-only", "-z"])?;
+        let drivers = config
+            .split_terminator('\0')
+            .filter(|key| key.starts_with("merge.") && key.ends_with(".driver"))
+            .unique()
+            .collect_vec();
+        // `-c` ends the name at the first `=`, so this one can't be turned off.
+        if drivers.iter().any(|key| key.contains('=')) {
+            return Ok(false);
+        }
+        let merges = |ours: &str, theirs: &str| {
+            let mut cmd = self.cmd();
+            for key in &drivers {
+                cmd.args(["-c", &format!("{key}=false")]);
+            }
+            self.merge_with(cmd, start, ours, theirs).as_deref() == Some(tree)
+        };
+        Ok(merges(a, b) && merges(b, a))
     }
 
     /// Whether merging `tip`, whose changes started from `start`, leaves `base`
     /// as it is.
     fn merges_to_nothing(&self, start: &str, base: &str, tip: &str) -> Result<bool> {
         let tree = self.git(&["rev-parse", "--verify", &format!("{base}^{{tree}}")])?;
-        Ok(self.merges_to(start, base, tip, &tree))
+        self.merges_to(start, base, tip, &tree)
     }
 
     /// Whether `files` are the same in commits `a` and `b`.

@@ -837,6 +837,14 @@ human push -q -f origin "multi:$branch"
 echo "multi.lock merge=ours" >.git/info/attributes
 git config merge.ours.driver true
 assert_contains "$multi" "commits mise did not make"
+# Nor does one that gives the same result whichever side comes first.
+human switch -q -C multi "$own"
+human merge -q --no-commit --no-ff origin/main
+echo resolved >../merger/multi.lock
+human commit -qam "merge main and resolve multi.lock"
+human push -q -f origin "multi:$branch"
+git config merge.ours.driver "echo resolved >%A"
+assert_contains "$multi" "commits mise did not make"
 git config --unset merge.ours.driver
 rm .git/info/attributes
 human switch -q -C other origin/main
