@@ -1230,11 +1230,25 @@ impl Bootstrap {
 
         if let Some(services) = &mut managed_services {
             let mut gated_services = system::services::GatedServices::default();
+            // what the account's own service manager runs is the account's
+            let mut account_units = 0;
+            if as_user.is_some() || in_user_part {
+                let all = services.len();
+                services.retain(|service| service.is_user_unit() == in_user_part);
+                account_units = all - services.len();
+            }
+            if in_user_part && as_user::after_tools() {
+                services.clear();
+            }
             system::services::inspect_requests(services);
             if services.is_empty() {
                 debug!("bootstrap: no [bootstrap.services] configured");
             } else {
-                info!("bootstrap: system services");
+                if in_user_part {
+                    info!("bootstrap: existing user units");
+                } else {
+                    info!("bootstrap: system services");
+                }
                 gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
@@ -1249,8 +1263,21 @@ impl Bootstrap {
                 .collect::<Vec<_>>();
             // System services that wait for `restart_when` are applied after
             // the user services, so that a busy one holds none of them up.
-            let user =
-                apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await;
+            let user = if let Some(user) = &as_user {
+                let count = account_units + early.len();
+                as_user::run_service_part(
+                    user,
+                    BootstrapPart::Services,
+                    part_flags,
+                    count,
+                    &mut follow_up,
+                )
+            } else if in_user_part && as_user::after_tools() {
+                debug!("bootstrap: only the user services that wait for tools");
+                Ok(())
+            } else {
+                apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await
+            };
             gated_services.wait_after(user)?;
         } else {
             debug!("bootstrap: services skipped");
@@ -1519,6 +1546,14 @@ impl Bootstrap {
                 debug!("bootstrap: no [bootstrap.linux.systemd.units] configured, skipping");
             } else if !cfg!(target_os = "linux") {
                 debug!("bootstrap: systemd user services skipped (only available on linux)");
+            } else if let Some(user) = &as_user {
+                as_user::run_service_part(
+                    user,
+                    BootstrapPart::Systemd,
+                    part_flags,
+                    units.len(),
+                    &mut follow_up,
+                )?;
             } else {
                 info!("bootstrap: systemd user services");
                 let requested = units.len();
@@ -1704,7 +1739,7 @@ impl Bootstrap {
 
         // resolved again: the run may have installed a durable mise since
         // the requests were first built (a remote-staged bootstrap)
-        let late = if services_enabled {
+        let late = if services_enabled && (!in_user_part || as_user::after_tools()) {
             system::user_services::requests_from_config(&config)?
                 .into_iter()
                 .filter(|request| request.requires_tools)
@@ -1713,10 +1748,24 @@ impl Bootstrap {
             vec![]
         };
         if !late.is_empty() {
-            if skip.contains(&BootstrapPart::Tools) {
+            if skip.contains(&BootstrapPart::Tools) && !in_user_part {
                 info!("bootstrap: tools skipped; user services with requires_tools still converge");
             }
-            apply_user_services(&late, self.dry_run, self.yes, Some(&mut follow_up)).await?;
+            if let Some(user) = &as_user {
+                let flags = as_user::PartFlags {
+                    after_tools: true,
+                    ..part_flags
+                };
+                as_user::run_service_part(
+                    user,
+                    BootstrapPart::Services,
+                    flags,
+                    late.len(),
+                    &mut follow_up,
+                )?;
+            } else {
+                apply_user_services(&late, self.dry_run, self.yes, Some(&mut follow_up)).await?;
+            }
         }
 
         if skip.contains(&BootstrapPart::Task) {
