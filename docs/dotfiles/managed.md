@@ -244,6 +244,12 @@ $EDITOR ~/.config/starship.toml
 mise dot add ~/.config/starship.toml
 ```
 
+Run it again on a directory deployed with `symlink-each`, on its own or as part
+of a [group](/dotfiles/groups.html), to capture the files you created or
+replaced there since. Files that already link to their source stay as they are,
+and so do source files the directory does not have, such as excluded ones. To
+stop deploying a file, delete it from the source.
+
 When the source of a file in a directory `copy` is a symlink, `mise dot add`
 does not replace the link: it has nothing to capture while the target matches,
 and stops if you changed the target. Edit what the link leads to instead, or

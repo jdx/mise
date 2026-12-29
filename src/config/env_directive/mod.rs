@@ -1606,6 +1606,7 @@ impl EnvResults {
             r.has_uncacheable = true;
         }
 
+        r.watch_files.extend(crate::tera::tera_accessed_files());
         Ok(r)
     }
 

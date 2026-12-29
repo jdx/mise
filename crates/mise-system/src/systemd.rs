@@ -323,7 +323,7 @@ pub(crate) fn unavailable_reason_for(
     {
         let name = &user.name;
         Some(format!(
-            "no systemd user manager runs for {name}; `loginctl enable-linger {name}` keeps one running"
+            "no systemd user manager runs for {name}; `linger = true` in [bootstrap.users.{name}] keeps one running"
         ))
     } else {
         None

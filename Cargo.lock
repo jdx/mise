@@ -6313,24 +6313,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
-name = "jdix-brew"
-version = "1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66ff13ff14a23cd62aca1c875c55cb137e3ccb5705d72eec1f25c11dd40c4209"
-dependencies = [
- "flate2",
- "hex",
- "jdix-core",
- "object 0.41.1",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
-]
-
-[[package]]
 name = "jdix-conda"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6394,15 +6376,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa74799326a179ce46596df164c652dc854101bc6d2678d839b823e235f5f3e0"
 dependencies = [
  "getrandom 0.4.4",
- "jdix-brew",
- "jdix-conda",
  "jdix-core",
  "jdix-env",
  "jdix-index",
  "jdix-nix-eval",
  "jdix-relocate",
  "jdix-store",
- "rattler_conda_types",
  "rustix 1.1.6",
  "serde",
  "tempfile",
@@ -6423,7 +6402,6 @@ dependencies = [
  "hex",
  "jdix-core",
  "jdix-nix-eval",
- "jdix-nix-runtime",
  "jdix-relocate",
  "jdix-store",
  "md-5",
@@ -6456,22 +6434,6 @@ dependencies = [
  "sha2 0.11.3",
  "toml 1.2.3+spec-1.1.0",
  "toml_parser",
-]
-
-[[package]]
-name = "jdix-nix-runtime"
-version = "1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbb98a0721557c6ea2ee0f87d915d2fd8ec5e2e4e26639f96ab5e42b3770a5ac"
-dependencies = [
- "agent-bridle-fdguard",
- "jdix-core",
- "lzma-rust2 0.26.1",
- "rustix 1.1.6",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
 ]
 
 [[package]]

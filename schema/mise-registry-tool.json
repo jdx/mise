@@ -48,7 +48,7 @@
       "pattern": "^(freebsd|linux|macos|darwin|openbsd|windows)-(x64|amd64|x86_64|arm64|aarch64|x86|loongarch64|riscv64)$"
     },
     "platformSelector": {
-      "description": "OS, architecture, or platform this backend supports.",
+      "description": "OS, architecture, or platform. Prefix with ! to exclude a target or = to require an exact match.",
       "oneOf": [
         {
           "$ref": "#/$defs/os"
@@ -59,6 +59,10 @@
         },
         {
           "$ref": "#/$defs/platform"
+        },
+        {
+          "type": "string",
+          "pattern": "^[!=]((freebsd|linux|macos|openbsd|windows)(-(x64|arm64|x86|loongarch64|riscv64))?|x64|arm64|x86|loongarch64|riscv64)$"
         }
       ]
     },

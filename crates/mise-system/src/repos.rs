@@ -2534,7 +2534,11 @@ config = ["a.b=c", "d.e=f"]"#,
             submodules: true,
             ..Default::default()
         };
-        assert!(!clone_command_parts(&request).contains(&"--recurse-submodules".to_string()));
+        assert!(
+            !clone_command_parts(&request)
+                .iter()
+                .any(|i| i == "--recurse-submodules")
+        );
     }
 
     #[test]

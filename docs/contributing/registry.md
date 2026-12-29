@@ -193,6 +193,14 @@ other keys narrow or configure it:
 - `platforms`: where this backend applies. Use an OS (`linux`, `macos`,
   `windows`), an architecture (`x64`, `arm64`), or both (`linux-x64`,
   `macos-arm64`). Windows on arm64 also matches `x64` and `windows-x64`.
+  Prefix a selector with `=` to require an exact match without emulation.
+  For example, `["linux", "=windows-x64"]` selects Linux and native Windows x64.
+  Prefix a selector with `!` to exclude an exact target. Exclusions always win,
+  regardless of order. With only exclusions, all other targets match.
+  For example, `["!windows-arm64"]` matches everything except Windows arm64.
+  Older mise versions ignore unfamiliar selectors in the floating registry,
+  so prefer an exact positive selector when an ignored exclusion would select
+  a broken backend.
 - `options`: backend [tool options](/dev-tools/tool-options.html), such as
   `allow_builds` for npm or `version_list_url` and per-platform `url` for http.
   `mise tool <name>` lists the options a shorthand applies.
