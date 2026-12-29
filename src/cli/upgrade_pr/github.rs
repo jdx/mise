@@ -26,6 +26,8 @@ pub(super) struct GithubRepo {
     pub api_url: String,
     /// Whether the remote is an http(s) one, whose port is the web server's.
     web: bool,
+    /// Whether nothing says that the server is a GitHub one.
+    assumed: bool,
 }
 
 /// A comment as GitHub's API has it.
@@ -58,6 +60,13 @@ fn other_server(host: &str) -> &'static str {
         true => "",
         false => ". If it is not a GitHub server, set upgrade.pr_forge",
     }
+}
+
+/// What to say when a token goes to `host`, which nothing says is GitHub.
+fn assumed_message(host: &str) -> String {
+    format!(
+        "Nothing says what kind of server {host} is, so mise takes it for GitHub Enterprise Server and sends it a GitHub token. Set upgrade.pr_forge = \"github\" if it is one, or to \"gitlab\" or \"forgejo\"."
+    )
 }
 
 /// Whether someone the repository let in wrote `comment`.
@@ -187,6 +196,16 @@ impl GithubRepo {
             owner: owner.to_string(),
             name: name.to_string(),
             api_url,
+            assumed: false,
+        })
+    }
+
+    /// [`Self::from_remote_url`], for a server that is taken for a GitHub one
+    /// only because nothing says what it is.
+    pub(super) fn assumed_from_remote_url(remote: &str) -> Result<Self> {
+        Ok(Self {
+            assumed: true,
+            ..Self::from_remote_url(remote)?
         })
     }
 
@@ -230,6 +249,18 @@ impl GithubRepo {
     ) -> Result<T> {
         let client = crate::http::HTTP.reqwest()?;
         let headers = crate::github::get_headers(auth.clone(), &self.api_url)?;
+        if self.assumed && headers.contains_key(reqwest::header::AUTHORIZATION) {
+            let message = assumed_message(&self.host);
+            debug!("{message}");
+            // Not before mise versions that know upgrade.pr_forge are common:
+            // older ones refuse a config file that sets it.
+            deprecated_at!(
+                "2027.6.0",
+                "2028.6.0",
+                "upgrade-pr-assumed-github",
+                "{message}"
+            );
+        }
         let mut request = client
             .request(method.clone(), url.clone())
             .headers(headers)
@@ -965,6 +996,17 @@ mod tests {
             repo("ssh://git@ssh.github.com:443/jdx/mise.git").host,
             "github.com"
         );
+    }
+
+    #[test]
+    fn only_an_assumed_server_is_marked() {
+        let remote = "https://git.example.com/team/app.git";
+        assert!(!repo(remote).assumed);
+        let assumed = GithubRepo::assumed_from_remote_url(remote).unwrap();
+        assert!(assumed.assumed);
+        // It is the same repository all the same, as for the push URLs.
+        assert!(assumed.same_repository(&repo(remote)));
+        assert!(assumed_message(&assumed.host).contains("upgrade.pr_forge = \"github\""));
     }
 
     #[test]

@@ -672,6 +672,30 @@ fn test_enterprise_hosts_setting_extends_token_hosts() {
 }
 
 #[test]
+fn settings_name_an_enterprise_server() {
+    let hosts = vec!["GitHub.MyCompany.com".to_string()];
+    let named = |server: &str, any_port, hosts: &[String], oauth: &str| {
+        is_named_server(&url::Url::parse(server).unwrap(), any_port, hosts, oauth)
+    };
+    let server = "https://github.mycompany.com";
+    assert!(named(server, false, &hosts, API_URL));
+    assert!(named(
+        "https://github.mycompany.com:8443",
+        false,
+        &hosts,
+        API_URL
+    ));
+    assert!(!named("https://git.example.com", true, &hosts, API_URL));
+    assert!(!named(server, true, &[], API_URL));
+
+    let oauth = "https://github.mycompany.com/api/v3";
+    assert!(named(server, false, &[], oauth));
+    let other_port = "https://github.mycompany.com:8443";
+    assert!(!named(other_port, false, &[], oauth));
+    assert!(named(other_port, true, &[], oauth));
+}
+
+#[test]
 fn test_get_headers_rejects_relative_url() {
     let err = get_headers("/repos/jdx/aube/releases", API_URL).unwrap_err();
     assert!(

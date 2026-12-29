@@ -2614,6 +2614,38 @@ fn may_send_token_with(url: &url::Url, api_url: &str, enterprise_hosts: &[String
     }
 }
 
+/// Whether `server` is known to be a GitHub Enterprise Server: the settings
+/// `github.enterprise_hosts` or `github.oauth_api_url` name it, or mise or the
+/// gh CLI has a token for it. With `any_port`, another port of its host is
+/// enough.
+pub fn is_known_server(server: &url::Url, any_port: bool) -> bool {
+    let settings = Settings::get();
+    let github = &settings.github;
+    let is_it = |name: &String| tokens::names_server(name, server, any_port);
+    is_named_server(
+        server,
+        any_port,
+        &github.enterprise_hosts,
+        &github.oauth_api_url,
+    ) || MISE_GITHUB_TOKENS.keys().any(is_it)
+        || (github.gh_cli_tokens && GH_HOSTS.keys().any(is_it))
+}
+
+/// Whether one of the settings names `server`. A listed Enterprise host is that
+/// host on any port, as in [`may_send_token_with`].
+fn is_named_server(
+    server: &url::Url,
+    any_port: bool,
+    enterprise_hosts: &[String],
+    oauth_api_url: &str,
+) -> bool {
+    enterprise_hosts.iter().any(|listed| {
+        let listed = listed.trim().trim_end_matches('.');
+        (server.host_str()).is_some_and(|host| listed.eq_ignore_ascii_case(host))
+    }) || url::Url::parse(oauth_api_url)
+        .is_ok_and(|api| tokens::is_same_server(&api, server, any_port))
+}
+
 /// Max retries a browser asset request gets before switching to the API endpoint.
 pub const BROWSER_ASSET_MAX_RETRIES: i64 = 1;
 

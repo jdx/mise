@@ -592,8 +592,32 @@ When you run `mise upgrade --pr` locally, GitHub API calls use the token mise
 finds the [usual way](/dev-tools/github-tokens.html), such as `GITHUB_TOKEN`.
 Git pushes with its own credentials and falls back to that token on
 `github.com`. The `origin` remote names the repository, and every push URL on
-`origin` must point to that same repository. Any host other than `github.com`
-is treated as GitHub Enterprise Server and needs git credentials of its own.
+`origin` must point to that same repository. A GitHub Enterprise Server needs git
+credentials of its own.
+
+#### Name your GitHub Enterprise Server {#github-enterprise-server}
+
+mise knows a GitHub Enterprise Server when it runs the GitHub Actions job, when
+[`github.enterprise_hosts`](/dev-tools/github-tokens.html#enterprise-hosts) or
+`github.oauth_api_url` names it, or when `github_tokens.toml` or the gh CLI has a
+token for it. For any other, set
+[`upgrade.pr_forge`](/configuration/settings.html#upgrade.pr_forge):
+
+```toml [mise.toml]
+[settings.upgrade]
+pr_forge = "github"
+```
+
+mise versions before this setting refuse a config file that has it. While some of
+your machines have one, set `MISE_UPGRADE_PR_FORGE=github` where you run
+`mise upgrade --pr` instead.
+
+::: warning Deprecated
+Without any of these, mise takes a server it cannot identify for a GitHub
+Enterprise Server and sends it your GitHub token, whatever it is. That is
+deprecated: mise warns about it from 2027.6.0, and stops in 2028.6.0. `github.com`
+and `*.ghe.com` need no setting.
+:::
 
 When updating project dependencies or running `[upgrade_prs]` or built-in
 groups, mise removes GitHub token variables from the environment of package
