@@ -316,6 +316,29 @@ impl Project {
         Ok(())
     }
 
+    /// The version of the project or member `name`, unless only its build backend
+    /// knows that.
+    fn version(&self, name: &str, lock: &Lock) -> Option<String> {
+        if self.unclear.contains(name) {
+            return None;
+        }
+        let docs = self.manifests.texts.iter();
+        let mut docs = docs.filter_map(|(_, text)| Document::parse(text.as_str()).ok());
+        docs.find_map(|doc| {
+            let project = doc.get("project")?.as_table_like()?;
+            if normalize(project.get("name")?.as_str()?) != name {
+                return None;
+            }
+            let version = project.get("version").and_then(Item::as_str);
+            let locked = || {
+                let mut packages = lock.package.iter();
+                let package = packages.find(|package| package.name == name)?;
+                package.version.as_deref()
+            };
+            version.or_else(locked).map(str::to_string)
+        })
+    }
+
     fn conflicts(&self) -> Result<bool> {
         let doc = Document::parse(self.manifests.texts[0].1.as_str())?;
         let conflicts = uv_table(doc.as_table()).and_then(|uv| uv.get("conflicts"));
@@ -334,20 +357,10 @@ impl Project {
         let own = doc.get("project").and_then(Item::as_table_like);
         let own_name = own.and_then(|own| own.get("name")).and_then(Item::as_str);
         // Another package can require this project, which limits its releases.
-        let version = own
-            .and_then(|own| own.get("version"))
-            .and_then(Item::as_str);
-        let version = version.or_else(|| {
-            let own = own_name.map(normalize)?;
-            let mut packages = lock.package.iter();
-            packages
-                .find(|package| package.name == own)?
-                .version
-                .as_deref()
-        });
+        let version = own_name.and_then(|own| self.version(&normalize(own), lock));
         // Only the build backend knows a dynamic one. The copy has another name
         // then, and a stand-in is there for the project.
-        let copy_name = match (own_name, version) {
+        let copy_name = match (own_name, &version) {
             (Some(own), Some(_)) => own.to_string(),
             (Some(own), None) => format!("mise-upgrade-{}", normalize(own)),
             (None, _) => "mise-upgrade".to_string(),
@@ -373,7 +386,7 @@ impl Project {
         };
         let mut project = Table::new();
         project["name"] = toml_edit::value(copy_name.as_str());
-        project["version"] = toml_edit::value(version.unwrap_or("0"));
+        project["version"] = toml_edit::value(version.as_deref().unwrap_or("0"));
         // The lock has the one that suits every member of a workspace.
         let requires = own.and_then(|own| own.get("requires-python"));
         let requires = requires.and_then(Item::as_str);
@@ -471,17 +484,33 @@ impl Project {
         uv["sources"] = Item::Table(sources.collect());
         let overrides = uv.get("override-dependencies").and_then(Item::as_array);
         let mut overrides = overrides.cloned().unwrap_or_default();
+        let mut overridden = BTreeSet::new();
         overrides.retain(|text| {
             let requirement = text.as_str().and_then(Requirement::parse);
-            requirement.is_none_or(|requirement| !self.left_out.contains(&requirement.name))
+            let name = requirement.map(|requirement| requirement.name);
+            let name = name.filter(|name| self.left_out.contains(name));
+            let is_kept = name.is_none();
+            overridden.extend(name);
+            is_kept
         });
+        let constraints = uv.get("constraint-dependencies").and_then(Item::as_array);
+        let mut constraints = constraints.cloned().unwrap_or_default();
         let copy_name = normalize(&copy_name);
         for name in &self.left_out {
-            if *name != copy_name {
-                overrides.push(format!("{name} @ {}", stand_in(stubs, name)?));
+            if *name == copy_name {
+                continue;
+            }
+            let stand_in = format!("{name} @ {}", stand_in(stubs, name)?);
+            // An override takes the place of what others require. A constraint
+            // does not, so that they still have to accept the version.
+            if overridden.contains(name) || self.version(name, lock).is_none() {
+                overrides.push(stand_in);
+            } else {
+                constraints.push(stand_in);
             }
         }
         uv["override-dependencies"] = toml_edit::value(overrides);
+        uv["constraint-dependencies"] = toml_edit::value(constraints);
         if let Some(conflicts) = uv.get_mut("conflicts").and_then(Item::as_array_mut) {
             // The copy has no other package, but a group for each of its lists.
             let own_name = own_name.map(normalize);
@@ -888,7 +917,8 @@ impl ProjectLock {
         let dir = dunce::canonicalize(temp.path())?;
         let stubs = dir.join("stand-ins");
         for name in &project.left_out {
-            write_stand_in(&stubs, name)?;
+            let version = project.version(name, lock);
+            write_stand_in(&stubs, name, version.as_deref().unwrap_or("0"))?;
         }
         let copy = project.relaxed(relaxed, lock, &stubs)?;
         std::fs::write(dir.join("pyproject.toml"), copy)?;
@@ -952,17 +982,21 @@ fn settings_file(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Writes a project called `name` with nothing in it to a directory in `stubs`.
+/// Writes a project called `name` that requires nothing to a directory in `stubs`.
 /// The name is from a manifest, and one such as `/etc` would lead elsewhere.
-fn write_stand_in(stubs: &Path, name: &str) -> Result<()> {
+fn write_stand_in(stubs: &Path, name: &str, version: &str) -> Result<()> {
     let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
     if name.is_empty() || !name.chars().all(is_plain) {
         bail!("{name:?} is not the name of a Python package");
     }
     let dir = stubs.join(name);
     crate::file::create_dir_all(&dir)?;
-    let text = format!("[project]\nname = \"{name}\"\nversion = \"0\"\n");
-    std::fs::write(dir.join("pyproject.toml"), text)?;
+    let mut project = Table::new();
+    project["name"] = toml_edit::value(name);
+    project["version"] = toml_edit::value(version);
+    let mut manifest = DocumentMut::new();
+    manifest["project"] = Item::Table(project);
+    std::fs::write(dir.join("pyproject.toml"), manifest.to_string())?;
     Ok(())
 }
 
@@ -1042,10 +1076,10 @@ sibling = { path = "../sibling" }
         let stubs = dir.path().join("stubs");
         let outside = dir.path().join("outside");
         for name in [outside.to_str().unwrap(), "a/b", "a\\b", "c:", "a\"b", ""] {
-            assert!(write_stand_in(&stubs, name).is_err(), "{name}");
+            assert!(write_stand_in(&stubs, name, "0").is_err(), "{name}");
         }
         assert!(!outside.exists() && !stubs.exists());
-        write_stand_in(&stubs, "my-app2").unwrap();
+        write_stand_in(&stubs, "my-app2", "1.2").unwrap();
         assert!(stubs.join("my-app2/pyproject.toml").is_file());
     }
 
@@ -1400,7 +1434,7 @@ sibling = { path = "../sibling" }
         std::fs::create_dir_all(&member).unwrap();
         std::fs::write(
             member.join("pyproject.toml"),
-            "[project]\nname = 'api'\ndependencies = ['httpx~=0.27', 'demo']\n\
+            "[project]\nname = 'api'\nversion = '1.5'\ndependencies = ['httpx~=0.27', 'demo']\n\
              [dependency-groups]\nDev = ['ruff']\n\
              [tool.uv.dependency-groups]\nDev = { requires-python = '>=3.13' }\n\
              [tool.uv.sources]\ndemo = { workspace = true }\n",
@@ -1410,9 +1444,20 @@ sibling = { path = "../sibling" }
              [dependency-groups]\nmise-member-1 = ['rich']\n\
              [tool.uv]\noverride-dependencies = ['api>=1', 'idna<4']\n\
              [tool.uv.workspace]\nmembers = ['packages/*']\n";
+        let lock = Lock::parse("").unwrap();
+        // One that the project does not override has to suit the others.
+        let plain = manifest.replace("'api>=1', ", "");
+        let plain = Project::read(&project(dir.path(), &plain)).unwrap();
+        let plain = relaxed_copy(&plain, &["httpx"].into(), &lock);
+        let plain: toml::Table = plain.parse().unwrap();
+        let constraints = plain["tool"]["uv"]["constraint-dependencies"].as_array();
+        let stub = stand_in(&std::env::temp_dir(), "api").unwrap();
+        assert_eq!(
+            constraints.unwrap().as_slice(),
+            [format!("api @ {stub}").into()]
+        );
         let project = Project::read(&project(dir.path(), manifest)).unwrap();
         assert_eq!(project.manifests.found.len(), 4);
-        let lock = Lock::parse("").unwrap();
         let copy = relaxed_copy(&project, &["httpx"].into(), &lock);
         let copy: toml::Table = copy.parse().unwrap();
         let own = copy["project"]["dependencies"].as_array().unwrap();
@@ -1431,7 +1476,6 @@ sibling = { path = "../sibling" }
         assert!(groups.get("mise-member-of-1-group-dev").is_some());
         // No index is asked for the member, whatever requires it.
         let overrides = copy["tool"]["uv"]["override-dependencies"].as_array();
-        let stub = stand_in(&std::env::temp_dir(), "api").unwrap();
         assert_eq!(
             overrides.unwrap().as_slice(),
             ["idna<4".into(), format!("api @ {stub}").into()]
