@@ -675,17 +675,30 @@ impl Runtime {
     /// Whether pitchfork has `id` up. None when it cannot say, so that a
     /// caller never takes a failed probe for a stopped daemon.
     pub async fn is_up(&self, root: &Path, id: &str) -> Option<bool> {
+        let status = self.status_of(root, id).await?;
+        Some(matches!(
+            status.as_str(),
+            "running" | "waiting" | "stopping"
+        ))
+    }
+
+    /// Whether starting `id` would do nothing, because it already runs. Unlike
+    /// [`Self::is_up`], a daemon that is stopping or waiting does not count.
+    pub async fn is_running(&self, root: &Path, id: &str) -> bool {
+        self.status_of(root, id).await.as_deref() == Some("running")
+    }
+
+    /// The status pitchfork gives `id`, empty for one it does not know. None when
+    /// it cannot say.
+    async fn status_of(&self, root: &Path, id: &str) -> Option<String> {
         let args = ["status".into(), id.into(), "--json".into()];
         let output = self.raw_output(root, &args).await.ok()?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return super::prune::names_this_as_unknown(&stderr, id).then_some(false);
+            return super::prune::names_this_as_unknown(&stderr, id).then(String::new);
         }
         let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-        Some(matches!(
-            status["status"].as_str()?,
-            "running" | "waiting" | "stopping"
-        ))
+        Some(status["status"].as_str()?.to_string())
     }
 
     /// Stop `ids`. Unlike [`Self::exec`] the command is not tracked, so it

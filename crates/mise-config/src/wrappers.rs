@@ -29,6 +29,37 @@ pub struct CommandWrapperOptions {
     #[serde(default)]
     #[schemars(with = "IndexMap<String, crate::schema::EnvVarValue>")]
     pub env: IndexMap<String, String>,
+    #[serde(default)]
+    pub daemons: Option<WrapperDaemons>,
+}
+
+/// project daemons that must be running and ready before the wrapper runs its command
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(
+    transform = crate::schema::one_of,
+    transform = crate::experimental::DAEMONS.labels()
+)]
+pub enum WrapperDaemons {
+    /// true requires every daemon declared in [daemons]
+    All(bool),
+    /// a daemon declared in [daemons]
+    One(String),
+    /// daemons declared in [daemons]
+    Many(Vec<String>),
+    /// daemons declared in [daemons], each with whether this call requires it
+    When(IndexMap<String, WrapperDaemonCondition>),
+}
+
+/// whether a call of the wrapper requires this daemon
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+#[schemars(transform = crate::schema::one_of)]
+pub enum WrapperDaemonCondition {
+    /// true always requires the daemon, false never does
+    Always(bool),
+    /// template that renders to true or false; `argv` holds the arguments of the call
+    Template(String),
 }
 
 impl CommandWrapper {
@@ -52,6 +83,13 @@ impl CommandWrapper {
         match self {
             Self::Command(_) => &EMPTY,
             Self::Detailed(options) => &options.env,
+        }
+    }
+
+    pub fn daemons(&self) -> Option<&WrapperDaemons> {
+        match self {
+            Self::Command(_) => None,
+            Self::Detailed(options) => options.daemons.as_ref(),
         }
     }
 }

@@ -7643,6 +7643,43 @@
                   "type": "string",
                   "description": "value of this environment variable"
                 }
+              },
+              "daemons": {
+                "description": "[experimental] project daemons that must be running and ready before the wrapper runs its command",
+                "oneOf": [
+                  {
+                    "type": "boolean",
+                    "description": "true requires every daemon declared in [daemons]"
+                  },
+                  {
+                    "type": "string",
+                    "description": "a daemon declared in [daemons]"
+                  },
+                  {
+                    "type": "array",
+                    "description": "daemons declared in [daemons]",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "description": "daemons declared in [daemons], each with whether this call requires it",
+                    "additionalProperties": {
+                      "description": "whether a call of the wrapper requires this daemon",
+                      "oneOf": [
+                        {
+                          "type": "boolean",
+                          "description": "true always requires the daemon, false never does"
+                        },
+                        {
+                          "type": "string",
+                          "description": "template that renders to true or false; `argv` holds the arguments of the call"
+                        }
+                      ]
+                    }
+                  }
+                ]
               }
             },
             "required": ["command"],

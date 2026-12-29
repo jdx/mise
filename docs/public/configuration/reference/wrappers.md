@@ -12,6 +12,8 @@ commands that intercept a binary name before delegating to the active toolset.
 - `wrappers.<command>.args` (`string[]`): arguments inserted before the intercepted command's arguments.
 - `wrappers.<command>.env` (`table`): environment variables set for the wrapper.
 - `wrappers.<command>.env.<NAME>` (`string`): value of this environment variable.
+- `wrappers.<command>.daemons` (`boolean | string | string[] | table`, experimental): project daemons that must be running and ready before the wrapper runs its command.
+- `wrappers.<command>.daemons.<name>` (`boolean | string`): whether a call of the wrapper requires this daemon.
 
 ## Examples
 
@@ -32,4 +34,13 @@ env = { CARGO_TERM_COLOR = "always" }
 command = "cargo"
 args = ["--locked"]
 env = { CARGO_TERM_COLOR = "always" }
+```
+
+### `wrappers.<command>.daemons`
+
+```toml
+# `mycli chat` starts ollama first; other calls do not
+[wrappers.mycli]
+command = "mycli"
+daemons = { ollama = "{{ argv[0] == 'chat' }}" }
 ```

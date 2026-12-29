@@ -326,6 +326,9 @@ does not. See the [`daemons` task option](/tasks/dependency-order.html#daemons)
 for name resolution in monorepos, `--dry-run`, and safe mode, and run
 `mise tasks info <task>` to see a task's daemons.
 
+To start daemons when you call a command directly, without `mise run`, set
+[`daemons` on a command wrapper](/dev-tools/shims.html#wrapper-daemons).
+
 ## Run a task as a daemon {#daemons-that-run-a-task}
 
 Use `task` when the long-running command is already a mise task:
