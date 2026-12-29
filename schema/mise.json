@@ -214,6 +214,16 @@
             "description": {
               "type": "string",
               "description": "what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command"
+            },
+            "run_as": {
+              "description": "account the hook runs as when root runs `mise bootstrap`; without it, the hook runs as root there",
+              "oneOf": [
+                {
+                  "type": "string",
+                  "description": "the account that pull mode acts for (`mise bootstrap pull install --user`); a run by that account itself needs no switch",
+                  "const": "bootstrap-user"
+                }
+              ]
             }
           },
           "additionalProperties": true,
