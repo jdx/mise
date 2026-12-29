@@ -107,17 +107,23 @@ pub(crate) fn read_cached_git_file(source: RemoteGitSource) -> Result<String> {
 fn retry_not_found(mut read: impl FnMut() -> Result<String>) -> Result<String> {
     for _ in 0..5 {
         match read() {
-            Err(err)
-                if err
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            Err(err) if is_not_found(&err) => std::thread::sleep(Duration::from_millis(20)),
             result => return result,
         }
     }
     read()
+}
+
+fn is_not_found(err: &jdx_err::Report) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Where [`RemoteTaskGit::replace_checkout`] keeps the old checkout meanwhile.
+fn old_checkout_path(checkout: &Path) -> PathBuf {
+    let mut old = checkout.as_os_str().to_os_string();
+    old.push(".clone-old");
+    PathBuf::from(old)
 }
 
 impl RemoteTaskGit {
@@ -130,16 +136,49 @@ impl RemoteTaskGit {
         let _lock = match Self::lock_checkout(&checkout) {
             Ok(lock) => lock,
             // A sandbox may only let mise read the cache. Only the lock holder may clone.
-            Err(err) if path.exists() => {
-                debug!("reading {} without a lock: {err:#}", display_path(&path));
-                return retry_not_found(|| Self::read_from_checkout(&checkout, &path));
-            }
-            Err(err) => return Err(err),
+            Err(err) => return Self::read_unlocked(&checkout, &path, err),
         };
         if path.symlink_metadata().is_err() {
+            if Self::commit_lacks_path(repo_structure, &checkout) {
+                jdx_err::bail!(
+                    "{} does not exist in {} at {}",
+                    repo_structure.path,
+                    repo_structure.url_without_path,
+                    repo_structure.branch.as_deref().unwrap_or("HEAD")
+                );
+            }
             Self::clone_into_cache(repo_structure, &checkout)?;
         }
         Self::read_from_checkout(&checkout, &path)
+    }
+
+    /// Fails with `lock_err` when the file is not there, as it takes the lock to fetch it.
+    fn read_unlocked(checkout: &Path, path: &Path, lock_err: jdx_err::Report) -> Result<String> {
+        debug!(
+            "reading {} without a lock: {lock_err:#}",
+            display_path(path)
+        );
+        match retry_not_found(|| Self::read_from_checkout(checkout, path)) {
+            Err(err) if is_not_found(&err) => Err(lock_err),
+            result => result,
+        }
+    }
+
+    /// Whether the checkout has the wanted commit and that commit lacks the path, so that a new
+    /// clone would not have it either. A checkout can also lack a file that was pruned.
+    fn commit_lacks_path(repo_structure: &GitRepoStructure, checkout: &Path) -> bool {
+        let Some(commit) = &repo_structure.branch else {
+            return false;
+        };
+        if !checkout.join(".git").exists() {
+            return false;
+        }
+        let git = git::Git::new(checkout);
+        matches!(git.resolve_commit(commit), Ok(Some(_)))
+            && matches!(
+                git.object_at(commit, Path::new(&repo_structure.path)),
+                Ok(None)
+            )
     }
 
     fn read_from_checkout(checkout: &Path, path: &Path) -> Result<String> {
@@ -147,15 +186,27 @@ impl RemoteTaskGit {
         file::read_to_string(path)
     }
 
+    /// Locks `checkout`, and puts back the one that an interrupted replacement moved aside.
     fn lock_checkout(checkout: &Path) -> Result<fslock::LockFile> {
-        LockFile::new(checkout)
+        let lock = LockFile::new(checkout)
             .with_callback(|l| {
                 debug!(
                     "waiting for lock on remote git task cache: {}",
                     display_path(l)
                 );
             })
-            .lock()
+            .lock()?;
+        let old = old_checkout_path(checkout);
+        if !checkout.exists() && old.exists() {
+            Self::restore_checkout(&old, checkout);
+        }
+        Ok(lock)
+    }
+
+    fn restore_checkout(old: &Path, checkout: &Path) {
+        if let Err(err) = std::fs::rename(old, checkout) {
+            debug!("failed to restore {}: {err:#}", display_path(old));
+        }
     }
 
     /// Puts a fresh clone in place of `destination`, whose lock the caller holds. A clone that
@@ -194,15 +245,13 @@ impl RemoteTaskGit {
         if !destination.exists() {
             return Ok(std::fs::rename(new, destination)?);
         }
-        let mut old = destination.as_os_str().to_os_string();
-        old.push(".clone-old");
-        let old = PathBuf::from(old);
+        let old = old_checkout_path(destination);
         if old.exists() {
             file::remove_all(&old)?;
         }
         std::fs::rename(destination, &old)?;
         if let Err(err) = std::fs::rename(new, destination) {
-            let _ = std::fs::rename(&old, destination);
+            Self::restore_checkout(&old, destination);
             return Err(err.into());
         }
         if let Err(err) = file::remove_all(&old) {
@@ -550,6 +599,34 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn a_file_missing_without_the_lock_fails_with_the_lock_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.toml");
+        let read = || RemoteTaskGit::read_unlocked(dir.path(), &path, jdx_err::err!("no lock"));
+        assert_eq!(read().unwrap_err().to_string(), "no lock");
+        std::fs::write(&path, "[tools]\n").unwrap();
+        assert_eq!(read().unwrap(), "[tools]\n");
+    }
+
+    #[test]
+    fn an_interrupted_replacement_is_undone() {
+        let storage = tempfile::tempdir().unwrap();
+        let provider = RemoteTaskGit {
+            storage_path: storage.path().to_path_buf(),
+            is_cached: true,
+        };
+        let source = GitRepoStructure::new("missing.git", "base.toml", None);
+        let checkout = storage.path().join(provider.get_cache_key(&source));
+        let old = old_checkout_path(&checkout);
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("base.toml"), "[tools]\n").unwrap();
+
+        assert_eq!(provider.read_shared_file(&source).unwrap(), "[tools]\n");
+        assert!(checkout.is_dir());
+        assert!(!old.exists());
     }
 
     #[test]
