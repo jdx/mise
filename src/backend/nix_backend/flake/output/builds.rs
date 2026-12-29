@@ -53,6 +53,14 @@ impl Records {
         Ok(Self { dir, _lock: lock })
     }
 
+    /// As [Self::open], but creates nothing.
+    fn existing(root: &Path) -> Result<Option<Self>> {
+        match root.join("runtime/builds").symlink_metadata() {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Self::open(root).map(Some),
+        }
+    }
+
     fn read(&self, id: &str) -> Result<Option<Record>> {
         match fs::read(self.dir.join(id)) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
@@ -153,7 +161,7 @@ pub(in super::super) fn link_location(path: &Path) -> io::Result<PathBuf> {
 /// [clean], if mise manages `root`. Never turns a finished build into a failure.
 pub(in super::super) fn auto_collect(root: &Path) {
     if roots::automatic::manages(root) {
-        clean();
+        clean(None);
     }
 }
 
@@ -161,7 +169,9 @@ pub(in super::super) fn auto_collect(root: &Path) {
 /// that installs, removes or builds, and before a flake's shell or app starts: afterwards
 /// mise may be gone, or the command keeps the root in use for days. When nothing is due it
 /// only looks at a few files. An error only means that a later pass does it.
-pub(in super::super::super) fn clean() {
+///
+/// `using` is the hash of the sources that the caller is about to use a build of.
+pub(in super::super::super) fn clean(using: Option<&str>) {
     if !roots::automatic::enabled() {
         return;
     }
@@ -173,7 +183,7 @@ pub(in super::super::super) fn clean() {
     for root in roots {
         let pass = generations::Pass::Automatic;
         let removed = (collect(&root, &data, now))
-            .and_then(|_| generations::collect(&root, &data, now, pass));
+            .and_then(|_| generations::collect((&root, &data), now, using, pass));
         if let Err(err) = removed {
             debug!(
                 "Skipping cleanup of Nix builds at {}: {err:#}",
@@ -194,7 +204,7 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<boo
     {
         found = true;
         let pass = generations::Pass::OnDemand { dry_run };
-        let count = generations::collect(root, &data, SystemTime::now(), pass)
+        let count = generations::collect((root, &data), SystemTime::now(), None, pass)
             .wrap_err_with(|| format!("cannot clean up local Nix builds at {}", root.display()))?;
         let done = if dry_run { "[dryrun]" } else { "removed" };
         info!("{} {done} {count} old local builds", root.display());

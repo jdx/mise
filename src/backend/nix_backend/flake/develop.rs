@@ -118,7 +118,7 @@ pub async fn develop(
                 // A detached macOS command has no dependency on the host cwd.
                 project.root.clone()
             };
-            super::output::builds::clean();
+            super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
             #[cfg(target_os = "linux")]
