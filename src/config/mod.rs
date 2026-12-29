@@ -92,7 +92,7 @@ use global_config::{
 };
 pub(crate) use global_config::{
     config_files_with_incoming, discovered_global_config, discovered_global_spelling,
-    global_config_files, override_config_files, system_config_files,
+    global_config_files, global_config_files_for_task, override_config_files, system_config_files,
 };
 pub use global_config::{
     is_global_config, is_global_config_by_name, is_global_config_for_any_env,

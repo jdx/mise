@@ -23,6 +23,7 @@ pub const EPHEMERAL_OPT_KEYS: &[&str] = &[
     "bump",
     "skills",
     "exclude_bins",
+    "shim",
 ];
 
 /// Option keys a task's cache key leaves out, because they cannot change what a task
@@ -42,6 +43,7 @@ const NON_TASK_RESULT_OPT_KEYS: &[&str] = &[
     "bump",
     "skills",
     "exclude_bins",
+    "shim",
 ];
 
 /// Options that hold nothing but credentials: the http backend's `headers`
@@ -809,6 +811,11 @@ impl ToolOptions {
             .collect()
     }
 
+    /// Whether the tool asks for shims that start its global version without running mise.
+    pub(crate) fn static_shim(&self) -> bool {
+        self.opts.get("shim").and_then(|value| value.as_str()) == Some("static")
+    }
+
     pub fn minimum_release_age(&self) -> Option<&str> {
         if let Some(value) = self.get("minimum_release_age") {
             return Some(value);
@@ -957,6 +964,13 @@ impl ToolOptions {
                     .any(|bin| bin.contains(['/', '\\']))
                 {
                     return Err("exclude_bins must contain command names, not paths".to_string());
+                }
+                self.opts.insert(key.to_string(), value.clone());
+                Ok(true)
+            }
+            "shim" => {
+                if value.as_str() != Some("static") {
+                    return Err("shim must be \"static\"".to_string());
                 }
                 self.opts.insert(key.to_string(), value.clone());
                 Ok(true)

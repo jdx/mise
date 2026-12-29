@@ -1507,6 +1507,7 @@ impl Doctor {
             shims::get_shim_diffs(config, mise_bin, toolset, &shims_dir, scope, false).await
         {
             let cmd = style::nyellow("mise reshim");
+            self.warnings.extend_from_slice(diffs.static_problems());
 
             if !diffs.missing.is_empty() {
                 self.errors.push(formatdoc!(
