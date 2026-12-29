@@ -105,6 +105,20 @@ rm ready
 assert_contains "everywhere hi" "ready:yes args:hi"
 assert_fail_contains "cd ~ && everywhere hi" 'command wrapper for everywhere requires daemon "api"'
 
+# A subproject that overrides a daemon gets its own from an inherited wrapper, which is the
+# one its port variable is for.
+mise daemons stop api
+mkdir child
+cat >child/mise.toml <<'TOML'
+[daemons.api]
+run = "touch ready; exec sleep 600"
+port = 47114
+ready_cmd = "test -e ready"
+TOML
+assert "cd child && READY_FILE=$PWD/child/ready mycli chat 2>/dev/null" "port:47114 ready:yes args:chat"
+assert_contains "cd child && running api" "running"
+assert_not_contains "running api" "running"
+
 # Only a call that needs a daemon needs the experimental setting.
 assert_fail_contains "MISE_EXPERIMENTAL=0 mycli chat" "requires experimental = true"
 

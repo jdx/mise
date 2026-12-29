@@ -422,8 +422,11 @@ pub async fn start(
 }
 
 /// Start the daemons the command wrapper for `name` requires for this call, and wait
-/// until they are ready. `source` is the file that declares the wrapper, whose project
-/// the names are looked up in, as a task's are.
+/// until they are ready.
+///
+/// The names mean the daemons of the directory the wrapper is called in, wherever the
+/// wrapper is declared. The command gets that directory's environment, so a project that
+/// overrides a daemon of the one above it gets the daemon its `<NAME>_PORT` is for.
 ///
 /// Nothing stops them again: a wrapper hands its process over to the command, so no
 /// mise is left to do it.
@@ -431,7 +434,6 @@ pub async fn start_for_wrapper(
     config: &Arc<Config>,
     name: &str,
     daemons: TaskDaemons,
-    source: Option<&Path>,
 ) -> Result<()> {
     // Pitchfork sets this for a daemon and for its probes. The start that is waiting for
     // that daemon holds the project lock, so a wrapped command in `run` or `ready_cmd`
@@ -446,23 +448,8 @@ pub async fn start_for_wrapper(
         bail!("{}", super::EXPERIMENTAL);
     }
     Settings::ensure_not_safe("starting a command wrapper's daemons")?;
-    // Global config declares no daemons of its own, only what every project's are made
-    // from, so a wrapper there means those of the project it is called in.
-    let declared_in = source
-        .filter(|path| !crate::config::is_global_config(path))
-        .map(crate::config::config_file::config_root::config_root);
-    let cwd = crate::dirs::CWD.clone();
-    let project = match declared_in {
-        Some(root) => match cwd {
-            Some(cwd) if leaves_out(config, &root)? && mise_util::git::in_linked_worktree(&cwd) => {
-                cwd
-            }
-            _ => root,
-        },
-        None => match config.project_root.clone().or(cwd) {
-            Some(root) => root,
-            None => bail!("command wrapper for {name} requires daemons but has no project root"),
-        },
+    let Some(dir) = crate::dirs::CWD.clone() else {
+        bail!("command wrapper for {name} requires daemons but has no current directory");
     };
     let requirement = Requirement {
         by: format!("command wrapper for {name}"),
@@ -470,7 +457,7 @@ pub async fn start_for_wrapper(
     };
     start_required(
         config,
-        [(project, vec![requirement])].into(),
+        [(dir, vec![requirement])].into(),
         false,
         Settings::get().not_found_auto_install,
         false,
@@ -481,16 +468,16 @@ pub async fn start_for_wrapper(
     Ok(())
 }
 
-/// With `skip_running`, pitchfork is not asked to start daemons that all run already. It
-/// would only say so, `--quiet` or not, and a wrapped command is called over and over by a
-/// user who did not ask about daemons.
+/// With `hide_running`, nothing is printed for daemons that are all running and ready.
+/// Pitchfork says so on every start, `--quiet` or not, and a wrapped command is called over
+/// and over by a user who did not ask about daemons.
 async fn start_required(
     config: &Arc<Config>,
     by_project: IndexMap<PathBuf, Vec<Requirement>>,
     dry_run: bool,
     install_tools: bool,
     quiet: bool,
-    skip_running: bool,
+    hide_running: bool,
     stop_after: &StopAfter,
 ) -> Result<bool> {
     // A daemon root can be shared by several projects, so collect the whole
@@ -781,13 +768,15 @@ async fn start_required(
             args.push("--quiet".into());
         }
         // With the dependencies too, which a start would bring back.
-        let mut running = skip_running;
+        let mut running = hide_running;
         for id in &checked {
             running = running && rt.is_running(&root, id).await;
         }
-        if !running {
-            rt.start(&root, [args, ids].concat(), &checked, &ports)
-                .await?;
+        let args = [args, ids].concat();
+        // One that runs may not be ready yet, when the start that waited for it was
+        // interrupted.
+        if !(running && rt.already_ready(&root, &args).await) {
+            rt.start(&root, args, &checked, &ports).await?;
         }
         // Only a successful start can cancel another run's cleanup. The
         // project lock still excludes that run's stop until this is done.

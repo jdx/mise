@@ -39,8 +39,6 @@ enum ShimCommand {
 struct RequiredDaemons {
     wrapper: String,
     daemons: TaskDaemons,
-    /// The file that declares the wrapper.
-    source: Option<PathBuf>,
 }
 
 impl RequiredDaemons {
@@ -50,7 +48,6 @@ impl RequiredDaemons {
             config,
             &self.wrapper,
             self.daemons,
-            self.source.as_deref(),
         ))
         .await
     }
@@ -506,7 +503,6 @@ async fn command_wrapper_for(
         Some(RequiredDaemons {
             wrapper: name.clone(),
             daemons: daemons?,
-            source: source.clone(),
         })
     };
     if !templated {

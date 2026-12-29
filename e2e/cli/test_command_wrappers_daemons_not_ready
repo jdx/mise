@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# A wrapper waits for a daemon that already runs but is not ready, because the start that
+# waited for it was interrupted
+export MISE_EXPERIMENTAL=1
+
+# pitchfork 2.30 and older answer a second start at once, ready or not.
+mise install pitchfork@2.42.0 --minimum-release-age 0s
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pf-config"
+export PITCHFORK_INTERVAL=100ms
+export PITCHFORK_PROXY_ENABLE=false
+mkdir -p "$PITCHFORK_STATE_DIR" "$PITCHFORK_CONFIG_DIR" ~/bin
+cp "$(mise which pitchfork --tool pitchfork@2.42.0)" ~/bin/pitchfork
+cat >~/bin/mycli <<'SH'
+#!/usr/bin/env bash
+echo "ready:$(test -e ready && echo yes || echo no) args:$*"
+SH
+chmod +x ~/bin/mycli
+export PATH="$HOME/bin:$PATH"
+trap 'pitchfork supervisor stop >/dev/null 2>&1 || true' EXIT
+
+mkdir project
+cd project || exit 1
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+
+[daemons.slow]
+run = "sleep 5; touch ready; exec sleep 600"
+ready_cmd = "test -e ready"
+
+[wrappers.mycli]
+command = "mycli"
+daemons = "slow"
+TOML
+mise reshim
+eval "$(mise activate bash --shims)"
+
+status() {
+  mise daemons ls --json | jq -r '.[] | select(.name == "slow") | .status'
+}
+export -f status
+
+mise daemons start slow &
+start=$!
+for _ in $(seq 100); do
+  [[ $(status) == running ]] && break
+  sleep 0.1
+done
+kill "$start"
+assert "status" "running"
+assert "test -e ready || echo not yet" "not yet"
+assert_contains "mycli hi" "ready:yes args:hi"
+# Once it is ready, a call says nothing about it.
+assert_not_contains "mycli again 2>&1" "already running"

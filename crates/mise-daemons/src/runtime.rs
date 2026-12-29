@@ -682,10 +682,19 @@ impl Runtime {
         ))
     }
 
-    /// Whether starting `id` would do nothing, because it already runs. Unlike
+    /// Whether `id` runs, ready or not: pitchfork's status does not tell. Unlike
     /// [`Self::is_up`], a daemon that is stopping or waiting does not count.
     pub async fn is_running(&self, root: &Path, id: &str) -> bool {
         self.status_of(root, id).await.as_deref() == Some("running")
+    }
+
+    /// Whether the daemons that `args` starts, which all run, are ready too. Pitchfork
+    /// answers a start of a ready daemon at once and waits for any other, so one that
+    /// takes longer, or fails, is left to a start whose output the user sees.
+    pub async fn already_ready(&self, root: &Path, args: &[String]) -> bool {
+        self.raw_output_within(root, args, Duration::from_secs(2))
+            .await
+            .is_ok_and(|output| output.status.success())
     }
 
     /// The status pitchfork gives `id`, empty for one it does not know. None when

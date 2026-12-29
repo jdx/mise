@@ -787,10 +787,12 @@ A daemon that is already running is reused, and it keeps running after the comma
 stop it with `mise daemons stop`. There is no `stop = "after"` as there is for tasks.
 If a daemon does not start, the command does not run.
 
-Names are looked up in the project of the file that declares the wrapper. For a wrapper in
-global config, that is the project you call it in. A wrapper that runs inside a daemon,
-or in a daemon's `ready_cmd`, starts no daemons; use the daemon's
-`depends` instead. Shell completion does not start daemons either.
+Names mean the daemons of the project you call the wrapper in, wherever the wrapper is
+declared. The command gets that project's environment too, so when a subproject overrides
+a daemon, the one that starts is the one its port variables are for.
+
+A wrapper that runs inside a daemon, or in a daemon's `ready_cmd`, starts no daemons; use
+the daemon's `depends` instead. Shell completion does not start daemons either.
 
 ### Wrappers in an activated shell {#wrappers-in-an-activated-shell}
 
