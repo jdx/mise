@@ -95,6 +95,7 @@ nix = { version = "0.32", features = [
   "hostname",
   "resource",
   "signal",
+  "socket",
   "term",
   "user",
 ] }

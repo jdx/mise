@@ -137,7 +137,9 @@ rejected here; add a `command` to define the service instead.
 
 This is Linux-only. mise does not guess when the unit is missing or the user
 manager is unavailable, such as in a container without a login session: status
-and plans report the service as `unknown`, and apply fails. `mise bootstrap`
+and plans report the service as `unknown`, and apply fails.
+[Pull mode](/bootstrap/pull.html#user-units) skips the unit instead when its
+account has no running user manager. `mise bootstrap`
 applies packages before services, so one configuration can install the package
 and start its unit. Managed files cannot [`notify`](/bootstrap/files.html#restart-a-service-after-a-change)
 a user unit.

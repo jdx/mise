@@ -1118,6 +1118,9 @@ async fn test_remote_fragments_merge_below_the_including_file() {
     assert_eq!(merged.get_path(), cf.get_path());
     assert_eq!(merged.source(), cf.source());
     assert_eq!(merged.included_paths(), vec![second, first]);
+    // with the text it merged, whatever the cache files hold by now
+    let texts = merged.included_texts();
+    assert!(texts[0].1.contains("SECOND") && texts[1].1.contains("FIRST"));
     // and what gets written back is untouched
     assert_eq!(merged.dump().unwrap(), cf.dump().unwrap());
 }

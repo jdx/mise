@@ -33,6 +33,8 @@ assert "cat mise.toml" "$(cat ../project-before.toml)"
 assert_fail "test -e mise.lock"
 assert "mise x -- dummy" "This is Dummy 1.0.0!"
 assert "mise outdated --global dummy --json" "{}"
+assert_contains "MISE_VERBOSE=0 mise up --global 2>&1" "mise outdated --bump --global"
+assert_contains "MISE_VERBOSE=0 mise up --no-global 2>&1" "mise outdated --bump --no-global"
 cd .. || exit 1
 assert "mise x -- dummy" "This is Dummy 1.1.0!"
 assert_fail "mise upgrade --global --local"

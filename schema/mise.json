@@ -2061,6 +2061,14 @@
               "type": "string",
               "enum": ["symlink", "symlink-each", "copy", "template"]
             },
+            "exclude": {
+              "default": [],
+              "description": "Glob patterns of source paths to skip in every dotfiles directory mise deploys.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "relative_symlinks": {
               "default": false,
               "description": "Create dotfile symlinks with relative targets instead of absolute ones.",
@@ -2506,6 +2514,14 @@
               "default": false,
               "description": "Allow publishing or applying history that holds plaintext copies of files now marked for encryption, or publishing versions that look like they contain secrets.",
               "type": "boolean"
+            },
+            "allow_secret_paths": {
+              "default": [],
+              "description": "Path globs skipped by the secret scan of saved versions.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "allow_secret_values": {
               "default": [],
@@ -4021,7 +4037,7 @@
             "pr_forge": {
               "description": "[experimental] Kind of server that `mise upgrade --pr` opens pull requests on, when it is a self-hosted one.",
               "type": "string",
-              "enum": ["github", "gitlab"]
+              "enum": ["github", "gitlab", "forgejo"]
             },
             "prune_after": {
               "default": "24h",
@@ -6646,6 +6662,10 @@
           "description": "command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH",
           "$ref": "#/$defs/tool_command_names"
         },
+        "shim": {
+          "description": "[experimental] \"static\" makes this tool's shims start its global version without running mise first, except in projects that declare the tool; only read from global config",
+          "enum": ["static"]
+        },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
           "$ref": "#/$defs/tool_bool"
@@ -8930,7 +8950,7 @@
           },
           "exclude": {
             "type": "array",
-            "description": "glob patterns of source paths to skip, as for [dotfiles] exclude",
+            "description": "glob patterns of source paths to skip, as for [dotfiles] exclude, in addition to the dotfiles.exclude setting",
             "items": {
               "type": "string"
             }
@@ -13928,7 +13948,7 @@
               },
               "automerge": {
                 "type": "boolean",
-                "description": "turn on auto-merge for the group's pull request, so it merges once its required checks pass, on GitHub by squash if the repository allows it, else a merge commit, else rebase, and on GitLab as the project is set up; a breaking update that breaking = \"separate\" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
+                "description": "turn on auto-merge for the group's pull request, so it merges once its required checks pass, by squash if the repository allows it, else a merge commit, else rebase, or on GitLab as the project is set up; a breaking update that breaking = \"separate\" splits off waits for review unless automerge_breaking is set; overrides upgrade_prs.automerge"
               },
               "automerge_breaking": {
                 "type": "boolean",

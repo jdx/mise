@@ -343,7 +343,8 @@ machines. `status` lists each unit as skipped, and `apply` and the full
 
 On Linux, if systemd cannot be used (no `systemctl`, no user manager, or a run
 through `sudo`), `mise bootstrap` notes the skipped units in its follow-up
-summary.
+summary. [Pull mode](/bootstrap/pull.html#user-units) runs as root but applies
+the units of the account you name with `--user`.
 
 ## Troubleshooting
 

@@ -3587,7 +3587,7 @@ The first time, the one that runs `install`; installing again keeps the pinned o
 \fB\-\-user\fR \fI<NAME>\fR
 The account the bootstrap acts for, such as the one that owns Homebrew
 
-The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per\-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
+The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per\-user macOS preferences, LaunchAgents, systemd user units, user services, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
 .TP
 \fB\-\-no\-user\fR
 Clear the pinned account, so root acts for itself
@@ -11592,13 +11592,13 @@ Print proposed changes with \-\-dry\-run for a planner or \-\-bump
 Preview changes from planners and print other commands without running them
 .TP
 \fB\-\-pr\fR
-Commit the update to a branch and open a GitHub pull request or GitLab merge request for it
+Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
 Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github\-actions and terraform edit, flake.lock, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git\-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
 A later run force\-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 
-Needs a clean working tree and a GitHub or GitLab token, as `mise upgrade \-\-pr` does. Experimental.
+Needs a clean working tree and a token for the service the project is on, as `mise upgrade \-\-pr` does. Experimental.
 .TP
 \fB\-\-pr\-branch\fR \fI<BRANCH>\fR
 Branch to push the update to [default: mise/deps\-<provider>, or mise/deps without a provider]
@@ -15309,7 +15309,7 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 Implies `\-\-jobs=1`.
 .TP
 \fB\-\-pr\fR
-Commit the upgrade to a branch and open a GitHub pull request or GitLab merge request for it
+Commit the upgrade to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`\-\-pr\-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
@@ -15319,7 +15319,7 @@ With tool names, `\-\-bump`, `\-\-deps` or another flag that says what to upgrad
 
 With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `\-\-bump` and the release age come from the groups; see https://mise.jdx.dev/dev\-tools/upgrade\-prs.html#split\-updates\-into\-groups. A group that fails is reported and the others still run.
 
-Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html), or for a project on GitLab one of that server (see https://mise.jdx.dev/dev\-tools/upgrade\-prs.html#gitlab). Experimental.
+Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html), or for a project on GitLab, Forgejo or Gitea one of that server (see https://mise.jdx.dev/dev\-tools/upgrade\-prs.html). Experimental.
 .TP
 \fB\-\-group\fR \fI<GLOB>\fR
 With \-\-pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma\-separated list of them (repeatable)
@@ -15420,13 +15420,13 @@ Upgrade claude within the global config's request, leaving project config alone
 mise upgrade \-\-global claude
 .RE
 .PP
-Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
+Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
 .PP
 .RS 4
 mise upgrade \-\-pr
 .RE
 .PP
-Open a GitHub pull request that upgrades every tool and relocks mise.lock
+Open a pull request that upgrades every tool and relocks mise.lock
 .PP
 .RS 4
 mise upgrade \-\-bump \-\-pr
