@@ -553,7 +553,7 @@ A fix that has an advisory of its own, one the locked version does not have,
 waits too, unless a later release fixes both. If a lookup fails, mise warns, every
 release waits, and other updates go on. Later runs do not move a fix back while it
 is younger than the release age, unless it has an advisory that older releases may
-not have. With the other providers, such as `composer`, `nuget` and `maven`, every release
+not have. With the other providers, such as `composer`, `nuget`, `maven` and `gradle`, every release
 waits.
 
 mise sends OSV.dev the names and versions of the locked packages that come from
@@ -563,5 +563,8 @@ GitHub Actions mise downloads every advisory there is and compares the versions
 itself, so it sends no names. If
 [`url_replacements`](/configuration/settings.html#url_replacements) sends these
 lookups to a mirror, its answers decide which releases skip the wait.
+
+To take fixes more often than other updates, add
+[a daily run for them](/dev-tools/update-automation.html#security-only).
 
 Return to [automated updates](/dev-tools/upgrade-prs.html).

@@ -36,12 +36,12 @@ impl NixRoot {
             std::env::var_os("MISE_NIX_ROOT").is_none(),
             "cannot collect a custom MISE_NIX_ROOT"
         );
-        // First, as it works on every file system, and what killed a build also stops the rest.
-        remove_unfinished_builds(&dirs::DATA, &short_root()?, dry_run)?;
+        // First, as this works on every file system.
+        let builds = super::super::flake::collect_local_builds(dry_run)?;
         let client = Client::default();
         let purpose = Purpose::Cleanup(check_volume);
         let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, purpose)?;
-        if stores.managed.is_empty() {
+        if stores.managed.is_empty() && !builds {
             info!("No managed Nix store found");
         }
         for store in &stores.managed {
@@ -69,30 +69,6 @@ impl NixRoot {
         }
         Ok(())
     }
-}
-
-fn remove_unfinished_builds(data: &Path, short: &Path, dry_run: bool) -> Result<()> {
-    if !present(data)? {
-        return Ok(());
-    }
-    let data = data.canonicalize()?;
-    for root in [data.join("nix"), short.to_owned()] {
-        let local = root.join("runtime/local");
-        if root.is_symlink() || !present(&local)? || !owned_by_mise(&root, &data) {
-            continue;
-        }
-        // Not through a link, which could lead to files of the user.
-        if let Err(err) = private(&root.join("runtime")).and_then(|()| private(&local)) {
-            warn!("not looking for unfinished local Nix builds: {err:#}");
-            continue;
-        }
-        let count = super::super::flake::remove_unfinished(&local, dry_run)?;
-        if count > 0 {
-            let done = if dry_run { "[dryrun]" } else { "removed" };
-            info!("{} {done} unfinished builds: {count}", root.display());
-        }
-    }
-    Ok(())
 }
 
 fn removed(count: usize) -> String {
@@ -375,7 +351,7 @@ fn check_volume(path: &Path, parent: &File) -> Result<()> {
 
 // A workload may outlive its supervisor. Only the launcher can clear its
 // marker after confirmed exit. Never rely on a PID, elapsed time or Drop.
-fn lock_runtime(root: &Path) -> Result<Option<File>> {
+pub(in crate::backend::nix_backend) fn lock_runtime(root: &Path) -> Result<Option<File>> {
     let runtime = root.join("runtime");
     if !present(&runtime)? {
         return Ok(None);

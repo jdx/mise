@@ -51,6 +51,7 @@ fn local_app_selects_the_executable_output_and_replays_privately() -> Result<()>
     let root = short_store_root()?;
     let local = Local {
         project: project.path(),
+        flake_dir: b"",
         snapshot: &snapshot,
         data: data.path(),
         go: None,

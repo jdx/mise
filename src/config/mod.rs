@@ -65,6 +65,7 @@ mod warnings;
 mod windows_share;
 mod write_target;
 
+pub use bootstrap::DryRunChanges;
 use bootstrap::{BootstrapConfigMap, load_bootstrap_config_maps};
 pub(crate) use config_roots::sparse_checkout_skipped_files;
 pub(crate) use discovery::load_config_hierarchy;

@@ -1178,6 +1178,7 @@ mod tests {
                 cwd: None,
                 description: String::new(),
             },
+            security: None,
         }
     }
 
