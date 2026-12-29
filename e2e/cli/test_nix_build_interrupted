@@ -192,6 +192,14 @@ CASES
   [[ $status == "130 fast" ]] || fail "twice: $status: $(<log)"
   [[ $(processes) == 0 ]] || fail "twice left processes: $(pgrep -lf "$token")"
   marker_stays
+  # A second SIGTERM this early can leave the builder running, and the marker says so.
+  status=$(python3 interrupt.py "build .#deaf" SIGTERM mise late twice) || fail "$status"
+  [[ $status == "-15 fast" ]] || fail "SIGTERM twice: $status: $(<log)"
+  pkill -KILL -f "$token" || true
+  for dir in $(sed -n 's/.*it runs in \(.*\)\.$/\1/p' log); do
+    [[ $dir != /tmp/* && $dir != /private/tmp/* ]] || rm -rf "$dir"
+  done
+  marker_stays
 }
 endless() {
   interrupt "build .#endless" SIGINT group late 130
