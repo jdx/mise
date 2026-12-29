@@ -9487,47 +9487,6 @@ fn ensure_trusted_appdir_stays_bound_after_same_uid_replacement() -> Result<()> 
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn cask_app_allows_recursive_quarantine_removal_on_read_only_files() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let tmp = trusted_tempdir()?;
-    let base = tmp.path().canonicalize()?;
-    let parent = ensure_trusted_appdir(&base.join("Applications"))?;
-    let source = base.join("payload");
-    file::create_dir_all(source.join("Contents"))?;
-    let helper = source.join("Contents/helper");
-    let outside = base.join("outside");
-    for path in [&helper, &outside] {
-        std::fs::write(path, "")?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))?;
-    }
-    std::os::unix::fs::symlink(&outside, source.join("link"))?;
-
-    ditto_into(
-        &source,
-        &parent.fd,
-        std::ffi::OsStr::new("Copied.app"),
-        CaskManager::BrewCask,
-    )?;
-    let mode = |path: &Path| -> Result<u32> { Ok(path.metadata()?.permissions().mode() & 0o777) };
-    assert_eq!(mode(&outside)?, 0o555);
-    assert_eq!(mode(&helper)?, 0o555);
-    let copied = base.join("Applications/Copied.app");
-    // xattr itself follows symlinks. Only test removal inside the copied bundle.
-    std::fs::remove_file(copied.join("link"))?;
-    assert!(
-        std::process::Command::new("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine"])
-            .arg(&copied)
-            .status()?
-            .success()
-    );
-    assert_eq!(mode(&copied.join("Contents/helper"))?, 0o755);
-    Ok(())
-}
-
 // `ditto` only exists on macOS, and app artifacts are macOS-only in
 // practice (Linux cask support is font-only).
 #[cfg(target_os = "macos")]
@@ -9551,12 +9510,7 @@ fn ditto_into_stays_bound_after_directory_replacement() -> Result<()> {
     file::create_dir_all(&attacker)?;
     std::os::unix::fs::symlink(&attacker, &appdir)?;
 
-    ditto_into(
-        &source,
-        &parent.fd,
-        std::ffi::OsStr::new("Copied.app"),
-        CaskManager::BrewCask,
-    )?;
+    ditto_into(&source, &parent.fd, std::ffi::OsStr::new("Copied.app"))?;
     assert!(stashed.join("Copied.app/marker").is_file());
     assert!(!attacker.join("Copied.app").exists());
     Ok(())
@@ -9611,7 +9565,7 @@ fn ditto_into_rejects_preplanted_symlink_destination() -> Result<()> {
 
     // Fails at `mkdirat` (EEXIST) before `ditto` is ever spawned, so this
     // holds on platforms without `ditto` too.
-    let err = match ditto_into(&source, &parent.fd, tmp_name, CaskManager::BrewCask) {
+    let err = match ditto_into(&source, &parent.fd, tmp_name) {
         Ok(()) => panic!("expected pre-planted symlink destination to be refused"),
         Err(err) => err.to_string(),
     };
@@ -12563,6 +12517,45 @@ fn parses_tap_cask_installer_object() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn extracted_cask_app_allows_recursive_quarantine_removal() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("extract");
+    let app = root.join("Example.app");
+    let contents = app.join("Contents");
+    file::create_dir_all(&contents)?;
+    let helper = contents.join("helper");
+    let outside = root.join("outside");
+    std::fs::write(&helper, "")?;
+    std::fs::write(&outside, "")?;
+    std::os::unix::fs::symlink(&outside, app.join("link"))?;
+    for path in [&helper, &contents, &app, &outside] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))?;
+    }
+
+    let mode = |path: &Path| -> Result<u32> { Ok(path.metadata()?.permissions().mode() & 0o777) };
+    normalize_cask_permissions(&root, CaskManager::MacosApp)?;
+    assert_eq!(mode(&helper)?, 0o555);
+    normalize_cask_permissions(&root, CaskManager::BrewCask)?;
+    assert_eq!(mode(&outside)?, 0o555);
+    for path in [&helper, &contents, &app] {
+        assert_eq!(mode(path)?, 0o755);
+    }
+    // xattr itself follows symlinks. Only test removal inside the bundle.
+    std::fs::remove_file(app.join("link"))?;
+    assert!(
+        std::process::Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(&app)
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
 /// Extracted entries lose group and other write bits, so a vendor archive
 /// with 777 directories is not installed writable by everyone. Symlinks are
 /// left alone.
@@ -12597,7 +12590,7 @@ fn extracted_cask_entries_lose_shared_write_bits() -> Result<()> {
     set(&contents.join("Info.plist"), 0o664)?;
     set(&outside, 0o666)?;
 
-    clear_shared_write_bits(&root)?;
+    normalize_cask_permissions(&root, CaskManager::BrewCask)?;
 
     for entry in walkdir::WalkDir::new(&root) {
         let entry = entry?;
