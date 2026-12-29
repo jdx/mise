@@ -63,7 +63,19 @@ impl Output {
 
 impl Sink for Output {
     fn event(&self, event: &Event) {
-        let lines = self.lock().event(event, Instant::now());
+        let mut builds = self.lock();
+        // A build that Ctrl-C stopped did not fail, and its log goes.
+        if let Event::Finish {
+            id,
+            outcome: Outcome::Failed,
+        } = event
+            && crate::ui::ctrlc::is_cancelled()
+        {
+            builds.running.remove(id);
+            return;
+        }
+        let lines = builds.event(event, Instant::now());
+        drop(builds);
         lines.iter().for_each(Line::print);
     }
 }
