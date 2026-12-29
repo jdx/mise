@@ -502,12 +502,15 @@ run_as = "bootstrap-user"
 ```
 
 Root then runs the hook the way it runs the account's other parts: as the
-account, in [the account's copy of the checkout](/bootstrap/pull.html#as-user),
+account, in [the account's copy of the checkout](/bootstrap/pull.html#how-per-user-parts-run),
 with `HOME` and `USER` from its account entry. The command can read other files
 in the repository, <code v-pre>{{ config_root }}</code> is that copy, and
 `mise exec --` finds the tools that the account's `[tools]` step installed. To
 run a task as the account, start it from the hook, as in
 `run = "mise run setup-account"`.
+
+Declare the hook in the repository, or in `/etc/mise`. The account does not read
+root's own global configuration, so mise refuses a `run_as` hook from there.
 
 When the account runs `mise bootstrap` itself, or
 [`mise bootstrap remote`](/bootstrap/remote.html) logs in as it, hooks already

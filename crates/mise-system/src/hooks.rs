@@ -83,19 +83,43 @@ pub struct BootstrapHook {
 
 impl BootstrapHook {
     /// The account this hook runs as, when that is not the one running mise.
-    /// Fails when root runs mise and acts for no account.
+    /// Fails when root cannot run it as an account.
     fn account(&self) -> Result<Option<BootstrapUser>> {
         if !self.as_bootstrap_user || !crate::sudo::is_root() || bootstrap_user::running_as_user() {
             return Ok(None);
         }
-        if let Some(user) = BootstrapUser::from_env()? {
-            return Ok(Some(user));
+        self.account_for_root(BootstrapUser::from_env()?, &std::env::current_dir()?)
+    }
+
+    /// Like [`Self::account`], for root acting for `user` in `checkout`.
+    fn account_for_root<User>(&self, user: Option<User>, checkout: &Path) -> Result<Option<User>> {
+        if !self.as_bootstrap_user {
+            return Ok(None);
         }
-        bail!(
-            "[bootstrap.hooks.{}] in {} sets run_as = {BOOTSTRAP_USER:?}, but root runs this bootstrap and acts for no account; name one with `mise bootstrap pull install --user`, or run `mise bootstrap` as the account",
+        let declared = format!(
+            "[bootstrap.hooks.{}] in {} sets run_as = {BOOTSTRAP_USER:?}",
             self.phase,
             self.config_path.display()
-        )
+        );
+        if user.is_none() {
+            bail!(
+                "{declared}, but root runs this bootstrap and acts for no account; name one with `mise bootstrap pull install --user`, or run `mise bootstrap` as the account"
+            );
+        }
+        // the account's mise renders the hook, with the variables of the
+        // configuration it reads: its copy of the checkout and the system's
+        let system: &Path = &mise_util::dirs::SYSTEM_CONFIG;
+        if ![checkout, system]
+            .iter()
+            .any(|dir| self.config_path.starts_with(dir))
+        {
+            bail!(
+                "{declared}, but the account does not read that file; declare the hook in {} or {}",
+                checkout.display(),
+                system.display()
+            );
+        }
+        Ok(user)
     }
 
     pub(crate) fn from_toml(
@@ -447,6 +471,42 @@ mod tests {
                 .unwrap();
         assert_eq!(hooks.len(), 2);
         assert_eq!(hooks[1].run, "echo two");
+    }
+
+    #[test]
+    fn root_runs_a_hook_as_the_account_or_not_at_all() {
+        let hook = |as_bootstrap_user, config_path: &Path| BootstrapHook {
+            phase: BootstrapHookPhase::Final,
+            run: "true".into(),
+            description: None,
+            silent: false,
+            as_bootstrap_user,
+            config_path: config_path.into(),
+        };
+        let checkout = Path::new("/checkout");
+        let config = checkout.join("mise.toml");
+        let account =
+            |hook: BootstrapHook, user: Option<&'static str>| hook.account_for_root(user, checkout);
+
+        assert_eq!(account(hook(false, &config), Some("me")).unwrap(), None);
+        assert_eq!(account(hook(false, &config), None).unwrap(), None);
+        assert_eq!(
+            account(hook(true, &config), Some("me")).unwrap(),
+            Some("me")
+        );
+        let system = mise_util::dirs::SYSTEM_CONFIG.join("config.toml");
+        assert_eq!(
+            account(hook(true, &system), Some("me")).unwrap(),
+            Some("me")
+        );
+        let err = account(hook(true, &config), None).unwrap_err().to_string();
+        assert!(err.contains("acts for no account"), "{err}");
+        // root's own global config is not part of what the account gets
+        let global = Path::new("/root/.config/mise/config.toml");
+        let err = account(hook(true, global), Some("me"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not read that file"), "{err}");
     }
 
     #[test]

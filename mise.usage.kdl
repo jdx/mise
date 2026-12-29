@@ -957,15 +957,13 @@ for one that belongs to the account.
         }
         flag "-h --help" help="Print help" action=help builtin=#true
     }
-    cmd __run-hook hide=#true help="Run one bootstrap hook in the account's copy of the configuration" effect=destructive {
+    cmd __run-hook hide=#true help="Run one bootstrap hook in the account's copy of the configuration" {
         long_help #"""
 Run one bootstrap hook in the account's copy of the configuration
 
 `mise bootstrap __as-user --hook` starts this there.
 """#
-        flag --preview help="Print the command instead, with DIR in place of the working directory" {
-            arg <DIR>
-        }
+        flag --dry-run help="Print the command instead of running it"
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <HOOK> help="The hook, as JSON"
     }

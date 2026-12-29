@@ -31,6 +31,10 @@ const WAITING_EXIT_CODE: i32 = 76;
 /// it out.
 const AFTER_TOOLS_ENV: &str = "__MISE_BOOTSTRAP_AFTER_TOOLS";
 
+/// The account's copy of the configuration, in `bootstrap-user` in mise's state
+/// directory.
+const COPY_DIR: &str = "config";
+
 /// Whether this mise applies what waited for the tools.
 pub(super) fn after_tools() -> bool {
     std::env::var_os(AFTER_TOOLS_ENV).is_some_and(|value| !value.is_empty())
@@ -128,9 +132,9 @@ pub(super) struct BootstrapRunHook {
     #[usage(value_name = "HOOK")]
     hook: String,
 
-    /// Print the command instead, with DIR in place of the working directory
-    #[usage(long, value_name = "DIR")]
-    preview: Option<PathBuf>,
+    /// Print the command instead of running it
+    #[usage(long)]
+    dry_run: bool,
 }
 
 impl BootstrapRunHook {
@@ -143,9 +147,12 @@ impl BootstrapRunHook {
         let dir = std::env::current_dir()?;
         hook.config_path = dir.join(hook.config_path);
         let config = Config::get().await?;
-        let Some(shown) = self.preview else {
+        if !self.dry_run {
             return hook.run(&*config).await;
-        };
+        }
+        // this is the staging copy, gone after the dry run; the real run uses
+        // the one beside it
+        let shown = dir.with_file_name(COPY_DIR);
         let command = hook
             .preview(&*config)?
             .replace(&*dir.to_string_lossy(), &shown.to_string_lossy());
@@ -364,7 +371,7 @@ impl BootstrapAsUser {
             .wrap_err("creating a directory for the configuration")?;
         #[cfg(unix)]
         bootstrap_user::unpack_tree(std::io::stdin().lock(), staging.path())?;
-        let config = ceiling.join("config");
+        let config = ceiling.join(COPY_DIR);
         // The first part of a root run replaces the copy. A later part lays
         // root's copy over it: what a root hook has changed in root's
         // checkout since is refreshed, and what an earlier part did stays,
@@ -449,8 +456,7 @@ impl BootstrapAsUser {
                 .args(["__run-hook", hook])
                 .env_remove(bootstrap_user::AS_USER_ENV);
             if self.dry_run {
-                // the staging copy is gone after this; the real run uses this one
-                command.arg("--preview").arg(&config);
+                command.arg("--dry-run");
             }
         } else {
             command
@@ -580,7 +586,7 @@ pub(super) fn run_part_deferring(
 /// it. A dry run prints the command as the account would run it.
 pub(super) fn run_hook(user: &BootstrapUser, hook: &BootstrapHook, dry_run: bool) -> Result<()> {
     let mut hook = hook.clone();
-    // the account finds the file in its copy; one elsewhere keeps its path
+    // the account finds the file in its copy; the system's keeps its path
     if let Ok(path) = hook.config_path.strip_prefix(std::env::current_dir()?) {
         hook.config_path = path.to_path_buf();
     }

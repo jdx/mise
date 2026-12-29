@@ -139,7 +139,7 @@ In parts that run as root, `~` is root's home, not the account's. For example,
 `[bootstrap.files."~/app.conf"]` writes `/root/app.conf` on Linux, also with
 `--user`. Use [dotfiles](/dotfiles.html) for files in the account's home.
 
-### How per-user parts run {#as-user}
+### How per-user parts run
 
 For each per-user part, root starts a `mise` process as the account and sends
 it a copy of the checkout (without `.git`) on stdin. That process unpacks the
