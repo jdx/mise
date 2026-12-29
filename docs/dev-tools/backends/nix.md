@@ -278,7 +278,9 @@ any name is sent. [Flakes](#local-builds) still need your approval for modules.
 When the tool works, mise deletes the compilers and other inputs of the build, unless
 `MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. After you uninstall the tool, the
 [cleanup](#cleanup) removes the finished build too. If mise is killed during a build, the
-next build that starts, or `mise nix store gc`, removes what is left of it.
+next build that starts, or `mise nix store gc`, removes the files that the build has in mise's
+store. On macOS the build itself can run on after that. Its working copies in `/tmp`, in
+`/tmp/mise-pkg-build-*` and in a folder with a name of five characters, stay there.
 
 #### Unfree packages {#unfree-packages}
 

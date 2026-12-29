@@ -81,6 +81,11 @@ fn remove_unfinished_builds(data: &Path, short: &Path, dry_run: bool) -> Result<
         if root.is_symlink() || !present(&local)? || !owned_by_mise(&root, &data) {
             continue;
         }
+        // Not through a link, which could lead to files of the user.
+        if let Err(err) = private(&root.join("runtime")).and_then(|()| private(&local)) {
+            warn!("not looking for unfinished local Nix builds: {err:#}");
+            continue;
+        }
         let count = super::super::flake::remove_unfinished(&local, dry_run)?;
         if count > 0 {
             let done = if dry_run { "[dryrun]" } else { "removed" };

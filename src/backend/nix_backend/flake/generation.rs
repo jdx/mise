@@ -129,7 +129,8 @@ pub(super) fn take_inputs(
 }
 
 /// Remove what builds in `local` left behind because mise was killed, which can be gigabytes,
-/// and return how many there were. The lock of [Entry] shows which builds still run.
+/// and return how many there were. The lock of [Entry] shows which builds still have a mise.
+/// The caller has checked that `local` itself is a private folder and no link.
 pub(in super::super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
     let entries = match fs::read_dir(local) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -138,22 +139,38 @@ pub(in super::super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result
     let mut count = 0;
     for entry in entries {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
+        if !entry.file_type()?.is_dir() || !is_key(&entry.file_name()) {
             continue;
         }
         let generations = entry.path();
-        let lock = open_generations(&generations)?;
-        if lock.try_lock().is_ok() {
-            count += remove_unfinished_of(&generations, dry_run)?;
+        // One bad folder must not keep the others, or the rest of a cleanup.
+        let removed = open_generations(&generations)
+            .map_err(eyre::Report::from)
+            .and_then(|lock| match lock.try_lock() {
+                Ok(()) => remove_unfinished_of(&generations, dry_run),
+                Err(_) => Ok(0),
+            });
+        match removed {
+            Ok(removed) => count += removed,
+            Err(err) => warn!(
+                "failed to look for unfinished local Nix builds in {}: {err:#}",
+                generations.display()
+            ),
         }
     }
     Ok(count)
 }
 
+/// Whether [Entry] gives the folder of a build such a name, which is a SHA-256 in hex.
+fn is_key(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.len() == 64 && name.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The same for the generations of one build, whose lock the caller holds. One without a
-/// receipt never finished, so nothing was ever started from it. Its sandbox ends with mise.
-/// Should a process of it live on, it has the folder in its own mount namespace, and nobody
-/// publishes what it writes.
+/// receipt never finished, so nothing was ever started from it, and nobody publishes what is in
+/// it. On Linux its sandbox ends with mise. On macOS its builder runs on. That works in folders
+/// of its own in `/tmp`, which this leaves alone, and only mise would have copied the result here.
 fn remove_unfinished_of(generations: &Path, dry_run: bool) -> Result<usize> {
     let mut count = 0;
     for entry in fs::read_dir(generations)? {
@@ -765,30 +782,56 @@ mod tests {
             fs::set_permissions(work.join("store"), fs::Permissions::from_mode(0o555))?;
             Ok(work)
         };
-        let killed = make("a", &"a".repeat(ID))?;
-        let finished = make("a", &"b".repeat(ID))?;
+        let (a, b) = (&"a".repeat(64), &"b".repeat(64));
+        let killed = make(a, &"a".repeat(ID))?;
+        let finished = make(a, &"b".repeat(ID))?;
         fs::write(finished.join("receipt"), "")?;
-        let unknown = make("a", "store")?;
-        let running = make("b", &"a".repeat(ID))?;
-        let lock = open_generations(&local.join("b"))?;
+        let unknown = make(a, "store")?;
+        let running = make(b, &"a".repeat(ID))?;
+        let lock = open_generations(&local.join(b))?;
         lock.lock()?;
         // Not a folder of builds, and one that leads elsewhere.
         fs::write(local.join("file"), "")?;
+        let photos = make("photos", &"a".repeat(ID))?;
+        let upper = make(&"A".repeat(64), &"a".repeat(ID))?;
         let elsewhere = tmp.path().join("elsewhere").join("c".repeat(ID));
         fs::create_dir_all(&elsewhere)?;
-        symlink(elsewhere.parent().unwrap(), local.join("link"))?;
-        symlink(&elsewhere, local.join("a").join("d".repeat(ID)))?;
+        symlink(elsewhere.parent().unwrap(), local.join("c".repeat(64)))?;
+        symlink(&elsewhere, local.join(a).join("d".repeat(ID)))?;
 
         assert_eq!(remove_unfinished(&local, true)?, 1);
         assert!(killed.exists());
         assert_eq!(remove_unfinished(&local, false)?, 1);
         assert!(!killed.exists());
-        for kept in [&finished, &unknown, &running, &elsewhere] {
+        for kept in [&finished, &unknown, &running, &elsewhere, &photos, &upper] {
             assert!(kept.exists(), "{}", kept.display());
         }
         drop(lock);
         assert_eq!(remove_unfinished(&local, false)?, 1);
         assert!(!running.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_build_folder_does_not_keep_the_others() -> Result<()> {
+        if nix::unistd::geteuid().is_root() {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let work = |key: char| {
+            tmp.path()
+                .join(key.to_string().repeat(64))
+                .join("a".repeat(ID))
+        };
+        for key in ['a', 'b', 'c'] {
+            fs::create_dir_all(work(key))?;
+        }
+        let closed = work('b').parent().unwrap().to_path_buf();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0))?;
+        let removed = remove_unfinished(tmp.path(), false);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(removed?, 2);
+        assert!(!work('a').exists() && work('b').exists() && !work('c').exists());
         Ok(())
     }
 
