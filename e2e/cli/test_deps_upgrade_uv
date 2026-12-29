@@ -18,6 +18,8 @@ cat >index.json <<JSON
     "pair-a": {"1.0": {"requires": ["pair-b==1.0"]}, "1.1": {"requires": ["pair-b==1.0"]}, "2.0": {"requires": ["pair-b==2.0"]}},
     "pair-b": {"1.0": {}, "2.0": {}},
     "pytest": {"7.4.4": {}, "9.2.0": {}},
+    "own-plugin": {"0.1": {}, "1.0": {"requires": ["own>=1"]}, "2.0": {"requires": ["own>=2"]}},
+    "dynamic-plugin": {"0.1": {}, "1.0": {"requires": ["dynamic>=1"]}},
     "internal": {"99.0": {}}
   },
   "private": {"internal": {"1.0": {}, "1.5": {}, "2.0": {}}}
@@ -307,7 +309,8 @@ mise x -- uv lock
 assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==6.1.2"
 
 # What the build backend of a project requires limits a bump too. uv.lock has it, so
-# a preview does not run that code.
+# a preview does not run that code. It does not have the version, which a package
+# that requires the project is not to be held back by.
 mkdir "$HOME/dynamic"
 cd "$HOME/dynamic" || exit 1
 mise use uv@0.14.0
@@ -318,11 +321,10 @@ build-backend = "backend"
 backend-path = ["."]
 [project]
 name = "dynamic"
-version = "1.0"
 requires-python = ">=3.12"
-dynamic = ["dependencies", "optional-dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
 [dependency-groups]
-dev = ["django==4.2"]
+dev = ["django==4.2", "dynamic-plugin==0.1"]
 [[tool.uv.index]]
 url = "$URL/public/simple"
 default = true
@@ -349,6 +351,7 @@ assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==5.2.1
 assert_fail "test -e ran"
 mise deps upgrade uv --bump
 assert "locked django" "5.2.1"
+assert "locked dynamic-plugin" "1.0"
 
 # An extra can take in another one of the same release of the project.
 mkdir "$HOME/own"
@@ -362,6 +365,8 @@ requires-python = ">=3.12"
 [project.optional-dependencies]
 web = ["django==4.2"]
 all = ["own[web]==1.2"]
+[dependency-groups]
+dev = ["own-plugin==0.1"]
 [[tool.uv.index]]
 url = "$URL/public/simple"
 default = true
@@ -369,4 +374,6 @@ TOML
 mise x -- uv lock
 mise deps upgrade uv --bump
 assert "locked django" "6.1.2"
+# The newest one that works with this version of the project.
+assert "locked own-plugin" "1.0"
 assert_contains "cat pyproject.toml" 'all = ["own[web]==1.2"]'
