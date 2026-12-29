@@ -3,9 +3,11 @@
 use super::super::{admission::admit, hosted, install, nixpkgs};
 use super::{CatalogVersions, Output, PlatformInfo, Record, Source, check_pin, target};
 use crate::backend::version_match::fuzzy_match_versions;
+use crate::ui::resolve_progress;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, ensure, eyre};
 use itertools::Itertools;
+use jdix_lib::nix::InstallError;
 use jdix_lib::nix::nixpkgs::{
     LargeSource, Record as NixpkgsRecord, SelectError, Tool, select_tool,
 };
@@ -53,8 +55,8 @@ pub(super) struct Refused(String);
 
 /// A lookup in the pinned nixpkgs that followed a miss in the hosted index
 /// failed. Name both steps, unless the answer is about the tool itself.
-pub(super) fn fallback_error(error: eyre::Report) -> eyre::Report {
-    if error.is::<Refused>() {
+pub(in super::super) fn fallback_error(error: eyre::Report) -> eyre::Report {
+    if error.is::<Refused>() || error.is::<nixpkgs::NoSpace>() {
         return error;
     }
     error.wrap_err("no hosted Nix index entry available and pinned nixpkgs selection failed")
@@ -260,6 +262,7 @@ impl Tools {
         };
         self.share(&key, || {
             let _permit = admit();
+            resolve_progress::status("evaluating nixpkgs");
             let select = |attr: &str| select_tool(source, system, attr);
             select(attr).map_err(|error| explain(attr, error, |other| select(other).is_ok()))
         })
@@ -427,7 +430,7 @@ pub(super) async fn evaluate(
     let attr = name.to_owned();
     let source = locked.map(locked_source).transpose()?;
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((tool, instead), url) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let ((tool, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let tool = TOOLS.select(source, system, &attr)?;
@@ -510,9 +513,10 @@ pub(in super::super) async fn left_out(
     ))
 }
 
-/// What to say about `error`, from installing `output`. If the cache has no build of it, the
-/// error says that and names an older release that the cache does have. With `build`, the user
-/// lets mise build the tool, but not the lockfile.
+/// What to say about `error`, from installing `output`: only the reason if the package has no
+/// program. If the cache has no build of it, the error says that and names an older release
+/// that the cache does have. With `build`, the user lets mise build the tool, but not the
+/// lockfile.
 pub(in super::super) async fn explain_not_built(
     output: &Output,
     build: bool,
@@ -521,6 +525,13 @@ pub(in super::super) async fn explain_not_built(
     let Record::Native(tool) = &output.record else {
         return error;
     };
+    if let Some(InstallError::Local(cause)) = error.downcast_ref() {
+        let cause = cause.to_string();
+        if cause.contains(" has no program to run") {
+            // The whole answer. That it was found while publishing does not matter.
+            return Refused(cause).into();
+        }
+    }
     if !error.is::<install::NotBuilt>() {
         return error;
     }
@@ -1048,6 +1059,22 @@ mod tests {
         let other = error("other");
         assert!(!other.is::<Refused>());
         assert!(format!("{other:#}").contains("some other failure"));
+    }
+
+    #[tokio::test]
+    async fn a_package_without_a_program_says_only_that() -> Result<()> {
+        let bytes = archive("1.3");
+        let hash = format!("sha256-{}", BASE64_STANDARD.encode(Sha256::digest(&bytes)));
+        let source = LargeSource::verify(&bytes, &hash)?;
+        let tool = Arc::new(select_tool(&source, "x86_64-linux", "d")?);
+        let output = from_tool(tool, "linux-x64", None, None, None)?;
+        let publish = |reason: &str| InstallError::from(std::io::Error::other(reason.to_owned()));
+        let reason = "the package d has no program to run, so it can't be installed as a tool";
+        let error = explain_not_built(&output, false, publish(reason).into()).await;
+        assert_eq!(format!("{error:#}"), reason);
+        let error = explain_not_built(&output, false, publish("another problem").into()).await;
+        assert!(error.is::<InstallError>());
+        Ok(())
     }
 
     #[test]

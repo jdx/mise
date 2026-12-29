@@ -100,10 +100,12 @@ When you resolve a `nix:` tool, mise checks two sources in order:
    evaluation.
 2. For packages outside the catalog, and for every package on Linux arm64, which
    the catalog does not cover yet, the pinned `nixpkgs` revision embedded in
-   your mise release. The first lookup evaluates the attribute locally and
-   usually provides a single version.
+   your mise release. The first lookup downloads this `nixpkgs` once, which can
+   take 10 seconds or more. mise then evaluates the attribute locally, which
+   provides a single version.
 
-Run `mise ls-remote nix:jq` to list the versions available on your platform.
+`mise ls-remote nix:jq` lists the versions you can request on your platform.
+That is usually only one, so older versions do not appear there.
 Requesting a version that is not available fails and names what is available.
 nixpkgs keeps older releases of some tools in packages of their own. The error names
 such a package if it has the version of the same program, for example `nix:nodejs_22` for `nix:nodejs@22`.
@@ -122,6 +124,9 @@ git add mise.toml mise.lock
 
 Teammates and CI then install the exact locked outputs with
 `mise install --locked`.
+
+To go back to an earlier version, restore both files from Git and run
+`mise install`, for example after `git checkout HEAD~1 -- mise.toml mise.lock`.
 
 One `nixpkgs` revision can give a package a different version on each platform, such as
 `openjdk` 21.0.13.1+2 on Linux and 21.0.13.1 on macOS. `mise lock` then locks the platforms
@@ -428,6 +433,10 @@ Then trust the project, and prepare the shell once:
 mise trust
 mise install
 ```
+
+`mise install`, `mise exec`, and `mise run` can
+[trust the project themselves](/security.html#implicit-trust), without a
+question. Read a flake from somebody else before you run them in its folder.
 
 From then on [`mise activate`](/cli/activate.html) loads the shell when you enter
 the project and unloads it when you leave, and `mise exec`, `mise run`, and

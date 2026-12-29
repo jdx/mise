@@ -785,7 +785,7 @@ fn is_repository_root(root: &Path) -> Result<bool> {
 }
 
 /// A git command in `dir` that runs no hooks.
-fn git(dir: &Path) -> Command {
+pub(super) fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     crate::git::sanitize_git_command(&mut cmd);
     cmd.arg("-C")
