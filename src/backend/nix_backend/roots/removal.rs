@@ -1,4 +1,6 @@
-use super::{check_locked_directory, open_directory, owned_by_mise, short_root, validate_root};
+use super::{
+    check_locked_directory, leftover_hint, open_directory, owned_by_mise, short_root, validate_root,
+};
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
 use std::fs::{self, File};
@@ -266,8 +268,9 @@ impl NixStoreRemoval {
         }
         ensure!(
             owned_by_mise(&path, data),
-            "Move the unowned Nix directory at {} before running mise implode",
-            path.display()
+            "Move the unowned Nix directory at {} before running mise implode{}",
+            path.display(),
+            leftover_hint(&path, data).map_or(String::new(), |hint| format!(". {hint}"))
         );
         let mounted = Self::check_managed(target, Some(&path), restore_permissions)?;
         if let Some(parent) = parent {
