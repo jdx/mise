@@ -236,6 +236,11 @@ fn inspect_requests_with(systemctl: &Path, requests: &mut [ServiceRequest]) {
 }
 
 impl ServiceRequest {
+    /// Whether it names a unit of the systemd user manager.
+    pub fn is_user_unit(&self) -> bool {
+        self.user
+    }
+
     #[cfg(test)]
     fn from_toml(name: String, config: ServiceTomlConfig) -> Result<Self> {
         Self::from_toml_with_origin(name, config, None, false)
