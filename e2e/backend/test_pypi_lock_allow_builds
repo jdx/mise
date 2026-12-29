@@ -55,6 +55,11 @@ assert "mise x -- native-cli" "native"
 site_packages=$(dirname "$(find "$(mise where pypi:mise-native-cli)/" -name mise_native_dep.py)")
 assert_contains "cat $site_packages/mise_native_dep.py" "source-built"
 
+# The release-age cutoff holds for what the build needs, which no graph records,
+# although the tool is pinned to an exact version. The index gives no upload times.
+sed -i.bak 's/^minimum_release_age = .*/minimum_release_age = "7d"/' mise.toml
+assert_fail "UV_CACHE_DIR=$PWD/cutoff-cache mise install --locked --force pypi:mise-native-cli" "gives no upload time for"
+
 # The approval comes from the config: the lockfile alone does not carry it.
 write_config mise-native-cli ''
 assert_fail "mise install --locked --force pypi:mise-native-cli" "is not in the lockfile"
@@ -81,4 +86,31 @@ for allowed in '["mise-source-cli"]' true; do
   mise install --locked --force pypi:mise-source-cli
   assert_contains "mise where pypi:mise-source-cli" "~uv~"
   assert "mise x -- source-cli" "source-built"
+done
+
+# A failure that is not about wheels, which uv reports with status 2, does not
+# lead to a second attempt that allows builds.
+mkdir bin
+cat >bin/uv <<'EOF_UV'
+#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "uv 0.12.10"
+  exit 0
+fi
+echo "$*" >>"$UV_CALLS"
+exit "$UV_STATUS"
+EOF_UV
+chmod +x bin/uv
+export PATH="$PWD/bin:$PATH" UV_CALLS="$PWD/uv-calls"
+sed -i.bak '/^uv = /d' mise.toml
+for status in 2 1; do
+  reset_lock
+  rm -f "$UV_CALLS"
+  UV_STATUS=$status mise lock
+  if [[ $status == 2 ]]; then
+    assert "grep -c '^lock' $UV_CALLS" "1"
+    assert_contains "cat $UV_CALLS" "--no-build"
+  else
+    assert "grep -c '^lock' $UV_CALLS" "2"
+  fi
 done

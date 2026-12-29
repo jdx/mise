@@ -47,7 +47,7 @@ def wheel(name, version, requires=(), script=False, data_script=False, command='
     return filename, archive.getvalue()
 
 
-def sdist(name, version):
+def sdist(name, version, build_requires=()):
     module = name.replace('-', '_')
     python_requirements[module] = '>=3.10'
     root_name = f'{module}-{version}'
@@ -71,7 +71,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     return filename
 '''
     files = {
-        'pyproject.toml': '[build-system]\nrequires = []\nbuild-backend = "backend"\nbackend-path = ["."]\n',
+        'pyproject.toml': f'[build-system]\nrequires = {json.dumps(list(build_requires))}\nbuild-backend = "backend"\nbackend-path = ["."]\n',
         'backend.py': backend,
         'PKG-INFO': f'Metadata-Version: 2.1\nName: {name}\nVersion: {version}\nRequires-Python: >=3.10\n',
     }
@@ -100,7 +100,7 @@ wheels = dict([
     # A dependency with a wheel, but for a platform no test runs on.
     wheel('mise-native-cli', '1.0.0', ['mise-native-dep==1.0.0'], script=True, command='native-cli', output='native'),
     wheel('mise-native-dep', '1.0.0', tag='cp310-cp310-win32'),
-    sdist('mise-native-dep', '1.0.0'),
+    sdist('mise-native-dep', '1.0.0', build_requires=['mise-lock-dep']),
 ])
 # `/other/` serves its own copies under the same names, to show which index an
 # install took them from.

@@ -2,12 +2,16 @@
 //! `allow_builds` names. uv owns dependency resolution; mise owns lock
 //! persistence, interpreter selection, and executable exposure.
 use super::*;
+use crate::errors::Error;
 use crate::lockfile::{GraphRef, NativeGraph, UvLock};
 use jdx_err::WrapErr;
 use std::path::PathBuf;
 
 const MIN_UV_VERSION: &str = "0.12.10";
 const PROJECT_NAME: &str = "mise-pypi-tool-environment";
+/// What `uv lock` exits with when the requirements have no solution. Any other
+/// failure, such as an unreachable index, exits with 2.
+const UV_NO_SOLUTION: i32 = 1;
 
 /// How `uv lock` and the `uv sync` replay are told which interpreter to use.
 #[derive(Clone)]
@@ -950,6 +954,11 @@ impl PIPXBackend {
                 .execute();
             match attempt {
                 Ok(()) => resolved = true,
+                // Only a graph that does not resolve is a reason to allow builds:
+                // a network or interpreter error says nothing about wheels.
+                Err(err) if Error::get_exit_status(&err) != Some(UV_NO_SOLUTION) => {
+                    return Err(err);
+                }
                 Err(err) => debug!(
                     "{} does not lock from wheels alone, allowing builds: {err:#}",
                     self.ba.short
@@ -1192,11 +1201,11 @@ impl PIPXBackend {
             .env("UV_PROJECT_ENVIRONMENT", project.join(".venv"))
             .env_remove("UV_EXCLUDE_NEWER");
         // The graph does not hold what a build itself needs, such as setuptools, so
-        // uv resolves that now and the release-age cutoff has to apply to it.
-        if build_args != AllowBuilds::None.sync_args(std::iter::empty())
-            && ctx.before_date.is_some()
-        {
-            cmd = cmd.args(Self::uv_exclude_newer_args(ctx.before_date));
+        // uv resolves that now and the release-age cutoff has to apply to it. The
+        // context has none for an exact version, which exempts only the tool.
+        let before_date = tv.before_date.or(ctx.before_date);
+        if build_args != AllowBuilds::None.sync_args(std::iter::empty()) && before_date.is_some() {
+            cmd = cmd.args(Self::uv_exclude_newer_args(before_date));
             cmd = Self::with_uv_config_file(tv, &project, cmd)?;
         }
         self.execute_uv_resolution(cmd.with_pr(ctx.pr.as_ref()))?;
@@ -1333,6 +1342,13 @@ fn simple_index_python_requirement(
         };
         let Some(filename) = PIPXBackend::distribution_filename_from_url(url.as_str()) else {
             continue;
+        };
+        // uv also builds legacy `.zip` source distributions. Version listing leaves
+        // them out, since `demo-1.0.win32.zip` would read as a version there; here
+        // only the exact version matches.
+        let filename = match filename.strip_suffix(".zip") {
+            Some(stem) => format!("{stem}.tar.gz"),
+            None => filename,
         };
         if PIPXBackend::version_from_distribution_filename(package, &filename).as_deref()
             == Some(version)
@@ -1959,6 +1975,10 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             |html: &str, allow| simple_index_python_requirement("demo", "1.0", html, allow);
         assert!(requirement(sdist, false).is_err());
         assert_eq!(requirement(sdist, true).unwrap(), ">=3.9");
+        let zip = sdist.replace(".tar.gz", ".zip");
+        assert_eq!(requirement(&zip, true).unwrap(), ">=3.9");
+        let built_for_windows = sdist.replace(".tar.gz", ".win32.zip");
+        assert!(requirement(&built_for_windows, true).is_err());
         assert_eq!(
             requirement(&format!("{sdist}{wheel}"), true).unwrap(),
             ">=3.10"
