@@ -360,6 +360,79 @@ impl ProjectLock {
         Ok(young.map(|p| (p.name, p.version, p.registry)).collect())
     }
 
+    /// Runs `cmd`, a Bundler update, for the lockfile at `copy`, and takes the gems
+    /// with a fix.
+    pub(super) async fn update_gems(
+        &self,
+        cmd: &DepsCommand,
+        copy: &Path,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<()> {
+        match &self.raised {
+            // Bundler takes a release that is too young when the lockfile has it, but
+            // not when only the Gemfile requires it, or when it is to update the gem.
+            // The lookup has updated these.
+            Some(raised) if std::fs::read_to_string(copy)? == raised.before => {
+                crate::file::write(copy, &raised.after)?;
+                let named = named_gems(cmd).map(String::from).collect();
+                execute(&without_gems(cmd, &named))?;
+            }
+            _ => self.update_locked_gems(cmd, copy, &execute).await?,
+        }
+        self.take_gem_fixes(cmd, copy, execute).await
+    }
+
+    /// Runs `cmd`, a Bundler update, for the lockfile at `copy`. When that fails, it
+    /// runs without the gems that are locked at a release that is too young: Bundler
+    /// leaves that release out when it is told to update the gem, and a requirement
+    /// can rule the older ones out.
+    pub(super) async fn update_locked_gems(
+        &self,
+        cmd: &DepsCommand,
+        copy: &Path,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<()> {
+        let before = std::fs::read_to_string(copy)?;
+        let Err(err) = execute(cmd) else {
+            return Ok(());
+        };
+        let Some(cutoff) = self.cutoff else {
+            return Err(err);
+        };
+        let public = public_packages(copy, &before)?;
+        let mut gems = Gems {
+            lock: self,
+            cmd,
+            copy,
+            cutoff,
+            checked: &public,
+            dates: Default::default(),
+        };
+        let mut young = BTreeSet::new();
+        for name in named_gems(cmd) {
+            let versions = public
+                .iter()
+                .filter(|(gem, _, source)| gem == name && *source == Source::RubyGems);
+            for (_, version, _) in versions {
+                let release = split_platform(version).0;
+                match gems.published(name, release).await {
+                    Ok(published) if published > cutoff => _ = young.insert(name.to_string()),
+                    Ok(_) => {}
+                    Err(err) => debug!("{err:#}"),
+                }
+            }
+        }
+        if young.is_empty() {
+            return Err(err);
+        }
+        info!(
+            "leaving {} as locked: Bundler finds no other release that is old enough",
+            young.iter().join(", ")
+        );
+        crate::file::write(copy, &before)?;
+        execute(&without_gems(cmd, &young))
+    }
+
     /// Moves the gems with a fix that `cmd`, an ordinary Bundler update, left at
     /// an older version in the lockfile at `copy`. Each goes on its own, with a
     /// cooldown that ends when the fix was published.
@@ -372,8 +445,7 @@ impl ProjectLock {
         let Some(cutoff) = self.cutoff else {
             return Ok(());
         };
-        let named = cmd.args.iter().skip_while(|arg| *arg != "--update").skip(1);
-        let only: BTreeSet<_> = named.filter(|arg| !arg.starts_with('-')).collect();
+        let only: BTreeSet<_> = named_gems(cmd).collect();
         // Not the copy, which the update has moved already.
         let locked = std::fs::read_to_string(&self.lockfile)?;
         let public = public_packages(&self.lockfile, &locked)?;
@@ -387,7 +459,7 @@ impl ProjectLock {
         };
         for (name, fixes) in &self.fixes.releases {
             if self.limits.excludes(name)
-                || !(only.is_empty() || only.contains(name))
+                || !(only.is_empty() || only.contains(name.as_str()))
                 || !self.is_affected(&public, name)
             {
                 continue;
@@ -653,6 +725,37 @@ impl Gems<'_> {
         let date = self.dates[name].get(version).copied();
         date.ok_or_else(|| err!("rubygems.org does not say when {name} {version} was published"))
     }
+}
+
+/// The gems that `cmd`, a Bundler update, names. None when it is for all.
+fn named_gems(cmd: &DepsCommand) -> impl Iterator<Item = &str> {
+    let args = cmd.args.iter().map(String::as_str);
+    let named = args.skip_while(|arg| *arg != "--update").skip(1);
+    named.filter(|arg| !arg.starts_with('-'))
+}
+
+/// `cmd`, a Bundler update of some gems, without those in `names`. With none left it
+/// only makes the lockfile match the Gemfile.
+fn without_gems(cmd: &DepsCommand, names: &BTreeSet<String>) -> DepsCommand {
+    let left = named_gems(cmd).filter(|name| !names.contains(*name));
+    let left = left.map(String::from).collect_vec();
+    let mut without = cmd.clone();
+    let at = cmd.args.iter().position(|arg| arg == "--update");
+    let mut options = without.args.split_off(at.unwrap_or(cmd.args.len()));
+    options.retain(|arg| arg.starts_with('-') && arg != "--update");
+    if !left.is_empty() {
+        without.args.push("--update".into());
+        without.args.extend(left.iter().cloned());
+    }
+    without.args.extend(options);
+    let cutoff = cmd.description.find(" (release cutoff");
+    let cutoff = cutoff.map_or("", |at| &cmd.description[at..]);
+    let update = match left.is_empty() {
+        true => String::new(),
+        false => format!(" --update {}", left.join(" ")),
+    };
+    without.description = format!("bundle lock{update}{cutoff}");
+    without
 }
 
 /// `cmd`, a Bundler update, for `name` alone, with a cooldown of `days`.
@@ -1486,6 +1589,36 @@ mod tests {
         assert_eq!(
             runs,
             [until, until, &format!("--upgrade-package=b {until}")]
+        );
+    }
+
+    #[test]
+    fn bundler_updates_the_gems_that_are_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = lock(dir.path(), &[]).command;
+        let args = [
+            "lock",
+            "--cooldown=7",
+            "--update",
+            "a",
+            "b",
+            "--conservative",
+        ];
+        cmd.args = args.map(str::to_string).to_vec();
+        cmd.description = "bundle lock --update a b (release cutoff x)".into();
+        let without = |names: &[&str]| {
+            let names = names.iter().map(|name| name.to_string()).collect();
+            let cmd = without_gems(&cmd, &names);
+            format!("{} | {}", cmd.args.join(" "), cmd.description)
+        };
+        assert_eq!(
+            without(&["a"]),
+            "lock --cooldown=7 --update b --conservative | bundle lock --update b (release cutoff x)"
+        );
+        // Without a name, --update is for every gem.
+        assert_eq!(
+            without(&["a", "b"]),
+            "lock --cooldown=7 --conservative | bundle lock (release cutoff x)"
         );
     }
 

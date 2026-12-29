@@ -905,18 +905,12 @@ impl ProjectLock {
             );
             cmd.args
                 .insert(1, format!("--lockfile={}", output.display()));
-            // Bundler takes a release that is too young when the lockfile has it, and
-            // fails when only the Gemfile requires it.
-            if let Some(raised) = &self.raised
-                && std::fs::read_to_string(&output)? == raised.before
-            {
-                std::fs::write(&output, &raised.after)?;
-            }
         }
-        execute(&cmd)?;
         if self.provider == "bundler" {
             let copy = dir.join("Gemfile.lock");
-            self.take_gem_fixes(&cmd, &copy, &execute).await?;
+            self.update_gems(&cmd, &copy, &execute).await?;
+        } else {
+            execute(&cmd)?;
         }
         if tidy {
             // go get leaves checksums in go.sum that nothing uses any more.

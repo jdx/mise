@@ -329,7 +329,7 @@ impl ProjectLock {
             }
             Ok(())
         };
-        execute(&cmd)?;
+        self.update_locked_gems(&cmd, &lock, &execute).await?;
         let calls = std::fs::read_to_string(dir.join("calls"))
             .wrap_err("reading what Bundler read from the Gemfile")?;
         let calls = calls.lines().filter_map(Call::parse).collect();

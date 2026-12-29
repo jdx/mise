@@ -118,12 +118,13 @@ for arg; do case $arg in --lockfile=*) lock=${arg#*=} ;; esac; done
 [ -z "$MISE_GEMFILE" ] || printf '1\tdemo\trelaxed\n' >"$(dirname "$BUNDLE_GEMFILE")/calls"
 case "$*" in
   *"--cooldown=3 --update demo --conservative --patch") sed 's/demo (.*/demo (1.0.0.1)/; s/internal (1.0.0)/internal (1.1.0)/' "$lock" >new && cat new >"$lock" ;;
-  *"--cooldown=7 "*"--update demo") ;;
+  # Bundler takes a gem that is too young only when the lockfile has it, and it is
+  # not told to update that gem.
+  *"--cooldown=7 "*"--update demo"*) ! grep -q "demo (1.0.0.1)" "$lock" && ! grep -q 1.0.0.1 Gemfile || exit 1 ;;
   *"--cooldown=7 --update")
-    # Bundler takes a gem that is too young only when the lockfile has it.
-    ! grep -q 1.0.0.1 Gemfile || grep -q "demo (1.0.0.1)" "$lock" || exit 1
     [ ! -e demo-moves ] || { sed 's/demo (.*/demo (1.0.0.0.1)/' "$lock" >new && cat new >"$lock"; }
     ;;
+  *"--cooldown=7"*) ! grep -q 1.0.0.1 Gemfile || grep -q "demo (1.0.0.1)" "$lock" || exit 1 ;;
   *) exit 1 ;;
 esac
 SH
@@ -226,6 +227,10 @@ assert_json "$upgrade bundler --bump --dry-run --json" '[{"path":"Gemfile","name
 assert_contains "cat Gemfile.lock" "demo (1.0.0)"
 assert_succeed "$upgrade bundler --bump"
 assert "cat Gemfile" 'gem "demo", "1.0.0.1"'
+assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
+# The next runs leave it, though it is still young and Bundler has no other.
+assert "$upgrade bundler --bump --dry-run --json" "[]"
+assert_contains "$upgrade bundler --package demo 2>&1" "leaving demo as locked"
 assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
 : >Gemfile
 
