@@ -118,7 +118,7 @@ untrusted() {
   (
     unset CI GITHUB_ACTIONS GITHUB_ACTION
     export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES="$1"
-    CI="$2" mise __complete_word__ --shell fish --line "mise -C $HOME/untrusted bootstrap packages upgrade "
+    CI="$2" mise __complete_word__ --shell fish --line "mise -C $HOME/untrusted bootstrap packages upgrade " || exit
     mise -C "$HOME/untrusted" trust --show
   )
 }

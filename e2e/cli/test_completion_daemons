@@ -71,7 +71,7 @@ untrusted() {
   (
     unset CI GITHUB_ACTIONS GITHUB_ACTION
     export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES="$1"
-    CI="$2" tab "mise -C $HOME/untrusted daemons start "
+    CI="$2" tab "mise -C $HOME/untrusted daemons start " || exit
     mise -C "$HOME/untrusted" trust --show
   )
 }
