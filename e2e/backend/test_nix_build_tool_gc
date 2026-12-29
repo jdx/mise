@@ -82,7 +82,27 @@ assert_succeed "mise uninstall nix:sample@9.0"
 used 8
 assert_contains "echo '$(gc)'" "mise-e2e-sample-9.0, as nothing used it for 7 days"
 unset MISE_INSTALL_LAYOUT MISE_INSTALL_STORE_DIR
+
+# The first versions with built tools didn't record that folder. No other version is installed.
+want 8.0
+assert_succeed "mise install"
+for version in $(mise ls --installed --json nix:sample | jq -r '.[].version'); do
+  [[ $version == 8.0 ]] || assert_succeed "mise uninstall nix:sample@$version"
+done
+assert_contains "grep -rh logical '$records'" '"installs"'
+find "$records" -type f -exec sed -i -E 's/,"installs":.*/}/' {} +
+assert_not_contains "grep -rh logical '$records'" '"installs"'
+used 8
+gc >/dev/null
+assert_contains "mise x -- sample" "sample 8.0"
+assert_succeed "mise uninstall nix:sample@8.0"
+[[ ! -e $MISE_DATA_DIR/installs/nix-sample ]] || rm -r "$MISE_DATA_DIR/installs/nix-sample"
+used 8
+assert_contains "echo '$(gc)'" "mise-e2e-sample-8.0, as nothing used it for 7 days"
+want 4.0
+assert_succeed "mise install"
 want 5.0
+assert_succeed "mise install"
 
 # The build of an uninstalled tool goes after a week, that of an installed one stays.
 assert_succeed "mise uninstall nix:sample@5.0"

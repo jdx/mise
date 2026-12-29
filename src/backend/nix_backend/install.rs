@@ -391,10 +391,8 @@ fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &s
     fs::create_dir_all(slot)?;
     let slot = &slot.canonicalize()?;
     let link = slot.join(super::BUILT_LINK);
-    let known = [*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE].map(Path::to_path_buf);
-    let known = known.into_iter().chain(crate::env::shared_install_dirs());
     // Recorded first: cleanup would remove a build whose link it does not know.
-    super::flake::keep_tool(path, &link, &installs_of(slot, known)?)?;
+    super::flake::keep_tool(path, &link, &installs_of(slot)?)?;
     symlink(prefix, &link)?;
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
@@ -403,9 +401,15 @@ fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &s
     gc::sync_dir(slot)
 }
 
-/// The folder with all tools that `slot` is in, of which `known` are some. It can be on a disk
-/// of its own.
-fn installs_of(slot: &Path, known: impl Iterator<Item = PathBuf>) -> Result<PathBuf> {
+/// The folder with all tools that `slot` is in. It can be on a disk of its own.
+pub(super) fn installs_of(slot: &Path) -> Result<PathBuf> {
+    let known = [*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE].map(Path::to_path_buf);
+    let known = known.into_iter().chain(crate::env::shared_install_dirs());
+    one_of(known, slot)
+}
+
+/// The innermost of the folders `known` that `slot` is in, or else the one that contains it.
+fn one_of(known: impl Iterator<Item = PathBuf>, slot: &Path) -> Result<PathBuf> {
     let known = known.filter_map(|dir| dir.canonicalize().ok());
     let known = known.filter(|dir| slot != dir && slot.starts_with(dir));
     let parent = slot.parent().map(Path::to_path_buf);
@@ -606,7 +610,7 @@ pub(super) mod tests {
         symlink(base.join("disk/i"), base.join("store"))?;
         // The store can also be spelled another way, and need not be there.
         let known = ["installs", "store", "missing"].map(|dir| base.join(dir));
-        let of = |slot: &str| installs_of(&base.join(slot), known.clone().into_iter());
+        let of = |slot: &str| one_of(known.clone().into_iter(), &base.join(slot));
         assert_eq!(of(dirs[0])?, base.join("installs"));
         assert_eq!(of(dirs[1])?, base.join("disk/i"));
         assert_eq!(of(dirs[2])?, base.join("opt"));
