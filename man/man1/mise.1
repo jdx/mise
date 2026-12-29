@@ -11516,6 +11516,13 @@ mise deps remove npm:lodash
 .SH "MISE DEPS UPGRADE"
 Refresh project dependencies using built\-in or configured upgrade providers
 
+Select composer explicitly to update composer.lock with the project's
+Composer 2.7 or newer, without scripts or plugins. Add \-\-bump to raise
+requirements in composer.json.
+Select nuget explicitly to update the NuGet packages in project files,
+Directory.Packages.props, global.json and .NET tool manifests. A
+packages.lock.json is refreshed with `dotnet restore`. Add \-\-bump for new
+major versions.
 Select docker explicitly to pin the container images in Dockerfiles,
 Compose files and GitHub workflows. Add \-\-bump for numeric tags.
 Select kubernetes explicitly to do the same in Kubernetes manifests, which
@@ -11555,15 +11562,15 @@ Raise requirements and Terraform constraints, advance Docker tags or allow major
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 .TP
 \fB\-\-package\fR \fI<NAME>\fR
-Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)
+Select packages for Bundler, Cargo, Go, Composer, NuGet, submodules, Nix inputs, Terraform, planners or \-\-bump (repeatable)
 .TP
 \fB\-\-exclude\-path\fR \fI<PATH>\fR
-Skip this project\-relative file or directory with docker, kubernetes, helm or terraform (repeatable)
+Skip this project\-relative file or directory with nuget, docker, kubernetes, helm or terraform (repeatable)
 .TP
 \fB\-\-exclude\-package\fR \fI<NAME>\fR
 Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-A glob for Cargo, npm, Go, Bundler and planners, such as `aws\-*`, and an exact name for github\-actions, docker, kubernetes, helm, git\-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+A glob for Cargo, npm, Go, Bundler, Composer, NuGet and planners, such as `aws\-*`, and an exact name for github\-actions, docker, kubernetes, helm, git\-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 .TP
 \fB\-\-allowed\-version\fR \fI<NAME=RANGE>\fR
 Take only releases of a Cargo or npm package within a range, as in 'typescript=<7' (repeatable)
@@ -11571,7 +11578,7 @@ Take only releases of a Cargo or npm package within a range, as in 'typescript=<
 NAME is a glob, and RANGE is what Cargo or npm calls one. Limits \-\-bump as well as updates within the requirement. Cargo needs 1.97 or newer.
 .TP
 \fB\-\-age\-exclude\fR \fI<NAME>\fR
-Exempt a crate, npm package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from \-\-minimum\-release\-age (repeatable)
+Exempt a crate, npm, Composer or NuGet package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from \-\-minimum\-release\-age (repeatable)
 .TP
 \fB\-\-json\fR
 Print proposed changes with \-\-dry\-run for a planner or \-\-bump
@@ -11580,13 +11587,13 @@ Print proposed changes with \-\-dry\-run for a planner or \-\-bump
 Preview changes from planners and print other commands without running them
 .TP
 \fB\-\-pr\fR
-Commit the update to a branch and open a GitHub pull request or GitLab merge request for it
+Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
-Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, the files docker, kubernetes, helm, github\-actions and terraform edit, flake.lock, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git\-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
+Works with every provider, and with \-\-bump and \-\-package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests \-\-bump edits, composer.lock, the files nuget, docker, kubernetes, helm, github\-actions and terraform edit, flake.lock, or the commits git\-submodule records) to the `mise/deps\-<provider>` branch, or `mise/deps` without a provider (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`\-\-pr\-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git\-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
 A later run force\-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 
-Needs a clean working tree and a GitHub or GitLab token, as `mise upgrade \-\-pr` does. Experimental.
+Needs a clean working tree and a token for the service the project is on, as `mise upgrade \-\-pr` does. Experimental.
 .TP
 \fB\-\-pr\-branch\fR \fI<BRANCH>\fR
 Branch to push the update to [default: mise/deps\-<provider>, or mise/deps without a provider]
@@ -15297,7 +15304,7 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 Implies `\-\-jobs=1`.
 .TP
 \fB\-\-pr\fR
-Commit the upgrade to a branch and open a GitHub pull request or GitLab merge request for it
+Commit the upgrade to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`\-\-pr\-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`\-\-pr\-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
@@ -15307,7 +15314,7 @@ With tool names, `\-\-bump`, `\-\-deps` or another flag that says what to upgrad
 
 With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `\-\-bump` and the release age come from the groups; see https://mise.jdx.dev/dev\-tools/upgrade\-prs.html#split\-updates\-into\-groups. A group that fails is reported and the others still run.
 
-Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html), or for a project on GitLab one of that server (see https://mise.jdx.dev/dev\-tools/upgrade\-prs.html#gitlab). Experimental.
+Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev\-tools/github\-tokens.html), or for a project on GitLab, Forgejo or Gitea one of that server (see https://mise.jdx.dev/dev\-tools/upgrade\-prs.html). Experimental.
 .TP
 \fB\-\-group\fR \fI<GLOB>\fR
 With \-\-pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma\-separated list of them (repeatable)
@@ -15408,13 +15415,13 @@ Upgrade claude within the global config's request, leaving project config alone
 mise upgrade \-\-global claude
 .RE
 .PP
-Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
+Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
 .PP
 .RS 4
 mise upgrade \-\-pr
 .RE
 .PP
-Open a GitHub pull request that upgrades every tool and relocks mise.lock
+Open a pull request that upgrades every tool and relocks mise.lock
 .PP
 .RS 4
 mise upgrade \-\-bump \-\-pr

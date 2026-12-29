@@ -94,8 +94,8 @@ fn loaded_declaration(config: &Config, path: &Path, ba: &BackendArg) -> Option<T
     example(r###"mise upgrade --interactive"###, help = r###"Choose tools from a menu"###),
     example(r###"mise upgrade --vulnerable"###, help = r###"Upgrade only tools with a known vulnerability (see `mise audit`)"###),
     example(r###"mise upgrade --global claude"###, help = r###"Upgrade claude within the global config's request, leaving project config alone"###),
-    example(r###"mise upgrade --pr"###, help = r###"Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
-    example(r###"mise upgrade --bump --pr"###, help = r###"Open a GitHub pull request that upgrades every tool and relocks mise.lock"###))]
+    example(r###"mise upgrade --pr"###, help = r###"Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"###),
+    example(r###"mise upgrade --bump --pr"###, help = r###"Open a pull request that upgrades every tool and relocks mise.lock"###))]
 pub(crate) struct Upgrade {
     /// Tools to upgrade, such as node@20 python@3.10
     ///
@@ -257,7 +257,7 @@ pub(crate) struct Upgrade {
     #[usage(skip)]
     for_auto_update: bool,
 
-    /// Commit the upgrade to a branch and open a GitHub pull request or GitLab merge request for it
+    /// Commit the upgrade to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
     ///
     /// Upgrades as usual, then commits what changed in the project's config
     /// files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes
@@ -300,8 +300,8 @@ pub(crate) struct Upgrade {
     ///
     /// Needs a clean working tree and a GitHub token (see
     /// https://mise.jdx.dev/dev-tools/github-tokens.html), or for a project on
-    /// GitLab one of that server (see
-    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html#gitlab). Experimental.
+    /// GitLab, Forgejo or Gitea one of that server (see
+    /// https://mise.jdx.dev/dev-tools/upgrade-prs.html). Experimental.
     #[usage(long, conflicts = ["dry_run_code", "global", "local", "inactive", "prune"])]
     pr: bool,
 
@@ -724,6 +724,9 @@ impl Upgrade {
         // conflict misses `mise --dry-run upgrade` and `--dry-run-code`.
         if self.pr_rebase.is_some() && self.is_dry_run() {
             eyre::bail!("--pr-rebase cannot be combined with a dry run");
+        }
+        if self.pr {
+            super::upgrade_pr::check_job_token()?;
         }
         // Checked before anything is read or planned, and unticked however the
         // run ends: the box as it is now is the request this run answers, and

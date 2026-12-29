@@ -8,23 +8,25 @@ Start with one update that you understand. Keep your current scheduler in
 place while you compare local previews. Turn off overlapping rules before
 letting mise publish.
 
-Update PRs are experimental and publishing requires GitHub or GitLab. The
+Update PRs are experimental and publishing requires GitHub, GitLab, Forgejo
+or Gitea. The
 [generated workflow](/dev-tools/upgrade-prs.html#generated-workflow)
 runs on GitHub.com. GitHub Enterprise Server needs its own workflow. On GitLab,
-use [its pipeline](/dev-tools/upgrade-prs.html#gitlab-ci) wherever the steps below
-name the workflow or Actions.
+use [its pipeline](/dev-tools/upgrade-prs.html#gitlab-ci), and on Forgejo or Gitea
+[their workflow](/dev-tools/upgrade-prs.html#forgejo-workflow), wherever the steps
+below name the generated one.
 
 ## Decide what to hand over
 
-| What you rely on today                        | What to check before switching                                                                                                                            |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                        |
-| Shared presets                                | Translate the preset once into a [shared file](#shared-presets) that every repository extends.                                                            |
-| Custom extraction rules                       | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                   |
-| A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.         |
-| PRs outside GitHub and GitLab                 | Keep a service for these. The JSON preview reports groups locally. For GitLab, see [the setup](/dev-tools/upgrade-prs.html#gitlab).                       |
-| Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for Cargo and npm fixes apply when the workflow runs. |
-| Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                    |
+| What you rely on today                        | What to check before switching                                                                                                                                                                 |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                                                             |
+| Shared presets                                | Translate the preset once into a [shared file](#shared-presets) that every repository extends.                                                                                                 |
+| Custom extraction rules                       | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                                                        |
+| A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.                                              |
+| PRs on other services, such as Bitbucket      | Keep a service for these. The JSON preview reports groups locally. See the setup for [GitLab](/dev-tools/upgrade-prs.html#gitlab) and [Forgejo or Gitea](/dev-tools/upgrade-prs.html#forgejo). |
+| Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for Cargo and npm fixes apply when the workflow runs.                                      |
+| Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                                                         |
 
 ## Try one group without publishing {#pilot}
 
@@ -102,8 +104,8 @@ Use the table to translate individual rules. mise reads the policy from
 | `packageRules` with `groupName`                 | A group under `[upgrade_prs.groups]`                                                                                                                                                                                                           |
 | `matchPackageNames`                             | Globs under the provider's key, such as `cargo = ["serde*"]`, or `tools = [...]`                                                                                                                                                               |
 | `matchSourceUrls`                               | `source_urls`, globs of the repositories a group's cargo packages come from                                                                                                                                                                    |
-| `matchManagers`                                 | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule` (Renovate's `git-submodules`), `nix`, `terraform`, a custom provider, or `tools`                                    |
-| `minimumReleaseAge`                             | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, npm packages, Go modules, actions, images, Helm charts, submodules, and Terraform providers and modules                                                      |
+| `matchManagers`                                 | The provider key: `cargo`, `npm`, `go`, `bundler`, `uv`, `composer`, `nuget`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule` (Renovate's `git-submodules`), `nix`, `terraform`, a custom provider, or `tools`               |
+| `minimumReleaseAge`                             | `minimum_release_age`, for all groups or per group; `age_exclude` exempts crates, npm, Composer and NuGet packages, Go modules, actions, images, Helm charts, submodules, and Terraform providers and modules                                  |
 | `vulnerabilityAlerts`                           | On by default for Cargo and npm: [a fix skips the release age](/dev-tools/update-groups.html#security-fixes), on the workflow's schedule                                                                                                       |
 | `rangeStrategy: "bump"`                         | `bump = true`                                                                                                                                                                                                                                  |
 | `gomodUpdateImportPaths` in `postUpdateOptions` | `bump = true` on a `go` group, which always [changes the imports](/dev-tools/deps.html#go-major-versions) with a new major version                                                                                                             |

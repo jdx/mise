@@ -258,7 +258,7 @@ pub(super) fn install(output: &Output, slot: &Path) -> Result<()> {
 
 fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let (root, store_guard) = roots::prepare(output)?;
-    fs::create_dir_all(slot)?;
+    in_slot(slot, || Ok(fs::create_dir_all(slot)?))?;
     let owner = tempfile::NamedTempFile::new_in(&root)?;
     fs::write(owner.path(), slot.canonicalize()?.as_os_str().as_bytes())?;
     let prefix = tempfile::Builder::new()
@@ -269,9 +269,9 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     // Make the copy discoverable before any package data is written. The
     // locked slot is still marked incomplete. A retry follows this exact
     // link even if the preferred store changed in the meantime.
-    symlink(prefix.path(), slot.join(".mise-nix"))?;
+    in_slot(slot, || Ok(symlink(prefix.path(), slot.join(".mise-nix"))?))?;
     owner.persist(prefix.path().join(".owner"))?.sync_all()?;
-    gc::sync_dir(slot)?;
+    in_slot(slot, || gc::sync_dir(slot))?;
     // Transfer cleanup to the slot before materializing read-only files.
     // TempDir cannot reliably remove those on failure.
     let prefix = prefix.keep();
@@ -321,16 +321,26 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
         .ok_or_else(|| eyre!("empty Nix closure"))?;
     let bin = package.path.join("bin");
     ensure!(bin.is_dir(), "Nix output has no bin directory");
-    File::create_new(slot.join(".mise-nix-record"))?
-        .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
-    gc::publish(&registry, &[install], &infos, &prefix, None, || {
-        link_siblings(&package.path, slot)?;
-        symlink(bin, slot.join("bin"))?;
+    let receipt = super::catalog::receipt(&output.lock())?;
+    in_slot(slot, || {
+        File::create_new(slot.join(".mise-nix-record"))?.write_all(receipt.as_bytes())?;
         Ok(())
+    })?;
+    gc::publish(&registry, &[install], &infos, &prefix, None, || {
+        in_slot(slot, || {
+            link_siblings(&package.path, slot)?;
+            Ok(symlink(bin, slot.join("bin"))?)
+        })
     })?;
     drop(store_guard);
     roots::automatic::after_change(&root);
     Ok(())
+}
+
+/// Write to `slot`, which can be on another disk than the store. An error about a full disk
+/// names the slot then.
+fn in_slot(slot: &Path, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    write().map_err(|error| super::nixpkgs::explain_full_disk(error, slot))
 }
 
 /// Link what the package has beside `bin` into the slot. Programs such as
@@ -473,6 +483,16 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_full_disk_of_the_slot_is_not_blamed_on_the_store() {
+        let full = || Err(io::Error::from(io::ErrorKind::StorageFull).into());
+        let error = in_slot(Path::new("/installs/jq/1"), full).unwrap_err();
+        // As the caller does for the store.
+        let error = super::super::nixpkgs::explain_full_disk(error, Path::new("/store"));
+        let message = "no space left in /installs/jq/1. Free some space and try again";
+        assert_eq!(format!("{error:#}"), message);
+    }
 
     #[test]
     fn requests_share_one_limit_until_their_bodies_close() {

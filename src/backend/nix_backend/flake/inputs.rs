@@ -1,5 +1,6 @@
 use super::super::install;
 use super::cache::Cache;
+use crate::ui::resolve_progress;
 use eyre::{Result, WrapErr};
 use jdix_nix_build::{BuildError, FetchedSources, FlakeClosure, LocalFlake, Request};
 use jdix_store::{derivation::FixedHash, identity};
@@ -7,11 +8,17 @@ use std::io::{self, Read};
 
 pub(super) fn fetch_pinned(lock: &str, cache: &Cache, offline: bool) -> Result<FetchedSources> {
     use sha2::{Digest, Sha256};
+    let mut send = transport(offline);
     Ok(FetchedSources::fetch_with(
         lock,
         Sha256::digest(lock).into(),
         cache,
-        transport(offline),
+        |request: &Request<'_>| {
+            if !offline {
+                resolve_progress::status("downloading nixpkgs (only the first time)");
+            }
+            send(request)
+        },
     )?)
 }
 
