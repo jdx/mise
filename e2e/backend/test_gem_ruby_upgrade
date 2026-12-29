@@ -227,21 +227,26 @@ write_version_config() {
 ruby = "$1"
 "gem:two" = { version = "$2", source = "https://token@$3.example.com/" }
 "gem:unrecorded" = { version = "1.0.0", source = "https://gems.example.com/" }
+"gem:dropped" = { version = "$2"$4 }
 EOF
 }
-write_version_config 3.3.9 1.0.0 a
+write_version_config 3.3.9 1.0.0 a ', source = "https://a.example.com/"'
 mise install
-write_version_config 3.3.9 2.0.0 b
+write_version_config 3.3.9 2.0.0 b ""
 mise install
 assert "cat '$installs/gem-two/1.0.0/.mise-gem-source'" "https://a.example.com/"
-rm "$installs/gem-unrecorded/1.0.0/.mise-gem-source"
-write_version_config 3 2.0.0 b
+# As an older mise left them. Of `dropped`, the manifest only has 2.0.0, without a source.
+rm "$installs/gem-unrecorded/1.0.0/.mise-gem-source" "$installs/gem-dropped/1.0.0/.mise-gem-source"
+write_version_config 3 2.0.0 b ""
 output="$(mise upgrade ruby 2>&1)"
 echo "$output"
 assert_contains_text "$output" "could not reinstall gem:two@1.0.0 for ruby 3.4.7, so it stays on the ruby"
 assert "'$installs/gem-two/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
 assert "'$installs/gem-two/2.0.0/libexec/bin/ruby'" "ruby 3.4.7"
 assert_contains_text "$output" "could not reinstall gem:unrecorded@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert_contains_text "$output" "could not reinstall gem:dropped@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$installs/gem-dropped/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+assert "'$installs/gem-dropped/2.0.0/libexec/bin/ruby'" "ruby 3.4.7"
 
 # Of two installs of one version from different registries, only the configured one moves.
 export MISE_DATA_DIR="$HOME/identity-data"

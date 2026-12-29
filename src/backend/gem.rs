@@ -677,8 +677,10 @@ async fn from_unconfigured_source(config: &Arc<Config>, tv: &ToolVersion) -> Res
         return Ok(recorded != effective);
     }
     // Installed by a mise that did not write that record. The manifest has one entry for all
-    // versions of the tool, so it can only tell that no `source` is involved.
+    // versions of the tool, from the last one installed, so it only tells that no `source` is
+    // involved when there is no other version.
     Ok(names_source
+        || install_state::list_versions_for(tv.ba()).len() > 1
         || install_state::list_tools()
             .get(&*install_state::state_short(&tv.ba().short))
             .and_then(|tool| tool.opts.get("source")?.as_str())
