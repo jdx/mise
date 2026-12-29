@@ -9,7 +9,7 @@ use super::previous_install::{self, PreviousInstall};
 use crate::config::{Settings, SettingsExt};
 use crate::file::{display_path, remove_all_with_warning};
 use crate::install_context::InstallContext;
-use crate::install_tree::{self, InstalledTree};
+use crate::install_tree::{self, InstalledTree, TreeAudit};
 use crate::lockfile::ProvenanceType;
 use crate::toolset::{ToolVersion, install_state};
 use crate::{dirs, env, file};
@@ -58,6 +58,30 @@ pub(super) fn forget_install_cache(tv: &ToolVersion) {
             let _ = remove_all_with_warning(entry.path());
         }
     }
+}
+
+/// With install verification on, whether the installed files are not the ones mise.lock
+/// records, for an install about to be replaced: a failed reinstall must not put it back.
+/// One with files the user added is put back, as `mise install` without `--force` keeps it.
+fn known_to_differ<B: Backend + ?Sized>(
+    backend: &B,
+    ctx: &InstallContext,
+    tv: &ToolVersion,
+) -> bool {
+    if !install_tree::enabled(ctx.verify) {
+        return false;
+    }
+    let differs = matches!(
+        backend.audit_installed_tree(tv),
+        TreeAudit::Differs { kept: None, .. } | TreeAudit::Unreadable { kept: None, .. }
+    );
+    if differs {
+        warn!(
+            "{}: the installed files differ from mise.lock or cannot be read, so they will not be kept if the reinstall fails",
+            tv.style()
+        );
+    }
+    differs
 }
 
 /// Whether uninstalling `install_path` goes through the root helper, as a
@@ -627,7 +651,8 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     // worth keeping: a failed reinstall must not leave it in use.
     let mut previous = None;
     if will_uninstall {
-        if !tree_differs {
+        // `--force` and rolling reinstalls skipped the check above.
+        if !tree_differs && !known_to_differ(backend, &ctx, &tv) {
             previous = PreviousInstall::set_aside(backend, &ctx.config, &tv).await;
         }
         // A reinstall runs no uninstall commands, and the old record goes with

@@ -96,13 +96,7 @@ impl PreviousInstall {
         if let Some(receipt) = &self.receipt {
             catalog::restore_receipt(&self.install_path, receipt)?;
         }
-        for (link, target) in &self.links {
-            // The tool's directory went too if this was its only link.
-            if let Some(tool_dir) = link.parent() {
-                file::create_dir_all(tool_dir)?;
-            }
-            file::make_dir_link(target, link)?;
-        }
+        resolver::restore_version_links(&self.links)?;
         if let (record, Some(hooks)) = &self.uninstall_hooks {
             file::write_atomic(record, hooks)?;
         }
@@ -138,8 +132,12 @@ fn aside_path(install_path: &Path) -> Option<PathBuf> {
 }
 
 /// Deletes what a killed mise left aside for `install_path`, whose install locks are held.
-pub(super) fn remove_leftover(install_path: &Path) {
-    if let Some(aside) = aside_path(install_path) {
-        let _ = remove_all_with_warning(aside);
-    }
+/// Returns whether there was anything.
+pub(super) fn remove_leftover(install_path: &Path) -> bool {
+    let Some(aside) = aside_path(install_path).filter(|aside| aside.symlink_metadata().is_ok())
+    else {
+        return false;
+    };
+    let _ = remove_all_with_warning(aside);
+    true
 }

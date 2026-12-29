@@ -1101,6 +1101,27 @@ pub(crate) fn version_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     links
 }
 
+/// Put back `links`, the [`version_links`] of an installation that is in place again. One
+/// that exists by now is left alone: `mise installs select` made it for another
+/// installation, and holds the same lock while it does.
+pub(crate) fn restore_version_links(links: &[(PathBuf, PathBuf)]) -> Result<()> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let _lock = Catalog::new(dirs::INSTALLS.to_path_buf()).lock()?;
+    for (link, target) in links {
+        if std::fs::symlink_metadata(link).is_ok() {
+            continue;
+        }
+        // The tool's directory went too if this was its only link.
+        if let Some(tool_dir) = link.parent() {
+            file::create_dir_all(tool_dir)?;
+        }
+        file::make_dir_link(target, link)?;
+    }
+    Ok(())
+}
+
 /// Remove every version link that names the installation `dir`. Best effort: a
 /// link left behind dangles and is collected by the next rebuild.
 pub(crate) fn unlink_installation(dir: &Path) {

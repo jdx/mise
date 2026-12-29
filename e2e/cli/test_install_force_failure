@@ -10,6 +10,10 @@ publish() {
   printf '#!/usr/bin/env bash\necho "%s"\n' "$1" >"$FIXTURES/keeper"
   chmod +x "$FIXTURES/keeper"
 }
+# mise also keeps a download whose checksum mise.lock pins.
+unpublish() {
+  rm -r "$FIXTURES/keeper" "$HOME/.cache/mise/downloads-cas"
+}
 no_leftovers() {
   assert_empty "find '$MISE_DATA_DIR/installs' -name '*.mise-previous'"
 }
@@ -67,6 +71,21 @@ echo 'echo tampered' >>"$MISE_DATA_DIR/installs/http-keeper/2.0.0/keeper"
 rm "$FIXTURES/keeper"
 assert_fail "mise install" "differ from mise.lock"
 assert_fail "test -e '$MISE_DATA_DIR/installs/http-keeper/2.0.0'"
+no_leftovers
+
+echo "=== nor when --force skips the check that finds them ==="
+publish three
+mise install
+echo 'echo tampered' >>"$MISE_DATA_DIR/installs/http-keeper/2.0.0/keeper"
+unpublish
+assert_fail "mise install --force" "will not be kept"
+assert_fail "test -e '$MISE_DATA_DIR/installs/http-keeper/2.0.0'"
+no_leftovers
+publish three
+mise install
+unpublish
+assert_fail "mise install --force"
+assert "mise x -- keeper" "three"
 no_leftovers
 rm mise.toml mise.lock
 
@@ -135,6 +154,16 @@ assert_fail "BAKED_FAIL=1 mise install --force baked@1.0.0"
 assert_fail "test -e '$baked'"
 no_leftovers
 
+echo "=== an uninstall that fails keeps what a killed mise left aside ==="
+printf '#!/usr/bin/env bash\nexit 1\n' >"$plugin/bin/uninstall"
+mise install baked@1.0.0
+mkdir "$MISE_DATA_DIR/installs/baked/.1.0.0.mise-previous"
+assert_fail "mise uninstall baked@1.0.0"
+assert "test -d '$MISE_DATA_DIR/installs/baked/.1.0.0.mise-previous'"
+printf '#!/usr/bin/env bash\n' >"$plugin/bin/uninstall"
+mise uninstall baked@1.0.0
+no_leftovers
+
 echo "=== the identity layout gets its receipt and version link back ==="
 rm "$plugin/bin/uninstall"
 export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
@@ -147,4 +176,39 @@ assert "mise where baked@1.0.0" "$dir"
 assert "mise x baked@1.0.0 -- baked" "$dir"
 assert "cat '$(receipt_of "$dir")'" "$receipt"
 assert "readlink '$MISE_DATA_DIR/installs/baked/1.0.0'" "$link"
+no_leftovers
+
+echo "=== a selection made during the failed reinstall stays ==="
+detect_platform
+mkdir locked
+cat >locked/mise.toml <<EOF2
+[tools]
+baked = "1.0.0"
+[settings]
+lockfile = true
+EOF2
+cat >locked/mise.lock <<EOF2
+[[tools.baked]]
+version = "1.0.0"
+backend = "asdf:baked"
+"platforms.$MISE_PLATFORM" = { checksum = "sha256:aaaa" }
+EOF2
+mise trust locked/mise.toml
+mise -C locked install
+other="$(mise -C locked where baked)"
+[[ $other != "$dir" ]] || fail "the pinned install reused $dir"
+rm "$TMPDIR/hanging"
+BAKED_HANG="$TMPDIR/hanging" mise install --force baked@1.0.0 &
+pid=$!
+for _ in $(seq 100); do
+  [[ -e "$TMPDIR/hanging" ]] && break
+  sleep 0.1
+done
+assert "test -e '$TMPDIR/hanging'"
+mise installs select "$other"
+kill -INT "$pid"
+wait "$pid" || true
+assert "test -d '$dir'"
+assert "readlink '$MISE_DATA_DIR/installs/baked/1.0.0'" "../$(basename "$other")"
+assert "mise where baked@1.0.0" "$other"
 no_leftovers

@@ -3745,9 +3745,12 @@ pub trait Backend: Debug + Send + Sync {
         if !wanted()? {
             return Ok(false);
         }
-        previous_install::remove_leftover(&tv.install_path());
         self.uninstall_version_unlocked(config, tv, pr, false)
             .await?;
+        // Not before: if the removal fails, this can be the only copy that works.
+        if previous_install::remove_leftover(&tv.install_path()) {
+            self.cleanup_empty_installs_dir(tv);
+        }
         Ok(true)
     }
     async fn uninstall_version_unlocked(

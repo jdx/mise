@@ -268,7 +268,9 @@ The tool cannot run while its replacement is installed. If the download, its
 checksum or the build fails, or you press Ctrl-C, mise puts the previous
 installation back. It cannot do that for a Rust toolchain, a .NET SDK in the
 shared root, a `nix:` tool or a plugin with its own uninstall script or hook,
-because removing those changes more than the version's directory. A failed
+because removing those changes more than the version's directory. With
+[`verify_installs`](/dev-tools/verify-tools.html) on, it does not put back files
+that differ from `mise.lock` either. A failed
 [`postinstall`](/hooks.html#preinstall-postinstall-hook) command leaves the new
 files, marked incomplete, for the next `mise install` to redo.
 
