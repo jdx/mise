@@ -688,6 +688,18 @@ impl SavedLink {
         })
     }
 
+    /// The same kind of link with another text. A junction cannot be relative, so
+    /// its kind is only kept for an absolute one.
+    pub fn with_text(&self, text: PathBuf) -> Self {
+        Self {
+            #[cfg(windows)]
+            is_dir: self.is_dir || self.is_junction,
+            #[cfg(windows)]
+            is_junction: self.is_junction && text.is_absolute(),
+            text,
+        }
+    }
+
     /// Puts the link at `link`, replacing a link there.
     #[cfg(unix)]
     pub fn write(&self, link: &Path) -> Result<()> {

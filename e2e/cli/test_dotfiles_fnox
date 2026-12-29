@@ -105,6 +105,21 @@ assert_fail "test -e ~/.dotfiles/.config/app/token"
 ln -s ~/.config/app ~/app-alias
 assert_fail "mise dot add --no-apply ~/app-alias" "stores in fnox"
 assert_fail "test -e ~/.dotfiles/app-alias"
+# so is one that a link in the source reaches, when its contents would be saved
+cat >mise.toml <<'TOML'
+[dotfiles]
+"~/.config/app/token" = { mode = "fnox" }
+"~/linked" = { source = "~/linked-source", mode = "symlink-each" }
+TOML
+mkdir -p ~/linked ~/linked-source
+ln -s ~/.config/app/token ~/linked-source/original
+assert_succeed "mise dot apply --yes"
+mv ~/linked/original ~/linked/old
+echo new >~/linked/original
+assert_fail_contains "mise dot add --yes ~/linked" "stores in fnox"
+assert_fail_contains "mise dot add --yes --no-apply ~/linked" "stores in fnox"
+assert_fail "test -e ~/linked-source/old"
+assert "cat ~/linked/original" "new"
 
 # an entry that names a source is ignored with a warning
 # schema: invalid
