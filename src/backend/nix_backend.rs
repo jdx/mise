@@ -374,6 +374,9 @@ impl Backend for NixBackend {
             // this poll while allowing Tokio to schedule other tasks.
             let installed = tokio::task::block_in_place(|| install::install(&output, &path));
             if let Err(err) = installed {
+                let root = roots::installation_root(&output, true)
+                    .unwrap_or_else(|_| crate::dirs::DATA.to_path_buf());
+                let err = nixpkgs::explain_full_disk(err, &root);
                 return Err(catalog::explain_not_built(&output, err).await);
             }
             tv.lock_platforms.insert(platform, lock);
@@ -448,7 +451,16 @@ mod tests {
         env.set("MISE_NIXPKGS_NAR", &file);
         env.set("MISE_NIXPKGS_NAR_HASH", jdix_store::source::nar_hash(&nar));
         let backend = || NixBackend::from_arg("nix:listed-once".into());
-        assert_eq!(backend().versions(false).await?.versions, ["2.3"]);
+        let report = mise_util::testing::RecordingReport::default();
+        let first = backend();
+        let versions = crate::ui::resolve_progress::scope(
+            Some(Box::new(report.clone())),
+            first.versions(false),
+        );
+        assert_eq!(versions.await?.versions, ["2.3"]);
+        let steps = ["loading nixpkgs", "evaluating nixpkgs"];
+        let steps = steps.map(|step| format!("resolving · {step}"));
+        assert_eq!(*report.0.lock().unwrap(), steps);
         // Any further lookup would fail.
         std::fs::write(&file, b"bad")?;
         assert_eq!(backend().versions(false).await?.versions, ["2.3"]);

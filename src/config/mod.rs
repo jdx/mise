@@ -92,7 +92,7 @@ use global_config::{
 };
 pub(crate) use global_config::{
     config_files_with_incoming, discovered_global_config, discovered_global_spelling,
-    global_config_files, override_config_files, system_config_files,
+    global_config_files, global_config_files_for_task, override_config_files, system_config_files,
 };
 pub use global_config::{
     is_global_config, is_global_config_by_name, is_global_config_for_any_env,
@@ -528,6 +528,42 @@ impl Config {
             .await?;
         let _ = config.tool_request_set.set(requests);
         Ok(config)
+    }
+
+    /// This config with its `[env]` resolved again, for a task that starts after something
+    /// that may have changed what the values read.
+    pub(crate) async fn with_env_resolved_again(&self) -> Result<Arc<Self>> {
+        let config = self.without_env();
+        let env = config.load_env(false).await?;
+        Ok(config.set_uncached_env(env))
+    }
+
+    /// This config with the `[env]` it has, for a caller that must not read the env cache.
+    pub(crate) fn with_env_uncached(&self, env: &EnvResults) -> Arc<Self> {
+        self.without_env().set_uncached_env(env.clone())
+    }
+
+    fn without_env(&self) -> Arc<Self> {
+        let config = self.with_config_files(self.config_files.clone());
+        // Only the env is new: the daemons keep the ports they have, and the tools are the ones
+        // this run already resolved.
+        if let Some(daemons) = self.daemons.get() {
+            let _ = config.daemons.set(daemons.clone());
+        }
+        if let Some(vars) = self.vars_results.get() {
+            let _ = config.vars_results.set(vars.clone());
+        }
+        if let Some(requests) = self.tool_request_set.get() {
+            let _ = config.tool_request_set.set(requests.clone());
+        }
+        config
+    }
+
+    /// Neither from the env cache nor into it: its key does not say what a command reads.
+    fn set_uncached_env(self: Arc<Self>, mut env: EnvResults) -> Arc<Self> {
+        env.has_uncacheable = true;
+        let _ = self.env.set(env);
+        self
     }
 
     #[async_backtrace::framed]

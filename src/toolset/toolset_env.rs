@@ -22,6 +22,7 @@ use crate::toolset::env_cache::{CachedEnv, caller_values, compute_settings_hash,
 use crate::toolset::tool_request::ToolRequest;
 use crate::toolset::{Toolset, certificates};
 use crate::{dirs, env, file, github, parallel, uv};
+use mise_util::env::env_key_eq;
 
 /// Whether a tool could not say what it adds to the environment. The command goes on without it,
 /// but the next one has to ask that tool again, so nothing is kept of this process's result.
@@ -100,9 +101,14 @@ impl Toolset {
         CachedEnv::is_enabled() && self.flake.is_none()
     }
 
-    /// The cache key does not tell directories apart, so a view's env is never cached.
+    /// The cache key does not tell directories apart, so a view's env is never cached. Nor is
+    /// one on top of an `[env]` that must not be, which no entry in the cache can be for.
     fn env_cache_enabled_for(&self, config: &Config) -> bool {
-        self.env_cache_enabled() && !config.is_dir_view()
+        self.env_cache_enabled()
+            && !config.is_dir_view()
+            && !config
+                .env_results_cached()
+                .is_some_and(|env| env.has_uncacheable)
     }
 
     /// PATH for an environment mise hands to a child process or prints (`mise x`,
@@ -218,40 +224,46 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>)> {
-        let (mut env, mut env_remove, _) = self.full_env_with_removals_and_keys(config).await?;
+        let FullEnv {
+            mut env,
+            mut env_remove,
+            ..
+        } = self.full_env_for_task(config).await?;
         self.certificates(config).decide(&mut env, &mut env_remove);
         Ok((env, env_remove))
     }
 
-    /// Like `full_env_with_removals`, also returning every key mise itself sets, whatever
-    /// its value (the keys of the mise-only env, before it is merged over the process env).
-    /// It is for a task, whose own env goes on top, so it is without `Self::certificates`.
-    pub(crate) async fn full_env_with_removals_and_keys(
-        &self,
-        config: &Arc<Config>,
-    ) -> Result<(EnvMap, BTreeSet<String>, BTreeSet<String>)> {
+    /// Like `full_env_with_removals`, for a task, whose own env goes on top. So it is without
+    /// `Self::certificates`, and says which keys mise set and which it must not redact.
+    pub(crate) async fn full_env_for_task(&self, config: &Arc<Config>) -> Result<FullEnv> {
         let SplitEnv {
             env: mise_env,
             env_remove,
-            caller_env_keys: caller_keys,
+            redaction_exclusions,
+            caller_env_keys,
             ..
         } = self.child_split_before_certificates(config).await?;
-        let mise_keys = mise_env.keys().cloned().collect();
+        let keys = mise_env.keys().cloned().collect();
         let mut env = config.base_env();
         remove_unset(&mut env, &env_remove);
         extend_env(&mut env, mise_env);
         let config_env = config.env_results().await?;
         add_caller_spellings(
             &mut env,
-            config_env.caller_env_keys.iter().chain(&caller_keys),
+            config_env.caller_env_keys.iter().chain(&caller_env_keys),
         );
-        Ok((env, env_remove, mise_keys))
+        Ok(FullEnv {
+            env,
+            env_remove,
+            keys,
+            redaction_exclusions,
+        })
     }
 
     /// The environment a task of another monorepo project starts from: the process env with
     /// this toolset's tool env and bin directories, the command wrappers `files` declare, and
     /// the uv venv of the current directory when `task_dir` is inside that uv project.
-    /// Unlike `full_env_with_removals_and_keys`, nothing of the current project's config
+    /// Unlike `full_env_for_task`, nothing of the current project's config
     /// (`[env]`, `_.path`, unsets) is in it: the task's own config hierarchy is resolved over
     /// it, and `TaskBaseEnv::path` then puts that hierarchy's `_.path` entries around the
     /// tool paths.
@@ -393,6 +405,18 @@ fn restore_undone<'a>(
     }
 }
 
+/// What `Toolset::full_env_for_task` builds
+pub(crate) struct FullEnv {
+    /// the process env with the mise env over it
+    pub(crate) env: EnvMap,
+    /// the keys env directives unset
+    pub(crate) env_remove: BTreeSet<String>,
+    /// every key mise itself sets, whatever its value
+    pub(crate) keys: BTreeSet<String>,
+    /// the keys the config says not to redact
+    pub(crate) redaction_exclusions: BTreeSet<String>,
+}
+
 /// What `Toolset::env_with_path_and_split` builds
 pub struct SplitEnv {
     /// the mise env, with PATH
@@ -401,6 +425,8 @@ pub struct SplitEnv {
     pub env_remove: BTreeSet<String>,
     /// keys a `tools = true` directive leaves to the caller's value
     pub caller_env_keys: BTreeSet<String>,
+    /// the keys the config says not to redact
+    pub redaction_exclusions: BTreeSet<String>,
     /// `_.path` and other config-provided directories
     pub user_paths: Vec<PathBuf>,
     /// tool bin directories
@@ -592,6 +618,7 @@ impl Toolset {
                 env,
                 env_remove: cached.env_remove,
                 caller_env_keys: cached.caller_env_keys,
+                redaction_exclusions: cached.redaction_exclusions,
                 user_paths: cached.user_paths,
                 tool_paths: cached.tool_paths,
                 watch_files: cached.watch_files,
@@ -649,6 +676,7 @@ impl Toolset {
             env,
             env_remove: env_results.env_remove,
             caller_env_keys: env_results.caller_env_keys,
+            redaction_exclusions: env_results.redaction_exclusions,
             user_paths,
             tool_paths,
             // The files a `tools = true` directive loaded are listed nowhere else.
@@ -669,10 +697,26 @@ impl Toolset {
         let cache_key = self.compute_env_cache_key(config)?;
         let cached = CachedEnv::load(&cache_key)?;
         if let Some(cached) = &cached {
-            // A hit skips the directives that registered these, so mask them again.
+            // A hit skips the directives that registered these, so mask them again. The values
+            // left to the caller are not in the cached env.
+            let mut values = cached.env.clone();
+            for (name, value) in config.base_env() {
+                // An assignment, in any spelling, replaces the caller's value.
+                if cached
+                    .caller_env_keys
+                    .iter()
+                    .any(|key| env_key_eq(key, &name))
+                    && !cached.env.keys().any(|key| env_key_eq(key, &name))
+                {
+                    values.insert(name, value);
+                }
+            }
             config.add_redactions_excluding(
-                cached.redactions.iter().cloned(),
-                &cached.env,
+                config
+                    .redaction_keys()
+                    .into_iter()
+                    .chain(cached.redactions.iter().cloned()),
+                &values,
                 &cached.redaction_exclusions,
             );
         }
@@ -1129,14 +1173,32 @@ impl Toolset {
             layer.apply_variables(&mut env, &mut env_results.env_remove)?;
         }
 
-        // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)
-        if !env_results.redactions.is_empty() {
+        // Like the removals above: a tools-aware directive for a key replaces what the
+        // earlier pass said about not redacting it.
+        let mut exclusions = non_tool_env.redaction_exclusions.clone();
+        for key in env_results.env.keys().chain(&env_results.redactions) {
+            remove_name(&mut exclusions, key);
+        }
+        env_results.redaction_exclusions.extend(exclusions);
+
+        // Apply redactions from tools-only env vars (e.g. redact=true + tools=true). The
+        // earlier pass registered the value it had for each of its own names, which a
+        // tools-aware directive may have replaced with another secret.
+        env_results
+            .redactions
+            .extend(non_tool_env.redactions.iter().cloned());
+        let redact_keys: Vec<String> = config
+            .redaction_keys()
+            .into_iter()
+            .chain(env_results.redactions.iter().cloned())
+            .collect();
+        if !redact_keys.is_empty() {
             // `env` has only what mise sets, and a `default` or `required` may have left the
             // value to the caller.
             let mut values = env_results.redactable_env(&tera_env);
             values.extend(env.clone());
             config.add_redactions_excluding(
-                env_results.redactions.iter().cloned(),
+                redact_keys,
                 &values,
                 &env_results.redaction_exclusions,
             );

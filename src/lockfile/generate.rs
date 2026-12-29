@@ -131,12 +131,25 @@ pub(crate) fn record_install_failure() {
     INSTALL_FAILED.store(true, Ordering::Relaxed);
 }
 
+/// Lets later installs update lockfiles again, once the files that a failed one
+/// left behind are back as they were.
+pub(super) fn forget_install_failure() {
+    INSTALL_FAILED.store(false, Ordering::Relaxed);
+    *INSTALL_FAILURE_DETAIL.lock().unwrap() = None;
+}
+
+/// No lockfile is written because an install failed earlier in the run.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}previous lockfiles were preserved")]
+pub struct LockfilesPreserved(String);
+
 pub(crate) fn ensure_install_succeeded() -> Result<()> {
     if INSTALL_FAILED.load(Ordering::Relaxed) {
-        if let Some(detail) = INSTALL_FAILURE_DETAIL.lock().unwrap().as_ref() {
-            bail!("{detail}\nprevious lockfiles were preserved");
-        }
-        bail!("installation failed; previous lockfiles were preserved");
+        let why = match INSTALL_FAILURE_DETAIL.lock().unwrap().as_ref() {
+            Some(detail) => format!("{detail}\n"),
+            None => "installation failed; ".to_string(),
+        };
+        return Err(LockfilesPreserved(why).into());
     }
     Ok(())
 }
@@ -1749,6 +1762,8 @@ pub async fn generate(
     let mut unsupported = crate::lockfile::UnsupportedPlatforms::new(platform_selection.named());
     let mut unchecked = Unchecked::default();
     let mut update = super::write::LockfileUpdate::generating(previous);
+    // The targets looked up without finding that they have no build.
+    let mut not_unsupported = vec![];
     for (_, request, resolution) in resolved {
         let specifier = request.version();
         let (short, version, backend, platform, info, options, conda, status) = resolution;
@@ -1800,6 +1815,12 @@ pub async fn generate(
                 }
             }
         }
+        not_unsupported.push((
+            short.clone(),
+            version.clone(),
+            options.clone(),
+            platform.to_key(),
+        ));
         if info.as_ref().is_ok_and(|info| {
             info.url.is_some() || info.install.is_some() || info.conda_deps.is_some()
         }) {
@@ -1902,6 +1923,15 @@ pub async fn generate(
     for short in unlocked_or_skipped(previous, &retained) {
         candidate.restore_missing_versions(previous, &short, &excluded);
         candidate.follow_entry_order(previous, &short);
+    }
+    // A marker brought back from an earlier run does not answer for a lookup of
+    // this run that found nothing.
+    for (short, version, options, platform) in not_unsupported {
+        for entry in candidate.tools.get_mut(&short).into_iter().flatten() {
+            if entry.version == version && entry.options == options {
+                entry.unsupported_platforms.remove(&platform);
+            }
+        }
     }
     if let Err(error) = update.finish(&candidate) {
         report.abandon();
@@ -4193,6 +4223,48 @@ mod tests {
             entry.unsupported_platforms,
             BTreeSet::from(["windows-arm64".to_string()])
         );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_finds_nothing_drops_an_earlier_no_build_marker() {
+        crate::backend::load_tools().await.unwrap();
+        // Its lookup has nothing to say about a platform.
+        let ba = BackendArg::new("fixture".into(), Some("gem:fixture".into()));
+        let request = ToolRequest::new(Arc::new(ba.clone()), "1.0", ToolSource::Argument).unwrap();
+        let mut old = Lockfile::default();
+        for platform in ["linux-x64", "windows-arm64"] {
+            old.set_unsupported_platform(
+                "fixture",
+                "1.0",
+                Some("gem:fixture"),
+                &BTreeMap::new(),
+                platform,
+            );
+        }
+        // Entries of an earlier run come back while a task file is skipped.
+        let retained = Retained {
+            task_file_skipped: true,
+            ..Retained::none()
+        };
+        let generated = generate(
+            &old,
+            &[(ba, ToolVersion::new(request, "1.0".into()))],
+            &[Platform::parse("linux-x64").unwrap()],
+            retained,
+            PlatformSelection::Default,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
+        let entries = &generated.tools["fixture"];
+        let marked = |platform: &str| {
+            entries
+                .iter()
+                .any(|entry| entry.unsupported_platforms.contains(platform))
+        };
+        assert!(!marked("linux-x64"), "{entries:?}");
+        assert!(marked("windows-arm64"), "{entries:?}");
     }
 
     #[tokio::test]

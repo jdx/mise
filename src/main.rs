@@ -320,8 +320,8 @@ fn show_github_rate_limit_err(err: &Report) {
 }
 
 fn display_friendly_err(err: &Report) {
-    for err in err.chain() {
-        error!("{err}");
+    for message in errors::cause_messages(err) {
+        error!("{message}");
     }
     error!("Version: {}", *VERSION);
     let msg = ui::style::edim("Run with --verbose or MISE_VERBOSE=1 for more information");

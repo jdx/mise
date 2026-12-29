@@ -33,6 +33,7 @@ mod api;
 mod closed;
 pub(super) mod dashboard;
 mod forge;
+mod forgejo;
 mod github;
 mod gitlab;
 pub(super) mod links;
@@ -492,7 +493,7 @@ pub(super) enum Outcome {
     LeftAlone,
 }
 
-pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<Outcome>
+pub(super) async fn run<F>(opts: &PrOptions, run: F) -> Result<Outcome>
 where
     F: std::future::Future<Output = Result<()>>,
 {
@@ -547,7 +548,7 @@ where
     git.check_unflagged(command)?;
 
     let config = Config::get().await?;
-    let before = Snapshot::take(&config, &opts, &git.root).await?;
+    let before = Snapshot::take(&config, opts, &git.root).await?;
     let mut known = before.source_paths(&config);
     known.extend(config_paths(&config, &git.root));
     let project = opts.project_files(&git)?;
@@ -649,7 +650,7 @@ where
     let named = std::cell::RefCell::new(vec![]);
     let notes = std::cell::RefCell::new(None);
     let result = publish(
-        &opts,
+        opts,
         &git,
         repo,
         &target,
@@ -1146,9 +1147,20 @@ where
             "{} has commits mise did not make, so it was left alone; keep what you need from it, then {undo} to let mise update it again",
             target.branch
         );
-        if opts.rebasable() {
+        if opts.rebasable() || repo.keeps_auto_merge() {
             match repo.open_target_pull(target, opts.only).await {
-                Ok(Some(pull)) => repo.offer_rebase(&pull, &target.base, &[]).await,
+                Ok(Some(pull)) => {
+                    // It was turned on for mise's commit alone.
+                    if repo.keeps_auto_merge()
+                        && pull.is_mise()
+                        && let Err(err) = repo.disable_auto_merge(&pull).await
+                    {
+                        warn!("{err:#}");
+                    }
+                    if opts.rebasable() {
+                        repo.offer_rebase(&pull, &target.base, &[]).await;
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => warn!(
                     "could not look for the pull request of {}: {err:#}",
@@ -1562,6 +1574,19 @@ where
         turned_down.set(Some(pull.number));
         return Ok(None);
     }
+    // An open pull request still gets the update: it may have replaced one that
+    // moved versions, and would be left with that.
+    if opts.rebase.is_none()
+        && open.is_none()
+        && tools.is_empty()
+        && only_relists_dependencies(git, &start.head.commit, &files, &start.project.locks)
+    {
+        info!(
+            "the update moved no versions in {}, only how it lists them, so there is no pull request to open",
+            files.iter().map(display_path).join(", ")
+        );
+        return Ok(None);
+    }
     let body = pr_body(
         &tools,
         &located,
@@ -1834,20 +1859,17 @@ where
         // One request is good for one push. A box that stayed ticked after it
         // would let a later run replace commits made since. Only the boxes the
         // check found are unticked: one ticked since is another request.
-        if repo.github().is_none() {
-            let label = repo.label(number);
-            for comment in &asked.boxes {
-                let unticked = repo.untick_comment(number, comment).await;
-                if !unticked.wrap_err_with(|| {
-                    format!("could not untick the rebase box of {label}, so it was not rebased")
-                })? {
-                    bail!(
-                        "the rebase box of {label} changed during the run, so it was not rebased"
-                    );
-                }
+        let label = repo.label(number);
+        for comment in &asked.boxes {
+            let unticked = repo.untick_comment(number, comment).await;
+            if !unticked.wrap_err_with(|| {
+                format!("could not untick the rebase box of {label}, so it was not rebased")
+            })? {
+                bail!("the rebase box of {label} changed during the run, so it was not rebased");
             }
-            boxes.clear();
         }
+        let ticked = |comment: &Comment| comment.body.as_deref().is_some_and(rebase_ticked);
+        boxes.retain(|comment| !ticked(comment));
     }
     // Auto-merge turned on earlier merges whatever is pushed. Unless the
     // checkout is the base's tip or behind it, the push carries its other
@@ -1975,18 +1997,25 @@ fn shown(cmd: &Command) -> String {
     words.map(|word| format!("{word:?}")).join(" ")
 }
 
+/// Checks, before anything else of a run that publishes is read or planned, that
+/// it would not send GitHub a token of another service.
+pub(super) fn check_job_token() -> Result<()> {
+    forgejo::check_job_token()
+}
+
 /// The environment variables that can hold the token pull requests are
 /// published with, besides the ones for GitHub: those of the service that
 /// hosts this checkout's repository.
 pub(super) fn token_vars() -> &'static [&'static str] {
-    static VARS: std::sync::OnceLock<&[&str]> = std::sync::OnceLock::new();
+    static VARS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
     VARS.get_or_init(|| {
         let find = || -> Result<_> {
             let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
-            Ok(forge::from_remote_url(&git.remote_url(REMOTE)?)?.token_vars())
+            let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
+            Ok(repo.token_vars().to_vec())
         };
         // Without a repository to publish to, any of them may be the one.
-        find().unwrap_or(gitlab::TOKEN_VARS)
+        find().unwrap_or_else(|_| [gitlab::TOKEN_VARS, forgejo::TOKEN_VARS].concat())
     })
 }
 
@@ -2675,6 +2704,21 @@ fn lockfile_changes(
             })
         })
         .collect()
+}
+
+/// Whether all that changed since `base` is the dependencies that packages list
+/// in a Cargo.lock, as when Cargo adds or drops an optional one's name.
+fn only_relists_dependencies(
+    git: &GitRepo,
+    base: &str,
+    files: &[PathBuf],
+    locks: &BTreeSet<PathBuf>,
+) -> bool {
+    let changed = changed_lockfiles(git, base, files, locks);
+    changed.len() == files.len()
+        && changed.iter().all(|(file, before, after)| {
+            lock_changes::only_relists_dependencies(file, before, after)
+        })
 }
 
 /// Each lockfile mise can read that changed since `base`, as it was and as it

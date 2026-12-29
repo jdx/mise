@@ -274,10 +274,26 @@ pub struct TaskEnvironments {
 
 impl TaskEnvironments {
     pub(crate) fn new(mise_env: &str) -> Self {
-        let selected = split_env_names(mise_env);
+        Self::select(split_env_names(mise_env), auto_env_setting())
+    }
+
+    /// Those of a command that selects none itself, by a flag or a variable, and runs outside any
+    /// project: what the system and global miserc files say.
+    pub(crate) fn unselected() -> Self {
+        Self::select(
+            miserc::get_global_env().cloned().unwrap_or_default(),
+            miserc::get_global_auto_env(),
+        )
+    }
+
+    /// Whether these are the ones this process runs with.
+    pub(crate) fn are_current(&self) -> bool {
+        self.with_auto == *MISE_ENV_WITH_AUTO
+    }
+
+    fn select(selected: Vec<String>, auto_env: Option<bool>) -> Self {
         let names = miserc::expand_env_sets(selected.clone());
-        let auto_env =
-            auto_env_setting().unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
+        let auto_env = auto_env.unwrap_or_else(|| auto_env_default_for_version(&crate::version::V));
         let auto = if auto_env {
             platform_env_names()
         } else {

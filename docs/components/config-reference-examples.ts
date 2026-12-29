@@ -1233,11 +1233,23 @@ run = "helm dependency build chart"
 sources = ["chart/Chart.lock"]
 outputs = ["chart/charts/*.tgz"]
 `,
+  "deps.maven": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.maven]
+run = "mvn --batch-mode dependency:go-offline"
+sources = ["**/pom.xml"]
+`,
   "deps.nix": toml`
 # Optional installation hook, independent of the built-in upgrade command
 [deps.nix]
 run = "nix develop --command true"
 sources = ["flake.nix", "flake.lock"]
+`,
+  "deps.nuget": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.nuget]
+run = "dotnet restore"
+sources = ["**/*.csproj", "Directory.Packages.props", "nuget.config"]
 `,
   "deps.terraform": toml`
 # Optional installation hook, independent of the built-in upgrade command
@@ -1916,6 +1928,21 @@ key_files = ["keys/jdx-secretive.pub"]
 os = ["macos"]
 key_files = ["keys/bamboo-tpm.pub"]
 `,
+  "bootstrap.ssh.hardware_keys": toml`
+[bootstrap.ssh.hardware_keys.deploy] # ~deploy/.ssh/id_hardware.pub
+`,
+  "bootstrap.ssh.hardware_keys.<key>": toml`
+[bootstrap.ssh.hardware_keys.deploy]
+name = "id_ecdsa_tpm" # ~deploy/.ssh/id_ecdsa_tpm.pub
+`,
+  "bootstrap.ssh.hardware_keys.<key>.name": toml`
+[bootstrap.ssh.hardware_keys.deploy]
+name = "id_ecdsa_tpm"
+`,
+  "bootstrap.ssh.hardware_keys.<key>.os": toml`
+[bootstrap.ssh.hardware_keys.deploy]
+os = ["linux"]
+`,
   "bootstrap.ssh.config": toml`
 [bootstrap.ssh.config."mac-ci-*"]
 user = "jdx"
@@ -1946,6 +1973,12 @@ identity_agent = "secretive" # or "1password", "none", or a socket path
 [bootstrap.ssh.config."mac-ci-*"]
 identity_agent = "~/.ssh/tpm-agent.sock"
 identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+`,
+  "bootstrap.ssh.config.<key>.security_key_provider": toml`
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_file = "~/.ssh/id_hardware"
+security_key_provider = "/usr/lib/ssh-keychain.dylib"
 `,
   "bootstrap.ssh.config.<key>.os": toml`
 [bootstrap.ssh.config."*"]

@@ -49,11 +49,13 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.poetry` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.uv` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.bundler` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
-- `deps.composer` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
+- `deps.composer` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.dart` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.flutter` (`table`): Prepare provider configuration. Same keys as `deps.yarn`.
 - `deps.git-submodule` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.cargo` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.nuget` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.maven` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.github-actions` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.docker` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.kubernetes` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
@@ -220,6 +222,24 @@ auto = true
 [deps.cargo]
 run = "cargo fetch --locked"
 sources = ["Cargo.toml", "Cargo.lock"]
+```
+
+### `deps.nuget`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.nuget]
+run = "dotnet restore"
+sources = ["**/*.csproj", "Directory.Packages.props", "nuget.config"]
+```
+
+### `deps.maven`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.maven]
+run = "mvn --batch-mode dependency:go-offline"
+sources = ["**/pom.xml"]
 ```
 
 ### `deps.github-actions`

@@ -117,6 +117,7 @@ impl Env {
         // declarations, so evaluating it must leave working bootstrap shims
         // behind: an eval'd shell has no command-not-found handler to fall
         // back on (discussion #12678).
+        crate::shims::ensure_static_shims(&config).await;
         if ts.has_lazy_declarations()
             && let Err(err) = crate::shims::ensure_lazy_shims(&missing).await
         {

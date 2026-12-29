@@ -1809,6 +1809,9 @@ fn usage_error(argv: &[&std::ffi::OsStr], err: usage_rs::Error<'_, '_>) -> Repor
         }
         err => {
             let _ = calm_io::stderr!("{}", usage_rs::render_failure(spec, argv, &err));
+            if let Some(hint) = nix::usage_hint(argv, &err) {
+                let _ = calm_io::stderrln!("\n{hint}");
+            }
             request_exit(2)
         }
     }

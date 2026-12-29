@@ -91,6 +91,7 @@ impl HookEnv {
             .await?;
         time!("hook-env");
         super::tool_update::update_in_background(&config, &ts);
+        crate::shims::ensure_static_shims(&config).await;
 
         // Try to use cached watch_files for early exit check if env_cache is enabled
         // This avoids executing plugins just to get watch_files
@@ -157,6 +158,7 @@ impl HookEnv {
             env: mut mise_env,
             env_remove,
             mut caller_env_keys,
+            redaction_exclusions: _,
             user_paths,
             tool_paths,
             watch_files: env_watch_files,

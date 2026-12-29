@@ -68,6 +68,8 @@ pub struct EnvResults {
     /// decrypted (age, sops) value, or a redacted one unless `env_cache_redacted` is on,
     /// none of which may be written to the env cache
     pub has_uncacheable: bool,
+    /// Read from the env cache, so an earlier run may have resolved it
+    pub from_cache: bool,
 }
 
 pub(super) struct EnvDirectiveContext<'a> {
