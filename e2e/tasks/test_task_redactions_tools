@@ -15,6 +15,7 @@ REPLACED = { value = "second_secret", tools = true }
 PUBLIC = { value = "second_public", tools = true, redact = false }
 PATTERN = { value = "pattern_secret", tools = true }
 CALLER = { default = "x", tools = true }
+EVALUATED = { value = "{{ exec(command='touch evaluated') }}", tools = true }
 
 [tasks.a]
 run = 'echo $REPLACED $PUBLIC $PATTERN $CALLER'
@@ -46,5 +47,8 @@ assert "mise run requires" "second_public"
 assert "mise run file" "[redacted] second_public [redacted] [redacted]"
 export MISE_ENV_CACHE=1 MISE_ENV_CACHE_REDACTED=1
 export __MISE_ENV_CACHE_KEY="dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="
-mise env >/dev/null
 assert "mise run file" "[redacted] second_public [redacted] [redacted]"
+assert_succeed "test -e evaluated"
+rm evaluated
+assert "mise run file" "[redacted] second_public [redacted] [redacted]"
+assert_fail "test -e evaluated" # so the env came from the cache
