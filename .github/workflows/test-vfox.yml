@@ -25,8 +25,9 @@ jobs:
     uses: $/.github/workflows/test-vfox-impl.yml
     with:
       trusted: true
+    # Ordinary pull requests use the read-only job token.
     secrets:
-      MISE_GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
+      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || github.head_ref == 'release') && secrets.MISE_GH_TOKEN || '' }}
 
   untrusted:
     if: ${{ (github.actor != 'jdx' && github.actor != 'mise-en-dev') || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || (github.event.pull_request.user.login != 'jdx' && github.event.pull_request.user.login != 'mise-en-dev'))) }}

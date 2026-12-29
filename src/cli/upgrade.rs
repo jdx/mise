@@ -288,11 +288,12 @@ pub(crate) struct Upgrade {
     /// force-pushes the same branch and rewrites the open pull request instead
     /// of opening another.
     /// A run that changes nothing closes the pull request mise opened once
-    /// every file its commit changed is the same on the base branch, unless
-    /// the pull request also carries commits the base lacks. A branch
-    /// whose tip is not mise's own commit, such as a fix someone pushed or an
-    /// amended commit with changed files, is left alone until it is deleted.
-    /// An amend that changes only the message is replaced.
+    /// merging it would change nothing on the base branch, unless the pull
+    /// request also carries commits the base lacks. A branch with commits mise
+    /// did not make, such as a fix someone pushed or an amended commit with
+    /// changed files, is left alone until it is deleted. An amend that changes
+    /// only the message is replaced, and so is a clean merge of the base
+    /// branch, as GitHub's "Update branch" button makes.
     /// Only project config is upgraded, as with `--no-global`, and the
     /// versions upgraded from stay installed: the checkout is left as it was,
     /// and the upgrade lives on the branch.
@@ -395,8 +396,8 @@ pub(crate) struct Upgrade {
     /// update that the group separates. The group's regular pull requests stay as they are, and an
     /// update one of them has already is left out. The group's settings apply,
     /// and a fix that one of them holds back is reported. Only cargo, npm, uv,
-    /// bundler, go and github-actions packages are looked up; for tools, see
-    /// `--vulnerable`. The workflow `mise generate github-action --upgrade-pr
+    /// bundler, go, composer, nuget and github-actions packages are looked up; for
+    /// tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr
     /// --daily-security` writes runs this every day.
     #[usage(long, requires = "pr", conflicts = ["pr_rebase", "pr_conflicts"])]
     pr_security: bool,
@@ -2723,7 +2724,12 @@ impl Upgrade {
                 );
                 continue;
             }
-            if opts_with_effective_before_date.before_date.is_none() {
+            // A cutoff that is not in the past hides no release. That is what
+            // `--minimum-release-age 0s` resolves to; the setting gives none.
+            if opts_with_effective_before_date
+                .before_date
+                .is_none_or(|before| before >= crate::duration::process_now())
+            {
                 continue;
             }
             // The raw age value for display: a cutoff already present in

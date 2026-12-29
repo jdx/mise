@@ -645,6 +645,11 @@ impl Git {
         Ok((!id.is_empty()).then_some(id))
     }
 
+    /// Whether files that the index lists are missing from the working tree.
+    pub fn has_deleted_files(&self) -> Result<bool> {
+        Ok(!git_cmd_read!(&self.dir, "ls-files", "--deleted")?.is_empty())
+    }
+
     /// Returns the working tree of the repository that has `self.dir` as a submodule, or
     /// `None` when it is not one.
     pub fn superproject(&self) -> Result<Option<PathBuf>> {

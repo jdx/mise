@@ -23,8 +23,6 @@ on:
         required: false
         default: ""
     secrets:
-      MISE_GH_TOKEN:
-        required: false
       SIGNPATH_API_TOKEN:
         required: false
 
@@ -39,9 +37,6 @@ env:
   CARGO_TERM_COLOR: always
   DRY_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && '0' || '1' }}
   RUST_BACKTRACE: 1
-  GITHUB_API_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-  GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-  GH_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
 
 jobs:
   build-tarball-windows:
@@ -119,7 +114,7 @@ jobs:
           if-no-files-found: error
       - name: Sign with SignPath
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}

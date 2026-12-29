@@ -238,19 +238,27 @@ fn combine(found: &mut Vec<Release>, more: Vec<Release>) {
     }
 }
 
-/// The versions of `package`, or None to leave it as it is. A public source is
-/// asked only about a package that no other source has, and only when all of
-/// them said so: a private name is not for the public one, and neither is what
-/// someone else published under it.
-async fn find(settings: &Settings, package: &str, from: &Version) -> Result<Option<Vec<Release>>> {
+/// What the sources say about a package.
+#[derive(Clone, Default)]
+pub(super) struct Listing {
+    /// Its versions, or None to leave it as it is.
+    pub releases: Option<Vec<Release>>,
+    /// Whether it is from nuget.org, or None when that is not known.
+    pub is_public: Option<bool>,
+}
+
+/// The versions of `package`. A public source is asked only about a package that
+/// no other source has, and only when all of them said so: a private name is not
+/// for the public one, and neither is what someone else published under it.
+async fn find(settings: &Settings, package: &str, from: &Version) -> Result<Listing> {
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
     if package.contains("..") || !package.bytes().all(plain) {
-        return Ok(None);
+        return Ok(Listing::default());
     }
     let sources = settings.sources_for(package);
     let (public, private): (Vec<_>, Vec<_>) =
         sources.into_iter().partition(|source| source.is_public());
-    for sources in [private, public] {
+    for (sources, is_public) in [(private, false), (public, true)] {
         let mut found: Option<Vec<Release>> = None;
         for source in sources {
             let feed = match &source.place {
@@ -259,21 +267,27 @@ async fn find(settings: &Settings, package: &str, from: &Version) -> Result<Opti
                     let path = folder.display();
                     match has(folder, package) {
                         Ok(false) => continue,
-                        Ok(true) => warn_once!(
-                            "keeping {package}: it comes from the folder {path}, which mise does not update from"
-                        ),
+                        Ok(true) => {
+                            warn_once!(
+                                "keeping {package}: it comes from the folder {path}, which mise does not update from"
+                            );
+                            return Ok(Listing {
+                                releases: None,
+                                is_public: Some(false),
+                            });
+                        }
                         Err(err) => warn_once!(
                             "keeping {package}: cannot read the NuGet source {path}: {err}"
                         ),
                     }
-                    return Ok(None);
+                    return Ok(Listing::default());
                 }
                 Place::Unknown => {
                     warn_once!(
                         "keeping {package}: the address of the NuGet source {} has a variable that is not set",
                         source.name
                     );
-                    return Ok(None);
+                    return Ok(Listing::default());
                 }
             };
             match ask(source, feed, package, from).await {
@@ -284,33 +298,36 @@ async fn find(settings: &Settings, package: &str, from: &Version) -> Result<Opti
                         "keeping {package}: cannot ask the NuGet source {}: {err:#}",
                         source.name
                     );
-                    return Ok(None);
+                    return Ok(Listing::default());
                 }
                 Err(err) => {
                     return Err(err.wrap_err(format!("asking {} about {package}", source.name)));
                 }
             }
         }
-        if found.is_some() {
-            return Ok(found);
+        if let Some(releases) = found {
+            // With a version that nuget.org does not have, it can be a private
+            // package whose name someone else has there.
+            let mut versions = releases.iter().map(|r| Version::parse(&r.version));
+            let has_version = versions.any(|version| version.as_ref() == Some(from));
+            return Ok(Listing {
+                releases: Some(releases),
+                is_public: (!is_public || has_version).then_some(is_public),
+            });
         }
     }
     warn_once!("keeping {package}: none of its NuGet sources has it");
-    Ok(None)
+    Ok(Listing::default())
 }
 
-type Answer = Arc<OnceCell<Option<Vec<Release>>>>;
+type Answer = Arc<OnceCell<Listing>>;
 
 /// [`find`], once in a run: a group is planned several times.
-pub(super) async fn releases(
-    settings: &Settings,
-    package: &str,
-    from: &str,
-) -> Result<Option<Vec<Release>>> {
+pub(super) async fn listing(settings: &Settings, package: &str, from: &str) -> Result<Listing> {
     type Key = (Vec<Source>, String, String);
     static KNOWN: LazyLock<Mutex<HashMap<Key, Answer>>> = LazyLock::new(Default::default);
     let Some(version) = Version::parse(from) else {
-        return Ok(None);
+        return Ok(Listing::default());
     };
     // With their logins, which can show different packages.
     let sources = settings.sources_for(package).into_iter().cloned();
