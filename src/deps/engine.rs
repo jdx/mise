@@ -470,7 +470,7 @@ impl DepsEngine {
         }
 
         // Filter disabled providers
-        providers.retain(|p| !disabled.contains(&p.id().to_string()));
+        providers.retain(|p| !disabled.iter().any(|i| i == p.id()));
 
         Ok(providers)
     }
