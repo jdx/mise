@@ -33,6 +33,9 @@ pub(super) struct BootstrapInspectSystemFiles {}
 #[derive(Debug, usage_rs::Args)]
 pub(super) struct BootstrapReadAuthorizedKeys {}
 
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct BootstrapSshHardwareKey {}
+
 /// Run a user service that carries an environment (Windows, internal)
 ///
 /// Task Scheduler's task XML has no environment block, so a service that
@@ -105,6 +108,12 @@ impl BootstrapInspectSystemFiles {
 impl BootstrapReadAuthorizedKeys {
     pub(super) fn run(self) -> Result<()> {
         system::ssh::read_privileged_authorized_keys_from_stdin()
+    }
+}
+
+impl BootstrapSshHardwareKey {
+    pub(super) fn run(self) -> Result<()> {
+        system::ssh::hardware_keys::run_privileged_plan_from_stdin()
     }
 }
 

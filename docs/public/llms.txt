@@ -191,7 +191,7 @@ pages for the version that is installed, as a skill for coding agents:
 - [Linux users and groups](https://mise.jdx.dev/bootstrap/accounts.md): Create, update, and remove local Linux and macOS users and groups with mise bootstrap.
 - [Tools for other accounts](https://mise.jdx.dev/bootstrap/account-tools.md): Install tools as another account, such as a CI runner's service account, with mise bootstrap.
 - [System files and directories](https://mise.jdx.dev/bootstrap/files.md): Write system files and directories with exact content, owner, group, and mode, using sudo only where a change needs it.
-- [SSH keys and agents](https://mise.jdx.dev/bootstrap/ssh.md): Declare which public keys may log in as each user, and keep SSH client Host entries in ~/.ssh/config, with mise bootstrap.
+- [SSH keys and agents](https://mise.jdx.dev/bootstrap/ssh.md): Declare which public keys may log in as each user, create SSH keys held by the Secure Enclave or TPM, and keep SSH client Host entries in ~/.ssh/config, with mise bootstrap.
 - [Secret inputs](https://mise.jdx.dev/bootstrap/secrets.md): Declare the secret values that bootstrap templates need without storing them in mise configuration.
 - [Services](https://mise.jdx.dev/bootstrap/services.md): Run your own programs and mise's built-in services in the background, or start and enable existing Linux system and user units.
 - [Host firewall](https://mise.jdx.dev/bootstrap/firewall.md): Manage a Linux host firewall with nftables, firewalld, or UFW, or the macOS Application Firewall, from mise.toml.
