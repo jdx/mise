@@ -321,7 +321,10 @@ fn on_demand_removes_everything_and_a_dry_run_nothing() -> Result<()> {
     }
     fixture.build(100, "default", "last", 0)?;
     let run = |dry_run| {
-        let pass = Pass::OnDemand { dry_run };
+        let pass = Pass::OnDemand {
+            dry_run,
+            now: false,
+        };
         collect(&fixture.root, &fixture.data, fixture.now, pass)
     };
     let kept = || {

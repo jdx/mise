@@ -131,6 +131,14 @@ impl Store {
 /// removes up to 32 objects per store. Use --dry-run to count unowned
 /// objects before grace and batch limits, without advancing the timer.
 ///
+/// With --now, it removes everything that nothing uses at this moment, without
+/// the seven days and the limit. It checks the same as without: installed tools,
+/// packages of projects and flake shells keep what they need, and it stops if
+/// another mise command or a program in a flake shell is running. Programs that
+/// still run from a tool you uninstalled can stop working. A tool or an old
+/// local build that you want back is downloaded or built again. Use
+/// --now --dry-run to list the names and sizes first.
+///
 /// Also removes and lists the sources and tools that mise kept of old local
 /// flake builds. They are old if nothing used them for seven days, and the
 /// same package or shell was built from newer sources or the project's folder
@@ -143,20 +151,34 @@ impl Store {
 #[derive(Debug, usage_rs::Args)]
 #[usage(
     verbatim_doc_comment,
-    example("mise nix store gc --dry-run", help = "Count what could be reclaimed")
+    example("mise nix store gc --dry-run", help = "Count what could be reclaimed"),
+    example(
+        "mise nix store gc --now --dry-run",
+        help = "List all unused packages with their sizes"
+    ),
+    example(
+        "mise nix store gc --now",
+        help = "Remove them without waiting for 7 days"
+    )
 )]
 struct Gc {
     /// Count unowned objects without removing anything or advancing the timer
     #[usage(short = 'n', long)]
     dry_run: bool,
+
+    /// Remove everything unused now, without waiting for 7 days
+    #[usage(long)]
+    now: bool,
 }
 
 impl Gc {
     fn run(self) -> Result<()> {
         #[cfg(nix_store)]
         return crate::file::run_blocking(move || {
-            crate::backend::NixRoot::prune_store(self.dry_run)
+            crate::backend::NixRoot::prune_store(self.dry_run, self.now)
         });
+        #[cfg(not(nix_store))]
+        let _ = self.now;
         #[cfg(not(nix_store))]
         eyre::bail!(
             "Nix store cleanup requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"

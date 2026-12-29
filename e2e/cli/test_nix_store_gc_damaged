@@ -21,7 +21,7 @@ mkdir -p "$registry/links-v1" "$registry/quarantine-v1" "$registry/local-v1"
 printf '%s' "$MISE_DATA_DIR" >"$root/.mise-data"
 touch "$root/.mise-gc-v1"
 
-if [[ $(mise nix store gc --dry-run 2>&1) == *"on another file system"* ]]; then
+if [[ $(mise nix store gc --dry-run 2>&1) == *"can't clean up the Nix store in"* ]]; then
   echo "skipping: mise doesn't clean up a store on this file system"
   exit 0
 fi
@@ -77,6 +77,20 @@ assert "cat '$root/store/$damaged'" "DATA"
 # What it says to do helps.
 assert_contains "mise nix store repair '$root/store/$damaged' 2>&1" "moved the damaged"
 assert_not_contains "mise nix store gc 2>&1" "$damaged"
+
+# --now doesn't wait, and lists what goes first.
+unused=$(package 3 data)
+assert_contains "mise nix store gc --now --dry-run 2>&1" "[dryrun] example (120 B)"
+assert_contains "mise nix store gc --now --dry-run 2>&1" "[dryrun] 1 unused Nix objects, up to 120 B"
+assert_succeed "test -e '$root/store/$unused'"
+# With a damaged package it can't list names. It keeps that one all the same.
+damaged=$(package 4 DATA)
+assert_contains "mise nix store gc --now --dry-run 2>&1" "[dryrun] 1 unused Nix objects, up to 120 B"
+assert_succeed "mise nix store gc --now >out 2>&1"
+assert_contains "cat out" "removed 1 unused Nix objects, up to 120 B"
+assert_contains "cat out" "mise nix store repair $root/store/$damaged"
+assert_fail "test -e '$root/store/$unused'"
+assert_succeed "mise nix store repair '$root/store/$damaged'"
 
 # A registry that can't be read still stops everything.
 unused=$(package 2 data)

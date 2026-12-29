@@ -5,13 +5,14 @@ use super::{
     short_root, validate_root,
 };
 use crate::config::Settings;
+use crate::daemons::prune::human_size;
 use crate::dirs;
 use eyre::{Result, WrapErr, ensure};
 #[cfg(target_os = "linux")]
 use jdix_lib::nix::gc::{FilesystemSupport, filesystem_support};
 use jdix_lib::nix::{
     Client, Object,
-    gc::{Collected, Registry, Root, RootKind},
+    gc::{Collected, Entry, Inventory, Registry, Root, RootKind},
 };
 #[cfg(target_os = "linux")]
 use nix::sys::statfs::FsType;
@@ -40,14 +41,17 @@ const CLEANABLE: &str = if cfg!(target_os = "macos") {
 impl NixRoot {
     /// Only for dedicated managed roots. External consumers must participate
     /// in the same registry from before lookup through their last use.
-    pub fn prune_store(dry_run: bool) -> Result<()> {
+    ///
+    /// With `now`, everything goes that nothing uses, not only what an earlier cleanup saw
+    /// unused 7 days before. Every lock and check is the same.
+    pub fn prune_store(dry_run: bool, now: bool) -> Result<()> {
         Settings::get().ensure_experimental(mise_config::experimental::NIX.what)?;
         ensure!(
             std::env::var_os("MISE_NIX_ROOT").is_none(),
             "cannot collect a custom MISE_NIX_ROOT"
         );
         // First, as this works on every file system.
-        let builds = super::super::flake::collect_local_builds(dry_run)?;
+        let builds = super::super::flake::collect_local_builds(dry_run, now)?;
         let client = Client::default();
         let purpose = Purpose::Cleanup(check_volume);
         let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, purpose)?;
@@ -55,20 +59,34 @@ impl NixRoot {
             info!("No managed Nix store found");
         }
         for store in &stores.managed {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+            let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let path = store.path.display();
             let found = if dry_run {
                 let found = store
-                    .preview(&client, now)
+                    .preview(&client, time)
                     .wrap_err_with(|| format!("cannot verify Nix inventory at {path}"))?;
+                if now {
+                    for (name, size) in store.unused(&client, time, &found) {
+                        info!("{path} [dryrun] {name} ({})", human_size(size));
+                    }
+                    info!("{path} [dryrun] {}", total(&found));
+                    store.warn_kept(&client, &found);
+                    continue;
+                }
                 info!(
                     "{path} [dryrun] up to {} unused Nix objects. A cleanup without --dry-run removes those that an earlier one saw unused at least 7 days before, up to {BATCH} per run",
                     found.objects
                 );
                 found
+            } else if now {
+                let found = store
+                    .reclaim_all(&client, time)
+                    .wrap_err_with(|| format!("cannot complete Nix cleanup at {path}"))?;
+                info!("{path} removed {}", total(&found));
+                found
             } else {
                 let found = store
-                    .reclaim(&client, now)
+                    .reclaim(&client, time)
                     .wrap_err_with(|| format!("cannot complete Nix cleanup at {path}"))?;
                 info!("{path} removed {}", removed(found.objects));
                 found
@@ -81,12 +99,21 @@ impl NixRoot {
     }
 }
 
+/// Tools share files with the store, so less can become free.
+fn total(found: &Collected) -> String {
+    format!(
+        "{} unused Nix objects, up to {}",
+        found.objects,
+        human_size(found.nar_bytes)
+    )
+}
+
 fn removed(count: usize) -> String {
     if count >= BATCH {
         format!("{count} Nix objects, the most for one run. Another run may remove more")
     } else {
         format!(
-            "{count} Nix objects. An unused one stays until 7 days after a cleanup first saw it unused"
+            "{count} Nix objects. An unused one stays until 7 days after a cleanup first saw it unused, or until you run this with --now"
         )
     }
 }
@@ -277,18 +304,76 @@ impl Store {
             .map_err(crate::backend::nix_backend::gc::name_repair)
     }
 
+    /// The names and sizes of what [Self::preview] `found`. Empty if they can't be told, as
+    /// jdix lists nothing in a store with a damaged object.
+    fn unused(&self, client: &Client, now: u64, found: &Collected) -> Vec<(String, u64)> {
+        let list = || -> io::Result<Vec<(String, u64)>> {
+            let objects = self.registry.objects(client)?;
+            let entries: Vec<_> = (objects.iter())
+                .map(|object| Entry {
+                    object,
+                    unreferenced_since: None,
+                })
+                .collect();
+            let inventory = Inventory {
+                complete: true,
+                entries: &entries,
+                roots: &self.roots()?,
+            };
+            let plan = self.registry.plan(&inventory, now, 0)?;
+            Ok((plan.candidate_order().ordered.iter())
+                .map(|object| {
+                    let name = object.store_path.rsplit('/').next().unwrap_or_default();
+                    // Without the hash.
+                    let name = name.split_once('-').map_or(name, |(_, name)| name);
+                    (name.to_owned(), object.nar_size)
+                })
+                .collect())
+        };
+        let mut list = match list() {
+            Ok(list) if list.len() == found.objects => list,
+            Ok(_) => return Vec::new(),
+            Err(e) => {
+                debug!("cannot list the unused Nix objects: {e}");
+                return Vec::new();
+            }
+        };
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list
+    }
+
     fn reclaim(&self, client: &Client, now: u64) -> Result<Collected> {
-        self.reclaim_batch(client, now, BATCH)
+        self.reclaim_batch(client, now, GRACE, BATCH)
+    }
+
+    /// Without the days of grace, and until nothing is left.
+    fn reclaim_all(&self, client: &Client, now: u64) -> Result<Collected> {
+        let mut all = Collected::default();
+        loop {
+            let found = self.reclaim_batch(client, now, 0, BATCH)?;
+            all.kept = found.kept;
+            if found.objects == 0 {
+                return Ok(all);
+            }
+            all.objects += found.objects;
+            all.nar_bytes += found.nar_bytes;
+        }
     }
 
     /// An object that fails its check is kept and listed, and the rest is
     /// removed. An unreadable record, root or lock still ends the pass.
-    fn reclaim_batch(&self, client: &Client, now: u64, limit: usize) -> Result<Collected> {
+    fn reclaim_batch(
+        &self,
+        client: &Client,
+        now: u64,
+        grace: u64,
+        limit: usize,
+    ) -> Result<Collected> {
         // Host locks still exclude every prefix change. The registry freshly
         // authenticates inventory, pins, applications and leases under its
         // own exclusive lock. Never pass a preview to the writer.
         self.registry
-            .collect(client, now, GRACE, limit, || self.roots())
+            .collect(client, now, grace, limit, || self.roots())
             .map_err(crate::backend::nix_backend::gc::name_repair)
     }
 

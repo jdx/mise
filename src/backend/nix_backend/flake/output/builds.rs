@@ -184,9 +184,9 @@ pub(in super::super::super) fn clean() {
     }
 }
 
-/// Remove, or with `dry_run` list, all local builds that nobody needs any more. Returns
-/// whether there is a root with local builds.
-pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<bool> {
+/// Remove, or with `dry_run` list, all local builds that nobody needs any more, with `now`
+/// also those used lately. Returns whether there is a root with local builds.
+pub(in super::super::super) fn collect_local_builds(dry_run: bool, now: bool) -> Result<bool> {
     let (data, roots) = roots::with_builds()?;
     let mut found = false;
     for root in roots
@@ -194,7 +194,7 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<boo
         .filter(|root| root.join("runtime/local").is_dir())
     {
         found = true;
-        let pass = generations::Pass::OnDemand { dry_run };
+        let pass = generations::Pass::OnDemand { dry_run, now };
         let count = generations::collect(root, &data, SystemTime::now(), pass)
             .wrap_err_with(|| format!("cannot clean up local Nix builds at {}", root.display()))?;
         let done = if dry_run { "[dryrun]" } else { "removed" };

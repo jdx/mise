@@ -230,7 +230,8 @@ pub(super) fn run(
     if Instant::now() >= deadline {
         return nothing();
     }
-    let found = locked.reclaim_batch(client, now.duration_since(UNIX_EPOCH)?.as_secs(), BATCH)?;
+    let time = now.duration_since(UNIX_EPOCH)?.as_secs();
+    let found = locked.reclaim_batch(client, time, super::GRACE, BATCH)?;
     // At most once a day, as this runs no more often.
     locked.warn_kept(client, &found);
     Ok(found)

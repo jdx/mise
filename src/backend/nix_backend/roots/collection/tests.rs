@@ -630,6 +630,47 @@ fn a_refused_file_system_is_named_with_those_that_work() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn now_removes_everything_unused_at_once_and_nothing_else() -> Result<()> {
+    let f = Fixture::new()?;
+    for letter in "abcdfghijklmnpqrsvwxyz123456789".chars() {
+        f.add(letter, &[])?;
+    }
+    let lease = f.registry.lease(&f.object)?;
+    let list = |f: &Fixture| -> Result<Vec<(String, u64)>> {
+        let stores = f.lock()?;
+        let store = &stores.managed[0];
+        let found = store.preview(&f.client, 1)?;
+        let list = store.unused(&f.client, 1, &found);
+        assert_eq!(list.len(), found.objects);
+        assert_eq!(
+            list.iter().map(|entry| entry.1).sum::<u64>(),
+            found.nar_bytes
+        );
+        Ok(list)
+    };
+    let all = |f: &Fixture| f.lock()?.managed[0].reclaim_all(&f.client, 1);
+    let listed = list(&f)?;
+    assert!(listed.len() > BATCH - 3);
+    assert!(
+        listed
+            .iter()
+            .all(|(name, size)| name == "extra" && *size > 0)
+    );
+    // The list has not started any timer.
+    assert_eq!(f.collect(1)?, 0);
+    assert_eq!(all(&f)?.objects, listed.len());
+    assert_eq!(fs::read(&f.payload)?, b"data");
+    assert_eq!(all(&f)?.objects, 0);
+    // No other mise may run.
+    let reader = open_root(&f.short, &f.data, false)?;
+    assert!(f.lock().is_err());
+    drop((reader, lease));
+    assert_eq!(all(&f)?.objects, 1);
+    assert!(!f.payload.exists());
+    Ok(())
+}
+
 impl Fixture {
     /// Install a package that refers to `references`, as `letter` repeated.
     fn add(&self, letter: char, references: &[&str]) -> Result<(String, PathBuf)> {

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Builds removed per automatic pass. One can run after each new build, so it keeps up.
 const BATCH: usize = 8;
@@ -123,7 +123,7 @@ impl Selection {
 
     /// Builds in here that nothing refers to and that were not touched lately, as a mise
     /// leaves that was killed.
-    fn leftovers(&self, now: SystemTime) -> Result<Vec<PathBuf>> {
+    fn leftovers(&self, now: SystemTime, grace: Duration) -> Result<Vec<PathBuf>> {
         let mut found = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -132,7 +132,7 @@ impl Selection {
             if is_build
                 && self.pinned.as_deref() != name.to_str()
                 && entry.file_type()?.is_dir()
-                && older(&entry.path(), now, GRACE)?
+                && older(&entry.path(), now, grace)?
             {
                 found.push(entry.path());
             }
@@ -145,8 +145,18 @@ impl Selection {
 pub(super) enum Pass {
     /// Does a little, says nothing, and nothing at all while something uses the root.
     Automatic,
-    /// Does everything and lists it.
-    OnDemand { dry_run: bool },
+    /// Does everything and lists it, with `now` without waiting for [GRACE]. The locks and
+    /// markers tell what is in use.
+    OnDemand { dry_run: bool, now: bool },
+}
+
+impl Pass {
+    fn grace(self) -> Duration {
+        match self {
+            Self::OnDemand { now: true, .. } => Duration::ZERO,
+            _ => GRACE,
+        }
+    }
 }
 
 enum Reason {
@@ -174,7 +184,7 @@ fn selections(root: &Path, data: &Path, now: SystemTime) -> Result<Vec<Selection
 }
 
 /// What can go, as far as the files show that belong to the builds.
-fn due(selections: &[Selection], now: SystemTime) -> Result<Vec<Due<'_>>> {
+fn due(selections: &[Selection], now: SystemTime, grace: Duration) -> Result<Vec<Due<'_>>> {
     // Of each package or shell, the finished build that was used last.
     let mut last: BTreeMap<&str, &(Origin, SystemTime)> = BTreeMap::new();
     for used in (selections.iter())
@@ -189,7 +199,7 @@ fn due(selections: &[Selection], now: SystemTime) -> Result<Vec<Due<'_>>> {
         }
     }
     let reason = |(origin, used): &(Origin, SystemTime)| {
-        if !now.duration_since(*used).is_ok_and(|age| age >= GRACE) {
+        if !now.duration_since(*used).is_ok_and(|age| age >= grace) {
             return None;
         }
         let newest = last.get(origin.selection.as_str());
@@ -205,7 +215,7 @@ fn due(selections: &[Selection], now: SystemTime) -> Result<Vec<Due<'_>>> {
             due.push((selection, reason, vec![selection.dir.clone()]));
             continue;
         }
-        let trees = selection.leftovers(now)?;
+        let trees = selection.leftovers(now, grace)?;
         if !trees.is_empty() {
             due.push((selection, Reason::Unfinished, trees));
         }
@@ -233,7 +243,7 @@ fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
 pub(super) fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usize> {
     // Without a lock, as there is nothing to do nearly every time.
     if interrupted(&root.join("runtime/builds"))?.is_empty()
-        && due(&selections(root, data, now)?, now)?.is_empty()
+        && due(&selections(root, data, now)?, now, pass.grace())?.is_empty()
     {
         return Ok(0);
     }
@@ -261,7 +271,7 @@ pub(super) fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> 
         doomed.truncate(BATCH);
     }
     let mut removed = 0;
-    for (selection, reason, trees) in due(&selections(root, data, now)?, now)? {
+    for (selection, reason, trees) in due(&selections(root, data, now)?, now, pass.grace())? {
         if pass == Pass::Automatic && doomed.len() >= BATCH {
             break;
         }
@@ -270,7 +280,7 @@ pub(super) fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> 
             continue;
         }
         removed += 1;
-        if let Pass::OnDemand { dry_run } = pass {
+        if let Pass::OnDemand { dry_run, .. } = pass {
             let done = if dry_run { "[dryrun]" } else { "removing" };
             info!("{} {done} {}", root.display(), selection.describe(&reason));
             if dry_run {
@@ -289,7 +299,7 @@ pub(super) fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> 
             doomed.push(removing);
         }
     }
-    if pass == (Pass::OnDemand { dry_run: true }) {
+    if matches!(pass, Pass::OnDemand { dry_run: true, .. }) {
         return Ok(removed);
     }
     gc::sync_dir(&root.join("runtime/local"))?;

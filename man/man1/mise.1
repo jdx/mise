@@ -10119,6 +10119,14 @@ A first observation starts seven days of grace. Each run
 removes up to 32 objects per store. Use \-\-dry\-run to count unowned
 objects before grace and batch limits, without advancing the timer.
 
+With \-\-now, it removes everything that nothing uses at this moment, without
+the seven days and the limit. It checks the same as without: installed tools,
+packages of projects and flake shells keep what they need, and it stops if
+another mise command or a program in a flake shell is running. Programs that
+still run from a tool you uninstalled can stop working. A tool or an old
+local build that you want back is downloaded or built again. Use
+\-\-now \-\-dry\-run to list the names and sizes first.
+
 Also removes and lists the sources and tools that mise kept of old local
 flake builds. They are old if nothing used them for seven days, and the
 same package or shell was built from newer sources or the project's folder
@@ -10137,6 +10145,9 @@ local builds. Set MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 \fB\-n, \-\-dry\-run\fR
 Count unowned objects without removing anything or advancing the timer
 .TP
+\fB\-\-now\fR
+Remove everything unused now, without waiting for 7 days
+.TP
 \fB\-h, \-\-help\fR
 Print help
 \fBExamples:\fR
@@ -10145,6 +10156,18 @@ Count what could be reclaimed
 .PP
 .RS 4
 mise nix store gc \-\-dry\-run
+.RE
+.PP
+List all unused packages with their sizes
+.PP
+.RS 4
+mise nix store gc \-\-now \-\-dry\-run
+.RE
+.PP
+Remove them without waiting for 7 days
+.PP
+.RS 4
+mise nix store gc \-\-now
 .RE
 .SH "MISE NIX STORE REPAIR"
 [experimental] Set aside a damaged Nix store object
