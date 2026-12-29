@@ -1,24 +1,9 @@
 #!/usr/bin/env bash
 # Once a nix: tool that mise built works, mise deletes what only its build needed. That
-# needs mise's own store, so this has a home directory with a short path.
+# needs mise's own store. `mise nix store gc` has a test of its own.
 # shellcheck source=e2e/fixtures/nix_build_tool.sh
 source "$ROOT/e2e/fixtures/nix_build_tool.sh"
-home="$nix_tmp/h"
-unset MISE_NIX_ROOT
-export HOME="$home" MISE_DATA_DIR="$home/data"
-mkdir -m 700 "$home" "$MISE_DATA_DIR"
-local_builds="$home/.mpkg/runtime/local"
-records="$home/.mpkg/runtime/builds"
-slot="$MISE_DATA_DIR/installs/nix-sample"
-
-# Everything that only builds need, in all generations.
-inputs() {
-  find "$local_builds" -path '*/store/*' -o -path '*/builds/*' | wc -l
-}
-want() {
-  nixpkgs "$1"
-  tool sample ", build = true" "$1"
-}
+own_store
 # Let the cleanup of unused builds run again, and find everything unused for a week.
 age() {
   find "$records" -type f -exec touch -d "9 days ago" {} +
@@ -106,82 +91,3 @@ chmod -R u+w "$built"
 rm -rf "$built"
 assert_contains "mise install 2>&1" "building 2 in the sandbox"
 assert_contains "mise x -- sample" "sample 1.0"
-
-# `mise nix store gc` does all of that too. A dry run lists it and changes nothing. Here it
-# may then fail, as it cleans the rest of a store only on some file systems.
-export MISE_NIX_AUTO_GC=0
-gc() {
-  mise nix store gc "$@" 2>&1 || true
-}
-list() {
-  find "$home/.mpkg" "$MISE_DATA_DIR/nix-local-pins" -printf '%p %T@\n' | sort
-}
-outputs() {
-  find "$home/.mpkg" -maxdepth 3 -path '*/r/*mise-e2e-sample-*' | sed 's/.*sample-//' | sort | xargs
-}
-used() {
-  find "$records" -type f -exec touch -d "$1 days ago" {} +
-}
-# The builds killed above left these. Only a person may say that nothing of them runs.
-rm "$home/.mpkg/runtime/store/.mise-running-"*
-want 5.0
-assert_succeed "mise install"
-[[ $(inputs) != 0 ]] || fail "MISE_NIX_AUTO_GC=0 did not keep the inputs"
-# As if mise had been killed while it deleted those of another tool.
-mkdir -p "$records/.removing-aaaaaaaaaaaaaaaa-store/pkg"
-gc >/dev/null 2>&1 --dry-run # It may note which store objects are unused.
-before=$(list)
-out=$(gc --dry-run)
-assert_contains "echo '$out'" "[dryrun] what only the build of /nix/store/"
-assert_contains "echo '$out'" "[dryrun] folders that an interrupted cleanup left: 1"
-[[ $(list) == "$before" ]] || fail "the dry run changed something: $(diff <(echo "$before") <(list))"
-out=$(gc)
-assert_contains "echo '$out'" "removing what only the build of /nix/store/"
-[[ $(inputs) == 0 ]] || fail "the inputs are still there"
-[[ -z $(find "$records" -name '.removing-*') ]] || fail "deleted files are left"
-assert_contains "mise x -- sample" "sample 5.0"
-
-# The build of an uninstalled tool goes after a week, that of an installed one stays.
-assert_succeed "mise uninstall nix:sample@5.0"
-kept=$(outputs)
-used 6
-assert_not_contains "echo '$(gc)'" "sample-"
-[[ $(outputs) == "$kept" ]] || fail "$(outputs) instead of $kept"
-used 8
-before=$(list)
-assert_contains "echo '$(gc --dry-run)'" "mise-e2e-sample-5.0, as nothing used it for 7 days"
-[[ $(list) == "$before" ]] || fail "the dry run changed something: $(diff <(echo "$before") <(list))"
-assert_contains "echo '$(gc)'" "mise-e2e-sample-5.0, as nothing used it for 7 days"
-assert_not_contains "echo '$(outputs)'" "5.0"
-assert_contains "$slot/4.0/bin/sample" "sample 4.0"
-assert_fail "MISE_OFFLINE=1 mise install"
-assert_succeed "mise install"
-assert_contains "mise x -- sample" "sample 5.0"
-
-# A tool that doesn't work leaves nothing big either.
-assert_succeed "mise uninstall nix:sample@5.0"
-config=$(<mise.toml)
-tool library ", build = true"
-assert_fail_contains "mise install" "the package has no program to run"
-[[ $(inputs) != 0 ]] || fail "MISE_NIX_AUTO_GC=0 did not keep the inputs"
-gc >/dev/null
-[[ $(inputs) == 0 ]] || fail "the inputs of a tool without a program are still there"
-assert_fail_contains "MISE_NIX_AUTO_GC=1 mise install --force" "the package has no program to run"
-[[ $(inputs) == 0 ]] || fail "the inputs of a tool without a program are back"
-echo "$config" >mise.toml
-# Nor does one whose mise was killed before it could tell. Then nothing marks the inputs.
-want 6.0
-assert_succeed "mise install"
-find "$local_builds" -name .spent -delete
-assert_succeed "mise uninstall nix:sample@6.0"
-[[ $(inputs) != 0 ]] || fail "there are no inputs to clean up"
-unused_for() {
-  find "$local_builds" \( -name .origin.json -o -name receipt \) -exec touch -d "$1 days ago" {} +
-}
-unused_for 6
-gc >/dev/null
-[[ $(inputs) != 0 ]] || fail "the inputs were removed too early"
-unused_for 8
-assert_contains "echo '$(gc)'" "mise-e2e-sample-6.0, as no installed tool uses it"
-[[ $(inputs) == 0 ]] || fail "the inputs of an uninstalled tool are still there"
-assert_contains "$slot/4.0/bin/sample" "sample 4.0"

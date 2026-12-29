@@ -166,3 +166,26 @@ PY
 tool() {
   printf '[tools]\n"nix:%s" = { version = "%s"%s }\n' "$1" "${3:-latest}" "${2:-}" >mise.toml
 }
+
+# mise deletes builds only in its own store, so use one. It is in a home directory with a
+# short path. $local_builds has the builds, $records what is known of them, and $slot the
+# versions of sample.
+own_store() {
+  home="$nix_tmp/h"
+  unset MISE_NIX_ROOT
+  export HOME="$home" MISE_DATA_DIR="$home/data"
+  mkdir -m 700 "$home" "$MISE_DATA_DIR"
+  local_builds="$home/.mpkg/runtime/local"
+  records="$home/.mpkg/runtime/builds"
+  # shellcheck disable=SC2034
+  slot="$MISE_DATA_DIR/installs/nix-sample"
+}
+# Count everything that only builds need, in all generations.
+inputs() {
+  find "$local_builds" -path '*/store/*' -o -path '*/builds/*' | wc -l
+}
+# Ask for version $1 of sample, built here.
+want() {
+  nixpkgs "$1"
+  tool sample ", build = true" "$1"
+}
