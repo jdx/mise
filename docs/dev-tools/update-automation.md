@@ -181,8 +181,9 @@ the box since the check, it pushes nothing: a box left ticked would let a later
 run replace commits pushed since. An edit that lands in the moment between mise's
 last look at the comment and its own edit is lost: if your tick is gone and
 nothing was redone for it, tick again. A run that publishes nothing, or fails after the
-check, unticks it too so ticking it again retries. A run interrupted before
-finishing can leave the box ticked: untick it and tick it again.
+check, unticks it too so ticking it again retries. The box stays
+ticked if mise cannot untick it or the run is interrupted: untick it yourself,
+then tick it again.
 
 On Forgejo and Gitea, the [workflow in the setup](/dev-tools/upgrade-prs.html#forgejo-workflow)
 does the same. On GitLab, ticking the box starts nothing by itself. See
