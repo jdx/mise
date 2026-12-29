@@ -119,6 +119,25 @@ assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part d
 assert "cat '$state/bootstrap-user/config/dotfile'" "again"
 assert "cat ~/.as-user-dotfile" "again"
 
+# and knows what a real run merged: a key that left the source shows as removed
+merged="$PWD/as-user-merged"
+mkdir -p "$merged"
+cat <<'EOF' >"$merged/mise.toml"
+[dotfiles]
+"~/.as-user-merged.toml/shared" = { source = "shared.toml", merge = true, prune = true }
+EOF
+printf 'kept = 1\nretired = 1\n' >"$merged/shared.toml"
+tar -C "$merged" -cf "$PWD/merged.tar" .
+as_user="__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles"
+assert_succeed "$as_user --run merged <'$PWD/merged.tar'"
+assert_contains "cat ~/.as-user-merged.toml" "retired = 1"
+echo 'kept = 1' >"$merged/shared.toml"
+tar -C "$merged" -cf "$PWD/merged.tar" .
+assert_contains "$as_user --run pruned --dry-run <'$PWD/merged.tar' 2>&1" "remove retired"
+assert_contains "cat ~/.as-user-merged.toml" "retired = 1"
+assert_succeed "$as_user --run pruned <'$PWD/merged.tar'"
+assert_not_contains "cat ~/.as-user-merged.toml" "retired"
+
 # a hook with `run_as` runs in the account's copy, with its templates and files,
 # and a mise it starts is the account's own rather than a part
 mkdir -p "$config/scripts"
