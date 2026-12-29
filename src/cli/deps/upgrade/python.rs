@@ -274,6 +274,27 @@ impl Found {
         targets.collect()
     }
 
+    /// Whether going from the releases in `old` to those in `new` is a breaking update
+    /// for some environment. A lockfile does not say which release took the place of
+    /// which, so each needs one in the other that is no breaking update away.
+    fn is_any_breaking(&self, old: &[&str], new: &[&str]) -> bool {
+        // A prerelease counts as the release it is for.
+        let old = old.iter().filter_map(|version| {
+            let version = Version::from_str(version).ok()?.only_release();
+            Target::new(&version.to_string())
+        });
+        let old = old.collect_vec();
+        let new = self.targets(new).unwrap_or_default();
+        let is_near = |old: &Target, new: &Target| !clauses::is_breaking(&old.text, new);
+        old.is_empty()
+            || !new
+                .iter()
+                .all(|new| old.iter().any(|old| is_near(old, new)))
+            || !old
+                .iter()
+                .all(|old| new.iter().any(|new| is_near(old, new)))
+    }
+
     /// The versions its clauses in `text` name once it takes `target`, and the
     /// specifier with those. The specifier need not take it.
     fn raised(&self, text: &str, target: &Target) -> (Vec<(&Clause, String)>, String) {
@@ -499,6 +520,26 @@ impl Manifests {
         Ok(wanted.map(|found| found.name.as_str()).collect())
     }
 
+    /// Whether every requirement of `name` can take the newest of `versions` and still
+    /// the ones for older Python versions, as one without a floor can. They all have to
+    /// move to the same release.
+    fn takes_all(&self, name: &str, versions: &[&str]) -> bool {
+        let mut same = self.found.iter().filter(|found| found.name == name);
+        same.all(|found| {
+            let Some(all) = found.targets(versions) else {
+                return false;
+            };
+            let Some(last) = all.last() else { return false };
+            let text = self.texts.iter().find(|(path, _)| *path == found.path);
+            let (_, text) = text.expect("the manifest it is from");
+            let takes = |specifier: &str| {
+                let mut all = all.iter();
+                all.all(|target| found.syntax.accepts(specifier, target))
+            };
+            takes(&text[found.specifier.clone()]) || takes(&found.raised(text, last).1)
+        })
+    }
+
     /// Plans raising the requirements of `names` that refuse the release they
     /// have to take of the ones in `newest`. `locked` has those of the project.
     pub(super) fn raise<'a>(
@@ -516,14 +557,11 @@ impl Manifests {
                     continue;
                 }
                 let versions = newest(&found.name);
-                // A requirement without a floor can take the newest release and
-                // still the ones for older Python versions.
-                let all = found.targets(&versions).unwrap_or_default();
-                let last = all.last().filter(|last| {
-                    let to = found.raised(text, last).1;
-                    all.iter().all(|target| found.syntax.accepts(&to, target))
-                });
-                let Some(target) = &last.cloned().or_else(|| found.target(&versions)) else {
+                let last = match self.takes_all(&found.name, &versions) {
+                    true => found.targets(&versions).and_then(|mut all| all.pop()),
+                    false => None,
+                };
+                let Some(target) = &last.clone().or_else(|| found.target(&versions)) else {
                     continue;
                 };
                 if found.syntax.accepts(specifier, target) {
@@ -538,9 +576,10 @@ impl Manifests {
                     continue;
                 }
                 let locked = locked(&found.name);
-                let locked = match last {
-                    Some(_) => found.targets(&locked).and_then(|mut all| all.pop()),
-                    None => found.target(&locked),
+                let breaking = match last {
+                    Some(_) => found.is_any_breaking(&locked, &versions),
+                    None => (found.target(&locked))
+                        .is_none_or(|old| clauses::is_breaking(&old.text, target)),
                 };
                 plan.changes.push(bump::Change {
                     path: path.strip_prefix(self.root())?.into(),
@@ -548,7 +587,7 @@ impl Manifests {
                     from: specifier.to_string(),
                     to,
                     to_name: None,
-                    breaking: locked.is_none_or(|old| clauses::is_breaking(&old.text, target)),
+                    breaking,
                 });
                 edits.extend(raised.into_iter().map(|(c, v)| (c.span.clone(), v)));
             }
