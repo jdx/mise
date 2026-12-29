@@ -410,3 +410,135 @@ echo 'module example.org/demo' > "$4/modules.txt"
     assert!(replay(Some(&approvals)).is_err());
     Ok(())
 }
+
+// In processes of their own, as a signal is for all builds of a process.
+#[test]
+#[ignore = "requires working Bubblewrap user namespaces and static /usr/bin/busybox"]
+fn a_signal_ends_vendoring_and_leaves_nothing() -> Result<()> {
+    const TASK: &str = "MISE_TEST_INTERRUPTED_VENDORING";
+    if let Ok(when) = std::env::var(TASK) {
+        return interrupt_vendoring(&when);
+    }
+    for when in ["download", "SIGINT", "SIGTERM"] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["a_signal_ends_vendoring_and_leaves_nothing", "--ignored"])
+            .env(TASK, when)
+            .output()?;
+        assert!(output.status.success(), "{when}: {output:?}");
+    }
+    Ok(())
+}
+
+fn interrupt_vendoring(when: &str) -> Result<()> {
+    use mise_util::cancel;
+    let private = || {
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+    };
+    let (project, data) = (private()?, private()?);
+    let root = short_store_root()?;
+    let root = root.path();
+    let (flake, pkg, drv, tool) = fixture(project.path(), None)?;
+    let closure = &pkg.closure;
+    let shell = closure.derivations[&closure.drv_path].json["env"]["builder"]
+        .as_str()
+        .unwrap();
+    let script = format!("#!{shell}\ntrap '' INT TERM\nwhile :; do :; done\n");
+    let nar = nar_from_files([("bin/go", script.as_bytes(), true)])?;
+    let (client, files) = super::super::super::builder_fixture::inputs_with(
+        closure,
+        Some((&tool, nar, shell.strip_suffix("/bin/sh").unwrap())),
+    )?;
+    let approvals = go::Approvals::new(&[VERSION.into()], Some((drv.clone(), tool)))?;
+    let local = Local {
+        snapshot: &flake,
+        trees: None,
+        project: project.path(),
+        data: data.path(),
+        go: approvals.as_ref(),
+        fetched: crate::backend::nix_backend::flake::fetches::none(),
+        cache: crate::backend::nix_backend::flake::cache::none(),
+    };
+    let vendored = jdix_lib::narinfo_path(&closure.derivations[&drv].outputs["out"]).unwrap();
+    let (dir, _) = output::stage(
+        &pkg,
+        output::Purpose::Build("out"),
+        root,
+        &client,
+        output::Lookup::Online,
+        miss,
+    )?;
+    // The arguments of the sandbox name the root.
+    let runs = || {
+        let path = root.to_str().unwrap();
+        fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+            fs::read(entry.path().join("cmdline")).is_ok_and(|args| {
+                let args = String::from_utf8_lossy(&args);
+                args.contains(path) && args.contains("vendor")
+            })
+        })
+    };
+    let started = std::sync::Mutex::new(None);
+    let result = std::thread::scope(|scope| {
+        if when != "download" {
+            scope.spawn(|| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !runs() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                *started.lock().unwrap() = Some(std::time::Instant::now());
+                match when {
+                    // As mise's handler for Ctrl+C.
+                    "SIGINT" => drop(cancel::mark()),
+                    _ => nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap(),
+                }
+            });
+        }
+        local.realize(
+            local.prepare(&pkg, "out")?,
+            root,
+            &client,
+            &dir,
+            false,
+            (
+                |url: &str| {
+                    if url == vendored {
+                        return Err(miss(url).unwrap_err());
+                    }
+                    Ok(files[url].as_slice())
+                },
+                |url: &str| {
+                    if when == "download" {
+                        *started.lock().unwrap() = Some(std::time::Instant::now());
+                        cancel::mark();
+                    }
+                    crate::backend::nix_backend::install::check_wanted()?;
+                    if url.ends_with(".mod") {
+                        return Ok(Cursor::new(MODULE.to_vec()));
+                    }
+                    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+                    zip.start_file(ZIP_ENTRY, zip::write::SimpleFileOptions::default())?;
+                    zip.write_all(MODULE)?;
+                    Ok(Cursor::new(zip.finish()?.into_inner()))
+                },
+            ),
+        )
+    });
+    let error = format!("{:#}", result.err().expect("it was interrupted"));
+    let started = started.into_inner().unwrap().expect(&error);
+    assert!(started.elapsed().as_secs() < 5, "{error}");
+    assert!(mise_util::wind_down::interrupted(), "{error}");
+    assert!(!runs(), "{error}");
+    let names = |dir: &Path| -> Result<Vec<_>> {
+        let names = fs::read_dir(dir)?.map(|entry| Ok(entry?.file_name()));
+        names.collect()
+    };
+    let store = names(&root.join("runtime/store"))?;
+    let marked = |name: &std::ffi::OsString| name.to_string_lossy().starts_with(".mise-running-");
+    assert!(!store.iter().any(marked), "{error}");
+    for build in fs::read_dir(root.join("runtime/local"))? {
+        assert!(names(&build?.path())?.is_empty(), "{error}");
+    }
+    Ok(())
+}

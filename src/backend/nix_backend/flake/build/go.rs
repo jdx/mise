@@ -1,15 +1,14 @@
 //! Only command-line approvals can authorize traffic. A flake, receipt,
 //! proxy environment variable or fixed-output URL cannot add a destination.
+use super::super::super::install;
 use super::{Settings, SettingsExt};
 use eyre::{Result, ensure, eyre};
-use futures_util::TryStreamExt;
 #[cfg(target_os = "linux")]
 use jdix_nix_build::{FlakeClosure, GoVendorPackage};
 use jdix_nix_build::{LocalFlake, PublicGoProxy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Cursor, Read};
 use std::sync::Arc;
-use tokio_util::io::{StreamReader, SyncIoBridge};
 
 /// Explicit --public-go-module approvals on one command line.
 const MAX_MODULES: usize = 128;
@@ -305,8 +304,7 @@ pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
     })
     .map_err(io::Error::other)?;
     let send = |url: reqwest::Url| {
-        tokio::runtime::Handle::current()
-            .block_on(client.get(url).header("Accept-Encoding", "identity").send())
+        install::wait(client.get(url).header("Accept-Encoding", "identity").send())?
             .map_err(|_| io::Error::other("public Go proxy request failed"))
     };
     let proxy = reqwest::Url::parse(url).map_err(io::Error::other)?;
@@ -328,8 +326,7 @@ pub(in super::super) fn get(url: &str) -> io::Result<impl Read + use<>> {
             response.status()
         )));
     }
-    let stream = response.bytes_stream().map_err(io::Error::other);
-    Ok(SyncIoBridge::new(StreamReader::new(stream)))
+    Ok(install::body(response))
 }
 
 /// The host and bucket proxy.golang.org redirects large module ZIPs to.

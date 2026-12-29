@@ -11,7 +11,7 @@ use jdix_lib::nix::{
     Client, Object,
     gc::{Collected, Registry, Root, RootKind},
 };
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -312,7 +312,7 @@ fn check_volume(path: &Path, parent: &File) -> Result<()> {
         // nix leaves XFS_SUPER_MAGIC out on musl, so spell out the magic
         // ("XFSB") to keep the musl release targets building.
         const XFS_SUPER_MAGIC: FsType = FsType(0x5846_5342);
-        let mounts = fs::read("/proc/self/mountinfo")?;
+        let mounts = std::fs::read("/proc/self/mountinfo")?;
         let visible = crate::linux_mounts::visible(&mounts);
         ensure!(
             !visible.is_empty() && visible.iter().all(|m| !m.mount_point.starts_with(path)),

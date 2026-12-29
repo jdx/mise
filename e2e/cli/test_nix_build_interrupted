@@ -2,65 +2,83 @@
 
 # A signal that ends mise ends its Nix build in order. Nothing of the build is left then,
 # neither processes nor files, so `mise nix store gc` still works. Needs a network for the
-# static BusyBox that nixpkgs starts from (89 kB).
+# static BusyBox that nixpkgs starts from (89 kB). On macOS nothing proves that a build is
+# gone. So its marker stays there, and mise says what to do.
 detect_platform
-[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
-if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+case "$MISE_PLATFORM" in
+  linux-x64) system=x86_64-linux ;;
+  macos-arm64) system=aarch64-darwin ;;
+  macos-x64) system=x86_64-darwin ;;
+  *) exit 0 ;;
+esac
+if [[ $system == *-linux ]] &&
+  ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
   echo "skipping: local Nix builds need a working Bubblewrap sandbox"
   exit 0
 fi
+require_cmd jq
 require_cmd python3
 export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
 # `mise nix store gc` needs mise's own store, and that a short path.
-nix_tmp=$(mktemp -d /tmp/mn.XXXXXX)
+nix_tmp=$(cd -P /tmp && mktemp -d "$PWD/mn.XXXXXX")
 trap 'chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
-export HOME="$nix_tmp/h" MISE_DATA_DIR="$nix_tmp/h/data"
 unset MISE_NIX_ROOT
-mkdir -p "$MISE_DATA_DIR"
-chmod 700 "$HOME" "$MISE_DATA_DIR"
-runtime="$HOME/.mpkg/runtime"
 
-# The arguments of its processes name this test run.
-token="mise-e2e-${nix_tmp##*.}"
-cat >flake.nix <<NIX
+cat >flake.in <<'NIX'
 {
   outputs = { self }:
     let
-      system = "x86_64-linux";
-      sh = derivation {
+      system = "SYSTEM";
+      linux = system == "x86_64-linux";
+      busybox = derivation {
         inherit system;
         name = "busybox";
         builder = "/unused";
         outputHashMode = "recursive";
         outputHashAlgo = "sha256";
         outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+        # Itself. So it can also be the stdenv, which says what the shell is.
+        shell = "/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox";
       };
-      make = script: { inherit system; builder = sh; args = [ "sh" "-c" script "$token" ]; };
-      stdenv = derivation (make "echo > \$out" // { name = "mise-e2e-stdenv"; shell = sh; });
+      sh = if linux then busybox else "/bin/sh";
+      # The arguments of its processes name this group of cases.
+      make = script: {
+        inherit system;
+        builder = sh;
+        args = (if linux then [ "sh" ] else [ ]) ++ [ "-c" script "TOKEN" ];
+      };
+      stdenv = derivation (make "echo > $out" // { name = "mise-e2e-stdenv"; shell = sh; });
       package = name: script: derivation (make script // { inherit name stdenv; });
-      endless = "echo it runs; while :; do :; done";
+      forever = "while :; do :; done";
+      endless = "echo it runs; ${forever}";
     in {
-      packages.x86_64-linux = {
-        good = package "mise-e2e-good" "echo > \$out";
+      packages.${system} = {
+        good = package "mise-e2e-good" "echo > $out";
         endless = package "mise-e2e-endless" endless;
-        deaf = package "mise-e2e-deaf" "trap '' INT TERM HUP; \${endless}";
+        deaf = package "mise-e2e-deaf" "trap '' INT TERM HUP; ${endless}";
         # The builder never sees its grandchild again, which runs without a parent.
         detached = package "mise-e2e-detached" ''
-          (\${sh} sh -c "trap : INT TERM HUP; \${endless}" $token-daemon &)
-          while :; do :; done
+          (${sh} sh -c "trap : INT TERM HUP; ${endless}" TOKEN-daemon &)
+          ${forever}
         '';
+        # Evaluating the second one needs a build of the first, whose inputs are in the cache.
+        generator = derivation (make endless // {
+          name = "mise-e2e-generator";
+          stdenv = busybox;
+        });
+        imported = package (import self.packages.${system}.generator) "echo > $out";
       };
-      devShells.x86_64-linux.default = derivation (make "" // {
+      devShells.${system}.default = derivation (make "" // {
         name = "mise-e2e-shell";
         inherit stdenv;
-        buildInputs = [ self.packages.x86_64-linux.endless ];
+        buildInputs = [ self.packages.${system}.endless ];
       });
     };
 }
 NIX
 cat >interrupt.py <<'PY'
 """Start mise as a terminal does, send it signals, and print its status."""
-import os, signal, subprocess, sys, time
+import glob, os, signal, subprocess, sys, time
 command, name, target, after, twice = sys.argv[1:]
 number = getattr(signal, name)
 log = open("log", "wb")
@@ -70,9 +88,13 @@ def defaults():
         signal.signal(one, signal.SIG_DFL)
 mise = subprocess.Popen(["mise", "nix", *command.split()], stdout=log, stderr=log,
                         start_new_session=True, preexec_fn=defaults)
-text = {"early": b"in the sandbox", "late": b"it runs"}[after]
+def reached():
+    if after == "marked":
+        return glob.glob(os.environ["HOME"] + "/.mpkg/runtime/store/.mise-running-*")
+    text = {"early": b"in the sandbox", "late": b"it runs"}[after]
+    return text in open("log", "rb").read()
 deadline = time.monotonic() + 60
-while text not in open("log", "rb").read():
+while not reached():
     if mise.poll() is not None or time.monotonic() > deadline:
         sys.exit("mise did not get there: " + open("log").read())
     time.sleep(0.002)
@@ -91,16 +113,30 @@ except subprocess.TimeoutExpired:
 print(status, "fast" if time.monotonic() - start < 5 else "slow")
 PY
 
+# Run cases in a folder and home of their own, so that several groups can run at once.
+group() {
+  token="mise-e2e-${nix_tmp##*.}-$1"
+  mkdir "$1" "$nix_tmp/$1"
+  cp interrupt.py "$1"
+  sed "s/SYSTEM/$system/; s/TOKEN/$token/" flake.in >"$1/flake.nix"
+  cd "$1" || fail "no folder for $1"
+  export HOME="$nix_tmp/$1" MISE_DATA_DIR="$nix_tmp/$1/data"
+  mkdir "$MISE_DATA_DIR"
+  chmod 700 "$HOME" "$MISE_DATA_DIR"
+  runtime="$HOME/.mpkg/runtime"
+  assert_succeed "mise nix build .#good"
+  "$1"
+}
 markers() {
-  find "$runtime/store" -maxdepth 1 -name '.mise-running-*' | wc -l
+  find "$runtime/store" -maxdepth 1 -name '.mise-running-*' | wc -l | tr -d ' '
 }
 unfinished() {
   find "$runtime/local" -mindepth 2 -maxdepth 2 -type d | while read -r dir; do
     [[ -e $dir/receipt ]] || echo "$dir"
-  done | wc -l
+  done | wc -l | tr -d ' '
 }
 processes() {
-  pgrep -cf "$token" || true
+  pgrep -f "$token" | wc -l | tr -d ' '
 }
 interrupt() {
   local status
@@ -111,45 +147,100 @@ interrupt() {
   [[ $(unfinished) == 0 ]] || fail "[$*] left files: $(<log)"
   [[ $(<log) != *Error* ]] || fail "[$*] showed an error: $(<log)"
 }
+# Only a person may delete the marker, and mise says how.
+marker_stays() {
+  local said command
+  [[ $(markers) == 1 ]] || fail "there are $(markers) markers"
+  said=$(NO_COLOR=1 mise nix store gc 2>&1) && fail "it cleaned up: $said"
+  [[ $said == *"may still be running"* ]] || fail "it said: $said"
+  command=$(grep -o "rm .*mise-running-.*" <<<"$said")
+  [[ $command == *"$runtime/store/"* ]] || fail "it said: $said"
+  bash -c "$command" || fail "could not run: $command"
+  assert_succeed "mise nix store gc"
+}
 
-assert_succeed "mise nix build .#good"
-for package in endless deaf detached; do
-  interrupt "build .#$package" SIGINT group late 130
-  interrupt "build .#$package" SIGINT mise late 130
-  interrupt "build .#$package" SIGTERM mise late -15
-done
-interrupt "build .#detached" SIGTERM group late -15
-interrupt "build .#endless" SIGHUP group late -1
-for _ in 1 2; do
+macos() {
+  local status
+  for case in "SIGINT group 130" "SIGTERM mise -15"; do
+    read -r signal target expected <<<"$case"
+    status=$(python3 interrupt.py "build .#endless" "$signal" "$target" late once) || fail "$status"
+    [[ $status == "$expected fast" ]] || fail "$signal: $status: $(<log)"
+    # The builder has a process group of its own.
+    pkill -KILL -f "$token" || true
+    marker_stays
+  done
+}
+endless() {
+  interrupt "build .#endless" SIGINT group late 130
+  interrupt "build .#endless" SIGINT mise late 130
+  interrupt "build .#endless" SIGTERM mise late -15
+  interrupt "build .#endless" SIGHUP group late -1
+  interrupt "dev -- true" SIGINT group late 130
+  interrupt "dev -- true" SIGTERM mise late -15
+  assert_succeed "mise nix store gc"
+  # A mise that was killed can't know what is left.
+  status=$(python3 interrupt.py "build .#endless" SIGKILL mise late once) || fail "$status"
+  marker_stays
+}
+deaf() {
+  interrupt "build .#deaf" SIGINT group late 130
+  interrupt "build .#deaf" SIGINT mise late 130
+  interrupt "build .#deaf" SIGTERM mise late -15
+  early
+  assert_succeed "mise nix store gc"
+}
+detached() {
+  interrupt "build .#detached" SIGINT group late 130
+  interrupt "build .#detached" SIGINT mise late 130
+  interrupt "build .#detached" SIGTERM mise late -15
+  interrupt "build .#detached" SIGTERM group late -15
+  early
+  assert_succeed "mise nix store gc"
+}
+# A build that an evaluation asks for.
+imports() {
+  local drv command
+  drv=$(mise nix eval .#generator --json | jq -er .drv_path)
+  for command in "eval .#imported --build-import $drv^out" "build .#imported --build-import $drv^out"; do
+    interrupt "$command" SIGINT group late 130
+    interrupt "$command" SIGTERM mise late -15
+    interrupt "$command" SIGINT group marked 130
+    interrupt "$command" SIGTERM mise marked -15
+  done
+  assert_succeed "mise nix store gc"
+}
+early() {
   interrupt "build .#detached" SIGINT group early 130
   interrupt "build .#detached" SIGINT mise early 130
   interrupt "build .#detached" SIGTERM mise early -15
-done
-interrupt "dev -- true" SIGINT group late 130
-interrupt "dev -- true" SIGTERM mise late -15
-assert_succeed "mise nix store gc"
-
+}
 # Twice in quick succession. The status is the same, and there may be a marker, but only
 # if mise did not wait for the build.
-for signal in "SIGINT 130" "SIGTERM -15"; do
-  for target in group mise; do
-    status=$(python3 interrupt.py "build .#detached" "${signal% *}" "$target" late twice) || fail "$status"
-    [[ $status == "${signal#* } fast" ]] || fail "$signal twice: $status: $(<log)"
-    for _ in {1..100}; do
-      [[ $(processes) == 0 ]] && break
-      sleep 0.1
+twice() {
+  local signal target status
+  for signal in "SIGINT 130" "SIGTERM -15"; do
+    for target in group mise; do
+      status=$(python3 interrupt.py "build .#detached" "${signal% *}" "$target" late twice) || fail "$status"
+      [[ $status == "${signal#* } fast" ]] || fail "$signal twice: $status: $(<log)"
+      for _ in {1..100}; do
+        [[ $(processes) == 0 ]] && break
+        sleep 0.1
+      done
+      [[ $(processes) == 0 ]] || fail "$signal twice left processes"
     done
-    [[ $(processes) == 0 ]] || fail "$signal twice left processes"
   done
-done
-find "$runtime/store" -maxdepth 1 -name '.mise-running-*' -delete
+}
 
-# A mise that was killed can't know what is left, so only a person may delete the marker.
-status=$(python3 interrupt.py "build .#endless" SIGKILL mise late once) || fail "$status"
-[[ $(markers) == 1 ]] || fail "a killed mise left $(markers) markers"
-said=$(NO_COLOR=1 mise nix store gc 2>&1) && fail "it cleaned up: $said"
-[[ $said == *"may still be running"* ]] || fail "it said: $said"
-command=$(grep -o "rm .*mise-running-.*" <<<"$said")
-[[ $command == *"$runtime/store/"* ]] || fail "it said: $said"
-bash -c "$command" || fail "could not run: $command"
-assert_succeed "mise nix store gc"
+groups=(endless deaf detached imports twice)
+[[ $system == *-linux ]] || groups=(macos)
+running=()
+for name in "${groups[@]}"; do
+  (group "$name") >"$name.log" 2>&1 &
+  running+=($!)
+done
+failed=()
+for i in "${!groups[@]}"; do
+  wait "${running[i]}" || failed+=("${groups[i]}")
+  sed "s/^/${groups[i]}: /" "${groups[i]}.log"
+done
+[[ ${#failed[@]} == 0 ]] || fail "failed: ${failed[*]}"
