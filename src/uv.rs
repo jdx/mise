@@ -104,8 +104,11 @@ pub(crate) fn uv_root() -> Option<PathBuf> {
 pub(crate) fn uv_project(config: &Config) -> Option<(PathBuf, PathBuf)> {
     let root = uv_root()?;
     let venv = uv_venv_path(config, &root);
-    let needs_trust = venv.starts_with(&root) || !venv.exists();
+    let exists = venv.exists();
+    let needs_trust = venv.starts_with(&root) || !exists;
     if needs_trust && !is_project_dir_trusted(config, &root) {
+        // One outside the project is activated without trust once it exists.
+        note_venv(&venv, exists);
         if Settings::safe_mode() || is_ignored(&root) {
             debug!(
                 "uv project {} not activated: it is not trusted",

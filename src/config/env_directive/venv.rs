@@ -131,7 +131,7 @@ impl VenvState {
         if let Some(root) = &uv_root {
             let venv = crate::uv::uv_venv_path(config, root);
             let exists = venv.exists();
-            // Not noted when the project is not trusted, and then as good as any other.
+            // Noted already if this run looked for it, which may have been before it appeared.
             venvs.entry(venv).or_insert(Some(exists));
         }
         Self {

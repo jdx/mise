@@ -116,10 +116,24 @@ mkdir -p project/declared/bin
 venv "$PWD/project/declared"
 rm -r project/declared
 venv none
+# One outside a uv project that is not trusted is activated too, but only once it exists.
+mkdir -p uvproject outside
+touch uvproject/uv.lock
+echo 'settings.python.uv_venv_auto = "source"' >"$MISE_CONFIG_DIR/config.toml"
+untrusted_uv() {
+  assert "cd uvproject && UV_PROJECT_ENVIRONMENT=$PWD/outside/uv mise env --json --require-trust 2>/dev/null | jq -r '.VIRTUAL_ENV // \"none\"'" "$1"
+}
+untrusted_uv none
+mkdir -p outside/uv/bin
+untrusted_uv "$PWD/outside/uv"
+rm -r outside/uv
+untrusted_uv none
+rm "$MISE_CONFIG_DIR/config.toml"
+settle
 # One of the Python tool's own option counts too, and so does one from the encrypted cache of
 # `mise activate`, which looks for no virtualenv itself.
 cache="MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="
-mkdir -p python/bin outside
+mkdir -p python/bin
 assert_succeed "mise link python@3.0.0 '$PWD/python'"
 for config in "env._.python.venv = '$PWD/outside/venv'" \
   "tools.python = { version = '3.0.0', virtualenv = '$PWD/outside/venv' }"; do
@@ -128,7 +142,14 @@ for config in "env._.python.venv = '$PWD/outside/venv'" \
   echo "$config" >project/mise.local.toml
   for with in "" "$cache"; do
     venv none "$with"
-    venv none "OTHER=1 $with"
+    # Another variable needs a new lookup. The encrypted cache answers that one without looking
+    # for the virtualenv, which would warn that it is missing.
+    lookup="cd project && OTHER=1 $with mise env --json --require-trust 2>&1"
+    if [[ -n $with ]]; then
+      assert_not_contains "$lookup" "no venv found"
+    else
+      assert_contains "$lookup" "no venv found"
+    fi
     mkdir -p outside/venv/bin
     venv "$PWD/outside/venv" "OTHER=1 $with"
     venv "$PWD/outside/venv" "OTHER=2 $with"
