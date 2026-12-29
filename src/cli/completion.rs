@@ -163,6 +163,42 @@ fn tell_task_mounts_the_word(
     }
 }
 
+/// A mise that reads the config the command being completed would.
+///
+/// Completion runs before any config is loaded, so a completer that needs config asks another
+/// mise. It gets the line's `-C`, `-E`, `-P`, `--no-config` and `--no-env` as arguments, and so
+/// selects config as the command itself would. `None` when the words before the cursor do not
+/// parse.
+pub(super) fn mise_for_line(
+    ctx: &usage_rs::complete::CompleteCtx<'_>,
+) -> Option<std::process::Command> {
+    let typed = ctx
+        .words
+        .iter()
+        .take(ctx.cword)
+        .map(std::ffi::OsStr::new)
+        .collect::<Vec<_>>();
+    let cli = Cli::parse_from_argv(&typed).ok()?;
+    let mut child = std::process::Command::new(&*crate::env::MISE_BIN);
+    if let Some(dir) = cli.cd {
+        // the words are as typed, so the shell has not expanded a `~` yet
+        child.arg("-C").arg(crate::file::replace_path(dir));
+    }
+    for env in cli.env.into_iter().flatten() {
+        child.arg("-E").arg(env);
+    }
+    for profile in cli.profile.into_iter().flatten() {
+        child.arg("-P").arg(profile);
+    }
+    if cli.no_config {
+        child.arg("--no-config");
+    }
+    if cli.no_env {
+        child.arg("--no-env");
+    }
+    Some(child)
+}
+
 /// Whether the cursor is on a value a `#[usage(complete = …)]` function answers.
 ///
 /// Those are compiled into the binary, so answer them from the compiled tables directly. The
