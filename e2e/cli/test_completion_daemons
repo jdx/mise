@@ -64,22 +64,24 @@ assert_contains_text "$(tab "mise -C $HOME/src/app daemons stop ")" "login"
 # no names where the command itself would refuse to run
 assert_not_contains "MISE_EXPERIMENTAL=0 mise __complete_word__ --shell fish --line 'mise daemons stop '" "server"
 
-# Completion does not trust a config, not even with `yes` set.
+# Completion does not trust a config, not even with `yes` set or on CI.
 mkdir -p "$HOME/untrusted"
 printf '[daemons.secret]\nrun = "{{ exec(command=%s) }}"\n' "'touch $HOME/template-ran'" >"$HOME/untrusted/mise.toml"
 untrusted() {
   (
     unset CI GITHUB_ACTIONS GITHUB_ACTION
     export MISE_TRUSTED_CONFIG_PATHS="" MISE_YES="$1"
-    tab "mise -C $HOME/untrusted $2 "
+    CI="$3" tab "mise -C $HOME/untrusted $2 "
     mise -C "$HOME/untrusted" trust --show
   )
 }
 for yes in 0 1; do
   for command in 'daemons start' 'bootstrap packages upgrade'; do
-    answer="$(untrusted "$yes" "$command")"
-    assert_not_contains_text "$answer" "secret"
-    assert_contains_text "$answer" "untrusted: untrusted"
+    for ci in false true; do
+      answer="$(untrusted "$yes" "$command" "$ci")"
+      assert_not_contains_text "$answer" "secret"
+      assert_contains_text "$answer" "untrusted: untrusted"
+    done
   done
 done
 assert_fail "test -e '$HOME/template-ran'"

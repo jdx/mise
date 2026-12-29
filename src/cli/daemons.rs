@@ -6,6 +6,7 @@ use crate::daemons::{
 };
 use crate::file::display_path;
 use crate::ui::prompt::{self, Confirmation};
+use itertools::Itertools;
 use jdx_err::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -1359,11 +1360,13 @@ fn split_args(action: &str, args: &[String]) -> Result<(Vec<String>, Vec<String>
 /// `--group` only after that flag, because the bare word means something nearer. Only config is
 /// read, not pitchfork's state.
 fn completion_lines(loaded: &daemons::DaemonSet, project_root: &Path) -> Vec<String> {
-    let mut groups = BTreeMap::new();
+    // A group name selects that group in every loaded project that declares it.
+    let mut groups: BTreeMap<&str, indexmap::IndexSet<&str>> = BTreeMap::new();
     for group in &loaded.groups {
         groups
             .entry(group.name.as_str())
-            .or_insert_with(|| group.members.join(", "));
+            .or_default()
+            .extend(group.members.iter().map(String::as_str));
     }
     // The same answer the command gives for a bare word; see `bare_selector`.
     let names_daemon = |name: &str| match loaded.resolve_bare(project_root, name) {
@@ -1401,7 +1404,7 @@ fn completion_lines(loaded: &daemons::DaemonSet, project_root: &Path) -> Vec<Str
             } else {
                 "--group"
             };
-            format!("{kind}\t{name}\t{members}")
+            format!("{kind}\t{name}\t{}", members.iter().join(", "))
         }))
         .collect()
 }
@@ -1626,6 +1629,26 @@ mod tests {
             completion_lines(&set, &root),
             ["daemon\tapi", "--group\tauth\tweb", "group\tweb\tapi"]
         );
+    }
+
+    #[test]
+    fn completion_describes_a_group_declared_in_two_projects() {
+        let set = crate::daemons::glue::load(&files(&[
+            (
+                "/parent/child/mise.toml",
+                "[daemons.web]\nrun = 'web'\n[daemon_groups]\nfull = ['web']\n",
+            ),
+            (
+                "/parent/mise.toml",
+                "[daemons.api]\nrun = 'api'\n[daemon_groups]\nfull = ['api']\n",
+            ),
+        ]))
+        .unwrap();
+        let root = set.daemons["web"].root.clone();
+        let lines = completion_lines(&set, &root);
+        let group = lines.last().unwrap();
+        assert!(group.starts_with("group\tfull\t"), "{group}");
+        assert!(group.contains("api") && group.contains("web"), "{group}");
     }
 
     /// The selector decision for a bare word, which is where an ancestor's
