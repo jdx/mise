@@ -521,6 +521,10 @@ pub(super) fn lists_program(store_path: &str) -> Result<Option<bool>> {
         _ => None,
     };
     let Some(list) = list else {
+        warn_once!(
+            "mise does not read the Nix cache's list of files for {store_path}, since it has more \
+             than 1 MiB or an unknown compression"
+        );
         return Ok(None);
     };
     let list = serde_json::from_slice(&list)

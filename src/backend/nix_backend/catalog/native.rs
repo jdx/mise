@@ -488,16 +488,23 @@ const SYSTEMS: [(&str, &str); 3] = [
 pub(super) struct Named {
     pub(super) own: Arc<Tool>,
     pub(super) all: Vec<(&'static str, Arc<Tool>)>,
+    /// The default outputs on the platforms in `all`.
+    pub(super) default: Vec<(&'static str, Arc<Tool>)>,
     /// Platforms where mise could not find out what the package is.
     pub(super) unknown: Vec<&'static str>,
 }
 
 impl Named {
     fn new(own: Arc<Tool>, select: impl Fn(&str) -> Result<Arc<Tool>>) -> Self {
-        let (mut all, mut unknown) = (vec![], vec![]);
+        let (mut all, mut default, mut unknown) = (vec![], vec![], vec![]);
         for (platform, system) in SYSTEMS {
             match select(system) {
-                Ok(tool) => all.extend(tool.named_output().map(|tool| (platform, Arc::new(tool)))),
+                Ok(tool) => {
+                    if let Some(named) = tool.named_output() {
+                        all.push((platform, Arc::new(named)));
+                        default.push((platform, tool));
+                    }
+                }
                 // A platform without the package is in no lockfile entry.
                 Err(error) if error.is::<Refused>() => {}
                 Err(error) => {
@@ -506,7 +513,12 @@ impl Named {
                 }
             }
         }
-        Self { own, all, unknown }
+        Self {
+            own,
+            all,
+            default,
+            unknown,
+        }
     }
 }
 
@@ -759,6 +771,7 @@ pub(super) fn from_tool(
         man: None,
         build: false,
         named: None,
+        not_named: None,
     })
 }
 

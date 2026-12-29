@@ -197,7 +197,9 @@ gets the main part, and the tool has different programs there. To repair both, r
 from `mise.lock` and run `mise lock` with the newer mise. It accepts the entries of an older one.
 
 In [offline mode](/configuration/settings.html#offline), a new selection gets the named part only if
-it was installed before. Otherwise mise uses the main part and says so. It does the same if the cache
+it was installed before. Otherwise mise uses the main part and says so, and the install fails if that
+is not on the machine. So without a lockfile, a tool that mise [built](#build-tools) cannot be
+installed again offline after `mise uninstall`. mise also uses the main part if the cache
 cannot be reached and the main part was installed before. `mise.lock` then keeps the main part, also
 for platforms that you add later, until you remove the entry.
 

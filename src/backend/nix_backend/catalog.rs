@@ -73,32 +73,31 @@ pub(super) struct Output {
     /// decided. See [Output::or_named].
     #[cfg(nix_store)]
     named: Option<native::Named>,
+    /// Why this is not the output that the name stands for, if mise could not find out.
+    #[cfg(nix_store)]
+    not_named: Option<String>,
 }
 
 /// What the cache's list of files says about each of `outputs`: whether it shows a program, or
-/// none if there is no list. Asks only once for each in this run, so that all platforms of a
-/// lockfile entry get the same answer.
+/// none if there is no list. Asks only once for each in this run, also if that fails, so that all
+/// platforms of a lockfile entry get the same answer.
 #[cfg(nix_store)]
 async fn shown_programs(outputs: &[Output]) -> Result<Vec<Option<bool>>> {
+    use super::hosted::Failure;
     use std::collections::HashMap;
-    static ANSWERS: std::sync::LazyLock<tokio::sync::Mutex<HashMap<String, Option<bool>>>> =
+    type Answers = HashMap<String, Result<Option<bool>, Failure>>;
+    static ANSWERS: std::sync::LazyLock<tokio::sync::Mutex<Answers>> =
         std::sync::LazyLock::new(Default::default);
     let mut answers = ANSWERS.lock().await;
     let mut shown = Vec::new();
     for tool in outputs.iter().filter_map(Output::tool) {
-        let path = tool.output().record().store_path.clone();
-        let answer = match answers.get(&path) {
-            Some(answer) => *answer,
-            None => {
-                let asked = path.clone();
-                let list =
-                    tokio::task::spawn_blocking(move || super::install::lists_program(&asked));
-                let answer = list.await??;
-                answers.insert(path, answer);
-                answer
-            }
-        };
-        shown.push(answer);
+        let path = &tool.output().record().store_path;
+        if !answers.contains_key(path) {
+            let asked = path.clone();
+            let list = tokio::task::spawn_blocking(move || super::install::lists_program(&asked));
+            answers.insert(path.clone(), list.await?.map_err(Failure::from));
+        }
+        shown.push(answers[path].clone()?);
     }
     Ok(shown)
 }
@@ -465,6 +464,8 @@ impl Output {
             build: false,
             #[cfg(nix_store)]
             named: None,
+            #[cfg(nix_store)]
+            not_named: None,
         })
     }
 
@@ -598,17 +599,20 @@ impl Output {
             native::from_tool(tool.clone(), platform, None, self.url.clone(), None)
         };
         let own = select(&named.own, self.platform)?;
-        let everywhere = (named.all.iter())
-            .map(|(platform, tool)| select(tool, platform))
-            .collect::<Result<Vec<_>>>()?;
+        let select_all = |tools: &[(&'static str, std::sync::Arc<_>)]| {
+            (tools.iter())
+                .map(|(platform, tool)| select(tool, platform))
+                .collect::<Result<Vec<_>>>()
+        };
+        let everywhere = select_all(&named.all)?;
         let was_installed = |output: &Self| {
             super::roots::installation_root(output, true)
                 .is_ok_and(|root| super::install::metadata(&root, output).is_file())
         };
         let record = named.own.output().record();
-        let default = |reason: String| {
+        let default = |mut output: Self, reason: String| {
             // [Self::warn_ignored_output] says it for a name with an output in it.
-            if let Some(tool) = self.tool()
+            if let Some(tool) = output.tool()
                 && tool.ignored_output().is_none()
             {
                 warn_once!(
@@ -619,24 +623,24 @@ impl Output {
                     tool.output().record().output
                 );
             }
+            output.not_named = Some(reason);
+            output
         };
         if super::install::is_offline() {
             // It was installed before, so it has a program.
             if everywhere.iter().any(was_installed) {
                 return Ok(own);
             }
-            default("mise cannot check offline whether that has a program".into());
-            return Ok(self);
+            let reason = "mise cannot check offline whether that has a program";
+            return Ok(default(self, reason.into()));
         }
         let shown = match shown_programs(&everywhere).await {
             Ok(shown) => shown,
             // These may need no download, so they can go on working without the cache.
             Err(_) if everywhere.iter().any(was_installed) => return Ok(own),
-            Err(error) if was_installed(&self) => {
-                default(format!(
-                    "mise cannot find out whether that has a program ({error:#})"
-                ));
-                return Ok(self);
+            Err(error) if select_all(&named.default)?.iter().any(was_installed) => {
+                let reason = format!("mise cannot find out whether that has a program ({error:#})");
+                return Ok(default(self, reason));
             }
             Err(error) => return Err(error),
         };
@@ -655,10 +659,9 @@ impl Output {
                 .map(|(output, _)| output.platform)
                 .chain(named.unknown.iter().copied())
                 .collect();
-            default(format!(
-                "mise cannot see a program in that for {}",
-                unconfirmed.join(", ")
-            ));
+            let platforms = unconfirmed.join(", ");
+            let reason = format!("mise cannot see a program in that for {platforms}");
+            return Ok(default(self, reason));
         }
         Ok(self)
     }
@@ -727,7 +730,10 @@ impl Output {
         if let Record::Native(tool) = &self.record
             && let Some(message) = native::ignored_output(tool)
         {
-            warn_once!("{message}");
+            match &self.not_named {
+                Some(reason) => warn_once!("{message}: {reason}"),
+                None => warn_once!("{message}"),
+            }
         }
     }
 

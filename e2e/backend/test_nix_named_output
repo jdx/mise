@@ -112,7 +112,7 @@ request tls.nc
 rm mise.lock && touch mise.lock
 MISE_OFFLINE=1 bash -c "mise lock $both" >offline 2>&1
 assert "grep -c 'WARN' offline" "1"
-assert_contains "cat offline" 'nix:tls.nc names the output `nc`, but mise installs `bin`'
+assert_contains "cat offline" 'mise installs `bin`, the output with the programs: mise cannot check offline'
 request netcat
 
 # With a program in the named output, a new entry has that one.
@@ -142,7 +142,9 @@ sys.stdout.buffer.write(packed if sys.argv[1] == "packed" else body + b" " * (2 
 PY
     esac
     rm mise.lock && touch mise.lock
-    assert_contains "mise lock $both 2>&1" "mise cannot see a program in that for"
+    assert_succeed "mise lock $both >output 2>&1"
+    assert_contains "cat output" "mise cannot see a program in that for"
+    [[ -z $long ]] || assert_contains "cat output" "it has more than 1 MiB"
     assert_succeed "cmp mise.lock old.lock"
   done
   rm mise.lock && touch mise.lock
@@ -164,6 +166,17 @@ digests() { sed -n 's/^nix_record = .*sha256:\(.*\)"/\1/p' "$1"; }
 assert "grep -c 'nix_record = .nixpkgs-build-v1' mise.lock" "2"
 assert "echo '$(digests mise.lock)'" "$(digests new.lock)"
 request netcat
+
+# One failed request counts for all platforms. If the main output is installed for one of them,
+# they all get it.
+own=$(sed -n "/platforms\.$MISE_PLATFORM\"/,/^\$/p" old.lock | digests /dev/stdin)
+installed="$MISE_NIX_ROOT/$own.json"
+touch "$installed" proxy/fail-once
+rm mise.lock && touch mise.lock
+assert_contains "mise lock $both 2>&1" "mise cannot find out whether that has a program"
+assert_succeed "cmp mise.lock old.lock"
+assert_fail "test -e proxy/fail-once"
+rm "$installed"
 
 # Both kinds of entries stay, and mise doesn't ask about them again.
 for lock in old new; do
