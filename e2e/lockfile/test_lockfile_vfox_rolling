@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+
+# A rolling version keeps its name when the channel moves. `mise install` must
+# install the artifact mise.lock pins, and `mise lock --bump` and `mise upgrade`
+# must move the entry to what the channel points at now.
+
+export MISE_LOCKFILE=1
+export MISE_LOCKFILE_MODE=generate
+
+mkdir -p srv
+for build in 1 2 3; do
+  mkdir -p "build/$build/tool/bin"
+  printf '#!/bin/sh\necho build-%s\n' "$build" >"build/$build/tool/bin/rolling-tool"
+  chmod +x "build/$build/tool/bin/rolling-tool"
+  tar -C "build/$build" -czf "srv/tool-$build.tar.gz" tool
+done
+start_http_server --dir srv
+
+PLUGIN_DIR="$PWD/vfox-rolling"
+mkdir -p "$PLUGIN_DIR/hooks"
+CHANNEL="$PWD/channel"
+
+sha256() {
+  python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"
+}
+
+# The channel file holds the build and its checksum.
+move_channel() {
+  printf '%s %s\n' "$1" "$(sha256 "srv/tool-$1.tar.gz")" >"$CHANNEL"
+  rm -rf "$MISE_CACHE_DIR"
+}
+
+cat >"$PLUGIN_DIR/metadata.lua" <<'LUA'
+PLUGIN = {}
+PLUGIN.name = "rolling-tool"
+PLUGIN.version = "0.1.0"
+PLUGIN.homepage = "https://example.com/rolling-tool"
+PLUGIN.license = "MIT"
+PLUGIN.description = "a channel that moves"
+LUA
+
+cat >"$PLUGIN_DIR/hooks/available.lua" <<LUA
+function PLUGIN:Available(ctx)
+	local build, sha256 = io.open("$CHANNEL"):read("*l"):match("(%S+) (%S+)")
+	return {
+		{ version = "nightly", rolling = true, checksum = sha256 },
+		{ version = "master", rolling = true, checksum = sha256 },
+	}
+end
+LUA
+
+cat >"$PLUGIN_DIR/hooks/pre_install.lua" <<LUA
+function PLUGIN:PreInstall(ctx)
+	local build, sha256 = io.open("$CHANNEL"):read("*l"):match("(%S+) (%S+)")
+	return {
+		version = ctx.version,
+		url = "http://127.0.0.1:$HTTP_PORT/tool-" .. build .. ".tar.gz",
+		sha256 = sha256,
+	}
+end
+LUA
+
+cat >"$PLUGIN_DIR/hooks/env_keys.lua" <<'LUA'
+function PLUGIN:EnvKeys(ctx)
+	return { { key = "PATH", value = ctx.path .. "/bin" } }
+end
+LUA
+
+mise plugin link rolling-tool "$PLUGIN_DIR"
+
+cat >mise.toml <<'TOML'
+[tools]
+rolling-tool = "nightly"
+TOML
+
+# Every platform entry names `$1`, with its checksum.
+assert_locked_build() {
+  local entries urls checksums
+  entries=$(grep -c '^\[tools.rolling-tool."platforms\.' mise.lock)
+  urls=$(grep -c "/tool-$1.tar.gz\"" mise.lock)
+  checksums=$(grep -c "sha256:$(sha256 "srv/tool-$1.tar.gz")" mise.lock)
+  assert_succeed "test $entries -gt 1"
+  assert "echo $urls $checksums" "$entries $entries"
+}
+
+move_channel 1
+mise install
+mise lock
+assert_locked_build 1
+assert "mise x -- rolling-tool" "build-1"
+
+# The channel moves. A plain lock keeps the pin, and a fresh machine installs it.
+move_channel 2
+mise lock
+assert_locked_build 1
+rm -rf "$MISE_DATA_DIR/installs/rolling-tool" "$MISE_DATA_DIR/downloads"
+assert_succeed "mise install --locked"
+assert "mise x -- rolling-tool" "build-1"
+# The pinned build is what is installed, so there is nothing to reinstall, but the
+# channel is still reported as moved.
+assert_contains "mise install rolling-tool 2>&1" "already installed"
+assert_contains "mise outdated" "rolling-tool"
+rm -rf "$MISE_DATA_DIR/installs/rolling-tool" "$MISE_DATA_DIR/downloads"
+assert_succeed "mise install"
+assert "mise x -- rolling-tool" "build-1"
+assert_locked_build 1
+
+# --bump moves every platform to the new build.
+assert_contains "mise lock --bump --dry-run 2>&1" "url changed"
+assert_locked_build 1
+assert_succeed "mise lock --bump"
+assert_locked_build 2
+rm -rf "$MISE_DATA_DIR/installs/rolling-tool" "$MISE_DATA_DIR/downloads"
+assert_succeed "mise install --locked"
+assert "mise x -- rolling-tool" "build-2"
+
+# So does an upgrade, with the build it installs.
+move_channel 3
+assert_succeed "mise upgrade"
+assert "mise x -- rolling-tool" "build-3"
+assert_locked_build 3
+
+# When the publisher removed the pinned build, the one the plugin names now is
+# refused: it is not the one that is locked.
+move_channel 2
+mv srv/tool-3.tar.gz removed.tar.gz
+rm -rf "$MISE_DATA_DIR/installs/rolling-tool" "$MISE_DATA_DIR/downloads"
+assert_fail_contains "mise install --locked" "Checksum mismatch"
+
+# A channel that serves each build from one URL moves too.
+cp srv/tool-1.tar.gz srv/tool-same.tar.gz
+move_channel same
+assert_succeed "mise lock --bump"
+assert_locked_build same
+cp srv/tool-2.tar.gz srv/tool-same.tar.gz
+move_channel same
+assert_succeed "mise lock --bump"
+assert_locked_build same
+assert_succeed "mise install --locked"
+assert "mise x -- rolling-tool" "build-2"
+
+# `master` is listed as a pre-release, and is a rolling version all the same.
+rm mise.lock
+cat >mise.toml <<'TOML'
+[tools]
+rolling-tool = "master"
+TOML
+move_channel 1
+assert_succeed "mise install"
+assert_succeed "mise lock"
+assert_locked_build 1
+move_channel 2
+assert_succeed "mise lock --bump"
+assert_locked_build 2
+move_channel same
+assert_succeed "mise upgrade"
+assert_locked_build same

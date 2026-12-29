@@ -542,7 +542,7 @@ git commit -qam "newer hex.lock"
 git push -q "$REMOTE" HEAD:main
 HEX=newer mise upgrade --pr --group hex
 assert "state '.pulls[2].state'" "closed"
-assert_contains "state '.notes[-1].body'" "is already the same on main"
+assert_contains "state '.notes[-1].body'" "would change nothing on main"
 assert_not_contains "state '.pulls[2].body'" "<!-- mise updates:"
 git -C "$REMOTE" update-ref -d refs/heads/mise/upgrade-hex
 

@@ -19,9 +19,12 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::DepsUpgrade;
+use super::known::{InUse, Known, ReadAt};
 use super::planner::{Change, Plan, Planner, Takes, cutoff};
 use super::tools::{self, Tools};
-use crate::cli::upgrade_pr::links;
+use crate::audit::Release;
+use crate::audit::composer::{Stability, Version, breaking, caret_parts, next, version};
+use crate::cli::upgrade_pr::links::{self, Source};
 
 const MANIFEST: &str = "composer.json";
 const LOCK: &str = "composer.lock";
@@ -66,6 +69,28 @@ impl Planner for Composer {
         plan(root, opts).await
     }
 
+    async fn in_use(&self, root: &Path, _opts: &DepsUpgrade) -> Result<InUse> {
+        Ok(Project::read(root)?.in_use())
+    }
+
+    async fn versions_at(
+        &self,
+        root: &Path,
+        _exclude: &[PathBuf],
+        name: &str,
+        read: ReadAt<'_>,
+    ) -> Result<Option<BTreeSet<String>>> {
+        let Some(text) = read(&root.join(LOCK)) else {
+            return Ok(None);
+        };
+        Ok(match locked(&text)?.get(name) {
+            // Another repository can have a version that is not the release.
+            Some(locked) if !locked.is_public() => None,
+            Some(locked) => Some([locked.version.clone()].into()),
+            None => Some(BTreeSet::new()),
+        })
+    }
+
     async fn names(&self, root: &Path, _opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
         Ok(Project::read(root)?.names())
     }
@@ -89,77 +114,6 @@ fn is_kept(root: &Path) -> bool {
     git.args(["ls-files", "--error-unmatch", "--", MANIFEST, LOCK]);
     let tracked = git.output();
     root.join(LOCK).is_file() && tracked.is_ok_and(|output| output.status.success())
-}
-
-/// A version as Composer orders them: up to four numbers, then a stability.
-/// None stands for a branch.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Version {
-    numbers: [u64; 4],
-    stability: Stability,
-    step: Vec<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Stability {
-    Alpha,
-    Beta,
-    Rc,
-    Stable,
-    Patch,
-}
-
-fn version(text: &str) -> Option<Version> {
-    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i)^v?(\d+(?:\.\d+){0,3})(?:[._-]?(?:(stable|beta|b|rc|alpha|a|patch|pl|p)((?:[.-]?\d+)*))?)?(?:\+\S+)?$",
-        )
-        .unwrap()
-    });
-    let caps = VERSION.captures(text.trim())?;
-    let mut numbers = [0; 4];
-    for (number, part) in numbers.iter_mut().zip(caps[1].split('.')) {
-        *number = part.parse().ok()?;
-    }
-    let stability = caps.get(2).map(|m| m.as_str().to_ascii_lowercase());
-    let stability = match stability.as_deref() {
-        Some("alpha" | "a") => Stability::Alpha,
-        Some("beta" | "b") => Stability::Beta,
-        Some("rc") => Stability::Rc,
-        Some("patch" | "pl" | "p") => Stability::Patch,
-        _ => Stability::Stable,
-    };
-    let step = caps.get(3).map_or("", |m| m.as_str());
-    let step = step.split(['.', '-']).filter(|part| !part.is_empty());
-    let step = step.map(|part| part.parse().ok());
-    Some(Version {
-        numbers,
-        stability,
-        step: step.collect::<Option<_>>()?,
-    })
-}
-
-/// The first version of the series after the one `numbers` starts, where a
-/// series shares the first `parts` of them.
-fn next(numbers: [u64; 4], parts: usize) -> [u64; 4] {
-    let mut next = [0; 4];
-    next[..parts].copy_from_slice(&numbers[..parts]);
-    next[parts - 1] = next[parts - 1].saturating_add(1);
-    next
-}
-
-/// How many numbers `^` keeps of a version written with `written` of them.
-fn caret_parts(numbers: [u64; 4], written: usize) -> usize {
-    match numbers {
-        [0, 0, ..] if written > 2 => 3,
-        [0, ..] if written > 1 => 2,
-        _ => 1,
-    }
-}
-
-/// Whether Composer's `^` keeps a project on `old` from getting `new`.
-fn breaking(old: &Version, new: &Version) -> bool {
-    new.numbers >= next(old.numbers, caret_parts(old.numbers, 4))
 }
 
 /// A requirement with a single version in it, such as `^1.2`, `~1.2.3`, `1.2.*`
@@ -238,6 +192,9 @@ struct Locked {
     /// When the repository got it, which its author does not write.
     #[serde(default, rename = "published-time")]
     published: Option<String>,
+    /// Where to report an install, which its repository sets.
+    #[serde(default, rename = "notification-url")]
+    notification: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -274,6 +231,13 @@ impl Locked {
         version.starts_with("dev-") || version.ends_with("-dev")
     }
 
+    /// Whether it is a release on Packagist, where everyone can see it. Nothing
+    /// else in the lock says which repository it is from.
+    fn is_public(&self) -> bool {
+        self.notification.as_deref() == Some("https://packagist.org/downloads/")
+            && version(&self.version).is_some()
+    }
+
     /// When it came out. For a branch there is only what its newest commit says,
     /// which can be long before it got there.
     fn date(&self) -> Option<Timestamp> {
@@ -295,7 +259,7 @@ impl Locked {
         let repo = url.strip_prefix("https://github.com/")?;
         let repo = repo.strip_suffix(".git").unwrap_or(repo);
         version(&self.version)?;
-        links::page(links::Source::GitHub, repo, &self.version)
+        links::page(Source::GitHub, repo, &self.version)
     }
 }
 
@@ -314,6 +278,16 @@ fn locked(text: &str) -> Result<BTreeMap<String, Locked>> {
         .into_iter()
         .chain(lock.dev.unwrap_or_default());
     Ok(packages.map(|p| (p.name.to_ascii_lowercase(), p)).collect())
+}
+
+/// The packages in the text of a composer.lock, each with its version and where it
+/// is from, if that is public.
+pub(in crate::cli) fn packages(text: &str) -> Result<Vec<(String, String, Option<Source>)>> {
+    let packages = locked(text)?.into_iter().map(|(name, locked)| {
+        let source = locked.is_public().then_some(Source::Packagist);
+        (name, locked.version, source)
+    });
+    Ok(packages.collect())
 }
 
 /// A requirement in composer.json, and where it is there, quotes included.
@@ -388,6 +362,18 @@ impl Project {
 
     fn names(&self) -> BTreeSet<String> {
         self.locked.keys().cloned().collect()
+    }
+
+    fn in_use(&self) -> InUse {
+        let public = self.locked.iter().filter(|(_, locked)| locked.is_public());
+        InUse {
+            ecosystem: "Packagist",
+            packages: public
+                .map(|(name, locked)| (name.clone(), locked.version.clone()))
+                .collect(),
+            is_complete: true,
+            pins: vec![],
+        }
     }
 
     /// What `extra.symfony.require` says, for a project whose packages Symfony's
@@ -498,7 +484,12 @@ struct Update<'a> {
     excluded: GlobSet,
     exempt: GlobSet,
     deadline: Option<Timestamp>,
-    /// A Composer home that lists the packages of `exempt`.
+    /// The releases that fix an advisory for what is locked.
+    known: Known,
+    /// The packages that may only go to one of their fixes, or stay where they are
+    /// without one, as the release that Composer chose has an advisory of its own.
+    capped: BTreeSet<String>,
+    /// A Composer home that lists the packages of `exempt`, and the fixes.
     home: Option<(tempfile::TempDir, String)>,
 }
 
@@ -544,6 +535,8 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         excluded: globs(&opts.exclude_package)?,
         exempt: globs(&opts.age_exclude)?,
         deadline: cutoff(opts)?.filter(|cutoff| *cutoff < crate::duration::process_now()),
+        known: Known::find("composer", opts, async { Ok(project.in_use()) }).await?,
+        capped: BTreeSet::new(),
         home: None,
         project,
     };
@@ -551,10 +544,11 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
         return Ok(Plan::default());
     }
     update.check_version()?;
-    if update.deadline.is_some() && !opts.age_exclude.is_empty() {
-        update.home = Some(update.exempting_home()?);
+    let fixes = update.fix_rules();
+    if update.deadline.is_some() && !(opts.age_exclude.is_empty() && fixes.is_empty()) {
+        update.home = Some(update.exempting_home(&fixes)?);
     }
-    update.plan()
+    update.plan().await
 }
 
 impl Update<'_> {
@@ -569,6 +563,43 @@ impl Update<'_> {
             .filter(|name| named(name) && !self.excluded.is_match(name.as_str()))
             .cloned()
             .collect()
+    }
+
+    /// The releases that fix an advisory for the locked version of `name`, the
+    /// first one first.
+    fn fixes_for(&self, name: &str) -> Vec<&Release> {
+        let locked = self.project.locked.get(name);
+        locked.map_or(vec![], |locked| self.known.fixes_for(name, &locked.version))
+    }
+
+    /// Whether `new` is a release that fixes an advisory for the locked version.
+    fn is_fix(&self, name: &str, new: &Locked) -> bool {
+        let old = self.project.locked.get(name);
+        new.is_public()
+            && old.is_some_and(|old| self.known.is_fix(name, &old.version, &new.version))
+    }
+
+    /// Whether the locked version of `name` moves to one with its fix. Another
+    /// repository can have a later version without it.
+    fn is_fixed(&self, name: &str, new: &Locked) -> bool {
+        let old = self.project.locked.get(name);
+        new.is_public()
+            && old.is_some_and(|old| self.known.is_fixed(name, &old.version, &new.version))
+    }
+
+    /// For each package to update that has a fix, the versions of it that Composer
+    /// may take at any age: the fixes, and the one it has, which else could keep
+    /// Composer from finding any update when it is young too.
+    fn fix_rules(&self) -> BTreeMap<String, String> {
+        let selected = self.selected().into_iter();
+        let rules = selected.filter_map(|name| {
+            let fixes = self.fixes_for(&name);
+            let versions = fixes.iter().map(|fix| fix.to_string());
+            let locked = self.project.locked[&name].version.clone();
+            let versions = versions.chain([locked]).join(" || ");
+            (!fixes.is_empty()).then_some((name, versions))
+        });
+        rules.collect()
     }
 
     fn command(&self, manifest: &Path) -> Result<Command> {
@@ -632,9 +663,12 @@ impl Update<'_> {
     }
 
     /// A copy of the user's Composer home that exempts the packages
-    /// `--age-exclude` names. composer.json is not the place for it: its policy
+    /// `--age-exclude` names, and the versions in `fixes`. composer.json is not the place for it: its policy
     /// is part of the hash the lock has.
-    fn exempting_home(&self) -> Result<(tempfile::TempDir, String)> {
+    fn exempting_home(
+        &self,
+        fixes: &BTreeMap<String, String>,
+    ) -> Result<(tempfile::TempDir, String)> {
         let ask = |key: &str| -> Result<String> {
             let mut cmd = self.command(&self.root.join(MANIFEST))?;
             let output = tools::run(cmd.args(["config", "--global", key]), "composer config")?;
@@ -655,7 +689,7 @@ impl Update<'_> {
         let config = read("config.json")?.unwrap_or_else(|| "{}".into());
         let mut config: Value =
             serde_json::from_str(&config).wrap_err("reading Composer's own config.json")?;
-        exempt(&mut config, &self.opts.age_exclude);
+        exempt(&mut config, &self.opts.age_exclude, fixes);
         std::fs::write(
             dir.path().join("config.json"),
             serde_json::to_string(&config)?,
@@ -706,6 +740,13 @@ impl Update<'_> {
         let mut cmd = self.command(&manifest)?;
         cmd.args(["update", "--no-install", "--no-progress", "--no-audit"]);
         let mut with = with.to_vec();
+        for name in self.capped.difference(held) {
+            let versions = match self.fixes_for(name) {
+                fixes if fixes.is_empty() => self.project.locked[name].version.clone(),
+                fixes => fixes.iter().join(" || "),
+            };
+            with.push(format!("{name}:{versions}"));
+        }
         if others {
             cmd.args(["--with-all-dependencies", "--minimal-changes"]);
             let kept = self.project.locked.iter();
@@ -735,32 +776,53 @@ impl Update<'_> {
             });
         }
         let all = names.len() == self.project.locked.len();
+        // Composer would keep a vulnerable version without a word when its fix
+        // needs a newer one of a package that was not asked for.
+        if self.opts.security && !all {
+            return match self.with_others(raises, &names, held) {
+                Err(err) if raises.is_empty() && is_conflict(&err) => {
+                    debug!("trying without the packages those need: {err:#}");
+                    self.attempt(raises, &names, held, false)
+                }
+                result => result,
+            };
+        }
         match self.attempt(raises, &names, held, false) {
             // The new version can need newer ones of packages that were not
             // asked for.
             Err(err) if !raises.is_empty() && !all && is_conflict(&err) => {
                 debug!("trying with the packages those need: {err:#}");
-                let resolved = self.attempt(raises, &names, held, true)?;
-                // A branch cannot be asked for by its commit.
-                let late = self
-                    .moved(&resolved)
-                    .find(|(name, ..)| held.contains(*name));
-                if let Some((name, ..)) = late {
-                    bail!(Conflict(format!("it needs another version of {name}")));
-                }
-                // Those with a breaking update of their own get it on their own.
-                let surprise = self.moved(&resolved).find(|(name, old, new)| {
-                    !names.contains(*name) && self.is_breaking(name, old, new)
-                });
-                if let Some((name, ..)) = surprise
-                    && !raises.iter().any(|raise| raise.breaking)
-                {
-                    bail!(Conflict(format!("it needs a breaking update of {name}")));
-                }
-                Ok(resolved)
+                self.with_others(raises, &names, held)
             }
             result => result,
         }
+    }
+
+    /// Resolves the files so that the packages `names` need can move too.
+    fn with_others(
+        &self,
+        raises: &[Raise],
+        names: &BTreeSet<String>,
+        held: &BTreeSet<String>,
+    ) -> Result<Resolved> {
+        let resolved = self.attempt(raises, names, held, true)?;
+        // A branch cannot be asked for by its commit.
+        let late = self
+            .moved(&resolved)
+            .find(|(name, ..)| held.contains(*name));
+        if let Some((name, ..)) = late {
+            bail!(Conflict(format!("it needs another version of {name}")));
+        }
+        // Those with a breaking update of their own get it on their own.
+        let surprise = self
+            .moved(&resolved)
+            .find(|(name, old, new)| !names.contains(*name) && self.is_breaking(name, old, new));
+        if let Some((name, ..)) = surprise
+            && !raises.iter().any(|raise| raise.breaking)
+        {
+            bail!(Conflict(format!("it needs a breaking update of {name}")));
+        }
+        Ok(resolved)
     }
 
     /// The packages that are at another version or commit.
@@ -787,6 +849,7 @@ impl Update<'_> {
         self.deadline.is_some_and(|deadline| {
             !locked.is_local()
                 && !self.exempt.is_match(name)
+                && !self.is_fix(name, locked)
                 && locked.date().is_none_or(|date| date > deadline)
         })
     }
@@ -816,25 +879,7 @@ impl Update<'_> {
                 late.insert(name.clone());
                 continue;
             }
-            // A package the update adds goes with what brings it, which can be
-            // others that it adds.
-            let mut bringing = BTreeSet::from([name]);
-            loop {
-                let known = bringing.len();
-                let users = resolved.locked.iter().filter(|(user, locked)| {
-                    let is_added = !self.project.locked.contains_key(*user);
-                    is_added && bringing.iter().any(|name| locked.requires(name))
-                });
-                let users = users.map(|(user, _)| user).collect_vec();
-                bringing.extend(users);
-                if bringing.len() == known {
-                    break;
-                }
-            }
-            let users = self
-                .moved(resolved)
-                .filter(|(.., new)| bringing.iter().any(|name| new.requires(name)));
-            let users = users.map(|(user, ..)| user.clone()).collect_vec();
+            let users = self.bringing(name, resolved);
             ensure!(
                 !users.is_empty(),
                 "the update adds {name} {}, which is newer than the minimum release age allows",
@@ -843,6 +888,177 @@ impl Update<'_> {
             late.extend(users);
         }
         Ok(late)
+    }
+
+    /// The packages whose new versions bring in `added`, which the project did not
+    /// have, also by way of others that the update adds.
+    fn bringing(&self, added: &String, resolved: &Resolved) -> BTreeSet<String> {
+        let mut bringing = BTreeSet::from([added]);
+        loop {
+            let known = bringing.len();
+            let users = resolved.locked.iter().filter(|(user, locked)| {
+                let is_added = !self.project.locked.contains_key(*user);
+                is_added && bringing.iter().any(|name| locked.requires(name))
+            });
+            let users = users.map(|(user, _)| user).collect_vec();
+            bringing.extend(users);
+            if bringing.len() == known {
+                break;
+            }
+        }
+        let users = self
+            .moved(resolved)
+            .filter(|(.., new)| bringing.iter().any(|name| new.requires(name)));
+        users.map(|(user, ..)| user.clone()).collect()
+    }
+
+    /// The locked packages that Composer refuses to install, as it knows an advisory
+    /// for them.
+    fn insecure(&self) -> Result<BTreeSet<String>> {
+        #[derive(Deserialize)]
+        struct Audit {
+            // An empty one is a list.
+            advisories: Value,
+        }
+        let mut cmd = self.command(&self.root.join(MANIFEST))?;
+        cmd.args(["audit", "--locked", "--format=json", "--abandoned=ignore"]);
+        // It fails when it finds any.
+        let output = cmd.output().wrap_err("running composer audit")?;
+        let Ok(audit) = serde_json::from_slice::<Audit>(&output.stdout) else {
+            debug!("composer audit failed with {}", output.status);
+            return Ok(BTreeSet::new());
+        };
+        let names = audit.advisories.as_object().into_iter();
+        let names = names.flat_map(|advisories| advisories.keys());
+        Ok(names.map(|name| name.to_ascii_lowercase()).collect())
+    }
+
+    /// The packages that cannot be updated because Composer refuses every version
+    /// they could have, also the locked one. Naming one of them makes the update of
+    /// all the others fail.
+    fn blocked(&self, raises: &[Raise], held: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+        let insecure = self.insecure()?;
+        let insecure: BTreeSet<_> = insecure
+            .intersection(&self.selected())
+            .filter(|name| !held.contains(*name))
+            .cloned()
+            .collect();
+        if insecure.is_empty() {
+            return Ok(insecure);
+        }
+        let all: BTreeSet<_> = held.union(&insecure).cloned().collect();
+        let fits = |raises: &[Raise], kept: &BTreeSet<String>| {
+            let raises = raises.iter();
+            let raises = raises.filter(|raise| !kept.contains(&raise.from.name));
+            match self.resolve(&raises.cloned().collect_vec(), kept) {
+                Err(err) if is_conflict(&err) => Ok(false),
+                resolved => resolved.map(|_| true),
+            }
+        };
+        // A fix can need the requirement of another package raised, unless one of
+        // those raises is itself in the way.
+        let own = raises.iter();
+        let own = own.filter(|raise| insecure.contains(&raise.from.name));
+        let own = own.cloned().collect_vec();
+        let total = raises.len();
+        let raises = match fits(raises, &all)? {
+            true => raises,
+            false if own.len() < raises.len() && fits(&own, &all)? => &own,
+            // What fails without them too is not about them.
+            false => return Ok(BTreeSet::new()),
+        };
+        // Often a single one is in the way of the rest, which can need each other.
+        // Without some of the raises, it can also be none.
+        if raises.len() < total && fits(raises, held)? {
+            return Ok(BTreeSet::new());
+        }
+        if insecure.len() > 2 {
+            for name in &insecure {
+                let one = BTreeSet::from([name.clone()]);
+                if fits(raises, &(held | &one))? {
+                    return Ok(one);
+                }
+            }
+        }
+        let mut kept = all;
+        for name in &insecure {
+            kept.remove(name);
+            if !fits(raises, &kept)? {
+                kept.insert(name.clone());
+            }
+        }
+        Ok(kept.difference(held).cloned().collect())
+    }
+
+    /// The packages that an update for advisories would move to a version without
+    /// the fix.
+    fn unfixed(&self, resolved: &Resolved) -> BTreeSet<String> {
+        if !self.opts.security {
+            return BTreeSet::new();
+        }
+        let selected = self.selected();
+        let moved = self.moved(resolved);
+        let moved =
+            moved.filter(|(name, _, new)| selected.contains(*name) && !self.is_fixed(name, new));
+        moved.map(|(name, ..)| name.clone()).collect()
+    }
+
+    /// The packages that an update for advisories would move to a version with an
+    /// advisory of its own, also those that only come along, or to one that brings
+    /// in another package with an advisory. Composer refuses such versions itself
+    /// from 2.9 on.
+    async fn vulnerable(&self, resolved: &Resolved) -> Result<BTreeSet<String>> {
+        let mut vulnerable = BTreeSet::new();
+        if !self.opts.security {
+            return Ok(vulnerable);
+        }
+        for (name, old, new) in self.moved(resolved) {
+            if new.is_public() {
+                let (from, to) = (&old.version, &new.version);
+                if !self.known.is_safe(name, from, to).await? {
+                    vulnerable.insert(name.clone());
+                }
+            }
+        }
+        for (name, new) in &resolved.locked {
+            if self.project.locked.contains_key(name)
+                || !new.is_public()
+                || self.known.is_clean(name, &new.version).await?
+            {
+                continue;
+            }
+            let users = self.bringing(name, resolved);
+            ensure!(
+                !users.is_empty(),
+                "the update adds {name} {}, which has an advisory",
+                new.version
+            );
+            vulnerable.extend(users);
+        }
+        Ok(vulnerable)
+    }
+
+    /// The requirements that keep out every fix, each raised to the first one.
+    fn fix_raises(&self, selected: &BTreeSet<String>) -> Vec<Raise> {
+        let required = self.project.required.iter();
+        let required = required.filter(|required| selected.contains(&required.name));
+        let raises = required.filter_map(|required| {
+            let single = Single::parse(&required.text)?;
+            let fixes = self.fixes_for(&required.name).into_iter();
+            let fixes = fixes.filter_map(|fix| Some((fix.to_string(), version(&fix.to_string())?)));
+            let fixes = fixes.collect_vec();
+            if fixes.iter().any(|(_, fix)| single.allows(fix)) {
+                return None;
+            }
+            let (text, fix) = fixes.first()?;
+            let old = version(&self.project.locked[&required.name].version)?;
+            Some(Raise {
+                from: required.clone(),
+                to: single.moved(text)?,
+                breaking: breaking(&old, fix),
+            })
+        });
+        raises.collect()
     }
 
     /// The requirements that keep out a newer release, with the ones that wait
@@ -946,41 +1162,77 @@ impl Update<'_> {
         Ok(fitting)
     }
 
-    fn plan(&self) -> Result<Plan> {
+    async fn plan(&mut self) -> Result<Plan> {
         let selected = self.selected();
-        // A young release the project has already stays.
+        // A young release the project has already stays, unless another fixes it.
         let young = selected.iter().filter(|name| {
             let locked = &self.project.locked[*name];
-            locked.date().is_some() && self.is_young(name, locked)
+            locked.date().is_some()
+                && self.is_young(name, locked)
+                && self.fixes_for(name).is_empty()
         });
         let mut held: BTreeSet<String> = young.cloned().collect();
         let (mut raises, mut waiting) = match self.opts.bump {
+            true if self.opts.security => (self.fix_raises(&selected), BTreeSet::new()),
             true => self.raises(&selected)?,
             false => Default::default(),
         };
         let mut checked = false;
+        let mut audited = false;
         let mut rounds = 0;
         let resolved = loop {
             raises.retain(|raise| !held.contains(&raise.from.name));
             let resolved = match self.resolve(&raises, &held) {
+                Err(err) if !audited && is_conflict(&err) => {
+                    audited = true;
+                    let blocked = self.blocked(&raises, &held)?;
+                    if blocked.is_empty() && (raises.is_empty() || checked) {
+                        return Err(err);
+                    }
+                    for name in &blocked {
+                        let version = &self.project.locked[name].version;
+                        warn!(
+                            "keeping {name} {version}, which has an advisory: Composer cannot update it on its own to a release without one that the requirements and the release age allow"
+                        );
+                    }
+                    waiting.extend(blocked.iter().cloned());
+                    held.extend(blocked);
+                    continue;
+                }
                 Err(err) if !raises.is_empty() && !checked && is_conflict(&err) => {
                     debug!("not every requirement can be raised at once: {err:#}");
                     raises = self.fitting(raises, &held)?;
                     checked = true;
+                    audited = false;
                     continue;
                 }
                 resolved => resolved?,
             };
-            let late = self.too_new(&resolved)?;
+            let mut late = self.too_new(&resolved)?;
+            late.extend(self.unfixed(&resolved));
             if late.is_empty() {
-                break resolved;
+                let vulnerable = self.vulnerable(&resolved).await?;
+                if vulnerable.is_empty() {
+                    break resolved;
+                }
+                let known = self.capped.len();
+                self.capped.extend(vulnerable.iter().cloned());
+                if self.capped.len() > known {
+                    checked = false;
+                    audited = false;
+                    continue;
+                }
+                // Their fixes bring in one with an advisory too.
+                late = vulnerable;
             }
             rounds += 1;
             let known = held.len();
             waiting.extend(late.iter().cloned());
             held.extend(late);
-            // Leaving out a package can let others move that could not before.
+            // Leaving out a package can let others move that could not before, or
+            // leave one without a version.
             checked = false;
+            audited = false;
             ensure!(
                 held.len() > known && rounds < ROUNDS,
                 "Composer found no update that keeps to the minimum release age"
@@ -998,6 +1250,15 @@ impl Update<'_> {
                 ),
                 (None, _) => bail!("the update adds {name}, which is excluded"),
                 (_, None) => bail!("the update removes {name}, which is excluded"),
+            }
+        }
+        // An update for advisories reports those itself.
+        for name in selected.iter().filter(|_| !self.opts.security) {
+            let is_left = after.get(name).is_some_and(|new| !self.is_fixed(name, new));
+            if let Some(fix) = self.fixes_for(name).first().filter(|_| is_left) {
+                warn_once!(
+                    "{name} {fix} fixes an advisory, but is not taken: a requirement, another package or the release age holds it back"
+                );
             }
         }
         let raised: BTreeMap<_, _> = raises.iter().map(|r| (&r.from.name, r)).collect();
@@ -1103,8 +1364,9 @@ fn release(text: &str) -> Option<(u64, u64)> {
     Some((caps[1].parse().ok()?, caps[2].parse().ok()?))
 }
 
-/// Adds `names` to the packages the cooldown policy in `config` ignores.
-fn exempt(config: &mut Value, names: &[String]) {
+/// Adds `names` to the packages the cooldown policy in `config` ignores, and the
+/// versions `fixes` has of others.
+fn exempt(config: &mut Value, names: &[String], fixes: &BTreeMap<String, String>) {
     // PHP writes an empty table as [].
     fn table<'a>(value: &'a mut Value, key: &str) -> &'a mut Value {
         if !value.is_object() {
@@ -1124,6 +1386,18 @@ fn exempt(config: &mut Value, names: &[String]) {
     }
     for name in names {
         *table(ignore, name) = Value::from(REASON);
+    }
+    for (name, versions) in fixes {
+        let rule = serde_json::json!({"constraint": versions, "reason": REASON});
+        let known = ignore.get(name).cloned();
+        *table(ignore, name) = match known {
+            None => rule,
+            // One with rules of its own keeps those.
+            Some(Value::Array(rules)) => rules.into_iter().chain([rule]).collect(),
+            Some(own @ Value::Object(_)) => Value::Array(vec![own, rule]),
+            // Any version of it is exempt.
+            Some(any) => any,
+        };
     }
 }
 
@@ -1147,29 +1421,6 @@ mod tests {
     }
 
     #[test]
-    fn versions_order_as_composer_has_them() {
-        let ordered = [
-            "0.9",
-            "1.0.0-alpha1",
-            "1.0.0-beta.2",
-            "1.0.0-beta.10",
-            "1.0.0RC1",
-            "v1.0",
-            "1.0.0-patch1",
-            "1.0.0.1",
-            "1.10",
-            "20240101",
-        ];
-        for pair in ordered.windows(2) {
-            assert!(v(pair[0]) < v(pair[1]), "{pair:?}");
-        }
-        assert_eq!(v("1.0"), v("v1.0.0.0"));
-        for branch in ["dev-main", "1.x-dev", "1.0.0-dev", ""] {
-            assert_eq!(version(branch), None, "{branch}");
-        }
-    }
-
-    #[test]
     fn a_branch_has_no_date() {
         let locked = |version: &str| -> Locked {
             let time = "2020-01-01T00:00:00+00:00";
@@ -1183,19 +1434,6 @@ mod tests {
         }
         for release in ["1.0.0", "v1.0.0-beta1"] {
             assert!(locked(release).date().is_some(), "{release}");
-        }
-    }
-
-    #[test]
-    fn breaking_is_what_a_caret_keeps_out() {
-        for (old, new, expected) in [
-            ("1.2.0", "1.9.0", false),
-            ("1.2.0", "2.0.0", true),
-            ("0.2.1", "0.2.9", false),
-            ("0.2.1", "0.3.0", true),
-            ("0.0.1", "0.0.2", true),
-        ] {
-            assert_eq!(breaking(&v(old), &v(new)), expected, "{old} {new}");
         }
     }
 
@@ -1280,7 +1518,7 @@ mod tests {
             ),
         ] {
             let mut config: Value = serde_json::from_str(config).unwrap();
-            exempt(&mut config, &names);
+            exempt(&mut config, &names, &BTreeMap::new());
             let ignore = config["config"]["policy"]["cooldown"]["ignore"].clone();
             let found = ignore.as_object().unwrap().keys().cloned().collect_vec();
             let expected = others
@@ -1290,6 +1528,58 @@ mod tests {
                 .collect_vec();
             assert_eq!(found.into_iter().sorted().collect_vec(), expected);
         }
+    }
+
+    #[test]
+    fn a_fix_is_exempt_next_to_the_rules_of_its_package() {
+        let fixes = BTreeMap::from([("acme/log".to_string(), "1.0.1 || v1.0.0".to_string())]);
+        let rule = serde_json::json!({
+            "constraint": "1.0.1 || v1.0.0",
+            "reason": "exempt from the release age of mise",
+        });
+        let own = serde_json::json!({"constraint": "^2.0"});
+        for (ignore, expected) in [
+            (serde_json::json!(null), rule.clone()),
+            (serde_json::json!({"a/b": null}), rule.clone()),
+            (
+                serde_json::json!({"acme/log": own}),
+                serde_json::json!([own, rule]),
+            ),
+            (
+                serde_json::json!({"acme/log": [own]}),
+                serde_json::json!([own, rule]),
+            ),
+            // What is exempt already stays so.
+            (serde_json::json!({"acme/log": null}), Value::Null),
+            (serde_json::json!({"acme/log": "why"}), "why".into()),
+        ] {
+            let mut config =
+                serde_json::json!({"config": {"policy": {"cooldown": {"ignore": ignore}}}});
+            exempt(&mut config, &[], &fixes);
+            let found = &config["config"]["policy"]["cooldown"]["ignore"]["acme/log"];
+            assert_eq!(*found, expected, "{ignore}");
+        }
+    }
+
+    #[test]
+    fn only_releases_on_packagist_are_public() {
+        let packages = |version: &str, more: &str| {
+            let lock = format!(
+                r#"{{"packages": [{{"name": "Acme/Log", "version": "{version}"{more}}}]}}"#
+            );
+            packages(&lock).unwrap()
+        };
+        let public = r#", "notification-url": "https://packagist.org/downloads/""#;
+        let other = r#", "notification-url": "https://satis.corp.example/downloads/""#;
+        let found =
+            |version: &str, source| vec![("acme/log".to_string(), version.to_string(), source)];
+        assert_eq!(
+            packages("v1.0.0", public),
+            found("v1.0.0", Some(Source::Packagist))
+        );
+        assert_eq!(packages("v1.0.0", other), found("v1.0.0", None));
+        assert_eq!(packages("v1.0.0", ""), found("v1.0.0", None));
+        assert_eq!(packages("dev-main", public), found("dev-main", None));
     }
 
     #[test]

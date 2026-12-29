@@ -18,7 +18,7 @@ use crate::http::same_server;
 const NUGET_ORG: &str = "https://api.nuget.org/v3/index.json";
 
 /// NuGet takes any of these, and one of them on a file system without case.
-const NAMES: [&str; 3] = ["nuget.config", "NuGet.config", "NuGet.Config"];
+pub(super) const NAMES: [&str; 3] = ["nuget.config", "NuGet.config", "NuGet.Config"];
 
 /// Where packages come from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

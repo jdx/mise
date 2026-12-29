@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,6 +10,9 @@ use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPack
 use crate::options::ManagerPackageOptions;
 use jdx_err::Result;
 use mise_ui::sudo;
+
+/// Android has apt in Termux.
+const SUPPORTED_OS: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 #[derive(Default)]
 pub struct AptManager {
@@ -31,8 +34,7 @@ impl AptManager {
     /// fresh container/VM case: no package lists at all, so any install would
     /// fail with "Unable to locate package"
     fn lists_missing(&self) -> bool {
-        let lists = Path::new("/var/lib/apt/lists");
-        !mise_util::file::ls(lists)
+        !mise_util::file::ls(&lists_dir())
             .unwrap_or_default()
             .iter()
             .any(|p| {
@@ -158,18 +160,49 @@ impl AptManager {
     fn update(&self, opts: &InstallOpts) -> Result<()> {
         let args = vec!["update".to_string()];
         if opts.dry_run {
-            miseprintln!(
-                "{}",
-                sudo::argv_with_env("apt-get", &args, &debian_frontend()).join(" ")
-            );
+            miseprintln!("{}", apt_get_argv(&args).join(" "));
             return Ok(());
         }
-        sudo::run("apt-get", &args, &debian_frontend())
+        run_apt_get(&args)
     }
+}
+
+/// Where apt keeps its package lists. Termux has its whole system under
+/// `$PREFIX`, which it sets in every session.
+fn lists_dir() -> PathBuf {
+    let lists = "var/lib/apt/lists";
+    if cfg!(target_os = "android") {
+        let prefix = std::env::var_os("PREFIX")
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or_else(|| "/data/data/com.termux/files/usr".into());
+        return Path::new(&prefix).join(lists);
+    }
+    Path::new("/").join(lists)
 }
 
 fn debian_frontend() -> Vec<(String, String)> {
     vec![("DEBIAN_FRONTEND".to_string(), "noninteractive".to_string())]
+}
+
+/// The command [`run_apt_get`] would run, for `--dry-run`.
+fn apt_get_argv(args: &[String]) -> Vec<String> {
+    if cfg!(target_os = "android") {
+        return std::iter::once("apt-get".to_string())
+            .chain(args.iter().cloned())
+            .collect();
+    }
+    sudo::argv_with_env("apt-get", args, &debian_frontend())
+}
+
+/// Run `apt-get` with the privileges it needs to change packages: root, except
+/// on Android. Termux's packages belong to the user and its apt refuses to run
+/// as root, so there it never goes through an elevator, not even one that
+/// other bootstrap steps use on a rooted device.
+pub(crate) fn run_apt_get(args: &[String]) -> Result<()> {
+    if cfg!(target_os = "android") {
+        return sudo::run_unelevated("apt-get", args, &debian_frontend());
+    }
+    sudo::run("apt-get", args, &debian_frontend())
 }
 
 /// Packages mise moved onto a declared `[bootstrap.apt.sources]` source, as
@@ -473,7 +506,7 @@ impl SystemPackageManager for AptManager {
     }
 
     fn is_available(&self) -> bool {
-        cfg!(target_os = "linux") && mise_util::file::which("apt-get").is_some()
+        SUPPORTED_OS && mise_util::file::which("apt-get").is_some()
     }
 
     /// `curl` and `curl:<native arch>` are one package, so a config that
@@ -486,10 +519,10 @@ impl SystemPackageManager for AptManager {
     }
 
     fn unavailable_reason(&self) -> String {
-        if cfg!(target_os = "linux") {
+        if SUPPORTED_OS {
             "apt-get not found".to_string()
         } else {
-            "only available on linux".to_string()
+            "only available on linux and android".to_string()
         }
     }
 
@@ -670,13 +703,10 @@ impl SystemPackageManager for AptManager {
             self.update(opts)?;
         }
         if opts.dry_run {
-            miseprintln!(
-                "{}",
-                sudo::argv_with_env("apt-get", &args, &debian_frontend()).join(" ")
-            );
+            miseprintln!("{}", apt_get_argv(&args).join(" "));
             return Ok(());
         }
-        sudo::run("apt-get", &args, &debian_frontend())?;
+        run_apt_get(&args)?;
         self.record_installed_from_sources(pkgs).await;
         Ok(())
     }
@@ -699,13 +729,10 @@ impl SystemPackageManager for AptManager {
             None => p.name.clone(),
         }));
         if opts.dry_run {
-            miseprintln!(
-                "{}",
-                sudo::argv_with_env("apt-get", &args, &debian_frontend()).join(" ")
-            );
+            miseprintln!("{}", apt_get_argv(&args).join(" "));
             return Ok(());
         }
-        sudo::run("apt-get", &args, &debian_frontend())?;
+        run_apt_get(&args)?;
         self.record_installed_from_sources(pkgs).await;
         Ok(())
     }
@@ -742,13 +769,10 @@ impl SystemPackageManager for AptManager {
         let mut args = vec!["-y".to_string()];
         args.extend(super::apt_prune::remove_names_args(names));
         if opts.dry_run {
-            miseprintln!(
-                "{}",
-                sudo::argv_with_env("apt-get", &args, &debian_frontend()).join(" ")
-            );
+            miseprintln!("{}", apt_get_argv(&args).join(" "));
             return Ok(());
         }
-        sudo::run("apt-get", &args, &debian_frontend())
+        run_apt_get(&args)
     }
 }
 

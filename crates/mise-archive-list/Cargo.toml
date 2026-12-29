@@ -13,7 +13,7 @@ bzip2 = "0.6"
 flate2 = "1"
 hex = "0.4"
 jdx-tar = { version = "1.2", default-features = false }
-lzma-rust2 = { version = "0.26", default-features = false, features = [
+lzma-rust2 = { version = "0.27", default-features = false, features = [
   "std",
   "xz",
   "encoder",

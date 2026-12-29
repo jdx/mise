@@ -11,7 +11,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 - [`tool_alias`](https://mise.jdx.dev/configuration/reference/tool_alias.md): Tool version aliases (8 keys). Guide: [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.html)
 - [`tool_config`](https://mise.jdx.dev/configuration/reference/tool_config.md): policy for tools declared by this config root (1 key). Guide: [Tool policy](https://mise.jdx.dev/configuration.html#tool-config)
 - [`plugins`](https://mise.jdx.dev/configuration/reference/plugins.md): plugins to use (1 key). Guide: [Plugins](https://mise.jdx.dev/configuration.html#plugins)
-- [`wrappers`](https://mise.jdx.dev/configuration/reference/wrappers.md): commands that intercept a binary name before delegating to the active toolset (5 keys). Guide: [Command wrappers](https://mise.jdx.dev/dev-tools/shims.html#command-wrappers)
+- [`wrappers`](https://mise.jdx.dev/configuration/reference/wrappers.md): commands that intercept a binary name before delegating to the active toolset (7 keys). Guide: [Command wrappers](https://mise.jdx.dev/dev-tools/shims.html#command-wrappers)
 - [`upgrade_prs`](https://mise.jdx.dev/configuration/reference/upgrade_prs.md): groups that split `mise upgrade --pr` into one pull request each (30 keys). Guide: [Update pull requests](https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups)
 
 ## Environment
