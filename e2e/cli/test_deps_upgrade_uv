@@ -1,0 +1,401 @@
+#!/usr/bin/env bash
+
+# `mise deps upgrade uv`: --bump raises the requirements in pyproject.toml, and
+# --package and --exclude-package choose what moves, with the real uv and an
+# index of our own. uv does every lookup, so a package of a private index is
+# never asked for elsewhere.
+export MISE_EXPERIMENTAL=1
+YOUNG=$(date -u +%Y-%m-%d)
+cat >index.json <<JSON
+{
+  "public": {
+    "django": {"4.2": {}, "4.2.9": {}, "5.2.1": {}, "6.1.2": {"python": ">=3.12"}, "7.0rc1": {}},
+    "packaging": {"23.0": {}, "26.4": {}, "27.0": {"time": "$YOUNG"}},
+    "helper": {"1.0": {}, "1.1": {}, "2.0": {}},
+    "needs-helper": {"1.0": {"requires": ["helper>=1"]}, "2.0": {"requires": ["helper>=1.1"]}},
+    "modern": {"1.0": {"python": ">=3.13"}},
+    "numpy": {"1.26": {}, "2.3": {}},
+    "pair-a": {"1.0": {"requires": ["pair-b==1.0"]}, "1.1": {"requires": ["pair-b==1.0"]}, "2.0": {"requires": ["pair-b==2.0"]}},
+    "pair-b": {"1.0": {}, "2.0": {}},
+    "pytest": {"7.4.4": {}, "9.2.0": {}},
+    "member-plugin": {"0.1": {}, "1.0": {"requires": ["member>=1"]}, "2.0": {"requires": ["member>=2"]}},
+    "own-plugin": {"0.1": {}, "1.0": {"requires": ["own>=1"]}, "2.0": {"requires": ["own>=2"]}},
+    "dynamic-plugin": {"0.1": {}, "1.0": {"requires": ["dynamic>=1"]}},
+    "internal": {"99.0": {}}
+  },
+  "private": {"internal": {"1.0": {}, "1.5": {}, "2.0": {}}}
+}
+JSON
+start_http_server --handler "$TEST_ROOT/helpers/scripts/python_index.py" "$PWD/index.json" "$PWD/log"
+URL="http://127.0.0.1:$HTTP_PORT"
+export UV_INDEX_CORP_USERNAME=user UV_INDEX_CORP_PASSWORD=secret
+export UV_CACHE_DIR="$PWD/uv-cache"
+
+mkdir app
+cd app || exit 1
+mise use uv@0.14.0
+cat >pyproject.toml <<TOML
+[project]
+name = "app"
+version = "1.0"
+requires-python = ">=3.10"
+dependencies = [
+  "Django >=4.2,<5",  # the framework
+  'packaging==23.0',
+  "internal~=1.0",
+  "numpy<2 ; python_version < '3.12'",
+  "numpy>=2 ; python_version >= '3.12'",
+]
+
+[dependency-groups]
+dev = ["needs_helper<2", "pytest~=7.0"]
+
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+
+[[tool.uv.index]]
+name = "corp"
+url = "$URL/private/simple"
+explicit = true
+
+[tool.uv.sources]
+internal = { index = "corp" }
+TOML
+cp pyproject.toml original.toml
+mise x -- uv lock
+# The versions uv.lock has of a package.
+locked() {
+  awk -v name="name = \"$1\"" '$0 == name { getline; gsub(/version = |"/, ""); print }' uv.lock | sort | xargs
+}
+export -f locked
+assert "locked internal" "1.5"
+cp uv.lock original.lock
+reset() {
+  cp original.toml pyproject.toml
+  cp original.lock uv.lock
+}
+
+# A preview says what it would raise and writes nothing. Django 6 needs a newer
+# Python than the project does, and a release candidate is not a release.
+: >../log
+assert_json "mise deps upgrade uv --bump --dry-run --json" '[
+  {"path":"pyproject.toml","name":"django","from":">=4.2,<5","to":">=5.2,<6","breaking":true},
+  {"path":"pyproject.toml","name":"packaging","from":"==23.0","to":"==27.0","breaking":true},
+  {"path":"pyproject.toml","name":"internal","from":"~=1.0","to":"~=2.0","breaking":true},
+  {"path":"pyproject.toml","name":"needs-helper","from":"<2","to":"<3","breaking":true},
+  {"path":"pyproject.toml","name":"pytest","from":"~=7.0","to":"~=9.2","breaking":true}
+]'
+assert "cmp pyproject.toml original.toml && cmp uv.lock original.lock"
+assert_contains "cat ../log" "private internal"
+assert_not_contains "cat ../log" "public internal"
+assert_contains "mise deps upgrade uv --bump --dry-run 2>&1" "leaving the requirement of numpy as it is"
+# The name of the project itself can be among the excluded ones.
+assert_contains "mise deps upgrade uv --bump --exclude-package 'app*' --dry-run" "pytest ~=7.0 -> ~=9.2"
+
+# Only the requirements change, and only their packages move.
+mise deps upgrade uv --bump --package Django --package packaging --minimum-release-age 7d
+assert "diff original.toml pyproject.toml || true" '6,7c6,7
+<   "Django >=4.2,<5",  # the framework
+<   '"'packaging==23.0'"',
+---
+>   "Django >=5.2,<6",  # the framework
+>   '"'packaging==26.4'"','
+assert "locked packaging" "26.4"
+assert "locked internal" "1.5"
+assert "locked pytest" "7.4.4"
+assert "mise deps upgrade uv --bump --package django --minimum-release-age 7d --dry-run --json" "[]"
+
+# Names to leave out, as a glob.
+reset
+mise deps upgrade uv --bump --exclude-package 'needs_*' --exclude-package django
+assert_contains "cat pyproject.toml" '"Django >=4.2,<5"'
+assert_contains "cat pyproject.toml" '"needs_helper<2", "pytest~=9.2"'
+assert "locked needs-helper" "1.0"
+assert "locked internal" "2.0"
+assert_fail_contains "mise deps upgrade uv --bump --package numpy" "several requirements"
+assert_fail_contains "mise deps upgrade uv --bump --package unknown" "no supported requirement"
+
+# Without --bump, the same options limit what a refresh moves.
+reset
+sed -i.bak 's/^version = "4.2.9"$/version = "4.2"/; s/django-4.2.9/django-4.2/; s/^version = "1.5"$/version = "1.0"/' uv.lock
+sed -i.bak '/django-4.2-\|internal-1.5/d' uv.lock
+mise x -- uv lock
+cp uv.lock older.lock
+assert "locked django" "4.2"
+mise deps upgrade uv --package django
+assert "locked django" "4.2.9"
+assert "locked internal" "1.0"
+cp older.lock uv.lock
+mise deps upgrade uv --exclude-package django
+assert "locked django" "4.2"
+assert "locked internal" "1.5"
+
+# An excluded package that another update needs to move stops the update.
+reset
+sed -i.bak 's/"needs_helper<2"/"needs_helper<2", "helper==1.0"/' pyproject.toml
+mise x -- uv lock
+sed -i.bak 's/, "helper==1.0"//' pyproject.toml
+mise x -- uv lock
+assert "locked helper" "1.0"
+cp pyproject.toml before.toml
+cp uv.lock before.lock
+assert_fail_contains "mise deps upgrade uv --bump --package needs-helper --exclude-package helper" "helper is excluded"
+assert_fail_contains "mise deps upgrade uv --bump --package needs-helper --exclude-package helper --dry-run" "helper is excluded"
+assert "cmp pyproject.toml before.toml && cmp uv.lock before.lock"
+
+# What a package in a directory requires limits the release a bump takes.
+reset
+mkdir lib
+cat >lib/pyproject.toml <<'TOML'
+[project]
+name = "lib"
+version = "1.0"
+dependencies = ["django<6", "pytest<8"]
+TOML
+sed -i.bak 's/^dependencies = \[$/&"lib",/; s/^\[tool.uv.sources\]$/&\nlib = { path = "lib" }/; s/>=3.10/>=3.12/' pyproject.toml
+mise x -- uv lock
+mise deps upgrade uv --bump --package django --package pytest
+assert_contains "cat pyproject.toml" 'Django >=5.2,<6'
+assert_contains "cat pyproject.toml" 'pytest~=7.0'
+rm -r lib
+
+# A group with bump raises them too, and a breaking update gets its own branch.
+reset
+rm -f ./*.bak older.lock before.* original.*
+git init -q
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.python]
+uv = ["*"]
+bump = true
+breaking = "separate"
+exclude_packages = ["internal"]
+[upgrade_prs.groups.some]
+uv = ["django"]
+TOML
+git commit -qam groups
+plan="$(mise upgrade --pr --dry-run --json --group python)"
+assert_contains "jq -r '.[].branch' <<<'$plan'" "mise/upgrade-python--uv/django"
+assert_not_contains "jq -r '.[].branch' <<<'$plan'" "internal"
+# Two that only move together have no breaking update on their own. One gets the
+# update that fits, which is not called a breaking one.
+sed -i.bak 's/^dependencies = \[$/&"pair-a==1.0", "pair-b==1.0",/' pyproject.toml
+rm pyproject.toml.bak
+mise x -- uv lock
+git commit -qam pair
+plan="$(mise upgrade --pr --dry-run --json --group python 2>stderr)"
+assert "jq -c '[.[].packages[] | select(.name == \"pair-a\") | [.to, .breaking]]' <<<'$plan'" '[["==1.1",false]]'
+assert_not_contains "jq -r '.[].packages[] | select(.breaking) | .name' <<<'$plan'" "pair-"
+assert_contains "jq -r '.[].packages[].name' <<<'$plan'" "django"
+assert_contains "cat stderr" "no breaking update for pair-a"
+rm stderr
+# What a checkout would not have stops it before uv runs.
+git rm -q --cached uv.lock
+git commit -qm "remove the lockfile"
+assert_fail_contains "mise upgrade --pr --dry-run --group python" "commit uv.lock before updating"
+git add uv.lock
+git commit -qm "add it again"
+mkdir real
+printf '[project]\nname = "linked"\nversion = "1.0"\n' >real/pyproject.toml
+git add real
+ln -s real alias
+sed -i.bak 's/^dependencies = \[$/&"linked",/; s/^\[tool.uv.sources\]$/&\nlinked = { path = "alias" }/' pyproject.toml
+rm pyproject.toml.bak
+mise x -- uv lock
+git commit -qam linked
+assert_fail_contains "mise upgrade --pr --dry-run --group python" "commit alias before updating"
+git add alias
+git commit -qm alias
+assert_contains "mise upgrade --pr --dry-run --group python" "django"
+
+# uv.toml takes the place of [tool.uv], also from a directory above, and can name
+# an index by a relative path. A workspace is raised from its root, members too.
+mkdir -p ../nested/settings/packages/member
+cd ../nested/settings || exit 1
+mise use uv@0.14.0
+echo "index-url = \"$URL/public/simple\"" >../uv.toml
+cat >pyproject.toml <<'TOML'
+[project]
+name = "root"
+version = "1.0"
+requires-python = ">=3.12"
+dependencies = ["django==4.2", "member"]
+[tool.uv]
+package = false
+[tool.uv.workspace]
+members = ["packages/*"]
+[tool.uv.sources]
+member = { workspace = true }
+TOML
+cat >packages/member/pyproject.toml <<'TOML'
+[project]
+name = "member"
+version = "1.0"
+dependencies = ["helper~=1.0"]
+[build-system]
+requires = ["not-in-the-index"]
+build-backend = "none"
+[dependency-groups]
+new = ["modern==1.0"]
+[tool.uv]
+package = false
+[tool.uv.dependency-groups]
+new = { requires-python = ">=3.13" }
+TOML
+# A [tool.uv] table of the project's own hides the file above.
+assert_fail "mise x -- uv lock --offline"
+cp ../uv.toml uv.toml
+mise x -- uv lock
+assert_json "mise deps upgrade uv --bump --dry-run --json" '[
+  {"path":"pyproject.toml","name":"django","from":"==4.2","to":"==6.1.2","breaking":true},
+  {"path":"packages/member/pyproject.toml","name":"helper","from":"~=1.0","to":"~=2.0","breaking":true}
+]'
+cp pyproject.toml plain.toml
+cp packages/member/pyproject.toml member.toml
+# An index that only the member defines is the one its source names.
+sed -i.bak 's/"helper~=1.0"/&, "internal~=1.0"/' packages/member/pyproject.toml
+cat >>packages/member/pyproject.toml <<TOML
+[tool.uv.sources]
+internal = { index = "corp" }
+[[tool.uv.index]]
+name = "corp"
+url = "$URL/private/simple"
+explicit = true
+TOML
+mise x -- uv lock
+assert "locked internal" "1.5"
+assert_contains "mise deps upgrade uv --bump --dry-run" "internal ~=1.0 -> ~=2.0"
+cp member.toml packages/member/pyproject.toml
+# Extras of a member that uv locks apart are looked up apart.
+cat >>packages/member/pyproject.toml <<'TOML'
+[project.optional-dependencies]
+old = ["numpy==1.26"]
+new = ["numpy==2.3"]
+TOML
+sed -i.bak 's/^package = false$/&\nconflicts = [[{ package = "member", extra = "old" }, { package = "member", extra = "new" }]]/' pyproject.toml
+mise x -- uv lock
+assert "locked numpy" "1.26 2.3"
+assert_contains "mise deps upgrade uv --bump --dry-run" "helper ~=1.0 -> ~=2.0"
+# A directory that two of them name in different ways limits a bump, and no index
+# is asked for a member that a package there requires.
+mkdir ../tool
+cat >../tool/pyproject.toml <<'TOML'
+[project]
+name = "tool"
+version = "1.0"
+dependencies = ["member", "django<6"]
+TOML
+sed 's/"member"\]/"member", "tool"]/; s/^member = .*/&\ntool = { path = "..\/tool" }/' plain.toml >pyproject.toml
+sed 's/"helper~=1.0"/&, "tool"/' member.toml >packages/member/pyproject.toml
+cat >>packages/member/pyproject.toml <<'TOML'
+[tool.uv.sources]
+tool = { path = "../../../tool" }
+TOML
+mise x -- uv lock
+: >../../log
+assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==5.2.1"
+assert_contains "cat ../../log" "public django"
+assert_not_contains "cat ../../log" "member"
+mv plain.toml pyproject.toml
+mv member.toml packages/member/pyproject.toml
+mise x -- uv lock
+mise deps upgrade uv --bump
+assert_contains "cat packages/member/pyproject.toml" 'helper~=2.0'
+assert "locked helper" "2.0"
+rm uv.toml
+sed -i.bak '/^\[tool.uv\]$/d; /^package = false$/d; s/"django==6.1.2", "member"/"django==4.2"/; /^\[tool.uv/,$d' pyproject.toml
+mise x -- uv lock
+assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==6.1.2"
+
+# What the build backend of a project requires limits a bump too. uv.lock has it, so
+# a preview does not run that code. It does not have the version, which a package
+# that requires the project is not to be held back by.
+mkdir "$HOME/dynamic"
+cd "$HOME/dynamic" || exit 1
+mise use uv@0.14.0
+cat >pyproject.toml <<TOML
+[build-system]
+requires = []
+build-backend = "backend"
+backend-path = ["."]
+[project]
+name = "dynamic"
+requires-python = ">=3.12"
+dynamic = ["version", "dependencies", "optional-dependencies"]
+[dependency-groups]
+dev = ["django==4.2", "dynamic-plugin==0.1"]
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+TOML
+cat >backend.py <<'PY'
+import os
+def prepare_metadata_for_build_wheel(directory, settings=None):
+    open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ran"), "w").close()
+    os.makedirs(directory + "/dynamic-1.0.dist-info")
+    with open(directory + "/dynamic-1.0.dist-info/METADATA", "w") as f:
+        f.write("Metadata-Version: 2.1\nName: dynamic\nVersion: 1.0\nRequires-Dist: django<6\nProvides-Extra: a\nProvides-Extra: b\nRequires-Dist: helper<2; extra == 'a' or extra == 'b'\n")
+    return "dynamic-1.0.dist-info"
+prepare_metadata_for_build_editable = prepare_metadata_for_build_wheel
+def get_requires_for_build_wheel(settings=None):
+    return []
+get_requires_for_build_editable = get_requires_for_build_wheel
+def build_wheel(*args, **kwargs):
+    raise SystemExit("not to be built")
+build_editable = build_wheel
+PY
+mise x -- uv lock
+rm ran
+assert_contains "mise deps upgrade uv --bump --dry-run" "django ==4.2 -> ==5.2.1"
+assert_fail "test -e ran"
+mise deps upgrade uv --bump
+assert "locked django" "5.2.1"
+assert "locked dynamic-plugin" "1.0"
+
+# An extra can take in another one of the same release of the project.
+mkdir "$HOME/own"
+cd "$HOME/own" || exit 1
+mise use uv@0.14.0
+cat >pyproject.toml <<TOML
+[project]
+name = "own"
+version = "1.2"
+requires-python = ">=3.12"
+[project.optional-dependencies]
+web = ["django==4.2"]
+all = ["own[web]==1.2"]
+[dependency-groups]
+dev = ["own-plugin==0.1"]
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+TOML
+mise x -- uv lock
+mise deps upgrade uv --bump
+assert "locked django" "6.1.2"
+# The newest one that works with this version of the project.
+assert "locked own-plugin" "1.0"
+assert_contains "cat pyproject.toml" 'all = ["own[web]==1.2"]'
+
+# The same goes for the version of another member of the workspace.
+mkdir -p "$HOME/crew/member"
+cd "$HOME/crew" || exit 1
+mise use uv@0.14.0
+cat >pyproject.toml <<TOML
+[project]
+name = "crew"
+version = "1.0"
+requires-python = ">=3.12"
+dependencies = ["member-plugin==0.1"]
+[tool.uv.workspace]
+members = ["member"]
+[[tool.uv.index]]
+url = "$URL/public/simple"
+default = true
+TOML
+printf '[project]\nname = "member"\nversion = "1.4"\nrequires-python = ">=3.12"\n' >member/pyproject.toml
+mise x -- uv lock
+mise deps upgrade uv --bump
+assert "locked member-plugin" "1.0"
