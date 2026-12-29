@@ -689,9 +689,9 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     let notices = prepared.notices(&shell);
     let position = shell.position(selection);
     Ok(Activation {
+        needs_warning: !prepared.separate.is_empty(),
         env: Some(Arc::new(prepared.env(position))),
         notices,
-        needs_warning: !prepared.separate.is_empty(),
         watch,
     })
 }
