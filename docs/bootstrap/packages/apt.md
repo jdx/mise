@@ -1,5 +1,5 @@
 ---
-description: "Install and remove Debian, Ubuntu and Termux packages and apt sources with apt-get from mise.toml, including version pins."
+description: "Install and remove Debian, Ubuntu and Termux packages with apt-get from mise.toml, including version pins, and manage apt sources on Debian and Ubuntu."
 ---
 
 # Debian and Ubuntu packages (apt)

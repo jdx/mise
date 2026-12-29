@@ -627,7 +627,10 @@ fn uncovered_sections(config: &Config, environments: &[String]) -> Vec<Uncovered
             packages += bootstrap.packages.values().filter(|p| !p.is_skip()).count();
             repos += bootstrap.repos.values().filter(|repo| !repo.skip).count();
             compose += bootstrap.compose.values().filter(|p| !p.skip).count();
-            apt_sources += bootstrap.apt.sources.len();
+            // skipped on Android, so none were applied there
+            if !cfg!(target_os = "android") {
+                apt_sources += bootstrap.apt.sources.len();
+            }
             dnf_repos += bootstrap.dnf.repos.len();
         }
     }
