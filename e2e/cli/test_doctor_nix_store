@@ -19,6 +19,8 @@ store() {
 }
 export -f doctor store
 
+printf '[flake]\nshell = false\n' >mise.toml
+assert "store" "null"
 echo '[tools]' >mise.toml
 assert "store" "null"
 assert "doctor | grep -c '^nix_store:' || true" "0"
@@ -34,7 +36,7 @@ assert_fail "test -e $short"
 # An install has a folder in the store, and each names the other. The other
 # folder is what an interrupted removal leaves.
 slot=$MISE_DATA_DIR/installs/nix-probe/1.0
-mkdir -p "$slot" "$short/ab" "$short/cd"
+mkdir -p "$slot/bin" "$short/ab" "$short/cd"
 chmod 700 "$short" "$short/ab" "$short/cd"
 printf %s "$(cd "$MISE_DATA_DIR" && pwd -P)" >"$short/.mise-data"
 printf %s "$slot" | tee "$short/ab/.owner" >"$short/cd/.owner"
@@ -58,6 +60,15 @@ doctor --json >doctor.json
 assert "jq '.nix_store[0].usable' doctor.json" "false"
 assert_contains "jq '.warnings' doctor.json" "mise cannot use the Nix store $short: expected a private directory"
 chmod 700 "$short"
+
+# A file where the store would be, in a data directory with a short path.
+data=$(mktemp -d /tmp/mdXXXX)
+data=$(cd "$data" && pwd -P)
+echo >"$data/nix"
+MISE_DATA_DIR=$data doctor --json >doctor.json
+rm "$data/nix"
+rm -r "$data"
+assert "jq -c '.nix_store[0] | [.path, .usable]' doctor.json" "[\"$data/nix\",false]"
 
 # A folder of the user's own.
 mkdir -m 700 "$HOME/own"

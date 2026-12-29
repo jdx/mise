@@ -787,20 +787,12 @@ impl Doctor {
         config: &Arc<Config>,
         ts: &Toolset,
     ) -> Vec<backend::nix_store_report::StoreReport> {
-        let flake_env = env::PRISTINE_ENV
-            .get(crate::flake::FLAKE_ENV)
-            .is_some_and(|value| !value.trim().is_empty());
         let uses = backend::nix_store_report::Uses {
             tools: ts
                 .versions
                 .keys()
                 .any(|ba| ba.backend_type() == BackendType::Nix),
-            flakes: !crate::flake::turned_off()
-                && (flake_env
-                    || config
-                        .config_files
-                        .values()
-                        .any(|cf| cf.flake_config().is_some()))
+            flakes: crate::flake::wanted(config)
                 || config
                     .config_files
                     .values()

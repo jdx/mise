@@ -37,8 +37,11 @@ pub struct StoreReport {
     free_bytes: Option<u64>,
     /// Installed versions of `nix:` tools, from any project.
     tools: usize,
-    #[serde(skip)]
+    /// Whether mise removes unused packages from it.
     cleanup: bool,
+    /// mise never does that in this store, on any file system.
+    #[serde(skip)]
+    uncollected: bool,
 }
 
 /// The folders that hold, or will hold, what `uses` needs.
@@ -56,8 +59,11 @@ pub fn report(uses: Uses) -> Vec<StoreReport> {
             .canonicalize()
             .unwrap_or_else(|_| crate::file::desymlink_path(&dirs::DATA));
         let own = data.join("nix");
-        // A link leads to the short root.
-        let own_exists = own.is_dir() && !own.is_symlink();
+        // A link leads to the short root. Anything else that is not a folder is
+        // in the way.
+        let own_exists = own
+            .symlink_metadata()
+            .is_ok_and(|entry| !entry.is_symlink());
         let own_fits = if own_exists {
             prefer_data_path(&data, ALWAYS_FITS)
         } else {
@@ -67,8 +73,11 @@ pub fn report(uses: Uses) -> Vec<StoreReport> {
         };
         let own_needed = uses.tools && own_fits;
         if own_exists || own_needed {
-            let problem = own_exists.then(|| super::check_existing(&own, &data, false).err());
-            let store = inspect(own, problem.flatten(), false);
+            let problem = super::check_cleanup_paths(&own).and_then(|()| match own_exists {
+                true => super::check_existing(&own, &data, false),
+                false => Ok(()),
+            });
+            let store = inspect(own, problem.err(), false);
             stores.extend((own_needed || store.tools > 0).then_some(store));
         }
         match short_root() {
@@ -115,8 +124,9 @@ fn inspect(path: PathBuf, problem: Option<eyre::Report>, uncollected: bool) -> S
         file_system: file_system(place),
         free_bytes: volume.map(|v| v.f_bavail.saturating_mul(v.f_frsize)),
         tools: tools(&path),
-        cleanup: uncollected
-            || nix::sys::statfs::statfs(place).map_or(true, |volume| can_clean_up(&volume)),
+        cleanup: !uncollected
+            && nix::sys::statfs::statfs(place).map_or(true, |volume| can_clean_up(&volume)),
+        uncollected,
         path,
     }
 }
@@ -131,7 +141,12 @@ fn unusable(place: &Path) -> Option<String> {
         ));
     }
     #[cfg(target_os = "linux")]
-    if statvfs(place).is_ok_and(|v| v.f_flag.contains(rustix::fs::StatVfsMountFlags::NOEXEC)) {
+    let noexec =
+        statvfs(place).is_ok_and(|v| v.f_flag.contains(rustix::fs::StatVfsMountFlags::NOEXEC));
+    #[cfg(target_os = "macos")]
+    let noexec =
+        rustix::fs::statfs(place).is_ok_and(|v| v.f_flags & (nix::libc::MNT_NOEXEC as u32) != 0);
+    if noexec {
         return Some(format!(
             "{} is mounted with `noexec`, so programs in it cannot run",
             place.display()
@@ -159,7 +174,7 @@ fn file_system(place: &Path) -> Option<String> {
 
 /// Each installed version has a prefix in the root, whose `.owner` names the
 /// install folder that links back to it. An unfinished removal leaves one
-/// without the other.
+/// without the other, and an unfinished install has no `bin` yet.
 fn tools(root: &Path) -> usize {
     let Ok(entries) = root.read_dir() else {
         return 0;
@@ -172,7 +187,8 @@ fn tools(root: &Path) -> usize {
             private(prefix).is_ok()
                 && fs::read(prefix.join(".owner")).is_ok_and(|owner| {
                     let slot = PathBuf::from(std::ffi::OsString::from_vec(owner));
-                    fs::read_link(slot.join(".mise-nix")).is_ok_and(|link| link == *prefix)
+                    slot.join("bin").is_dir()
+                        && fs::read_link(slot.join(".mise-nix")).is_ok_and(|link| link == *prefix)
                 })
         })
         .count()
@@ -194,7 +210,7 @@ impl StoreReport {
         if let Some(free) = self.free_bytes {
             facts.push(format!("{} free on {on}", size(free)));
         }
-        if !self.cleanup {
+        if !self.cleanup && !self.uncollected {
             facts.push("no cleanup of unused packages on this file system".into());
         }
         format!("{}: {}", self.path.display(), facts.join(", "))
@@ -232,6 +248,7 @@ mod tests {
             free_bytes: Some(free),
             tools: 2,
             cleanup: true,
+            uncollected: false,
         }
     }
 
@@ -254,6 +271,10 @@ mod tests {
             "mise cannot use the Nix store /s: why"
         );
         assert!(report.line().starts_with("/s: not usable, 0 installed"));
+        report.cleanup = false;
+        assert!(report.line().contains("no cleanup"));
+        report.uncollected = true;
+        assert!(!report.line().contains("no cleanup"));
         assert!(store(5 << 20).warning().unwrap().contains("only 5.0 MiB"));
     }
 
@@ -262,10 +283,13 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
-        let prefix = |name: &str, linked: bool| -> Result<()> {
+        let prefix = |name: &str, linked: bool, finished: bool| -> Result<()> {
             let prefix = root.join(name);
             let slot = root.join(format!("slot-{name}"));
             fs::create_dir_all(&slot)?;
+            if finished {
+                fs::create_dir(slot.join("bin"))?;
+            }
             fs::create_dir(&prefix)?;
             fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))?;
             fs::write(prefix.join(".owner"), slot.to_str().unwrap())?;
@@ -274,8 +298,9 @@ mod tests {
             }
             Ok(())
         };
-        prefix("ab", true)?;
-        prefix("cd", false)?;
+        prefix("ab", true, true)?;
+        prefix("cd", false, true)?;
+        prefix("ef", true, false)?;
         fs::create_dir(root.join("store"))?;
         assert_eq!(tools(&root), 1);
         assert_eq!(tools(&root.join("none")), 0);

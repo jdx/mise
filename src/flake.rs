@@ -81,6 +81,17 @@ pub fn selection_in(files: &ConfigMap) -> Option<Selection> {
     })
 }
 
+/// Whether `config` or `MISE_FLAKE` asks for a flake's shell.
+#[cfg_attr(not(nix_store), allow(dead_code))]
+pub fn wanted(config: &Config) -> bool {
+    let named = PRISTINE_ENV
+        .get(FLAKE_ENV)
+        .is_some_and(|value| !value.trim().is_empty());
+    !turned_off()
+        && (named
+            || declared(&config.config_files).is_some_and(|(_, shell)| shell != FlakeShell::Off))
+}
+
 /// Why mise ignores the `[flake]` that `config` has, for a command that would
 /// prepare its shell.
 pub fn ignored(config: &Config) -> Option<String> {
