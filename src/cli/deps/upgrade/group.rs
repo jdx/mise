@@ -131,9 +131,9 @@ enum Affected {
     #[default]
     Nowhere,
     Lock(Box<ProjectLock>),
-    /// In workflows: these are the ones the update changes. It cannot fix another
-    /// one, which is held back, so neither does it wait for that.
-    Actions(Vec<actions::Vulnerable>, BTreeSet<PathBuf>),
+    /// In workflows: these are the ones in which the update changes each action. It
+    /// cannot fix another one, which is held back, so neither does it wait for that.
+    Actions(Vec<actions::Vulnerable>, BTreeSet<(String, PathBuf)>),
     Planned {
         provider: &'static str,
         exclude_paths: Vec<PathBuf>,
@@ -155,12 +155,16 @@ impl Security {
     ) -> Result<bool> {
         Ok(match &self.found {
             Affected::Nowhere => false,
-            Affected::Actions(_, paths) if paths.is_empty() => false,
             Affected::Lock(lock) => match read(lock.listing()) {
                 Some(text) => lock.is_fixed_in(name, &text).await?,
                 None => false,
             },
-            Affected::Actions(vulnerable, paths) => {
+            Affected::Actions(vulnerable, changed) => {
+                let changed = changed.iter().filter(|(action, _)| action == name);
+                let mut paths = changed.map(|(_, path)| path).peekable();
+                if paths.peek().is_none() {
+                    return Ok(false);
+                }
                 let Some(known) = ActionAdvisories::read().await? else {
                     return Ok(false);
                 };
@@ -170,7 +174,7 @@ impl Security {
                         actions::is_fixed_in(name, vulnerable, is_affected, &text)
                     })
                 };
-                paths.iter().all(is_fixed)
+                paths.all(is_fixed)
             }
             Affected::Planned {
                 provider,
@@ -976,10 +980,11 @@ impl Security {
                 self.limited.insert(name, why);
             }
         }
-        if let Affected::Actions(_, paths) = &mut self.found {
+        if let Affected::Actions(_, changed) = &mut self.found {
             let root = std::env::current_dir()?;
-            let changed = packages.iter().filter_map(|package| package.path.as_ref());
-            paths.extend(changed.map(|path| root.join(path)));
+            changed.extend(packages.iter().filter_map(|package| {
+                Some((package.name.clone(), root.join(package.path.as_ref()?)))
+            }));
         }
         Ok(())
     }
