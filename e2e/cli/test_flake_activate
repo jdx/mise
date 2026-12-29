@@ -170,12 +170,12 @@ done
 # Prepared again from another lock.
 cp "$project/flake.lock" ../flake.lock
 echo >>flake.lock
-project="$project" SEPARATE="a separate pin" bash -c prepare
+project="$project" SEPARATE="a separate pin" bash "$project/../prepare.sh"
 says mise x -- printenv FLAKE_ONLY
 prompt; said "a separate pin"
 silent mise x -- printenv FLAKE_ONLY
 cp ../flake.lock "$project/flake.lock"
-project="$project" SEPARATE="a separate pin" bash -c prepare
+project="$project" SEPARATE="a separate pin" bash "$project/../prepare.sh"
 prompt; said "a separate pin"
 # Hidden.
 eval "$(mise hook-env --force --quiet -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
@@ -188,7 +188,11 @@ eval "$(mise hook-env --force -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
 is "${FLAKE_ONLY-none}" none
 is "$(MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo ${FLAKE_ONLY-none}' 2>&1)" none
 SH
-export -f prepare
+# Not `export -f`: zsh on macOS does not pass exported functions on.
+{
+  declare -f prepare
+  echo prepare
+} >../prepare.sh
 in_shells
 export MISE_STATE_DIR="$PWD/../separate-state"
 assert_contains "mise env -s bash 2>&1" "a separate pin"
