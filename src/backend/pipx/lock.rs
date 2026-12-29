@@ -1,5 +1,6 @@
-//! Portable, wheel-only Python tool environments. uv owns dependency resolution;
-//! mise owns lock persistence, interpreter selection, and executable exposure.
+//! Portable Python tool environments, wheel-only except for the packages
+//! `allow_builds` names. uv owns dependency resolution; mise owns lock
+//! persistence, interpreter selection, and executable exposure.
 use super::*;
 use crate::lockfile::{GraphRef, NativeGraph, UvLock};
 use jdx_err::WrapErr;
@@ -556,16 +557,34 @@ impl PIPXBackend {
         Ok(cmd)
     }
 
+    /// Passes uv the config file the tool's options need, written to `dir`.
+    fn with_uv_config_file(
+        tv: &ToolVersion,
+        dir: &Path,
+        cmd: CmdLineRunner<'static>,
+    ) -> Result<CmdLineRunner<'static>> {
+        let raw = tv.request.options().literal();
+        let Some(uv_config) = PipxOptions::new(&raw).uv_config_file()? else {
+            return Ok(cmd);
+        };
+        // Not named uv.toml: uv must read it only because it is passed here.
+        let path = dir.join("mise-uv-config.toml");
+        crate::file::write(&path, toml::to_string(&uv_config)?)?;
+        Ok(cmd.arg("--config-file").arg(path))
+    }
+
     /// The Python range a published release declares, or an empty string when it
-    /// declares none.
+    /// declares none. `allow_sdist` lets a release without wheels answer with its
+    /// source distribution.
     async fn release_python_requirement(
         &self,
         registry: &str,
         package: &str,
         version: &str,
+        allow_sdist: bool,
     ) -> Result<String> {
         // JSON release metadata supplies the Python constraint without running a
-        // build backend. Simple-only indexes expose it on wheel links.
+        // build backend. Simple-only indexes expose it on file links.
         if is_json_api(registry) {
             let url = registry.replace("{}", &format!("{package}/{version}"));
             let (url, headers) = keyring::index_request(registry, &url).await?;
@@ -579,7 +598,7 @@ impl PIPXBackend {
             let (url, headers) =
                 keyring::index_request(registry, &registry.replace("{}", package)).await?;
             let html = HTTP_FETCH.get_html_with_headers(url, &headers).await?;
-            simple_index_python_requirement(package, version, &html)
+            simple_index_python_requirement(package, version, &html, allow_sdist)
         }
     }
 
@@ -773,6 +792,39 @@ impl PIPXBackend {
             .await
     }
 
+    /// The `uv lock` of the project in `dir`, with `build_args` deciding what it
+    /// may build to read metadata.
+    async fn uv_resolution_command(
+        &self,
+        config: &Arc<Config>,
+        tv: &ToolVersion,
+        uv: &Path,
+        dir: &Path,
+        python: &LockPython,
+        build_args: &[String],
+    ) -> Result<CmdLineRunner<'static>> {
+        let mut cmd = self
+            .uv_lock_command(config, tv, uv, dir)
+            .await?
+            .args(["lock", "--no-config"])
+            .args(build_args)
+            .args(Self::uv_exclude_newer_args(tv.before_date));
+        let exemption = self.uv_exempt_undated_release(config, tv).await;
+        if !exemption.is_empty() {
+            let (own, priority) = self.get_request_registry(config, &tv.request).await?;
+            let index = ToolIndex::new(&Self::registry_url_or_global(own.as_deref())?, priority)?;
+            let env = config.env().await?;
+            let uv_index = uv_index_of(tv, env.get("UV_INDEX"));
+            cmd = index.exempt(cmd, exemption, uv_index.as_deref());
+        }
+        cmd = Self::with_uv_config_file(tv, dir, python.apply(cmd))?;
+        let raw = tv.request.options().literal();
+        if let Some(value) = PipxOptions::new(&raw).dependency_prereleases()? {
+            cmd = cmd.args(["--prerelease", value]);
+        }
+        Ok(cmd)
+    }
+
     async fn resolve_uv_lock_scoped(
         &self,
         config: &Arc<Config>,
@@ -784,6 +836,7 @@ impl PIPXBackend {
         let registry = Self::registry_url_or_global(own.as_deref())?;
         let requirements = self.lock_requirements(tv)?;
         let sources = PipxOptions::new(&tv.request.options().literal()).sources()?;
+        let allow_builds = PipxOptions::new(&tv.request.options().literal()).allow_builds()?;
         // A tool pinned to its own index is looked up there: its name must never
         // reach the registry, which may not host it at all.
         let root_registry = self.root_registry(tv, &registry)?;
@@ -794,7 +847,12 @@ impl PIPXBackend {
             self.tool_name()
         };
         let root = match self
-            .release_python_requirement(&root_registry, &root_package, &tv.version)
+            .release_python_requirement(
+                &root_registry,
+                &root_package,
+                &tv.version,
+                allow_builds.allows(&super::normalize_package_name(&root_package)),
+            )
             .await
         {
             Ok(root) => root,
@@ -833,8 +891,9 @@ impl PIPXBackend {
             if sources.contains_key(&super::normalize_package_name(package)) {
                 continue;
             }
+            let allow_sdist = allow_builds.allows(&super::normalize_package_name(package));
             let mut release = self
-                .release_python_requirement(&registry, package, version)
+                .release_python_requirement(&registry, package, version, allow_sdist)
                 .await;
             // Only a registry that does not host the project falls through; one that
             // hosts it with unreadable metadata is the index uv will take it from.
@@ -843,7 +902,7 @@ impl PIPXBackend {
                 && let Some(fallback) = &fallback
             {
                 release = self
-                    .release_python_requirement(fallback, package, version)
+                    .release_python_requirement(fallback, package, version, allow_sdist)
                     .await;
             }
             match release {
@@ -877,53 +936,60 @@ impl PIPXBackend {
         // Resolve and replay against the interpreter the install will bind, not
         // whichever Python uv happens to find on PATH.
         let (lock_python, replay_python) = self.lock_python(config, tv).await?;
-        let mut cmd = self
-            .uv_lock_command(config, tv, &uv, temp.path())
-            .await?
-            .args(["lock", "--no-build", "--no-config"])
-            .args(Self::uv_exclude_newer_args(tv.before_date));
-        let exemption = self.uv_exempt_undated_release(config, tv).await;
-        if !exemption.is_empty() {
-            let (own, priority) = self.get_request_registry(config, &tv.request).await?;
-            let index = ToolIndex::new(&Self::registry_url_or_global(own.as_deref())?, priority)?;
-            let env = config.env().await?;
-            let uv_index = uv_index_of(tv, env.get("UV_INDEX"));
-            cmd = index.exempt(cmd, exemption, uv_index.as_deref());
+        // Reading the metadata of a source distribution can run its build, so try
+        // without any first: a package that has wheels for some platform locks
+        // that way, and its source distribution is recorded with them. Safe mode
+        // never runs a build here.
+        let wheels_only = AllowBuilds::None.lock_args();
+        let mut resolved = false;
+        if allow_builds != AllowBuilds::None && !Settings::safe_mode() {
+            let attempt = self
+                .uv_resolution_command(config, tv, &uv, temp.path(), &lock_python, &wheels_only)
+                .await?
+                .with_on_stderr(|line| debug!("{line}"))
+                .execute();
+            match attempt {
+                Ok(()) => resolved = true,
+                Err(err) => debug!(
+                    "{} does not lock from wheels alone, allowing builds: {err:#}",
+                    self.ba.short
+                ),
+            }
         }
-        cmd = lock_python.apply(cmd);
-        let raw = tv.request.options().literal();
-        if let Some(uv_config) = PipxOptions::new(&raw).uv_config_file()? {
-            // Not named uv.toml: uv must read it only because it is passed here.
-            let path = temp.path().join("mise-uv-config.toml");
-            crate::file::write(&path, toml::to_string(&uv_config)?)?;
-            cmd = cmd.arg("--config-file").arg(path);
+        if !resolved {
+            let build_args = if Settings::safe_mode() {
+                wheels_only
+            } else {
+                allow_builds.lock_args()
+            };
+            let cmd = self
+                .uv_resolution_command(config, tv, &uv, temp.path(), &lock_python, &build_args)
+                .await?;
+            self.execute_uv_resolution(cmd)?;
         }
-        if let Some(value) = PipxOptions::new(&raw).dependency_prereleases()? {
-            cmd = cmd.args(["--prerelease", value]);
-        }
-        self.execute_uv_resolution(cmd)?;
+        let graph_text = crate::file::read_to_string(temp.path().join("uv.lock"))?;
+        let graph: toml::Table = graph_text.parse()?;
         // `uv lock` resolves for every platform and interpreter, but the install
-        // replays the graph with `--no-build` on this one, so a graph that cannot
-        // be installed here must fail now instead of at the next `mise install`.
+        // replays the graph on this one and builds only what `allow_builds` names,
+        // so a graph that cannot be installed here must fail now instead of at the
+        // next `mise install`. The dry run itself builds nothing.
         let replay = self
             .uv_lock_command(config, tv, &uv, temp.path())
             .await?
             .args([
                 "sync",
                 "--frozen",
-                "--no-build",
                 "--no-config",
                 "--no-install-project",
                 "--dry-run",
             ])
+            .args(allow_builds.sync_args(graph_package_names(&graph)))
             .env("UV_PROJECT_ENVIRONMENT", temp.path().join(".venv"))
             .env_remove("UV_EXCLUDE_NEWER");
         replay_python
             .apply(replay)
             .execute()
-            .wrap_err("the dependency graph cannot be installed without building distributions")?;
-        let graph_text = crate::file::read_to_string(temp.path().join("uv.lock"))?;
-        let graph: toml::Table = graph_text.parse()?;
+            .wrap_err("the dependency graph cannot be installed without building distributions that `allow_builds` does not name")?;
         if let Some(requires_python) = graph.get("requires-python") {
             project
                 .get_mut("project")
@@ -972,6 +1038,7 @@ impl PIPXBackend {
             .get("package")
             .and_then(toml::Value::as_array)
             .ok_or_else(|| err!("missing uv packages"))?;
+        let allow_builds = PipxOptions::new(&tv.request.options().literal()).allow_builds()?;
         let mut root = false;
         let mut virtual_root = false;
         for package in packages {
@@ -1041,19 +1108,23 @@ impl PIPXBackend {
             let wheels = package
                 .get("wheels")
                 .and_then(toml::Value::as_array)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| {
-                    err!("{name} has no published wheels; Python graph locks require wheels")
-                })?;
-            for wheel in wheels {
-                let hash = wheel
-                    .get("hash")
-                    .and_then(toml::Value::as_str)
-                    .and_then(|h| h.strip_prefix("sha256:"));
-                if !hash.is_some_and(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit()))
-                {
-                    bail!("{name} has a wheel without a SHA256 hash");
-                }
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            // uv verifies what it builds against the hash too. Without the option
+            // the source distribution is never used, so nothing is asked of it.
+            let sdist = package
+                .get("sdist")
+                .filter(|_| allow_builds.allows(&Self::normalize_package_name(name)));
+            if wheels.is_empty() && sdist.is_none() {
+                bail!(
+                    "{name} has no published wheels; Python graph locks require wheels, or `allow_builds` to name a package that has a source distribution"
+                );
+            }
+            if !wheels.iter().all(has_sha256) {
+                bail!("{name} has a wheel without a SHA256 hash");
+            }
+            if !sdist.is_none_or(has_sha256) {
+                bail!("{name} has a source distribution without a SHA256 hash");
             }
         }
         if !root || !virtual_root {
@@ -1101,22 +1172,34 @@ impl PIPXBackend {
         crate::file::write(project.join("uv.lock"), lock.graph_text()?)?;
         ctx.pr
             .set_message("installing frozen Python dependencies".to_owned());
-        self.uv_lock_command(&ctx.config, tv, &uv, &project)
+        let raw = tv.request.options().literal();
+        let build_args = PipxOptions::new(&raw)
+            .allow_builds()?
+            .sync_args(graph_package_names(&lock.graph));
+        let mut cmd = self
+            .uv_lock_command(&ctx.config, tv, &uv, &project)
             .await?
             .args([
                 "sync",
                 "--frozen",
-                "--no-build",
                 "--no-config",
                 "--no-python-downloads",
                 "--no-install-project",
                 "--python",
             ])
             .arg(python)
+            .args(&build_args)
             .env("UV_PROJECT_ENVIRONMENT", project.join(".venv"))
-            .env_remove("UV_EXCLUDE_NEWER")
-            .with_pr(ctx.pr.as_ref())
-            .execute()?;
+            .env_remove("UV_EXCLUDE_NEWER");
+        // The graph does not hold what a build itself needs, such as setuptools, so
+        // uv resolves that now and the release-age cutoff has to apply to it.
+        if build_args != AllowBuilds::None.sync_args(std::iter::empty())
+            && ctx.before_date.is_some()
+        {
+            cmd = cmd.args(Self::uv_exclude_newer_args(ctx.before_date));
+            cmd = Self::with_uv_config_file(tv, &project, cmd)?;
+        }
+        self.execute_uv_resolution(cmd.with_pr(ctx.pr.as_ref()))?;
         let scripts = project
             .join(".venv")
             .join(if cfg!(windows) { "Scripts" } else { "bin" });
@@ -1166,6 +1249,26 @@ impl PIPXBackend {
     }
 }
 
+/// The packages of a uv graph other than mise's own project.
+fn graph_package_names(graph: &toml::Table) -> impl Iterator<Item = &str> {
+    graph
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|package| package.get("name")?.as_str())
+        .filter(|name| *name != PROJECT_NAME)
+}
+
+/// Whether an artifact of a uv graph carries a well-formed SHA256 hash.
+fn has_sha256(artifact: &toml::Value) -> bool {
+    artifact
+        .get("hash")
+        .and_then(toml::Value::as_str)
+        .and_then(|hash| hash.strip_prefix("sha256:"))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// The package and exact version of a requirement that pins one release across the
 /// whole interpreter range, or `None` when the requirement cannot narrow it.
 fn pinned_requirement(requirement: &str) -> Option<(&str, &str)> {
@@ -1213,11 +1316,17 @@ fn python_constraint(requires_python: &str) -> Option<String> {
     (!requires_python.is_empty()).then(|| requires_python.to_string())
 }
 
-fn simple_index_python_requirement(package: &str, version: &str, html: &str) -> Result<String> {
+fn simple_index_python_requirement(
+    package: &str,
+    version: &str,
+    html: &str,
+    allow_sdist: bool,
+) -> Result<String> {
     let links = regex!(r#"(?is)<a\s+(?:[^"'<>]|"[^"]*"|'[^']*')*>"#);
     let href = regex!(r#"(?i)href\s*=\s*["']([^"']+)["']"#);
     let python = regex!(r#"(?i)data-requires-python\s*=\s*["']([^"']*)["']"#);
-    let mut constraints = std::collections::BTreeSet::new();
+    let mut wheels = std::collections::BTreeSet::new();
+    let mut sdists = std::collections::BTreeSet::new();
     for link in links.find_iter(html) {
         let Some(url) = href.captures(link.as_str()).and_then(|c| c.get(1)) else {
             continue;
@@ -1227,8 +1336,12 @@ fn simple_index_python_requirement(package: &str, version: &str, html: &str) -> 
         };
         if PIPXBackend::version_from_distribution_filename(package, &filename).as_deref()
             == Some(version)
-            && filename.ends_with(".whl")
         {
+            let constraints = if filename.ends_with(".whl") {
+                &mut wheels
+            } else {
+                &mut sdists
+            };
             let value = python
                 .captures(link.as_str())
                 .and_then(|c| c.get(1))
@@ -1242,6 +1355,11 @@ fn simple_index_python_requirement(package: &str, version: &str, html: &str) -> 
             );
         }
     }
+    let constraints = if wheels.is_empty() && allow_sdist {
+        sdists
+    } else {
+        wheels
+    };
     if constraints.len() != 1 {
         return Err(InconsistentPythonMetadata(package.to_string()).into());
     }
@@ -1679,7 +1797,7 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
                     "<a href=\"demo-1.0%2Blocal-py3-none-any.whl\" data-requires-python={quote}{requirement}{quote}>wheel</a>"
                 );
                 assert_eq!(
-                    simple_index_python_requirement("demo", "1.0+local", &html).unwrap(),
+                    simple_index_python_requirement("demo", "1.0+local", &html, false).unwrap(),
                     ">=3.10"
                 );
             }
@@ -1690,7 +1808,7 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
     fn unreadable_release_metadata_is_not_a_missing_project() {
         let html = "<a href=\"demo-1.0-py3-none-any.whl\" data-requires-python=\">=3.10\">a</a>\
                     <a href=\"demo-1.0-py2-none-any.whl\" data-requires-python=\">=3.11\">b</a>";
-        let err = simple_index_python_requirement("demo", "1.0", html).unwrap_err();
+        let err = simple_index_python_requirement("demo", "1.0", html, true).unwrap_err();
         assert!(err.downcast_ref::<InconsistentPythonMetadata>().is_some());
     }
 
@@ -1792,6 +1910,59 @@ requires-dist = [{{ name = "demo", specifier = "==1.0.0" }}]
             .unwrap()
             .remove("wheels");
         assert!(backend.validate_uv_lock(&tv, &source_only).is_err());
+    }
+
+    #[test]
+    fn uv_lock_takes_a_hashed_sdist_only_for_packages_allowed_to_build() {
+        let (backend, mut tv, mut lock) = fixture();
+        let package = lock.graph["package"].as_array_mut().unwrap()[0]
+            .as_table_mut()
+            .unwrap();
+        package.remove("wheels");
+        package.insert(
+            "sdist".into(),
+            toml::toml! {
+                url = "https://example.org/demo.tar.gz"
+                hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+            .into(),
+        );
+        assert!(backend.validate_uv_lock(&tv, &lock).is_err());
+        let mut allow = |value: toml::Value| {
+            let mut options = tv.request.options();
+            options.opts.insert("allow_builds".into(), value);
+            tv.request.set_options(options);
+            tv.clone()
+        };
+        let other = allow("other".into());
+        assert!(backend.validate_uv_lock(&other, &lock).is_err());
+        for value in ["demo".into(), true.into()] {
+            backend.validate_uv_lock(&allow(value), &lock).unwrap();
+        }
+        let mut unhashed = lock;
+        unhashed.graph["package"].as_array_mut().unwrap()[0]["sdist"]
+            .as_table_mut()
+            .unwrap()
+            .remove("hash");
+        assert!(
+            backend
+                .validate_uv_lock(&allow("demo".into()), &unhashed)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_sdist_supplies_the_python_requirement_only_without_wheels() {
+        let sdist = r#"<a href="demo-1.0.tar.gz" data-requires-python=">=3.9">s</a>"#;
+        let wheel = r#"<a href="demo-1.0-py3-none-any.whl" data-requires-python=">=3.10">w</a>"#;
+        let requirement =
+            |html: &str, allow| simple_index_python_requirement("demo", "1.0", html, allow);
+        assert!(requirement(sdist, false).is_err());
+        assert_eq!(requirement(sdist, true).unwrap(), ">=3.9");
+        assert_eq!(
+            requirement(&format!("{sdist}{wheel}"), true).unwrap(),
+            ">=3.10"
+        );
     }
 
     #[test]

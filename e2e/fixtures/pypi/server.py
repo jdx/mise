@@ -16,7 +16,7 @@ root.mkdir(exist_ok=True)
 python_requirements = {}
 
 
-def wheel(name, version, requires=(), script=False, data_script=False, command='lock-cli', output=None, requires_python='>=3.10'):
+def wheel(name, version, requires=(), script=False, data_script=False, command='lock-cli', output=None, requires_python='>=3.10', tag='py3-none-any'):
     module = name.replace('-', '_')
     python_requirements[module] = requires_python
     dist = f'{module}-{version}.dist-info'
@@ -24,7 +24,7 @@ def wheel(name, version, requires=(), script=False, data_script=False, command='
         f'{dist}/METADATA': f'Metadata-Version: 2.1\nName: {name}\nVersion: {version}\nRequires-Python: {requires_python}\n'
         + ('Provides-Extra: feature\n' if script else '')
         + ''.join(f'Requires-Dist: {req}\n' for req in requires),
-        f'{dist}/WHEEL': 'Wheel-Version: 1.0\nGenerator: mise-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n',
+        f'{dist}/WHEEL': 'Wheel-Version: 1.0\nGenerator: mise-test\nRoot-Is-Purelib: true\nTag: ' + tag + '\n',
     }
     if script:
         files[f'{module}.py'] = (f"def main():\n    print({output!r})\n" if output else "import importlib.metadata\ndef main():\n    print('dependency=' + importlib.metadata.version('mise-lock-dep'))\n    try:\n        print('extra=' + importlib.metadata.version('mise-lock-extra'))\n    except importlib.metadata.PackageNotFoundError:\n        pass\n")
@@ -43,7 +43,7 @@ def wheel(name, version, requires=(), script=False, data_script=False, command='
             if '.data/scripts/' in path:
                 info.external_attr = 0o755 << 16
             z.writestr(info, text)
-    filename = f'{module}-{version}-py3-none-any.whl'
+    filename = f'{module}-{version}-{tag}.whl'
     return filename, archive.getvalue()
 
 
@@ -97,6 +97,10 @@ wheels = dict([
     wheel('mise-data-cli', '1.0.0', data_script=True, command='data-cli', output='data-script'),
     wheel('mise-exposed', '0.9.0', script=True, command='exposed-cli', output='exposed-0.9'),
     sdist('mise-source-cli', '1.0.0'),
+    # A dependency with a wheel, but for a platform no test runs on.
+    wheel('mise-native-cli', '1.0.0', ['mise-native-dep==1.0.0'], script=True, command='native-cli', output='native'),
+    wheel('mise-native-dep', '1.0.0', tag='cp310-cp310-win32'),
+    sdist('mise-native-dep', '1.0.0'),
 ])
 # `/other/` serves its own copies under the same names, to show which index an
 # install took them from.
