@@ -43,3 +43,108 @@ VERSION=3 mise x -- ruby index.rb first second
 mise deps upgrade bundler --exclude-package first
 assert_contains "cat Gemfile.lock" "first (2)"
 assert_contains "cat Gemfile.lock" "second (3)"
+
+# --bump raises the requirements in the Gemfile that are plain strings, and only
+# where a release is past them. Bundler finds the releases in the Gemfile's own
+# source, which reads files next to it, and nothing else in the file changes.
+mkdir -p local
+cat >local/local.gemspec <<'RUBY'
+Gem::Specification.new do |s|
+  s.name = "local"
+  s.version = "1"
+  s.summary = "local"
+  s.authors = ["fixture"]
+  s.files = []
+end
+RUBY
+echo 'first' >gems.txt
+cat >Gemfile <<'RUBY'
+source "file://#{__dir__}/repo"
+raise "read from elsewhere" unless File.read(File.join(__dir__, "gems.txt")) == "first\n"
+ruby file: ".ruby-version"
+
+gem "first", "~> 2.0" # keep this
+group :test do
+  gem 'second', '>= 2', '<3', require: false
+end
+version = "~> 2.0"
+gem "third", version
+gem "local", path: "local"
+if false
+  gem "first", "~> 1.0"
+  gem "unused", "~> 1.0"
+end
+eval_gemfile "nested/Gemfile"
+RUBY
+mkdir nested
+echo 'ruby file: "version.txt"' >nested/Gemfile
+mise x -- ruby -e 'print RUBY_VERSION' | tee .ruby-version >nested/version.txt
+VERSION=2 mise x -- ruby index.rb third
+rm Gemfile.lock
+mise x -- bundle lock
+VERSION=3.1.4 mise x -- ruby index.rb first second third
+cp Gemfile Gemfile.before
+cp Gemfile.lock Gemfile.lock.before
+assert_json "mise deps upgrade bundler --bump --dry-run --json" '[
+  {"path":"Gemfile","name":"first","from":"~> 2.0","to":"~> 3.1","breaking":true},
+  {"path":"Gemfile","name":"second","from":">= 2, <3","to":">= 3, <4","breaking":true}
+]'
+assert "cmp Gemfile Gemfile.before && cmp Gemfile.lock Gemfile.lock.before"
+assert_contains "mise deps upgrade bundler --bump --dry-run 2>&1" "leaving third as it is: mise cannot edit its requirement on line 10 of the Gemfile"
+assert_contains "mise deps upgrade bundler --bump --dry-run 2>&1" "leaving unused as it is: Gemfile.lock does not have it"
+assert_fail_contains "mise deps upgrade bundler --bump --package third" "no supported requirement for third"
+
+mise deps upgrade bundler --bump --package second
+assert "diff Gemfile.before Gemfile || true" "7c7
+<   gem 'second', '>= 2', '<3', require: false
+---
+>   gem 'second', '>= 3', '<4', require: false"
+assert_contains "cat Gemfile.lock" "second (3.1.4)"
+assert_not_contains "cat Gemfile.lock" "first (3.1.4)"
+# An excluded gem stays, also when a release is past its requirement.
+VERSION=4 mise x -- ruby index.rb second
+mise deps upgrade bundler --bump --exclude-package 'sec*'
+assert_contains "cat Gemfile" "gem 'second', '>= 3', '<4'"
+assert_contains "cat Gemfile.lock" "second (3.1.4)"
+rm repo/gems/second-4.gem
+mise x -- ruby index.rb
+assert_contains "cat Gemfile" 'gem "first", "~> 3.1" # keep this'
+assert_contains "cat Gemfile" '  gem "first", "~> 1.0"'
+assert_contains "cat Gemfile.lock" "first (3.1.4)"
+assert "mise deps upgrade bundler --bump --dry-run --json" "[]"
+# Also when Bundler has nothing to look for.
+cp Gemfile Gemfile.bumped
+sed -i.bak '/"first"/d; /second/d' Gemfile
+assert_contains "mise deps upgrade bundler --bump --dry-run 2>&1" "leaving third as it is"
+mv Gemfile.bumped Gemfile
+assert_contains "cat Gemfile.lock" "remote: local"
+
+# In groups, a breaking update gets a branch of its own.
+cp Gemfile.before Gemfile
+cp Gemfile.lock.before Gemfile.lock
+git init -q
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+cat >>mise.toml <<'TOML'
+[upgrade_prs.groups.gems]
+bundler = ["*"]
+bump = true
+breaking = "separate"
+TOML
+assert_contains "mise upgrade --pr --dry-run --json --group gems | jq -r '.[].branch'" "mise/upgrade-gems--bundler/second"
+
+# A pull request runs no Gemfile that the repository does not have.
+git rm -q --cached nested/Gemfile
+assert_fail_contains "mise upgrade --pr --dry-run --group gems" "commit nested/Gemfile before updating"
+git add nested/Gemfile
+git rm -q --cached nested/version.txt
+assert_fail_contains "mise upgrade --pr --dry-run --group gems" "commit nested/version.txt before updating"
+git -c user.name=t -c user.email=t@example.com commit -qm "remove a file"
+git add -N nested/version.txt
+assert_fail_contains "mise upgrade --pr --dry-run --group gems" "commit nested/version.txt before updating"
+git add nested/version.txt
+assert_fail_contains "mise upgrade --pr --dry-run --group gems" "commit nested/version.txt before updating"
+git -c user.name=t -c user.email=t@example.com commit -qm "add it again"
+mv nested/version.txt nested/ruby.txt
+ln -s ruby.txt nested/version.txt
+assert_fail_contains "mise upgrade --pr --dry-run --group gems" "symlink in dependency input"

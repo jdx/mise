@@ -59,7 +59,7 @@ impl ProjectLock {
         execute: impl Fn(&DepsCommand) -> Result<()>,
     ) -> Result<()> {
         let Some(cutoff) = self.cutoff else {
-            return execute(cmd);
+            return self.update_within_limits(|| execute(cmd));
         };
         let before = std::fs::read_to_string(&self.lockfile)?;
         let held = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
@@ -71,7 +71,7 @@ impl ProjectLock {
         let public = public_packages(&self.lockfile, &before).unwrap_or_default();
         let mut fixes = BTreeMap::<String, Vec<Exemption>>::new();
         for (name, releases) in &self.fixes.releases {
-            if !self.is_affected(&public, name) {
+            if !upgrades(cmd, name) || !self.is_affected(&public, name) {
                 continue;
             }
             for fix in releases {
@@ -141,7 +141,7 @@ impl ProjectLock {
         execute: impl Fn(&DepsCommand) -> Result<()>,
     ) -> Result<()> {
         if held.is_empty() && fixes.is_empty() {
-            return execute(cmd);
+            return self.update_within_limits(|| execute(cmd));
         }
         let locked = all_packages(&self.lockfile, before).unwrap_or_default();
         let locked = locked.into_iter().map(|(name, _)| name).collect();
@@ -155,7 +155,8 @@ impl ProjectLock {
                 if contents != before {
                     crate::file::write_atomic(&self.lockfile, before)?;
                 }
-                if let Err(err) = result {
+                let is_allowed = || self.limits.check(&self.lockfile, before, &contents);
+                if let Err(err) = result.and_then(|()| is_allowed()) {
                     return Ok(Err(err));
                 }
                 let young = self.too_young(before, &contents, cutoff)?;
@@ -618,6 +619,12 @@ fn gem_update(cmd: &DepsCommand, name: &str, level: &str, days: i64) -> DepsComm
     cmd
 }
 
+/// Whether `cmd`, an update with uv, is to update `name`, rather than only others.
+fn upgrades(cmd: &DepsCommand, name: &str) -> bool {
+    let mut args = cmd.args.iter();
+    args.any(|arg| arg == "--upgrade" || arg.strip_prefix("--upgrade-package=") == Some(name))
+}
+
 /// `cmd`, an update with uv, with `exemptions` from its cutoff. The lockfile has
 /// the packages `locked`.
 fn exempted(cmd: &DepsCommand, exemptions: &Exemptions, locked: &BTreeSet<String>) -> DepsCommand {
@@ -738,6 +745,7 @@ mod tests {
 
     use super::*;
     use crate::cli::deps::upgrade::advisories::Fixes;
+    use crate::cli::deps::upgrade::limits::Limits;
 
     const CUTOFF: &str = "2026-01-10T00:00:00Z";
 
@@ -901,6 +909,38 @@ mod tests {
         });
         assert_eq!(runs, [until, &pinned, ""]);
         assert_eq!(read(), before);
+    }
+
+    #[test]
+    fn a_fix_waits_when_it_would_move_an_excluded_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = lock(dir.path(), &[("a", "1.0.1")]);
+        lock.limits = Limits::new("uv", &["b".into()], &Default::default())
+            .unwrap()
+            .into();
+        let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("b", "1.0.0", "2025-01-01")]);
+        let moved = uv_lock(&[("a", "1.0.1", "2026-01-12"), ("b", "2.0.0", "2025-01-02")]);
+        let until = "--exclude-newer-package=a=2026-01-12T00:00:01Z";
+        let fixes = fixes(&[("a", "1.0.1", "2026-01-12")]);
+        let runs = run(&lock, &before, Default::default(), fixes, |args| {
+            Ok(match args {
+                "" => before.clone(),
+                _ => moved.clone(),
+            })
+        });
+        assert_eq!(runs, [until, ""]);
+        assert_eq!(read(&lock), before);
+    }
+
+    #[test]
+    fn only_packages_to_update_get_a_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = lock(dir.path(), &[]).command;
+        assert!(upgrades(&cmd, "a"));
+        cmd.args = vec!["lock".into(), "--upgrade-package=a".into()];
+        assert!(upgrades(&cmd, "a") && !upgrades(&cmd, "b"));
+        cmd.args.pop();
+        assert!(!upgrades(&cmd, "a"));
     }
 
     #[test]
