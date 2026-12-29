@@ -13,9 +13,9 @@ use crate::toolset::{
     ConfigScope, ResolveOptions, ToolRequest, Toolset, ToolsetBuilder, install_state,
 };
 use crate::{dirs, env, file};
-use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr};
 use path_absolutize::Absolutize;
 use versions::Versioning;
 
@@ -88,7 +88,7 @@ pub(crate) async fn rebuild_for_backends(
 /// installed. It backs the `global` link, which names the version in use
 /// outside any project, so project config and `MISE_*_VERSION` stay out of it.
 /// `None` when it could not be built, so the links already there are kept.
-async fn global_toolset(config: &Arc<Config>, scope: ConfigScope) -> Option<Toolset> {
+pub(crate) async fn global_toolset(config: &Arc<Config>, scope: ConfigScope) -> Option<Toolset> {
     let built = ToolsetBuilder::new()
         .with_scope(scope)
         .without_runtime_env()
@@ -122,7 +122,7 @@ fn run_all_rebuilds<T>(
     if errors.is_empty() {
         return Ok(());
     }
-    Err(eyre::eyre!(
+    Err(jdx_err::err!(
         "{} runtime symlink repair(s) failed:\n{}",
         errors.len(),
         errors.iter().map(|err| format!("{err:#}")).join("\n")
@@ -223,7 +223,7 @@ pub(crate) fn publish_dependency_links(
                 continue;
             }
             if lock.is_none() {
-                eyre::bail!("another install is updating {}", path.display());
+                jdx_err::bail!("another install is updating {}", path.display());
             }
             write_runtime_link(&to, &path)?;
         }
@@ -1150,7 +1150,7 @@ mod tests {
         let err = run_all_rebuilds([1, 2, 3], |item| {
             attempted.push(item);
             if item == 1 || item == 3 {
-                eyre::bail!("repair {item} failed");
+                jdx_err::bail!("repair {item} failed");
             }
             Ok(())
         })

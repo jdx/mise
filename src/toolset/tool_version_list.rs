@@ -13,6 +13,9 @@ pub struct ToolVersionList {
     pub versions: Vec<ToolVersion>,
     pub requests: Vec<ToolRequest>,
     pub source: ToolSource,
+    /// The request locked mode found no lock entry for, if it applies to this platform.
+    /// `versions` is incomplete then. Boxed, as futures hold this list on a small stack.
+    pub not_in_lockfile: Option<Box<ToolRequest>>,
 }
 
 impl ToolVersionList {
@@ -22,14 +25,16 @@ impl ToolVersionList {
             versions: Vec::new(),
             requests: vec![],
             source,
+            not_in_lockfile: None,
         }
     }
     pub(crate) async fn resolve(
         &mut self,
         config: &Arc<Config>,
         opts: &ResolveOptions,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         self.versions.clear();
+        self.not_in_lockfile = None;
         let configured_opts;
         let opts = if opts.latest_versions_for_arguments_only && self.source != ToolSource::Argument
         {
@@ -43,6 +48,7 @@ impl ToolVersionList {
         } else {
             opts
         };
+        let mut not_for_this_os = None;
         for tvr in &mut self.requests {
             // Only use special options (latest_versions) for requests that
             // explicitly specify "latest". This ensures `mise x node@20 npm@latest` only
@@ -74,16 +80,29 @@ impl ToolVersionList {
             match tvr.resolve(config, &request_opts).await {
                 Ok(v) => self.versions.push(v),
                 Err(err) => {
-                    return Err(Error::FailedToResolveVersion {
+                    let not_in_lockfile = Error::is_not_in_lockfile(&err);
+                    let err = Error::FailedToResolveVersion {
                         tr: Box::new(tvr.clone()),
                         ts: self.source.clone(),
                         source: err,
                     }
-                    .into());
+                    .into();
+                    if not_in_lockfile && !tvr.is_os_supported() {
+                        // The versions for this platform still resolve.
+                        not_for_this_os = Some(err);
+                        continue;
+                    }
+                    if not_in_lockfile {
+                        self.not_in_lockfile = Some(Box::new(tvr.clone()));
+                    }
+                    return Err(err);
                 }
             }
         }
-        Ok(())
+        match not_for_this_os {
+            Some(err) if self.versions.is_empty() => Err(err),
+            _ => Ok(()),
+        }
     }
 
     /// Whether resolving leaves this tool for its first run: every request is a

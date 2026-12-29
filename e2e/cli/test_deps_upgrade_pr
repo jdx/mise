@@ -19,11 +19,13 @@ REMOTE="$PWD/git/acme/app.git"
 start_http_server --handler - "$API_LOG" "$PWD/git" <<'PY'
 import datetime
 import http.server
+import io
 import json
 import os
 import subprocess
 import sys
 import urllib.parse
+import zipfile
 
 LOG = sys.argv[1]
 GIT_ROOT = sys.argv[2]
@@ -132,6 +134,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             return self.wfile.write(data)
+        if self.path == "/osv-export/GitHub%20Actions/all.zip":
+            affected = {
+                "package": {"ecosystem": "GitHub Actions", "name": "owner/test"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.3.0"}]}],
+            }
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                entry = {"id": "GHSA-act", "summary": "It leaks", "affected": [affected]}
+                archive.writestr("GHSA-act.json", json.dumps(entry))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data.getvalue())))
+            self.end_headers()
+            return self.wfile.write(data.getvalue())
         if self.path == "/osv/v1/vulns/RUSTSEC-1":
             events = [{"introduced": "0"}, {"fixed": "1.0.1"}]
             affected = {
@@ -274,7 +289,10 @@ assert "cat README.md" "readme"
 assert_not_contains "cat $API_LOG" '"POST"'
 
 # An action update goes to its own branch with the workflow and the relocked
-# actions.lock, and the checkout is left as it was.
+# actions.lock, and the checkout is left as it was. The description names the
+# advisory it fixes.
+osv_export="\"https://osv-vulnerabilities.storage.googleapis.com\": \"http://127.0.0.1:$HTTP_PORT/osv-export\""
+export MISE_URL_REPLACEMENTS="{$osv_export}"
 assert_contains "mise deps upgrade github-actions --pr" "https://github.example/acme/app/pull/1"
 assert "git -C $REMOTE diff --name-only mise/deps-github-actions^ mise/deps-github-actions" ".github/workflows/actions.lock
 .github/workflows/ci.yaml"
@@ -289,6 +307,7 @@ assert "cat .github/workflows/actions.lock" "old"
 assert_empty "git status --porcelain"
 assert_contains "grep '\"POST\"' $API_LOG" '"head": "mise/deps-github-actions"'
 assert_contains "grep '\"POST\"' $API_LOG" '| owner/test | v1.2 | v1.3 | [v1.3](https://github.com/owner/test/releases/tag/v1.3) | `.github/workflows/ci.yaml` |'
+assert_contains "grep '\"POST\"' $API_LOG" '[GHSA-act](https://osv.dev/vulnerability/GHSA-act) in owner/test@v1.2: It leaks'
 assert_contains "grep '\"POST\"' $API_LOG" 'Opened by `mise deps upgrade --pr`'
 
 # A second run updates the same pull request.
@@ -465,7 +484,7 @@ git add crates
 git commit -qm "add cargo project"
 git push -q "$REMOTE" HEAD:main
 mise trust -q crates
-export MISE_URL_REPLACEMENTS="{\"https://index.crates.io\": \"http://127.0.0.1:$HTTP_PORT/index\", \"https://api.osv.dev\": \"http://127.0.0.1:$HTTP_PORT/osv\"}"
+export MISE_URL_REPLACEMENTS="{\"https://index.crates.io\": \"http://127.0.0.1:$HTTP_PORT/index\", \"https://api.osv.dev\": \"http://127.0.0.1:$HTTP_PORT/osv\", $osv_export}"
 crates="mise --cd crates deps upgrade cargo --minimum-release-age 7d --pr 2>&1"
 assert_contains "$crates" "changed nothing"
 touch "$API_LOG.advisory"
@@ -504,6 +523,61 @@ assert_empty "$asked"
 rm gomod/bin/fails
 assert_contains "mise --cd gomod deps upgrade go --minimum-release-age 0s --pr 2>&1" "https://github.example/acme/app/pull/"
 assert "$asked" "example.com/open@1.0.0"
+
+# A new major version of a Go module has another path, so the pull request also
+# has the files that import it. The real Go finds them.
+mkdir gomajor
+printf '[tools]\ngo = "1.25.5"\n' >gomajor/mise.toml
+mise trust -q gomajor
+cd gomajor || exit 1
+mise install go
+source "$ROOT/e2e/fixtures/go/proxy.sh"
+release example.com/lib v1.0.0 2020-01-01T00:00:00Z
+release example.com/lib/v2 v2.0.0 2020-01-01T00:00:00Z
+printf 'package app\n\nimport _ "example.com/lib"\n' >app.go
+go_mod example.com/lib v1.0.0 >go.mod
+mise x -- go mod tidy
+git add .
+git commit -qm "add go library"
+git push -q "$REMOTE" HEAD:main
+assert_contains "mise deps upgrade go --bump --pr --pr-branch mise/go-major 2>&1" "https://github.example/acme/app/pull/"
+assert "git -C $REMOTE diff --name-only main mise/go-major" "gomajor/app.go
+gomajor/go.mod
+gomajor/go.sum"
+assert_contains "git -C $REMOTE show mise/go-major:gomajor/app.go" '"example.com/lib/v2"'
+assert_contains "grep '\"POST\"' $API_LOG | grep go-major" "example.com/lib/v2"
+assert_empty "git status --porcelain"
+# In a group, the pull request for the other updates stays within their major
+# versions, also where one of them needs a new one of another module. That keeps
+# its path here, as it has no go.mod.
+for version in v1.0.0 v2.0.0+incompatible; do
+  printf '' | NO_GO_MOD=1 "$HOME/mkproxy" "$PROXY" example.com/plain $version 2020-01-01T00:00:00Z
+done
+release example.com/user v1.0.0 2020-01-01T00:00:00Z 'require example.com/plain v1.0.0'
+release example.com/user v1.1.0 2020-01-01T00:00:00Z 'require example.com/plain v1.0.0'
+release example.com/user v1.2.0 2020-01-01T00:00:00Z 'require example.com/plain v2.0.0+incompatible'
+printf 'package app\n\nimport (\n\t_ "example.com/plain"\n\t_ "example.com/user"\n)\n' >app.go
+go_mod example.com/plain v1.0.0 example.com/user v1.0.0 >go.mod
+mise x -- go mod tidy
+cat >>mise.toml <<'TOML'
+
+[upgrade_prs.groups.go]
+go = ["*"]
+bump = true
+breaking = "separate"
+TOML
+mise trust -q
+git add .
+git commit -qm "add go group"
+git push -q "$REMOTE" HEAD:main
+assert_contains "mise upgrade --pr --group go 2>&1" "example.com/plain v2.0.0+incompatible is a new major version"
+branches="git -C $REMOTE branch --format='%(refname:short)' --list 'mise/upgrade-go*'"
+assert "$branches | wc -l | tr -d ' '" "2"
+assert_contains "git -C $REMOTE show mise/upgrade-go:gomajor/go.mod" "example.com/user v1.1.0"
+assert_contains "git -C $REMOTE show mise/upgrade-go:gomajor/go.mod" "example.com/plain v1.0.0"
+assert_contains "git -C $REMOTE show \$($branches | grep -e --):gomajor/go.mod" "example.com/plain v2.0.0+incompatible"
+unset GOPROXY GOSUMDB GOFLAGS GOTOOLCHAIN
+cd ..
 
 # A submodule's new commit goes into the pull request as a gitlink, whether or
 # not the submodule is checked out. A verification task sees the new commit in
@@ -623,6 +697,46 @@ git commit -qm "updated"
 git push -q "$REMOTE" HEAD:main
 git submodule --quiet update --recursive here
 assert_contains "mise deps upgrade git-submodule --pr 2>&1" "closing pull request"
+
+# An update that only changes which dependencies a lockfile lists, and no
+# version, opens no pull request.
+cd "$HOME" || exit 1
+git clone -q "$REMOTE" churn
+cd churn || exit 1
+git config user.email test@example.com
+git config user.name Test
+git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+crate() {
+  echo 'version = 4'
+  echo
+  echo '[[package]]'
+  echo 'name = "ahash"'
+  echo "version = \"$1\""
+  echo 'source = "registry+https://github.com/rust-lang/crates.io-index"'
+  echo "dependencies = [$2]"
+}
+crate 0.8.17 '"getrandom 0.4.4"' >Cargo.lock
+crate 0.8.17 '"getrandom 0.3.4", "getrandom 0.4.4"' >"$HOME/relisted.lock"
+crate 0.8.18 '"getrandom 0.4.4"' >"$HOME/moved.lock"
+cat >mise.toml <<'TOML'
+[deps.crates.upgrade]
+files = ["Cargo.lock"]
+run = 'cat "$NEXT" >Cargo.lock'
+TOML
+git add Cargo.lock mise.toml
+git commit -qm "add a Cargo.lock"
+git push -q "$REMOTE" HEAD:main
+mise trust -q
+posts=$(grep -c '"POST"' "$API_LOG")
+assert_contains "NEXT=$HOME/relisted.lock mise deps upgrade crates --pr 2>&1" "moved no versions in Cargo.lock"
+assert "grep -c '\"POST\"' $API_LOG" "$posts"
+assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/deps-crates"
+assert_empty "git status --porcelain"
+assert_contains "NEXT=$HOME/moved.lock mise deps upgrade crates --pr 2>&1" "https://github.example/acme/app/pull/"
+assert_contains "git -C $REMOTE show mise/deps-crates:Cargo.lock" '"0.8.18"'
+# One that is open still follows the update.
+assert_contains "NEXT=$HOME/relisted.lock mise deps upgrade crates --pr 2>&1" "https://github.example/acme/app/pull/"
+assert_contains "git -C $REMOTE show mise/deps-crates:Cargo.lock" "getrandom 0.3.4"
 
 # A Nix flake's inputs go into the pull request as an edit of flake.lock.
 case "$(uname -s)" in

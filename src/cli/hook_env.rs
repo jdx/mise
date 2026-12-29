@@ -10,9 +10,9 @@ use crate::toolset::{ResolveOptions, SplitEnv, Toolset, ToolsetBuilder};
 use crate::ui::style;
 use crate::{env, hook_env, hooks, watch_files};
 use console::truncate_str;
-use eyre::Result;
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Deref;
 use std::path::PathBuf;
@@ -47,10 +47,30 @@ pub(crate) struct HookEnv {
     status: bool,
     #[usage(long, hide = true)]
     shell_pid: Option<u32>,
+
+    /// Print only what sets up tools and `[env]`
+    ///
+    /// Leaves out `[shell_alias]`, completions, `[hooks]` and `[[watch_files]]`, which are for
+    /// a shell someone types in. For programs that run each command in a new shell.
+    #[usage(long, env = "__MISE_HOOK_ENV_ONLY")]
+    env_only: bool,
+
+    /// Keep the result in this directory and print it again while nothing it depends on changes
+    ///
+    /// For programs that run each command in a new shell, which has no earlier result to
+    /// compare with. Use a directory only you can write to, since a shell evaluates what is
+    /// read from it. An environment with decrypted or redacted values is never written there.
+    /// Requires `--env-only`.
+    #[usage(long, value_name = "DIR", env = "__MISE_HOOK_ENV_SESSION_DIR")]
+    session_dir: Option<PathBuf>,
 }
 
 impl HookEnv {
     pub(crate) async fn run(self) -> Result<()> {
+        if self.session_dir.is_some() && !self.env_only {
+            // Aliases, completions and hooks are not part of what is kept.
+            bail!("--session-dir requires --env-only");
+        }
         let shell = require_shell(
             self.shell,
             &format!("Name the shell: `mise hook-env --shell {EXAMPLE_SHELL}`."),
@@ -71,6 +91,7 @@ impl HookEnv {
             .await?;
         time!("hook-env");
         super::tool_update::update_in_background(&config, &ts);
+        crate::shims::ensure_static_shims(&config).await;
 
         // Try to use cached watch_files for early exit check if env_cache is enabled
         // This avoids executing plugins just to get watch_files
@@ -137,12 +158,14 @@ impl HookEnv {
             env: mut mise_env,
             env_remove,
             mut caller_env_keys,
+            redaction_exclusions: _,
             user_paths,
             tool_paths,
             watch_files: env_watch_files,
+            cacheable,
         } = ts.env_with_path_and_split(&config).await?;
         caller_env_keys.extend(config.env_results().await?.caller_env_keys.iter().cloned());
-        caller_env_keys.retain(|key| !env_remove.contains(key));
+        drop_unset_names(&mut caller_env_keys, &env_remove);
         let daemon_commands = match crate::daemons::hook_env::emit(
             &config,
             &ts,
@@ -199,7 +222,10 @@ impl HookEnv {
             _ => true,
         });
         let kept = kept_override_patches(&old_patches, &env::PRISTINE_ENV, &diff_patches, |key| {
-            mise_env.contains_key(key) || caller_env_keys.contains(key)
+            mise_env.contains_key(key)
+                || caller_env_keys
+                    .iter()
+                    .any(|name| mise_util::env::env_key_eq(name, key))
         });
         let mut patches = diff_patches;
         patches.extend(kept);
@@ -213,11 +239,15 @@ impl HookEnv {
         diff.path.clone_from(&all_paths); // update __MISE_DIFF with the new paths for the next run
 
         // Get shell aliases from config
-        let new_aliases: indexmap::IndexMap<String, String> = config
-            .shell_aliases
-            .iter()
-            .map(|(k, (v, _))| (k.clone(), v.clone()))
-            .collect();
+        let new_aliases: indexmap::IndexMap<String, String> = if self.env_only {
+            Default::default()
+        } else {
+            config
+                .shell_aliases
+                .iter()
+                .map(|(k, (v, _))| (k.clone(), v.clone()))
+                .collect()
+        };
 
         // Include env watch_files in the session for the next prompt's fast-path check.
         // On cache miss, env_watch_files contains only plugin-returned watch_files.
@@ -262,6 +292,7 @@ impl HookEnv {
                 .map(|notice| notice.text.as_str())
                 .collect(),
         };
+        session.env_only = self.env_only;
         session.flake = flake.watch;
         session.flake_moved = in_original_path(flake_paths);
         patches.push(EnvDiffOperation::Add(
@@ -281,6 +312,7 @@ impl HookEnv {
         }
 
         hook_env::ensure_env_fits(&patches)?;
+        hook_env::record_full_check();
         let output = hook_env::build_env_commands(&*shell, &patches);
         miseprint!("{old_output}{output}")?;
         if !untrusted_configs.is_empty()
@@ -307,9 +339,30 @@ impl HookEnv {
         }
         miseprint!("{daemon_commands}")?;
         if !self.quiet {
-            for notice in flake_notices {
+            for notice in &flake_notices {
                 warn!("{notice}");
             }
+        }
+        if self.env_only {
+            if let Some(dir) = &self.session_dir {
+                // A skipped config is reported by every command, not only the first.
+                let refused = if !untrusted_configs.is_empty() {
+                    Some("a config is not trusted")
+                } else if !cacheable {
+                    Some(hook_env::replay::NOT_CACHEABLE)
+                } else if !daemon_commands.is_empty() {
+                    Some("it starts daemons")
+                } else {
+                    None
+                };
+                match refused {
+                    Some(reason) => hook_env::replay::discard(dir, &shell.to_string(), reason),
+                    None => {
+                        hook_env::replay::save(&config, dir, &shell.to_string(), session, &patches)
+                    }
+                }
+            }
+            return Ok(());
         }
 
         // Build and output alias commands
@@ -715,6 +768,16 @@ impl HookEnv {
     }
 }
 
+/// Take the variables `[env]` unsets out of those it leaves to the caller, in any spelling the
+/// platform treats as the same name.
+fn drop_unset_names(caller_env_keys: &mut BTreeSet<String>, env_remove: &BTreeSet<String>) {
+    caller_env_keys.retain(|key| {
+        !env_remove
+            .iter()
+            .any(|removed| mise_util::env::env_key_eq(removed, key))
+    });
+}
+
 /// `old_patches` revert every variable the last run set, including one the user has since
 /// changed, while the new environment is computed from the changed value (`pristine`). A
 /// variable the config still declares then needs no patch of its own when it takes that value
@@ -731,7 +794,10 @@ fn kept_override_patches(
         .iter()
         .filter_map(|old| {
             let key = patch_key(old);
-            if key == PATH_KEY.as_str() || patched.contains(key) || !is_declared(key) {
+            let is_patched = patched
+                .iter()
+                .any(|name| mise_util::env::env_key_eq(name, key));
+            if key == PATH_KEY.as_str() || is_patched || !is_declared(key) {
                 return None;
             }
             let value = pristine.get(key)?;
@@ -780,4 +846,37 @@ fn in_original_path(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let orig: HashSet<PathBuf> = split_paths(orig.as_ref()).collect();
     paths.retain(|path| orig.contains(path));
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A leftover spelling would let the hook put back a value that `[env]` unset.
+    #[test]
+    fn unset_names_are_dropped_in_any_spelling_on_windows() {
+        let names = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        let mut caller = names(&["Foovar", "FOOVAR", "OTHER"]);
+        drop_unset_names(&mut caller, &names(&["FOOVAR"]));
+        let expected: &[&str] = if cfg!(windows) {
+            &["OTHER"]
+        } else {
+            &["Foovar", "OTHER"]
+        };
+        assert_eq!(caller, names(expected));
+    }
+
+    /// An override of the last run must not come after the value this run assigns.
+    #[test]
+    fn an_override_yields_to_a_new_patch_in_any_spelling_on_windows() {
+        let old = [EnvDiffOperation::Remove("ToKeN".into())];
+        let pristine = EnvMap::from([("ToKeN".to_string(), "user".to_string())]);
+        let kept =
+            |new: &[EnvDiffOperation]| kept_override_patches(&old, &pristine, new, |_| true).len();
+        assert_eq!(kept(&[]), 1);
+        let new = [EnvDiffOperation::Add("Token".into(), "fixed".into())];
+        assert_eq!(kept(&new), usize::from(!cfg!(windows)));
+    }
 }

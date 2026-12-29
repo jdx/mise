@@ -6,7 +6,7 @@ pub(crate) use crate::flake::FlakeLayer;
 #[cfg(nix_store)]
 use crate::flake::prepare_and_record;
 use crate::flake::{Selection, layer_env as env, selected_layer};
-use eyre::Result;
+use jdx_err::Result;
 use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, usage_rs::Args)]
@@ -101,7 +101,7 @@ impl FlakeArgs {
             || path.starts_with('.')
             || std::path::Path::new(path).is_absolute();
         let flake = std::path::Path::new(if dir.is_empty() { "." } else { dir }).join("flake.nix");
-        eyre::ensure!(
+        jdx_err::ensure!(
             !is_path || !flake.exists(),
             "to use the flake {word}, write --flake={} with an equals sign",
             shell_words::quote(word)
@@ -196,7 +196,7 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
     #[cfg(nix_store)]
     {
         use crate::backend::nix_flake;
-        use eyre::WrapErr;
+        use jdx_err::WrapErr;
         let prepared = matches!(
             nix_flake::last_layer(config, &selection),
             Ok(Ok(last)) if last.unchanged
@@ -216,6 +216,7 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
         if !prepared {
             info!("prepared flake shell {}", selection.reference);
         }
+        crate::backend::nix_flake::update_certificates();
         Ok(false)
     }
     #[cfg(not(nix_store))]

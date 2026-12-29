@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::{collections::BTreeMap, collections::BTreeSet, ffi::OsString, sync::Arc};
 
 use crate::args::BackendArg;
@@ -17,8 +17,8 @@ use crate::toolset::{ResolveOptions, ToolRequest, ToolVersion, ToolVersionOption
 use crate::ui::progress_report::SingleReport;
 use crate::{dirs, env, file, github, plugins};
 use async_trait::async_trait;
-use eyre::{Context, Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Context, Result, bail};
 use xx::regex;
 
 mod nightly_channel;
@@ -42,7 +42,7 @@ fn parse_channel_manifest_date(manifest: &str, channel: &str) -> Result<jiff::ci
     let date = manifest
         .get("date")
         .and_then(toml::Value::as_str)
-        .ok_or_else(|| eyre::eyre!("Rust {channel} channel manifest is missing its date"))?;
+        .ok_or_else(|| jdx_err::err!("Rust {channel} channel manifest is missing its date"))?;
     date.parse::<jiff::civil::Date>()
         .wrap_err_with(|| format!("invalid Rust {channel} channel manifest date: {date}"))
 }
@@ -59,7 +59,7 @@ fn parse_stable_manifest_version(manifest: &str) -> Result<String> {
         .and_then(toml::Value::as_str)
         .and_then(|v| v.split_whitespace().next())
         .filter(|v| regex!(r"^\d+\.\d+\.\d+$").is_match(v))
-        .ok_or_else(|| eyre::eyre!("Rust stable channel manifest is missing its version"))?;
+        .ok_or_else(|| jdx_err::err!("Rust stable channel manifest is missing its version"))?;
     Ok(version.to_string())
 }
 
@@ -680,7 +680,7 @@ impl RustPlugin {
         let exit_code = result.status.code().unwrap_or(-1);
         if exit_code != 0 && exit_code != 100 {
             let stderr = String::from_utf8_lossy(&result.stderr);
-            eyre::bail!(
+            jdx_err::bail!(
                 "command [\"rustup\", \"check\"] exited with code {}. stderr: {}",
                 exit_code,
                 stderr.trim()
@@ -1344,10 +1344,9 @@ fn toolchain_str(toolchain: &toml::Value, key: &str) -> Result<Option<String>> {
     toolchain
         .get(key)
         .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| eyre::eyre!("rust-toolchain.toml: toolchain.{key} must be a string"))
+            value.as_str().map(str::to_string).ok_or_else(|| {
+                jdx_err::err!("rust-toolchain.toml: toolchain.{key} must be a string")
+            })
         })
         .transpose()
 }
@@ -1366,7 +1365,9 @@ fn toolchain_str_array(toolchain: &toml::Value, key: &str) -> Result<Option<Vec<
                         .collect::<Option<Vec<_>>>()
                 })
                 .ok_or_else(|| {
-                    eyre::eyre!("rust-toolchain.toml: toolchain.{key} must be an array of strings")
+                    jdx_err::err!(
+                        "rust-toolchain.toml: toolchain.{key} must be an array of strings"
+                    )
                 })
         })
         .transpose()
@@ -1895,6 +1896,35 @@ fn rustup_proxy_dir_is_usable(bin_dir: &Path) -> bool {
                         || String::from_utf8_lossy(&output.stderr).contains(PROBE_TOOLCHAIN))
             })
     })
+}
+
+/// Whether `program` is a proxy of the `rustup` beside it, which installs its proxies as links to
+/// itself. For an external rustup on Windows mise copies both, so there the two hold the same bytes.
+pub(crate) fn is_rustup_proxy(program: &Path, rustup: &Path) -> bool {
+    same_file::is_same_file(program, rustup).unwrap_or(false)
+        || (cfg!(windows)
+            && program.starts_with(rust_proxies_root())
+            && has_same_contents(program, rustup))
+}
+
+fn has_same_contents(a: &Path, b: &Path) -> bool {
+    let len = |path: &Path| path.metadata().map(|metadata| metadata.len()).ok();
+    len(a).is_some()
+        && len(a) == len(b)
+        && matches!((std::fs::read(a), std::fs::read(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether `toolchain`, or without one the toolchain `rustup` selects in this process's
+/// environment and directory, has `bin`.
+pub(crate) fn rustup_has_bin(rustup: &Path, toolchain: Option<&str>, bin: &str) -> bool {
+    Command::new(rustup)
+        .arg("which")
+        .args(toolchain.into_iter().flat_map(|name| ["--toolchain", name]))
+        .arg(bin)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 fn rustup_is_initialized(homes: &RustHomes) -> bool {
@@ -3194,6 +3224,24 @@ targets = ["wasm32-wasip1", " wasm32-wasip1 "]
 
         assert_eq!(runtime.provider, RustProvider::Managed);
         assert_eq!(runtime.bin_dir, homes.cargo_bindir());
+    }
+
+    #[test]
+    fn a_program_of_the_size_of_rustup_is_not_its_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let [rustup, copy, standalone, linked] =
+            ["rustup", "copy", "standalone", "linked"].map(|name| dir.path().join(name));
+        std::fs::write(&rustup, "rustup").unwrap();
+        std::fs::write(&copy, "rustup").unwrap();
+        std::fs::write(&standalone, "analyz").unwrap();
+        std::fs::hard_link(&rustup, &linked).unwrap();
+
+        assert!(has_same_contents(&copy, &rustup));
+        assert!(!has_same_contents(&standalone, &rustup));
+        assert!(!has_same_contents(&dir.path().join("missing"), &rustup));
+
+        assert!(is_rustup_proxy(&linked, &rustup));
+        assert!(!is_rustup_proxy(&standalone, &rustup));
     }
 
     /// Without an override, rustup resolves (and runs) the toolchain of the

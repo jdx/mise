@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::config::env_directive::{EnvDirectiveContext, EnvResults};
+use crate::config::env_directive::{EnvDirectiveContext, EnvResults, remove_name};
 use crate::env;
 use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvDiffOptions};
 use indexmap::IndexMap;
@@ -29,8 +29,14 @@ impl EnvResults {
         let operator_owned = crate::config::is_global_config(ctx.source)
             && !crate::config::is_glob_pattern(&s)
             && !super::is_templated(&input);
+        if path.dir.is_some() {
+            // A script that starts to match a glob is not in the env cache key.
+            ctx.results.has_uncacheable = true;
+        }
         for p in ctx.expand_path(&path) {
             if !p.exists() {
+                // Nothing notices when it is there.
+                ctx.results.has_uncacheable = true;
                 continue;
             }
             if !operator_owned
@@ -64,7 +70,7 @@ impl EnvResults {
                                 }
                             }
                         } else {
-                            ctx.results.env_remove.remove(&k);
+                            remove_name(&mut ctx.results.env_remove, &k);
                             env.insert(k.clone(), v.clone());
                         }
                     }

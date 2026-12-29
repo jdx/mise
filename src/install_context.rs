@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
+use jdx_err::{Result, WrapErr, bail, err};
 use jiff::Timestamp;
 use tokio::sync::OnceCell;
 
@@ -67,7 +67,7 @@ impl InstallDependencyDeclarations {
 
     pub(crate) fn validate(&self) -> Result<()> {
         match &self.metadata_error {
-            Some(err) => Err(eyre!(err.clone())),
+            Some(err) => Err(err!(err.clone())),
             None => Ok(()),
         }
     }
@@ -346,9 +346,9 @@ mod tests {
         let declarations = install_dependency_declarations(&request("cargo:eza", ""));
         declarations.validate().unwrap();
         let names = names(&declarations);
-        assert!(names.contains(&"rust".to_string()));
-        assert!(names.contains(&"cargo-binstall".to_string()));
-        assert!(names.contains(&"sccache".to_string()));
+        assert!(names.iter().any(|i| i == "rust"));
+        assert!(names.iter().any(|i| i == "cargo-binstall"));
+        assert!(names.iter().any(|i| i == "sccache"));
     }
 
     #[tokio::test]

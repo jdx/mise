@@ -1,8 +1,8 @@
 //! Rendering the Tera templates in a `mise.toml`, and turning its `[tools]` into a
 //! [`ToolRequestSet`].
 
-use eyre::{WrapErr, eyre};
 use indexmap::IndexMap;
+use jdx_err::{WrapErr, err};
 use tera::Context as TeraContext;
 
 use crate::args::BackendArg;
@@ -18,6 +18,8 @@ use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions
 use super::super::ensure_tool_request_count;
 use super::deferred::{render_option_for_backend, shield_version_expressions};
 use super::{MiseToml, MiseTomlTool};
+use crate::config::env_directive::{add_caller_spellings, extend_env, remove_unset};
+use mise_util::env::env_key_eq;
 
 impl MiseToml {
     // Merge base OS env vars with env sections from this file,
@@ -27,12 +29,15 @@ impl MiseToml {
         for e in &self.env.0 {
             match e {
                 EnvDirective::Val(key, value, _) => {
-                    base_env.insert(key.clone(), value.clone());
+                    extend_env(&mut base_env, [(key.clone(), value.clone())]);
                 }
-                EnvDirective::Default(key, value, _)
-                    if base_env.get(key).is_none_or(|v| v.is_empty()) =>
-                {
-                    base_env.insert(key.clone(), value.clone());
+                EnvDirective::Default(key, value, _) => {
+                    let value = base_env
+                        .iter()
+                        .find(|(name, v)| env_key_eq(name, key) && !v.is_empty())
+                        .map_or(value, |(_, v)| v)
+                        .clone();
+                    extend_env(&mut base_env, [(key.clone(), value)]);
                 }
                 _ => {}
             }
@@ -40,7 +45,7 @@ impl MiseToml {
         self.context.insert("env", &base_env);
     }
 
-    pub(super) fn parse_template(&self, input: &str) -> eyre::Result<String> {
+    pub(super) fn parse_template(&self, input: &str) -> jdx_err::Result<String> {
         self.parse_template_with_context(&self.template_context(), input)
     }
 
@@ -89,9 +94,7 @@ impl MiseToml {
                 } else {
                     env::PRISTINE_ENV.clone()
                 };
-            for key in &env_results.env_remove {
-                env_vars.remove(key);
-            }
+            remove_unset(&mut env_vars, &env_results.env_remove);
             if let Some(envs) = self
                 .template_view
                 .get()
@@ -99,12 +102,14 @@ impl MiseToml {
             {
                 envs.insert_child_vars(&mut env_vars);
             }
-            env_vars.extend(
+            extend_env(
+                &mut env_vars,
                 env_results
                     .env
                     .iter()
                     .map(|(k, (v, _))| (k.clone(), v.clone())),
             );
+            add_caller_spellings(&mut env_vars, &env_results.caller_env_keys);
             context.insert("env", &env_vars);
         }
         self.insert_resolved_vars(&mut context);
@@ -117,7 +122,7 @@ impl MiseToml {
         context: &TeraContext,
         ba: &BackendArg,
         options: &mut ToolVersionOptions,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         // Add placeholder for version since it's not available at config load time
         // This preserves {{ version }} in the output for install-time rendering
         let mut opts_context = context.clone();
@@ -206,7 +211,7 @@ impl MiseToml {
     pub(super) fn build_tool_request_set(
         &self,
         include: impl Fn(&BackendArg, &MiseTomlTool) -> bool,
-    ) -> eyre::Result<ToolRequestSet> {
+    ) -> jdx_err::Result<ToolRequestSet> {
         let source = ToolSource::MiseToml(self.path.clone());
         let mut trs = ToolRequestSet::new();
         let tools = self.tools.lock().unwrap();
@@ -287,7 +292,7 @@ impl MiseToml {
         &self,
         context: &TeraContext,
         input: &str,
-    ) -> eyre::Result<String> {
+    ) -> jdx_err::Result<String> {
         if !contains_template_syntax(input) {
             return Ok(input.to_string());
         }
@@ -296,7 +301,7 @@ impl MiseToml {
         let output =
             render_config_str(&mut tera, input, context, &self.path).wrap_err_with(|| {
                 let p = display_path(&self.path);
-                eyre!("failed to parse template {input} in {p}")
+                err!("failed to parse template {input} in {p}")
             })?;
         Ok(output)
     }
@@ -346,7 +351,7 @@ impl MiseToml {
         context: &TeraContext,
         input: &str,
         defer_os_arch: bool,
-    ) -> eyre::Result<String> {
+    ) -> jdx_err::Result<String> {
         if !contains_template_syntax(input) {
             return Ok(input.to_string());
         }
@@ -359,7 +364,7 @@ impl MiseToml {
         let output =
             render_config_str(&mut tera, input, context, &self.path).wrap_err_with(|| {
                 let p = display_path(&self.path);
-                eyre!("failed to parse template {input} in {p}")
+                err!("failed to parse template {input} in {p}")
             })?;
         Ok(output)
     }
@@ -370,7 +375,7 @@ impl MiseToml {
         key: Option<&str>,
         value: &mut toml::Value,
         defer_os_arch: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         match value {
             toml::Value::String(s) => {
                 let preserve_os_arch = defer_os_arch && matches!(key, Some("url" | "checksum_url"));

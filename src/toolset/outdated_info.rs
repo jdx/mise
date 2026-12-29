@@ -1,14 +1,19 @@
+use crate::args::BackendArg;
+use crate::config::config_file::{self, ConfigFile, ToolDeclaration};
+use crate::config::remote_include;
+use crate::file::display_path;
 use crate::semver::{
     build_metadata_is_older, chunkify_version, semver_precedence_cmp, split_version_prefix,
 };
 use crate::toolset::{ResolveOptions, ToolRequest, ToolSource, ToolVersion, Toolset};
 use crate::{Result, backend::ABackend, backend::options::VersionOrder, config::Config};
+use indexmap::IndexMap;
 use serde::Serialize;
 use std::{
     cmp::Ordering,
     collections::BTreeSet,
     fmt::{Display, Formatter},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tabled::Tabled;
@@ -157,7 +162,7 @@ impl OutdatedInfo {
         tv: ToolVersion,
         bump: bool,
         opts: &ResolveOptions,
-    ) -> eyre::Result<Option<Self>> {
+    ) -> jdx_err::Result<Option<Self>> {
         let t = tv.backend()?;
         // prefix is something like "temurin-" or "corretto-"
         //
@@ -201,7 +206,7 @@ impl OutdatedInfo {
         // The caller warns, and counts the tool as unchecked rather than up to
         // date.
         let Some(latest) = latest_result? else {
-            eyre::bail!("no latest version found");
+            jdx_err::bail!("no latest version found");
         };
         let mut oi = Self::new(config, tv, latest)?;
         if opts.inactive && oi.source == ToolSource::Unknown {
@@ -421,13 +426,7 @@ pub(crate) fn check_semver_bump(old: &str, new: &str) -> Option<String> {
         return Some(old.to_string());
     }
     if !old_chunks.is_empty() && !new_chunks.is_empty() {
-        if old_chunks.len() > new_chunks.len() {
-            warn!(
-                "something weird happened with versioning, old: {old:?}, new: {new:?}",
-                old = old_chunks,
-                new = new_chunks,
-            );
-        }
+        // A stable release can have fewer chunks than a prerelease.
         let bump = new_chunks
             .into_iter()
             .take(old_chunks.len())
@@ -451,6 +450,8 @@ pub struct ConfigBump {
     pub old_version: String,
     pub new_version: String,
     pub new_request: ToolRequest,
+    /// What the config declared for the tool when it was loaded.
+    pub declared: Option<ToolDeclaration>,
 }
 
 /// Compute config bumps needed when CLI-specified versions don't match current config prefixes.
@@ -488,7 +489,7 @@ pub fn compute_config_bumps_for_paths(
 
             // Find the tool by short name in this config file
             let matching = trs.tools.iter().find(|(ba, _)| ba.short == tool_name);
-            let Some((_ba, requests)) = matching else {
+            let Some((ba, requests)) = matching else {
                 continue;
             };
             if requests.len() != 1 {
@@ -532,6 +533,7 @@ pub fn compute_config_bumps_for_paths(
                     old_version: current_version.to_string(),
                     new_version,
                     new_request,
+                    declared: cf.tool_declaration(ba),
                 });
             }
             break;
@@ -572,8 +574,100 @@ fn cli_config_bump(current: &str, cli_version: &str) -> Option<String> {
     Some(format!("{new_prefix}{bumped}")).filter(|new| new != current)
 }
 
-/// Apply config bumps by writing the new versions to their config files.
-pub fn apply_config_bumps(config: &Config, bumps: &[ConfigBump]) -> Result<()> {
+/// Whether the config file that was read again as `latest` still declares `ba` as it did when the
+/// config was `loaded`, with the same versions and options.
+pub async fn is_declared_as_loaded(
+    latest: &Arc<dyn ConfigFile>,
+    ba: &BackendArg,
+    loaded: Option<&ToolDeclaration>,
+) -> Result<bool> {
+    let mut declared = latest.tool_declaration(ba);
+    if declared.is_none() && loaded.is_some() {
+        // The file outranks what it includes, so theirs counts only if it has no entry itself.
+        let with_includes = remote_include::apply(Arc::clone(latest), None).await?;
+        declared = with_includes.tool_declaration(ba);
+    }
+    Ok(declared.as_ref() == loaded)
+}
+
+/// Says that a bump was not written, as another command changed the tool in the config meanwhile.
+pub fn warn_changed_meanwhile(tool: &str, path: &Path) {
+    warn!(
+        "{tool} was changed in {} meanwhile, so it is left as it is",
+        display_path(path)
+    );
+}
+
+/// Locks the config at `path` and reads it again to bump `ba`, which it declared as `loaded`.
+/// `None`, with a warning, if it is declared in another way now: installing leaves time for
+/// another command to change or remove the tool.
+pub async fn lock_for_bump(
+    path: &Path,
+    ba: &BackendArg,
+    loaded: Option<&ToolDeclaration>,
+) -> Result<Option<(fslock::LockFile, Arc<dyn ConfigFile>)>> {
+    let (lock, cf) = config_file::lock_and_parse(path).await?;
+    if !is_declared_as_loaded(&cf, ba, loaded).await? {
+        warn_changed_meanwhile(&ba.short, path);
+        return Ok(None);
+    }
+    Ok(Some((lock, cf)))
+}
+
+/// Apply config bumps by writing the new versions to their config files. A tool named with several
+/// versions gets the last one.
+pub async fn apply_config_bumps(bumps: &[ConfigBump]) -> Result<()> {
+    let by_tool: IndexMap<_, _> = bumps
+        .iter()
+        .map(|bump| ((&bump.config_path, &bump.tool_name), bump))
+        .collect();
+    for bump in by_tool.into_values() {
+        let ba = bump.new_request.ba();
+        let declared = bump.declared.as_ref();
+        if let Some((_lock, cf)) = lock_for_bump(&bump.config_path, ba, declared).await? {
+            cf.replace_versions(ba, vec![bump.new_request.clone()])?;
+            cf.save()?;
+        }
+    }
+    Ok(())
+}
+
+/// Locks the config files of `bumps` together with `lockfiles`, and fails if another command
+/// changed one of the tools. For a caller that writes these lockfiles for the bumped configs
+/// before [`write_config_bumps`].
+pub async fn lock_for_all_bumps(
+    bumps: &[ConfigBump],
+    lockfiles: BTreeSet<PathBuf>,
+) -> Result<Vec<fslock::LockFile>> {
+    let configs = bumps.iter().map(|bump| bump.config_path.clone());
+    let locks = config_file::lock_all_with_lockfiles(configs, lockfiles)?;
+    for bump in bumps {
+        let cf = config_file::parse(&bump.config_path).await?;
+        if !is_declared_as_loaded(&cf, bump.new_request.ba(), bump.declared.as_ref()).await? {
+            jdx_err::bail!(
+                "{} was changed in {} meanwhile, so its new version was not written; run the command again",
+                bump.tool_name,
+                display_path(&bump.config_path)
+            );
+        }
+    }
+    Ok(locks)
+}
+
+/// Writes the bumps for a caller that holds the locks of [`lock_for_all_bumps`]. A tool with
+/// several bumps gets the last one.
+pub async fn write_config_bumps(bumps: &[ConfigBump]) -> Result<()> {
+    for bump in bumps {
+        let cf = config_file::parse(&bump.config_path).await?;
+        cf.replace_versions(bump.new_request.ba(), vec![bump.new_request.clone()])?;
+        cf.save()?;
+    }
+    Ok(())
+}
+
+/// [`apply_config_bumps`] for a caller that holds the locks of the config files and has checked
+/// that they are as `config` read them.
+pub fn apply_config_bumps_already_locked(config: &Config, bumps: &[ConfigBump]) -> Result<()> {
     for bump in bumps {
         let Some(cf) = config.config_files.get(&bump.config_path) else {
             continue;
@@ -674,11 +768,60 @@ mod tests {
 
     use super::{
         OutdatedInfo, bumped_request_version, check_semver_bump, cli_config_bump,
-        is_outdated_version, is_up_to_date, prefixed_latest_query, request_names_a_version,
+        is_declared_as_loaded, is_outdated_version, is_up_to_date, prefixed_latest_query,
+        request_names_a_version,
     };
     use crate::args::{BackendArg, BackendResolution};
-    use crate::config::Config;
+    use crate::config::config_file::{ConfigFile, mise_toml::MiseToml};
+    use crate::config::{Config, remote_include};
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion, ToolVersionOptions, install_state};
+
+    /// Whether a config that was `before` with `include` as its fragment still declares `dummy`
+    /// the same way after it was changed to `after`, with `include_after` as the fragment.
+    async fn unchanged(before: &str, include: &str, after: &str, include_after: &str) -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mise.toml");
+        let fragment = dir.path().join("shared.toml");
+        let write = |body: &str, shared: &str| {
+            std::fs::write(&path, format!("include = [{fragment:?}]\n[tools]\n{body}")).unwrap();
+            std::fs::write(&fragment, shared).unwrap();
+        };
+        let ba = BackendArg::from("dummy");
+        write(before, include);
+        let cf: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_file(&path).unwrap());
+        let loaded = remote_include::apply(cf, None).await.unwrap();
+        let loaded = loaded.tool_declaration(&ba);
+        assert!(loaded.is_some());
+        write(after, include_after);
+        let latest: Arc<dyn ConfigFile> = Arc::new(MiseToml::from_file(&path).unwrap());
+        is_declared_as_loaded(&latest, &ba, loaded.as_ref())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_bump_notices_every_change_of_the_declaration() {
+        let _config = Config::get().await.unwrap();
+        let one = "dummy = '1.0.0'";
+        assert!(unchanged(one, "", "dummy = '1.0.0'\ntiny = '1'", "").await);
+        assert!(!unchanged(one, "", "dummy = ['1.0.0', '1.1.0']", "").await);
+        assert!(!unchanged(one, "", "dummy = { version = '1.0.0', os = ['linux'] }", "").await);
+        assert!(!unchanged(one, "", "dummy = '1.1.0'", "").await);
+        assert!(!unchanged(one, "", "", "").await);
+    }
+
+    #[tokio::test]
+    async fn a_bump_takes_an_absent_tool_from_an_include_only_if_it_was_there() {
+        let _config = Config::get().await.unwrap();
+        let one = "[tools]\ndummy = '1.0.0'";
+        let env = "[env]\nFOO = '1'";
+        assert!(unchanged("", one, "", one).await);
+        assert!(!unchanged("", one, "", "[tools]\ndummy = '1.1.0'").await);
+        assert!(!unchanged("", one, "", env).await);
+        // removed from the file itself
+        assert!(!unchanged("dummy = '1.0.0'", env, "", env).await);
+        assert!(!unchanged("dummy = '1.1.0'", one, "", one).await);
+    }
 
     #[test]
     fn test_cli_config_bump_keeps_vendor_prefix_once() {
@@ -756,6 +899,10 @@ mod tests {
 
     #[test]
     fn test_check_semver_bump() {
+        assert_eq!(
+            check_semver_bump("1.0.0-beta.10", "1.4.0").as_deref(),
+            Some("1.4.0")
+        );
         std::assert_eq!(check_semver_bump("20", "20.0.0"), None);
         std::assert_eq!(check_semver_bump("20.0", "20.0.0"), None);
         std::assert_eq!(check_semver_bump("20.0.0", "20.0.0"), None);

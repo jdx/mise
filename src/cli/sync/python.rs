@@ -1,5 +1,5 @@
-use eyre::Result;
 use itertools::sorted;
+use jdx_err::Result;
 use std::env::consts::{ARCH, OS};
 
 use crate::platform::Platform;

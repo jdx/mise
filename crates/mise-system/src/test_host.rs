@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use eyre::Result;
 use indexmap::IndexSet;
+use jdx_err::Result;
 use mise_config::bootstrap::BootstrapTomlConfig;
 use mise_config::dotfiles::{DotfileGroupsTomlConfig, DotfilesTomlConfig};
 use mise_config::history::HistoryTomlConfig;
@@ -179,6 +179,9 @@ impl BootstrapConfig for TestConfig {
     }
     fn bootstrap_tera_ctx(&self, _: &Path) -> &tera::Context {
         &EMPTY_CONTEXT
+    }
+    fn env(&self) -> EnvMap {
+        EnvMap::new()
     }
     fn bootstrap_dry_run_unresolved_vars(&self, _: &Path) -> &IndexSet<String> {
         &NO_VARS

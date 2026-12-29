@@ -1,5 +1,5 @@
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use schemars::JsonSchema;
 use serde::Deserialize;
 

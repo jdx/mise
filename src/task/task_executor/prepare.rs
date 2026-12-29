@@ -5,10 +5,9 @@ use crate::task::TaskTemplateExtras;
 use crate::task::task_cache_sandbox::SandboxUse;
 use crate::task::task_context_builder::TaskContextBuilder;
 use crate::task::task_script_parser::subcommand_name_from_parse;
-use crate::task::task_tool_scope;
+use crate::toolset::PROJECT_TOOLS_ONLY_ENV;
 use crate::toolset::env_cache::CachedEnv;
-use crate::toolset::{PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly};
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
 use std::path::PathBuf;
@@ -64,27 +63,11 @@ impl TaskExecutor {
         } else {
             task.cf(config)
         };
-        let project_tools_only = if task.global {
-            ProjectToolsOnly::Off
-        } else {
-            ProjectToolsOnly::FromConfig
-        };
-        let mut toolset = Box::pin(self.context_builder.build_toolset_for_task(
-            config,
-            task,
-            task_cf,
-            &tools,
-            project_tools_only,
-        ))
+        let mut toolset = Box::pin(
+            self.context_builder
+                .toolset_to_run_task(config, task, &tools),
+        )
         .await?;
-        if task.enable_tools.is_some() {
-            let task_aliases = Box::pin(
-                self.context_builder
-                    .toolset_backend_aliases(config, task, task_cf),
-            )
-            .await?;
-            task_tool_scope::apply(config, task, &task_aliases, &tools, &mut toolset);
-        }
         // The flake shell's variables are there for the task's env templates
         // to read. An explicit one's PATH entries lead the task's PATH.
         toolset.flake = self.context_builder.flake.clone();
@@ -474,7 +457,7 @@ impl TaskExecutor {
             let po = usage::Parser::new(spec)
                 .with_env(env_map)
                 .parse(&args)
-                .map_err(|err| eyre!(err))?;
+                .map_err(|err| err!(err))?;
             for (k, v) in po.as_env() {
                 trace!("Adding key {} value {} in env", k, v);
                 env.insert(k, v);

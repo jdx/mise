@@ -2,7 +2,7 @@
 //! instead would kill the sandbox before the app can clean up.
 use super::runtime::Lease;
 use crate::cmd::RunningPidGuard;
-use eyre::Result;
+use jdx_err::Result;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use std::collections::HashSet;
 use std::os::fd::{AsRawFd, OwnedFd};

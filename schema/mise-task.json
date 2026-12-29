@@ -1793,6 +1793,9 @@
           "allOf": [
             {
               "$ref": "#/$defs/tool"
+            },
+            {
+              "$ref": "#/$defs/tool_nix_options"
             }
           ],
           "type": "object"
@@ -2167,6 +2170,10 @@
         "exclude_bins": {
           "description": "command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH",
           "$ref": "#/$defs/tool_command_names"
+        },
+        "shim": {
+          "description": "[experimental] \"static\" makes this tool's shims start its global version without running mise first, except in projects that declare the tool; only read from global config",
+          "enum": ["static"]
         },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
@@ -2846,6 +2853,15 @@
         "registry": {
           "type": "string",
           "description": "name of a Cargo registry to install from, overriding cargo.registry_name; \"crates-io\" for crates.io"
+        }
+      }
+    },
+    "tool_nix_options": {
+      "type": "object",
+      "properties": {
+        "build": {
+          "description": "build the tool on this machine if the Nix binary cache doesn't have it (default false)",
+          "$ref": "#/$defs/tool_bool_text"
         }
       }
     },

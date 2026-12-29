@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use eyre::Result;
 use indexmap::IndexMap;
+use jdx_err::Result;
 use serde::Deserialize;
 
 use crate::host::{self, ConfigFileView, Host};
@@ -62,12 +62,12 @@ fn init() {
         },
         safe_mode: || false,
         ensure_not_safe: |_| Ok(()),
-        global_runtime: |_| Box::pin(async { eyre::bail!("no toolsets in these tests") }),
+        global_runtime: |_| Box::pin(async { jdx_err::bail!("no toolsets in these tests") }),
         install_provider_tools: |_, _, _| {
-            Box::pin(async { eyre::bail!("no toolsets in these tests") })
+            Box::pin(async { jdx_err::bail!("no toolsets in these tests") })
         },
         provider_tool_paths: |_, _, _| {
-            Box::pin(async { eyre::bail!("no toolsets in these tests") })
+            Box::pin(async { jdx_err::bail!("no toolsets in these tests") })
         },
     });
 }

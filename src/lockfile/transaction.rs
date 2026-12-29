@@ -1,7 +1,7 @@
 //! Rollback for multi-file lock publication. Prepare replacements before
 //! any write so restoring a failed batch needs no additional file data.
 use crate::{file::display_path, lockfile};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
     fs,
@@ -208,7 +208,7 @@ pub fn prepare_lockfile_rollback(
                 // before publishing so rollback only needs a rename.
                 let dir = tempfile::tempdir_in(
                     path.parent()
-                        .ok_or_else(|| eyre::eyre!("missing lockfile parent"))?,
+                        .ok_or_else(|| jdx_err::err!("missing lockfile parent"))?,
                 )?;
                 let target = fs::read_link(&path)?;
                 #[cfg(unix)]

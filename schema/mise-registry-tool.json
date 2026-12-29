@@ -48,7 +48,7 @@
       "pattern": "^(freebsd|linux|macos|darwin|openbsd|windows)-(x64|amd64|x86_64|arm64|aarch64|x86|loongarch64|riscv64)$"
     },
     "platformSelector": {
-      "description": "OS, architecture, or platform this backend supports.",
+      "description": "OS, architecture, or platform. Prefix with ! to exclude a target or = to require an exact match.",
       "oneOf": [
         {
           "$ref": "#/$defs/os"
@@ -59,6 +59,10 @@
         },
         {
           "$ref": "#/$defs/platform"
+        },
+        {
+          "type": "string",
+          "pattern": "^[!=]((freebsd|linux|macos|openbsd|windows)(-(x64|arm64|x86|loongarch64|riscv64))?|x64|arm64|x86|loongarch64|riscv64)$"
         }
       ]
     },
@@ -200,6 +204,18 @@
                 },
                 "minItems": 1,
                 "uniqueItems": true
+              },
+              "env": {
+                "type": "object",
+                "description": "Environment variables set only for the command that prints the script. {shell} stands for the shell as in run. PATH is not allowed; mise sets it",
+                "propertyNames": {
+                  "pattern": "^[^=\\u0000]+$",
+                  "not": { "pattern": "^[Pp][Aa][Tt][Hh]$" }
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^[^\\u0000]*$"
+                }
               }
             },
             "required": ["run"],

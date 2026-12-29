@@ -2,12 +2,13 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::env_diff::EnvMap;
 use crate::request_exit;
 use crate::shell::ShellType;
+use crate::task::task_source_checker::SourceBaseline;
 use crate::task::{Task, TaskTemplateExtras, parse_task_usage_field};
 use crate::tera::{TeraEngine, contains_template_syntax, get_tera, render_str};
-use eyre::{Context, Result};
 use heck::ToSnakeCase;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{Value as JsonValue, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,14 +25,6 @@ type TeraSpecParsingResult = (
 );
 
 type TaskTemplateResult = std::result::Result<JsonValue, String>;
-
-/// mtime of the marker recording that the task's work is done, if there is one.
-///
-/// Absent means mise has never seen this task up to date here, so there is no
-/// baseline to compare against and every source is outstanding work.
-fn last_success_time(marker: &Path) -> Option<SystemTime> {
-    std::fs::metadata(marker).and_then(|m| m.modified()).ok()
-}
 
 /// Whether `path` was written at or after the baseline.
 ///
@@ -52,9 +45,8 @@ pub(super) struct TaskScriptParser {
     /// Vars and tools the run adds to the tera context
     extras: TaskTemplateExtras,
     /// Marker left by the task's last successful run, used by
-    /// `task_source_files(only_changed=true)`. Stored as a path rather than a
-    /// timestamp so a template that never asks for filtering costs no syscall.
-    baseline: Option<PathBuf>,
+    /// `task_source_files(only_changed=true)`.
+    baseline: Option<SourceBaseline>,
     /// `mise run --shell`, which runs a script with no shebang when the task sets no `shell`.
     /// The template functions quote their values for the shell that reads the script, which
     /// [`rendered_script_shell`] picks.
@@ -90,7 +82,7 @@ impl TaskScriptParser {
         self
     }
 
-    pub(super) fn with_baseline(mut self, baseline: PathBuf) -> Self {
+    pub(super) fn with_baseline(mut self, baseline: SourceBaseline) -> Self {
         self.baseline = Some(baseline);
         self
     }
@@ -135,12 +127,12 @@ impl TaskScriptParser {
             .with_context(|| format!("Failed to render task script: {}", script))
     }
 
-    fn task_script_tera_error(err: tera::Error) -> eyre::Report {
+    fn task_script_tera_error(err: tera::Error) -> jdx_err::Report {
         match err.kind() {
             tera::ErrorKind::RenderingError(report) | tera::ErrorKind::SyntaxError(report) => {
-                eyre::eyre!("{}", report.message())
+                jdx_err::err!("{}", report.message())
             }
-            _ => eyre::Report::new(err),
+            _ => jdx_err::Report::new(err),
         }
     }
 
@@ -249,7 +241,7 @@ impl TaskScriptParser {
                 // requested, or the task has never succeeded, in which case all
                 // of its sources really are outstanding work.
                 let changed_since = only_changed
-                    .then(|| baseline.as_deref().and_then(last_success_time))
+                    .then(|| baseline.as_ref().and_then(SourceBaseline::time))
                     .flatten();
 
                 if glob_patterns.is_empty() {
@@ -1090,7 +1082,7 @@ impl TaskScriptParser {
                         } else {
                             ("shell", "env bash -c")
                         };
-                        eyre::bail!(
+                        jdx_err::bail!(
                             "task {}: mise cannot tell which program its {what} `{}` starts, so \
                              it cannot quote the values of arg(), option() and flag() for it. Name \
                              the program after `env` and its options, for example `{example}`.",
@@ -1098,7 +1090,7 @@ impl TaskScriptParser {
                             unknown.words.join(" "),
                         );
                     }
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "task {}: its script renders to run under {}, but arg(), option() and \
                          flag() quoted their values for {}. Write the shebang without a template.",
                         task.name,
@@ -2575,7 +2567,8 @@ mod tests {
     #[tokio::test]
     async fn only_changed_returns_the_sources_touched_since_the_last_success() {
         let f = changed_since_fixture();
-        let parser = TaskScriptParser::new(Some(f.root.clone())).with_baseline(f.marker.clone());
+        let parser = TaskScriptParser::new(Some(f.root.clone()))
+            .with_baseline(SourceBaseline::Marker(f.marker.clone()));
 
         let rendered = render_sources(parser, &f.task, ONLY_CHANGED).await;
 
@@ -2588,7 +2581,7 @@ mod tests {
         // A task that has not completed successfully has no marker, and every
         // one of its sources is still outstanding work.
         let parser = TaskScriptParser::new(Some(f.root.clone()))
-            .with_baseline(f.root.join("no-such-marker"));
+            .with_baseline(SourceBaseline::Marker(f.root.join("no-such-marker")));
 
         let rendered = render_sources(parser, &f.task, ONLY_CHANGED).await;
 
@@ -2606,7 +2599,8 @@ mod tests {
         let after_both =
             std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + 120);
         crate::file::set_times(&f.marker, None, Some(after_both)).unwrap();
-        let parser = TaskScriptParser::new(Some(f.root.clone())).with_baseline(f.marker.clone());
+        let parser = TaskScriptParser::new(Some(f.root.clone()))
+            .with_baseline(SourceBaseline::Marker(f.marker.clone()));
 
         let rendered = render_sources(parser, &f.task, ONLY_CHANGED).await;
 
@@ -2636,7 +2630,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        let parser = TaskScriptParser::new(Some(f.root.clone())).with_baseline(f.marker.clone());
+        let parser = TaskScriptParser::new(Some(f.root.clone()))
+            .with_baseline(SourceBaseline::Marker(f.marker.clone()));
 
         let rendered = render_sources(parser, &task, ONLY_CHANGED).await;
 
@@ -2659,7 +2654,8 @@ mod tests {
             ],
             ..Default::default()
         };
-        let parser = TaskScriptParser::new(Some(f.root.clone())).with_baseline(f.marker.clone());
+        let parser = TaskScriptParser::new(Some(f.root.clone()))
+            .with_baseline(SourceBaseline::Marker(f.marker.clone()));
 
         let rendered = render_sources(parser, &task, ONLY_CHANGED).await;
 
@@ -2669,7 +2665,8 @@ mod tests {
     #[tokio::test]
     async fn a_call_without_only_changed_is_unaffected_by_the_baseline() {
         let f = changed_since_fixture();
-        let parser = TaskScriptParser::new(Some(f.root.clone())).with_baseline(f.marker.clone());
+        let parser = TaskScriptParser::new(Some(f.root.clone()))
+            .with_baseline(SourceBaseline::Marker(f.marker.clone()));
 
         let rendered = render_sources(parser, &f.task, ALL_SOURCES).await;
 

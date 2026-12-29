@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+# An env module that comes after `NAME = false` sets the variable again, also when it returns
+# the same value as a module before the unset.
+
+for name in first second; do
+  PLUGIN_DIR="$MISE_DATA_DIR/plugins/test-unset-$name"
+  mkdir -p "$PLUGIN_DIR/hooks"
+  cat >"$PLUGIN_DIR/metadata.lua" <<EOF
+PLUGIN = {}
+PLUGIN.name = "test-unset-$name"
+PLUGIN.version = "1.0.0"
+PLUGIN.description = "Test an env module around an unset"
+PLUGIN.minRuntimeVersion = "0.3.0"
+EOF
+  cat >"$PLUGIN_DIR/hooks/mise_env.lua" <<'EOF'
+function PLUGIN:MiseEnv(ctx)
+    return {
+        env = {{key = "TEST_UNSET_TOKEN", value = "from_module"}},
+        cacheable = false,
+        watch_files = {}
+    }
+end
+EOF
+done
+
+export TEST_UNSET_TOKEN=caller
+
+cat >mise.toml <<'EOF'
+[[env]]
+_.test-unset-first = {}
+
+[[env]]
+TEST_UNSET_TOKEN = false
+EOF
+assert_not_contains "mise env --json" "TEST_UNSET_TOKEN"
+assert "mise x -- sh -c 'printenv TEST_UNSET_TOKEN || echo unset'" "unset"
+
+cat >>mise.toml <<'EOF'
+
+[[env]]
+_.test-unset-second = {}
+EOF
+assert_contains "mise env --json" '"TEST_UNSET_TOKEN": "from_module"'
+assert "mise x -- printenv TEST_UNSET_TOKEN" "from_module"

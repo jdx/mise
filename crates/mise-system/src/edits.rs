@@ -28,8 +28,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail};
 use mise_util::structured_merge::{self, Format, OwnedKey, Pruned};
 use serde::Deserialize;
 
@@ -331,7 +331,7 @@ fn edit_requests_match(config: &Config, first: &EditRequest, second: &EditReques
 pub(crate) fn edits_from_config_files(config_files: &ConfigMap) -> Vec<EditRequest> {
     let mut merged: IndexMap<String, EditRequest> = IndexMap::new();
     // sources that did not render, until a more local layer replaces the edit
-    let mut unrendered: IndexMap<String, (String, eyre::Report)> = IndexMap::new();
+    let mut unrendered: IndexMap<String, (String, jdx_err::Report)> = IndexMap::new();
     let edit_key = |path: &Path, id: &str| format!("{}\u{0}{}", path.display(), id);
     // config_files is ordered local -> global; reverse for global -> local
     for (cf_path, cf) in config_files.iter().rev() {
@@ -450,7 +450,7 @@ pub(crate) fn group_edit(
     }
     let entry: EditTomlEntry = value
         .try_into()
-        .map_err(|err| eyre::eyre!("invalid edit entry: {err}"))?;
+        .map_err(|err| jdx_err::err!("invalid edit entry: {err}"))?;
     let Some((path_raw, id)) = split_edit_key(path_and_id) else {
         bail!("edit entries must end with an id path segment");
     };
@@ -479,14 +479,14 @@ pub(crate) fn validate_incoming_merge(
     let entry: EditTomlEntry = value
         .clone()
         .try_into()
-        .map_err(|err| eyre::eyre!("dotfile {path_and_id}: invalid merge entry: {err}"))?;
+        .map_err(|err| jdx_err::err!("dotfile {path_and_id}: invalid merge entry: {err}"))?;
     let Some((path_raw, id)) = split_edit_key(path_and_id) else {
         bail!("dotfile {path_and_id}: edit entries must end with an id path segment");
     };
     let base = config_path.parent().unwrap_or(Path::new("."));
     resolve_entry(&path_raw, id, entry, base, config_path)
         .map(|_| ())
-        .map_err(|err| eyre::eyre!("dotfile {path_and_id}: {err}"))
+        .map_err(|err| jdx_err::err!("dotfile {path_and_id}: {err}"))
 }
 
 fn edit_entry_from_toml(path_and_id: &str, value: toml::Value) -> Option<EditTomlEntry> {
@@ -676,7 +676,7 @@ fn resolve_entry(
             let position = match entry.position.as_deref() {
                 None => LinePosition::default(),
                 Some(name) => LinePosition::parse(name).ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "\"{path_raw}\".{id}: unknown line position '{name}' (expected \"append\" or \"prepend\"), ignoring entry"
                     )
                 })?,
@@ -819,18 +819,18 @@ fn merge_op(
         Some(source) => source.clone(),
         // normalized first, so `~/../x` is not taken for a target under $HOME
         None => crate::files::implied_source(&crate::files::resolve_target_arg(path_raw))
-            .map_err(|err| eyre::eyre!("\"{path_raw}\".{id}: {err}, ignoring entry"))?
+            .map_err(|err| jdx_err::err!("\"{path_raw}\".{id}: {err}, ignoring entry"))?
             .to_string_lossy()
             .into_owned(),
     };
     let format = match entry.format.as_deref() {
         Some(name) => Format::from_name(name).ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "\"{path_raw}\".{id}: unknown format '{name}' (expected \"json\", \"jsonc\", \"toml\", \"yaml\", or \"ini\"), ignoring entry"
             )
         })?,
         None => Format::from_path(path).ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "\"{path_raw}\".{id}: merge needs a .json, .jsonc, .toml, .yaml, .yml, or .ini target or a format, ignoring entry"
             )
         })?,
@@ -855,7 +855,7 @@ fn merge_op(
         None => None,
         Some(value) => {
             let mode = crate::files::parse_permissions(value)
-                .map_err(|err| eyre::eyre!("\"{path_raw}\".{id}: {err}, ignoring entry"))?;
+                .map_err(|err| jdx_err::err!("\"{path_raw}\".{id}: {err}, ignoring entry"))?;
             #[cfg(unix)]
             {
                 Some(mode)
@@ -955,7 +955,7 @@ fn render_source(config: &Config, req: &EditRequest, raw: &str) -> Result<String
     secrets::resolve(config, false)?
         .render_dotfile_deferred(config, raw, &req.base, &req.origin.config)
         .map_err(|err| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "[dotfiles].\"{}/{}\": failed to render template: {err:#}",
                 req.path_raw,
                 req.id
@@ -997,7 +997,7 @@ fn source_with_secrets(
     }
     // the parse error would quote the filled text, secret values included
     structured_merge::contains(*format, "", &filled).map_err(|_| {
-        eyre::eyre!(
+        jdx_err::err!(
             "[dotfiles].\"{}/{}\": the source is not valid once its secrets are filled in; \
              a value may need quoting or escaping",
             req.path_raw,
@@ -1032,14 +1032,13 @@ fn desired_content(config: &Config, req: &EditRequest) -> Result<Option<String>>
         render_source(config, req, &raw)?
     } else if *template {
         let mut tera = crate::tool_path::dotfile_tera(&req.base);
-        let mut context = config.bootstrap_tera_ctx(&req.origin.config).clone();
-        crate::host_context::insert(&mut context);
+        let context = crate::host_context::dotfile_context(config, &req.origin.config);
         mise_util::tera::load_includes(&mut tera, &raw, &req.base)
             .and_then(|()| {
                 crate::host::render_config_str(&mut tera, &raw, &context, &req.origin.config)
             })
             .map_err(|err| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "[dotfiles].\"{}/{}\": failed to render template: {}",
                     req.path_raw,
                     req.id,
@@ -1060,7 +1059,7 @@ fn desired_content(config: &Config, req: &EditRequest) -> Result<Option<String>>
                     BlockSource::File(path) => format!(" {}", path.display()),
                     BlockSource::Inline(_) => String::new(),
                 };
-                eyre::eyre!(
+                jdx_err::err!(
                     "[dotfiles].\"{}/{}\": invalid merge source{from}: {err}",
                     req.path_raw,
                     req.id
@@ -2389,6 +2388,8 @@ pub fn print_diffs(config: &Config, requests: &[EditRequest]) -> Result<()> {
                 req.path.display_user(),
                 req.describe_op()
             ));
+        let current = config.redact(&current);
+        let output = config.redact(&output);
         let patch = opts.create_patch(&current, &output);
         miseprint!("{}", diffy::PatchFormatter::new().fmt_patch(&patch))?;
     }
@@ -2514,7 +2515,7 @@ pub fn validate_unapply(todo: &[UnapplyPlan<'_>]) -> Result<()> {
             continue;
         }
         let result = if plan.req.path.is_symlink() {
-            Err(eyre::eyre!("{SYMLINK_REASON}"))
+            Err(jdx_err::err!("{SYMLINK_REASON}"))
         } else {
             file::read_to_string(&plan.req.path).and_then(|text| {
                 if text == plan.text {
@@ -3076,7 +3077,7 @@ mod tests {
     }
 
     fn resolve(path: &str, entry: &str) -> Result<EditRequest> {
-        let entry: EditTomlEntry = toml::from_str(entry).map_err(|e| eyre::eyre!("{e}"))?;
+        let entry: EditTomlEntry = toml::from_str(entry).map_err(|e| jdx_err::err!("{e}"))?;
         resolve_entry(
             path,
             "shared".into(),

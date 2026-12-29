@@ -5,8 +5,8 @@ use crate::config::{
 use crate::env_diff::EnvMap as TeraEnvMap;
 use crate::file::display_path;
 use crate::{Result, file, sops};
-use eyre::{WrapErr, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{WrapErr, bail, err};
 use rops::file::format::{JsonFileFormat, TomlFileFormat, YamlFileFormat};
 use std::{
     fs,
@@ -177,6 +177,10 @@ impl EnvResults {
             return Ok(out);
         }
         let expand = expand && crate::config::Settings::get().env_shell_expand;
+        if patterns.iter().any(|pattern| pattern.dir.is_some()) {
+            // A file that starts to match a glob is not in the env cache key.
+            ctx.results.has_uncacheable = true;
+        }
         // Accumulate loaded vars so opted-in expansion can reference values from
         // an earlier file in the same directive or an earlier env block.
         let mut acc: TeraEnvMap = ctx.exec_env.clone();
@@ -248,11 +252,9 @@ impl EnvResults {
             if !operator_owned
                 && !crate::config::config_file::env_file_trust_check_from(&p, Some(ctx.source))?
             {
-                // Trusting the file later changes nothing the cache key sees. A file that is not
-                // there has nothing to trust.
-                if p.exists() {
-                    ctx.results.has_uncacheable = true;
-                }
+                // Neither trusting the file later nor creating it changes anything the cache key
+                // sees.
+                ctx.results.has_uncacheable = true;
                 continue;
             }
             let config = ctx.config;
@@ -311,7 +313,7 @@ impl EnvResults {
     where
         PT: FnMut(String) -> Result<String>,
     {
-        let errfn = || eyre!("failed to parse json file: {}", display_path(p));
+        let errfn = || err!("failed to parse json file: {}", display_path(p));
         if let Ok(raw) = file::read_to_string(p) {
             // serde_json rejects a leading byte-order mark, so an env file saved by an editor that
             // writes one fails the whole config. Measured: yaml and toml accept it and are left
@@ -363,7 +365,7 @@ impl EnvResults {
     where
         PT: FnMut(String) -> Result<String>,
     {
-        let errfn = || eyre!("failed to parse yaml file: {}", display_path(p));
+        let errfn = || err!("failed to parse yaml file: {}", display_path(p));
         if let Ok(raw) = file::read_to_string(p) {
             let parse = |text: &str| {
                 mise_util::yaml::from_str::<Option<YamlEnv>>(text)
@@ -403,7 +405,7 @@ impl EnvResults {
     where
         PT: FnMut(String) -> Result<String>,
     {
-        let errfn = || eyre!("failed to parse toml file: {}", display_path(p));
+        let errfn = || err!("failed to parse toml file: {}", display_path(p));
         if let Ok(raw) = file::read_to_string(p) {
             let mut f: Env<toml::Value> = toml::from_str(&raw).wrap_err_with(errfn)?;
             if !f.sops.is_empty() {
@@ -442,7 +444,7 @@ impl EnvResults {
     }
 
     async fn dotenv(p: &Path, acc: &TeraEnvMap, expand: bool) -> Result<EnvMap> {
-        let errfn = || eyre!("failed to parse dotenv file: {}", display_path(p));
+        let errfn = || err!("failed to parse dotenv file: {}", display_path(p));
         // Read here rather than letting dotenvy open the file, so a byte-order mark can be taken
         // off before the parser sees it. A mark belongs to the first key's name as far as dotenvy
         // is concerned, and one bad line fails the whole file — so a `.env` saved by an editor

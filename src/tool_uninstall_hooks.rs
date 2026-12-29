@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{ContextCompat, Result, bail};
+use jdx_err::{ContextCompat, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::Backend;

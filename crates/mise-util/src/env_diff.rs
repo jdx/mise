@@ -7,11 +7,11 @@ use std::iter::once;
 use std::path::{Path, PathBuf};
 
 use base64::prelude::*;
-use eyre::Result;
 use flate2::Compression;
 use flate2::write::{ZlibDecoder, ZlibEncoder};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 
@@ -142,7 +142,7 @@ impl EnvDiff {
                     file::which("bash.exe").filter(|p| !crate::path::is_wsl_launcher_bash(p))
                 })
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "no POSIX bash found to source {}; install Git for Windows or MSYS2, or \
                          set MISE_BASH_PATH (the WSL launcher at C:\\Windows\\System32\\bash.exe \
                          cannot read Windows script paths)",
@@ -208,7 +208,7 @@ impl EnvDiff {
         #[cfg(windows)]
         let (mut additions, baseline_path) = {
             let (before, after) = out.split_once('\0').ok_or_else(|| {
-                eyre::eyre!("failed to parse env after sourcing {}", script.display())
+                jdx_err::err!("failed to parse env after sourcing {}", script.display())
             })?;
             let baseline = parse_export_p(before, opts);
             let after = parse_export_p(after, opts);

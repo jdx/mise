@@ -4,11 +4,11 @@ use crate::file::display_path;
 use crate::file::{can_execute_directly, strip_utf8_bom};
 use crate::task::Task;
 #[cfg(windows)]
-use eyre::Context;
-use eyre::{Result, bail, eyre};
-#[cfg(windows)]
 use indoc::formatdoc;
 use itertools::Itertools;
+#[cfg(windows)]
+use jdx_err::Context;
+use jdx_err::{Result, bail, err};
 use mise_util::shells::shell_from_extension;
 use std::iter::once;
 use std::path::Path;
@@ -201,8 +201,8 @@ fn append_inline_args(script: &str, args: &[String], style: InlineArgsStyle) -> 
 }
 
 /// The refusal of a task's arguments when mise cannot tell which shell reads them.
-fn unknown_inline_shell_error(task: &Task, shell: &[String]) -> eyre::Report {
-    eyre!(
+fn unknown_inline_shell_error(task: &Task, shell: &[String]) -> jdx_err::Report {
+    err!(
         "task {}: mise cannot tell which program its shell `{}` starts, so it cannot quote the \
          task's arguments for it. Name the program after `env` and its options, for example \
          `env bash -c`.",
@@ -329,7 +329,7 @@ fn task_shell_parts<'a>(shell: &'a [String], shell_kind: &str) -> Result<(&'a st
         .split_first()
         .map(|(program, args)| (program.as_str(), args))
         .ok_or_else(|| {
-            eyre!("{shell_kind} is empty; check task shell, --shell, or default shell settings")
+            err!("{shell_kind} is empty; check task shell, --shell, or default shell settings")
         })
 }
 

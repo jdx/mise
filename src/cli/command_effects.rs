@@ -67,6 +67,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap __inspect-system-files", Read),
     ("bootstrap __install-command-line-tools", Write),
     ("bootstrap __read-authorized-keys", Read),
+    // Creates a key that is missing; replaces and deletes nothing.
+    ("bootstrap __ssh-hardware-key", Write),
     ("bootstrap accounts", Read),
     ("bootstrap accounts apply", Destructive),
     ("bootstrap accounts status", Read),
@@ -86,6 +88,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap services remove", Destructive),
     ("bootstrap services status", Read),
     ("bootstrap ssh", Read),
+    // Listens on a socket in ~/.ssh and signs with the keys there.
+    ("bootstrap ssh agent", Write),
     ("bootstrap ssh apply", Destructive),
     ("bootstrap ssh status", Read),
     // Hidden compatibility spellings of the nested macos/linux subcommands.
@@ -476,6 +480,7 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
         "runs a container daemon's runtime until it is stopped",
     ),
     ("asdf", "proxies whatever asdf command a plugin invoked"),
+    ("bootstrap __run-hook", "runs a user-defined bootstrap hook"),
     (
         "bootstrap dotfiles capture",
         "runs an arbitrary command while recording file history",

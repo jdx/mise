@@ -1,6 +1,6 @@
-use color_eyre::eyre::{Result, bail, eyre};
 use console::style;
 use indoc::formatdoc;
+use jdx_err::{Result, bail, err};
 
 use crate::args::ToolArg;
 use crate::cli::flake_args::FlakeArgs;
@@ -179,7 +179,7 @@ impl Shell {
 }
 
 fn err_inactive() -> Result<()> {
-    Err(eyre!(formatdoc!(
+    Err(err!(formatdoc!(
         r#"
                 mise is not activated in this shell session.
                 Please run `{}` first in your shell rc file.

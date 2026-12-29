@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
@@ -178,7 +178,7 @@ struct IncludesTooLarge {
     parent: String,
 }
 
-fn includes_too_large(parent: &Path) -> eyre::Report {
+fn includes_too_large(parent: &Path) -> jdx_err::Report {
     let parent = file::display_path(parent);
     IncludesTooLarge { parent }.into()
 }
@@ -304,10 +304,9 @@ impl GitHubFile {
             return None;
         }
         let git = RemoteSource::parse_git_https(reference)?;
-        let commit = git.git_ref.filter(|commit| commit.len() == 40)?;
         Some(Self {
             repo: github_repo(&git.url)?.to_string(),
-            commit,
+            commit: git.git_ref?,
             path: git.path,
         })
     }
@@ -421,7 +420,7 @@ async fn load(
         Some((source, allowance)) => match source.fetch(allowance, parent).await {
             // Not the parser's message: it quotes the file, which only the operator's
             // token may be able to read, and the project's author may see this output.
-            Ok(body) if check_fragment(&body, parent, reference).is_err() => Err(eyre!(
+            Ok(body) if check_fragment(&body, parent, reference).is_err() => Err(err!(
                 "it is not a valid config include; run mise without safe mode to see why"
             )),
             other => other,
@@ -596,22 +595,25 @@ mod tests {
     #[test]
     fn safe_mode_fetches_a_pinned_github_file_only() {
         let parse = |url: &str| GitHubFile::parse(url);
-        assert_eq!(
-            parse(&format!(
-                "git::https://github.com/org/repo.git//base/mise.toml?ref={SHA}"
-            )),
-            Some(GitHubFile {
-                repo: "org/repo".into(),
-                commit: SHA.into(),
-                path: "base/mise.toml".into(),
-            })
-        );
+        // a repository names its commits with SHA-1 or with SHA-256
+        for commit in [SHA, DIGEST] {
+            assert_eq!(
+                parse(&format!(
+                    "git::https://github.com/org/repo.git//base/mise.toml?ref={commit}"
+                )),
+                Some(GitHubFile {
+                    repo: "org/repo".into(),
+                    commit: commit.into(),
+                    path: "base/mise.toml".into(),
+                })
+            );
+        }
         for reference in [
             "git::https://github.com/org/repo.git//mise.toml".to_string(),
             "git::https://github.com/org/repo.git//mise.toml?ref=main".to_string(),
             "git::https://github.com/org/repo.git//mise.toml?ref=0123abc".to_string(),
-            // no git object on github.com has a sha256 name
-            format!("git::https://github.com/org/repo.git//mise.toml?ref={DIGEST}"),
+            // the length of neither
+            format!("git::https://github.com/org/repo.git//mise.toml?ref={SHA}01234567"),
             format!("git::https://github.com/org/repo.git//tasks?ref={SHA}"),
             format!("git::ssh://git@github.com/org/repo.git//mise.toml?ref={SHA}"),
             format!("git::http://github.com/org/repo.git//mise.toml?ref={SHA}"),

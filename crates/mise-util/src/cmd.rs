@@ -35,8 +35,8 @@ use std::os::unix::process::CommandExt;
 
 use crate::redactions::Redactor;
 use duct::{Expression, IntoExecutablePath};
-use eyre::Result;
-use eyre::{Context, bail};
+use jdx_err::Result;
+use jdx_err::{Context, bail};
 #[cfg(not(target_os = "windows"))]
 use signal_hook::consts::{SIGHUP, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
 #[cfg(not(target_os = "windows"))]
@@ -2349,7 +2349,7 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
-    pub fn prepend_path(mut self, paths: Vec<PathBuf>) -> eyre::Result<Self> {
+    pub fn prepend_path(mut self, paths: Vec<PathBuf>) -> jdx_err::Result<Self> {
         let existing = self
             .get_env(&PATH_KEY)
             .map(|c| c.to_owned())
@@ -3660,7 +3660,7 @@ impl<'a> CmdLineRunner<'a> {
 
     /// Prepare sandbox restrictions on the command. Must be called before execute()
     /// when sandbox is configured.
-    pub async fn apply_sandbox(&mut self) -> eyre::Result<()> {
+    pub async fn apply_sandbox(&mut self) -> jdx_err::Result<()> {
         let Some(sandbox) = self.sandbox.take() else {
             return Ok(());
         };

@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 use super::checkpoint::Store;
 use super::manifest::{self, Manifest};
@@ -158,7 +158,7 @@ pub fn purge(
         bail!("an earlier history operation is unfinished; run `mise dot recover` first");
     }
     let repo = store.repo().ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "history needs git; {}",
             store.unavailable().unwrap_or("git is unavailable")
         )

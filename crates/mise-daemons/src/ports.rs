@@ -6,7 +6,7 @@
 //! `port = "auto"` instead derives an offset from the project root: the primary
 //! checkout keeps the well-known base port and each linked git worktree gets its
 //! own deterministic slot.
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -87,7 +87,9 @@ pub fn parse(name: &str, value: toml::Value) -> Result<PortRequest> {
             .ok()
             .filter(|p| *p > 0)
             .map(PortRequest::Fixed)
-            .ok_or_else(|| eyre::eyre!("[daemons.{name}].port must be an integer from 1 to 65535")),
+            .ok_or_else(|| {
+                jdx_err::err!("[daemons.{name}].port must be an integer from 1 to 65535")
+            }),
         toml::Value::String(text) if text == "auto" => Ok(PortRequest::Auto {
             base: None,
             stride: DEFAULT_STRIDE,
@@ -125,7 +127,7 @@ pub enum NamedPortRequest {
 /// Parse one `ports.<key>` value: an integer, or `{ auto = true, base, stride }`.
 pub fn parse_named(name: &str, key: &str, value: &toml::Value) -> Result<NamedPortRequest> {
     let invalid = || {
-        eyre::eyre!(
+        jdx_err::err!(
             "[daemons.{name}].ports.{key} must be an integer from 1 to 65535, or a table {{ auto = true, base = <port> }}"
         )
     };
@@ -155,7 +157,7 @@ pub fn parse_named(name: &str, key: &str, value: &toml::Value) -> Result<NamedPo
                             .and_then(|n| u16::try_from(n).ok())
                             .filter(|n| *n > 0)
                             .ok_or_else(|| {
-                                eyre::eyre!(
+                                jdx_err::err!(
                                     "[daemons.{name}].ports.{key}.{field} must be an integer from 1 to 65535"
                                 )
                             })
@@ -183,11 +185,11 @@ pub fn resolve_named(
 ) -> Result<PortClaim> {
     let base = base.unwrap_or(preset_default);
     let offset = slot.checked_mul(stride).ok_or_else(|| {
-        eyre::eyre!("[daemons.{name}].ports.{key} stride {stride} overflows the port range")
+        jdx_err::err!("[daemons.{name}].ports.{key} stride {stride} overflows the port range")
     })?;
     // Clamping would let two worktrees resolve one listener to 65535.
     let port = base.checked_add(offset).filter(|p| *p > 0).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "[daemons.{name}].ports.{key} base {base} with stride {stride} exceeds 65535 for this worktree; \
              choose a lower base or stride"
         )
@@ -204,7 +206,7 @@ fn port_field(name: &str, table: &toml::Table, key: &str) -> Result<Option<u16>>
                 .and_then(|n| u16::try_from(n).ok())
                 .filter(|n| *n > 0)
                 .ok_or_else(|| {
-                    eyre::eyre!("[daemons.{name}].port.{key} must be an integer from 1 to 65535")
+                    jdx_err::err!("[daemons.{name}].port.{key} must be an integer from 1 to 65535")
                 })
         })
         .transpose()
@@ -245,7 +247,7 @@ pub fn resolve_slot(
     persisted: Option<PortClaim>,
 ) -> Result<PortClaim> {
     let base = base.or(preset_default).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "[daemons.{name}].port = \"auto\" needs a base port; \
              set port = {{ auto = true, base = <port> }} or use a preset"
         )
@@ -257,10 +259,10 @@ pub fn resolve_slot(
         return Ok(claim);
     }
     let offset = slot.checked_mul(stride).ok_or_else(|| {
-        eyre::eyre!("[daemons.{name}].port stride {stride} overflows the port range")
+        jdx_err::err!("[daemons.{name}].port stride {stride} overflows the port range")
     })?;
     let port = base.checked_add(offset).filter(|p| *p > 0).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "[daemons.{name}].port base {base} with stride {stride} exceeds 65535 for this worktree; \
              choose a lower base or stride"
         )

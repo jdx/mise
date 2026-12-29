@@ -2,7 +2,7 @@
 //! child process to apply or inspect a plan it passes on stdin, and
 //! `__service-exec`, which a Windows user service's task starts.
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::system;
 
@@ -32,6 +32,9 @@ pub(super) struct BootstrapInspectSystemFiles {}
 
 #[derive(Debug, usage_rs::Args)]
 pub(super) struct BootstrapReadAuthorizedKeys {}
+
+#[derive(Debug, usage_rs::Args)]
+pub(super) struct BootstrapSshHardwareKey {}
 
 /// Run a user service that carries an environment (Windows, internal)
 ///
@@ -105,6 +108,12 @@ impl BootstrapInspectSystemFiles {
 impl BootstrapReadAuthorizedKeys {
     pub(super) fn run(self) -> Result<()> {
         system::ssh::read_privileged_authorized_keys_from_stdin()
+    }
+}
+
+impl BootstrapSshHardwareKey {
+    pub(super) fn run(self) -> Result<()> {
+        system::ssh::hardware_keys::run_privileged_plan_from_stdin()
     }
 }
 

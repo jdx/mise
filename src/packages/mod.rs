@@ -7,8 +7,8 @@ use crate::config::Config;
 use crate::lockfile::{Lockfile, lockfile_path_for_config};
 use crate::platform::Platform;
 use crate::task::Task;
-use eyre::{Result, ensure, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, ensure, err};
 use serde::{Deserialize, Serialize};
 
 pub mod activation;
@@ -88,7 +88,7 @@ pub struct Scope {
 pub(crate) fn scope_dir(dir: &Path) -> Result<String> {
     let dir = dir
         .to_str()
-        .ok_or_else(|| eyre!("native package project paths must be valid UTF-8"))?;
+        .ok_or_else(|| err!("native package project paths must be valid UTF-8"))?;
     Ok(if cfg!(windows) {
         dir.replace('\\', "/")
     } else {
@@ -269,7 +269,7 @@ impl Scope {
             .package_lock_config_path(config)
             .or_else(|| task.config_root.as_ref().map(|root| root.join("mise.toml")))
             .ok_or_else(|| {
-                eyre!(
+                err!(
                     "cannot determine the package lock location for {}",
                     task.name
                 )
@@ -369,7 +369,7 @@ impl Scope {
         self.locked(lockfile)
             .filter(|pin| pin.roots == self.roots)
             .ok_or_else(|| {
-                eyre!(
+                err!(
                     "missing or stale native package lock for {} in {}. Run `mise lock{}{}`",
                     self.id,
                     self.path.display(),
@@ -404,7 +404,7 @@ pub(crate) fn develop_libraries(
         "--with-packages requires a single trusted project [packages] in {}",
         file.display()
     );
-    let scope = Scope::project(config)?.ok_or_else(|| eyre!("missing project packages"))?;
+    let scope = Scope::project(config)?.ok_or_else(|| err!("missing project packages"))?;
     ensure!(
         scope.id == "project"
             && scope.path == project.join("mise.lock")
@@ -422,7 +422,7 @@ pub(crate) fn develop_libraries(
     )?;
     let pin = scope.matching(&lock)?;
     let Group::Nix(group) = &pin.group else {
-        eyre::bail!("--with-packages requires Nix packages");
+        jdx_err::bail!("--with-packages requires Nix packages");
     };
     nix::develop(store, group, &pin.requests()?, client)
 }

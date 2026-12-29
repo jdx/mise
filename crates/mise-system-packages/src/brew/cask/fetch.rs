@@ -395,7 +395,7 @@ pub(super) fn git_only_path_source(
 
 pub(super) async fn fetch_archive(cask: &Cask, pr: Option<&dyn SingleReport>) -> Result<PathBuf> {
     let filename = archive_filename(&cask.url)
-        .ok_or_else(|| eyre!("{}:{}: URL has no file name", cask.label(), cask.token))?;
+        .ok_or_else(|| err!("{}:{}: URL has no file name", cask.label(), cask.token))?;
     let cache_dir = mise_util::dirs::CACHE.join("system-brew").join("casks");
     file::create_dir_all(&cache_dir)?;
     let url_hash = &hash::hash_sha256_to_str(&cask.url)[..12];
@@ -668,7 +668,7 @@ pub(super) fn extract_nested_cask_archives(
         let filename = archive
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| eyre!("brew-cask: nested archive name is not valid UTF-8"))?
+            .ok_or_else(|| err!("brew-cask: nested archive name is not valid UTF-8"))?
             .to_string();
         let nested = staging_sibling(extract_dir, &format!("nested-{depth}"));
         file::remove_all(&nested)?;
@@ -701,7 +701,7 @@ pub(super) fn single_nested_cask_archive(root: &Path) -> Result<Option<PathBuf>>
     let filename = entry.file_name();
     let filename = filename
         .to_str()
-        .ok_or_else(|| eyre!("brew-cask: nested archive name is not valid UTF-8"))?;
+        .ok_or_else(|| err!("brew-cask: nested archive name is not valid UTF-8"))?;
     if is_dmg_archive(&path, filename)? {
         return Ok(Some(path));
     }
@@ -808,7 +808,7 @@ pub(super) fn ensure_cask_shim(path: &Path) -> Result<()> {
 
 pub(super) async fn fetch_cask_rb(cask: &Cask, pr: Option<&dyn SingleReport>) -> Result<PathBuf> {
     let rb_path = cask.ruby_source_path.as_ref().ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: lifecycle hooks require ruby_source_path in API metadata",
             cask.token
         )
@@ -818,19 +818,19 @@ pub(super) async fn fetch_cask_rb(cask: &Cask, pr: Option<&dyn SingleReport>) ->
         .as_ref()
         .and_then(|c| c.sha256.as_deref())
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "brew-cask:{}: lifecycle hooks require ruby_source_checksum in API metadata",
                 cask.token
             )
         })?;
     let commit = cask.tap_git_head.as_deref().ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: lifecycle hooks require tap_git_head in API metadata",
             cask.token
         )
     })?;
     let raw_base = cask.raw_base.as_deref().ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: lifecycle hooks require a GitHub raw source URL",
             cask.token
         )

@@ -160,7 +160,7 @@ async fn fetch_remote_task(
     fetcher: &TaskFetcher,
     config: &Arc<Config>,
     task: Task,
-) -> eyre::Result<Task> {
+) -> jdx_err::Result<Task> {
     if !task.awaits_fetch() {
         return Ok(task);
     }
@@ -176,7 +176,7 @@ async fn fetch_remote_dependency(
     fetcher: &TaskFetcher,
     config: &Arc<Config>,
     task: Task,
-) -> eyre::Result<Vec<Task>> {
+) -> jdx_err::Result<Vec<Task>> {
     let task = fetch_remote_task(fetcher, config, task).await?;
     crate::task::task_matrix::expand_all(vec![task])
 }
@@ -217,7 +217,7 @@ pub(crate) fn is_cell_of(cell: &Task, task: &Task) -> bool {
 
 /// manages a dependency graph of tasks so `mise run` knows what to run next
 impl Deps {
-    pub async fn new(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
+    pub async fn new(config: &Arc<Config>, tasks: Vec<Task>) -> jdx_err::Result<Self> {
         Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::new, false).await
     }
 
@@ -244,13 +244,16 @@ impl Deps {
     /// Builds the graph for a command that inspects it without running it, such as
     /// `mise tasks deps`. A `git::` task file that experimental gates is left unfetched (see
     /// [`TaskFetcher`]) instead of failing the graph.
-    pub async fn new_for_inspection(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
+    pub async fn new_for_inspection(
+        config: &Arc<Config>,
+        tasks: Vec<Task>,
+    ) -> jdx_err::Result<Self> {
         Self::new_with_cycle_limit(config, tasks, Some(1), TaskFetcher::for_inspection, false).await
     }
 
     /// Like [`Self::new_for_inspection`], but follows `depends` alone at every depth, so a
     /// `depends_post` or `wait_for` that cannot be resolved does not hide the prerequisites.
-    pub(crate) async fn new_for_depends(config: &Arc<Config>, task: Task) -> eyre::Result<Self> {
+    pub(crate) async fn new_for_depends(config: &Arc<Config>, task: Task) -> jdx_err::Result<Self> {
         let fetcher = TaskFetcher::for_inspection;
         Self::new_with_cycle_limit(config, vec![task], Some(1), fetcher, true).await
     }
@@ -258,7 +261,10 @@ impl Deps {
     /// Like [`Self::new_for_inspection`], but reports every cycle rather than the first, for
     /// `mise tasks validate`. It does not warn about an unfetched `git::` file, since validate
     /// reports each validated one as an issue.
-    pub async fn new_for_validation(config: &Arc<Config>, tasks: Vec<Task>) -> eyre::Result<Self> {
+    pub async fn new_for_validation(
+        config: &Arc<Config>,
+        tasks: Vec<Task>,
+    ) -> jdx_err::Result<Self> {
         let fetcher = |no_cache| TaskFetcher::for_inspection(no_cache).without_warning();
         Self::new_with_cycle_limit(config, tasks, None, fetcher, false).await
     }
@@ -269,7 +275,7 @@ impl Deps {
         cycle_limit: Option<usize>,
         new_fetcher: fn(bool) -> TaskFetcher,
         depends_only: bool,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let mut graph = DiGraph::new();
         let mut indexes = HashMap::new();
         let mut stack = vec![];
@@ -480,7 +486,7 @@ impl Deps {
                 .iter()
                 .map(|cycle| cycle.iter().map(|&idx| task_key(&graph[idx])).collect())
                 .collect();
-            return Err(eyre::Report::new(TaskCycleError { paths, keys }));
+            return Err(jdx_err::Report::new(TaskCycleError { paths, keys }));
         }
         let (tx, _) = mpsc::unbounded_channel();
         let sent = HashSet::new();
@@ -537,7 +543,7 @@ impl Deps {
         config: &Arc<Config>,
         tasks: Vec<Task>,
         completed: &TaskCompletionState,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let mut deps = Self::new(config, tasks).await?;
         deps.succeeded.extend(completed.succeeded.iter().cloned());
         deps.did_work.extend(completed.did_work.iter().cloned());

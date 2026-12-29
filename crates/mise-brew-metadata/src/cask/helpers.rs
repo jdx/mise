@@ -1,6 +1,6 @@
 use std::path::{Component, Path};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde_json::Value;
 
 use super::model::Cask;

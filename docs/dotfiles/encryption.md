@@ -233,8 +233,10 @@ versions the origin does not have yet and refuses to publish when a line looks
 like a secret: a provider token (`ghp_`, `github_pat_`, `glpat-`, `sk-`,
 `AKIA`, `xox`), a private key block, or an assignment to a name ending in
 `_KEY`, `_TOKEN`, `_SECRET`, or `_PASSWORD`. The error names the file, line,
-and saved version, never the value. Files over 1 MiB and binary files are not
-read.
+column, saved version, and matched rule or key name, never the value. Files
+over 1 MiB and binary files are not read, and very long lines in minified
+`.js`, `.mjs`, `.cjs`, `.css`, and `.map` files are checked only for provider
+tokens and private key blocks.
 
 Removing the secret from the file does not help, because the earlier version
 still holds it, and encrypting the file only protects later saves. Rotate the
@@ -256,8 +258,23 @@ allow_secret_values = ["ctx7_api_key"]
 
 The scan then ignores that value where it is a whole value, not a key name or
 part of a longer value. A line that also holds another suspicious value is
-still refused, and the encryption check still runs. The scan is a safety net
-for obvious cases, not proof that a version is free of secrets.
+still refused, and the encryption check still runs.
+
+When a vendored or generated file triggers false positives, exempt its path
+with
+[`history.allow_secret_paths`](/configuration/settings.html#history.allow_secret_paths)
+in your global config:
+
+```toml [~/.config/mise/config.toml]
+[settings.history]
+allow_secret_paths = ["~/.config/doom/debug-adapters/js-debug/**"]
+```
+
+Patterns may start with `~/` (matching under `home/` and any `home@<variant>/`)
+or match the saved history path shown in the error (`home/...` or `config/...`).
+Both settings are ignored in project config, and neither skips the encryption
+check for files marked `encrypt = true`. The scan is a safety net for obvious
+cases, not proof that a version is free of secrets.
 
 ### Allow plaintext history {#allow-plaintext-history}
 

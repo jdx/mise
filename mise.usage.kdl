@@ -907,6 +907,9 @@ Runs `mise self-update`, then runs this bootstrap again in a new process, so eve
     cmd __read-authorized-keys hide=#true effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
+    cmd __ssh-hardware-key hide=#true effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     cmd __install-command-line-tools hide=#true effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
@@ -937,21 +940,35 @@ A root bootstrap acting for an account (see `mise bootstrap pull install
 and streams a copy of its configuration on stdin. The first part of each
 root run replaces `bootstrap-user/config` in mise's state directory,
 which only this account can read, with the copy, and `mise bootstrap --only <PART>` runs there, trusted,
-without hooks: the root bootstrap runs those.
+without hooks: the root bootstrap runs those, and starts this with `--hook`
+for one that belongs to the account.
 """#
-        flag --part help="The part to apply, as `--only` names it" required=#true {
+        flag --part help="The part to apply, as `--only` names it" required_unless=--hook {
             arg <PART>
+        }
+        flag --hook help="The hook to run instead of a part, as JSON" conflicts=--part {
+            arg <HOOK>
         }
         flag --dry-run help="Show what would change without changing anything"
         flag --update help="Refresh package metadata and update repositories first"
         flag --upgrade help="Upgrade installed packages and tools as well"
         flag --skip-dirty help="Skip repositories with uncommitted changes"
         flag --prune-dotfiles help="Remove dotfiles that are no longer declared"
-        flag --after-tools help="Apply the dotfiles that wait for the tools, and no others"
+        flag --after-tools help="Apply what waits for the tools, and nothing else"
         flag --run help="The root run this part belongs to; its first part replaces the copy" required=#true {
             arg <ID>
         }
         flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __run-hook hide=#true help="Run one bootstrap hook in the account's copy of the configuration" {
+        long_help #"""
+Run one bootstrap hook in the account's copy of the configuration
+
+`mise bootstrap __as-user --hook` starts this there.
+"""#
+        flag --dry-run help="Print the command instead of running it"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg <HOOK> help="The hook, as JSON"
     }
     cmd accounts subcommand_required=#true help="Manage Linux and macOS users and groups" effect=read {
         long_help #"""
@@ -2461,7 +2478,7 @@ The first time, the one that runs `install`; installing again keeps the pinned o
                 long_help #"""
 The account the bootstrap acts for, such as the one that owns Homebrew
 
-The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
+The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, systemd user units, user services, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
 """#
                 arg <NAME>
             }
@@ -3132,6 +3149,9 @@ declared keys and keeps the others; `mode = "exact"` removes every key the
 config does not declare, after saving the old file next to it.
 `[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
 `~/.ssh/config` and leaves the rest of the file alone.
+`[bootstrap.ssh.hardware_keys.<user>]` creates a key for a user in the
+Mac's Secure Enclave or in the TPM on Linux, unless it exists, and prints
+its public half.
 
 Over SSH, or under sudo, an exact entry for the user you log in as is
 refused when none of its keys is authorized now (or, when sshd exposes it,
@@ -3139,11 +3159,32 @@ when the key this session used is not declared), since applying it could
 lock you out. `--force` applies it anyway.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Write the configured authorized keys and ~/.ssh/config Host entries" effect=destructive {
+        cmd agent help="Serve this machine's TPM keys to ssh" effect=write {
+            long_help #"""
+Serve this machine's TPM keys to ssh
+
+ssh can only use a key that a TPM holds through an agent. This one serves
+every key in your `~/.ssh` that `[bootstrap.ssh.hardware_keys]` created on
+Linux, until you stop it. Point ssh at its socket with
+`identity_agent = "~/.ssh/tpm-agent.sock"` in `[bootstrap.ssh.config]`.
+
+It reads the keys anew for each request, so a key that is added later needs
+no restart. It holds no secrets and refuses to add or remove keys.
+
+On macOS ssh reaches the Secure Enclave without an agent.
+"""#
+            flag --socket help="The socket to listen on, ~/.ssh/tpm-agent.sock by default" {
+                arg <PATH>
+            }
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap ssh agent" help="Listen on ~/.ssh/tpm-agent.sock until stopped"
+            complete path type=path
+        }
+        cmd apply help="Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force help="Apply an exact authorized_keys entry even when it could lock you out"
-            flag --authorized-keys help="Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries"
+            flag --authorized-keys help="Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries or hardware keys"
             flag --except-user help="Leave this user's authorized keys as they are; repeat for more" var=#true {
                 arg <USER>
             }
@@ -3151,7 +3192,7 @@ lock you out. `--force` applies it anyway.
             example "mise bootstrap ssh apply --dry-run" help="Preview SSH authorized_keys and config changes"
             example "mise bootstrap ssh apply --yes" help="Apply SSH changes without prompting"
         }
-        cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" effect=read {
+        cmd status help="Show the state of the configured authorized keys, ~/.ssh/config Host entries, and hardware keys" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any entry differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -4672,6 +4713,10 @@ records for it, without reinstalling anything. A tool whose files differ is
 a problem; one whose files differ from a digest from mise-versions that no
 install has confirmed is only a warning. See
 https://mise.jdx.dev/dev-tools/verify-tools.html#verifying-installed-tools.
+
+If the config uses `nix:` tools or a flake, it also shows the folder of mise's
+Nix store, its free disk space and how many installed tools are in it, and
+warns if mise cannot use it.
 """#
     flag "-J --json" help="Output in JSON format"
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -5525,6 +5570,21 @@ The shell hook that `mise activate` installs runs this command.
     flag --shell-pid hide=#true {
         arg <SHELL_PID>
     }
+    flag --env-only help="Print only what sets up tools and `[env]`" env=__MISE_HOOK_ENV_ONLY {
+        long_help #"""
+Print only what sets up tools and `[env]`
+
+Leaves out `[shell_alias]`, completions, `[hooks]` and `[[watch_files]]`, which are for a shell someone types in. For programs that run each command in a new shell.
+"""#
+    }
+    flag --session-dir help="Keep the result in this directory and print it again while nothing it depends on changes" env=__MISE_HOOK_ENV_SESSION_DIR {
+        long_help #"""
+Keep the result in this directory and print it again while nothing it depends on changes
+
+For programs that run each command in a new shell, which has no earlier result to compare with. Use a directory only you can write to, since a shell evaluates what is read from it. An environment with decrypted or redacted values is never written there. Requires `--env-only`.
+"""#
+        arg <DIR>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
 }
 cmd hook-not-found hide=#true help="[internal] Handle a command the shell could not find" effect=write {
@@ -6369,7 +6429,7 @@ An older mise sharing the root does not record what it links or reuses.
 Before cleanup runs again, repeat those builds with --out-link using this
 version, or set MISE_NIX_AUTO_GC=0.
 """#
-        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -6465,7 +6525,7 @@ before setup. If a run is interrupted, first confirm that mise and all its
 children have stopped. Remove only the directory printed for that run.
 If you cannot identify it, leave it in place.
 """#
-        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -6506,7 +6566,7 @@ changes. Evaluations that import generated files or fetch other sources
 always run again.
 Neither flake.lock nor mise.lock is written.
 """#
-        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -6570,7 +6630,7 @@ A locally built app runs under the same restrictions with --sandbox,
 including during offline replay.
 A sandbox error stops the command without retrying it on the host.
 """#
-        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 2 GiB of memory. Trust and build approvals still apply."
+        flag --large-eval help="Raise evaluation limits for large nixpkgs expressions. Each attempt can use over 4 GiB of memory. Trust and build approvals still apply."
         flag --build-import help="Allow one generated input during evaluation on Linux. Review the generator first. If the cache returns 404 its builder can run in Bubblewrap. Repeat for each /nix/store/...drv^output and supply the same approvals for offline reuse." var=#true {
             arg <DRV^OUTPUT>
         }
@@ -7506,6 +7566,18 @@ such as `npm:lodash`.
         long_help #"""
 Refresh project dependencies using built-in or configured upgrade providers
 
+Select composer explicitly to update composer.lock with the project's
+Composer 2.7 or newer, without scripts or plugins. Add --bump to raise
+requirements in composer.json.
+Select nuget explicitly to update the NuGet packages in project files,
+Directory.Packages.props, global.json and .NET tool manifests. A
+packages.lock.json is refreshed with `dotnet restore`. Add --bump for new
+major versions.
+Select maven explicitly to update dependencies, BOMs, plugins and parents
+in pom.xml files. Maven is not run. Add --bump for new major versions.
+Select gradle explicitly to update version catalogs, the versions written
+out in build scripts, and the Gradle wrapper. Gradle is not run. Add --bump
+for new major versions.
 Select docker explicitly to pin the container images in Dockerfiles,
 Compose files and GitHub workflows. Add --bump for numeric tags.
 Select kubernetes explicitly to do the same in Kubernetes manifests, which
@@ -7533,7 +7605,7 @@ make it unreadable by older clients such as npm 6.
             long_help #"""
 Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
 
-Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise.
+Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against crates.io and retries young releases with cargo update --precise. Goes by the dates of Go's module proxy for Go modules, also those that other modules require, and holds back a release that needs a younger one.
 """#
             arg <MINIMUM_RELEASE_AGE>
         }
@@ -7541,20 +7613,20 @@ Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against 
             long_help #"""
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges.
+Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 """#
         }
-        flag --package help="Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
+        flag --package help="Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --exclude-path help="Skip this project-relative file or directory with docker, kubernetes, helm or terraform (repeatable)" var=#true {
+        flag --exclude-path help="Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm or terraform (repeatable)" var=#true {
             arg <PATH>
         }
         flag --exclude-package help="Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)" var=#true {
             long_help #"""
 Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle, uv and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. Custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 """#
             arg <NAME>
         }
@@ -7566,20 +7638,20 @@ NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well 
 """#
             arg "<NAME=RANGE>"
         }
-        flag --age-exclude help="Exempt a crate, npm package, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)" var=#true {
+        flag --age-exclude help="Exempt a crate, npm, Composer, NuGet, Maven or Gradle package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)" var=#true {
             arg <NAME>
         }
         flag --json help="Print proposed changes with --dry-run for a planner or --bump"
         flag "-n --dry-run" help="Preview changes from planners and print other commands without running them"
-        flag --pr help="Commit the update to a branch and open a GitHub pull request for it" {
+        flag --pr help="Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea" {
             long_help #"""
-Commit the update to a branch and open a GitHub pull request for it
+Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
-Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, the files docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The tools it runs do not see GitHub token variables. The checkout is left as it was.
+Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
 A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 
-Needs a clean working tree and a GitHub token, as `mise upgrade --pr` does. Experimental.
+Needs a clean working tree and a token for the service the project is on, as `mise upgrade --pr` does. Experimental.
 """#
             conflicts "--dry-run" "--json"
         }
@@ -10550,19 +10622,19 @@ Connect the install commands' stdin, stdout, and stderr to the terminal
 Implies `--jobs=1`.
 """#
     }
-    flag --pr help="Commit the upgrade to a branch and open a GitHub pull request for it" {
+    flag --pr help="Commit the upgrade to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea" {
         long_help #"""
-Commit the upgrade to a branch and open a GitHub pull request for it
+Commit the upgrade to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
 Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
-On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for Go modules, a `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
+On its own, `--pr` covers the whole project without any config: one pull request for the tools, one for each package manager with a lockfile, and one each for GitHub Actions and Docker images. It moves past the configured ranges, and gives each breaking package update a pull request of its own. Releases have to be 7 days old, or as old as `minimum_release_age` says when it is set, except for a `run` provider, and Cargo before 1.97, which cannot wait. `--dry-run` lists the pull requests. Groups in `[upgrade_prs]` in mise.toml take their place.
 
 With tool names, `--bump`, `--deps` or another flag that says what to upgrade, or with `--pr-title`, `--pr-branch` or `--pr-verify`, all upgrades go into one pull request instead, which only works while mise.toml has no `[upgrade_prs]` groups. A later run force-pushes the same branch and rewrites the open pull request instead of opening another. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as a fix someone pushed or an amended commit with changed files, is left alone until it is deleted. An amend that changes only the message is replaced. Only project config is upgraded, as with `--no-global`, and the versions upgraded from stay installed: the checkout is left as it was, and the upgrade lives on the branch.
 
 With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups. A group that fails is reported and the others still run.
 
-Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html). Experimental.
+Needs a clean working tree and a GitHub token (see https://mise.jdx.dev/dev-tools/github-tokens.html), or for a project on GitLab, Forgejo or Gitea one of that server (see https://mise.jdx.dev/dev-tools/upgrade-prs.html). Experimental.
 """#
         conflicts "--dry-run-code" "--global" "--local" "--inactive" "--prune"
     }
@@ -10634,8 +10706,8 @@ Upgrades every configured tool when omitted.
     example "mise upgrade --interactive" help="Choose tools from a menu"
     example "mise upgrade --vulnerable" help="Upgrade only tools with a known vulnerability (see `mise audit`)"
     example "mise upgrade --global claude" help="Upgrade claude within the global config's request, leaving project config alone"
-    example "mise upgrade --pr" help="Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"
-    example "mise upgrade --bump --pr" help="Open a GitHub pull request that upgrades every tool and relocks mise.lock"
+    example "mise upgrade --pr" help="Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images"
+    example "mise upgrade --bump --pr" help="Open a pull request that upgrades every tool and relocks mise.lock"
 }
 cmd usage hide=#true help="Generate a usage CLI spec" effect=read {
     long_help #"""

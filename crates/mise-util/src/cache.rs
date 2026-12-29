@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use eyre::{Result, WrapErr};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr};
 use once_cell::sync::OnceCell;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -204,7 +204,7 @@ where
         let val = self.cache.get_or_try_init(|| {
             let path = &self.cache_file_path;
             if let Some(val) = self.read_fresh() {
-                return Ok::<_, eyre::Report>(val);
+                return Ok::<_, jdx_err::Report>(val);
             }
             let val = (fetch)()?;
             if let Err(err) = self.write(&val) {
@@ -225,7 +225,7 @@ where
             .get_or_try_init(|| async {
                 let path = &self.cache_file_path;
                 if let Some(val) = self.read_fresh() {
-                    return Ok::<_, eyre::Report>(val);
+                    return Ok::<_, jdx_err::Report>(val);
                 }
                 let val = fetch().await?;
                 if let Err(err) = self.write(&val) {
@@ -557,7 +557,7 @@ fn restrict_dir(dir: &Path) -> Result<()> {
         .wrap_err_with(private)?;
     let metadata = handle.metadata().wrap_err_with(private)?;
     if metadata.uid() != nix::unistd::geteuid().as_raw() {
-        eyre::bail!("{}: it belongs to another user", private());
+        jdx_err::bail!("{}: it belongs to another user", private());
     }
     if metadata.permissions().mode() & 0o077 != 0 {
         handle
@@ -759,7 +759,7 @@ fn prune_dir(dir: &Path, descended: bool, opts: &PruneOptions) -> Result<DirPrun
         if !opts.dry_run {
             remove_entry(entry)?;
         }
-        Ok::<(), eyre::Report>(())
+        Ok::<(), jdx_err::Report>(())
     };
     // Checked before the listing as well as after it: `read_dir` resolves the
     // path it is handed, so a link left in place of a directory would otherwise
@@ -1357,7 +1357,7 @@ mod tests {
         fs::write(&present, "x").unwrap();
         let gone = dir.path().join("gone");
 
-        let failure = || Err(eyre::eyre!(std::io::Error::other("removal failed")));
+        let failure = || Err(jdx_err::err!(std::io::Error::other("removal failed")));
 
         assert!(forgive_if_gone(&gone, failure()).is_ok());
         assert!(forgive_if_gone(&present, failure()).is_err());

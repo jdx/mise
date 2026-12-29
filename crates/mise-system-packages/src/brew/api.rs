@@ -3,10 +3,10 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use eyre::{Report, WrapErr, bail};
+use jdx_err::{Report, WrapErr, bail};
 use serde::Deserialize;
 
-use eyre::Result;
+use jdx_err::Result;
 use mise_util::http::HTTP_FETCH;
 
 pub(super) use mise_brew_metadata::*;
@@ -248,7 +248,7 @@ pub(super) async fn formula_with_tap_name(
             super::tap::remember_no_published_metadata(&probe, &url, fetched.as_ref().err());
             fetched
         }
-        None => Err(eyre::eyre!(
+        None => Err(jdx_err::err!(
             "the tap publishes no API metadata for '{formula_name}'"
         )),
     };

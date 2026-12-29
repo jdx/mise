@@ -15,9 +15,9 @@
 
 use std::fmt::Write as _;
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 
 use crate::args::BackendArg;
 use crate::config::Settings;

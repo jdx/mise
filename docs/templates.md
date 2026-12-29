@@ -118,6 +118,10 @@ Tera v2 also has slices (`parts[0:2]`, `parts[-1]`), spread
 | `tools`                                                                | Active tools that are installed (see below)                                                                                                                                                                   | Tasks, and `[env]` directives with `tools = true`                                |
 | `usage`                                                                | Parsed task arguments; see [Task arguments](#task-arguments)                                                                                                                                                  | Task `run` scripts                                                               |
 
+`[bootstrap]` values and the paths of `[dotfiles]` entries get `env` without the
+`[env]` values. The [content of dotfiles](/dotfiles/content.html#templates) gets
+both.
+
 Task fields other than `env`, such as `run` and `dir`, and file task headers
 have `config_root` but not `config_source`.
 
@@ -209,6 +213,10 @@ refuses `get_env()` and the `hash_file`, `file_size`, `last_modified` and
 ::: warning
 `exec()` runs every time its template renders, including under `--dry-run`.
 Use it only for commands without side effects.
+`mise run` renders the project's `[env]` once and its tasks share the values. A
+task with its own `env` or `tools` gets `[env]` rendered again if something ran
+before it that may have changed a value: another task or a script entry of one, a
+tool install, a `[deps]` step or its `skip_if`, or a daemon start.
 `mise bootstrap --dry-run` renders `[bootstrap.hooks]` commands with `exec()`
 disabled, so a hook command that calls `exec()` stops the preview with
 `exec() is disabled during dry run`. `[vars]` and `[env]` are still rendered

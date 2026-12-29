@@ -71,13 +71,13 @@ impl RemoteCacheCredential {
             Self::Static(value) => Ok(Some(value.clone())),
             Self::File(path) => {
                 let token = tokio::fs::read_to_string(path).await.map_err(|err| {
-                    eyre!(
+                    err!(
                         "failed to read remote cache token file {}: {err}",
                         path.display()
                     )
                 })?;
                 authorization_header(Some(&token))?
-                    .ok_or_else(|| eyre!("remote cache token file {} is empty", path.display()))
+                    .ok_or_else(|| err!("remote cache token file {} is empty", path.display()))
                     .map(Some)
             }
             Self::GithubActions(credential) => credential.authorization().await.map(Some),
@@ -88,20 +88,20 @@ impl RemoteCacheCredential {
 impl GithubActionsOidcCredential {
     pub(crate) fn from_env(audience: &str, client: reqwest::Client, retries: i64) -> Result<Self> {
         let request_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").map_err(|_| {
-            eyre!(
+            err!(
                 "remote cache OIDC audience requires GitHub Actions OIDC; \
                  grant `id-token: write` or set MISE_TASK_CACHE_REMOTE_TOKEN"
             )
         })?;
         let request_token = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").map_err(|_| {
-            eyre!(
+            err!(
                 "remote cache OIDC audience requires GitHub Actions OIDC; \
                  ACTIONS_ID_TOKEN_REQUEST_TOKEN is missing"
             )
         })?;
         let request_url: Url = request_url
             .parse()
-            .map_err(|err| eyre!("invalid GitHub Actions OIDC request URL: {err}"))?;
+            .map_err(|err| err!("invalid GitHub Actions OIDC request URL: {err}"))?;
         Self::new(audience, request_url, &request_token, client, retries)
     }
 
@@ -124,7 +124,7 @@ impl GithubActionsOidcCredential {
             .extend_pairs(query)
             .append_pair("audience", audience);
         let request_token = authorization_header(Some(request_token))?
-            .ok_or_else(|| eyre!("GitHub Actions OIDC request token is empty"))?;
+            .ok_or_else(|| err!("GitHub Actions OIDC request token is empty"))?;
         Ok(Self {
             audience: audience.to_string(),
             request_url,
@@ -158,7 +158,7 @@ impl GithubActionsOidcCredential {
             })
             .await
             .map_err(|err| {
-                eyre!(
+                err!(
                     "failed to acquire GitHub Actions OIDC token for audience {:?}: {err}",
                     self.audience
                 )
@@ -168,7 +168,7 @@ impl GithubActionsOidcCredential {
             bail!("GitHub Actions OIDC token expires too soon");
         }
         let authorization = authorization_header(Some(&response.value))?
-            .ok_or_else(|| eyre!("GitHub Actions returned an empty OIDC token"))?;
+            .ok_or_else(|| err!("GitHub Actions returned an empty OIDC token"))?;
         *cached = Some(CachedOidcToken {
             authorization: authorization.clone(),
             expires_at,
@@ -181,19 +181,19 @@ pub(crate) fn jwt_expiry(token: &str) -> Result<u64> {
     let payload = token
         .split('.')
         .nth(1)
-        .ok_or_else(|| eyre!("GitHub Actions returned a malformed OIDC token"))?;
+        .ok_or_else(|| err!("GitHub Actions returned a malformed OIDC token"))?;
     let payload = URL_SAFE_NO_PAD
         .decode(payload)
-        .map_err(|_| eyre!("GitHub Actions returned a malformed OIDC token"))?;
+        .map_err(|_| err!("GitHub Actions returned a malformed OIDC token"))?;
     let claims: JwtExpiry = serde_json::from_slice(&payload)
-        .map_err(|_| eyre!("GitHub Actions OIDC token is missing a valid expiry"))?;
+        .map_err(|_| err!("GitHub Actions OIDC token is missing a valid expiry"))?;
     Ok(claims.exp)
 }
 
 pub(crate) fn unix_timestamp() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|err| eyre!("system clock is before the Unix epoch: {err}"))?
+        .map_err(|err| err!("system clock is before the Unix epoch: {err}"))?
         .as_secs())
 }
 

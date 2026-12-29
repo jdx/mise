@@ -9,7 +9,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use eyre::{WrapErr, bail, eyre};
+use jdx_err::{WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -23,7 +23,7 @@ use crate::{
     InstallOpts, PackageManagement, PackageRequest, PackageState, PackageStatus,
     SystemPackageManager,
 };
-use eyre::Result;
+use jdx_err::Result;
 use mise_ui::multi_progress_report::MultiProgressReport;
 use mise_ui::progress_report::{ProgressIcon, SingleReport};
 use mise_ui::sudo;
@@ -505,6 +505,10 @@ struct CaskReceipt {
     /// Absent from receipts written before mise recorded `zap` stanzas
     #[serde(default, skip_serializing_if = "Option::is_none")]
     zap: Option<CaskZapRecord>,
+    /// Whether the cask came from `homebrew/cask`. Absent from receipts written
+    /// before mise recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    official_tap: Option<bool>,
 }
 
 impl CaskReceipt {
@@ -1179,11 +1183,14 @@ impl BrewCaskManager {
         file::remove_all(stage)?;
         if manager_options.brew_cask_homebrew_metadata()
             && homebrew_handoff_applies(&cask, req)
+            && let Ok(appdir) = cask_target_app_dir(&cask)
+            && homebrew_keeps_app_dir(&cask, &appdir)
             && let Err(err) = write_homebrew_metadata(
                 &caskroom_token,
                 &cask.token,
                 &cask.version,
                 ancestry.tokens.is_empty() || ancestry.requested.contains(&cask.token),
+                &appdir,
             )
         {
             warn!(
@@ -1491,21 +1498,31 @@ impl SystemPackageManager for BrewCaskManager {
             if !matches!(homebrew_metadata_present(&cask.token), Ok(false)) {
                 continue;
             }
-            // The current appdir setting says nothing about where an existing install
-            // went; its receipt does. Homebrew would reinstall into /Applications.
-            if previous_receipt(&cask)?.is_some_and(|receipt| {
-                receipt.apps.iter().any(|app| {
-                    !app.starts_with(DEFAULT_APP_DIR) && !app.starts_with(input_method_dir())
-                })
-            }) {
+            let Some(receipt) = previous_receipt(&cask)? else {
+                continue;
+            };
+            // A third-party cask can share an official one's token and app names.
+            if receipt.official_tap == Some(false) {
+                info!(
+                    "brew-cask:{}: stays with mise: it was installed from a third-party tap",
+                    cask.token
+                );
                 continue;
             }
+            let Some(appdir) = installed_app_dir(&cask, &receipt) else {
+                info!(
+                    "brew-cask:{}: stays with mise: its installed apps are not where Homebrew would put them",
+                    cask.token
+                );
+                continue;
+            };
             if let Some(version) = mise_installed_cask_version(&cask)?
                 && let Err(err) = write_homebrew_metadata(
                     &caskroom_token_dir(cask.manager, &cask.token),
                     &cask.token,
                     &version,
                     true,
+                    &appdir,
                 )
             {
                 warn!(
@@ -1639,7 +1656,7 @@ fn app_cask_from_homebrew(name: &str, cask: Cask) -> Result<Cask> {
     validate_cask_path_component("package name", name)?;
     let token = cask.token.as_str();
     let refuse = |reason: &str| {
-        eyre!("macos-app:{name}: cask '{token}' {reason}; install it with brew-cask instead")
+        err!("macos-app:{name}: cask '{token}' {reason}; install it with brew-cask instead")
     };
     let artifacts = cask_artifacts(&cask)?;
     // `cask_artifacts` counts a suite among the apps, but only `app` entries are
@@ -2011,7 +2028,7 @@ fn install_app_in(
         suggest_adopt,
     } = opts;
     let source = find_app(stage, &app.source).ok_or_else(|| {
-        eyre!(
+        err!(
             "{}: app artifact '{}' was not found",
             manager.label(),
             app.source
@@ -2028,11 +2045,11 @@ fn install_app_in(
     let parent = ensure_trusted_appdir(
         logical_target
             .parent()
-            .ok_or_else(|| eyre!("{}: app target has no parent directory", manager.label()))?,
+            .ok_or_else(|| err!("{}: app target has no parent directory", manager.label()))?,
     )?;
     let name = logical_target
         .file_name()
-        .ok_or_else(|| eyre!("{}: app target has no filename", manager.label()))?
+        .ok_or_else(|| err!("{}: app target has no filename", manager.label()))?
         .to_owned();
     // Re-checked at the last possible moment, against the verified directory
     // descriptor rather than a pathname, so nothing that appears during the
@@ -2110,11 +2127,14 @@ fn install_app_in(
     // The copy keeps its final bundle name inside a hidden directory, so app
     // launchers that index the appdir never see a bundle under a staging name.
     let stage_name = std::ffi::OsString::from(format!(".mise-tmp-{name_hash}"));
-    remove_all_at(&parent.fd, &stage_name)?;
+    remove_app_stage_at(&parent.fd, &stage_name)?;
     let stage = create_stage_dir_at(&parent.fd, &stage_name)?;
-    ditto_into(&source, &stage, &name)?;
+    ditto_into(&source, &stage, &name, manager).inspect_err(|_| {
+        // Nothing has been activated yet. Preserve the staging error if cleanup fails.
+        let _ = remove_app_stage_at(&parent.fd, &stage_name);
+    })?;
     if defer_if_running && app_is_running(&logical_target) {
-        remove_all_at(&parent.fd, &stage_name)?;
+        remove_app_stage_at(&parent.fd, &stage_name)?;
         file::remove_all(&caskroom_app)?;
         return Ok(AppInstall::Running);
     }
@@ -2142,7 +2162,7 @@ fn install_app_in(
             return Err(err);
         }
         // Nothing was activated, so the staged copies are safe to discard.
-        let _ = remove_all_at(&parent.fd, &stage_name);
+        let _ = remove_app_stage_at(&parent.fd, &stage_name);
         let _ = file::remove_all(&caskroom_app);
         return Err(err.wrap_err(format!(
             "{}: '{}' was created by something else while this app was being staged; it was left untouched",
@@ -2151,7 +2171,7 @@ fn install_app_in(
         )));
     }
     // The bundle has left the staging directory; drop the empty shell.
-    let _ = remove_all_at(&parent.fd, &stage_name);
+    let _ = remove_app_stage_at(&parent.fd, &stage_name);
     // Remove macOS quarantine attribute so Gatekeeper doesn't block the app.
     let relative = Path::new(".").join(&name);
     let _ = run_in_trusted_dir(
@@ -2343,8 +2363,8 @@ fn warn_existing_app_targets(
     Ok(())
 }
 
-fn unowned_target_error(manager: CaskManager, target: &Path) -> eyre::Report {
-    eyre!(
+fn unowned_target_error(manager: CaskManager, target: &Path) -> jdx_err::Report {
+    err!(
         "{}: '{}' already exists and is not owned by this entry; set adopt = true \
          to take it over if it is identical to the download, or remove it to \
          install a different build. mise will not replace it silently, because \
@@ -2364,7 +2384,7 @@ fn validate_adoptable_apps(cask: &Cask, stage: &Path, apps: &[AppArtifact]) -> R
             continue;
         }
         let source = find_app(stage, &app.source).ok_or_else(|| {
-            eyre!(
+            err!(
                 "{}: app artifact '{}' was not found",
                 manager.label(),
                 app.source
@@ -2379,6 +2399,19 @@ fn validate_adoptable_apps(cask: &Cask, stage: &Path, apps: &[AppArtifact]) -> R
         }
     }
     Ok(())
+}
+
+/// A failed copy may leave read-only directories in the private stage.
+/// Retry without relying on the chmod command that may itself have failed.
+#[cfg(unix)]
+fn remove_app_stage_at<Fd: std::os::fd::AsFd>(parent: Fd, name: &std::ffi::OsStr) -> Result<()> {
+    match remove_all_at(&parent, name) {
+        Err(err) if is_permission_denied(&err) => {
+            file::restore_owner_access_at(&parent, name)?;
+            remove_all_at(parent, name)
+        }
+        result => result,
+    }
 }
 
 /// Create the hidden staging directory `name` inside `dir` and return it opened
@@ -2611,7 +2644,7 @@ fn remove_app_at(parent: &TrustedOperationParent, name: &std::ffi::OsStr) -> Res
 
     let user = mise_util::unix_accounts::user_by_uid(nix::unistd::geteuid())?
         .map(|user| user.name)
-        .ok_or_else(|| eyre!("brew-cask: could not determine current user"))?;
+        .ok_or_else(|| err!("brew-cask: could not determine current user"))?;
     // Match Homebrew's final ownership-recovery step. Both the unprivileged and
     // the elevated attempt run with their working directory bound to the
     // verified appdir descriptor and address the bundle by a relative name, so
@@ -2678,7 +2711,7 @@ fn repair_app_permissions_at(parent: &TrustedOperationParent, name: &std::ffi::O
 }
 
 /// Return whether an eyre chain originated from an I/O permission error.
-fn is_permission_denied(err: &eyre::Report) -> bool {
+fn is_permission_denied(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -2833,7 +2866,7 @@ fn copy_staged_artifact_closure(stage: &Path, owned_stage: &Path, source: &Path)
     let mut visited = BTreeSet::new();
     while let Some(source) = pending.pop() {
         let relative = staged_relative_path(&stage, &source).ok_or_else(|| {
-            eyre!(
+            err!(
                 "brew-cask: staged symlink target escaped extraction root: {}",
                 source.display()
             )
@@ -2961,7 +2994,7 @@ fn install_generic_artifact(
     targets: &mut FlightTargetTransaction,
 ) -> Result<()> {
     let source = find_artifact_matching(stage, &artifact.source, |_| true)
-        .ok_or_else(|| eyre!("brew-cask: artifact '{}' was not found", artifact.source))?;
+        .ok_or_else(|| err!("brew-cask: artifact '{}' was not found", artifact.source))?;
     if !path_starts_with_resolved_root(&source, stage) {
         bail!(
             "brew-cask: refusing generic artifact source outside the extraction root: {}",
@@ -2975,7 +3008,7 @@ fn install_generic_artifact(
     // has a symlinked ancestor. `staged_relative_path` retries against the
     // resolved stage, matching the containment check above.
     let relative_source = staged_relative_path(stage, &source).ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask: generic artifact source is not contained by the extraction root: {}",
             source.display()
         )
@@ -3023,7 +3056,7 @@ fn copy_generic_artifact_unprivileged(from: &Path, to: &Path) -> Result<()> {
     let parent = open_trusted_operation_parent(to, true, true)?;
     let name = to
         .file_name()
-        .ok_or_else(|| eyre!("brew-cask: generic artifact target has no filename"))?;
+        .ok_or_else(|| err!("brew-cask: generic artifact target has no filename"))?;
     let staging_name = format!(".mise-copy-{}", mise_util::rand::random_string(16));
     nix::sys::stat::mkdirat(
         &parent.fd,
@@ -3088,14 +3121,14 @@ fn copy_generic_artifact_elevated(from: &Path, to: &Path) -> Result<()> {
 fn ensure_strict_elevated_target(target: &Path) -> Result<PathBuf> {
     let parent = target
         .parent()
-        .ok_or_else(|| eyre!("brew-cask: generic artifact target has no parent"))?;
+        .ok_or_else(|| err!("brew-cask: generic artifact target has no parent"))?;
     let mut existing = parent;
     loop {
         match existing.symlink_metadata() {
             Ok(_) => break,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 existing = existing.parent().ok_or_else(|| {
-                    eyre!("brew-cask: generic artifact parent has no existing ancestor")
+                    err!("brew-cask: generic artifact parent has no existing ancestor")
                 })?;
             }
             Err(err) => return Err(err.into()),
@@ -3122,7 +3155,7 @@ fn ensure_strict_elevated_target(target: &Path) -> Result<PathBuf> {
     Ok(stable_parent.join(
         target
             .file_name()
-            .ok_or_else(|| eyre!("brew-cask: generic artifact target has no filename"))?,
+            .ok_or_else(|| err!("brew-cask: generic artifact target has no filename"))?,
     ))
 }
 
@@ -3373,7 +3406,7 @@ fn open_trusted_operation_parent(
     let prefix = prefix::prefix();
     let parent = target
         .parent()
-        .ok_or_else(|| eyre!("brew-cask: generic artifact target has no parent"))?;
+        .ok_or_else(|| err!("brew-cask: generic artifact target has no parent"))?;
     let relative_parent = parent.strip_prefix(&prefix)?;
     let resolved_prefix = file::desymlink_path(&prefix);
     open_trusted_directory(
@@ -3515,7 +3548,7 @@ fn ensure_trusted_appdir(appdir: &Path) -> Result<TrustedOperationParent> {
     // are symlink-free and the walk succeeds; a planted symlink hits
     // `O_NOFOLLOW` and fails.
     let relative = appdir.strip_prefix(Path::new("/")).map_err(|_| {
-        eyre!(
+        err!(
             "brew-cask: app directory '{}' must be an absolute path",
             appdir.display()
         )
@@ -3801,7 +3834,7 @@ fn remove_trusted_generic_target_from(target: &Path, expected_parent: &Path) -> 
         validate_trusted_operation_parent(&parent, expected_parent)?;
         let name = target
             .file_name()
-            .ok_or_else(|| eyre!("brew-cask: generic artifact target has no filename"))?;
+            .ok_or_else(|| err!("brew-cask: generic artifact target has no filename"))?;
         remove_all_at(&parent.fd, name)
     }
     #[cfg(not(unix))]
@@ -3836,10 +3869,10 @@ fn rename_trusted_generic_target(from: &Path, to: &Path, expected_parent: &Path)
         validate_trusted_operation_parent(&parent, expected_parent)?;
         let from_name = from
             .file_name()
-            .ok_or_else(|| eyre!("brew-cask: generic artifact source has no filename"))?;
+            .ok_or_else(|| err!("brew-cask: generic artifact source has no filename"))?;
         let to_name = to
             .file_name()
-            .ok_or_else(|| eyre!("brew-cask: generic artifact target has no filename"))?;
+            .ok_or_else(|| err!("brew-cask: generic artifact target has no filename"))?;
         nix::fcntl::renameat(&parent.fd, from_name, &parent.fd, to_name)?;
         Ok(())
     }
@@ -3915,7 +3948,12 @@ fn run_in_trusted_dir<Fd: std::os::fd::AsFd>(
 /// A racing creation of `name` surfaces as `EEXIST` and fails closed rather than
 /// being followed.
 #[cfg(unix)]
-fn ditto_into<Fd: std::os::fd::AsFd>(from: &Path, dir: Fd, name: &std::ffi::OsStr) -> Result<()> {
+fn ditto_into<Fd: std::os::fd::AsFd>(
+    from: &Path,
+    dir: Fd,
+    name: &std::ffi::OsStr,
+    manager: CaskManager,
+) -> Result<()> {
     nix::sys::stat::mkdirat(&dir, name, nix::sys::stat::Mode::S_IRWXU).wrap_err_with(|| {
         format!(
             "brew-cask: cannot create staging directory {}",
@@ -3954,12 +3992,24 @@ fn ditto_into<Fd: std::os::fd::AsFd>(from: &Path, dir: Fd, name: &std::ffi::OsSt
         );
         nix::sys::stat::fchmod(&destination, mode)?;
     }
+    // Homebrew makes the bundle owner-writable when propagating quarantine.
+    // Even with no attribute present, a cask's postflight `xattr -dr` fails
+    // on read-only files. Stay inside the private copy and skip symlinks.
+    if manager == CaskManager::BrewCask {
+        let args = ["-R", "-P", "u+w", "."].map(std::ffi::OsStr::new);
+        if !run_in_trusted_dir("/bin/chmod", &args, &destination)?.success() {
+            bail!(
+                "brew-cask: failed to make {} owner-writable",
+                Path::new(name).display()
+            );
+        }
+    }
     Ok(())
 }
 
 fn install_pkg(stage: &Path, pkg: &PkgArtifact) -> Result<()> {
     let source = find_file_artifact(stage, &pkg.source)
-        .ok_or_else(|| eyre!("brew-cask: pkg artifact '{}' was not found", pkg.source))?;
+        .ok_or_else(|| err!("brew-cask: pkg artifact '{}' was not found", pkg.source))?;
     // Like Homebrew, hand the choices to installer as a temporary plist.
     let choices_file = if pkg.choices.is_empty() {
         None
@@ -4024,7 +4074,7 @@ fn stage_font(stage: &Path, caskroom: &Path, font: &FontArtifact) -> Result<()> 
         file::create_dir_all(parent)?;
     }
     let source = find_file_artifact(stage, &font.source)
-        .ok_or_else(|| eyre!("brew-cask: font artifact '{}' was not found", font.source))?;
+        .ok_or_else(|| err!("brew-cask: font artifact '{}' was not found", font.source))?;
     copy_cask_artifact(&source, &caskroom_font)?;
     Ok(())
 }
@@ -4165,7 +4215,7 @@ fn stage_completion(
     let caskroom_completion = caskroom_completion_path(caskroom, &target)?;
     let source = find_completion_source(stage, caskroom, cask, apps, &completion.source)?
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "brew-cask: {} completion artifact '{}' was not found",
                 completion.shell.name(),
                 completion.source
@@ -4327,7 +4377,7 @@ fn find_generated_completion_executable(
     if let Some(source) = find_generated_completion_file(stage, executable)? {
         return Ok(source);
     }
-    Err(eyre!(
+    Err(err!(
         "brew-cask: completion executable '{}' was not found",
         executable
     ))
@@ -4628,7 +4678,7 @@ fn completion_filename(shell: CompletionShell, target_name: &str) -> Result<Stri
 fn caskroom_completion_path(caskroom: &Path, target: &Path) -> Result<PathBuf> {
     let prefix = prefix::prefix();
     let relative = target.strip_prefix(&prefix).map_err(|_| {
-        eyre!(
+        err!(
             "brew-cask: completion target '{}' must be under {}",
             target.display(),
             prefix.display()
@@ -4856,7 +4906,7 @@ fn stage_binary(
             |path| path.is_file() || path.is_dir(),
         )?
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "brew-cask: binary artifact '{}' was not found",
                 binary.source
             )
@@ -5012,7 +5062,7 @@ fn find_binary_source(
     find_file_artifact(caskroom, &binary.source)
         .or_else(|| find_file_artifact(stage, &binary.source))
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "brew-cask: binary artifact '{}' was not found",
                 binary.source
             )
@@ -5301,7 +5351,7 @@ fn caskroom_binary_path(
         .iter()
         .find_map(|root| target.strip_prefix(root).ok())
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "brew-cask: binary target '{}' must be under {}",
                 target.display(),
                 allowed_binary_target_roots_display(&roots)
@@ -5334,7 +5384,7 @@ fn caskroom_binary_path_for(
         .iter()
         .find_map(|root| target.strip_prefix(root).ok())
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "brew-cask: binary target '{}' must be under {}",
                 target.display(),
                 allowed_binary_target_roots_display(&roots)

@@ -343,7 +343,8 @@ machines. `status` lists each unit as skipped, and `apply` and the full
 
 On Linux, if systemd cannot be used (no `systemctl`, no user manager, or a run
 through `sudo`), `mise bootstrap` notes the skipped units in its follow-up
-summary.
+summary. [Pull mode](/bootstrap/pull.html#user-units) runs as root but applies
+the units of the account you name with `--user`.
 
 ## Troubleshooting
 
@@ -351,7 +352,7 @@ summary.
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | Units are skipped with "cannot target SUDO_USER"            | Run mise as the user who owns the units, not with `sudo mise`                                                            |
 | Units are skipped with "systemd user manager not available" | Log in to a session that starts a user manager; containers often have none                                               |
-| Units stop when you log out of a server                     | Enable lingering once with `sudo loginctl enable-linger $USER`; mise does not enable it for you                          |
+| Units stop when you log out of a server                     | Set [`linger = true`](/bootstrap/accounts.html#linger) on your account, or run `sudo loginctl enable-linger $USER` once  |
 | A unit fails to start                                       | Read its output with `journalctl --user -u dev.mise.<name>` and its state with `systemctl --user status dev.mise.<name>` |
 
 ## See also

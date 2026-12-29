@@ -2,7 +2,7 @@
 //! the latest checkpoint, unfinished operations, and whether edits are
 //! being saved automatically.
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::Serialize;
 
 use super::history::local_time;

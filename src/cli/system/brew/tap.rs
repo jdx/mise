@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use eyre::Result;
+use jdx_err::Result;
 
-use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
+use crate::config::config_file::{self, ConfigFile};
 use crate::config::{ConfigPathOptions, resolve_target_config_path};
 use crate::file::display_path;
 use crate::system::packages::brew::default_tap_url;
@@ -73,6 +73,7 @@ impl SystemBrewTap {
             );
             return Ok(());
         }
+        let _lock = config_file::lock_for_edit(&path)?;
         let mut cf = if path.exists() {
             MiseToml::from_file(&path)?
         } else {

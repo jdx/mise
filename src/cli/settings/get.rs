@@ -1,7 +1,7 @@
 use crate::config;
 use crate::config::settings::SETTINGS_META;
 use crate::config::{Settings, SettingsExt};
-use eyre::bail;
+use jdx_err::bail;
 
 /// Show the effective value of a setting
 ///
@@ -32,7 +32,7 @@ pub(super) struct SettingsGet {
 }
 
 impl SettingsGet {
-    pub(super) fn run(self) -> eyre::Result<()> {
+    pub(super) fn run(self) -> jdx_err::Result<()> {
         let settings = if self.local {
             let partial = Settings::parse_settings_file(&config::local_toml_config_path())
                 .unwrap_or_default();

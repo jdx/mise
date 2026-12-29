@@ -19,6 +19,7 @@ dev tools to use.
 - `tools.<tool>.bump` (`boolean | string | integer`): false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade, and out of the note about newer versions outside the configured ranges. Choices: `0`, `1`.
 - `tools.<tool>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
 - `tools.<tool>.exclude_bins` (`string | string[]`): command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH.
+- `tools.<tool>.shim` (`string`, experimental): "static" makes this tool's shims start its global version without running mise first, except in projects that declare the tool; only read from global config. Choices: `"static"`.
 - `tools.<tool>.prerelease` (`boolean | string | integer`): include pre-release versions when listing versions and resolving latest. Choices: `0`, `1`.
 - `tools.<tool>.platforms` (`table`): per-platform option overrides keyed by `<os>-<arch>`, such as linux-x64 or macos-arm64.
 - `tools.<tool>.platforms.<key>` (`table`): options for this platform, overriding the same options set for the whole tool.
@@ -231,6 +232,8 @@ dev tools to use.
 - `tools.<cargo:…>.crate` (`string`): crate to install when a git repository contains several.
 - `tools.<cargo:…>.locked` (`boolean | string | integer`): pass --locked to cargo install (default true). Choices: `0`, `1`.
 - `tools.<cargo:…>.registry` (`string`): name of a Cargo registry to install from, overriding cargo.registry_name; "crates-io" for crates.io.
+- `tools.<nix:…>` (`(string | table)[] | string | table`, experimental): a tool installed from the Nix binary cache.
+- `tools.<nix:…>.build` (`boolean | string`): build the tool on this machine if the Nix binary cache doesn't have it (default false).
 - `tools.<npm:…>` (`(string | table)[] | string | table`): a tool installed with the npm backend.
 - `tools.<npm:…>.allow_builds` (`boolean | string | string[]`): dependency packages whose build scripts are approved; true approves all.
 - `tools.<npm:…>.trust_policy_excludes` (`string | string[]`): packages or version ranges exempt from aube's trustPolicy no-downgrade check.
@@ -844,6 +847,25 @@ bin = "cargo-add"
 [tools."cargo:cargo-edit"]
 version = "latest"
 features = ["vendored-libgit2"]
+```
+
+### `tools.<nix:…>`
+
+```toml
+[tools]
+"nix:ripgrep" = "latest"
+
+[tools."nix:pulumi-bin"]
+version = "latest"
+build = true
+```
+
+### `tools.<nix:…>.build`
+
+```toml
+[tools."nix:pulumi-bin"]
+version = "latest"
+build = true
 ```
 
 ### `tools.<npm:…>`

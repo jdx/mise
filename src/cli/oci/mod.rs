@@ -26,7 +26,7 @@ enum Commands {
 }
 
 impl Commands {
-    pub(crate) async fn run(self) -> eyre::Result<()> {
+    pub(crate) async fn run(self) -> jdx_err::Result<()> {
         match self {
             Self::Build(cmd) => cmd.run().await,
             Self::Push(cmd) => cmd.run().await,
@@ -36,7 +36,7 @@ impl Commands {
 }
 
 impl Oci {
-    pub(crate) async fn run(self) -> eyre::Result<()> {
+    pub(crate) async fn run(self) -> jdx_err::Result<()> {
         self.command.run().await
     }
 }

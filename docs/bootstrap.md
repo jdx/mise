@@ -76,7 +76,7 @@ subcommands.
 | [`[bootstrap.plugins]`](/bootstrap/packages/plugins.html)                                                              | Package manager plugins that add more package sources                                                                                                                                                                          |
 | [`[bootstrap.users]`, `[bootstrap.groups]`](/bootstrap/accounts.html)                                                  | Linux and macOS users and groups                                                                                                                                                                                               |
 | [`[bootstrap.files]`, `[bootstrap.directories]`](/bootstrap/files.html)                                                | System files and directories, with their content, owner, and permissions                                                                                                                                                       |
-| [`[bootstrap.ssh]`](/bootstrap/ssh.html)                                                                               | Authorized SSH keys for each user, and client Host entries in `~/.ssh/config`                                                                                                                                                  |
+| [`[bootstrap.ssh]`](/bootstrap/ssh.html)                                                                               | Authorized SSH keys for each user, SSH keys held in hardware, and client Host entries in `~/.ssh/config`                                                                                                                       |
 | [`[bootstrap.secrets]`](/bootstrap/secrets.html)                                                                       | Secret values that `[bootstrap.files]` and `[dotfiles]` templates read from the environment                                                                                                                                    |
 | [`[bootstrap.services]`](/bootstrap/services.html)                                                                     | User services on Linux, macOS, and Windows, and existing Linux system services                                                                                                                                                 |
 | [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html)                                                               | Linux host firewall policy and rules                                                                                                                                                                                           |
@@ -146,7 +146,7 @@ warning. They are scheduled for removal in mise 2027.10.4.
 | 4    | `files`                            | Files and directories with [`phase = "pre-packages"`](/bootstrap/files.html)                                                                                                                    |                                 |
 | 5    | `packages`                         | [`[bootstrap.apt.sources]`](/bootstrap/packages/apt.html#sources), then [`[bootstrap.packages]`](/bootstrap/packages/) from built-in package managers                                           | `pre-packages`, `post-packages` |
 | 6    | `files`                            | The remaining [`[bootstrap.files]` and `[bootstrap.directories]`](/bootstrap/files.html)                                                                                                        |                                 |
-| 7    | `ssh`                              | [`[bootstrap.ssh]`](/bootstrap/ssh.html) authorized keys and `~/.ssh/config` Host entries                                                                                                       |                                 |
+| 7    | `ssh`                              | [`[bootstrap.ssh]`](/bootstrap/ssh.html) authorized keys, `~/.ssh/config` Host entries, and hardware keys                                                                                       |                                 |
 | 8    | `services`                         | [`[bootstrap.services]`](/bootstrap/services.html), except user services with `requires_tools = true`                                                                                           |                                 |
 | 9    | `firewall`                         | [`[bootstrap.linux.firewall]`](/bootstrap/firewall.html) and [`[bootstrap.macos.firewall]`](/bootstrap/firewall.html#macos)                                                                     |                                 |
 | 10   | `compose`                          | [`[bootstrap.compose]`](/bootstrap/compose.html)                                                                                                                                                |                                 |
@@ -488,6 +488,43 @@ These hooks run on the machine being bootstrapped, so in a
 [remote run](/bootstrap/remote.html) they run on each host. For commands that
 run on your own machine before and after a remote run, or around each host, see
 [`[bootstrap.remote.hooks]`](/bootstrap/remote-fleet.html#controller-hooks).
+
+### Run a hook as the bootstrap user {#run-as}
+
+When [pull mode](/bootstrap/pull.html#user) acts for an account, hooks run as
+root, from a checkout that the account cannot read. Set `run_as` on a hook that
+belongs to the account, such as a script that writes to its home:
+
+```toml
+[bootstrap.hooks.post-tools]
+run = "./scripts/setup-account.sh"
+run_as = "bootstrap-user"
+```
+
+Root then runs the hook the way it runs the account's other parts: as the
+account, in [the account's copy of the checkout](/bootstrap/pull.html#how-per-user-parts-run),
+with `HOME` and `USER` from its account entry. The command can read other files
+in the repository, <code v-pre>{{ config_root }}</code> is that copy, and
+`mise exec --` finds the tools that the account's `[tools]` step installed. To
+run a task as the account, start it from the hook, as in
+`run = "mise run setup-account"`.
+
+Declare the hook in the repository. That is the configuration the account gets a
+copy of, so mise refuses a `run_as` hook from root's global configuration or
+from `/etc/mise`.
+
+When the account runs `mise bootstrap` itself, or
+[`mise bootstrap remote`](/bootstrap/remote.html) logs in as it, hooks already
+run as the account and `run_as` changes nothing. When root runs the bootstrap
+and acts for no account, as in pull mode without `--user` or with
+`sudo mise bootstrap`, a run that includes such a hook fails before it applies
+anything. If an earlier step of the run adds the hook to the configuration, the
+run fails when it reaches the hook. A dry run prints the account after the
+command.
+
+mise versions without `run_as` warn about an unknown key and run the hook as
+root, so set [`min_version`](/configuration.html#minimum-mise-version) in a
+configuration that uses it.
 
 ## The bootstrap task
 

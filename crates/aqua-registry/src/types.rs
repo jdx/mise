@@ -1,8 +1,8 @@
 use crate::file_ext::{append_str_ext, file_ext, file_ext_is_empty};
 use expr::{Context, Environment, Program, Value};
-use eyre::{Result, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::de::{self, IgnoredAny, Visitor};
 use serde::{Deserialize, Deserializer};

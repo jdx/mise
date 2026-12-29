@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::host::Config;
 use crate::resources::ResourcePlan;
@@ -11,6 +11,13 @@ pub struct ServiceRequest {
     /// A `scope = "user"` entry with no definition of its own, which manages
     /// a unit of the systemd user manager.
     existing_user_unit: bool,
+}
+
+impl ServiceRequest {
+    /// Whether it names a unit of the systemd user manager.
+    pub fn is_user_unit(&self) -> bool {
+        self.existing_user_unit
+    }
 }
 
 pub fn prepare_requests_from_config(config: &Config) -> Result<Vec<ServiceRequest>> {

@@ -18,7 +18,7 @@ use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions};
 use crate::{dirs, file, github, gitlab};
 use async_trait::async_trait;
 use duct::Expression;
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de::{MapAccess, Visitor};
@@ -80,7 +80,7 @@ impl<'a> SpmOptions<'a> {
     fn artifactbundle_mode(
         &self,
         target: Option<&PlatformTarget>,
-    ) -> eyre::Result<ArtifactBundleMode> {
+    ) -> jdx_err::Result<ArtifactBundleMode> {
         let Some(value) = self.option_string("artifactbundle", target) else {
             return Ok(ArtifactBundleMode::Auto);
         };
@@ -139,7 +139,7 @@ impl<'a> SpmOptions<'a> {
         if bins.is_empty() { None } else { Some(bins) }
     }
 
-    fn install_command(&self) -> eyre::Result<Option<String>> {
+    fn install_command(&self) -> jdx_err::Result<Option<String>> {
         let Some(value) = self.values.raw().opts.get("install_command") else {
             return Ok(None);
         };
@@ -153,7 +153,7 @@ impl<'a> SpmOptions<'a> {
         Ok(Some(command.to_string()))
     }
 
-    fn source_install_command(&self) -> eyre::Result<Option<String>> {
+    fn source_install_command(&self) -> jdx_err::Result<Option<String>> {
         let command = self.install_command()?;
         if command.is_some() && self.filter_bins().is_some() {
             bail!("install_command cannot be used with filter_bins");
@@ -179,7 +179,7 @@ impl Backend for SPMBackend {
         &self.ba
     }
 
-    fn get_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["swift"])
     }
 
@@ -303,7 +303,10 @@ impl Backend for SPMBackend {
         Ok(SpmOptions::new(&raw_opts).lockfile_options(target))
     }
 
-    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         let raw_opts = config
             .get_tool_opts_with_overrides(&self.ba)
             .await?
@@ -346,7 +349,7 @@ impl Backend for SPMBackend {
         &self,
         ctx: &InstallContext,
         tv: ToolVersion,
-    ) -> eyre::Result<ToolVersion> {
+    ) -> jdx_err::Result<ToolVersion> {
         // Check if swift is available
         self.warn_if_dependency_missing(
             &ctx.config,
@@ -368,7 +371,7 @@ impl Backend for SPMBackend {
             None if tv.version == "latest" => PackageRevision::Release(
                 self.latest_version(&ctx.config, None, ctx.before_date)
                     .await?
-                    .ok_or_else(|| eyre::eyre!("No stable versions found"))?,
+                    .ok_or_else(|| jdx_err::err!("No stable versions found"))?,
             ),
             None => PackageRevision::Release(tv.version.clone()),
         };
@@ -467,7 +470,7 @@ impl SPMBackend {
         repo: &SwiftPackageRepo,
         revision: &PackageRevision,
         install_command: Option<&str>,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let repo_dir = self.clone_package_repo(ctx, tv, repo, revision)?;
 
         if let Some(install_command) = install_command {
@@ -476,7 +479,7 @@ impl SPMBackend {
         } else {
             let executables = self.get_executable_names(ctx, &repo_dir, tv).await?;
             if executables.is_empty() {
-                return Err(eyre::eyre!("No executables found in the package"));
+                return Err(jdx_err::err!("No executables found in the package"));
             }
             let executables = self.apply_filter_bins(tv, executables)?;
             let bin_path = tv.install_path().join("bin");
@@ -502,10 +505,10 @@ impl SPMBackend {
         tv: &ToolVersion,
         repo_dir: &Path,
         install_command: &str,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let shell = Settings::get().default_inline_shell()?;
         let (program, shell_args) = shell.split_first().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "default inline shell is empty; check unix_default_inline_shell_args / windows_default_inline_shell_args"
             )
         })?;
@@ -539,7 +542,7 @@ impl SPMBackend {
         tv: &ToolVersion,
         package_repo: &SwiftPackageRepo,
         revision: &PackageRevision,
-    ) -> Result<PathBuf, eyre::Error> {
+    ) -> Result<PathBuf, jdx_err::Error> {
         let repo = Git::new(tv.cache_path().join("repo"));
         // A cache cloned from another remote (for example from github.com
         // before api_url decided the clone host) must not be reused.
@@ -589,7 +592,7 @@ impl SPMBackend {
         &self,
         tv: &ToolVersion,
         executables: Vec<String>,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         let raw_opts = tv.request.options().literal();
         let opts = SpmOptions::new(&raw_opts);
         filter_executables(&opts, executables)
@@ -600,7 +603,7 @@ impl SPMBackend {
         ctx: &InstallContext,
         repo_dir: &PathBuf,
         tv: &ToolVersion,
-    ) -> Result<Vec<String>, eyre::Error> {
+    ) -> Result<Vec<String>, jdx_err::Error> {
         let swift = self
             .spawn_program(&ctx.config, Some(&ctx.ts), "swift")
             .await;
@@ -637,7 +640,7 @@ impl SPMBackend {
         repo_dir: &PathBuf,
         ctx: &InstallContext,
         tv: &ToolVersion,
-    ) -> Result<PathBuf, eyre::Error> {
+    ) -> Result<PathBuf, jdx_err::Error> {
         debug!("Building swift package");
         // Resolved once: both the build and the --show-bin-path query below use it.
         let swift = self
@@ -696,7 +699,7 @@ impl SPMBackend {
         repo: &SwiftPackageRepo,
         revision: &str,
         opts: &SpmOptions<'_>,
-    ) -> eyre::Result<bool> {
+    ) -> jdx_err::Result<bool> {
         let Some(asset) =
             resolve_artifactbundle_asset(provider, repo, revision, opts, None).await?
         else {
@@ -824,7 +827,7 @@ fn should_try_artifactbundle(
     mode: ArtifactBundleMode,
     artifactbundle_only: bool,
     display_version: &str,
-) -> eyre::Result<bool> {
+) -> jdx_err::Result<bool> {
     if mode == ArtifactBundleMode::SourceOnly && artifactbundle_only {
         bail!("artifactbundle = false conflicts with spm.artifactbundle_only");
     }
@@ -853,7 +856,7 @@ fn with_install_env(mut command: Expression, tv: &ToolVersion) -> Expression {
 fn filter_executables(
     opts: &SpmOptions<'_>,
     executables: Vec<String>,
-) -> eyre::Result<Vec<String>> {
+) -> jdx_err::Result<Vec<String>> {
     let Some(filter) = opts.filter_bins() else {
         return Ok(executables);
     };
@@ -866,7 +869,7 @@ fn filter_executables(
         .filter(|b| !available.contains(b))
         .collect();
     if !missing.is_empty() {
-        return Err(eyre::eyre!(
+        return Err(jdx_err::err!(
             "filter_bins references executable(s) not found in the package: {}. Available: {}",
             missing.join(", "),
             executables.join(", ")
@@ -885,7 +888,7 @@ fn filter_executables(
 /// failed (for example when the script does not use `set -e`), which would
 /// otherwise leave mise reporting a successful install for a directory that has
 /// no runnable tool in it.
-fn verify_install_command_output(install_command: &str, bin_path: &Path) -> eyre::Result<()> {
+fn verify_install_command_output(install_command: &str, bin_path: &Path) -> jdx_err::Result<()> {
     if !file::ls(bin_path)?
         .iter()
         .any(|entry| entry.is_file() && file::is_executable(entry))
@@ -1086,7 +1089,7 @@ struct SwiftPackageRepo {
 
 impl SwiftPackageRepo {
     /// Parse the slug or the full URL of a GitHub package repository.
-    fn new(name: &str, provider: &GitProvider) -> Result<Self, eyre::Error> {
+    fn new(name: &str, provider: &GitProvider) -> Result<Self, jdx_err::Error> {
         let name = name.strip_prefix("spm:").unwrap_or(name);
         let shorthand_regex = regex!(r"^(?:[a-zA-Z0-9_-]+/)+[a-zA-Z0-9._-]+$");
         let shorthand_in_url_regex = regex!(
@@ -1102,7 +1105,7 @@ impl SwiftPackageRepo {
             let url = Url::parse(&url_str)?;
             (name, url)
         } else {
-            Err(eyre::eyre!(
+            Err(jdx_err::err!(
                 "Invalid Swift package repository: {}. The repository should either be a repository slug (owner/name), or the complete URL (e.g. https://github.com/owner/name.git).",
                 name
             ))?
@@ -1119,7 +1122,7 @@ async fn swift_target_triples(
     ctx: &InstallContext,
     backend: &SPMBackend,
     tv: &ToolVersion,
-) -> eyre::Result<Vec<String>> {
+) -> jdx_err::Result<Vec<String>> {
     let swift = backend
         .spawn_program(&ctx.config, Some(&ctx.ts), "swift")
         .await;
@@ -1165,7 +1168,7 @@ fn asks_for_bundle(opts: &SpmOptions<'_>, revision: Option<&PackageRevision>) ->
 async fn artifactbundle_download(
     provider: &GitProvider,
     asset: &ArtifactBundleReleaseAsset,
-) -> eyre::Result<(String, reqwest::header::HeaderMap)> {
+) -> jdx_err::Result<(String, reqwest::header::HeaderMap)> {
     let url = match (&asset.url_api, &provider.kind) {
         (Some(url_api), GitProviderKind::GitHub) => {
             github::pick_reachable_asset_url(&asset.url, url_api).await
@@ -1185,7 +1188,7 @@ async fn resolve_artifactbundle_asset(
     revision: &str,
     opts: &SpmOptions<'_>,
     target: Option<&PlatformTarget>,
-) -> eyre::Result<Option<ArtifactBundleReleaseAsset>> {
+) -> jdx_err::Result<Option<ArtifactBundleReleaseAsset>> {
     let assets = match provider.kind {
         GitProviderKind::GitLab => {
             gitlab::list_releases_from_url(&provider.api_url, repo.shorthand.as_str())
@@ -1233,7 +1236,7 @@ fn select_artifactbundle_asset(
     assets: Vec<ArtifactBundleReleaseAsset>,
     opts: &SpmOptions<'_>,
     target: Option<&PlatformTarget>,
-) -> eyre::Result<Option<ArtifactBundleReleaseAsset>> {
+) -> jdx_err::Result<Option<ArtifactBundleReleaseAsset>> {
     let artifactbundle_asset = opts.artifactbundle_asset(target);
     if let Some(name) = artifactbundle_asset {
         if !is_artifactbundle_zip(&name) {
@@ -1244,7 +1247,7 @@ fn select_artifactbundle_asset(
             .find(|a| a.name == name)
             .map(Some)
             .ok_or_else(|| {
-                eyre::eyre!("artifactbundle_asset not found in release assets: {name}")
+                jdx_err::err!("artifactbundle_asset not found in release assets: {name}")
             });
     }
 
@@ -1283,7 +1286,7 @@ struct SwiftTarget {
     module_triple: String,
 }
 
-fn parse_swift_target_triples(json: &str) -> eyre::Result<Vec<String>> {
+fn parse_swift_target_triples(json: &str) -> jdx_err::Result<Vec<String>> {
     let info = serde_json::from_str::<SwiftTargetInfo>(json)
         .wrap_err("Failed to parse swift target info")?;
     let mut seen = std::collections::HashSet::new();
@@ -1307,7 +1310,7 @@ struct ArtifactBundleBinary {
 fn artifactbundle_binaries(
     extract_dir: &Path,
     target_triples: &[String],
-) -> eyre::Result<Vec<ArtifactBundleBinary>> {
+) -> jdx_err::Result<Vec<ArtifactBundleBinary>> {
     let mut binaries = vec![];
     let root = extract_dir.canonicalize()?;
     for bundle in artifactbundle_dirs(extract_dir)? {
@@ -1360,7 +1363,7 @@ fn artifactbundle_binaries(
 fn artifactbundle_supports_target(
     extract_dir: &Path,
     target: &PlatformTarget,
-) -> eyre::Result<bool> {
+) -> jdx_err::Result<bool> {
     let (os_names, arch_names): (&[&str], &[&str]) = (
         match target.os_name() {
             "macos" => &["macos", "darwin"],
@@ -1400,7 +1403,7 @@ fn artifactbundle_supports_target(
     Ok(false)
 }
 
-fn artifactbundle_dirs(extract_dir: &Path) -> eyre::Result<Vec<PathBuf>> {
+fn artifactbundle_dirs(extract_dir: &Path) -> jdx_err::Result<Vec<PathBuf>> {
     let mut bundles = vec![];
     if extract_dir.join("info.json").is_file() {
         bundles.push(extract_dir.to_path_buf());
@@ -1423,7 +1426,7 @@ fn artifactbundle_dirs(extract_dir: &Path) -> eyre::Result<Vec<PathBuf>> {
     Ok(bundles)
 }
 
-fn direct_artifactbundle_dirs(dir: &Path) -> eyre::Result<Vec<PathBuf>> {
+fn direct_artifactbundle_dirs(dir: &Path) -> jdx_err::Result<Vec<PathBuf>> {
     let mut bundles = vec![];
     for entry in
         std::fs::read_dir(dir).wrap_err_with(|| format!("failed to read_dir: {}", dir.display()))?
@@ -1444,7 +1447,7 @@ fn is_artifactbundle_dir(path: &Path) -> bool {
 fn filter_artifactbundle_binaries(
     opts: &SpmOptions<'_>,
     binaries: Vec<ArtifactBundleBinary>,
-) -> eyre::Result<Vec<ArtifactBundleBinary>> {
+) -> jdx_err::Result<Vec<ArtifactBundleBinary>> {
     let names = binaries.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
     // Without `filter_bins` this is every name the bundle lists, so each
     // binary is looked up in a set, not in a scan of the list.
@@ -2403,7 +2406,7 @@ mod tests {
     fn filter_executables_with_raw(
         raw: &ToolVersionOptions,
         executables: Vec<String>,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         let opts = SpmOptions::new(raw);
         filter_executables(&opts, executables)
     }

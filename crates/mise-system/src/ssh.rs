@@ -1,7 +1,8 @@
-//! `[bootstrap.ssh]`: the keys that may log in as each user, and the current
-//! user's client `Host` entries.
+//! `[bootstrap.ssh]`: the keys that may log in as each user, the current
+//! user's client `Host` entries, and each user's hardware-held key
+//! ([`hardware_keys`]).
 //!
-//! Neither section writes files itself. Each computes the content a file
+//! The first two sections write no files themselves. Each computes the content a file
 //! should have and hands it to [`crate::managed_files`] as a generated
 //! request, so owner, group and mode, symlink checks, and the privileged
 //! helper for another user's files all work as they do for
@@ -11,15 +12,21 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
 use crate::managed_files::{ManagedDirectoryRequest, ManagedFileRequest};
 use crate::resources::{ResourceAction, ResourceId, ResourceOrigin, ResourcePlan};
 
-pub use mise_config::ssh::{AuthorizedKeysMode, AuthorizedKeysTomlConfig, SshHostTomlConfig};
+pub use mise_config::ssh::{
+    AuthorizedKeysMode, AuthorizedKeysTomlConfig, HardwareKeyTomlConfig, SshHostTomlConfig,
+};
+
+pub mod hardware_keys;
+
+use hardware_keys::HardwareKeyRequest;
 
 /// The id of the marked region mise keeps in `~/.ssh/config`.
 const SSH_CONFIG_BLOCK_ID: &str = "ssh";
@@ -604,11 +611,12 @@ pub struct SshConfigRequest {
 pub struct SshRequests {
     pub authorized_keys: Vec<AuthorizedKeysRequest>,
     pub config: Option<SshConfigRequest>,
+    pub hardware_keys: Vec<HardwareKeyRequest>,
 }
 
 impl SshRequests {
     pub fn is_empty(&self) -> bool {
-        self.authorized_keys.is_empty() && self.config.is_none()
+        self.authorized_keys.is_empty() && self.config.is_none() && self.hardware_keys.is_empty()
     }
 }
 
@@ -631,44 +639,77 @@ fn os_matches(selectors: &[String]) -> bool {
 /// Each user's declaration, with the directory its key files are relative to.
 type KeyDeclarations = IndexMap<String, (AuthorizedKeysTomlConfig, PathBuf, ResourceOrigin)>;
 type HostDeclarations = IndexMap<String, (SshHostTomlConfig, ResourceOrigin)>;
+type HardwareKeyDeclarations = IndexMap<String, (HardwareKeyTomlConfig, ResourceOrigin)>;
+
+#[derive(Default)]
+struct Declarations {
+    keys: KeyDeclarations,
+    hosts: HostDeclarations,
+    hardware_keys: HardwareKeyDeclarations,
+}
+
+impl Declarations {
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.hosts.is_empty() && self.hardware_keys.is_empty()
+    }
+}
 
 /// The declared sections, merged across config files: for each user and
 /// each Host pattern, the most local declaration is used as a whole.
-fn declarations(config: &Config) -> Result<(KeyDeclarations, HostDeclarations)> {
-    let mut keys = KeyDeclarations::new();
-    let mut hosts = HostDeclarations::new();
+fn declarations(config: &Config) -> Result<Declarations> {
+    let mut merged = Declarations::default();
     // Each independent bootstrap root merges by precedence on its own; two
     // roots that declare one user or pattern differently are a conflict.
     for config_files in config.bootstrap_config_maps() {
-        let (root_keys, root_hosts) = root_declarations(&config_files);
-        for (user, declaration) in root_keys {
-            match keys.get(&user) {
-                Some(existing) if !same_keys(existing, &declaration) => bail!(
-                    "conflicting [bootstrap.ssh.authorized_keys.{user}] declarations\n\n  first:\n    {}\n\n  second:\n    {}",
-                    existing.2.conflict_description(),
-                    declaration.2.conflict_description()
-                ),
-                Some(_) => {}
-                None => {
-                    keys.insert(user, declaration);
-                }
-            }
-        }
-        for (pattern, declaration) in root_hosts {
-            match hosts.get(&pattern) {
-                Some(existing) if existing.0 != declaration.0 => bail!(
-                    "conflicting [bootstrap.ssh.config.\"{pattern}\"] declarations\n\n  first:\n    {}\n\n  second:\n    {}",
-                    existing.1.conflict_description(),
-                    declaration.1.conflict_description()
-                ),
-                Some(_) => {}
-                None => {
-                    hosts.insert(pattern, declaration);
-                }
+        let root = root_declarations(&config_files);
+        merge_root(
+            &mut merged.keys,
+            root.keys,
+            |user| format!("[bootstrap.ssh.authorized_keys.{user}]"),
+            same_keys,
+            |(_, _, origin)| origin,
+        )?;
+        merge_root(
+            &mut merged.hosts,
+            root.hosts,
+            |pattern| format!("[bootstrap.ssh.config.\"{pattern}\"]"),
+            |first, second| first.0 == second.0,
+            |(_, origin)| origin,
+        )?;
+        merge_root(
+            &mut merged.hardware_keys,
+            root.hardware_keys,
+            |user| format!("[bootstrap.ssh.hardware_keys.{user}]"),
+            |first, second| first.0 == second.0,
+            |(_, origin)| origin,
+        )?;
+    }
+    Ok(merged)
+}
+
+/// Add one root's entries to `merged`, refusing a name both declare differently.
+fn merge_root<T>(
+    merged: &mut IndexMap<String, T>,
+    root: IndexMap<String, T>,
+    label: impl Fn(&str) -> String,
+    same: impl Fn(&T, &T) -> bool,
+    origin: impl Fn(&T) -> &ResourceOrigin,
+) -> Result<()> {
+    for (name, declaration) in root {
+        match merged.get(&name) {
+            Some(existing) if !same(existing, &declaration) => bail!(
+                "conflicting {} declarations\n\n  first:\n    {}\n\n  second:\n    {}",
+                label(&name),
+                origin(existing).conflict_description(),
+                origin(&declaration).conflict_description()
+            ),
+            Some(_) => {}
+            None => {
+                merged.insert(name, declaration);
             }
         }
     }
-    Ok((keys, hosts))
+    Ok(())
 }
 
 /// Whether two roots declare the same keys: the same entry, with key files
@@ -693,9 +734,12 @@ fn same_keys(
 }
 
 /// One bootstrap root's declarations, the most local first.
-fn root_declarations(config_files: &crate::host::ConfigMap) -> (KeyDeclarations, HostDeclarations) {
-    let mut keys = IndexMap::new();
-    let mut hosts = IndexMap::new();
+fn root_declarations(config_files: &crate::host::ConfigMap) -> Declarations {
+    let Declarations {
+        mut keys,
+        mut hosts,
+        mut hardware_keys,
+    } = Declarations::default();
     for cf in config_files.values() {
         let Some(bootstrap) = cf.bootstrap_config() else {
             continue;
@@ -723,14 +767,25 @@ fn root_declarations(config_files: &crate::host::ConfigMap) -> (KeyDeclarations,
                     .or_insert_with(|| (entry, origin.clone()));
             }
         }
+        for (user, mut entry) in bootstrap.ssh.hardware_keys {
+            if os_matches(&entry.os) {
+                entry.os.clear();
+                hardware_keys
+                    .entry(user)
+                    .or_insert_with(|| (entry, origin.clone()));
+            }
+        }
     }
-    (keys, hosts)
+    Declarations {
+        keys,
+        hosts,
+        hardware_keys,
+    }
 }
 
 /// Whether any `[bootstrap.ssh]` entry applies to this machine.
 pub fn configured(config: &Config) -> Result<bool> {
-    let (keys, hosts) = declarations(config)?;
-    Ok(!keys.is_empty() || !hosts.is_empty())
+    Ok(!declarations(config)?.is_empty())
 }
 
 /// The users `[bootstrap.users]` declares present, which a dry run may not
@@ -756,7 +811,7 @@ fn pending_users(config: &Config) -> HashSet<String> {
 /// Which `[bootstrap.ssh]` entries to read, before any is read or inspected.
 #[derive(Clone, Debug, Default)]
 pub struct SshSelection {
-    /// Only `[bootstrap.ssh.authorized_keys]`, never your `~/.ssh/config`
+    /// Only `[bootstrap.ssh.authorized_keys]`, never your `~/.ssh/config` or a hardware key
     pub authorized_keys_only: bool,
     /// Accounts whose authorized keys are left as they are
     pub except_users: Vec<String>,
@@ -774,14 +829,22 @@ pub fn selected_requests_from_config(
     config: &Config,
     selection: &SshSelection,
 ) -> Result<SshRequests> {
-    let (mut keys, mut hosts) = declarations(config)?;
-    keys.retain(|user, _| !selection.except_users.contains(user));
+    let mut declared = declarations(config)?;
+    declared
+        .keys
+        .retain(|user, _| !selection.except_users.contains(user));
     if selection.authorized_keys_only {
-        hosts.clear();
+        declared.hosts.clear();
+        declared.hardware_keys.clear();
     }
-    if keys.is_empty() && hosts.is_empty() {
+    if declared.is_empty() {
         return Ok(SshRequests::default());
     }
+    let Declarations {
+        keys,
+        hosts,
+        hardware_keys,
+    } = declared;
     let pending = pending_users(config);
     if cfg!(windows) {
         bail!("[bootstrap.ssh] is only supported on Linux and macOS");
@@ -807,6 +870,11 @@ pub fn selected_requests_from_config(
         requests.config = Some(SshConfigRequest::declare(hosts)?);
     }
     inspect(&mut requests)?;
+    for (user, (entry, origin)) in hardware_keys {
+        requests
+            .hardware_keys
+            .push(HardwareKeyRequest::declare(user, entry, origin, &pending)?);
+    }
     Ok(requests)
 }
 
@@ -859,7 +927,7 @@ fn lookup_account(name: &str) -> Result<Option<UserAccount>> {
         let group = mise_util::unix_accounts::group_by_gid(user.gid)?
             .map(|group| group.name)
             .ok_or_else(|| {
-                eyre::eyre!("user '{name}' has a primary group with no name; mise cannot set it")
+                jdx_err::err!("user '{name}' has a primary group with no name; mise cannot set it")
             })?;
         (user.dir, Some(user.name.clone()), Some(group))
     };
@@ -1373,12 +1441,18 @@ pub(crate) fn render_hosts(
                 .identities_only
                 .map(|only| if only { "yes" } else { "no" }.to_string()),
         )?;
+        option(
+            "SecurityKeyProvider",
+            "security_key_provider",
+            entry.security_key_provider.clone(),
+        )?;
         if entry.hostname.is_none()
             && entry.user.is_none()
             && entry.port.is_none()
             && entry.identity_agent.is_none()
             && entry.identity_file.is_none()
             && entry.identities_only.is_none()
+            && entry.security_key_provider.is_none()
         {
             bail!("[bootstrap.ssh.config.\"{pattern}\"]: declare at least one option");
         }
@@ -1499,6 +1573,7 @@ pub fn plans(requests: &SshRequests) -> Result<Vec<ResourcePlan>> {
     if let Some(config) = &requests.config {
         plans.push(config.plan()?);
     }
+    plans.extend(requests.hardware_keys.iter().map(HardwareKeyRequest::plan));
     Ok(plans)
 }
 
@@ -1543,6 +1618,9 @@ pub fn warn_about_current(requests: &SshRequests) {
     }
     if let Some(config) = &requests.config {
         config.warn_missing_agents();
+    }
+    for request in &requests.hardware_keys {
+        request.warn_about_current();
     }
 }
 
@@ -1648,10 +1726,13 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             request.user
         );
     }
+    // With no file to change, the file step only says "already converged",
+    // which is wrong while a hardware key is still to be created.
+    let keys_only = hardware_keys::pending(requests) && files_match(requests)?;
     if dry_run {
         // The same two batches as apply below, so the caller's own files are
         // never shown going through sudo with other users'.
-        if !own.files.is_empty() || others.files.is_empty() {
+        if !keys_only && (!own.files.is_empty() || others.files.is_empty()) {
             crate::managed_files::apply_labeled(
                 &own.files,
                 &own.directories,
@@ -1662,7 +1743,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
                 false,
             )?;
         }
-        if !others.files.is_empty() {
+        if !keys_only && !others.files.is_empty() {
             crate::managed_files::apply_labeled(
                 &others.files,
                 &others.directories,
@@ -1673,7 +1754,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
                 true,
             )?;
         }
-        return Ok(());
+        return hardware_keys::apply(requests, true);
     }
     for backup in requests
         .authorized_keys
@@ -1711,7 +1792,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
         }
     }
     // An empty batch would only add a second "already converged" line.
-    if !own.files.is_empty() || others.files.is_empty() {
+    if !keys_only && (!own.files.is_empty() || others.files.is_empty()) {
         crate::managed_files::apply_labeled(
             &own.files,
             &own.directories,
@@ -1722,7 +1803,7 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             false,
         )?;
     }
-    if !others.files.is_empty() {
+    if !keys_only && !others.files.is_empty() {
         crate::managed_files::apply_labeled(
             &others.files,
             &others.directories,
@@ -1733,7 +1814,22 @@ pub fn apply(requests: &SshRequests, dry_run: bool, yes: bool, force: bool) -> R
             true,
         )?;
     }
-    Ok(())
+    // Last, so that a machine whose hardware cannot hold a key still gets
+    // the files that decide who may log in to it.
+    hardware_keys::apply(requests, false)
+}
+
+/// Whether every file already has the declared content, leaving hardware keys out.
+fn files_match(requests: &SshRequests) -> Result<bool> {
+    for request in &requests.authorized_keys {
+        if request.plan()?.action != ResourceAction::Noop {
+            return Ok(false);
+        }
+    }
+    match &requests.config {
+        Some(config) => Ok(config.plan()?.action == ResourceAction::Noop),
+        None => Ok(true),
+    }
 }
 
 /// Files and directories one [`crate::managed_files::apply_labeled`] call writes.
@@ -1984,13 +2080,14 @@ mod tests {
                 identity_agent: Some("~/.ssh/tpm-agent.sock".into()),
                 identity_file: Some("~/.ssh/id_ecdsa_tpm.pub".into()),
                 identities_only: Some(true),
+                security_key_provider: Some("/usr/lib/ssh-keychain.dylib".into()),
                 ..Default::default()
             },
         );
         let (body, agents) = render_hosts(&hosts).unwrap();
         assert_eq!(
             body,
-            "Host m1 m2\n  HostName 10.0.0.5\n  User jdx\n  IdentityAgent ~/.ssh/tpm-agent.sock\n  IdentityFile ~/.ssh/id_ecdsa_tpm.pub\n  IdentitiesOnly yes\n\nHost *\n  IdentityAgent \"~/My Agent/agent.sock\"\n\n# what follows applies to every host again\nMatch all\n"
+            "Host m1 m2\n  HostName 10.0.0.5\n  User jdx\n  IdentityAgent ~/.ssh/tpm-agent.sock\n  IdentityFile ~/.ssh/id_ecdsa_tpm.pub\n  IdentitiesOnly yes\n  SecurityKeyProvider /usr/lib/ssh-keychain.dylib\n\nHost *\n  IdentityAgent \"~/My Agent/agent.sock\"\n\n# what follows applies to every host again\nMatch all\n"
         );
         assert!(agents.is_empty());
         let mut empty = IndexMap::new();

@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use eyre::{WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 use serde::Deserialize;
 
 use super::api::{self, Formula};
 use super::cask::Cask;
-use eyre::Result;
+use jdx_err::Result;
 use mise_util::cmd::CmdLineRunner;
 use mise_util::http::HTTP_FETCH;
 use mise_util::sandbox::SandboxConfig;
@@ -272,7 +272,7 @@ fn macos_version() -> String {
 
 async fn resolve_tap_source(owner: &str, tap: &str, tap_url: Option<&str>) -> Result<TapSource> {
     let raw_base = api::tap_raw_base(owner, tap, tap_url)
-        .ok_or_else(|| eyre::eyre!("only GitHub tap URLs can be fetched directly"))?;
+        .ok_or_else(|| jdx_err::err!("only GitHub tap URLs can be fetched directly"))?;
     let api_base = tap_api_base(owner, tap, tap_url)?;
     let commit = tap_head(&api_base).await?;
     Ok(TapSource {
@@ -317,7 +317,7 @@ async fn tap_head(api_base: &str) -> Result<String> {
     })
     .await
     .clone()
-    .map_err(|err| eyre::eyre!(err))
+    .map_err(|err| jdx_err::err!(err))
     .wrap_err("failed to resolve the tap's default branch head")
 }
 
@@ -437,7 +437,7 @@ async fn published_metadata_url_at(api_base: Result<String>, head_url: &str) -> 
 pub(super) fn remember_no_published_metadata(
     probe: &MetadataProbe,
     head_url: &str,
-    err: Option<&eyre::Report>,
+    err: Option<&jdx_err::Report>,
 ) {
     let path = cache_path("tap-no-metadata", head_url);
     match (&probe.head, err.is_some_and(api::is_not_found)) {
@@ -670,7 +670,7 @@ impl std::error::Error for RubyRequired {}
 
 impl RubyRequired {
     /// Whether `err` failed only for want of a Ruby to evaluate a tap definition.
-    pub(super) fn caused(err: &eyre::Report) -> bool {
+    pub(super) fn caused(err: &jdx_err::Report) -> bool {
         err.chain().any(|cause| cause.is::<Self>())
     }
 }
@@ -696,7 +696,7 @@ impl std::fmt::Display for MissingTapFormula {
 impl std::error::Error for MissingTapFormula {}
 
 impl MissingTapFormula {
-    pub(super) fn caused(err: &eyre::Report) -> bool {
+    pub(super) fn caused(err: &jdx_err::Report) -> bool {
         err.chain().any(|cause| cause.is::<Self>())
     }
 }
@@ -825,7 +825,7 @@ fn github_repository<'a>(
     let normalized = url.trim_end_matches('/').trim_end_matches(".git");
     let rest = normalized
         .strip_prefix("https://github.com/")
-        .ok_or_else(|| eyre::eyre!("only GitHub tap URLs can be fetched directly"))?;
+        .ok_or_else(|| jdx_err::err!("only GitHub tap URLs can be fetched directly"))?;
     let mut parts = rest.split('/');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(repo_owner), Some(repo), None) if !repo_owner.is_empty() && !repo.is_empty() => {
@@ -1010,7 +1010,7 @@ pub(super) async fn tap_checkout(
         bail!("tap commit '{commit}' is not a full commit SHA");
     }
     let (owner, repo) = raw_base_repository(raw_base)
-        .ok_or_else(|| eyre::eyre!("only GitHub taps can be checked out: {raw_base}"))?;
+        .ok_or_else(|| jdx_err::err!("only GitHub taps can be checked out: {raw_base}"))?;
     let cache = mise_util::dirs::CACHE.join("system-brew").join("tap");
     let dest = cache.join(format!("{owner}-{repo}-{commit}"));
     if dest.is_dir() {
@@ -1231,14 +1231,14 @@ mod tests {
     /// must still be recognised so a real apply provisions one first.
     #[test]
     fn ruby_required_is_found_through_wrapped_errors() {
-        let err = eyre::Report::from(RubyRequired {
+        let err = jdx_err::Report::from(RubyRequired {
             name: "otel-desktop-viewer".to_string(),
             refused: vec![],
             provisioned_refused: false,
         })
         .wrap_err("mise could not evaluate Casks/otel-desktop-viewer.rb");
         assert!(RubyRequired::caused(&err));
-        assert!(!RubyRequired::caused(&eyre::eyre!("tap is down")));
+        assert!(!RubyRequired::caused(&jdx_err::err!("tap is down")));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1601,8 +1601,8 @@ mod tests {
         let moved = mock_head(&mut server, "o/homebrew-moved", HEAD_B).await;
         let head_url = format!("{}/raw/HEAD/api/formula/foo.json", server.url());
         forget_cache_file(&cache_path("tap-no-metadata", &head_url));
-        let not_found = eyre::eyre!("HTTP status client error (404 Not Found) for url");
-        let unavailable = eyre::eyre!("HTTP status server error (503 Service Unavailable)");
+        let not_found = jdx_err::err!("HTTP status client error (404 Not Found) for url");
+        let unavailable = jdx_err::err!("HTTP status server error (503 Service Unavailable)");
 
         let probe = published_metadata_url_at(Ok(unchanged.clone()), &head_url).await;
         assert_eq!(probe.url, Some(head_url.clone()));
@@ -1640,7 +1640,7 @@ mod tests {
             Some(head_url.clone())
         );
         // Without a known head nothing is recorded.
-        let probe = published_metadata_url_at(Err(eyre::eyre!("no repo")), &head_url).await;
+        let probe = published_metadata_url_at(Err(jdx_err::err!("no repo")), &head_url).await;
         assert_eq!(probe.url, Some(head_url.clone()));
         remember_no_published_metadata(&probe, &head_url, Some(&not_found));
         assert!(!cache_path("tap-no-metadata", &head_url).exists());

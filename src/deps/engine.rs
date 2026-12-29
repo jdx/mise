@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -19,7 +19,7 @@ use crate::ui::progress_report::SingleReport;
 use crate::ui::style;
 
 type StepOutput = (DepsStepResult, Vec<PathBuf>);
-type JobOutput = Result<(String, DepsStepResult, Vec<PathBuf>), (String, eyre::Report)>;
+type JobOutput = Result<(String, DepsStepResult, Vec<PathBuf>), (String, jdx_err::Report)>;
 
 #[derive(Debug)]
 struct ScopedDepsProvider {
@@ -264,7 +264,7 @@ impl DepsEngine {
     ) -> Result<Self> {
         let monorepo_root = config
             .monorepo_root()
-            .ok_or_else(|| eyre::eyre!("no config file in scope sets monorepo_root = true"))?;
+            .ok_or_else(|| jdx_err::err!("no config file in scope sets monorepo_root = true"))?;
         let mut scoped_providers: Vec<(Box<dyn DepsProvider>, String, String)> = vec![];
         let mut provider_indices: HashMap<String, usize> = HashMap::new();
         let config_files: Vec<_> = config_files
@@ -381,7 +381,7 @@ impl DepsEngine {
             .collect();
         let monorepo_root = config
             .monorepo_root()
-            .ok_or_else(|| eyre::eyre!("no config file in scope sets monorepo_root = true"))?;
+            .ok_or_else(|| jdx_err::err!("no config file in scope sets monorepo_root = true"))?;
         let qualified_fallback_ids = config
             .project_root
             .as_deref()
@@ -470,7 +470,7 @@ impl DepsEngine {
         }
 
         // Filter disabled providers
-        providers.retain(|p| !disabled.contains(&p.id().to_string()));
+        providers.retain(|p| !disabled.iter().any(|i| i == p.id()));
 
         Ok(providers)
     }
@@ -1233,7 +1233,7 @@ impl DepsEngine {
                             }
                             Err(_) => {
                                 pr.finish_with_message("panicked".to_string());
-                                Err((id, eyre::eyre!("task panicked")))
+                                Err((id, jdx_err::err!("task panicked")))
                             }
                         }
                     });
@@ -1275,7 +1275,7 @@ impl DepsEngine {
                 .map(|(id, msg)| format!("  {id}: {msg}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            return Err(eyre::eyre!("deps providers failed:\n{details}"));
+            return Err(jdx_err::err!("deps providers failed:\n{details}"));
         }
         Ok(results)
     }
@@ -1298,7 +1298,7 @@ impl DepsEngine {
         runtimes: &BTreeMap<String, String>,
     ) -> Result<FreshnessResult> {
         if let DepsProviderApplicability::Inactive(reason) = provider.applicability() {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "deps provider '{}' is inactive: {reason}",
                 provider.id()
             ));

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use aube::embed::{ManifestError, PackageJson, WorkspaceDiscoveryOptions};
-use eyre::{Context, Result};
+use jdx_err::{Context, Result};
 use mise_util::yaml::{self, Value};
 use serde::Deserialize;
 
@@ -126,7 +126,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
                 Some(path) => format!("{}: {}", path.display(), diagnostic::LINKED_DETAILS_HIDDEN),
                 None => details,
             };
-            eyre::eyre!(
+            jdx_err::err!(
                 "failed to discover Node workspace packages under {}: {details}",
                 workspace_root.display()
             )
@@ -137,7 +137,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
                 Ok(relative) if relative.as_os_str().is_empty() => PathBuf::from("."),
                 Ok(relative) => relative.to_path_buf(),
                 Err(_) => {
-                    return Some(Err(eyre::eyre!(
+                    return Some(Err(jdx_err::err!(
                         "Node workspace package {} is outside workspace root {}",
                         root.display(),
                         canonical_root.display()
@@ -184,7 +184,7 @@ impl WorkspaceProvider for NodeWorkspaceProvider {
                     read_package_json(context, &manifest_path, workspace_root)?
                 };
                 let name = manifest.name.as_deref().ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "Node workspace package at {} is missing the package.json \"name\" field",
                         root.display()
                     )
@@ -731,7 +731,7 @@ fn dependency_package_keys(node: &Value, available: &BTreeSet<String>) -> Result
                 .as_str()
                 .or_else(|| value.get("version").and_then(Value::as_str));
             let Some(version) = version else {
-                eyre::bail!("pnpm lockfile dependency {name:?} has no resolvable version");
+                jdx_err::bail!("pnpm lockfile dependency {name:?} has no resolvable version");
             };
             packages.extend(resolve_package_keys(name, version, available)?);
         }
@@ -780,7 +780,7 @@ fn resolve_package_keys(
     if !packages.is_empty() {
         return Ok(packages.into_iter().collect());
     }
-    eyre::bail!("pnpm lockfile dependency {name:?} at {version:?} has no package snapshot")
+    jdx_err::bail!("pnpm lockfile dependency {name:?} at {version:?} has no package snapshot")
 }
 
 fn workspace_tasks(
@@ -1057,13 +1057,13 @@ fn read_package_json(
     root: &Path,
 ) -> Result<PackageJson> {
     let contents = context.read_to_string(path).map_err(|error| {
-        eyre::eyre!(
+        jdx_err::err!(
             "failed to read Node package manifest {}: {error}",
             path.display()
         )
     })?;
     PackageJson::parse(path, contents.to_string()).map_err(|error| {
-        eyre::eyre!(
+        jdx_err::err!(
             "failed to parse Node package manifest {}: {}",
             path.display(),
             diagnostic::hide_linked_details_below(error, path, root)
@@ -1076,7 +1076,7 @@ fn read_package_json_if_valid(
     path: &Path,
 ) -> Result<Option<PackageJson>> {
     let contents = context.read_to_string(path).map_err(|error| {
-        eyre::eyre!(
+        jdx_err::err!(
             "failed to read Node package manifest {}: {error}",
             path.display()
         )
@@ -1084,7 +1084,7 @@ fn read_package_json_if_valid(
     match PackageJson::parse(path, contents.to_string()) {
         Ok(manifest) => Ok(Some(manifest)),
         Err(ManifestError::Parse(_)) => Ok(None),
-        Err(error) => Err(eyre::eyre!(
+        Err(error) => Err(jdx_err::err!(
             "failed to read Node package manifest {}: {error}",
             path.display()
         )),

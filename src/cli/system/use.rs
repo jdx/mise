@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use eyre::Result;
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::Result;
 
-use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
+use crate::config::config_file::{self, ConfigFile};
 use crate::config::{ConfigPathOptions, GlobalWriteSection, resolve_target_config_path};
 use crate::env;
 use crate::file::display_path;
@@ -142,6 +142,7 @@ impl SystemUse {
                 miseprintln!("{}: \"{key}\" = \"{version}\"", display_path(&path));
             }
         } else {
+            let _lock = config_file::lock_for_edit(&path)?;
             let mut cf = if path.exists() {
                 MiseToml::from_file(&path)?
             } else {

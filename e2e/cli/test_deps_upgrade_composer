@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# `mise deps upgrade composer` runs the project's Composer on copies of its
+# files. A stand-in for it resolves from a small list of releases.
+export MISE_EXPERIMENTAL=1
+require_cmd jq
+
+mkdir bin
+export PATH="$PWD/bin:$PATH" CALLS="$PWD/calls"
+cat >bin/composer <<'PY'
+#!/usr/bin/env python3
+import datetime
+import json
+import os
+import re
+import sys
+
+NOW = datetime.datetime.now(datetime.timezone.utc)
+# Days since each release, and what it requires.
+INDEX = {
+    "acme/log": {"1.0.0": (900, {}), "1.2.0": (90, {}), "1.3.0": (1, {}), "2.0.0": (60, {"acme/util": "^2.0"}), "2.1.0": (2, {"acme/util": "^2.0"})},
+    "acme/util": {"1.0.0": (900, {}), "1.1.0": (80, {}), "2.0.0": (70, {})},
+    "acme/dates": {"1.0.0": (900, {}), "1.1.0": (None, {})},
+    "acme/tree": {"1.0.0": (900, {}), "1.1.0": (90, {"acme/new": "^1.0"})},
+    "acme/drops": {"1.0.0": (900, {"acme/new": "^1.0"}), "1.1.0": (90, {})},
+    "acme/new": {"1.0.0": (90, {"acme/undated": "^1.0"})},
+    "acme/undated": {"1.0.0": (None, {})},
+    "symfony/flex": {"2.0.0": (900, {})},
+    "symfony/console": {"6.4.0": (900, {}), "6.4.1": (50, {}), "7.3.0": (40, {})},
+    "symfony/test": {"0.1.0": (900, {}), "0.1.1": (50, {}), "0.2.0": (40, {})},
+    "acme/test": {"0.1.0": (900, {}), "0.1.1": (50, {}), "0.2.0": (40, {})},
+}
+# Git would use the repository of the caller for those of the packages.
+assert not {"GIT_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"} & set(os.environ)
+args = [a for a in sys.argv[1:] if not re.match(r"--no-(interaction|ansi|plugins|scripts)$", a)]
+with open(os.environ["CALLS"], "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\n")
+with open(os.environ["CALLS"] + ".token", "a") as log:
+    log.write(os.environ.get("GITHUB_TOKEN", "") + "\n")
+if args == ["--version"]:
+    print("Composer version " + os.environ.get("FAKE_VERSION", "2.11.4") + " 2026-12-09 16:36:26")
+    sys.exit()
+home = os.environ.get("COMPOSER_HOME", os.path.join(os.environ["HOME"], ".composer"))
+if args[:2] == ["config", "--global"]:
+    print(home if args[2] == "home" else os.path.join(home, "cache"))
+    sys.exit()
+for flag in ["--no-interaction", "--no-plugins", "--no-scripts"]:
+    assert flag in sys.argv, flag
+
+path = os.environ["COMPOSER"]
+manifest = json.load(open(path))
+lock_path = path[:-4] + "lock"
+lock = json.load(open(lock_path))
+locked = {p["name"]: p for p in lock["packages"] + lock["packages-dev"]}
+required = {**manifest["require"], **manifest.get("require-dev", {})}
+period = int(os.environ.get("COMPOSER_POLICY_COOLDOWN_PERIOD", "0"))
+ignored = {}
+try:
+    ignored = json.load(open(os.path.join(home, "config.json")))["config"]["policy"]["cooldown"]["ignore"]
+except FileNotFoundError:
+    pass
+
+
+def number(version):
+    return [int(n) for n in version.split(".") if n != "*"]
+
+
+def allows(requirement, version):
+    if "||" in requirement:
+        return any(allows(part.strip(), version) for part in requirement.split("||"))
+    low, new = number(requirement.lstrip("^")), number(version)
+    if not requirement.startswith("^"):
+        return new[: len(low)] == low
+    keep = 1 if low[0] else 2
+    return new >= low and new[:keep] == low[:keep]
+
+
+def eligible(name):
+    for version, (days, requires) in sorted(INDEX[name].items(), key=lambda v: number(v[0]), reverse=True):
+        # Like Composer, let one without a date through.
+        if name in ignored or days is None or days * 86400 >= period:
+            yield version, requires
+
+
+def package(name, version):
+    days, requires = INDEX[name][version]
+    entry = {"name": name, "version": version, "source": {"type": "git", "url": f"https://github.com/{name}.git", "reference": f"ref-{version}"}, "require": requires}
+    if days is not None:
+        entry["time"] = (NOW - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    return entry
+
+
+if args[0] == "show":
+    newest = {name: next(eligible(name))[0] for name in required if name in INDEX}
+    print(json.dumps({"locked": [{"name": n, "version": locked[n]["version"], "latest": v, "latest-status": "update-possible"} for n, v in newest.items()]}))
+    sys.exit()
+assert args[0] == "update" and "--no-install" in args, args
+if os.environ.get("FAKE_OFFLINE") and "^2" in open(path).read():
+    print("curl error 6: Could not resolve host", file=sys.stderr)
+    sys.exit(100)
+if os.environ.get("FAKE_NO_EXTENSION"):
+    print("Root composer.json requires PHP extension ext-gone *", file=sys.stderr)
+    sys.exit(2)
+assert manifest["config"]["bump-after-update"] is False
+names = args[args.index("--") + 1 :]
+pins = dict(a[len("--with=") :].split(":") for a in args if a.startswith("--with="))
+others = "--with-all-dependencies" in args
+for name, version in pins.items():
+    parts = version.replace("*", "0").split("||")
+    if name in required and not any(allows(required[name], part.strip()) for part in parts):
+        print(f'The temporary constraint "{version}" for "{name}" must be a subset of the constraint in your composer.json ({required[name]})', file=sys.stderr)
+        sys.exit(1)
+chosen = {}
+
+
+def choose(name, constraints, free):
+    if name in chosen:
+        return
+    old = locked.get(name, {}).get("version")
+    fits = lambda v: all(allows(c, v) for c in constraints + ([pins[name]] if name in pins else []))
+    if not free and old:
+        if fits(old):
+            chosen[name] = old
+            return
+        if not others:
+            print(f"{name} is locked to {old}", file=sys.stderr)
+            sys.exit(2)
+    for version, requires in eligible(name):
+        if fits(version):
+            chosen[name] = version
+            for other, constraint in requires.items():
+                choose(other, [constraint] + [c for n, c in required.items() if n == other], other in names)
+            return
+    print(f"no version of {name} fits {constraints}", file=sys.stderr)
+    sys.exit(2)
+
+
+for name, requirement in required.items():
+    if "/" in name:
+        choose(name, [requirement], name in names)
+if "acme/util" in locked:
+    choose("acme/util", [], "acme/util" in names)
+for key in ["packages", "packages-dev"]:
+    lock[key] = [package(p["name"], chosen[p["name"]]) for p in lock[key] if p["name"] in chosen]
+lock["packages"] += [package(name, version) for name, version in chosen.items() if name not in locked]
+lock["content-hash"] = str(hash(json.dumps(required)))
+json.dump(lock, open(lock_path, "w"), indent=4)
+PY
+chmod +x bin/composer
+export PYTHONHASHSEED=0
+upgrade="mise deps upgrade composer"
+
+mkdir project
+cd project || exit
+assert_fail_contains "$upgrade" "composer needs composer.json and composer.lock"
+reset() {
+  cat >composer.json <<'JSON'
+{
+    "name": "acme/app",
+    "require": {
+        "php":   ">=8.2",
+        "acme/log": "^1.0"
+    },
+    "require-dev": { "acme/test": "^0.1.0" },
+    "scripts": {"post-update-cmd": "touch ran"}
+}
+JSON
+  cat >composer.lock <<'JSON'
+{
+    "packages": [
+        {"name": "acme/log", "version": "1.0.0", "source": {"type": "git", "url": "https://github.com/acme/log.git", "reference": "ref-1.0.0"}, "time": "2020-01-01T00:00:00+00:00"},
+        {"name": "acme/util", "version": "1.0.0", "source": {"type": "git", "url": "https://github.com/acme/util.git", "reference": "ref-1.0.0"}, "time": "2020-01-01T00:00:00+00:00"}
+    ],
+    "packages-dev": [
+        {"name": "acme/test", "version": "0.1.0", "source": {"type": "git", "url": "https://github.com/acme/test.git", "reference": "ref-0.1.0"}, "time": "2020-01-01T00:00:00+00:00"}
+    ]
+}
+JSON
+}
+versions='jq -r "(.packages + .\"packages-dev\")[] | .name + \" \" + .version" composer.lock'
+changes="jq -c '.[] | [.path, .name, .from, .to, .breaking]'"
+reset
+cp composer.json before.json
+cp composer.lock before.lock
+
+# Without --bump only the lock moves, within the requirements.
+assert "$upgrade --dry-run --json | $changes" '["composer.lock","acme/log","1.0.0","1.3.0",false]
+["composer.lock","acme/test","0.1.0","0.1.1",false]
+["composer.lock","acme/util","1.0.0","2.0.0",false]'
+assert "cmp composer.lock before.lock && cat composer.json" "$(cat before.json)"
+$upgrade
+assert "$versions" "acme/log 1.3.0
+acme/util 2.0.0
+acme/test 0.1.1"
+assert "cat composer.json" "$(cat before.json)"
+assert "$upgrade --dry-run --json" "[]"
+assert_fail "test -e ran"
+
+# Packages by name, and all but some. Excluded ones can be a glob.
+reset
+assert "$upgrade --package Acme/Test --dry-run --json | jq -r '.[].name'" "acme/test"
+assert "$upgrade --exclude-package 'acme/[lu]*' --dry-run --json | jq -r '.[].name'" "acme/test"
+assert_fail_contains "$upgrade --package acme/none 2>&1" "composer.lock has no package acme/none"
+
+# --bump raises requirements in their own form, and leaves the rest of the file.
+$upgrade --bump
+assert "cat composer.json" "$(sed 's/"^1.0"/"^2.1"/; s/"^0.1.0"/"^0.2.0"/' before.json)"
+assert "$versions" "acme/log 2.1.0
+acme/util 2.0.0
+acme/test 0.2.0"
+# One package can take along another that it needs in a newer version.
+reset
+assert "$upgrade --bump --package acme/log --dry-run --json | $changes" '["composer.json","acme/log","^1.0","^2.1",true]
+["composer.lock","acme/util","1.0.0","2.0.0",false]'
+assert_contains "tail -1 $CALLS" "--with-all-dependencies --minimal-changes"
+# But not when that one is excluded. The others still move.
+assert_contains "$upgrade --bump --exclude-package acme/util --dry-run 2>&1" "keeping acme/log ^1.0: other packages do not allow a newer one"
+assert "$upgrade --bump --exclude-package acme/util --dry-run --json 2>/dev/null | $changes" '["composer.lock","acme/log","1.0.0","1.3.0",false]
+["composer.json","acme/test","^0.1.0","^0.2.0",true]'
+
+# A repository that does not answer is not a conflict.
+assert_fail_contains "FAKE_OFFLINE=1 $upgrade --bump --dry-run 2>&1" "Could not resolve host"
+
+# Nor is what fails without the new requirements too.
+assert_fail_contains "FAKE_NO_EXTENSION=1 $upgrade --bump --dry-run 2>&1" "requires PHP extension ext-gone"
+assert_not_contains "FAKE_NO_EXTENSION=1 $upgrade --bump --dry-run 2>&1 || true" "do not allow a newer one"
+
+# A release age is Composer's cooldown.
+$upgrade --bump --minimum-release-age 7d
+assert "$versions" "acme/log 2.0.0
+acme/util 2.0.0
+acme/test 0.2.0"
+reset
+mkdir -p "$HOME/.composer"
+echo '{"config": {"policy": {"cooldown": {"ignore": ["other/*"]}}}}' >"$HOME/.composer/config.json"
+assert "$upgrade --minimum-release-age 7d --age-exclude acme/log --dry-run --json | jq -r '.[] | .name + \" \" + .to'" "acme/log 1.3.0
+acme/test 0.1.1
+acme/util 2.0.0"
+assert "cat ~/.composer/config.json" '{"config": {"policy": {"cooldown": {"ignore": ["other/*"]}}}}'
+assert_fail_contains "FAKE_VERSION=2.10.2 $upgrade --minimum-release-age 7d 2>&1" "needs Composer 2.11 or newer"
+assert_fail_contains "FAKE_VERSION=2.2.33 $upgrade 2>&1" "needs Composer 2.7 or newer"
+# mise holds back what Composer lets through because it has no date.
+sed -i.bak 's|acme/log|acme/dates|g' composer.json composer.lock
+assert "$upgrade --dry-run --json --package acme/dates | jq -r '.[].to'" "1.1.0"
+assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -c '.[] | [.name, .to, .deferred]'" '["acme/test","0.1.1",false]
+["acme/util","2.0.0",false]
+["acme/dates","1.0.0",true]'
+assert_contains "$upgrade --minimum-release-age 7d --dry-run 2>&1" "keeping acme/dates 1.0.0: no eligible release"
+
+# A release the project has already stays while it is young, whatever else needs.
+reset
+jq --arg now "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" '(.packages[] | select(.name == "acme/util")).time = $now' composer.lock >lock.new
+mv lock.new composer.lock
+assert_contains "$upgrade --bump --minimum-release-age 7d --dry-run 2>&1" "keeping acme/log ^1.0: other packages do not allow a newer one"
+assert_empty "$upgrade --bump --minimum-release-age 7d --dry-run --json 2>/dev/null | jq -r '.[] | select(.name == \"acme/util\").deferred'"
+
+# A package without a date that comes with another new one holds back what brings
+# them, and nothing else.
+reset
+sed -i.bak 's|acme/log|acme/tree|g' composer.json composer.lock
+assert "$upgrade --package acme/tree --dry-run --json | jq -r '.[].to'" "1.1.0"
+assert "$upgrade --minimum-release-age 7d --dry-run --json | jq -c '.[] | [.name, .to, .deferred]'" '["acme/test","0.1.1",false]
+["acme/util","2.0.0",false]
+["acme/tree","1.0.0",true]'
+
+# An excluded package is not added either.
+assert_fail_contains "$upgrade --package acme/tree --exclude-package acme/new 2>&1" "the update adds acme/new, which is excluded"
+
+# Nor removed.
+reset
+sed -i.bak 's|acme/log|acme/drops|g' composer.json composer.lock
+jq '.packages += [{"name": "acme/new", "version": "1.0.0", "source": {"reference": "ref-1.0.0"}}]' composer.lock >lock.new && mv lock.new composer.lock
+assert "$upgrade --package acme/drops --dry-run --json | jq -r '.[].to'" "1.1.0"
+assert_fail_contains "$upgrade --package acme/drops --exclude-package acme/new 2>&1" "the update removes acme/new, which is excluded"
+
+# What extra.symfony.require does not allow stays, and the rest is updated.
+reset
+sed -i.bak 's|acme/test|symfony/test|g' composer.json composer.lock
+jq '.extra.symfony.require = "0.1.*" | .require."symfony/flex" = "2.0.0"' composer.json >json.new && mv json.new composer.json
+jq '.packages += [{"name": "symfony/flex", "version": "2.0.0", "source": {"reference": "ref-2.0.0"}}]' composer.lock >lock.new && mv lock.new composer.lock
+assert_contains "$upgrade --bump --dry-run 2>&1" "keeping symfony/test ^0.1.0: other packages do not allow a newer one"
+assert "$upgrade --bump --dry-run --json 2>/dev/null | jq -r '.[] | .name + \" \" + .to'" "acme/log ^2.1
+acme/util 2.0.0
+symfony/test 0.1.1"
+# One that composer.json requires against it stays where it is.
+sed -i.bak 's|symfony/test|symfony/console|g; s|\^0\.1\.0|^6.4.0|; s|0\.1\.0|6.4.0|g' composer.json composer.lock
+jq '.extra.symfony.require = "7.3.*"' composer.json >json.new && mv json.new composer.json
+assert "$upgrade --dry-run --json 2>/dev/null | jq -r '.[] | .name + \" \" + .to'" "acme/log 1.3.0
+acme/util 2.0.0"
+
+# A failed update changes nothing and shows what Composer said.
+reset
+sed -i.bak 's/"^1.0"/"^9.0"/' composer.json
+assert_fail_contains "$upgrade 2>&1" "no version of acme/log fits"
+assert "cat composer.lock" "$(cat before.lock)"
+
+# mise's own group splits off the breaking updates, waits a week for releases, and
+# leaves a lock alone that Git ignores.
+reset
+rm -f -- *.bak before.* calls calls.token
+git init -q
+git add .
+# Composer sees the token of the caller, but not when mise opens a pull request.
+export GITHUB_TOKEN=shown
+GIT_DIR="$PWD/.git" GIT_INDEX_FILE="$PWD/.git/index" GIT_OBJECT_DIRECTORY="$PWD/.git/objects" $upgrade --dry-run
+assert_contains "cat $CALLS.token" "shown"
+rm "$CALLS.token"
+mise upgrade --pr --dry-run --group composer
+assert_not_contains "cat $CALLS.token" "shown"
+unset GITHUB_TOKEN
+rm -f calls calls.token
+assert "mise upgrade --pr --dry-run --json --group composer | jq -r '.[] | (.branch | sub(\"-[0-9a-f]{8}\$\"; \"\")) + \" \" + (.packages | map(.name + \" \" + .to) | join(\", \"))'" "mise/upgrade-composer acme/util 2.0.0
+mise/upgrade-composer--composer/acme-log acme/log ^2.0, acme/util 2.0.0
+mise/upgrade-composer--composer/acme-test acme/test ^0.2.0"
+echo composer.lock >.gitignore
+assert_contains "mise upgrade --pr --dry-run --group composer 2>&1" "acme/util"
+git rm -q --cached composer.lock
+assert_fail_contains "mise upgrade --pr --dry-run --group composer 2>&1" "matches no group"

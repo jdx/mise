@@ -1,6 +1,6 @@
 use crate::file;
 use crate::toolset::ToolVersionOptions;
-use eyre::Result;
+use jdx_err::Result;
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -26,6 +26,13 @@ struct DevEngines {
 struct DevEngine {
     name: Option<String>,
     version: Option<String>,
+}
+
+/// Whether two texts of a package.json declare `tool_name` alike, whatever else they say. Not if
+/// they don't: the registry can read other tools from it in its own way.
+pub(crate) fn same_request(a: &str, b: &str, tool_name: &str) -> bool {
+    let request = |text| PackageJsonData::parse_text(text).ok()?.request(tool_name);
+    request(a).is_some_and(|a| request(b) == Some(a))
 }
 
 pub fn is_package_json(path: &Path) -> bool {
@@ -85,11 +92,13 @@ where
 
 impl PackageJsonData {
     fn parse(path: &Path) -> Result<Self> {
-        let contents = file::read_config_to_string(path)?;
+        Self::parse_text(&file::read_config_to_string(path)?)
+    }
+
+    fn parse_text(contents: &str) -> Result<Self> {
         // serde_json rejects a leading byte-order mark outright, which would fail the whole file
         // rather than just the version it declares.
-        let pkg: PackageJsonData = serde_json::from_str(file::strip_utf8_bom(&contents))?;
-        Ok(pkg)
+        Ok(serde_json::from_str(file::strip_utf8_bom(contents))?)
     }
 
     /// Extract a runtime version for the given tool name.
@@ -150,6 +159,24 @@ impl PackageJsonData {
         .find_map(|(candidate, checksum)| (candidate == version).then_some(checksum).flatten())
     }
 
+    /// The version declared for a tool and the checksum that goes with it.
+    fn request(&self, tool_name: &str) -> Option<(String, Option<String>)> {
+        match tool_name {
+            "node" | "deno" => self
+                .runtime_version(tool_name)
+                .map(|version| (version, None)),
+            "bun" => self
+                .runtime_version(tool_name)
+                .map(|version| {
+                    let checksum = self.package_manager_checksum_for_version(tool_name, &version);
+                    (version, checksum)
+                })
+                .or_else(|| self.package_manager_spec(tool_name)),
+            "npm" | "yarn" | "pnpm" => self.package_manager_spec(tool_name),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     fn package_manager_version(&self, tool_name: &str) -> Option<String> {
         self.package_manager_spec(tool_name)
@@ -205,21 +232,7 @@ pub(crate) fn parse_with_options(
     tool_name: &str,
 ) -> Result<Vec<(String, Option<ToolVersionOptions>)>> {
     let pkg = PackageJsonData::parse(path)?;
-    let (version, checksum) = match tool_name {
-        "node" | "deno" => pkg
-            .runtime_version(tool_name)
-            .map(|version| (version, None)),
-        "bun" => pkg
-            .runtime_version(tool_name)
-            .map(|version| {
-                let checksum = pkg.package_manager_checksum_for_version(tool_name, &version);
-                (version, checksum)
-            })
-            .or_else(|| pkg.package_manager_spec(tool_name)),
-        "npm" | "yarn" | "pnpm" => pkg.package_manager_spec(tool_name),
-        _ => None,
-    }
-    .unwrap_or_default();
+    let (version, checksum) = pkg.request(tool_name).unwrap_or_default();
     if version.is_empty() {
         return Ok(vec![]);
     }

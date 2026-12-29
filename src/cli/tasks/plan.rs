@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 
 use crate::cli::unescape_task_args;
 use crate::config::{Config, Settings};

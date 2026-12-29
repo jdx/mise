@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail, err};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
@@ -236,6 +236,11 @@ fn inspect_requests_with(systemctl: &Path, requests: &mut [ServiceRequest]) {
 }
 
 impl ServiceRequest {
+    /// Whether it names a unit of the systemd user manager.
+    pub fn is_user_unit(&self) -> bool {
+        self.user
+    }
+
     #[cfg(test)]
     fn from_toml(name: String, config: ServiceTomlConfig) -> Result<Self> {
         Self::from_toml_with_origin(name, config, None, false)
@@ -824,7 +829,7 @@ fn apply_actions(actions: &[ServiceAction]) -> Result<()> {
         return Ok(());
     };
     let systemctl =
-        systemctl_path().ok_or_else(|| eyre!("required command 'systemctl' was not found"))?;
+        systemctl_path().ok_or_else(|| err!("required command 'systemctl' was not found"))?;
     apply_actions_with(&systemctl, actions, first.user)
 }
 

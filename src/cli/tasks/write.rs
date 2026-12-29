@@ -5,9 +5,9 @@
 use std::path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use serde::Serialize;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, TableLike, Value};
 use toml_writer::{ToTomlKey, ToTomlValue, TomlKeyBuilder, TomlString, TomlStringBuilder};

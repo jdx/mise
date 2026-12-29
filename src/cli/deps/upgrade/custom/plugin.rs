@@ -3,7 +3,7 @@
 //! must never inherit the publisher's environment or process directory.
 use std::path::Path;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 use super::DepsCommand;
 use crate::config::SettingsExt;
@@ -28,7 +28,7 @@ pub(super) fn command(name: &str, phase: &str, root: &Path) -> Result<DepsComman
         program: std::env::current_exe()?
             .into_os_string()
             .into_string()
-            .map_err(|_| eyre::eyre!("mise executable path is not UTF-8"))?,
+            .map_err(|_| jdx_err::err!("mise executable path is not UTF-8"))?,
         args: vec![ARG.into(), name.into(), phase.into()],
         env: Default::default(),
         cwd: Some(root.to_owned()),
@@ -65,7 +65,7 @@ async fn run(name: &str, phase: &str) -> Result<()> {
         .get_sdk(
             dir.file_name()
                 .and_then(|s| s.to_str())
-                .ok_or_else(|| eyre::eyre!("invalid plugin directory for {name}"))?,
+                .ok_or_else(|| jdx_err::err!("invalid plugin directory for {name}"))?,
         )
         .wrap_err_with(|| format!("loading dependency upgrade plugin {name}"))?;
     // Resolve credentials by API host, as for normal vfox plugins. In PR
@@ -83,7 +83,7 @@ async fn run(name: &str, phase: &str) -> Result<()> {
         "plan" => {
             let changes = plugin.deps_upgrade_plan(input).await?;
             let path = std::env::var_os("MISE_DEPS_PLAN_OUTPUT")
-                .ok_or_else(|| eyre::eyre!("missing upgrade result path"))?;
+                .ok_or_else(|| jdx_err::err!("missing upgrade result path"))?;
             serde_json::to_writer(std::fs::File::create_new(path)?, &changes)?;
         }
         "apply" => plugin.deps_upgrade_apply(input).await?,

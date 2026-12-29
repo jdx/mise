@@ -1,6 +1,6 @@
 use super::*;
 
-fn unavailable(status: Option<u16>) -> eyre::Report {
+fn unavailable(status: Option<u16>) -> jdx_err::Report {
     crate::versions_host::VersionsHostUnavailable {
         status,
         message: format!("mise-versions failed with {status:?}"),
@@ -12,9 +12,9 @@ fn unavailable(status: Option<u16>) -> eyre::Report {
 /// Runs [`mirror_or_github`] over `mirrored`, recording whether GitHub was
 /// asked; GitHub answers `github`.
 async fn fallback(
-    mirrored: eyre::Result<Option<&'static str>>,
-    github: eyre::Result<Option<&'static str>>,
-) -> (eyre::Result<Option<&'static str>>, bool) {
+    mirrored: jdx_err::Result<Option<&'static str>>,
+    github: jdx_err::Result<Option<&'static str>>,
+) -> (jdx_err::Result<Option<&'static str>>, bool) {
     let asked = std::cell::Cell::new(false);
     let got = mirror_or_github("GitHub release o/r@v1", mirrored, async || {
         asked.set(true);
@@ -51,7 +51,7 @@ async fn test_mirror_failures_github_cant_fix_are_not_retried() {
     for err in [
         unavailable(Some(403)),
         unavailable(Some(400)),
-        eyre::eyre!("mise-versions answered for o/r@v1 with release v2"),
+        jdx_err::err!("mise-versions answered for o/r@v1 with release v2"),
     ] {
         let (got, asked) = fallback(Err(err), Ok(Some("github"))).await;
         assert!(!asked);
@@ -64,7 +64,7 @@ async fn test_mirror_failures_github_cant_fix_are_not_retried() {
 async fn test_a_failed_retry_names_both_failures() {
     let (got, asked) = fallback(
         Err(unavailable(Some(503))),
-        Err(eyre::eyre!(
+        Err(jdx_err::err!(
             "HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/o/r/releases/tags/v1)"
         )),
     )
@@ -92,21 +92,21 @@ async fn test_a_failed_retry_names_both_failures() {
 #[test]
 fn a_file_is_told_apart_after_the_mirror_failed_too() {
     let file = || {
-        eyre::Report::from(NotADirectory {
+        jdx_err::Report::from(NotADirectory {
             path: "a".into(),
             repo: "o/r".into(),
         })
     };
-    let mirror = eyre::eyre!("timed out");
+    let mirror = jdx_err::err!("timed out");
     let retried = |github| {
-        eyre::Report::from(crate::versions_host::GithubRetryFailed::new(
+        jdx_err::Report::from(crate::versions_host::GithubRetryFailed::new(
             "a", &mirror, github,
         ))
         .wrap_err("could not list a")
     };
     assert!(is_not_a_directory(&file().wrap_err("could not list a")));
     assert!(is_not_a_directory(&retried(file())));
-    assert!(!is_not_a_directory(&retried(eyre::eyre!("401"))));
+    assert!(!is_not_a_directory(&retried(jdx_err::err!("401"))));
 }
 
 #[test]
@@ -130,6 +130,66 @@ fn github_listing_symlinks_and_submodules_are_retyped_by_mode() {
         .into_iter(),
         &mut dir,
     );
+    let kinds: Vec<_> = dir.entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, ["file", "symlink", "submodule"]);
+}
+
+/// The mirror's 400 for a SHA-256 commit would be final, so it is not asked.
+#[test]
+fn test_mirror_is_asked_for_sha1_commits_only() {
+    let (sha1, sha256) = ("a".repeat(40), "a".repeat(64));
+    assert_eq!(ListingSource::of(&sha1, true), ListingSource::Mirror);
+    assert_eq!(ListingSource::of(&sha256, true), ListingSource::TypedApi);
+    for commit in [&sha1, &sha256] {
+        assert_eq!(ListingSource::of(commit, false), ListingSource::Api);
+    }
+}
+
+/// GitHub's listing calls a symlink and a submodule files, which a skill must
+/// not hold.
+#[tokio::test]
+async fn test_sha256_listing_tells_symlinks_and_submodules_from_files() {
+    let commit = "a".repeat(64);
+    let subtree = "b".repeat(64);
+    let mut server = mockito::Server::new_async().await;
+    let url = format!(
+        "{}/repos/o/sha256/contents/skill?ref={commit}",
+        server.url()
+    );
+    let mut mocks = Vec::new();
+    for (path, body) in [
+        (
+            format!("/repos/o/sha256/contents/skill?ref={commit}"),
+            serde_json::json!([
+                {"name": "SKILL.md", "type": "file"},
+                {"name": "link", "type": "file"},
+                {"name": "sub", "type": "file"},
+            ]),
+        ),
+        (
+            format!("/repos/o/sha256/git/trees/{commit}"),
+            serde_json::json!({"tree": [{"path": "skill", "mode": "040000", "sha": subtree}]}),
+        ),
+        (
+            format!("/repos/o/sha256/git/trees/{subtree}"),
+            serde_json::json!({"tree": [
+                {"path": "SKILL.md", "mode": "100644", "sha": "1"},
+                {"path": "link", "mode": "120000", "sha": "2"},
+                {"path": "sub", "mode": "160000", "sha": "3"},
+            ]}),
+        ),
+    ] {
+        mocks.push(
+            server
+                .mock("GET", path.as_str())
+                .with_body(body.to_string())
+                .create_async()
+                .await,
+        );
+    }
+    let dir = typed_repo_dir_from_api(&url, &server.url(), "o/sha256", &commit, "skill")
+        .await
+        .unwrap();
     let kinds: Vec<_> = dir.entries.iter().map(|e| e.kind.as_str()).collect();
     assert_eq!(kinds, ["file", "symlink", "submodule"]);
 }

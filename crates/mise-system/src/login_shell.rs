@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 
 /// The shell as written in config: an absolute path, or a bare name such as
 /// `fish` that is resolved to an executable when the shell is checked or applied.
@@ -192,7 +192,7 @@ pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
             );
             return Ok(());
         }
-        eyre::bail!(
+        jdx_err::bail!(
             "login_shell: could not find an executable named `{}`, leaving the login shell unchanged",
             request.shell
         );
@@ -234,7 +234,7 @@ pub fn apply(request: &LoginShellRequest, dry_run: bool) -> Result<()> {
             // root's sets it with a warning, and the account can then no
             // longer log in
             if !account_can_run_shell {
-                eyre::bail!(
+                jdx_err::bail!(
                     "login_shell: {shell} is not a file that {} can execute, leaving the login shell unchanged",
                     user.name
                 );
@@ -312,7 +312,7 @@ fn chsh_through_sudo(
             if attempt.success {
                 return Ok(());
             }
-            eyre::bail!("`{command}` failed");
+            jdx_err::bail!("`{command}` failed");
         }
         Ok(attempt) if attempt.stderr.trim().is_empty() => "no message".to_string(),
         Ok(attempt) => attempt.stderr.trim().replace('\n', "; "),
@@ -353,7 +353,7 @@ fn chsh_reported_failure(stderr: &str) -> bool {
 
 #[cfg(unix)]
 fn target_user() -> Result<nix::unistd::User> {
-    use eyre::eyre;
+    use jdx_err::err;
     use nix::unistd::geteuid;
 
     if geteuid().is_root()
@@ -362,16 +362,16 @@ fn target_user() -> Result<nix::unistd::User> {
         && sudo_user != "root"
     {
         return mise_util::unix_accounts::user_by_name(&sudo_user)?
-            .ok_or_else(|| eyre!("failed to find user from SUDO_USER={sudo_user}"));
+            .ok_or_else(|| err!("failed to find user from SUDO_USER={sudo_user}"));
     }
     let uid = geteuid();
     mise_util::unix_accounts::user_by_uid(uid)?
-        .ok_or_else(|| eyre!("failed to find user for uid {uid}"))
+        .ok_or_else(|| err!("failed to find user for uid {uid}"))
 }
 
 #[cfg(not(unix))]
 fn target_user() -> Result<TargetUser> {
-    eyre::bail!("{}", unavailable_reason())
+    jdx_err::bail!("{}", unavailable_reason())
 }
 
 #[cfg(not(unix))]
@@ -756,7 +756,8 @@ mod tests {
             assert!(ran_own, "{refusal}");
         }
         // sudo could not be started at all
-        let (result, ran_own) = through_sudo(Err(eyre::eyre!("No such file or directory")), Ok(()));
+        let (result, ran_own) =
+            through_sudo(Err(jdx_err::err!("No such file or directory")), Ok(()));
         assert!(result.is_ok());
         assert!(ran_own);
     }
@@ -765,7 +766,9 @@ mod tests {
     fn test_chsh_through_sudo_reports_the_users_own_chsh_failing() {
         let (result, ran_own) = through_sudo(
             sudo_attempt(false, "sudo: a password is required\n"),
-            Err(eyre::eyre!("chsh exited with non-zero status: exit code 1")),
+            Err(jdx_err::err!(
+                "chsh exited with non-zero status: exit code 1"
+            )),
         );
         assert!(ran_own);
         // the error names both attempts, so the first is never lost
@@ -779,7 +782,7 @@ mod tests {
             ]
         );
         // sudo said nothing
-        let (result, _) = through_sudo(sudo_attempt(false, ""), Err(eyre::eyre!("no")));
+        let (result, _) = through_sudo(sudo_attempt(false, ""), Err(jdx_err::err!("no")));
         assert!(result.unwrap_err().to_string().contains("(no message)"));
     }
 

@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail};
 use futures_util::future::LocalBoxFuture;
+use jdx_err::{Result, WrapErr, bail};
 
 use super::dotfiles::{
     ConfigPass, Dotfiles, apply_config_entries, prune_orphans, write_and_reload_with,
@@ -48,7 +48,7 @@ use internal::{
     BootstrapAccountToolsPlan, BootstrapApplyAccountPlan, BootstrapApplyFirewallPlan,
     BootstrapApplyServicePlan, BootstrapApplySystemPlan, BootstrapInspectFirewallPlan,
     BootstrapInspectSystemFiles, BootstrapInstallCommandLineTools, BootstrapReadAuthorizedKeys,
-    BootstrapServiceExec,
+    BootstrapServiceExec, BootstrapSshHardwareKey,
 };
 use linux::{BootstrapLinux, BootstrapSystemdCompat};
 use macos::{
@@ -575,12 +575,16 @@ enum Commands {
     InspectFirewallPlan(BootstrapInspectFirewallPlan),
     #[usage(name = "__read-authorized-keys", hide = true)]
     ReadAuthorizedKeys(BootstrapReadAuthorizedKeys),
+    #[usage(name = "__ssh-hardware-key", hide = true)]
+    SshHardwareKey(BootstrapSshHardwareKey),
     #[usage(name = "__install-command-line-tools", hide = true)]
     InstallCommandLineTools(BootstrapInstallCommandLineTools),
     #[usage(name = "__service-exec", hide = true)]
     ServiceExec(BootstrapServiceExec),
     #[usage(name = "__as-user", hide = true)]
     AsUser(as_user::BootstrapAsUser),
+    #[usage(name = "__run-hook", hide = true)]
+    RunHook(as_user::BootstrapRunHook),
     Accounts(BootstrapAccounts),
     #[usage(hide = true)]
     ConfigRoots(BootstrapConfigRoots),
@@ -716,7 +720,8 @@ impl Bootstrap {
             // files, nor `mise bootstrap --dry-run macos defaults apply`
             // preferences or Spotlight indexing, nor
             // `mise bootstrap --dry-run accounts apply` users and groups, nor
-            // `--dry-run ssh apply` authorized keys.
+            // `--dry-run ssh apply` authorized keys, and `--dry-run ssh agent`
+            // must not listen.
             if self.dry_run {
                 match &mut command {
                     Commands::Accounts(BootstrapAccounts {
@@ -749,6 +754,9 @@ impl Bootstrap {
                     Commands::Ssh(BootstrapSsh {
                         command: BootstrapSshCommands::Apply(apply),
                     }) => apply.dry_run = true,
+                    Commands::Ssh(BootstrapSsh {
+                        command: BootstrapSshCommands::Agent(agent),
+                    }) => agent.dry_run = true,
                     Commands::Files(files) => files.set_dry_run(),
                     _ => {}
                 }
@@ -839,6 +847,10 @@ impl Bootstrap {
         // account's share of a part applies
         let as_user = system::bootstrap_user::BootstrapUser::from_env()?;
         let in_user_part = system::bootstrap_user::running_as_user();
+        if bootstrap_hooks_enabled() {
+            let run = |hook: &&hooks::BootstrapHook| !skip.contains(&hook_part(hook.phase));
+            hooks::check_accounts(hooks.iter().filter(run))?;
+        }
         let part_flags = as_user::PartFlags {
             dry_run: self.dry_run,
             update: self.update,
@@ -1039,13 +1051,19 @@ impl Bootstrap {
             system::host_settings::apply(host, self.dry_run)?;
         }
 
+        // turned off at the end of the run, which may still need the user managers
+        let mut linger_off = system::accounts::HeldLinger::default();
         let allow_pending_accounts = if let Some(accounts) = managed_accounts {
             if accounts.groups.is_empty() && accounts.users.is_empty() {
                 debug!("bootstrap: no [bootstrap.groups] or [bootstrap.users] configured");
                 true
             } else {
                 info!("bootstrap: accounts");
-                system::accounts::apply(accounts, self.dry_run, self.yes)?
+                let mut accounts = accounts.clone();
+                if !self.dry_run {
+                    linger_off = accounts.hold_linger_off();
+                }
+                system::accounts::apply(&accounts, self.dry_run, self.yes)?
             }
         } else {
             debug!("bootstrap: accounts skipped");
@@ -1230,11 +1248,25 @@ impl Bootstrap {
 
         if let Some(services) = &mut managed_services {
             let mut gated_services = system::services::GatedServices::default();
+            // what the account's own service manager runs is the account's
+            let mut account_units = 0;
+            if as_user.is_some() || in_user_part {
+                let all = services.len();
+                services.retain(|service| service.is_user_unit() == in_user_part);
+                account_units = all - services.len();
+            }
+            if in_user_part && as_user::after_tools() {
+                services.clear();
+            }
             system::services::inspect_requests(services);
             if services.is_empty() {
                 debug!("bootstrap: no [bootstrap.services] configured");
             } else {
-                info!("bootstrap: system services");
+                if in_user_part {
+                    info!("bootstrap: existing user units");
+                } else {
+                    info!("bootstrap: system services");
+                }
                 gated_services = system::services::apply_with_notifications(
                     services,
                     &notified_services,
@@ -1249,8 +1281,21 @@ impl Bootstrap {
                 .collect::<Vec<_>>();
             // System services that wait for `restart_when` are applied after
             // the user services, so that a busy one holds none of them up.
-            let user =
-                apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await;
+            let user = if let Some(user) = &as_user {
+                let count = account_units + early.len();
+                as_user::run_service_part(
+                    user,
+                    BootstrapPart::Services,
+                    part_flags,
+                    count,
+                    &mut follow_up,
+                )
+            } else if in_user_part && as_user::after_tools() {
+                debug!("bootstrap: only the user services that wait for tools");
+                Ok(())
+            } else {
+                apply_user_services(&early, self.dry_run, self.yes, Some(&mut follow_up)).await
+            };
             gated_services.wait_after(user)?;
         } else {
             debug!("bootstrap: services skipped");
@@ -1519,6 +1564,14 @@ impl Bootstrap {
                 debug!("bootstrap: no [bootstrap.linux.systemd.units] configured, skipping");
             } else if !cfg!(target_os = "linux") {
                 debug!("bootstrap: systemd user services skipped (only available on linux)");
+            } else if let Some(user) = &as_user {
+                as_user::run_service_part(
+                    user,
+                    BootstrapPart::Systemd,
+                    part_flags,
+                    units.len(),
+                    &mut follow_up,
+                )?;
             } else {
                 info!("bootstrap: systemd user services");
                 let requested = units.len();
@@ -1704,7 +1757,7 @@ impl Bootstrap {
 
         // resolved again: the run may have installed a durable mise since
         // the requests were first built (a remote-staged bootstrap)
-        let late = if services_enabled {
+        let late = if services_enabled && (!in_user_part || as_user::after_tools()) {
             system::user_services::requests_from_config(&config)?
                 .into_iter()
                 .filter(|request| request.requires_tools)
@@ -1713,10 +1766,24 @@ impl Bootstrap {
             vec![]
         };
         if !late.is_empty() {
-            if skip.contains(&BootstrapPart::Tools) {
+            if skip.contains(&BootstrapPart::Tools) && !in_user_part {
                 info!("bootstrap: tools skipped; user services with requires_tools still converge");
             }
-            apply_user_services(&late, self.dry_run, self.yes, Some(&mut follow_up)).await?;
+            if let Some(user) = &as_user {
+                let flags = as_user::PartFlags {
+                    after_tools: true,
+                    ..part_flags
+                };
+                as_user::run_service_part(
+                    user,
+                    BootstrapPart::Services,
+                    flags,
+                    late.len(),
+                    &mut follow_up,
+                )?;
+            } else {
+                apply_user_services(&late, self.dry_run, self.yes, Some(&mut follow_up)).await?;
+            }
         }
 
         if skip.contains(&BootstrapPart::Task) {
@@ -1792,6 +1859,12 @@ impl Bootstrap {
                 return Err(crate::request_exit(as_user::DEFERRED_EXIT_CODE));
             }
             return Err(err);
+        }
+        // last, because the task and the hooks may use the user managers too, and
+        // a run that fails must not stop them
+        if allow_pending_accounts && !linger_off.is_empty() {
+            info!("bootstrap: turning lingering off");
+            linger_off.turn_off(self.yes)?;
         }
         Ok(summary)
     }
@@ -2317,10 +2390,12 @@ impl Commands {
             Self::InspectSystemFiles(cmd) => Box::pin(async move { cmd.run() }),
             Self::InspectFirewallPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::ReadAuthorizedKeys(cmd) => Box::pin(async move { cmd.run() }),
+            Self::SshHardwareKey(cmd) => Box::pin(async move { cmd.run() }),
             Self::AccountToolsPlan(cmd) => Box::pin(async move { cmd.run() }),
             Self::InstallCommandLineTools(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),
             Self::AsUser(cmd) => Box::pin(async move { cmd.run() }),
+            Self::RunHook(cmd) => Box::pin(cmd.run()),
             Self::Accounts(cmd) => Box::pin(cmd.run()),
             Self::ConfigRoots(cmd) => Box::pin(cmd.run()),
             Self::Compose(cmd) => Box::pin(cmd.run()),
@@ -2379,6 +2454,20 @@ fn bootstrap_hooks_enabled() -> bool {
         || config::Settings::get().safe)
 }
 
+/// The part a hook runs with: it is skipped when that is.
+fn hook_part(phase: BootstrapHookPhase) -> BootstrapPart {
+    use BootstrapHookPhase as Phase;
+    match phase {
+        Phase::PrePackages | Phase::PostPackages => BootstrapPart::Packages,
+        Phase::PreRepos | Phase::PostRepos => BootstrapPart::Repos,
+        Phase::PreDotfiles | Phase::PostDotfiles => BootstrapPart::Dotfiles,
+        Phase::PreDefaults | Phase::PostDefaults => BootstrapPart::Defaults,
+        Phase::PreUser | Phase::PostUser => BootstrapPart::User,
+        Phase::PreTools | Phase::PostTools => BootstrapPart::Tools,
+        Phase::Final => BootstrapPart::FinalHook,
+    }
+}
+
 async fn run_bootstrap_hooks(
     config: &Config,
     hooks: &[hooks::BootstrapHook],
@@ -2389,7 +2478,7 @@ async fn run_bootstrap_hooks(
         debug!("bootstrap: {phase} hooks disabled");
         return Ok(());
     }
-    let result = hooks::run_phase(config, hooks, phase, dry_run).await;
+    let result = hooks::run_phase(config, hooks, phase, dry_run, as_user::run_hook).await;
     if !dry_run && hooks.iter().any(|hook| hook.phase == phase) {
         // a hook may have installed a tool, which this mise did not see
         crate::toolset::install_state::reset_tools();

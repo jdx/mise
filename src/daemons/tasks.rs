@@ -10,8 +10,8 @@ use super::{DaemonSet, runtime};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::task::Task;
 use crate::ui::ctrlc;
-use eyre::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, bail};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -57,7 +57,7 @@ fn project_for_task(project_root: Option<&Path>, task: &Task) -> Result<Option<P
         .or_else(|| project_root.map(Path::to_path_buf))
         .map(Some)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "task {} requires daemons but has no project root",
                 task.display_name
             )
@@ -349,6 +349,8 @@ pub(crate) fn gate(experimental: bool, tasks: &[Task]) -> Result<bool> {
 /// validates task-backed daemons, so configuration errors fail there as they
 /// would on a real run; it just stops before pitchfork.
 ///
+/// Returns whether the tasks have daemons that it started or found running.
+///
 /// Names are resolved per project, not against one merged set. In a monorepo a
 /// dependency task can live in a different subproject, and two subprojects may
 /// each declare a daemon of the same name; each task's names are therefore
@@ -360,16 +362,16 @@ pub async fn start(
     install_tools: bool,
     quiet: bool,
     stop_after: &StopAfter,
-) -> Result<()> {
+) -> Result<bool> {
     // This run is the body of a task-backed daemon. Starting daemons again from
     // here is what would recurse, so stop at this one point and leave the rest
     // of the run, including the task's own `depends`, untouched.
     if crate::env::var_is_true(super::DAEMON_TASK_MARKER) {
-        return Ok(());
+        return Ok(false);
     }
     let experimental = Settings::get().experimental_enabled(&mise_config::experimental::DAEMONS);
     if !gate(experimental, tasks)? {
-        return Ok(());
+        return Ok(false);
     }
     Settings::ensure_not_safe("starting task daemons")?;
     let mut by_project: IndexMap<PathBuf, Vec<Task>> = IndexMap::new();
@@ -464,7 +466,7 @@ pub async fn start(
                 );
             }
         }
-        return Ok(());
+        return Ok(false);
     }
     // Pitchfork starts a daemon's dependencies with it, and a dependency can
     // live in another project's root. Register every root first and start only
@@ -684,7 +686,7 @@ pub async fn start(
     if !stop_after.is_empty() && ctrlc::is_cancelled() {
         return Err(crate::request_exit(130));
     }
-    Ok(())
+    Ok(!wanted.is_empty())
 }
 
 #[cfg(test)]

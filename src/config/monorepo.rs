@@ -9,9 +9,9 @@ use crate::toolset::{
     reset_install_path_cache,
 };
 use crate::{backend, dirs, file, lockfile, version};
-use eyre::{Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock as Lazy;
@@ -97,7 +97,7 @@ impl Config {
         }
 
         let roots = config.monorepo.config_roots.as_deref().ok_or_else(|| {
-            eyre!("[monorepo].config_roots is required for [monorepo.path_aliases]")
+            err!("[monorepo].config_roots is required for [monorepo.path_aliases]")
         })?;
         let root_dirs = expand_config_root_dirs(&config.root, roots, None)?;
         let canonical_root = config.root.canonicalize()?;
@@ -128,7 +128,7 @@ impl Config {
                 continue;
             }
             let target_dir = target_dir.canonicalize().map_err(|_| {
-                eyre!("[monorepo.path_aliases]: {alias:?} points to missing config root {target:?}")
+                err!("[monorepo.path_aliases]: {alias:?} points to missing config root {target:?}")
             })?;
             if !target_dir.starts_with(&canonical_root) {
                 bail!("[monorepo.path_aliases]: {alias:?} points outside the monorepo root");
@@ -198,7 +198,7 @@ impl Config {
     /// Resolves workspace-global task inputs using the active monorepo root context.
     pub async fn monorepo_global_task_inputs(self: &Arc<Self>) -> Result<Vec<String>> {
         let monorepo_config = find_monorepo_config(&self.config_files)
-            .ok_or_else(|| eyre!("no config file in scope sets monorepo_root = true"))?;
+            .ok_or_else(|| err!("no config file in scope sets monorepo_root = true"))?;
         let monorepo_root = monorepo_config.root;
         let configs = self
             .config_files
@@ -1018,7 +1018,7 @@ pub(super) fn discover_workspace_project_graph(
     config_files: &ConfigMap,
 ) -> Result<crate::task::workspace::WorkspaceProjectGraph> {
     let monorepo_config = find_monorepo_config(config_files)
-        .ok_or_else(|| eyre!("no config file in scope sets monorepo_root = true"))?;
+        .ok_or_else(|| err!("no config file in scope sets monorepo_root = true"))?;
     let monorepo_root = monorepo_config.root;
     let overrides = monorepo_config.monorepo.projects;
     let cargo = crate::task::workspace::cargo::CargoWorkspaceProvider;

@@ -1083,13 +1083,35 @@ pub const NIX_SSL_CERT_FILE: &str = "NIX_SSL_CERT_FILE";
 /// `/etc/ssl/cert.pem`. People write it that way. jdix uses this spelling too, so each knows
 /// the other's value when nested.
 pub const MACOS_CERTIFICATES: &str = "/private/etc/ssl/cert.pem";
+/// Its value once a `nix:` tool is installed there: the certificates of nixpkgs, which are
+/// newer. Always this path, so that a running shell finds the list that replaces it.
+pub static NIX_CERTIFICATES: Lazy<PathBuf> =
+    Lazy::new(|| MISE_DATA_DIR.join(NIX_CERTIFICATES_NAME));
+const NIX_CERTIFICATES_NAME: &str = "nix-certificates.pem";
 /// With one of these, the user or the project chose certificates. OpenSSL uses
 /// [NIX_SSL_CERT_FILE] before the first and in addition to the second.
 pub const CERTIFICATES_CHOSEN_BY: [&str; 2] = ["SSL_CERT_FILE", "SSL_CERT_DIR"];
 
+/// Whether [NIX_SSL_CERT_FILE] with this value comes from mise or jdix.
+pub fn is_own_certificates(value: &OsStr) -> bool {
+    let caller = PRISTINE_ENV.get(NIX_SSL_CERT_FILE);
+    is_own_certificates_with(value, caller.map(OsStr::new))
+}
+
+/// A mise around this one can have its list in another data directory. A file of that name is
+/// its list, unless `caller`, the environment without what mise set, has it.
+fn is_own_certificates_with(value: &OsStr, caller: Option<&OsStr>) -> bool {
+    value == MACOS_CERTIFICATES
+        || value == NIX_CERTIFICATES.as_os_str()
+        || (caller != Some(value)
+            && Path::new(value)
+                .file_name()
+                .is_some_and(|name| name == NIX_CERTIFICATES_NAME))
+}
+
 /// Whether mise's own certificates would win over chosen ones in the environment `get`.
 pub fn overrules_certificates(get: impl Fn(&str) -> Option<OsString>) -> bool {
-    get(NIX_SSL_CERT_FILE).is_some_and(|value| value == MACOS_CERTIFICATES)
+    get(NIX_SSL_CERT_FILE).is_some_and(|value| is_own_certificates(&value))
         && CERTIFICATES_CHOSEN_BY
             .iter()
             .any(|name| get(name).is_some())
@@ -1441,6 +1463,27 @@ pub const PROJECT_TOOLS_ONLY_ENV: &str = "__MISE_PROJECT_TOOLS_ONLY";
 /// Names-only marker a parent mise sets in the environment of a child that was
 /// granted secrets: a comma-separated list of variable names, never values.
 pub const SECRET_KEYS_MARKER: &str = "__MISE_SECRET_KEYS";
+
+/// Changes `env` as a config does: without the variables `removed` names, and with those of `set`.
+/// Names match as in [`env_key_eq`]. An inherited variable that `set` spells differently gets the
+/// new value under both spellings, as a template looks a name up exactly. A spelling that `set` has
+/// itself keeps the value it has there.
+pub fn overlay<'a>(
+    env: &mut EnvMap,
+    removed: &BTreeSet<String>,
+    set: impl IntoIterator<Item = (&'a String, &'a String), IntoIter: Clone>,
+) {
+    let set = set.into_iter();
+    env.retain(|key, _| !removed.iter().any(|name| env_key_eq(name, key)));
+    for (name, value) in set.clone() {
+        for (key, inherited) in env.iter_mut() {
+            if env_key_eq(name, key) {
+                inherited.clone_from(value);
+            }
+        }
+    }
+    env.extend(set.map(|(name, value)| (name.clone(), value.clone())));
+}
 
 /// Whether two environment variable names are the same variable: exact on
 /// Unix, case-insensitive on Windows.
@@ -2906,12 +2949,76 @@ mod tests {
                     .map(|(_, value)| OsString::from(value))
             })
         };
-        let ours = (NIX_SSL_CERT_FILE, MACOS_CERTIFICATES);
-        assert!(!overrules(&[ours]));
-        assert!(overrules(&[ours, ("SSL_CERT_FILE", "/own.pem")]));
-        assert!(overrules(&[ours, ("SSL_CERT_DIR", "/own")]));
+        for file in [
+            MACOS_CERTIFICATES,
+            NIX_CERTIFICATES.to_str().unwrap(),
+            // Of a mise with another data directory.
+            "/other/nix-certificates.pem",
+        ] {
+            let ours = (NIX_SSL_CERT_FILE, file);
+            assert!(!overrules(&[ours]));
+            assert!(overrules(&[ours, ("SSL_CERT_FILE", "/own.pem")]));
+            assert!(overrules(&[ours, ("SSL_CERT_DIR", "/own")]));
+        }
         // The user's own value stays.
         let own = (NIX_SSL_CERT_FILE, "/own.pem");
         assert!(!overrules(&[own, ("SSL_CERT_FILE", "/other.pem")]));
+        // Also if it has the name of mise's list.
+        let is_own = |value: &str, caller: Option<&str>| {
+            is_own_certificates_with(OsStr::new(value), caller.map(OsStr::new))
+        };
+        let named = "/company/nix-certificates.pem";
+        assert!(!is_own(named, Some(named)));
+        assert!(is_own(named, None) && is_own(named, Some("/own.pem")));
+        let list = NIX_CERTIFICATES.to_str().unwrap();
+        assert!(is_own(list, Some(list)));
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    fn map(vars: &[(&str, &str)]) -> EnvMap {
+        vars.iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn overlay_matches_names_by_the_platforms_rules() {
+        let mut env = map(&[("GONE", "shell"), ("KEPT", "shell"), ("SET", "shell")]);
+        let removed = ["Gone".to_string()].into();
+        overlay(&mut env, &removed, &map(&[("Set", "config")]));
+        let expected: &[_] = if cfg!(windows) {
+            &[("KEPT", "shell"), ("SET", "config"), ("Set", "config")]
+        } else {
+            &[
+                ("GONE", "shell"),
+                ("KEPT", "shell"),
+                ("SET", "shell"),
+                ("Set", "config"),
+            ]
+        };
+        assert_eq!(env, map(expected));
+
+        let removed = ["KEPT".to_string()].into();
+        overlay(&mut env, &removed, &map(&[("SET", "again")]));
+        assert!(!env.contains_key("KEPT"));
+        assert_eq!(env["SET"], "again");
+    }
+
+    #[test]
+    fn overlay_keeps_the_value_of_each_spelling_that_is_set() {
+        let (global, project) = (
+            ("FOO".to_string(), "global".to_string()),
+            ("Foo".to_string(), "project".to_string()),
+        );
+        for set in [[&project, &global], [&global, &project]] {
+            let mut env = map(&[("Foo", "shell")]);
+            let set = set.into_iter().map(|(name, value)| (name, value));
+            overlay(&mut env, &BTreeSet::new(), set);
+            assert_eq!(env, map(&[("FOO", "global"), ("Foo", "project")]));
+        }
     }
 }

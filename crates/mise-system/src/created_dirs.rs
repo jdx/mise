@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::WrapErr;
+use jdx_err::WrapErr;
 use serde::{Deserialize, Serialize};
 
 use mise_util::dirs;
@@ -114,9 +114,9 @@ impl CreatedDirs {
     }
 
     /// An error when the record cannot be read, so nothing can be added to it.
-    pub(crate) fn ensure_readable(&self) -> eyre::Result<()> {
+    pub(crate) fn ensure_readable(&self) -> jdx_err::Result<()> {
         if self.unreadable {
-            eyre::bail!(
+            jdx_err::bail!(
                 "files: {} cannot be read; fix or remove it",
                 record_path().display_user()
             );
@@ -135,7 +135,7 @@ impl CreatedDirs {
     /// cannot be read now may still be there, so it is kept. Targets are kept even when they are gone:
     /// one is tracked before the apply that creates it, and no removal can tell that apart from a
     /// target it took. A tracked target that is gone costs only its line here.
-    fn save(mut self) -> eyre::Result<()> {
+    fn save(mut self) -> jdx_err::Result<()> {
         self.version = VERSION;
         self.dirs
             .retain(|dir, id| match std::fs::symlink_metadata(dir) {
@@ -213,7 +213,7 @@ impl CreatedDirs {
 /// Load the record, let `change` modify it, and write it back when `change` says it changed it,
 /// holding a lock so that two mise processes do not each overwrite what the other recorded. A
 /// record that cannot be read is left as it is, and the update fails: what it would add is lost.
-fn update(change: impl FnOnce(&mut CreatedDirs) -> bool) -> eyre::Result<()> {
+fn update(change: impl FnOnce(&mut CreatedDirs) -> bool) -> jdx_err::Result<()> {
     let path = record_path();
     let _lock = mise_util::lock_file::LockFile::new(&path).lock()?;
     let mut record = CreatedDirs::load();
@@ -245,7 +245,7 @@ fn update_or_warn(change: impl FnOnce(&mut CreatedDirs) -> bool) {
 ///
 /// An error means the targets are not tracked, so a later removal would take any directory it
 /// empties there, including the user's: the apply must not write under them.
-pub(crate) fn track(targets: Vec<(PathBuf, Vec<PathBuf>)>) -> eyre::Result<()> {
+pub(crate) fn track(targets: Vec<(PathBuf, Vec<PathBuf>)>) -> jdx_err::Result<()> {
     let names = targets
         .iter()
         .map(|(target, _)| target.display_user().to_string())

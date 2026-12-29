@@ -9,7 +9,7 @@ use crate::shell::{
 };
 use crate::toolset::env_cache::CachedEnv;
 use crate::{dirs, env, hook_env};
-use eyre::Result;
+use jdx_err::Result;
 
 /// Print the script to activate mise in an interactive shell
 ///

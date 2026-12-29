@@ -118,3 +118,117 @@ tar -C "$config" -cf "$PWD/config.tar" .
 assert_succeed "__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles --run three --dry-run <'$PWD/config.tar'"
 assert "cat '$state/bootstrap-user/config/dotfile'" "again"
 assert "cat ~/.as-user-dotfile" "again"
+
+# and knows what a real run merged: a key that left the source shows as removed
+merged="$PWD/as-user-merged"
+mkdir -p "$merged"
+cat <<'EOF' >"$merged/mise.toml"
+[dotfiles]
+"~/.as-user-merged.toml/shared" = { source = "shared.toml", merge = true, prune = true }
+EOF
+printf 'kept = 1\nretired = 1\n' >"$merged/shared.toml"
+tar -C "$merged" -cf "$PWD/merged.tar" .
+as_user="__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --part dotfiles"
+assert_succeed "$as_user --run merged <'$PWD/merged.tar'"
+assert_contains "cat ~/.as-user-merged.toml" "retired = 1"
+echo 'kept = 1' >"$merged/shared.toml"
+tar -C "$merged" -cf "$PWD/merged.tar" .
+assert_contains "$as_user --run pruned --dry-run <'$PWD/merged.tar' 2>&1" "remove retired"
+assert_contains "cat ~/.as-user-merged.toml" "retired = 1"
+assert_succeed "$as_user --run pruned <'$PWD/merged.tar'"
+assert_not_contains "cat ~/.as-user-merged.toml" "retired"
+
+# a hook with `run_as` runs in the account's copy, with its templates and files,
+# and a mise it starts is the account's own rather than a part
+mkdir -p "$config/scripts"
+cat <<'EOF3' >"$config/scripts/setup.sh"
+. ./scripts/helper.sh
+echo "$helped in $PWD for $1, ${__MISE_BOOTSTRAP_AS_USER:-no part}" >~/account-hook
+mise run account-task
+EOF3
+echo 'helped=helped' >"$config/scripts/helper.sh"
+cat <<'EOF3' >>"$config/mise.toml"
+
+[tasks.account-task]
+run = "echo from the task >>~/account-hook"
+EOF3
+tar -C "$config" -cf "$PWD/config.tar" .
+hook='{"phase":"post-tools","run":"sh scripts/setup.sh {{ config_root }}","description":null,"silent":false,"as_bootstrap_user":true,"config_path":"mise.toml"}'
+as_user="__MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --run hooks"
+copy=$(cd "$state/bootstrap-user/config" && pwd -P)
+assert_succeed "$as_user --hook '$hook' <'$PWD/config.tar'"
+assert "cat ~/account-hook" "helped in $copy for $copy, no part
+from the task"
+assert_fail "$as_user --hook '${hook/sh scripts*root \}\}/exit 3}' <'$PWD/config.tar'" "exit code 3"
+assert_fail "$as_user <'$PWD/config.tar'"
+# a dry run shows what the account would run, with the paths of the real run
+rm ~/account-hook
+assert_contains "USER=me $as_user --dry-run --hook '$hook' <'$PWD/config.tar'" "'sh scripts/setup.sh $copy' # as me"
+assert_contains "$as_user --dry-run --hook '${hook/sh scripts*root \}\}/echo {{ env.HOME \}\}}' <'$PWD/config.tar'" "'echo $HOME' # as"
+assert_contains "$as_user --dry-run --hook '${hook/config_root/config_root | basename}' <'$PWD/config.tar'" "'sh scripts/setup.sh config' # as"
+assert_fail "test -e ~/account-hook"
+
+# the account that runs bootstrap itself is already the one the hook names
+mkdir -p own && cat <<'EOF3' >own/mise.toml
+[bootstrap.hooks.final]
+run = "echo own >~/own-hook"
+run_as = "bootstrap-user"
+EOF3
+assert_not_contains "mise -C own bootstrap --dry-run 2>&1" "# as"
+assert_succeed "mise -C own bootstrap --yes --only final-hook"
+assert "cat ~/own-hook" "own"
+# a value that mise does not know never runs the hook
+sed 's/bootstrap-user/root/' own/mise.toml >own/other.toml
+mv own/other.toml own/mise.toml
+rm ~/own-hook
+assert_contains "mise -C own bootstrap --yes --only final-hook 2>&1" 'expected `run_as` to be "bootstrap-user"'
+assert_fail "test -e ~/own-hook"
+
+# the services parts: a unit or service of the account's own systemd user
+# manager is the account's, and one that waits for the tools is applied by a
+# second part. A fake systemctl stands in for the manager.
+[[ "$(uname)" == Linux ]] || exit 0
+mkdir -p fakebin runtime/systemd/private
+cat <<SH >fakebin/systemctl
+#!/usr/bin/env bash
+echo "\$*" >>"$PWD/systemctl.log"
+[[ \$2 != is-active && \$2 != is-enabled ]]
+SH
+chmod +x fakebin/systemctl
+config="$PWD/units-config"
+mkdir -p "$config"
+cat <<'EOF2' >"$config/mise.toml"
+[bootstrap.linux.systemd.units.sync]
+exec_start = "/bin/true"
+
+[bootstrap.services.agent]
+scope = "user"
+command = "/bin/agent"
+
+[bootstrap.services.late]
+scope = "user"
+command = "/bin/late"
+requires_tools = true
+
+[bootstrap.services.docker]
+state = "running"
+EOF2
+tar -C "$config" -cf "$PWD/units.tar" .
+part="XDG_RUNTIME_DIR='$PWD/runtime' PATH='$PWD/fakebin':\"\$PATH\" __MISE_BOOTSTRAP_AS_USER='$me' mise bootstrap __as-user --run units <'$PWD/units.tar' --part"
+units="$HOME/.config/systemd/user"
+assert_succeed "$part linux-systemd-units --dry-run"
+assert_fail "test -e '$units/dev.mise.sync.service'"
+assert_succeed "$part linux-systemd-units"
+assert_contains "cat '$units/dev.mise.sync.service'" "ExecStart=/bin/true"
+assert_contains "cat systemctl.log" "--user restart dev.mise.sync.service"
+assert_fail "test -e '$units/dev.mise.agent.service'"
+
+assert_succeed "$part services"
+assert_contains "cat '$units/dev.mise.agent.service'" "ExecStart=/bin/agent"
+assert_fail "test -e '$units/dev.mise.late.service'"
+rm "$units/dev.mise.agent.service"
+assert_succeed "$part services --after-tools"
+assert_contains "cat '$units/dev.mise.late.service'" "ExecStart=/bin/late"
+assert_fail "test -e '$units/dev.mise.agent.service'"
+# root applies the system services
+assert_not_contains "cat systemctl.log" "docker"

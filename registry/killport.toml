@@ -2,3 +2,8 @@ backends = ["aqua:jkfran/killport", "cargo:killport"]
 description = "A command-line tool to easily kill processes running on a specified port"
 test = { cmd = "killport --version", expected = "killport {{version}}" }
 version_order = "semver"
+
+[completions.killport.files]
+bash = "completions/killport.bash"
+fish = "completions/killport.fish"
+zsh = "completions/_killport"

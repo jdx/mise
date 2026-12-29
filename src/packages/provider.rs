@@ -3,10 +3,10 @@
 #[cfg(nix_store)]
 use super::nix;
 use super::{NativeLock, Roots, package_name, spec};
-use eyre::{Result, bail, ensure};
 use jdix_core::{PackageRequest, Provider};
 #[cfg(nix_store)]
 use jdix_lib::nix::nixpkgs::Record;
+use jdx_err::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -81,7 +81,7 @@ fn requests(roots: &Roots) -> Result<(Provider, Vec<PackageRequest>)> {
     for (key, version) in roots {
         spec::validate_name(key)?;
         if let Some(provider) = explicit(key).map_err(|name| {
-            eyre::eyre!("native package provider {name} is not available for this group")
+            jdx_err::err!("native package provider {name} is not available for this group")
         })? {
             ensure!(
                 selected.is_none_or(|other| other == provider),

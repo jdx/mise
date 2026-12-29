@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+
+# One `mise run` evaluates the config's `[env]` once. It does so again only for a task that
+# starts after something else ran, because that may have changed what the values read.
+
+log="$PWD/log"
+plain="$PWD/plain"
+lazy="$PWD/lazy"
+
+# How often a command evaluated the `[env]` entries: `<plain ones> <tools = true ones>`
+evaluations() {
+  : >"$plain"
+  : >"$lazy"
+  "$@" >"$log" 2>&1 || {
+    cat "$log" >&2
+    return 1
+  }
+  echo "$(wc -l <"$plain" | tr -d ' ') $(wc -l <"$lazy" | tr -d ' ')"
+}
+export -f evaluations
+export log plain lazy
+
+mkdir -p tool-a/bin tool-b/bin mise-tasks
+for tool in tool-a tool-b; do
+  printf '#!/bin/sh\necho %s\n' "$tool" >"$tool/bin/mytool"
+  cp "$tool/bin/mytool" "$tool/bin/node"
+  chmod +x "$tool/bin/mytool" "$tool/bin/node"
+done
+
+cat >mise.toml <<EOF
+[tools]
+node = "path:$PWD/tool-a"
+
+[env]
+REV = "{{ exec(command='echo x >> $plain; cat $PWD/rev') }}"
+SELF = "{{ env.SELF | default(value='') }}+"
+PLAIN_TOOL = "{{ exec(command='mytool 2>/dev/null || echo none') }}"
+LAZY_TOOL = { value = "{{ exec(command='echo x >> $lazy; mytool') }}", tools = true }
+
+[tasks.one]
+run = 'echo "one REV=\$REV SELF=\$SELF PLAIN_TOOL=\$PLAIN_TOOL LAZY_TOOL=\$LAZY_TOOL"'
+
+[tasks.own]
+env = { NAME = "own-{{ env.REV }}" }
+run = 'echo "own NAME=\$NAME SELF=\$SELF"'
+
+[tasks.a]
+run = 'echo "a REV=\$REV"'
+[tasks.b]
+run = 'echo "b REV=\$REV"'
+[tasks.c]
+run = 'echo "c REV=\$REV"'
+[tasks.deps]
+depends = ["a", "b", "c"]
+run = 'echo "deps REV=\$REV"'
+
+# environments that differ: each task has its own env, and one has its own tools
+[tasks.left]
+env = { NAME = "left-{{ env.REV }}" }
+run = 'echo "left NAME=\$NAME LAZY_TOOL=\$LAZY_TOOL"'
+[tasks.right]
+env = { NAME = "right-{{ env.REV }}" }
+tools = { node = "path:$PWD/tool-b" }
+run = 'echo "right NAME=\$NAME LAZY_TOOL=\$LAZY_TOOL"'
+[tasks.pair]
+depends = ["left", "right"]
+
+# a task that changes what [env] reads, before a task with an env of its own
+[tasks.change]
+run = "echo changed > $PWD/rev"
+[tasks.after-change]
+depends = ["change"]
+env = { NAME = "after-{{ env.REV }}" }
+run = 'echo "after-change REV=\$REV NAME=\$NAME SELF=\$SELF"'
+[tasks.change-in-script]
+run = ["echo changed > $PWD/rev", { task = "own" }]
+EOF
+cat >mise-tasks/file <<'EOF'
+#!/bin/sh
+echo "file SELF=$SELF PLAIN_TOOL=$PLAIN_TOOL"
+EOF
+chmod +x mise-tasks/file
+echo first >rev
+
+# one task
+assert "evaluations mise run one" "1 1"
+assert_contains "cat '$log'" "one REV=first SELF=+ PLAIN_TOOL=none LAZY_TOOL=tool-a"
+assert "evaluations mise run own" "1 1"
+assert_contains "cat '$log'" "own NAME=own-first SELF=+"
+
+# A task gets the values every other command gets: each entry applied once, and the plain
+# ones resolved before tools.
+assert "mise x -- sh -c 'echo \"\$SELF \$PLAIN_TOOL\"'" "+ none"
+assert_contains "mise run file" "SELF=+ PLAIN_TOOL=none"
+
+# tasks that share an environment, started together and one at a time
+assert "evaluations mise run deps" "1 1"
+for task in a b c deps; do
+  assert_contains "cat '$log'" "$task REV=first"
+done
+assert "evaluations mise run -j1 deps" "1 1"
+
+# Tasks whose environments differ each get their own values. With -j1 one starts after the
+# other ran, so [env] is evaluated again for it, and once more for `pair` after both.
+assert "evaluations mise run -j1 pair" "3 3"
+assert_contains "cat '$log'" "left NAME=left-first LAZY_TOOL=tool-a"
+assert_contains "cat '$log'" "right NAME=right-first LAZY_TOOL=tool-b"
+
+# a file changed by an earlier task, or by an earlier script of the same task
+assert "evaluations mise run after-change" "2 2"
+assert_contains "cat '$log'" "after-change REV=changed NAME=after-changed SELF=+"
+echo first >rev
+assert "evaluations mise run change-in-script" "2 2"
+assert_contains "cat '$log'" "own NAME=own-changed SELF=+"
+
+# nothing is kept for the next run
+echo second >rev
+assert "evaluations mise run one" "1 1"
+assert_contains "cat '$log'" "one REV=second"
+
+# The env cache does not hand a task what an earlier run resolved.
+export MISE_ENV_CACHE=1
+export __MISE_ENV_CACHE_KEY="dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="
+assert "evaluations mise run one" "1 1" # an empty cache
+echo third >rev
+assert "evaluations mise run one" "1 1"
+assert_contains "mise run one" "one REV=third"
+assert_contains "mise run after-change" "after-change REV=changed NAME=after-changed SELF=+"
+unset MISE_ENV_CACHE __MISE_ENV_CACHE_KEY
+
+# The order of entries is the same as in any other command: `tools = true` ones after the plain
+# ones, wherever they are, and MISE_ENV_FILE over both.
+cat <<'TOML' >mise.toml
+[[env]]
+ORDER = { value = "tools", tools = true }
+DOTENV = "config"
+
+[[env]]
+ORDER = "plain"
+
+[tasks.order]
+run = 'echo "$ORDER $DOTENV"'
+TOML
+echo DOTENV=dotenv >.env
+export MISE_ENV_FILE=.env
+assert "mise run order" "tools dotenv"
+assert "mise x -- sh -c 'echo \"\$ORDER \$DOTENV\"'" "tools dotenv"
+
+# a `[deps]` check that changed what [env] reads, although its step did not have to run
+cat <<'TOML' >mise.toml
+[env]
+REV = "{{ exec(command='cat rev') }}"
+
+[deps.generated]
+auto = true
+skip_if = "echo checked >rev"
+run = "exit 1"
+
+[tasks.own]
+env = { NAME = "own-{{ env.REV }}" }
+run = 'echo "$NAME"'
+TOML
+echo first >rev
+assert "MISE_EXPERIMENTAL=1 mise run own" "own-checked"
+
+# A task that starts after a change does not wait for a resolution that began before it: the
+# values of `early` are not ready until `late` has its own.
+cat <<'TOML' >mise.toml
+[env.REV]
+value = """{{ exec(command='v=$(cat rev); if [ -e hold ]; then touch started; ./until go; fi; echo $v') }}"""
+tools = true
+
+[tasks.hold]
+env = { X = "1" }
+run = "touch hold"
+
+[tasks.early]
+depends = ["hold"]
+run = 'echo "early $REV"'
+
+[tasks.change]
+env = { X = "1" }
+run = "./until started && rm hold && echo changed >rev"
+
+[tasks.late]
+depends = ["change"]
+run = 'touch go; echo "late $REV"'
+TOML
+cat <<'SH' >until
+#!/bin/sh
+i=0
+while [ ! -e "$1" ] && [ $i -lt 100 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+SH
+chmod +x until
+echo first >rev
+mise run -j4 early ::: late >"$log" 2>&1
+assert_contains "cat '$log'" "early first"
+assert_contains "cat '$log'" "late changed"

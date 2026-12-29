@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Tests of `nix:` tools that mise builds, with a small nixpkgs of their own. The builder is
+# the static BusyBox that nixpkgs starts from, which the cache has (89 kB).
+detect_platform
+[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=nixpkgs MISE_LOCKFILE=1
+# The store path of the harness directory is too long to relocate into.
+nix_tmp=$(mktemp -d /tmp/mn.XXXXXX)
+export MISE_NIX_ROOT="$nix_tmp"
+trap 'chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+mkdir -p "$MISE_DATA_DIR"
+chmod 700 "$MISE_DATA_DIR"
+
+# Use a nixpkgs whose sample has this version. The second argument is the hash of the Go
+# modules of its gotool.
+nixpkgs() {
+  MISE_NIXPKGS_NAR="$PWD/source-$1.nar"
+  MISE_NIXPKGS_NAR_HASH="$(
+    python3 - "$MISE_NIXPKGS_NAR" "$1" "${2:-sha256-5xyEKZG1fogU7M2y+W6UH5pztscu77ZwIyLdGwMjrdU=}" <<'PY'
+import base64, hashlib, io, sys, tarfile
+from pathlib import Path
+
+module = """{ system, config, overlays }:
+let
+  busybox = derivation {
+    inherit system;
+    name = "busybox";
+    builder = "/unused";
+    outputHashMode = "recursive";
+    outputHashAlgo = "sha256";
+    outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+  };
+  sh = name: script: derivation {
+    inherit system name;
+    builder = busybox;
+    args = [ "sh" "-c" script ];
+    # The sandbox takes its /bin/sh from here.
+    stdenv = derivation {
+      inherit system;
+      name = "mise-e2e-stdenv";
+      builder = busybox;
+      args = [ "sh" "-c" "echo > $out" ];
+      shell = busybox;
+    };
+  };
+  goModules = derivation {
+    inherit system;
+    name = "mise-e2e-gotool-1-go-modules";
+    # Nothing runs this: mise reads what it would do from the phases of buildGoModule.
+    builder = "${busybox}/bin/sh";
+    args = [ "-e" ./default-builder.sh ];
+    src = ./go;
+    outputHash = "MODULES";
+    outputHashMode = "recursive";
+    outputHashAlgo = "sha256";
+    nativeBuildInputs = [ (derivation { inherit system; name = "go-1.24.0"; builder = "/unused"; }) ];
+    dontFixup = true;
+    configurePhase = ''
+      runHook preConfigure
+      export GOCACHE=$TMPDIR/go-cache
+      export GOPATH="$TMPDIR/go"
+      cd "./"
+      runHook postConfigure
+    '';
+    buildPhase = ''
+      runHook preBuild
+      if [ -d vendor ]; then
+        echo "vendor folder exists, please set 'vendorSha256 = null;' in your expression"
+        exit 10
+      fi
+      go mod vendor
+      mkdir -p vendor
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      cp -r --reflink=auto vendor $out
+      runHook postInstall
+    '';
+  };
+  bb = "b() { ${busybox} \\"$@\\"; }; ";
+in {
+  sample = sh "mise-e2e-sample-VERSION" (bb + ''
+    b mkdir -p $out/bin $out/share
+    echo from the package > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '') // { version = "VERSION"; meta.mainProgram = "sample"; };
+  # As buildGoModule makes it, for what mise reads of it.
+  gotool = sh "mise-e2e-gotool-1" (bb + ''
+    b mkdir -p $out/bin $out/share
+    read line < ${goModules}/modules.txt
+    echo "$line" > $out/share/data
+    b tar xf ${./sample.tar} -C $out/bin
+  '') // { version = "1"; meta.mainProgram = "sample"; };
+  library = sh "mise-e2e-library-1" (bb + "b mkdir -p $out/bin; echo > $out/bin/readme")
+    // { version = "1"; };
+  endless = sh "mise-e2e-endless-1" "echo it runs; while :; do :; done" // { version = "1"; };
+  broken = sh "mise-e2e-broken-1" "echo it does not compile; exit 3" // { version = "1"; };
+}""".replace("VERSION", sys.argv[2]).replace("MODULES", sys.argv[3])
+# This BusyBox has no chmod, but its tar unpacks a program with its mode.
+program = f"""#!/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox sh
+echo sample {sys.argv[2]}
+read line < ${{0%/*}}/../share/data; echo "$line"
+""".encode()
+gomod = """module example.org/tool
+
+go 1.21
+
+require github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510
+"""
+gosum = """github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510 h1:El6M4kTTCOh6aBiKaUGG7oYTSPP8MxqL4YI3kZKwcP4=
+github.com/google/shlex v0.0.0-20191202100458-e7afc7fbc510/go.mod h1:pupxD2MaaD3pAXIBCelhxNneeOaAeabZDe5s4K6zSpQ=
+"""
+main = """package main
+
+import _ "github.com/google/shlex"
+
+func main() {}
+"""
+info = tarfile.TarInfo("sample")
+info.mode, info.size = 0o755, len(program)
+archive = io.BytesIO()
+with tarfile.open(fileobj=archive, mode="w") as tar:
+    tar.addfile(info, io.BytesIO(program))
+
+files = {
+    "default-builder.sh": "",
+    "default.nix": module,
+    "go": {"go.mod": gomod, "go.sum": gosum, "main.go": main},
+    "sample.tar": archive.getvalue(),
+}
+
+def node(content):
+    if not isinstance(content, dict):
+        return ["(", "type", "regular", "contents", content, ")"]
+    entries = [["entry", "(", "name", name, "node", *node(child), ")"]
+               for name, child in content.items()]
+    return ["(", "type", "directory", *sum(entries, []), ")"]
+
+nar = bytearray()
+for token in ["nix-archive-1", *node(files)]:
+    data = token.encode() if isinstance(token, str) else token
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(sys.argv[1]).write_bytes(nar)
+# The same files for a flake.
+def unpack(path, content):
+    if isinstance(content, dict):
+        path.mkdir(exist_ok=True)
+        for name, child in content.items():
+            unpack(path / name, child)
+    else:
+        path.write_bytes(content.encode() if isinstance(content, str) else content)
+
+unpack(Path(sys.argv[1]).with_suffix(""), files)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+  )"
+  export MISE_NIXPKGS_NAR MISE_NIXPKGS_NAR_HASH
+}
+# Ask for the tool $1 with the options $2 in version $3.
+tool() {
+  printf '[tools]\n"nix:%s" = { version = "%s"%s }\n' "$1" "${3:-latest}" "${2:-}" >mise.toml
+}

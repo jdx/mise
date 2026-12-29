@@ -1,5 +1,5 @@
 use crate::file::display_path;
-use eyre::bail;
+use jdx_err::bail;
 use std::path::PathBuf;
 
 /// Print a value from one mise TOML file
@@ -61,7 +61,7 @@ fn complete_key(
 }
 
 impl ConfigGet {
-    pub(super) fn run(self) -> eyre::Result<()> {
+    pub(super) fn run(self) -> jdx_err::Result<()> {
         let file = super::target_file(
             self.file,
             self.global,
@@ -84,7 +84,7 @@ impl ConfigGet {
                 });
                 for k in path {
                     value = value.get(&k).ok_or_else(|| {
-                        eyre::eyre!("Key not found: {} in {}", key, display_path(&file))
+                        jdx_err::err!("Key not found: {} in {}", key, display_path(&file))
                     })?;
                 }
             }

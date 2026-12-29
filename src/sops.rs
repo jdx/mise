@@ -7,7 +7,7 @@ use crate::env;
 use crate::env_diff::EnvMap;
 use crate::file::replace_path;
 use crate::{dirs, file, result};
-use eyre::{WrapErr, eyre};
+use jdx_err::{WrapErr, err};
 use rops::cryptography::cipher::AES256GCM;
 use rops::cryptography::hasher::SHA512;
 use rops::file::RopsFile;
@@ -55,7 +55,7 @@ where
 
     let use_rops = Settings::get().sops.rops;
     if !use_rops && format == "toml" {
-        return Err(eyre!(
+        return Err(err!(
             "sops.rops=false is not supported for TOML SOPS files because the sops CLI does not support TOML; set sops.rops=true or use a JSON/YAML SOPS file"
         ));
     }
@@ -129,7 +129,7 @@ where
                     } else {
                         env::remove_var("SOPS_AGE_KEY_FILE");
                     }
-                    return Err(eyre!("sops command not found"));
+                    return Err(err!("sops command not found"));
                 } else {
                     debug!("sops command not found, skipping decryption in non-strict mode");
                     None
@@ -192,7 +192,7 @@ where
 /// rops only knows x25519 age recipients, so a file that `sops` encrypted to
 /// a post-quantum one (`age1pq1…`, which `age-keygen` makes since age 1.4)
 /// fails to parse with a bare serde error. Name the cause and the way out.
-fn parse_error(input: &str, err: eyre::Report) -> eyre::Report {
+fn parse_error(input: &str, err: jdx_err::Report) -> jdx_err::Report {
     if input.contains("age1pq1") || input.contains("age1tagpq1") {
         err.wrap_err(
             "failed to parse sops file: it is encrypted to a post-quantum age recipient \

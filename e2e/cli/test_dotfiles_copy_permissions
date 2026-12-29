@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+# A `copy` entry deploys its source's permissions, so a source whose
+# permissions alone changed is reported and applied.
+# https://github.com/jdx/mise/issues/17754
+
+case "$(uname -s)" in
+  Darwin) mode_of="stat -f %Lp" ;;
+  *) mode_of="stat -c %a" ;;
+esac
+
+mkdir -p ~/.dotfiles/demo/bin dotfiles
+printf '#!/bin/sh\necho hi\n' >~/.dotfiles/demo/bin/hello
+echo "other" >~/.dotfiles/demo/bin/other
+chmod 755 ~/.dotfiles/demo/bin/hello
+echo "single" >dotfiles/single
+chmod 644 dotfiles/single
+
+cat <<EOF >mise.toml
+[dotfiles]
+"~/single" = { source = "dotfiles/single", mode = "copy" }
+"~/private" = { source = "dotfiles/single", mode = "copy", permissions = "0600" }
+
+[dotfile_groups.demo]
+mode = "copy"
+EOF
+assert_succeed "mise dot apply --yes"
+assert "$mode_of ~/bin/hello" "755"
+assert "$mode_of ~/single" "644"
+assert "$mode_of ~/private" "600"
+assert_succeed "mise dot status --missing"
+assert_contains "mise dot diff 2>&1" "all files are applied"
+
+chmod 644 ~/.dotfiles/demo/bin/hello
+chmod 755 dotfiles/single
+assert_fail "mise dot status --missing"
+assert_contains "mise dot status" "permissions of bin/hello differ"
+assert_contains "mise dot status ~/single" "permissions differ"
+# explicit permissions win over the source's
+assert_succeed "mise dot status --missing ~/private"
+assert_contains "mise dot diff" "permissions differ: ~/bin/hello: 0755 (current) -> 0644 (desired)"
+assert_contains "mise dot diff ~/single" "permissions differ: 0644 (current) -> 0755 (desired)"
+assert_not_contains "mise dot diff" "content differs"
+
+assert_succeed "mise dot apply --yes"
+assert "$mode_of ~/bin/hello" "644"
+assert "$mode_of ~/single" "755"
+assert "$mode_of ~/private" "600"
+assert_succeed "mise dot status --missing"
+assert_contains "mise dot diff 2>&1" "all files are applied"
+
+# a chmod of the target is drift too, and `dot add` keeps it instead
+chmod 700 ~/bin/hello
+assert_contains "mise dot status" "permissions of bin/hello differ"
+assert_succeed "mise dot apply --yes"
+assert "$mode_of ~/bin/hello" "644"
+chmod 700 ~/single
+assert_succeed "mise dot add --yes ~/single"
+assert "$mode_of dotfiles/single" "700"
+assert "$mode_of ~/single" "700"
+assert_succeed "mise dot status --missing ~/single"

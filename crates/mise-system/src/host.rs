@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use eyre::{Result, eyre};
 use futures_util::future::LocalBoxFuture;
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Result, err};
 use mise_config::bootstrap::BootstrapTomlConfig;
 use mise_config::dotfiles::{DotfileGroupsTomlConfig, DotfilesTomlConfig};
 use mise_config::history::HistoryTomlConfig;
@@ -59,6 +59,8 @@ pub trait BootstrapConfig {
     fn is_in_selected_bootstrap_root(&self, config_path: &Path) -> bool;
     /// The template context for the config file at `config_path`.
     fn bootstrap_tera_ctx(&self, config_path: &Path) -> &tera::Context;
+    /// The environment mise started with, changed by the `[env]` entries that do not need tools.
+    fn env(&self) -> EnvMap;
     /// Variables a dry run could not resolve for the file at `config_path`.
     fn bootstrap_dry_run_unresolved_vars(&self, config_path: &Path) -> &IndexSet<String>;
     fn add_redactions_excluding(
@@ -98,6 +100,9 @@ impl<T: BootstrapConfig + ?Sized> BootstrapConfig for Arc<T> {
     }
     fn bootstrap_tera_ctx(&self, config_path: &Path) -> &tera::Context {
         (**self).bootstrap_tera_ctx(config_path)
+    }
+    fn env(&self) -> EnvMap {
+        (**self).env()
     }
     fn bootstrap_dry_run_unresolved_vars(&self, config_path: &Path) -> &IndexSet<String> {
         (**self).bootstrap_dry_run_unresolved_vars(config_path)
@@ -299,7 +304,7 @@ pub fn read_document(path: &Path) -> Result<toml_edit::DocumentMut> {
     if path.exists() {
         let text = mise_util::file::read_to_string(path)?;
         text.parse::<toml_edit::DocumentMut>()
-            .map_err(|err| eyre!("parsing {}: {err}", mise_util::file::display_path(path)))
+            .map_err(|err| err!("parsing {}: {err}", mise_util::file::display_path(path)))
     } else {
         Ok(toml_edit::DocumentMut::new())
     }

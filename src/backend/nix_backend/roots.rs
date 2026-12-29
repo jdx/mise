@@ -1,7 +1,7 @@
 // Without `nix`, only the store safety checks in `removal` are used.
 #![cfg_attr(not(nix_store), allow(dead_code))]
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure};
+use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -54,6 +54,30 @@ pub(in crate::backend::nix_backend) fn owned_by_mise(root: &Path, data: &Path) -
         && fs::read(marker).is_ok_and(|bytes| bytes == data.as_os_str().as_bytes())
 }
 
+/// What to do about `root`, which [owned_by_mise] refuses. `rm -rf` on mise's data deletes the
+/// marker but not the read-only packages. mise can't tell that apart from somebody's own
+/// folder, so it never deletes or reuses such a folder itself.
+fn leftover_hint(root: &Path, data: &Path) -> Option<String> {
+    let marker = root.join(".mise-data").symlink_metadata();
+    if !marker.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+    // The data can be in it by way of a link. Without an answer there is no command.
+    if data.starts_with(root)
+        || data
+            .canonicalize()
+            .ok()?
+            .starts_with(root.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let path = shell_words::quote(root.to_str()?);
+    Some(format!(
+        "If it is what is left of mise data that you deleted, remove it with \
+         `chmod -R u+w {path} && rm -rf {path}`"
+    ))
+}
+
 // Another process can retire and recreate the path between open and lock.
 pub(in crate::backend::nix_backend) fn check_locked_directory(
     directory: &File,
@@ -71,7 +95,7 @@ pub(in crate::backend::nix_backend) fn check_locked_directory(
 
 /// Relocated store paths must fit below the root, so a long home directory
 /// can leave too few bytes for the shortest store path in a closure.
-pub(crate) fn hint_short_root(err: eyre::Report, root: &Path) -> eyre::Report {
+pub(crate) fn hint_short_root(err: jdx_err::Report, root: &Path) -> jdx_err::Report {
     if format!("{err:#}").contains("prefix cannot fit") {
         err.wrap_err(format!(
             "the Nix root {} is too long for this closure. Set MISE_NIX_ROOT to a short private directory",
@@ -87,6 +111,8 @@ mod collection;
 #[cfg(nix_store)]
 pub(super) use collection::automatic;
 mod removal;
+#[cfg(nix_store)]
+pub mod report;
 pub(crate) mod slots;
 pub use removal::NixStoreRemoval;
 
@@ -149,7 +175,7 @@ fn resolve_root(path: &Path) -> Result<PathBuf> {
                 expanded = Some(
                     parent
                         .parent()
-                        .ok_or_else(|| eyre::eyre!("invalid root directory"))?
+                        .ok_or_else(|| jdx_err::err!("invalid root directory"))?
                         .join(parent.read_link()?)
                         .join(path.strip_prefix(parent)?),
                 );
@@ -176,7 +202,7 @@ fn resolve_root(path: &Path) -> Result<PathBuf> {
             None => return Ok(path),
         }
     }
-    eyre::bail!("too many symbolic links in MISE_NIX_ROOT")
+    jdx_err::bail!("too many symbolic links in MISE_NIX_ROOT")
 }
 
 // The data path is also the public location for the short store. Never take
@@ -186,6 +212,18 @@ fn prefer_data_path(data: &Path, limit: usize) -> bool {
     path.as_os_str().len() <= limit && validate_root(&path).is_ok() && !path.is_symlink()
 }
 
+/// The data directory that the store at `path` belongs to, if it is another one than `data` and
+/// still there.
+fn other_owner(path: &Path, data: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let marker = path.join(".mise-data");
+    if !marker.symlink_metadata().ok()?.is_file() || owned_by_mise(path, data) {
+        return None;
+    }
+    let owner = PathBuf::from(std::ffi::OsString::from_vec(fs::read(marker).ok()?));
+    (owner.is_absolute() && owner.is_dir()).then_some(owner)
+}
+
 fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
     private(path)?;
     let marked = match path.join(".mise-data").symlink_metadata() {
@@ -193,10 +231,24 @@ fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
+    if let Some(owner) = other_owner(path, data) {
+        jdx_err::bail!(
+            "{} belongs to the mise data in {}. Set MISE_NIX_ROOT to another private directory \
+             for the data in {}",
+            path.display(),
+            owner.display(),
+            data.display()
+        );
+    }
     ensure!(
         (custom && !marked) || owned_by_mise(path, data),
-        "{} is not owned by this mise installation. Set MISE_NIX_ROOT to a dedicated private directory",
-        path.display()
+        "{} is not owned by this mise installation. {}",
+        path.display(),
+        match leftover_hint(path, data) {
+            Some(hint) =>
+                format!("{hint}. Otherwise set MISE_NIX_ROOT to a dedicated private directory"),
+            None => "Set MISE_NIX_ROOT to a dedicated private directory".into(),
+        }
     );
     Ok(())
 }
@@ -268,7 +320,7 @@ pub(super) fn installation_root(output: &super::Output, dry_run: bool) -> Result
         .max_prefix_bytes()
         .checked_sub(1 + PREFIX_LEN)
         .ok_or_else(|| {
-            eyre::eyre!("Nix catalog prefix limit is too short for a private installation")
+            jdx_err::err!("Nix catalog prefix limit is too short for a private installation")
         })?;
     select_root(Some((output.name(), limit)), dry_run)
 }
@@ -336,7 +388,7 @@ fn create_root(path: &Path, data: &Path, custom: bool) -> Result<()> {
         // next attempt never sees an unmarked default store.
         let parent = path
             .parent()
-            .ok_or_else(|| eyre::eyre!("invalid Nix root"))?;
+            .ok_or_else(|| jdx_err::err!("invalid Nix root"))?;
         let pending = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(parent)?;

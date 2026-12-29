@@ -3,7 +3,7 @@ use super::*;
 use crate::backend::static_helpers::{is_strong_pin, is_weak_checksum};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::{QuietReport, SingleReport};
-use eyre::WrapErr;
+use jdx_err::WrapErr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INSTALL_FAILED: AtomicBool = AtomicBool::new(false);
@@ -79,7 +79,7 @@ impl PreparationBatch {
         Ok(())
     }
 
-    pub(crate) async fn finish(&self) -> Vec<(crate::toolset::ToolRequest, eyre::Report)> {
+    pub(crate) async fn finish(&self) -> Vec<(crate::toolset::ToolRequest, jdx_err::Report)> {
         let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
         let mut errors = Vec::new();
         let mut requests = std::mem::take(&mut *self.requests.lock().unwrap());
@@ -95,7 +95,7 @@ impl PreparationBatch {
                 Err(error) => {
                     record_install_failure();
                     if let Some(request) = requests.remove(&error.id()) {
-                        errors.push((request, eyre!("lockfile preparation failed: {error}")));
+                        errors.push((request, err!("lockfile preparation failed: {error}")));
                     }
                 }
                 Ok((_, Ok(()))) => {}
@@ -131,12 +131,25 @@ pub(crate) fn record_install_failure() {
     INSTALL_FAILED.store(true, Ordering::Relaxed);
 }
 
+/// Lets later installs update lockfiles again, once the files that a failed one
+/// left behind are back as they were.
+pub(super) fn forget_install_failure() {
+    INSTALL_FAILED.store(false, Ordering::Relaxed);
+    *INSTALL_FAILURE_DETAIL.lock().unwrap() = None;
+}
+
+/// No lockfile is written because an install failed earlier in the run.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}previous lockfiles were preserved")]
+pub struct LockfilesPreserved(String);
+
 pub(crate) fn ensure_install_succeeded() -> Result<()> {
     if INSTALL_FAILED.load(Ordering::Relaxed) {
-        if let Some(detail) = INSTALL_FAILURE_DETAIL.lock().unwrap().as_ref() {
-            bail!("{detail}\nprevious lockfiles were preserved");
-        }
-        bail!("installation failed; previous lockfiles were preserved");
+        let why = match INSTALL_FAILURE_DETAIL.lock().unwrap().as_ref() {
+            Some(detail) => format!("{detail}\n"),
+            None => "installation failed; ".to_string(),
+        };
+        return Err(LockfilesPreserved(why).into());
     }
     Ok(())
 }
@@ -225,6 +238,7 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 &platforms,
                 Retained {
                     config: Some(config),
+                    after_install: true,
                     ..Retained::unselected()
                 },
                 PlatformSelection::Default,
@@ -580,7 +594,7 @@ async fn record_install_tree(
         backend.unpack_artifacts(&tv, &target, &artifacts, &dest)?;
         ensure_layout_as_on_target()?;
         let rule = crate::install_tree::Rule::for_target(&target);
-        eyre::Ok((crate::install_tree::digest(&dest, rule)?, None))
+        jdx_err::Ok((crate::install_tree::digest(&dest, rule)?, None))
     };
     // It downloads the tool's artifacts, as `complete_artifact_checksums` does.
     match crate::toolset::with_safe_mode_tool_scope(tool, unpacked).await {
@@ -603,8 +617,8 @@ async fn record_install_tree(
 /// looked for by name while one whose name differs only in case is there:
 /// Windows finds it whatever the case, so an install there would leave other
 /// files ([`crate::backend::static_helpers::exists`]).
-fn ensure_layout_as_on_target() -> eyre::Result<()> {
-    eyre::ensure!(
+fn ensure_layout_as_on_target() -> jdx_err::Result<()> {
+    jdx_err::ensure!(
         !crate::backend::static_helpers::unpack_depends_on_case(),
         "laying the install out for Windows looks up a name by case, which Windows does not tell apart"
     );
@@ -710,7 +724,7 @@ async fn listed_install_tree(
         let format = mise_archive_list::Format::from_name(&format.to_string())?;
         let list = crate::versions_host::archive_list(sha256, format, url).await?;
         let written = mise_archive_list::stand_in(index, &list)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|bytes| {
                 crate::file::create_dir_all(path.parent().unwrap())?;
                 crate::file::write(path, bytes)
@@ -728,7 +742,7 @@ async fn listed_install_tree(
             // A stand-in has the entries but not their contents, so a layout
             // chosen by what a file holds (a shebang, for a Windows target)
             // would be another than the real install's.
-            eyre::ensure!(
+            jdx_err::ensure!(
                 !crate::backend::static_helpers::unpack_read_contents(),
                 "laying the install out reads file contents, which the lists do not have"
             );
@@ -1032,7 +1046,7 @@ pub struct CondaPackageConflict {
 impl CondaPackageConflict {
     /// `error` with the lockfile it was not written to named, when it is a
     /// conflict; any other error as it is.
-    pub fn in_lockfile(error: eyre::Report, lockfile: &Path) -> eyre::Report {
+    pub fn in_lockfile(error: jdx_err::Report, lockfile: &Path) -> jdx_err::Report {
         match error.downcast::<Self>() {
             Ok(mut conflict) => {
                 conflict.lockfile = Some(lockfile.to_path_buf());
@@ -1210,7 +1224,8 @@ pub struct Retained<'a> {
     /// directory mise runs in, as `mise lock` resolves.
     pub config: Option<&'a Arc<Config>>,
     /// The lockfile is updated after an install or a config change, not by `mise lock`.
-    /// Output that is not redrawn then has one line in total, not one per target.
+    /// Output that is not redrawn then has one line in total, not one per target. What
+    /// can't be checked without a network is a warning (see [`Unchecked`]).
     pub after_install: bool,
 }
 
@@ -1252,6 +1267,58 @@ impl Retained<'_> {
     /// Whether `short`'s entries at versions `tools` does not lock are kept.
     fn keeps_unlocked(&self, short: &str) -> bool {
         self.task_file_skipped || self.withholds(short)
+    }
+}
+
+/// What an update after an install could not check, since its source can't be reached. The
+/// tools are installed by then, so this doesn't fail the command, as it does `mise lock`.
+#[derive(Default)]
+struct Unchecked {
+    /// Platforms whose entry stays as it was
+    kept: BTreeMap<String, Vec<String>>,
+    /// Platforms that have no entry yet
+    missing: BTreeMap<String, Vec<String>>,
+}
+
+impl Unchecked {
+    /// The entry of an earlier run to keep for `platform`, if the backend can use it.
+    fn keep(
+        tv: &ToolVersion,
+        platform: &str,
+        previous: Option<&PlatformInfo>,
+    ) -> Option<PlatformInfo> {
+        let backend = tv.backend().ok()?;
+        previous
+            .filter(|info| {
+                backend
+                    .locked_entry_error(tv, platform, Some(info))
+                    .is_none()
+            })
+            .cloned()
+    }
+
+    fn messages(&self) -> Vec<String> {
+        let list = |tools: &BTreeMap<String, Vec<String>>| {
+            tools
+                .iter()
+                .map(|(tool, platforms)| format!("{tool} ({})", platforms.join(", ")))
+                .join(", ")
+        };
+        let mut messages = Vec::new();
+        if !self.kept.is_empty() {
+            messages.push(format!(
+                "kept lockfile entries without checking them, as their source can't be reached: {}",
+                list(&self.kept)
+            ));
+        }
+        if !self.missing.is_empty() {
+            messages.push(format!(
+                "not in the lockfile yet, as their source can't be reached: {}. Run `mise lock` \
+                 when it can",
+                list(&self.missing)
+            ));
+        }
+        messages
     }
 }
 
@@ -1578,7 +1645,31 @@ pub async fn generate(
             ));
             continue;
         }
+        // The other backends reused their entry above.
+        if ba.backend_type() == BackendType::Nix
+            && actual.is_none()
+            && retained.after_install
+            && Settings::get().offline()
+            && let Some(info) = Unchecked::keep(&tv, &platform.to_key(), previous_info.as_ref())
+        {
+            resolved.push((
+                ordinal,
+                tv.request.clone(),
+                (
+                    crate::toolset::install_state::state_short(&ba.short).into_owned(),
+                    tv.version.clone(),
+                    ba.stored_full(),
+                    platform,
+                    Ok(info),
+                    options,
+                    BTreeMap::new(),
+                    LockResolutionStatus::Optional,
+                ),
+            ));
+            continue;
+        }
         use_locked_nixpkgs(previous, &ba, &mut tv, &options);
+        let after_install = retained.after_install;
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await?;
@@ -1598,6 +1689,15 @@ pub async fn generate(
             } else {
                 resolve(ba, tv.clone(), platform).await?
             };
+            if after_install
+                && resolution.7 == LockResolutionStatus::Unreachable
+                && let Some(info) =
+                    Unchecked::keep(&tv, &resolution.3.to_key(), previous_info.as_ref())
+            {
+                // Exactly as it was. Nothing confirmed the addresses in it, so none is asked.
+                resolution.4 = Ok(info);
+                return Ok((ordinal, tv.request.clone(), resolution));
+            }
             if let Ok(info) = &mut resolution.4 {
                 // They all download the tool's artifacts, so they run in its
                 // safe mode scope, as its install does: a project tool's
@@ -1616,7 +1716,7 @@ pub async fn generate(
                     if let Some(old) = &previous_info {
                         check_replaced_weak_pins(&tv.request, old, info, &verified).await?;
                     }
-                    eyre::Ok(())
+                    jdx_err::Ok(())
                 };
                 crate::toolset::with_safe_mode_tool_scope(&tool, checksums).await?;
                 record_install_tree(
@@ -1632,14 +1732,14 @@ pub async fn generate(
                     preserve_legacy_metadata(&old, info);
                 }
             }
-            Ok::<_, eyre::Report>((ordinal, tv.request.clone(), resolution))
+            Ok::<_, jdx_err::Report>((ordinal, tv.request.clone(), resolution))
         });
     }
     let mut completed = resolved.len() as u64;
     report.set_position(completed);
     while let Some(result) = tasks.join_next().await {
         let (ordinal, request, resolution) =
-            match result.map_err(eyre::Report::from).and_then(|r| r) {
+            match result.map_err(jdx_err::Report::from).and_then(|r| r) {
                 Ok(result) => result,
                 Err(error) => {
                     tasks.shutdown().await;
@@ -1660,7 +1760,10 @@ pub async fn generate(
     }
     resolved.sort_by_key(|(ordinal, _, _)| *ordinal);
     let mut unsupported = crate::lockfile::UnsupportedPlatforms::new(platform_selection.named());
+    let mut unchecked = Unchecked::default();
     let mut update = super::write::LockfileUpdate::generating(previous);
+    // The targets looked up without finding that they have no build.
+    let mut not_unsupported = vec![];
     for (_, request, resolution) in resolved {
         let specifier = request.version();
         let (short, version, backend, platform, info, options, conda, status) = resolution;
@@ -1676,12 +1779,54 @@ pub async fn generate(
             candidate.bind_request(&short, &specifier, &version, &options);
             continue;
         }
+        if retained.after_install && status == LockResolutionStatus::Unreachable {
+            let key = platform.to_key();
+            let tool = format!("{short}@{version}");
+            match &info {
+                Ok(_) => unchecked.kept.entry(tool).or_default().push(key),
+                Err(error) => {
+                    let old = previous
+                        .tools_for(&short)
+                        .into_iter()
+                        .flatten()
+                        .find(|old| {
+                            old.version == version
+                                && old.options == options
+                                && old.backend.as_deref() == Some(backend.as_str())
+                        });
+                    let own = request.backend()?.get_platform_key() == key;
+                    // mise can't use the entry it has, or has none to install the tool with.
+                    if own || old.is_some_and(|old| old.platforms.contains_key(&key)) {
+                        bail!("{error}");
+                    }
+                    if old.is_some_and(|old| old.unsupported_platforms.contains(&key)) {
+                        candidate.set_unsupported_platform(
+                            &short,
+                            &version,
+                            Some(&backend),
+                            &options,
+                            &key,
+                        );
+                        candidate.bind_request(&short, &specifier, &version, &options);
+                    } else {
+                        unchecked.missing.entry(tool).or_default().push(key);
+                    }
+                    continue;
+                }
+            }
+        }
+        not_unsupported.push((
+            short.clone(),
+            version.clone(),
+            options.clone(),
+            platform.to_key(),
+        ));
         if info.as_ref().is_ok_and(|info| {
             info.url.is_some() || info.install.is_some() || info.conda_deps.is_some()
         }) {
             unsupported.record_resolved(&short, &version, &platform.to_key());
         }
-        let mut info = info.map_err(|error| eyre!(error))?;
+        let mut info = info.map_err(|error| err!(error))?;
         // The entry as `write_entry` writes it: with the pins recorded with
         // a login it carries, and their provenance, once their bytes match.
         // The guards below compare that entry with the old ones.
@@ -1713,7 +1858,7 @@ pub async fn generate(
                 .filter_map(|old| old.platforms.get(&platform.to_key()))
             {
                 ensure_no_downgrade(old, &as_written(&info), &backend).map_err(|error| {
-                    eyre!(
+                    err!(
                         "{error} ({short}@{version} on {}, {backend})",
                         platform.to_key()
                     )
@@ -1779,12 +1924,27 @@ pub async fn generate(
         candidate.restore_missing_versions(previous, &short, &excluded);
         candidate.follow_entry_order(previous, &short);
     }
+    // A marker brought back from an earlier run does not answer for a lookup of
+    // this run that found nothing.
+    for (short, version, options, platform) in not_unsupported {
+        for entry in candidate.tools.get_mut(&short).into_iter().flatten() {
+            if entry.version == version && entry.options == options {
+                entry.unsupported_platforms.remove(&platform);
+            }
+        }
+    }
     if let Err(error) = update.finish(&candidate) {
         report.abandon();
         return Err(error);
     }
     for warning in unsupported.messages() {
         warn!("{warning}");
+    }
+    // What runs next to an install is repeated for the lockfile that is written.
+    if IN_BACKGROUND.try_with(|_| ()).is_err() {
+        for warning in unchecked.messages() {
+            warn!("{warning}");
+        }
     }
     for (short, entries) in &mut candidate.tools {
         for entry in entries.iter_mut().filter(|entry| entry.aube.is_none()) {
@@ -2806,7 +2966,7 @@ pub(crate) async fn download_locked_artifacts(
     let main = info
         .url
         .as_deref()
-        .ok_or_else(|| eyre::eyre!("mise.lock records no URL"))?;
+        .ok_or_else(|| jdx_err::err!("mise.lock records no URL"))?;
     let mut artifacts = vec![(
         main.to_owned(),
         download_url(info).unwrap_or(main).to_owned(),
@@ -4063,6 +4223,48 @@ mod tests {
             entry.unsupported_platforms,
             BTreeSet::from(["windows-arm64".to_string()])
         );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_finds_nothing_drops_an_earlier_no_build_marker() {
+        crate::backend::load_tools().await.unwrap();
+        // Its lookup has nothing to say about a platform.
+        let ba = BackendArg::new("fixture".into(), Some("gem:fixture".into()));
+        let request = ToolRequest::new(Arc::new(ba.clone()), "1.0", ToolSource::Argument).unwrap();
+        let mut old = Lockfile::default();
+        for platform in ["linux-x64", "windows-arm64"] {
+            old.set_unsupported_platform(
+                "fixture",
+                "1.0",
+                Some("gem:fixture"),
+                &BTreeMap::new(),
+                platform,
+            );
+        }
+        // Entries of an earlier run come back while a task file is skipped.
+        let retained = Retained {
+            task_file_skipped: true,
+            ..Retained::none()
+        };
+        let generated = generate(
+            &old,
+            &[(ba, ToolVersion::new(request, "1.0".into()))],
+            &[Platform::parse("linux-x64").unwrap()],
+            retained,
+            PlatformSelection::Default,
+            1,
+            &[],
+        )
+        .await
+        .unwrap();
+        let entries = &generated.tools["fixture"];
+        let marked = |platform: &str| {
+            entries
+                .iter()
+                .any(|entry| entry.unsupported_platforms.contains(platform))
+        };
+        assert!(!marked("linux-x64"), "{entries:?}");
+        assert!(marked("windows-arm64"), "{entries:?}");
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ pub(super) use protocol::{Planned, Selection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use jiff::Timestamp;
 
 use super::{Config, DepsCommand, DepsEngine, bump};
@@ -92,7 +92,7 @@ pub(super) async fn warn_unused(name: &str) {
     let unused = async {
         let root = dunce::canonicalize(std::env::current_dir()?)?;
         let config = Config::get().await?;
-        eyre::Ok(!definitions(&config, &root, Some(name))?.is_empty())
+        jdx_err::Ok(!definitions(&config, &root, Some(name))?.is_empty())
     };
     match unused.await {
         Ok(true) => warn_shadowed(name),
@@ -161,7 +161,7 @@ async fn render_env(
     let (env, mut removed) = tools.env_with_path_and_removals(config).await?;
     // Discovery can precede PR preparation. Never expand a GitHub
     // credential into a command (including its printed dry run).
-    removed.extend(super::github_token_vars());
+    removed.extend(super::publishing_token_vars());
     Ok((env, removed))
 }
 
@@ -281,7 +281,7 @@ impl Provider {
         let next = discover(config, &self.root, Some(&self.name), self.cutoff)
             .await?
             .pop()
-            .ok_or_else(|| eyre::eyre!("upgrade provider {} disappeared", self.name))?;
+            .ok_or_else(|| jdx_err::err!("upgrade provider {} disappeared", self.name))?;
         if self.files != next.files {
             bail!("upgrade inputs changed for {}", self.name);
         }
@@ -343,7 +343,7 @@ impl Provider {
             "MISE_DEPS_ROOT".into(),
             self.root
                 .to_str()
-                .ok_or_else(|| eyre::eyre!("project path is not UTF-8"))?
+                .ok_or_else(|| jdx_err::err!("project path is not UTF-8"))?
                 .into(),
         );
         // The planner gets its own copy of the files, as it does for a run.
@@ -379,7 +379,7 @@ impl Provider {
             "MISE_DEPS_ROOT".into(),
             self.root
                 .to_str()
-                .ok_or_else(|| eyre::eyre!("project path is not UTF-8"))?
+                .ok_or_else(|| jdx_err::err!("project path is not UTF-8"))?
                 .into(),
         );
         match &self.action {

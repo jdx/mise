@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::shell::{
     EXAMPLE_SHELL, build_deactivate_command_script, build_reset_script, require_shell,
