@@ -22,9 +22,10 @@ impl Config {
     /// Build the config view used to preview hooks introduced by dotfiles.
     ///
     /// This deliberately avoids the normal config loader: resolving vars or env can execute
-    /// templates, source scripts, or modules, which a dry-run must not do. Literal vars are
-    /// folded with normal config precedence; already-resolved dynamic vars are retained only
-    /// when their declaring config file is unchanged.
+    /// templates, source scripts, or modules, which a dry-run must not do for config that is not
+    /// on disk yet. Literal vars are folded with normal config precedence; dynamic vars that
+    /// loading `self` already resolved, as every command does, are retained only when their
+    /// declaring config file is unchanged.
     pub fn with_bootstrap_dry_run_config_files(
         &self,
         config_files: ConfigMap,
@@ -50,6 +51,14 @@ impl Config {
         config_mut.vars = vars.clone();
         config_mut.tera_ctx.insert("vars", &vars);
         config_mut.bootstrap_dry_run_unresolved_vars = unresolved.clone();
+        if let Some(results) = self.vars_results_cached() {
+            // the step after the tools simulates on top of this config
+            let mut results = results.clone();
+            retain_dry_run_vars(&mut results, &vars);
+            // config that is not on disk must not reach the env cache
+            results.has_uncacheable = true;
+            let _ = config_mut.vars_results.set(results);
+        }
         for map in &mut config_mut.bootstrap_config_maps {
             let original_config_files = map.config_files.clone();
             for (path, simulated) in &config_mut.config_files {
@@ -75,6 +84,7 @@ impl Config {
                 )?;
                 map.tera_ctx.insert("vars", &map_vars);
                 map.dry_run_unresolved_vars = map_unresolved;
+                retain_dry_run_vars(&mut map.vars_results, &map_vars);
             } else {
                 // The base map's context is the main config context. Re-folding its files
                 // would lose cached dynamic vars that the normal loader already resolved.
@@ -265,6 +275,14 @@ pub(super) async fn load_bootstrap_config_maps(config: &Config) -> Result<Vec<Bo
         });
     }
     Ok(maps)
+}
+
+/// Drops the values of an earlier load that a dry run did not keep, so that a
+/// simulation on top of this one does not bring them back.
+fn retain_dry_run_vars(results: &mut EnvResults, vars: &IndexMap<String, String>) {
+    results
+        .vars
+        .retain(|key, (value, _)| vars.get(key) == Some(value));
 }
 
 /// The vars a bootstrap dry run resolved, and the names of those it left out

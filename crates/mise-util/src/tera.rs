@@ -2024,12 +2024,14 @@ pub enum DryRunRender {
 
 /// Renders `input` for a dry run.
 ///
-/// A dry run never calls exec() and never substitutes made-up values. Hooks
-/// and dry-run vars are rendered with the values the dry run could compute;
-/// vars that need exec() (directly or through another var) are left
-/// undefined. If that render succeeds, the preview shows it. If it fails and
-/// the dry run left any var unresolved or the template called exec(), the
-/// hook is shown unrendered with a note that includes the render error, and
+/// This never calls exec() and never substitutes made-up values. The config a
+/// dry run starts from is loaded as for any other command, exec() in its
+/// `[vars]` and `[env]` included, so those values are in `context`. Hooks, and
+/// vars of config the dry run only simulates, are rendered with the values it
+/// could compute; simulated vars that need exec() (directly or through another
+/// var) are left undefined. If that render succeeds, the preview shows it. If
+/// it fails and the dry run left any var unresolved or the template called
+/// exec(), the hook is shown unrendered with a note that includes the render error, and
 /// the dry run continues. If it fails with nothing unresolved and no exec()
 /// call, it is an error, as in a real run. While any var is unresolved, a
 /// template that uses the `vars` map as a whole rather than one entry at a
