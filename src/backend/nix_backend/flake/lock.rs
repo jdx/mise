@@ -306,10 +306,11 @@ pub(super) fn command(project: &Project, dir: &Path) -> String {
 }
 
 /// A flake in Git sees only files in the index. mise leaves the index alone.
+/// Some projects ignore flake.lock, which `git add` refuses without -f.
 fn warn_untracked(project: &Project, dir: &Path) -> Result<()> {
     if project.is_untracked(&project.flake_dir.join("flake.lock"))? {
         warn!(
-            "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add flake.lock`",
+            "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add -f flake.lock`",
             display_path(dir.join("flake.lock")),
             quoted(&dir.to_string_lossy())
         );

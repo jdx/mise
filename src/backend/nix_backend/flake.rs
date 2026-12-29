@@ -640,7 +640,7 @@ fn explain(
         } else if !lock_is_used {
             format!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
-                 `git -C {shell_dir} add flake.lock`"
+                 `git -C {shell_dir} add -f flake.lock`"
             )
         } else {
             format!(
