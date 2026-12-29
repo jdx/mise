@@ -511,7 +511,12 @@ mkdocs = "^1.0"
                 "[project]\nname = 'app'\ndependencies = ['numpy {from}']\n"
             ));
             let ceilings = manifests.with_ceiling(&[], &Default::default()).unwrap();
-            let plan = manifests.raise(&ceilings, |_| vec!["2.0.1", "2.2.0"], |_| locked.into());
+            let plan = manifests.raise(
+                manifests.root(),
+                &ceilings,
+                |_| vec!["2.0.1", "2.2.0"],
+                |_| locked.into(),
+            );
             let changes = plan.unwrap().changes;
             let changes = changes
                 .iter()
