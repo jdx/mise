@@ -2,8 +2,8 @@
 use super::{AubeLock, UvLock, hash_canonical_toml};
 use crate::config::config_file::config_root::is_link;
 use crate::config::skip_config_on_share;
-use eyre::{Result, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -175,7 +175,7 @@ impl<T: NativeGraph> GraphRef<T> {
                 })
                 .as_ref()
                 .map_err(|e| {
-                    eyre!(
+                    err!(
                         "dependency sidecar {}: {e}; run `mise lock` to repair it",
                         dir.display()
                     )
@@ -188,9 +188,9 @@ impl<T: NativeGraph> GraphRef<T> {
             return Ok(self.clone());
         };
         let text = read_sidecar_file(base, &dir.join(T::GRAPH_FILE))
-            .map_err(|e| eyre!("dependency sidecar {}: {e}; run `mise lock`", dir.display()))?;
+            .map_err(|e| err!("dependency sidecar {}: {e}; run `mise lock`", dir.display()))?;
         let graph = T::read(base, dir, normalize_newlines(&text).into_owned())
-            .map_err(|e| eyre!("dependency sidecar {}: {e}; run `mise lock`", dir.display()))?;
+            .map_err(|e| err!("dependency sidecar {}: {e}; run `mise lock`", dir.display()))?;
         Ok(Self::Inline {
             graph,
             dir: Some(dir.clone()),
@@ -243,7 +243,7 @@ impl<T: NativeGraph> GraphRef<T> {
     pub(crate) fn pointer(&self, base: &Path) -> Result<toml::Value> {
         let dir = self
             .dir()
-            .ok_or_else(|| eyre!("dependency sidecar has not been prepared"))?;
+            .ok_or_else(|| err!("dependency sidecar has not been prepared"))?;
         let relative = dir.strip_prefix(absolute(base))?;
         let path = relative
             .components()
@@ -939,7 +939,7 @@ impl SidecarWrites {
         for (target, text) in &self.files {
             let parent = target
                 .parent()
-                .ok_or_else(|| eyre!("invalid sidecar file path"))?;
+                .ok_or_else(|| err!("invalid sidecar file path"))?;
             if let Some(ancestor) = symlink_below(&self.dir, parent) {
                 bail!(
                     "refusing to write dependency sidecar through symlink {}",

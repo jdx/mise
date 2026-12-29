@@ -38,6 +38,33 @@ assert_contains "echo '$out'" "removing what only the build of /nix/store/"
 [[ -z $(find "$records" -name '.removing-*') ]] || fail "deleted files are left"
 assert_contains "mise x -- sample" "sample 5.0"
 
+# Also if it was killed while it deleted them, and the tool was installed again since.
+assert_succeed "mise uninstall nix:sample@5.0"
+want 7.0
+assert_succeed "mise install"
+work=$(dirname "$(find "$local_builds" -name store -not -empty -path '*/store')")
+cp -a "$work/store" "$nix_tmp/saved"
+inode=$(stat -c %i "$work/store")
+gc >/dev/null
+mv "$nix_tmp/saved" "$records/.removing-$(basename "$work")-store-$inode"
+assert_succeed "mise install --force"
+assert_not_contains "echo '$(gc)'" "cannot clean up local Nix builds"
+[[ -z $(find "$records" -name '.removing-*') ]] || fail "deleted files are left"
+assert_contains "mise x -- sample" "sample 7.0"
+assert_succeed "mise uninstall nix:sample@7.0"
+want 5.0
+assert_succeed "mise install"
+
+# While the folder of installed tools is away, as on a disk that is not mounted, nothing says
+# that they were uninstalled.
+mv "$MISE_DATA_DIR/installs" "$MISE_DATA_DIR/away"
+used 8
+gc >/dev/null
+[[ ! -e $MISE_DATA_DIR/installs ]] || rm -r "$MISE_DATA_DIR/installs"
+mv "$MISE_DATA_DIR/away" "$MISE_DATA_DIR/installs"
+assert_contains "$slot/5.0/bin/sample" "sample 5.0"
+assert_contains "$slot/4.0/bin/sample" "sample 4.0"
+
 # The build of an uninstalled tool goes after a week, that of an installed one stays.
 assert_succeed "mise uninstall nix:sample@5.0"
 kept=$(outputs)
@@ -82,3 +109,18 @@ unused_for 8
 assert_contains "echo '$(gc)'" "mise-e2e-sample-6.0, as no installed tool uses it"
 [[ $(inputs) == 0 ]] || fail "the inputs of an uninstalled tool are still there"
 assert_contains "$slot/4.0/bin/sample" "sample 4.0"
+
+# A folder of a build that can't be read stops neither the other builds nor the store cleanup.
+if [[ $EUID != 0 ]]; then
+  want 8.0
+  assert_succeed "mise install"
+  bad=$(find "$local_builds" -mindepth 1 -maxdepth 1 ! -exec test -e {}/.spent \; -print -quit)
+  good=$(gc --dry-run)
+  chmod 300 "$bad"
+  assert_fail_contains "mise nix store gc --dry-run" "$bad"
+  out=$(gc)
+  chmod 700 "$bad"
+  assert_contains "echo '$out'" "removing what only the build of /nix/store/"
+  [[ $good != *"Nix objects"* || $out == *"Nix objects"* ]] || fail "no store cleanup: $out"
+  [[ $(inputs) == 0 ]] || fail "the inputs of another tool are still there"
+fi

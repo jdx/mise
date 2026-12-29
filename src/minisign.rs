@@ -34,7 +34,7 @@ pub fn verify_for_file(pub_key: &str, data: &[u8], sig: &str, filename: &str) ->
     if let Some(signed) = signed_filename(signature.trusted_comment())
         && signed != filename
     {
-        eyre::bail!(
+        jdx_err::bail!(
             "minisign signature was made for {signed}, not for the downloaded {filename}; \
              the download host served a file signed for another release"
         );

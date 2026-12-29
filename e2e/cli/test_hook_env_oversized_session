@@ -15,3 +15,15 @@ assert_fail "cd project && mise hook-env -s bash" "__MISE_SESSION would be"
 # directory's environment, so it is left as it was rather than half updated.
 assert_empty "cd project && mise hook-env -s bash 2>/dev/null || true"
 assert_succeed "mise hook-env -s bash --force"
+
+# A refused update does not start the hook_env.cache_ttl window, so the next prompt says it again.
+mkdir ttl
+cd ttl
+export MISE_HOOK_ENV_CACHE_TTL=2s
+echo 'env.SMALL = "1"' >mise.toml
+eval "$(mise hook-env -s bash)"
+assert "echo $SMALL" "1"
+sleep 2.1
+echo "env.LARGE = '$(printf '%0140000d' 0)'" >mise.toml
+assert_fail "mise hook-env -s bash" "LARGE would be"
+assert_fail "mise hook-env -s bash" "LARGE would be"

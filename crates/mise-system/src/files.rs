@@ -25,9 +25,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -138,7 +138,7 @@ impl FileMode {
 /// same syntax `[bootstrap.files]` accepts for `mode`.
 pub(crate) fn parse_permissions(value: &str) -> Result<u32> {
     crate::managed_files::parse_mode(Some(value), 0).map_err(|_| {
-        eyre::eyre!(
+        jdx_err::err!(
             "permissions must be an octal string between \"0000\" and \"7777\", got {value:?}"
         )
     })
@@ -401,7 +401,7 @@ fn validate_file_variants(
             mise_util::tera::get_tera_without_exec(None)
                 .validate_template_syntax("variant target", destination)
                 .map_err(|err| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "variant target {destination:?}: {}",
                         mise_util::tera::error_chain(&err)
                     )
@@ -547,7 +547,7 @@ fn record_entry_template_error(
     group: Option<&str>,
     target: &str,
     config: &Path,
-    err: &eyre::Report,
+    err: &jdx_err::Report,
 ) {
     let section = match group {
         Some(group) => format!("[dotfile_groups.{group}.entries]"),
@@ -643,7 +643,7 @@ pub fn files_from_config_files_strict(config_files: &ConfigMap) -> Result<Vec<Fi
 /// Note a `source` or `target` template that did not render. The entry is
 /// skipped, which would let an inherited one deploy in its place, so
 /// [`check_template_errors`] fails the commands that act on dotfiles.
-pub(crate) fn record_template_error(group: Option<&str>, message: String, err: &eyre::Report) {
+pub(crate) fn record_template_error(group: Option<&str>, message: String, err: &jdx_err::Report) {
     TEMPLATE_ERRORS.with_borrow_mut(|errors| {
         if !errors
             .iter()
@@ -760,8 +760,8 @@ fn unrendered(
     template: &str,
     origin: &ResourceOrigin,
     vars: &PathVars,
-    err: &eyre::Report,
-) -> eyre::Report {
+    err: &jdx_err::Report,
+) -> jdx_err::Report {
     UnrenderedPath {
         message: err.to_string(),
         what,
@@ -789,7 +789,7 @@ fn render_path_template(
     }
     let mut tera = mise_util::tera::get_tera_without_exec(origin.config.parent());
     crate::host::render_config_str(&mut tera, template, &ctx, &origin.config).map_err(|err| {
-        eyre::eyre!(
+        jdx_err::err!(
             "{what} {template:?}: {}",
             mise_util::tera::error_chain(&err)
         )
@@ -1426,13 +1426,13 @@ fn composed_file_footprint_conflict(
     path: &Path,
     first: &FileRequest,
     second: &FileRequest,
-) -> eyre::Report {
+) -> jdx_err::Report {
     let kind = if first.mode == FileMode::SymlinkEach && second.mode == FileMode::SymlinkEach {
         "symlink-each"
     } else {
         "dotfile"
     };
-    eyre::eyre!(
+    jdx_err::err!(
         "conflicting {kind} declarations for {}\n\n  first:\n    {}\n\n  second:\n    {}",
         path.display(),
         footprint_conflict_origin(first),
@@ -1668,7 +1668,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                 let mode = match mode.as_deref() {
                     Some(TRACK_LOCAL) => FileMode::Track,
                     Some(value) => FileMode::parse(value).ok_or_else(|| {
-                        eyre::eyre!("unknown dotfile mode {value:?} for {target}")
+                        jdx_err::err!("unknown dotfile mode {value:?} for {target}")
                     })?,
                     None => default_mode(),
                 };
@@ -1725,7 +1725,7 @@ pub(crate) fn validate_incoming_files(config_files: &ConfigMap) -> Result<()> {
                 }
                 if let Some(permissions) = &permissions {
                     parse_permissions(permissions)
-                        .map_err(|err| eyre::eyre!("dotfile {target}: {err}"))?;
+                        .map_err(|err| jdx_err::err!("dotfile {target}: {err}"))?;
                     let declared = if permissions_only {
                         None
                     } else if content.is_some() {
@@ -3094,7 +3094,7 @@ pub(crate) fn dotfiles_root() -> PathBuf {
 pub fn implied_source(target: &Path) -> Result<PathBuf> {
     let home: &Path = &dirs::TILDE_HOME;
     let rel = mise_util::path::strip_prefix_fs(target, home).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "source is required for targets outside the home directory {}: {}",
             home.display(),
             target.display_user()
@@ -3742,7 +3742,7 @@ fn check_permissions(req: &FileRequest, content: Result<FileState>) -> Result<Fi
     content
 }
 
-fn is_permission_denied(err: &eyre::Report) -> bool {
+fn is_permission_denied(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| {
         cause
             .downcast_ref::<std::io::Error>()
@@ -4148,7 +4148,7 @@ pub(crate) fn render_template(
     let rendered = secrets
         .render_dotfile(config, &raw, &req.base, &req.origin.config)
         .map_err(|err| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "[dotfiles].\"{}\": failed to render template {}: {err:#}",
                 req.target_raw,
                 req.source.display_user()
@@ -4162,7 +4162,7 @@ pub fn render_template_for_oci(config: &Config, req: &FileRequest) -> Result<Str
     let rendered =
         SecretValues::render_dotfile_for_oci(config, &raw, &req.base, &req.origin.config).map_err(
             |err| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "[dotfiles].\"{}\": failed to render template {}: {err:#}",
                     req.target_raw,
                     req.source.display_user()
@@ -4217,7 +4217,7 @@ fn read_fnox_file(req: &FileRequest) -> Result<String> {
         );
     }
     String::from_utf8(output.stdout)
-        .map_err(|_| eyre::eyre!("{}: fnox returned content that is not UTF-8", context()))
+        .map_err(|_| jdx_err::err!("{}: fnox returned content that is not UTF-8", context()))
 }
 
 /// Write `content` to a new file at `path` that only its owner can read from
@@ -5412,7 +5412,8 @@ fn empty_render_target(req: &FileRequest) -> Result<EmptyRenderTarget> {
     })
 }
 
-pub(crate) fn link_points_to(source: &Path, target: &Path) -> bool {
+/// Whether `target` is a link to `source`, by whatever path its text gets there.
+pub fn link_points_to(source: &Path, target: &Path) -> bool {
     if !target.is_symlink() {
         return false;
     }
@@ -5797,6 +5798,44 @@ impl<'a> DirectoryCapture<'a> {
         Ok(self.split(self.stored, false)?.0)
     }
 
+    /// Whether a capture of single files leaves `rel`, in the live directory,
+    /// where it is. It would be stored as `stored`. See [`Self::split`].
+    pub fn leaves_out(&self, rel: &Path, stored: &Path, is_dir: bool) -> Result<bool> {
+        let live = self.live.join(rel);
+        let entry_inside = |e: &&FileRequest| e.target != live && e.target.starts_with(&live);
+        if is_dir && self.nested.iter().any(entry_inside) {
+            return Ok(false);
+        }
+        Ok(self.excludes(rel, &live)? || self.excludes(stored, &live)?)
+    }
+
+    /// Where the source holds, or would hold, the path `rel` in the live
+    /// directory: the opposite of [`Self::live_path`].
+    pub fn stored_path(&self, rel: &Path) -> PathBuf {
+        let mut live = PathBuf::new();
+        let mut stored = PathBuf::new();
+        for name in rel.components() {
+            let dotted = self.dot_prefix_in(&self.live.join(&live));
+            live.push(name);
+            let depth = live.components().count();
+            // an entry says how it is spelled, and so does one deeper in it
+            let declared = self
+                .captured
+                .iter()
+                .filter(|(entry, _)| *entry == live || dotted && entry.starts_with(&live))
+                .map(|(_, source)| source.components().take(depth).collect::<PathBuf>())
+                .find(|source| source.parent() == Some(&stored));
+            stored = declared.unwrap_or_else(|| {
+                stored.join(crate::dotfile_groups::source_rel_for(
+                    &self.stored.join(&stored),
+                    Path::new(name.as_os_str()),
+                    dotted,
+                ))
+            });
+        }
+        stored
+    }
+
     /// Whether the live directory holds excluded files and no others.
     pub fn holds_only_excluded(&self) -> Result<bool> {
         let (excluded, others) = self.split(self.live, false)?;
@@ -6115,7 +6154,7 @@ impl<'a> DirectoryCapture<'a> {
 /// to leave out**, so a path only that older reading drops is still
 /// dropped, with a warning to write `**` instead. When this is removed,
 /// bump `history::tracked::MATCHER_VERSION`: exclusions then match less.
-pub(crate) fn is_excluded(rel: &Path, patterns: &[glob::Pattern]) -> bool {
+pub fn is_excluded(rel: &Path, patterns: &[glob::Pattern]) -> bool {
     if is_selected(rel, patterns) {
         return true;
     }
@@ -6202,8 +6241,8 @@ pub fn directory_source_files(req: &FileRequest) -> Result<Vec<(PathBuf, PathBuf
 
 /// `dot_prefix` renames paths inside a directory; a single file keeps the
 /// target its entry names, so the option would silently do nothing.
-fn dot_prefix_file_source(req: &FileRequest) -> eyre::Report {
-    eyre::eyre!(
+fn dot_prefix_file_source(req: &FileRequest) -> jdx_err::Report {
+    jdx_err::err!(
         "[dotfiles].\"{}\": dot_prefix requires the source to be a directory: {}",
         req.target_raw,
         req.source.display_user()
@@ -6651,7 +6690,7 @@ fn git_tracked_paths(source: &Path) -> Result<Vec<GitTrackedPath>> {
                 .iter()
                 .position(|byte| *byte == b'\t')
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "unexpected git ls-files output for {}",
                         source.display_user()
                     )
@@ -11032,7 +11071,7 @@ fn link_path(
 /// the link's directory is itself reached through a symlink). Otherwise the
 /// path runs between the canonical locations, and if even that cannot be
 /// worked out the link stays absolute.
-fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
+pub fn relative_link_path(source: &Path, target: &Path) -> PathBuf {
     let Some(parent) = target.parent() else {
         return source.to_path_buf();
     };

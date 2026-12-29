@@ -416,7 +416,7 @@ impl ResolvedToolOptions {
     /// another machine sharing a remote cache a different key for the same config.
     /// [`NON_TASK_RESULT_OPT_KEYS`] and credentials are left out: a rotated token
     /// should not rerun every task.
-    pub(crate) fn task_cache_options(&self) -> eyre::Result<Option<serde_json::Value>> {
+    pub(crate) fn task_cache_options(&self) -> jdx_err::Result<Option<serde_json::Value>> {
         let options = self.options_from_sources(&[
             ToolOptionSource::Registry,
             ToolOptionSource::BackendAlias,

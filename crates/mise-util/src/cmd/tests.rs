@@ -278,7 +278,7 @@ fn test_failure_output_tail_discards_oldest_output() {
         lines.first().unwrap(),
         super::FAILURE_OUTPUT_TRUNCATED_NOTICE
     );
-    assert!(!lines.contains(&"0000000".to_string()));
+    assert!(!lines.iter().any(|i| i == "0000000"));
     assert_eq!(lines.last().unwrap(), "0008192");
 }
 

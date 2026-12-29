@@ -200,7 +200,7 @@ impl PathEnv {
 }
 
 impl FromStr for PathEnv {
-    type Err = eyre::Error;
+    type Err = jdx_err::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Self::from_path_str(s))

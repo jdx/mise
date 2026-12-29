@@ -13,11 +13,11 @@ use crate::runtime_symlinks::is_runtime_symlink;
 use crate::{backend, parallel};
 pub use builder::{ConfigScope, PROJECT_TOOLS_ONLY_ENV, ProjectToolsOnly, ToolsetBuilder};
 use console::truncate_str;
-use eyre::{Result, WrapErr, bail};
 pub use flake_layer::{FlakeEnv, FlakePosition};
 use helpers::TVTuple;
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use outdated_info::OutdatedInfo;
 pub use outdated_info::is_outdated_version;
 use petgraph::Direction;
@@ -259,7 +259,7 @@ impl Toolset {
     }
 
     #[async_backtrace::framed]
-    pub async fn resolve(&mut self, config: &Arc<Config>) -> eyre::Result<()> {
+    pub async fn resolve(&mut self, config: &Arc<Config>) -> jdx_err::Result<()> {
         self.resolve_with_opts(config, &Default::default()).await
     }
 
@@ -268,7 +268,7 @@ impl Toolset {
         &mut self,
         config: &Arc<Config>,
         opts: &ResolveOptions,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         self.resolve_with_progress(config, opts, false).await
     }
 
@@ -277,7 +277,7 @@ impl Toolset {
         config: &Arc<Config>,
         opts: &ResolveOptions,
         show_progress: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let mut progress = show_progress
             .then(|| {
                 // A lazy tool left for its first run is not looked up, so listing
@@ -318,7 +318,7 @@ impl Toolset {
                 // problem worth a warning or a failed progress row.
                 let os_excluded =
                     !tvl.requests.is_empty() && tvl.requests.iter().all(|r| !r.is_os_supported());
-                let ignorable = |err: &eyre::Report| {
+                let ignorable = |err: &jdx_err::Report| {
                     Error::is_not_in_lockfile(err) && (!opts.warn_not_in_lockfile || os_excluded)
                 };
                 if let Some(reporter) = reporter {
@@ -335,7 +335,9 @@ impl Toolset {
                     }
                     // A tracked project's failure is counted into the scan's
                     // summary instead of warned about on its own.
-                    if ignorable(&err) || crate::config::count_quiet_tracked_problem() {
+                    if ignorable(&err)
+                        || crate::config::count_quiet_tracked_problem(resolution_problem(&err))
+                    {
                         debug!("Failed to resolve tool version list for {ba}: {err}");
                     } else {
                         // warn_once: a command may resolve the same toolset more than
@@ -606,7 +608,7 @@ impl Toolset {
     pub fn list_versions_by_plugin(&self) -> Vec<(Arc<dyn Backend>, &ToolVersionList)> {
         self.versions
             .iter()
-            .flat_map(|(ba, tvl)| eyre::Ok((ba.backend()?, tvl)))
+            .flat_map(|(ba, tvl)| jdx_err::Ok((ba.backend()?, tvl)))
             .collect()
     }
 
@@ -1281,6 +1283,19 @@ fn remember(
     }
 }
 
+fn resolution_problem(err: &jdx_err::Report) -> &'static str {
+    for cause in err.chain() {
+        if let Some(feature) = cause.downcast_ref::<mise_settings::ExperimentalDisabled>() {
+            return if feature.0 == mise_config::experimental::GITHUB_WORKFLOW_ARTIFACTS.what {
+                "experimental workflow artifacts disabled"
+            } else {
+                "experimental feature disabled"
+            };
+        }
+    }
+    "tool version resolution failed"
+}
+
 /// Says that versions which these configs need can go, before they do.
 fn report_unknown_needs(unknown: &[(PathBuf, ReadProblem)]) {
     const SHOWN: usize = 10;
@@ -1288,7 +1303,7 @@ fn report_unknown_needs(unknown: &[(PathBuf, ReadProblem)]) {
     for (path, problem) in unknown {
         let config = format!("{} ({problem})", display_path(path));
         debug!("it is not known what {config} needs");
-        if !crate::config::count_quiet_tracked_problem() {
+        if !crate::config::count_quiet_tracked_problem("required versions unknown") {
             shown.push(config);
         }
     }
@@ -3053,6 +3068,24 @@ mod tests {
     use crate::args::BackendArg;
     use crate::backend::arg_to_backend;
     use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
+
+    #[test]
+    fn tracked_resolution_cause_omits_the_project_and_raw_error() {
+        let err = jdx_err::Report::new(mise_settings::ExperimentalDisabled(
+            mise_config::experimental::GITHUB_WORKFLOW_ARTIFACTS
+                .what
+                .to_owned(),
+        ))
+        .wrap_err("private project");
+        assert_eq!(
+            resolution_problem(&err),
+            "experimental workflow artifacts disabled"
+        );
+        assert_eq!(
+            resolution_problem(&jdx_err::err!("private error")),
+            "tool version resolution failed"
+        );
+    }
 
     #[test]
     fn test_prune_exclude_matches_short_and_full_names() {

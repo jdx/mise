@@ -341,6 +341,31 @@ fn an_out_link_keeps_one_of_several_builds_with_the_same_output() -> Result<()> 
 }
 
 #[test]
+fn an_out_link_rather_keeps_a_build_with_its_inputs() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let link = fixture.data.join("result");
+    let place = (&*fixture.root, &*fixture.data);
+    let emptied = fixture.build(1, "default", "one", 30)?;
+    fixture.output(&emptied, &link)?;
+    generation::mark_spent(&emptied)?;
+    super::super::remove_inputs(place.0, place.1, Pass::Automatic)?;
+    fixture.build(2, "default", "last", 0)?;
+    // Better than none.
+    assert_eq!(fixture.collect()?, 0);
+    let complete = fixture.build(3, "default", "two", 60)?;
+    fixture.output(&complete, &link)?;
+    assert_eq!(fixture.collect()?, 1);
+    assert!(complete.exists() && !emptied.exists());
+    // Its inputs are about to go.
+    let spent = fixture.build(4, "default", "three", 30)?;
+    fixture.output(&spent, &link)?;
+    generation::mark_spent(&spent)?;
+    assert_eq!(fixture.collect()?, 1);
+    assert!(complete.exists() && !spent.exists());
+    Ok(())
+}
+
+#[test]
 fn keeps_the_builds_that_the_command_is_about_to_use() -> Result<()> {
     let fixture = Fixture::new()?;
     let old = fixture.build(1, "default", "one", 90)?;
@@ -554,9 +579,9 @@ fn unfinished_builds_are_removed_at_once_but_not_through_a_link() -> Result<()> 
     fs::rename(&elsewhere, &local)?;
     // A build that runs holds the root, which does not matter here.
     let _held = hold(&fixture.root)?;
-    assert_eq!(remove(true)?, 1);
+    assert_eq!(remove(true)?.0, 1);
     assert!(killed.exists());
-    assert_eq!(remove(false)?, 1);
+    assert_eq!(remove(false)?.0, 1);
     assert!(!killed.exists() && build.join("a".repeat(16)).exists());
     Ok(())
 }
@@ -581,6 +606,153 @@ fn on_demand_takes_the_inputs_of_a_tool_that_works() -> Result<()> {
     assert!(interrupted(&fixture.root.join("runtime/builds"))?.is_empty());
     assert!(other.join("a".repeat(16)).join("store").exists());
     assert_eq!(run(false)?, 0);
+    Ok(())
+}
+
+#[test]
+fn inputs_go_again_after_an_interrupted_removal_and_a_new_install() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let tool = fixture.finished(1)?;
+    generation::mark_spent(&tool)?;
+    // Stopped before it deleted them.
+    let builds = fixture.root.join("runtime/builds");
+    let records = Records::open(&fixture.root)?;
+    let place = (&*records.dir, REMOVING);
+    assert_eq!(
+        generation::take_inputs(&fixture.data, &tool, place)?.len(),
+        1
+    );
+    drop(records);
+    // The install makes the folders again, for the finished build.
+    let store = tool.join("a".repeat(16)).join("store");
+    private_dir(&store)?;
+    generation::mark_spent(&tool)?;
+    let place = (&*fixture.root, &*fixture.data);
+    let pass = Pass::OnDemand { dry_run: false };
+    let (_, errors) = super::super::remove_finished(place.0, place.1, fixture.now, None, pass);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!store.exists() && interrupted(&builds)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_failed_step_does_not_stop_the_others() -> Result<()> {
+    let fixture = Fixture::new()?;
+    // Its inputs can't be found, as its pin is damaged.
+    let broken = fixture.finished(1)?;
+    generation::mark_spent(&broken)?;
+    write_private(&fixture.pin(&broken), b"damaged")?;
+    fixture.build(2, "one", "old", 9)?;
+    fixture.build(3, "one", "new", 8)?;
+    let left = fixture.root.join("runtime/builds/.removing-a-store");
+    private_dir(left.parent().unwrap())?;
+    fs::create_dir(&left)?;
+    let pass = Pass::OnDemand { dry_run: false };
+    let run =
+        || super::super::remove_finished(&fixture.root, &fixture.data, fixture.now, None, pass);
+    let (count, errors) = run();
+    assert_eq!((count, errors.len()), (1, 1), "{errors:?}");
+    assert!(!left.exists() && broken.exists());
+    // Whoever asked has to know.
+    assert!(super::super::all_done(errors).is_err());
+    assert!(super::super::all_done(Vec::new()).is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_build_that_cannot_be_read_does_not_keep_the_others() -> Result<()> {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let fixture = Fixture::new()?;
+    let bad = fixture.build(1, "one", "same", 0)?;
+    fixture.build(2, "two", "old", 9)?;
+    fixture.build(3, "two", "new", 8)?;
+    // Its files can be opened, but not listed.
+    fs::set_permissions(&bad, fs::Permissions::from_mode(0o300))?;
+    let place = (&*fixture.root, &*fixture.data);
+    let local = fixture.root.join("runtime/local");
+    let left = || -> Result<usize> { Ok(fs::read_dir(&local)?.count()) };
+    let run = |pass| collect(place, fixture.now, None, pass).unwrap_err();
+    let err = run(Pass::OnDemand { dry_run: true });
+    assert!(err.to_string().contains(bad.to_str().unwrap()), "{err}");
+    assert_eq!(left()?, 3);
+    drop(run(Pass::OnDemand { dry_run: false }));
+    assert_eq!(left()?, 2);
+    // It is still an error when there is nothing else to do, and on its own too.
+    fixture.build(2, "two", "old", 9)?;
+    drop(run(Pass::Automatic));
+    assert_eq!(left()?, 2);
+    drop(run(Pass::Automatic));
+    private_dir(&bad)
+}
+
+#[test]
+fn a_tool_with_a_damaged_pin_does_not_keep_the_inputs_of_others() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let tools = [
+        fixture.finished(1)?,
+        fixture.finished(2)?,
+        fixture.finished(3)?,
+    ];
+    for tool in &tools {
+        generation::mark_spent(tool)?;
+    }
+    write_private(&fixture.pin(&tools[1]), b"damaged")?;
+    let place = (&*fixture.root, &*fixture.data);
+    let pass = Pass::OnDemand { dry_run: false };
+    let err = super::super::remove_inputs(place.0, place.1, pass).unwrap_err();
+    assert!(
+        err.to_string().contains(tools[1].to_str().unwrap()),
+        "{err}"
+    );
+    let kept = tools.map(|tool| tool.join("a".repeat(16)).join("store").exists());
+    assert_eq!(kept, [false, true, false]);
+    Ok(())
+}
+
+#[test]
+fn a_failed_output_cleanup_does_not_skip_the_local_builds() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.build(1, "one", "old", 9)?;
+    fixture.build(2, "one", "new", 8)?;
+    // The time of the last cleanup of outputs can't be written.
+    let records = fixture.root.join("runtime/builds");
+    private_dir(&records)?;
+    fs::create_dir(records.join(".last-gc"))?;
+    let later = fixture.now + DAY * 2;
+    let place = (&*fixture.root, &*fixture.data);
+    let run = super::super::remove_finished;
+    let (count, errors) = run(place.0, place.1, later, None, Pass::Automatic);
+    assert_eq!((count, errors.len()), (1, 1), "{errors:?}");
+    Ok(())
+}
+
+#[test]
+fn a_dry_run_lists_a_tool_once() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let flake = fixture.data.join(generation::TOOLS).join("b".repeat(64));
+    fs::create_dir_all(&flake)?;
+    let tool = fixture.finished(1)?;
+    Origin::new((&flake, b""), "one", "default", "package")?.write(&tool)?;
+    let link = fixture.data.join("installed");
+    let output = fixture.output(&tool, &link)?;
+    fs::remove_file(&link)?;
+    let id = prefix_id(&output).unwrap();
+    write_private(&fixture.pin(&tool).with_extension("build"), id.as_bytes())?;
+    fixture.used(&tool, 0)?;
+    let later = fixture.now + DAY * 9;
+    let place = (&*fixture.root, &*fixture.data);
+    let run = |dry_run| collect(place, later, None, Pass::OnDemand { dry_run });
+    // With its inputs, there is more to remove than the output.
+    assert_eq!(run(true)?, 1);
+    generation::mark_spent(&tool)?;
+    assert_eq!(run(true)?, 0);
+    let pass = Pass::OnDemand { dry_run: false };
+    let (count, errors) = super::super::remove_finished(place.0, place.1, later, None, pass);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(count, 0);
+    assert!(!output.exists() && !tool.exists());
     Ok(())
 }
 

@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::Serialize;
 
 use crate::resource::{ResourceAction, ResourceId, ResourcePlan};

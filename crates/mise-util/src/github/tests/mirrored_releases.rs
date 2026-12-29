@@ -22,7 +22,7 @@ async fn paginate_canned(
     pages: Vec<Option<crate::versions_host::GithubReleasesPage>>,
     require_assets: bool,
     list_all: bool,
-) -> (eyre::Result<Option<Vec<String>>>, Vec<u32>) {
+) -> (jdx_err::Result<Option<Vec<String>>>, Vec<u32>) {
     let pages = std::sync::Mutex::new(pages.into_iter().map(Some).collect::<Vec<_>>());
     let requested = std::sync::Mutex::new(vec![]);
     let releases = paginate_mirrored_releases(require_assets, list_all, |page| {
@@ -128,7 +128,7 @@ async fn test_mirrored_releases_never_mix_sources() {
 #[tokio::test]
 async fn test_mirrored_releases_surface_a_failed_page() {
     let releases = paginate_mirrored_releases(false, false, |_| async {
-        Err::<Option<crate::versions_host::GithubReleasesPage>, _>(eyre::eyre!("502"))
+        Err::<Option<crate::versions_host::GithubReleasesPage>, _>(jdx_err::err!("502"))
     })
     .await;
     assert!(releases.is_err());
@@ -195,7 +195,7 @@ fn tags_page(names: &[&str], next_page: Option<u32>) -> crate::versions_host::Gi
 async fn paginate_tags_canned(
     pages: Vec<Option<crate::versions_host::GithubTagsPage>>,
     list_all: bool,
-) -> (eyre::Result<Option<Vec<String>>>, Vec<u32>) {
+) -> (jdx_err::Result<Option<Vec<String>>>, Vec<u32>) {
     let pages = std::sync::Mutex::new(pages.into_iter().map(Some).collect::<Vec<_>>());
     let requested = std::sync::Mutex::new(vec![]);
     let tags = paginate_mirrored_tags(list_all, |page| {
@@ -314,7 +314,7 @@ fn test_newest_stable_if_fresh() {
 async fn test_stale_copy_stands_in_while_mise_versions_is_unavailable() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("releases.msgpack.z");
-    let unavailable = |status| -> eyre::Result<Vec<String>> {
+    let unavailable = |status| -> jdx_err::Result<Vec<String>> {
         Err(crate::versions_host::VersionsHostUnavailable {
             status,
             message: "mise-versions answered".to_string(),
@@ -344,8 +344,8 @@ async fn test_stale_copy_stands_in_while_mise_versions_is_unavailable() {
             .is_err()
     );
     assert!(
-        cached_or_stale(&stale(), async || -> eyre::Result<Vec<String>> {
-            Err(eyre::eyre!("bad data"))
+        cached_or_stale(&stale(), async || -> jdx_err::Result<Vec<String>> {
+            Err(jdx_err::err!("bad data"))
         })
         .await
         .is_err()
@@ -420,16 +420,17 @@ async fn test_mirrored_releases_listing_all_pass_unrelated_stable_releases() {
 
 #[test]
 fn test_not_found_survives_the_mirror_then_github_failure() {
-    let mirror = eyre::eyre!("mise-versions timed out");
-    let github =
-        eyre::eyre!("HTTP status client error (404 Not Found) for url (https://api.github.com/x)");
-    let failed: eyre::Report =
+    let mirror = jdx_err::err!("mise-versions timed out");
+    let github = jdx_err::err!(
+        "HTTP status client error (404 Not Found) for url (https://api.github.com/x)"
+    );
+    let failed: jdx_err::Report =
         crate::versions_host::GithubRetryFailed::new("release", &mirror, github).into();
     assert!(crate::versions_host::is_not_found(&failed));
-    let other: eyre::Report = crate::versions_host::GithubRetryFailed::new(
+    let other: jdx_err::Report = crate::versions_host::GithubRetryFailed::new(
         "release",
         &mirror,
-        eyre::eyre!("HTTP status server error (500)"),
+        jdx_err::err!("HTTP status server error (500)"),
     )
     .into();
     assert!(!crate::versions_host::is_not_found(&other));
@@ -437,7 +438,7 @@ fn test_not_found_survives_the_mirror_then_github_failure() {
 
 #[test]
 fn test_a_version_in_a_timeout_message_is_not_a_not_found() {
-    let timeout = eyre::eyre!(
+    let timeout = jdx_err::err!(
         "error sending request for url (https://api.github.com/repos/o/r/releases/tags/1.404.0): timed out"
     );
     assert!(!crate::versions_host::is_not_found(&timeout));
@@ -449,37 +450,37 @@ fn test_the_mirrors_missing_tag_errors_are_not_found() {
         "release 1.2.3 not found (404 from mise-versions.jdx.dev)",
         "release 1.2.3 not found (404 from mise-versions.jdx.dev, which mise asks before api.github.com). If the repository is private, set GITHUB_TOKEN",
     ] {
-        assert!(crate::versions_host::is_not_found(&eyre::eyre!(message)));
+        assert!(crate::versions_host::is_not_found(&jdx_err::err!(message)));
     }
 }
 
 #[test]
 fn test_a_server_error_whose_body_says_404_is_not_a_not_found() {
-    let mirror = eyre::eyre!("mise-versions timed out");
-    let github = eyre::eyre!("HTTP status server error (500): upstream said 404 Not Found");
-    let failed: eyre::Report =
+    let mirror = jdx_err::err!("mise-versions timed out");
+    let github = jdx_err::err!("HTTP status server error (500): upstream said 404 Not Found");
+    let failed: jdx_err::Report =
         crate::versions_host::GithubRetryFailed::new("release", &mirror, github).into();
     assert!(!crate::versions_host::is_not_found(&failed));
 }
 
 #[test]
 fn test_a_server_error_body_quoting_a_client_error_is_not_a_not_found() {
-    let mirror = eyre::eyre!("mise-versions timed out");
-    let github = eyre::eyre!(
+    let mirror = jdx_err::err!("mise-versions timed out");
+    let github = jdx_err::err!(
         "HTTP status server error (502): HTTP status client error (404 Not Found) for url (x)"
     );
-    let failed: eyre::Report =
+    let failed: jdx_err::Report =
         crate::versions_host::GithubRetryFailed::new("release", &mirror, github).into();
     assert!(!crate::versions_host::is_not_found(&failed));
 }
 
 #[test]
 fn test_a_mirror_server_error_quoting_a_client_error_is_not_a_not_found() {
-    let mirror = eyre::eyre!(
+    let mirror = jdx_err::err!(
         "HTTP status server error (500): HTTP status client error (404 Not Found) for url (x)"
     );
-    let github = eyre::eyre!("HTTP status server error (502)");
-    let failed: eyre::Report =
+    let github = jdx_err::err!("HTTP status server error (502)");
+    let failed: jdx_err::Report =
         crate::versions_host::GithubRetryFailed::new("release", &mirror, github).into();
     assert!(!crate::versions_host::is_not_found(&failed));
 }

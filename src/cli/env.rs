@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::config::env_name_matches;
 use crate::env_diff::EnvMap;
 use crate::github::oauth::{EXPORT_MARKER_ENV, is_export_marker};
+use crate::hook_env::replay;
 use crate::shell::{ShellType, get_shell};
 use crate::toolset::{InstallOptions, ResolveOptions, Toolset, ToolsetBuilder};
 use indexmap::IndexSet;
@@ -92,7 +93,7 @@ pub(crate) struct Env {
 impl Env {
     pub(crate) async fn run(self) -> Result<()> {
         if self.require_trust {
-            eyre::ensure!(
+            jdx_err::ensure!(
                 crate::config::config_file::requires_agent_trust(),
                 "failed to enable explicit trust"
             );
@@ -124,7 +125,7 @@ impl Env {
         }
         ts.notify_missing_versions(missing);
 
-        eyre::ensure!(
+        jdx_err::ensure!(
             !self.flake.hook,
             "--hook needs a command: use mise x --flake --hook -- COMMAND"
         );
@@ -208,13 +209,16 @@ impl Env {
         ts: Toolset,
         redacted_keys: &Option<RedactedKeys>,
     ) -> Result<()> {
-        let mut env = ts.env_with_path(config).await?;
+        let mut split = ts.child_env_split(config).await?;
 
         if let Some(keys) = redacted_keys {
-            keys.retain(&mut env);
+            keys.retain(&mut split.env);
         }
 
-        miseprintln!("{}", serde_json::to_string_pretty(&env)?);
+        miseprintln!("{}", serde_json::to_string_pretty(&split.env)?);
+        if replay::is_agent_env(&crate::env::ARGS.read().unwrap()) {
+            replay::save_env(config, &split).await;
+        }
         Ok(())
     }
 
@@ -362,7 +366,7 @@ impl Env {
             .iter()
             .map(|(k, v)| {
                 mise_dotenv::render_var_for_substitution(k, v)
-                    .map_err(|e| eyre::eyre!("cannot write {k} as dotenv: {e}"))
+                    .map_err(|e| jdx_err::err!("cannot write {k} as dotenv: {e}"))
             })
             .collect::<Result<Vec<_>>>()?;
         for line in lines {

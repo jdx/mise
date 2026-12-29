@@ -11,9 +11,9 @@
 //! again. One without a record, from a mise that made none, stays too, and so does one with
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
-use super::{GRACE, Pass, REMOVING, Records, TRANSFORM, older, points_into, prefix_id};
+use super::{Errors, GRACE, Pass, REMOVING, Records, TRANSFORM, older, prefix_id, unused};
 use crate::backend::nix_backend::{gc, roots};
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -102,6 +102,15 @@ impl Selection {
         !records.is_some_and(|records| matches!(records.read(id), Ok(Some(_))))
     }
 
+    /// Whether this goes together with one of `outputs`, as it is all that is left of it.
+    fn goes_with(&self, outputs: &BTreeSet<String>) -> bool {
+        generation::is_only_result(&self.dir)
+            && fs::read(self.pin.with_extension("build")).is_ok_and(|bytes| {
+                let mut ids = outputs.iter();
+                ids.any(|id| bytes.starts_with(id.as_bytes()))
+            })
+    }
+
     /// Remove what refers to this build. The next one of these sources starts anew.
     fn forget(&self) -> Result<()> {
         let build = self.pin.with_extension("build");
@@ -167,13 +176,15 @@ fn selections(root: &Path, data: &Path, now: SystemTime) -> Result<Vec<Selection
     Ok(selections)
 }
 
-/// What can go, as far as the files show that belong to the builds.
+/// What can go, as far as the files show that belong to the builds. One that can't be read
+/// stays, and adds to `errors`.
 fn due<'a>(
     selections: &'a [Selection],
     data: &Path,
     now: SystemTime,
     using: Option<&str>,
-) -> Result<Vec<Due<'a>>> {
+    errors: &mut Errors,
+) -> Vec<Due<'a>> {
     // Of each package or shell, the finished build that was used last.
     let mut last: BTreeMap<&str, &(Origin, SystemTime)> = BTreeMap::new();
     for used in (selections.iter())
@@ -209,12 +220,12 @@ fn due<'a>(
             due.push((selection, reason, vec![selection.dir.clone()]));
             continue;
         }
-        let trees = selection.leftovers(now)?;
-        if !trees.is_empty() {
+        let trees = errors.note(&selection.dir, selection.leftovers(now));
+        if let Some(trees) = trees.filter(|trees| !trees.is_empty()) {
             due.push((selection, Reason::Unpinned, trees));
         }
     }
-    Ok(due)
+    due
 }
 
 fn is_missing(path: &Path) -> bool {
@@ -230,7 +241,7 @@ fn linked(root: &Path, records: &Records) -> Result<BTreeSet<String>> {
         if let Some(id) = prefix_id(&path)
             && let Some(record) = records.read(id)?
             && !is_missing(&root.join(id))
-            && (record.links.iter()).any(|link| points_into(Path::new(link), &root.join(id)))
+            && record.is_linked(&root.join(id))
         {
             linked.insert(record.logical);
         }
@@ -239,7 +250,8 @@ fn linked(root: &Path, records: &Records) -> Result<BTreeSet<String>> {
 }
 
 /// The builds that the outputs of an `--out-link` can be relocated from again. Of several with
-/// the same output, as after a change that it doesn't depend on, the last is enough.
+/// the same output, as after a change that it doesn't depend on, the last is enough. One that
+/// still has its inputs comes before a tool's, which has only its result.
 fn needed<'a>(
     linked: &BTreeSet<String>,
     selections: &'a [Selection],
@@ -254,12 +266,13 @@ fn needed<'a>(
             && selection.is_finished()
         {
             // The folder decides between two of the same time.
-            let build = (*used, &*selection.dir);
+            let complete = !generation::is_only_result(&selection.dir);
+            let build = (complete, *used, &*selection.dir);
             let last = last.entry(output).or_insert(build);
             *last = build.max(*last);
         }
     }
-    last.into_values().map(|(_, dir)| dir).collect()
+    last.into_values().map(|(.., dir)| dir).collect()
 }
 
 /// What can go: that is [due], and no link needs it.
@@ -269,8 +282,9 @@ fn unneeded<'a>(
     selections: &'a [Selection],
     now: SystemTime,
     using: Option<&str>,
+    errors: &mut Errors,
 ) -> Result<Vec<Due<'a>>> {
-    let mut due = due(selections, data, now, using)?;
+    let mut due = due(selections, data, now, using, errors);
     if due.is_empty() {
         return Ok(due);
     }
@@ -315,8 +329,19 @@ pub(super) fn collect(
     if interrupted(&root.join("runtime/builds"))?.is_empty() {
         let records = Records::existing(root)?;
         let selections = selections(root, data, now)?;
-        if unneeded((root, data), records.as_ref(), &selections, now, using)?.is_empty() {
-            return Ok(0);
+        let mut errors = Errors::default();
+        let place = (root, data);
+        if unneeded(
+            place,
+            records.as_ref(),
+            &selections,
+            now,
+            using,
+            &mut errors,
+        )?
+        .is_empty()
+        {
+            return errors.result(0);
         }
     }
     let Some(guard) = pass.lock(root, data)? else {
@@ -333,38 +358,58 @@ pub(super) fn collect(
     if pass == Pass::Automatic {
         doomed.truncate(BATCH);
     }
+    // A dry run left the outputs that a real one has removed by now.
+    let outputs = match &records {
+        Some(records) if dry_run => unused(root, records, now)?.0,
+        _ => Vec::new(),
+    };
+    let outputs = outputs.into_iter().map(|(id, _)| id).collect();
     let mut removed = 0;
     let selections = selections(root, data, now)?;
-    for (selection, reason, trees) in
-        unneeded((root, data), records.as_ref(), &selections, now, using)?
-    {
+    let mut errors = Errors::default();
+    let place = (root, data);
+    for (selection, reason, trees) in unneeded(
+        place,
+        records.as_ref(),
+        &selections,
+        now,
+        using,
+        &mut errors,
+    )? {
         if pass == Pass::Automatic && doomed.len() >= BATCH {
             break;
         }
         let finished = !matches!(reason, Reason::Unpinned);
-        removed += 1;
-        pass.log(root, selection.describe(&reason));
-        if dry_run {
+        if dry_run && finished && selection.goes_with(&outputs) {
             continue;
         }
-        if finished {
-            selection.forget()?;
+        pass.log(root, selection.describe(&reason));
+        if dry_run {
+            removed += 1;
+            continue;
         }
-        for tree in trees {
-            // The rest of several unfinished ones is for a later pass.
-            if pass == Pass::Automatic && doomed.len() >= BATCH {
-                break;
+        let remove = || -> Result<()> {
+            if finished {
+                selection.forget()?;
             }
-            // Any version of mise deletes what has this name.
-            let meta = tree.symlink_metadata()?;
-            let name = format!("{REMOVING}local-{}-{}", meta.dev(), meta.ino());
-            let removing = root.join("runtime/builds").join(name);
-            fs::rename(&tree, &removing)?;
-            doomed.push(removing);
-        }
+            for tree in trees {
+                // The rest of several unfinished ones is for a later pass.
+                if pass == Pass::Automatic && doomed.len() >= BATCH {
+                    break;
+                }
+                // Any version of mise deletes what has this name.
+                let meta = tree.symlink_metadata()?;
+                let name = format!("{REMOVING}local-{}-{}", meta.dev(), meta.ino());
+                let removing = root.join("runtime/builds").join(name);
+                fs::rename(&tree, &removing)?;
+                doomed.push(removing);
+            }
+            Ok(())
+        };
+        removed += usize::from(errors.note(&selection.dir, remove()).is_some());
     }
     if dry_run {
-        return Ok(removed);
+        return errors.result(removed);
     }
     gc::sync_dir(&root.join("runtime/local"))?;
     // As for outputs: no build can reach them any more, so builds can run meanwhile.
@@ -375,7 +420,7 @@ pub(super) fn collect(
             crate::file::remove_all(&path)?;
         }
     }
-    Ok(removed)
+    errors.result(removed)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! rename that prefix. Keep everything outside the package-writable tree.
 pub(in crate::packages) use crate::packages::fingerprint::Verification;
 use crate::packages::fingerprint::{digest, scan};
-use eyre::{Result, ensure, eyre};
+use jdx_err::{Result, ensure, err};
 use rattler_conda_types::RepoDataRecord;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -200,7 +200,7 @@ fn basename(path: &Path) -> Result<String> {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(str::to_owned)
-        .ok_or_else(|| eyre!("invalid temporary Conda prefix"))
+        .ok_or_else(|| err!("invalid temporary Conda prefix"))
 }
 
 pub(super) fn publish(
@@ -403,7 +403,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("group");
         save_records(&dir, &[])?;
-        assert!(publish(&dir, |_| eyre::bail!("interrupted")).is_err());
+        assert!(publish(&dir, |_| jdx_err::bail!("interrupted")).is_err());
         assert!(prefix(&dir, Verification::Metadata)?.is_none());
         let outside = temp.path().join("outside");
         fs::create_dir(&outside)?;

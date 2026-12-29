@@ -1,7 +1,7 @@
 //! Only failures obtaining the channel pointer can be an outage. After
 //! receiving it, every snapshot, manifest and shard is mandatory.
 use super::{INDEX, KEY, LOCK, MARKER, install::HttpStatus, missing};
-use eyre::{Result, ensure};
+use jdx_err::{Result, ensure};
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -153,7 +153,7 @@ pub(super) fn pointer(
     let result = fetch(&key).and_then(|reader| reader.take(257).read_to_end(&mut bytes));
     match result {
         Err(error) if bytes.is_empty() && is_outage(&error) => {
-            Err(eyre::Report::new(error).wrap_err(Unavailable))
+            Err(jdx_err::Report::new(error).wrap_err(Unavailable))
         }
         Err(error) => Err(error.into()),
         Ok(_) => Ok((key, bytes)),

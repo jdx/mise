@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr};
 use roxmltree::Node;
 use serde_json::value::RawValue;
 

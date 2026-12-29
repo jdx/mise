@@ -5,7 +5,7 @@ use std::path::Path;
 #[cfg(nix_store)]
 use {
     super::{Prefix, Runtime},
-    eyre::{Result, ensure},
+    jdx_err::{Result, ensure},
 };
 
 pub(super) const MARKER: &str = ".mise-flake-build";

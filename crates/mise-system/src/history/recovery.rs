@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use sha2::Digest;
 
 use super::journal::{Blob, Capture, JournalEntry, PathSnapshot, PathState};
@@ -298,7 +298,9 @@ fn restore(state_dir: &Path, path: &Path, snapshot: &PathSnapshot) -> Result<()>
         PathSnapshot::File { content, mode } => {
             use std::io::Write;
             let bytes = read_blob(state_dir, content)?;
-            let parent = path.parent().ok_or_else(|| eyre::eyre!("missing parent"))?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| jdx_err::err!("missing parent"))?;
             mise_util::file::create_dir_all(parent)?;
             let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
             temporary.write_all(&bytes)?;

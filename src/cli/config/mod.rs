@@ -2,7 +2,7 @@ use crate::config::{
     ConfigPathOptions, override_config_path, resolve_target_config_path, system_config_path,
     top_toml_config,
 };
-use eyre::Result;
+use jdx_err::Result;
 use std::path::{Path, PathBuf};
 
 mod explain;

@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr};
 
 pub(crate) use mise_config::history::HistoryTomlConfig;
 pub use mise_config::history::OriginTomlConfig;
@@ -21,7 +21,7 @@ pub(crate) fn machine_name() -> Result<Option<String>> {
     else {
         return Ok(None);
     };
-    eyre::ensure!(
+    jdx_err::ensure!(
         super::store::is_valid_machine_name(&name),
         "[history].machine must be 1-63 letters, digits, dots, dashes, or underscores, starting with a letter or digit: {name:?}"
     );
@@ -41,7 +41,7 @@ pub(crate) fn git_email() -> Result<String> {
 
 fn render_git_email(template: &str, hostname: &str) -> Result<String> {
     let email = template.replace("{hostname}", hostname);
-    eyre::ensure!(
+    jdx_err::ensure!(
         email.split('@').count() == 2
             && !email.starts_with('@')
             && !email.ends_with('@')
@@ -69,7 +69,7 @@ pub(crate) fn git_name() -> Result<String> {
 fn render_git_name(template: &str, hostname: &str) -> Result<String> {
     let name = template.replace("{hostname}", hostname);
     // Git strips these from an identity, or rejects a name made only of them.
-    eyre::ensure!(
+    jdx_err::ensure!(
         !name.trim().is_empty()
             && !name.contains('{')
             && !name.contains('}')
@@ -84,14 +84,14 @@ pub(crate) fn file_recipients() -> Result<Vec<String>> {
     for (path, layer) in layers()? {
         if let Some(encryption) = layer.encryption {
             if !crate::host::is_trusted(&path) {
-                eyre::bail!(
+                jdx_err::bail!(
                     "trust the configuration before using its encryption recipients: {}",
                     display_path(&path)
                 );
             }
             recipients = encryption.recipients;
             if recipients.is_empty() {
-                eyre::bail!(
+                jdx_err::bail!(
                     "[history.encryption].recipients must not be empty; configure recipients before capturing encrypted files"
                 );
             }
@@ -108,7 +108,7 @@ pub(crate) fn describe_command() -> Result<Option<String>> {
     if let Some(command) = std::env::var_os("MISE_HISTORY_DESCRIBE_COMMAND") {
         let command = command
             .into_string()
-            .map_err(|_| eyre::eyre!("MISE_HISTORY_DESCRIBE_COMMAND contains invalid Unicode"))?;
+            .map_err(|_| jdx_err::err!("MISE_HISTORY_DESCRIBE_COMMAND contains invalid Unicode"))?;
         return Ok(nonempty_command(command));
     }
 

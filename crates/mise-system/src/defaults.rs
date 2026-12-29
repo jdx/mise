@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 mod dock;
 
-use eyre::Result;
+use jdx_err::Result;
 
 /// The host scope is part of a preference's identity.
 pub(super) fn canonical_domain(domain: &str) -> &str {
@@ -334,7 +334,7 @@ pub struct UnwrittenDomain {
     pub domain: String,
     pub host: HostScope,
     pub keys: Vec<String>,
-    pub error: eyre::Report,
+    pub error: jdx_err::Report,
 }
 
 impl UnwrittenDomain {
@@ -467,7 +467,7 @@ pub(crate) fn write_system_preferences(domain: &str, values: &[SystemPreference]
 
 /// A machine-wide domain is a bundle identifier or `NSGlobalDomain`, never a path.
 fn validate_system_domain(domain: &str) -> Result<()> {
-    eyre::ensure!(
+    jdx_err::ensure!(
         !domain.is_empty()
             && !domain.starts_with('.')
             && !domain.contains('/')
@@ -481,11 +481,11 @@ fn validate_system_domain(domain: &str) -> Result<()> {
 fn validate_requests(requests: &[DefaultsRequest]) -> Result<()> {
     for (i, request) in requests.iter().enumerate() {
         if request.is_system() {
-            eyre::ensure!(
+            jdx_err::ensure!(
                 request.host == HostScope::Any,
                 "system preferences do not support host = \"current\": {request}"
             );
-            eyre::ensure!(
+            jdx_err::ensure!(
                 !request.dock_apps,
                 "Dock applications are per-user preferences: {request}"
             );
@@ -495,7 +495,7 @@ fn validate_requests(requests: &[DefaultsRequest]) -> Result<()> {
             dock::paths(&request.value)?;
         }
         if let Some(path) = &request.path {
-            eyre::ensure!(
+            jdx_err::ensure!(
                 !path.is_empty(),
                 "defaults patch path must not be empty: {request}"
             );
@@ -513,7 +513,7 @@ fn validate_requests(requests: &[DefaultsRequest]) -> Result<()> {
                 (Some(a), Some(b)) => a.starts_with(b) || b.starts_with(a),
                 _ => true,
             };
-            eyre::ensure!(
+            jdx_err::ensure!(
                 !overlaps,
                 "overlapping macOS defaults declarations: {other}; {request}"
             );
@@ -531,7 +531,9 @@ fn selected_value<'a>(
             current = match current {
                 Some(plist::Value::Dictionary(dict)) => dict.get(component),
                 None => return Ok(None),
-                Some(_) => eyre::bail!("expected dictionary along defaults patch path: {request}"),
+                Some(_) => {
+                    jdx_err::bail!("expected dictionary along defaults patch path: {request}")
+                }
             };
         }
     }
@@ -540,11 +542,11 @@ fn selected_value<'a>(
 
 fn patch_value(current: &mut plist::Value, path: &[String], value: plist::Value) -> Result<()> {
     let Some((key, rest)) = path.split_first() else {
-        eyre::bail!("defaults patch path must not be empty");
+        jdx_err::bail!("defaults patch path must not be empty");
     };
     let dict = current
         .as_dictionary_mut()
-        .ok_or_else(|| eyre::eyre!("expected dictionary along defaults patch path"))?;
+        .ok_or_else(|| jdx_err::err!("expected dictionary along defaults patch path"))?;
     if rest.is_empty() {
         dict.insert(key.clone(), value);
     } else {
@@ -587,7 +589,7 @@ fn prepare_writes(
                 path,
                 request.value.to_plist(),
             )
-            .map_err(|err| eyre::eyre!("{request}: {err}"))?;
+            .map_err(|err| jdx_err::err!("{request}: {err}"))?;
         } else {
             writes.insert(key, request.value.to_plist());
         }
@@ -702,7 +704,7 @@ fn write_system_values(domain: &str, values: &[(String, plist::Value)]) -> Resul
 
 #[cfg(not(target_os = "macos"))]
 fn write_system_values(_domain: &str, _values: &[(String, plist::Value)]) -> Result<()> {
-    eyre::bail!("system preferences are only supported on macOS")
+    jdx_err::bail!("system preferences are only supported on macOS")
 }
 
 /// The domain and host scope a `defaults` command needs to reach the plist `apply` writes.
@@ -714,12 +716,12 @@ fn command_target(domain: &str, host: HostScope) -> Result<(String, HostScope)> 
 /// Why `domain` cannot be written yet, when it belongs to a sandboxed app that has
 /// no container.
 #[cfg(target_os = "macos")]
-fn uncontained_error_for(domain: &str, host: HostScope) -> Result<Option<eyre::Report>> {
+fn uncontained_error_for(domain: &str, host: HostScope) -> Result<Option<jdx_err::Report>> {
     macos::uncontained_error_for(domain, host)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn uncontained_error_for(_domain: &str, _host: HostScope) -> Result<Option<eyre::Report>> {
+fn uncontained_error_for(_domain: &str, _host: HostScope) -> Result<Option<jdx_err::Report>> {
     Ok(None)
 }
 
@@ -768,7 +770,7 @@ fn container_plist(
             return Ok(None);
         }
         Err(err) => {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "cannot inspect the sandbox container {}: {err}",
                 container.display()
             ));
@@ -987,7 +989,7 @@ mod macos {
     pub(super) fn uncontained_error_for(
         domain: &str,
         host: HostScope,
-    ) -> Result<Option<eyre::Report>> {
+    ) -> Result<Option<jdx_err::Report>> {
         Ok(locate(domain, host)?
             .uncontained_app
             .map(|app| uncontained_error(domain, &app)))
@@ -1024,7 +1026,7 @@ mod macos {
             tv_nsec: 0,
         };
         if unsafe { nix::libc::gethostuuid(id.as_mut_ptr(), &wait) } != 0 {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "failed to read the host UUID: {}",
                 std::io::Error::last_os_error()
             ));
@@ -1062,7 +1064,7 @@ mod macos {
 
     fn to_plist(value: core_foundation_sys::base::CFTypeRef) -> Result<plist::Value> {
         let data = create_data(value, kCFPropertyListXMLFormat_v1_0)
-            .map_err(|err| eyre::eyre!("failed to serialize macOS preference: {err}"))?;
+            .map_err(|err| jdx_err::err!("failed to serialize macOS preference: {err}"))?;
         Ok(plist::Value::from_reader_xml(data.bytes())?)
     }
 
@@ -1072,7 +1074,7 @@ mod macos {
         plist::to_writer_xml(&mut xml, value)?;
         let data = CFData::from_buffer(&xml);
         let (value, _) = create_with_data(data, kCFPropertyListImmutable)
-            .map_err(|err| eyre::eyre!("failed to parse macOS preference: {err}"))?;
+            .map_err(|err| jdx_err::err!("failed to parse macOS preference: {err}"))?;
         let value = unsafe { CFPropertyList::wrap_under_create_rule(value) };
         let key = CFString::new(key);
         unsafe {
@@ -1100,23 +1102,23 @@ mod macos {
         unsafe {
             if CFPreferencesSynchronize(location.application, location.user, location.host) == 0 {
                 if location.container.is_some() {
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "failed to synchronize macOS preference domain {domain}; writing a sandboxed app's container may require Full Disk Access for your terminal"
                     );
                 }
-                eyre::bail!("failed to synchronize macOS preference domain {domain}");
+                jdx_err::bail!("failed to synchronize macOS preference domain {domain}");
             }
         }
         Ok(())
     }
 
-    fn container_error(domain: &str, err: std::io::Error) -> eyre::Report {
+    fn container_error(domain: &str, err: std::io::Error) -> jdx_err::Report {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
-            eyre::eyre!(
+            jdx_err::err!(
                 "cannot write the sandbox container for {domain}: {err}; grant your terminal Full Disk Access in System Settings > Privacy & Security"
             )
         } else {
-            eyre::eyre!("cannot write the sandbox container for {domain}: {err}")
+            jdx_err::err!("cannot write the sandbox container for {domain}: {err}")
         }
     }
 
@@ -1181,20 +1183,20 @@ mod macos {
     /// Keep a container's failure for the caller. It is warned about here too, since a
     /// later write that fails ends the run without reaching the caller.
     fn defer(
-        failed: &mut IndexMap<(String, HostScope), eyre::Report>,
+        failed: &mut IndexMap<(String, HostScope), jdx_err::Report>,
         id: (String, HostScope),
-        err: eyre::Report,
+        err: jdx_err::Report,
     ) {
         warn!("defaults: {err}");
         failed.insert(id, err);
     }
 
-    fn uncontained_error(domain: &str, app: &std::path::Path) -> eyre::Report {
+    fn uncontained_error(domain: &str, app: &std::path::Path) -> jdx_err::Report {
         let name = app
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| app.display().to_string());
-        eyre::eyre!(
+        jdx_err::err!(
             "cannot write {domain}: {name} is sandboxed and has no container yet; open {name} once, then run this again"
         )
     }
@@ -1231,7 +1233,7 @@ mod macos {
                 location.host,
             ) == 0
             {
-                eyre::bail!("failed to synchronize macOS preference domain {domain}");
+                jdx_err::bail!("failed to synchronize macOS preference domain {domain}");
             }
         }
         Ok(())

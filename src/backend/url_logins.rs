@@ -6,7 +6,7 @@
 //! choose where those logins go, so the config needs trust before mise fetches
 //! it, and safe mode keeps project config from choosing that host.
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::args::BackendArg;
 use crate::config::{Settings, SettingsExt};

@@ -1,7 +1,7 @@
 //! Detect system-fallback handoffs that repeat in a Unix `exec` chain.
 
 use crate::{env, file};
-use color_eyre::eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 

@@ -5,8 +5,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use tokio::io::AsyncReadExt;
 
 use super::config::SelectedSource;
@@ -102,7 +102,7 @@ impl FnoxSource {
             );
         };
         let root = dunce::canonicalize(&selected.root).map_err(|e| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "mise secrets: cannot access {}: {e}",
                 display_path(&selected.root)
             )
@@ -277,7 +277,7 @@ impl SecretSource for FnoxSource {
     async fn describe(&self) -> Result<Catalog> {
         let args = self.describe_argv();
         let mut child = self.command(&args).spawn().map_err(|e| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "mise secrets: could not run fnox ({}): {e}",
                 display_path(&self.bin)
             )
@@ -293,7 +293,7 @@ impl SecretSource for FnoxSource {
                 let _ = child.kill().await;
                 return Ok(None);
             }
-            Ok::<_, eyre::Report>(Some(child.wait().await?))
+            Ok::<_, jdx_err::Report>(Some(child.wait().await?))
         };
         let status = match tokio::time::timeout(DESCRIBE_TIMEOUT, run).await {
             Ok(res) => res?,

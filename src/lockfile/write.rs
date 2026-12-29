@@ -75,7 +75,7 @@ impl std::error::Error for CarriedPinUnchecked {}
 /// `error` with `lockfile`, the lockfile it was not written to, named, when it
 /// is one of the errors that leave a lockfile unwritten
 /// ([`CondaPackageConflict`], [`CarriedPinUnchecked`]); any other error as it is.
-pub fn in_lockfile(error: eyre::Report, lockfile: &Path) -> eyre::Report {
+pub fn in_lockfile(error: jdx_err::Report, lockfile: &Path) -> jdx_err::Report {
     let error = CondaPackageConflict::in_lockfile(error, lockfile);
     match error.downcast::<CarriedPinUnchecked>() {
         Ok(mut unchecked) => {
@@ -88,7 +88,7 @@ pub fn in_lockfile(error: eyre::Report, lockfile: &Path) -> eyre::Report {
 
 /// Whether `error` leaves the lockfile it was writing unwritten: a refresh
 /// that would point an entry at bytes it was not checked against stops there.
-pub fn leaves_lockfile_unwritten(error: &eyre::Report) -> bool {
+pub fn leaves_lockfile_unwritten(error: &jdx_err::Report) -> bool {
     error.downcast_ref::<CondaPackageConflict>().is_some()
         || error.downcast_ref::<CarriedPinUnchecked>().is_some()
 }
@@ -412,7 +412,7 @@ pub(crate) async fn write_entry(
                 },
             ));
         }
-        eyre::Ok((written, packages, kept_rewritten))
+        jdx_err::Ok((written, packages, kept_rewritten))
     };
     let (written, packages, kept_rewritten) =
         crate::toolset::with_safe_mode_tool_scope(&ba, checks).await?;
@@ -479,7 +479,7 @@ pub(crate) async fn write_entry(
 /// Why a conda package could not be checked, without the cause's archive
 /// URL: a channel's token can be part of its path, which no redaction of a
 /// login or query removes.
-fn conda_check_error(error: &eyre::Report) -> String {
+fn conda_check_error(error: &jdx_err::Report) -> String {
     match error.downcast_ref::<ArtifactMismatch>() {
         Some(mismatch) => format!("its archive does not match {}", mismatch.what),
         None => "its archive could not be downloaded".to_string(),
@@ -554,7 +554,7 @@ async fn check_carried_artifact_pins(
     request: &crate::toolset::ToolRequest,
     resolved: &PlatformInfo,
     written: &mut PlatformInfo,
-) -> std::result::Result<(), (String, String, eyre::Report)> {
+) -> std::result::Result<(), (String, String, jdx_err::Report)> {
     if let Some(pin) = written.checksum.clone()
         && written.checksum != resolved.checksum
         && let Some(url) = written.url.clone()

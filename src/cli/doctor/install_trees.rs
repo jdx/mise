@@ -72,7 +72,7 @@ pub(super) struct Checked {
 /// install verification is off. Fails, as `mise install` does, when
 /// `verify_installs` is set without `experimental = true`: a check that was
 /// asked for must not pass by checking nothing.
-pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> eyre::Result<Option<Vec<Checked>>> {
+pub(super) fn check(config: &Arc<Config>, ts: &Toolset) -> jdx_err::Result<Option<Vec<Checked>>> {
     install_tree::ensure_available(false)?;
     if !install_tree::enabled(false) {
         return Ok(None);

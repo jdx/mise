@@ -7,15 +7,16 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
-use serde::Serialize;
+use jdx_err::{Result, bail};
+use serde::{Deserialize, Serialize};
 use strum::{EnumIter, IntoEnumIterator};
 
+use crate::bootstrap_user::{self, BootstrapUser};
 use crate::host::Config;
 use mise_settings::Settings;
 use mise_util::tera::DryRunRender;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumIter, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BootstrapHookPhase {
     PrePackages,
@@ -64,7 +65,10 @@ impl fmt::Display for BootstrapHookPhase {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The one value of `run_as`.
+const BOOTSTRAP_USER: &str = "bootstrap-user";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapHook {
     pub phase: BootstrapHookPhase,
     pub run: String,
@@ -72,10 +76,47 @@ pub struct BootstrapHook {
     pub description: Option<String>,
     /// A later command of a table with a `description`, which the description already stands for
     pub silent: bool,
+    /// `run_as = "bootstrap-user"`: a root bootstrap runs it as the account it acts for
+    pub as_bootstrap_user: bool,
     pub config_path: PathBuf,
 }
 
 impl BootstrapHook {
+    /// The account this hook runs as, when that is not the one running mise.
+    /// Fails when root cannot run it as an account.
+    fn account(&self) -> Result<Option<BootstrapUser>> {
+        if !self.as_bootstrap_user || !crate::sudo::is_root() || bootstrap_user::running_as_user() {
+            return Ok(None);
+        }
+        self.account_for_root(BootstrapUser::from_env()?, &std::env::current_dir()?)
+    }
+
+    /// Like [`Self::account`], for root acting for `user` in `checkout`.
+    fn account_for_root<User>(&self, user: Option<User>, checkout: &Path) -> Result<Option<User>> {
+        if !self.as_bootstrap_user {
+            return Ok(None);
+        }
+        let declared = format!(
+            "[bootstrap.hooks.{}] in {} sets run_as = {BOOTSTRAP_USER:?}",
+            self.phase,
+            self.config_path.display()
+        );
+        if user.is_none() {
+            bail!(
+                "{declared}, but root runs this bootstrap and acts for no account; name one with `mise bootstrap pull install --user`, or run `mise bootstrap` as the account"
+            );
+        }
+        // the account's mise renders the hook, and of root's configuration only
+        // the checkout is sure to be there
+        if !self.config_path.starts_with(checkout) {
+            bail!(
+                "{declared}, but the account gets only the configuration in {}; declare the hook there",
+                checkout.display()
+            );
+        }
+        Ok(user)
+    }
+
     pub(crate) fn from_toml(
         phase_raw: &str,
         value: toml::Value,
@@ -101,6 +142,7 @@ impl BootstrapHook {
             );
         };
         let mut description = None;
+        let mut as_bootstrap_user = false;
         let runs = match value {
             toml::Value::String(run) => vec![run],
             toml::Value::Array(values) => string_array(values, "expected string commands")?,
@@ -113,6 +155,14 @@ impl BootstrapHook {
                         Some(description.trim().to_string()).filter(|d| !d.is_empty())
                     }
                     Some(_) => bail!("expected `description` to be a string"),
+                };
+                // never ignored: the hook would run as root
+                as_bootstrap_user = match table.remove("run_as") {
+                    None => false,
+                    Some(toml::Value::String(account)) if account == BOOTSTRAP_USER => true,
+                    Some(value) => {
+                        bail!("expected `run_as` to be {BOOTSTRAP_USER:?}, not {value}")
+                    }
                 };
                 if run.is_none() && run_windows.is_none() {
                     bail!("expected a `run` or `run_windows` command");
@@ -153,6 +203,7 @@ impl BootstrapHook {
                 // the description names the table, so it is printed once, for its first command
                 silent: description.is_some() && !hooks.is_empty(),
                 description: description.clone().filter(|_| hooks.is_empty()),
+                as_bootstrap_user,
                 config_path: config_path.clone(),
             });
         }
@@ -171,39 +222,70 @@ fn string_array(values: Vec<toml::Value>, message: &str) -> Result<Vec<String>> 
     Ok(out)
 }
 
+/// Checks that every one of `hooks` has an account to run as, before any runs.
+pub fn check_accounts<'a>(hooks: impl IntoIterator<Item = &'a BootstrapHook>) -> Result<()> {
+    hooks
+        .into_iter()
+        .try_for_each(|hook| hook.account().map(drop))
+}
+
+/// Runs the hooks of `phase` in order. `run_as` runs one as an account that is
+/// not the one running mise, or prints it when its last argument, `dry_run`, is
+/// set.
 pub async fn run_phase(
     config: &Config,
     hooks: &[BootstrapHook],
     phase: BootstrapHookPhase,
     dry_run: bool,
+    run_as: impl Fn(&BootstrapUser, &BootstrapHook, bool) -> Result<()>,
 ) -> Result<()> {
     let phase_hooks: Vec<_> = hooks.iter().filter(|hook| hook.phase == phase).collect();
     if phase_hooks.is_empty() {
         return Ok(());
     }
     info!("bootstrap: {phase} hooks");
-    let shell = inline_shell()?;
     for hook in phase_hooks {
-        let what = format!("[bootstrap.hooks.{phase}]");
-        let run = render_command(config, &hook.run, &hook.config_path, dry_run, &what)?;
-        if dry_run {
-            miseprintln!("{} {}", shell.join(" "), shell_words::quote(&run));
-            continue;
+        if let Some(user) = hook.account()? {
+            run_as(&user, hook, dry_run)?;
+        } else if dry_run {
+            miseprintln!("{}", hook.preview(config)?);
+        } else {
+            hook.run(config).await?;
         }
-        if !hook.silent {
+    }
+    Ok(())
+}
+
+impl BootstrapHook {
+    fn render(&self, config: &Config, dry_run: bool) -> Result<String> {
+        let what = format!("[bootstrap.hooks.{}]", self.phase);
+        render_command(config, &self.run, &self.config_path, dry_run, &what)
+    }
+
+    /// The command line a dry run shows, rendered as the account running mise.
+    pub fn preview(&self, config: &Config) -> Result<String> {
+        let shell = inline_shell()?.join(" ");
+        let run = self.render(config, true)?;
+        Ok(format!("{shell} {}", shell_words::quote(&run)))
+    }
+
+    /// Renders and runs the command as the account running mise.
+    pub async fn run(&self, config: &Config) -> Result<()> {
+        let shell = inline_shell()?;
+        let run = self.render(config, false)?;
+        if !self.silent {
             info!(
                 "{}",
                 hook_header(
-                    hook.description.as_deref(),
+                    self.description.as_deref(),
                     &run,
                     Settings::get().verbose,
                     truncate_width(&Settings::get()),
                 )
             );
         }
-        execute(&shell, &run).await?;
+        execute(&shell, &run).await
     }
-    Ok(())
 }
 
 /// The shell hook commands run in, with its arguments.
@@ -259,7 +341,7 @@ pub(crate) fn render_command(
         crate::host::render_config_str(&mut tera, command, &context, config_path)
     };
     rendered.map_err(|err| {
-        eyre::eyre!(
+        jdx_err::err!(
             "{what} in {}: failed to render template: {err}",
             config_path.display()
         )
@@ -366,6 +448,7 @@ mod tests {
                 run: "echo preparing".into(),
                 description: None,
                 silent: false,
+                as_bootstrap_user: false,
                 config_path: "mise.toml".into(),
             }]
         );
@@ -383,6 +466,60 @@ mod tests {
                 .unwrap();
         assert_eq!(hooks.len(), 2);
         assert_eq!(hooks[1].run, "echo two");
+    }
+
+    #[test]
+    fn root_runs_a_hook_as_the_account_or_not_at_all() {
+        let hook = |as_bootstrap_user, config_path: &Path| BootstrapHook {
+            phase: BootstrapHookPhase::Final,
+            run: "true".into(),
+            description: None,
+            silent: false,
+            as_bootstrap_user,
+            config_path: config_path.into(),
+        };
+        let checkout = Path::new("/checkout");
+        let config = checkout.join("mise.toml");
+        let account =
+            |hook: BootstrapHook, user: Option<&'static str>| hook.account_for_root(user, checkout);
+
+        assert_eq!(account(hook(false, &config), Some("me")).unwrap(), None);
+        assert_eq!(account(hook(false, &config), None).unwrap(), None);
+        assert_eq!(
+            account(hook(true, &config), Some("me")).unwrap(),
+            Some("me")
+        );
+        let err = account(hook(true, &config), None).unwrap_err().to_string();
+        assert!(err.contains("acts for no account"), "{err}");
+        // the account may not be able to read these
+        for config in ["/root/.config/mise/config.toml", "/etc/mise/config.toml"] {
+            let err = account(hook(true, Path::new(config)), Some("me"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("declare the hook there"), "{err}");
+        }
+    }
+
+    #[test]
+    fn run_as_names_the_bootstrap_user_and_nothing_else() {
+        let parse = |run_as: toml::Value| {
+            let mut table = toml::map::Map::new();
+            let run = ["echo one", "echo two"].map(|run| toml::Value::String(run.into()));
+            table.insert("run".into(), toml::Value::Array(run.into()));
+            table.insert("run_as".into(), run_as);
+            BootstrapHook::from_toml("final", toml::Value::Table(table), "mise.toml".into())
+        };
+        let hooks = parse("bootstrap-user".into()).unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert!(hooks.iter().all(|hook| hook.as_bootstrap_user));
+        // the hook is dropped rather than run as root
+        for other in ["root".into(), "bootstrap_user".into(), true.into()] {
+            let err = parse(other).unwrap_err().to_string();
+            assert!(
+                err.contains("expected `run_as` to be \"bootstrap-user\""),
+                "{err}"
+            );
+        }
     }
 
     #[test]

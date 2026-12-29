@@ -223,7 +223,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -376,10 +375,10 @@ version = "2026.5.3"
 dependencies = [
  "blake3",
  "expr-lang",
- "eyre",
  "heck",
  "indexmap 2.15.0",
  "itertools 0.16.0",
+ "jdx-err",
  "log",
  "rkyv",
  "serde",
@@ -2283,19 +2282,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "color-eyre"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5920befb47832a6d61ee3a3a846565cfa39b331331e68a3b1d1116630f2f26d"
-dependencies = [
- "backtrace",
- "eyre",
- "indenter",
- "once_cell",
- "owo-colors",
-]
-
-[[package]]
 name = "color-print"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2419,7 +2405,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.2.17",
+ "cpufeatures 0.3.2",
  "proptest",
  "serde_core",
 ]
@@ -3644,17 +3630,6 @@ dependencies = [
  "pest_derive",
  "regex",
  "serde_json",
-]
-
-[[package]]
-name = "eyre"
-version = "0.6.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08309dbcc659c5549a24ddb9b27027640641b282ef5768267c7e675558986a3"
-dependencies = [
- "autocfg",
- "indenter",
- "once_cell",
 ]
 
 [[package]]
@@ -6307,24 +6282,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
-name = "jdix-brew"
-version = "1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66ff13ff14a23cd62aca1c875c55cb137e3ccb5705d72eec1f25c11dd40c4209"
-dependencies = [
- "flate2",
- "hex",
- "jdix-core",
- "object 0.41.1",
- "rustix 1.1.6",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
-]
-
-[[package]]
 name = "jdix-conda"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6388,15 +6345,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa74799326a179ce46596df164c652dc854101bc6d2678d839b823e235f5f3e0"
 dependencies = [
  "getrandom 0.4.4",
- "jdix-brew",
- "jdix-conda",
  "jdix-core",
  "jdix-env",
  "jdix-index",
  "jdix-nix-eval",
  "jdix-relocate",
  "jdix-store",
- "rattler_conda_types",
  "rustix 1.1.6",
  "serde",
  "tempfile",
@@ -6417,7 +6371,6 @@ dependencies = [
  "hex",
  "jdix-core",
  "jdix-nix-eval",
- "jdix-nix-runtime",
  "jdix-relocate",
  "jdix-store",
  "md-5",
@@ -6450,22 +6403,6 @@ dependencies = [
  "sha2 0.11.3",
  "toml 1.2.3+spec-1.1.0",
  "toml_parser",
-]
-
-[[package]]
-name = "jdix-nix-runtime"
-version = "1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbb98a0721557c6ea2ee0f87d915d2fd8ec5e2e4e26639f96ab5e42b3770a5ac"
-dependencies = [
- "agent-bridle-fdguard",
- "jdix-core",
- "lzma-rust2 0.26.1",
- "rustix 1.1.6",
- "serde_json",
- "sha2 0.11.3",
- "tar",
- "tempfile",
 ]
 
 [[package]]
@@ -6510,6 +6447,26 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "zstd",
+]
+
+[[package]]
+name = "jdx-err"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdf6150648e230cd41f5b18062c9043c4d2ac3eb7e773f83d448a268665c3459"
+dependencies = [
+ "jdx-err-derive",
+]
+
+[[package]]
+name = "jdx-err-derive"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "851098d7d4fc8736059811aef005f0e56b53b0f37686621cdfe6fc3d30e5d271"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -7314,7 +7271,6 @@ dependencies = [
  "calm_io",
  "cfg_aliases",
  "chacha20poly1305 0.11.0",
- "color-eyre",
  "color-print",
  "comfy-table",
  "confique",
@@ -7330,7 +7286,6 @@ dependencies = [
  "ed25519-dalek",
  "exec",
  "expr-lang",
- "eyre",
  "flate2",
  "fnox-client",
  "fslock",
@@ -7357,6 +7312,7 @@ dependencies = [
  "jdix-nix-build",
  "jdix-relocate",
  "jdix-store",
+ "jdx-err",
  "jdx-tar",
  "jiff 0.2.46",
  "jiff 1.1.1",
@@ -7495,8 +7451,8 @@ name = "mise-bootstrap"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "eyre",
  "indexmap 2.15.0",
+ "jdx-err",
  "serde",
  "serde_json",
 ]
@@ -7505,7 +7461,7 @@ dependencies = [
 name = "mise-brew-metadata"
 version = "0.1.0"
 dependencies = [
- "eyre",
+ "jdx-err",
  "serde",
  "serde_json",
 ]
@@ -7514,7 +7470,7 @@ dependencies = [
 name = "mise-brew-relocation"
 version = "0.1.0"
 dependencies = [
- "eyre",
+ "jdx-err",
  "log",
  "tempfile",
  "walkdir 3.1.1",
@@ -7527,10 +7483,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
- "eyre",
  "futures-util",
  "hex",
  "httpdate",
+ "jdx-err",
  "log",
  "mise-tls",
  "mockito",
@@ -7551,10 +7507,10 @@ dependencies = [
 name = "mise-config"
 version = "0.1.0"
 dependencies = [
- "eyre",
  "globset",
  "heck",
  "indexmap 2.15.0",
+ "jdx-err",
  "jsonschema",
  "mise-bootstrap",
  "schemars 1.2.3",
@@ -7573,11 +7529,11 @@ name = "mise-daemons"
 version = "0.1.0"
 dependencies = [
  "bytesize",
- "eyre",
  "fslock",
  "futures-util",
  "hex",
  "indexmap 2.15.0",
+ "jdx-err",
  "log",
  "mise-config",
  "mise-settings",
@@ -7637,10 +7593,10 @@ name = "mise-oci"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "eyre",
  "flate2",
  "futures-util",
  "indexmap 2.15.0",
+ "jdx-err",
  "jdx-tar",
  "jiff 1.1.1",
  "log",
@@ -7668,10 +7624,10 @@ name = "mise-settings"
 version = "2026.9.0"
 dependencies = [
  "confique",
- "eyre",
  "heck",
  "indexmap 2.15.0",
  "itertools 0.16.0",
+ "jdx-err",
  "log",
  "mise-cache-core",
  "mise-config",
@@ -7726,7 +7682,6 @@ dependencies = [
  "demand",
  "diffy",
  "dunce",
- "eyre",
  "file-id",
  "fslock",
  "futures-util",
@@ -7737,6 +7692,7 @@ dependencies = [
  "indexmap 2.15.0",
  "ipnet",
  "itertools 0.16.0",
+ "jdx-err",
  "jdx-tar",
  "jiff 1.1.1",
  "junction",
@@ -7793,13 +7749,13 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "calm_io",
- "eyre",
  "flate2",
  "fslock",
  "futures-util",
  "glob",
  "hex",
  "indoc",
+ "jdx-err",
  "jdx-tar",
  "jiff 1.1.1",
  "log",
@@ -7851,8 +7807,8 @@ dependencies = [
  "comfy-table",
  "console",
  "demand",
- "eyre",
  "itertools 0.16.0",
+ "jdx-err",
  "log",
  "mise-settings",
  "mise-util",
@@ -7887,7 +7843,6 @@ dependencies = [
  "digest 0.11.3",
  "duct",
  "dunce",
- "eyre",
  "flate2",
  "fslock",
  "futures-util",
@@ -7901,6 +7856,7 @@ dependencies = [
  "indoc",
  "insta",
  "itertools 0.16.0",
+ "jdx-err",
  "jdx-tar",
  "jiff 1.1.1",
  "jsonc-parser",
@@ -8964,7 +8920,7 @@ dependencies = [
  "aes-gcm 0.11.1",
  "aes-kw",
  "argon2",
- "base64 0.21.7",
+ "base64 0.23.1",
  "bitfields",
  "block-padding",
  "blowfish",
@@ -9456,7 +9412,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -11058,7 +11014,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
- "base64 0.21.7",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

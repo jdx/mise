@@ -173,7 +173,7 @@ impl Plan {
         serde_json::from_slice(&raw).ok()
     }
 
-    fn write(&self, path: &Path) -> eyre::Result<()> {
+    fn write(&self, path: &Path) -> jdx_err::Result<()> {
         if let Some(dir) = path.parent() {
             file::create_dir_all(dir)?;
         }

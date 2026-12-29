@@ -147,7 +147,7 @@ stop() {
   [[ $status == "$4" ]] || fail "[$*] ended with $status: $(<log)"
   said=$({ grep -E '^(got|done)' log || true; } | xargs)
   [[ $said == "$5" ]] || fail "[$*] said '$said': $(<log)"
-  [[ $(<log) != *Error* ]] || fail "[$*] showed an error: $(<log)"
+  ! grep -qi error log || fail "[$*] showed an error: $(<log)"
 }
 
 for sandbox in "" ${linux:+--sandbox}; do

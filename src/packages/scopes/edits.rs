@@ -3,7 +3,7 @@ use super::{Discovery, collect_scopes};
 use crate::config::Config;
 use crate::packages::Scope;
 use crate::task::{Task, TaskLoadContext};
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -125,7 +125,7 @@ async fn base_task_variant(view: &Arc<Config>, edited: &Task) -> Result<Option<T
     if edited.is_toml_include()
         && let Some(included) = &mut task
     {
-        eyre::ensure!(
+        jdx_err::ensure!(
             included.package_include_root(view).is_some(),
             "cannot edit packages of an included task with inherited base requirements"
         );

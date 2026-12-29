@@ -5,7 +5,7 @@ use crate::args::{BackendArg, ToolArg};
 use crate::config::SettingsExt;
 use crate::tera::{TeraEngine, contains_template_syntax, render_str};
 use crate::toolset::{ToolRequest, ToolSource, ToolVersionOptions};
-use eyre::{Result, WrapErr, eyre};
+use jdx_err::{Result, WrapErr, err};
 use mise_config::task::TaskToolValue;
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ impl TaskToolValueExt for TaskToolValue {
                 for (key, value) in &map.opts {
                     task_options
                         .insert_option(key.clone(), value.clone())
-                        .map_err(|err| eyre!(err))?;
+                        .map_err(|err| err!(err))?;
                 }
 
                 let mut backend: BackendArg = tool.parse()?;

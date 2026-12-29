@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use eyre::Result;
+use jdx_err::Result;
 use std::ffi::OsString;
 use strum::EnumString;
 
@@ -228,16 +228,16 @@ pub(crate) fn usage_spec_request(argv: &[OsString]) -> Option<Result<String>> {
         let path = argv
             .get(1)
             .and_then(|arg| arg.to_str())
-            .ok_or_else(|| eyre::eyre!("missing completion specification"))?;
+            .ok_or_else(|| jdx_err::err!("missing completion specification"))?;
         let path = crate::packslip::completions::decode_spec_path(path)?;
         let spec = crate::file::read_to_string(path)?
             .parse::<usage::Spec>()
-            .map_err(|err| eyre::eyre!("invalid usage specification: {err}"))?;
+            .map_err(|err| jdx_err::err!("invalid usage specification: {err}"))?;
         let request_argv: Vec<_> = std::iter::once(OsString::from("__complete_word__"))
             .chain(argv.iter().skip(2).cloned())
             .collect();
         let request = usage_rs::complete::CompletionRequest::parse(&request_argv)
-            .ok_or_else(|| eyre::eyre!("invalid completion request"))?;
+            .ok_or_else(|| jdx_err::err!("invalid completion request"))?;
         complete_spec(&spec, &request)
     })())
 }
@@ -265,7 +265,7 @@ fn complete_spec(
         request.split.cword,
         request.shell.as_str(),
     )
-    .map_err(|err| eyre::eyre!("{err}"))?;
+    .map_err(|err| jdx_err::err!("{err}"))?;
     let candidates = if answer.files {
         vec![]
     } else {
@@ -711,7 +711,7 @@ impl Completion {
         // name, so it must be the executable as typed, not a tool id such
         // as github.com/owner/repo.
         if !crate::file::is_plain_file_name(tool) {
-            eyre::bail!(
+            jdx_err::bail!(
                 "--install takes the executable's name, not a tool id; run `mise completion {} --tool {tool}` to see what the id resolves to",
                 shell.as_str()
             );
@@ -723,13 +723,13 @@ impl Completion {
             OnForeign::Refuse
         };
         let plan = install::plan_for("mise", tool, shell, &install::Env::from_process())
-            .map_err(eyre::Report::new)?;
+            .map_err(jdx_err::Report::new)?;
         let done = install::write(&plan, &stub, on_foreign).map_err(|err| match &err {
-            install::Error::Foreign { .. } => eyre::eyre!(
+            install::Error::Foreign { .. } => jdx_err::err!(
                 "{err}\n\nPass --force to replace it, or redirect `mise completion {} --tool {tool}` yourself.",
                 shell.as_str()
             ),
-            _ => eyre::Report::new(err),
+            _ => jdx_err::Report::new(err),
         })?;
         Self::report_install(&done);
         Ok(())
@@ -788,10 +788,10 @@ impl Completion {
         // resolver, which is what lets a test point the same code path somewhere harmless.
         let done = Cli::install_completion(shell, &install::Env::from_process(), on_foreign)
             .map_err(|err| match &err {
-                install::Error::Foreign { .. } => eyre::eyre!(
+                install::Error::Foreign { .. } => jdx_err::err!(
                     "{err}\n\nPass --force to replace it, or redirect the script yourself."
                 ),
-                _ => eyre::Report::new(err),
+                _ => jdx_err::Report::new(err),
             })?;
 
         // The examples below document `mise completion zsh > …`, and prose on stdout would land

@@ -1,12 +1,12 @@
 use super::settings::Settings;
 use crate::{backend, env};
-use eyre::Result;
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::Result;
 use path_absolutize::Absolutize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock as Lazy;
+use std::sync::{LazyLock as Lazy, Mutex};
 use tokio::task::JoinSet;
 
 use super::discovery::{
@@ -46,10 +46,18 @@ pub async fn config_paths_in_load_order() -> Vec<PathBuf> {
     discover_config_paths().await.0
 }
 
+/// The names of the version files, such as `.nvmrc`, that [`discover_config_paths`] last looked for.
+static VERSION_FILENAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(crate) fn enabled_version_filenames() -> Vec<String> {
+    VERSION_FILENAMES.lock().unwrap().clone()
+}
+
 pub(super) async fn discover_config_paths() -> (Vec<PathBuf>, BTreeMap<String, Vec<String>>) {
     let idiomatic_files = measure!("config::load idiomatic_files", {
         load_idiomatic_filenames().await
     });
+    *VERSION_FILENAMES.lock().unwrap() = idiomatic_files.keys().cloned().collect();
     let config_filenames = idiomatic_files
         .keys()
         .chain(DEFAULT_CONFIG_FILENAMES.iter())

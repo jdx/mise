@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::{Config, Settings};
 use crate::deps::DepsEngine;

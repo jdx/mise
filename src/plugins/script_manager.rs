@@ -4,9 +4,9 @@ use std::fmt;
 use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 
-use color_eyre::eyre::{Context, Result};
 use duct::Expression;
 use indexmap::indexmap;
+use jdx_err::{Context, Result};
 use std::sync::LazyLock as Lazy;
 
 use crate::cmd::{CmdLineRunner, cmd};

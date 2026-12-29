@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use eyre::{Result, WrapErr, bail, ensure, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use jiff::Timestamp;
 use mise_config::skills::{self, Exclude, SkillDecl, group_dir};
 
@@ -372,7 +372,7 @@ impl Declaration {
             return Ok(github::API_URL.to_string());
         };
         enterprise_api_url(host, &Settings::get().github.enterprise_hosts).ok_or_else(|| {
-            eyre!(
+            err!(
                 "{host} is not a GitHub Enterprise host mise knows. Add it to \
                  `github.enterprise_hosts` in your global config, or set \
                  MISE_GITHUB_ENTERPRISE_HOSTS"
@@ -2372,7 +2372,7 @@ async fn upgrade_declared_except(
         for (declaration, upgraded) in pending.into_iter().zip(done) {
             results.push((
                 declaration,
-                upgraded.unwrap_or_else(|| Err(eyre!("upgrade task failed"))),
+                upgraded.unwrap_or_else(|| Err(err!("upgrade task failed"))),
             ));
         }
     }
@@ -2442,7 +2442,7 @@ async fn upgrade(
         dir: PathBuf::new(),
     });
     let refuse = |label: &str| {
-        eyre!(
+        err!(
             "it shares its lock entry with skills {label}; run `mise skills upgrade {label}` where that is declared"
         )
     };
@@ -2543,7 +2543,7 @@ async fn settle_unlisted(
                 let names = group
                     .list_members(&pin.commit, group.locked.is_some())
                     .await?;
-                Ok::<_, eyre::Report>(group::Listed { pin, names })
+                Ok::<_, jdx_err::Report>(group::Listed { pin, names })
             }
             .await
         };
@@ -2584,7 +2584,7 @@ async fn check_shared_changes(
     for other in alike.unique_by(|d| &d.config) {
         let files = other
             .stored(pin)
-            .ok_or_else(|| eyre!("skill {} is not in the store", other.name))?;
+            .ok_or_else(|| err!("skill {} is not in the store", other.name))?;
         other.alter(files, pr)?;
         warn_drift(other, other.previous().as_ref(), pin, pr).await;
     }
@@ -2831,7 +2831,7 @@ async fn upgrade_group(
         for own in &alike {
             let built = own
                 .stored(&fetched.pin)
-                .ok_or_else(|| eyre!("skill {} is not in the store", own.name))
+                .ok_or_else(|| err!("skill {} is not in the store", own.name))
                 .and_then(|files| own.alter(files, pr.as_ref()));
             built
                 .inspect_err(|_| pr.finish_with_icon("not upgraded".into(), ProgressIcon::Error))?;
@@ -3371,14 +3371,14 @@ pub async fn lock_declared(
                 // before it is written
                 for other in target.altered_alike(declaration) {
                     let fetched = other.stored(&skill.pin).ok_or_else(|| {
-                        eyre!("skill {name} at {} is not in the store", skill.pin.label())
+                        err!("skill {name} at {} is not in the store", skill.pin.label())
                     })?;
                     other.alter(fetched, pr.as_ref())?;
                 }
                 for (changed, previous) in &previous {
                     warn_drift(changed, previous.as_ref(), &skill.pin, pr.as_ref()).await;
                 }
-                Ok::<_, eyre::Report>(skill)
+                Ok::<_, jdx_err::Report>(skill)
             }
             .await
             .inspect_err(|_| pr.finish_with_icon("not locked".into(), ProgressIcon::Error))
@@ -3626,7 +3626,7 @@ async fn warn_drift(
         let before = fetch_upstream(declaration, old, None, pr).await?;
         let after = declaration
             .stored(new)
-            .ok_or_else(|| eyre!("{} is not in the store", new.label()))?;
+            .ok_or_else(|| err!("{} is not in the store", new.label()))?;
         let before = file::read_to_string(before.dir.join("SKILL.md"))?;
         let after = file::read_to_string(after.dir.join("SKILL.md"))?;
         frontmatter::drift(&before, &after, &declaration.decl)

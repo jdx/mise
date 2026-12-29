@@ -12,7 +12,7 @@
 //!
 //! macOS has neither of the two. A process there can leave its process group and its
 //! parent, and then nothing connects it with the build. So the marker stays there.
-use eyre::{Result, ensure};
+use jdx_err::{Result, ensure};
 use mise_util::wind_down;
 use nix::libc;
 use std::collections::{BTreeMap, BTreeSet};

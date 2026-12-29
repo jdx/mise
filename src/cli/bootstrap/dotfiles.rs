@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 
-use super::run_bootstrap_hooks;
+use super::{BootstrapPart, bootstrap_hooks_enabled, hook_part, run_bootstrap_hooks};
 
 use crate::cli::dotfiles::DotfilesApply;
 use crate::config::{self, Config};
@@ -16,7 +16,7 @@ use crate::system;
 use crate::system::files::{FileMode, FileRequest};
 use crate::system::history::OperationScope;
 use crate::system::history::store::Summary;
-use crate::system::hooks::BootstrapHookPhase;
+use crate::system::hooks::{BootstrapHook, BootstrapHookPhase, check_accounts};
 
 fn config_files_after_dotfiles_dry_run(
     config: &Config,
@@ -254,6 +254,10 @@ pub(crate) async fn run_dotfiles_apply(cmd: DotfilesApply) -> Result<()> {
     OperationScope::wrap("dotfiles apply", dry_run, async move {
         let mut config = Config::get().await?;
         let hooks = system::hooks_from_config(&config);
+        if bootstrap_hooks_enabled() {
+            let run = |hook: &&BootstrapHook| hook_part(hook.phase) == BootstrapPart::Dotfiles;
+            check_accounts(hooks.iter().filter(run))?;
+        }
         run_bootstrap_hooks(&config, &hooks, BootstrapHookPhase::PreDotfiles, dry_run).await?;
         // mise's own configuration is written first and read again, so a
         // rule it adds applies in this run instead of the next one. A dry

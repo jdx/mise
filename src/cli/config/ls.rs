@@ -4,8 +4,8 @@ use crate::config::{Config, Settings, is_override_config};
 use crate::file::display_path;
 use crate::ui::table::MiseTable;
 use comfy_table::{Attribute, Cell};
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 
 /// List config files currently in use, from lowest to highest precedence
 ///

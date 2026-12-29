@@ -4,8 +4,8 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
@@ -44,6 +44,9 @@ const MACOS_NO_HOME: &str = "/var/empty";
 /// Held by the privileged helper while it checks and writes accounts.
 const ACCOUNTS_LOCK: &str = "/var/run/mise-bootstrap-accounts.lock";
 
+/// Where systemd-logind records the users that linger, one file per name.
+const LINGER_DIR: &str = "/var/lib/systemd/linger";
+
 #[derive(Clone, Debug)]
 pub struct GroupRequest {
     pub name: String,
@@ -73,6 +76,9 @@ pub struct UserRequest {
     /// Declared `subuids` and `subgids`, with what `/etc/subuid` and
     /// `/etc/subgid` hold for the user now. Linux only.
     pub subordinate_ids: Vec<subordinate_ids::Declared>,
+    /// Whether systemd keeps the user's manager running without a login
+    /// session. Linux only.
+    pub linger: Option<bool>,
     /// GID of `group`: its declared or current GID when bootstrap manages it,
     /// otherwise the existing group's. macOS stores the number on the user.
     primary_gid: Option<u32>,
@@ -113,6 +119,31 @@ impl AccountRequests {
     }
 }
 
+impl AccountRequests {
+    /// Leave lingering on for now for the users that turn it off, and return
+    /// them for [`HeldLinger::turn_off`]. Without lingering, systemd stops the
+    /// manager of a user who is not logged in, and what comes after the
+    /// accounts may still have to change or remove that user's units. A user
+    /// mise refuses to change stays as it is, so that applying still fails.
+    pub fn hold_linger_off(&mut self) -> HeldLinger {
+        let mut held = HeldLinger::default();
+        for user in &mut self.users {
+            if let UserInspection::Present { uid, linger, .. } = &user.inspection
+                && user.linger == Some(false)
+                && *linger != Lingering::Off
+                && user.plan().action != ResourceAction::Unknown
+            {
+                held.users.push(LingerOff {
+                    name: user.name.clone(),
+                    uid: user.uid.unwrap_or(*uid),
+                });
+                user.linger = None;
+            }
+        }
+        held
+    }
+}
+
 /// The groups `user` is in now, as the system resolves them (`id -Gn`, which
 /// asks the name service, and on macOS the membership API, rather than
 /// reading member lists); empty for a user that does not exist, `None` when
@@ -132,6 +163,19 @@ fn groups_of(user: &str) -> Option<BTreeSet<String>> {
     })
 }
 
+/// The users whose lingering is turned off at the end of the run.
+#[derive(Debug, Default)]
+pub struct HeldLinger {
+    users: Vec<LingerOff>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LingerOff {
+    name: String,
+    /// What the user has once the accounts are applied.
+    uid: u32,
+}
+
 #[derive(Clone, Debug)]
 enum GroupInspection {
     Missing,
@@ -148,6 +192,32 @@ enum GroupInspection {
     NotLocal,
 }
 
+/// Whether systemd keeps a user's manager running without a login session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lingering {
+    Off,
+    On,
+    /// Lingering is on, but the user manager stopped or failed. systemd
+    /// starts it again only at boot or when the user logs in.
+    Stopped,
+}
+
+impl Lingering {
+    fn converged(self, desired: bool) -> bool {
+        self == if desired { Self::On } else { Self::Off }
+    }
+}
+
+impl std::fmt::Display for Lingering {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "false",
+            Self::On => "true",
+            Self::Stopped => "true, but the user manager is not running",
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 enum UserInspection {
     Missing,
@@ -160,6 +230,7 @@ enum UserInspection {
         shell: PathBuf,
         comment: String,
         hidden: bool,
+        linger: Lingering,
     },
     IdCollision {
         uid: u32,
@@ -203,6 +274,8 @@ enum AccountAction {
         /// default ranges and mise gives them after every other change.
         #[serde(default)]
         defer_default_subordinate_ids: bool,
+        #[serde(default)]
+        linger: Option<bool>,
     },
     UpdateUser {
         name: String,
@@ -228,10 +301,19 @@ enum AccountAction {
         /// made since into the planned one.
         #[serde(default)]
         inspected_uid: Option<u32>,
+        /// Set only when it differs from what the plan saw.
+        #[serde(default)]
+        linger: Option<bool>,
     },
     RemoveUser {
         name: String,
         remove_home: bool,
+    },
+    /// Turn lingering off for the account that has `uid`, and change nothing
+    /// else. Linux only.
+    DisableLinger {
+        name: String,
+        uid: u32,
     },
 }
 
@@ -253,6 +335,8 @@ enum AccountStep {
     /// Create a macOS home directory owned by the new user. `useradd` does
     /// this itself on Linux.
     CreateHome { path: PathBuf, uid: u32, gid: u32 },
+    /// Turn lingering on or off through `loginctl`. Linux only.
+    Linger { user: String, enable: bool },
     /// Leave each declared range as the user's only one in `/etc/subuid` or
     /// `/etc/subgid`, through `usermod`. Linux only.
     SubordinateIds {
@@ -647,6 +731,7 @@ impl UserRequest {
             remove_home: false,
             hidden: None,
             subordinate_ids: vec![],
+            linger: None,
             primary_gid: None,
             nonlocal_groups: vec![],
             platform: Platform::current(),
@@ -675,7 +760,8 @@ impl UserRequest {
                 || config.move_home
                 || config.hidden.is_some()
                 || config.subuids.is_some()
-                || config.subgids.is_some())
+                || config.subgids.is_some()
+                || config.linger.is_some())
         {
             bail!("absent bootstrap user '{name}' may only set state and remove_home");
         }
@@ -774,6 +860,7 @@ impl UserRequest {
             remove_home: config.remove_home,
             hidden: config.hidden,
             subordinate_ids: declared_ids,
+            linger: config.linger,
             primary_gid: None,
             nonlocal_groups: vec![],
             platform,
@@ -861,6 +948,7 @@ impl UserRequest {
                     shell,
                     comment,
                     hidden,
+                    linger,
                 },
                 AccountState::Present,
             ) => {
@@ -889,6 +977,7 @@ impl UserRequest {
                         .as_ref()
                         .is_none_or(|desired| desired == comment)
                     && self.hidden.is_none_or(|desired| desired == *hidden)
+                    && self.linger.is_none_or(|desired| linger.converged(desired))
                     && self
                         .subordinate_ids
                         .iter()
@@ -907,6 +996,9 @@ impl UserRequest {
                 let mut current = describe_user(*uid, primary_group, groups, home, shell, comment);
                 if self.platform == Platform::Macos {
                     current.push_str(&format!("; hidden {hidden}"));
+                }
+                if self.linger.is_some() {
+                    current.push_str(&format!("; linger {linger}"));
                 }
                 for declared in &self.subordinate_ids {
                     current.push_str(&format!(
@@ -1064,6 +1156,9 @@ impl UserRequest {
         if let Some(hidden) = self.hidden {
             parts.push(format!("hidden {hidden}"));
         }
+        if let Some(linger) = self.linger {
+            parts.push(format!("linger {linger}"));
+        }
         for declared in &self.subordinate_ids {
             parts.push(format!("{} {}", declared.kind.key(), declared.desired));
         }
@@ -1098,6 +1193,7 @@ impl UserRequest {
                 hidden: self.hidden,
                 subordinate_ids: self.declared_subordinate_ids(),
                 defer_default_subordinate_ids: false,
+                linger: self.linger,
             })),
             ResourceAction::Update => Ok(Some(AccountAction::UpdateUser {
                 name: self.name.clone(),
@@ -1123,6 +1219,10 @@ impl UserRequest {
                     UserInspection::Present { uid, .. } => Some(*uid),
                     _ => None,
                 },
+                linger: self.linger.filter(|desired| match &self.inspection {
+                    UserInspection::Present { linger, .. } => !linger.converged(*desired),
+                    _ => true,
+                }),
             })),
             ResourceAction::Remove => Ok(Some(AccountAction::RemoveUser {
                 name: self.name.clone(),
@@ -1187,6 +1287,11 @@ fn validate_user_for_platform(
                         "bootstrap user '{name}' sets {field}, which only applies on Linux: macOS has no /etc/subuid or /etc/subgid"
                     );
                 }
+            }
+            if config.linger.is_some() {
+                bail!(
+                    "bootstrap user '{name}' sets linger, which only applies on Linux: macOS has no systemd"
+                );
             }
         }
     }
@@ -1317,7 +1422,52 @@ fn inspect_user(name: &str, desired_uid: Option<u32>) -> Result<UserInspection> 
         shell: user.shell,
         comment: user.gecos.to_string_lossy().into_owned(),
         hidden,
+        linger: lingering(uid, lingers_in(Path::new(LINGER_DIR), name), || {
+            user_manager_stopped(uid)
+        }),
     })
+}
+
+/// How a user lingers. mise changes nothing about UID 0, so a manager it would
+/// have to start is no reason to refuse a root that already lingers.
+fn lingering(uid: u32, lingers: bool, manager_stopped: impl FnOnce() -> bool) -> Lingering {
+    if !lingers {
+        Lingering::Off
+    } else if uid != 0 && manager_stopped() {
+        Lingering::Stopped
+    } else {
+        Lingering::On
+    }
+}
+
+/// Whether systemd-logind, which keeps an empty file per lingering user in
+/// `dir`, lists the user. `loginctl show-user` has no answer for one that is
+/// not logged in, and needs logind to be running.
+fn lingers_in(dir: &Path, name: &str) -> bool {
+    dir.join(name).exists()
+}
+
+/// Whether `systemctl is-active` names a state in which the manager takes no
+/// units: one on its way up or down is not ready either, and starting it waits
+/// until it is.
+fn is_stopped_state(state: &[u8]) -> bool {
+    matches!(
+        state,
+        b"inactive" | b"failed" | b"activating" | b"deactivating"
+    )
+}
+
+/// Whether systemd says that the manager of `uid` is not running. Any user may
+/// ask. Without an answer, as where systemd does not run, it is not known to
+/// have stopped.
+fn user_manager_stopped(uid: u32) -> bool {
+    let Some(systemctl) = account_program("systemctl") else {
+        return false;
+    };
+    Command::new(systemctl)
+        .args(["is-active", &format!("user@{uid}.service")])
+        .output()
+        .is_ok_and(|output| is_stopped_state(output.stdout.trim_ascii()))
 }
 
 #[cfg(target_os = "linux")]
@@ -1571,6 +1721,75 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
         info!("accounts: skipped");
         return Ok(false);
     }
+    run_privileged(actions)?;
+    info!("accounts: applied changes");
+    Ok(true)
+}
+
+impl HeldLinger {
+    pub fn is_empty(&self) -> bool {
+        self.users.is_empty()
+    }
+
+    /// Turn lingering off for the held users, except those removed since. They
+    /// stay held until that is done, so that an error still names those left.
+    pub fn turn_off(mut self, yes: bool) -> Result<()> {
+        let mut actions = vec![];
+        for LingerOff { name, uid } in &self.users {
+            if mise_util::unix_accounts::user_by_name(name)?.is_some() {
+                actions.push(AccountAction::DisableLinger {
+                    name: name.clone(),
+                    uid: *uid,
+                });
+            }
+        }
+        if actions.is_empty() {
+            self.users.clear();
+            return Ok(());
+        }
+        if mise_ui::prompt::should_ask(yes)
+            && !mise_ui::prompt::confirm(format!(
+                "accounts: turn lingering off for {} user(s)?",
+                actions.len()
+            ))?
+            .is_yes()
+        {
+            info!("accounts: lingering left on");
+            self.users.clear();
+            return Ok(());
+        }
+        run_privileged(actions)?;
+        self.users.clear();
+        Ok(())
+    }
+
+    /// What to say about the held users that `linger_dir` still lists.
+    fn still_on(&self, linger_dir: &Path) -> Option<String> {
+        let names: Vec<_> = self
+            .users
+            .iter()
+            .map(|user| user.name.as_str())
+            .filter(|name| lingers_in(linger_dir, name))
+            .collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "accounts: lingering is still on for {}; a `mise bootstrap` that completes turns it off",
+                names.join(", ")
+            )
+        })
+    }
+}
+
+/// The run ended early, so say what it left undone.
+impl Drop for HeldLinger {
+    fn drop(&mut self) {
+        if let Some(message) = self.still_on(Path::new(LINGER_DIR)) {
+            warn!("{message}");
+        }
+    }
+}
+
+fn run_privileged(actions: Vec<AccountAction>) -> Result<()> {
     let input = serde_json::to_vec(&AccountPlan {
         platform: Platform::current(),
         actions,
@@ -1586,9 +1805,7 @@ pub fn apply(requests: &AccountRequests, dry_run: bool, yes: bool) -> Result<boo
             "__apply-account-plan".to_string(),
         ],
         &input,
-    )?;
-    info!("accounts: applied changes");
-    Ok(true)
+    )
 }
 
 fn collect_action<F>(
@@ -1667,13 +1884,15 @@ pub fn apply_privileged_plan_from_stdin() -> Result<()> {
     result
 }
 
-/// Run a Linux plan in three passes. Every account command runs first, so a
+/// Run a Linux plan in passes. Every account command runs first, so a
 /// new user exists before an old one whose range it takes is removed. The
 /// sub-ID changes follow in plan order, which puts each user that releases a
 /// range before the one taking it over. New users' default ranges come last,
 /// and run even when something before them failed: the users created before
 /// it have none, and a later run would not add them, since mise does not
-/// manage ranges a user does not declare.
+/// manage ranges a user does not declare. Lingering is last of all, and only
+/// when the rest succeeded, since it starts the user's units, which may run
+/// containers that need the user's sub-IDs.
 fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
     let mut passes = linux_passes(actions);
     // Defaults also stay off every range held when the run began, which a
@@ -1723,7 +1942,8 @@ fn apply_linux_plan(actions: Vec<AccountAction>) -> Result<()> {
             "giving new users default sub-IDs also failed: {defaults}"
         ))),
         (result, defaults) => result.and(defaults),
-    }
+    }?;
+    passes.linger.into_iter().try_for_each(AccountStep::run)
 }
 
 /// A Linux plan's steps, each pass in plan order.
@@ -1737,6 +1957,8 @@ struct LinuxPasses {
     /// `useradd` that creates the user, and with every declared range
     /// reserved.
     defaults: Vec<(usize, AccountStep)>,
+    /// The lingering changes.
+    linger: Vec<AccountStep>,
 }
 
 fn linux_passes(actions: Vec<AccountAction>) -> LinuxPasses {
@@ -1747,6 +1969,7 @@ fn linux_passes(actions: Vec<AccountAction>) -> LinuxPasses {
             match step {
                 AccountStep::SubordinateIds { .. } => passes.ranges.push(step),
                 AccountStep::DefaultSubordinateIds { .. } => passes.defaults.push((command, step)),
+                AccountStep::Linger { .. } => passes.linger.push(step),
                 _ => passes.commands.push(step),
             }
         }
@@ -1787,6 +2010,7 @@ impl AccountAction {
             Self::RemoveGroup { name } => format!("remove group {name}"),
             Self::CreateUser { name, .. } => format!("create user {name}"),
             Self::UpdateUser { name, .. } => format!("update user {name}"),
+            Self::DisableLinger { name, .. } => format!("turn lingering off for user {name}"),
             Self::RemoveUser { name, remove_home } => format!(
                 "remove user {name}{}",
                 if *remove_home { " and home" } else { "" }
@@ -1796,8 +2020,37 @@ impl AccountAction {
 
     /// The shadow-utils commands for this action: the account command, then
     /// for a user with `subuids` or `subgids`, the step that sets them, which
-    /// must follow `useradd` since that may give a new user default ranges.
+    /// must follow `useradd` since that may give a new user default ranges,
+    /// and last the lingering change.
     fn linux_steps(self) -> Vec<AccountStep> {
+        if let Self::DisableLinger { name, uid } = self {
+            return vec![
+                AccountStep::CheckUid {
+                    user: name.clone(),
+                    uid,
+                },
+                AccountStep::Linger {
+                    user: name,
+                    enable: false,
+                },
+            ];
+        }
+        let linger = match &self {
+            Self::CreateUser {
+                name,
+                linger: Some(enable),
+                ..
+            }
+            | Self::UpdateUser {
+                name,
+                linger: Some(enable),
+                ..
+            } => Some(AccountStep::Linger {
+                user: name.clone(),
+                enable: *enable,
+            }),
+            _ => None,
+        };
         let ranges = match &self {
             Self::CreateUser {
                 name,
@@ -1854,6 +2107,7 @@ impl AccountAction {
             .chain(std::iter::once(self.linux_step()))
             .chain(ranges)
             .chain(defaults)
+            .chain(linger)
             .collect()
     }
 
@@ -1888,6 +2142,7 @@ impl AccountAction {
                 hidden: _,
                 subordinate_ids,
                 defer_default_subordinate_ids,
+                linger: _,
             } => {
                 let mut args = vec![];
                 // Skip useradd's default range of each declared kind, or of
@@ -1947,6 +2202,7 @@ impl AccountAction {
                 subordinate_ids: _,
                 planned_uid: _,
                 inspected_uid: _,
+                linger: _,
             } => {
                 let mut args = vec![];
                 if let Some(uid) = uid {
@@ -1976,6 +2232,9 @@ impl AccountAction {
                 args.push(name);
                 ("usermod", args)
             }
+            Self::DisableLinger { name, .. } => {
+                ("loginctl", vec!["disable-linger".to_string(), name])
+            }
             Self::RemoveUser { name, remove_home } => {
                 let mut args = vec![];
                 if remove_home {
@@ -1995,8 +2254,7 @@ impl AccountAction {
         let mut steps = vec![];
         match self {
             Self::CreateGroup { name, gid, .. } => {
-                let gid =
-                    gid.ok_or_else(|| eyre!("bootstrap group '{name}' needs gid on macOS"))?;
+                let gid = gid.ok_or_else(|| err!("bootstrap group '{name}' needs gid on macOS"))?;
                 let record = format!("/Groups/{name}");
                 check_new_record(directory, &record)?;
                 check_free_id(directory, "/Groups", "PrimaryGroupID", gid, &name)?;
@@ -2034,13 +2292,14 @@ impl AccountAction {
                 primary_gid,
                 hidden,
                 system: _,
-                // Planning refuses sub-IDs on macOS.
+                // Planning refuses sub-IDs and lingering on macOS.
                 subordinate_ids: _,
                 defer_default_subordinate_ids: _,
+                linger: _,
             } => {
-                let uid = uid.ok_or_else(|| eyre!("bootstrap user '{name}' needs uid on macOS"))?;
+                let uid = uid.ok_or_else(|| err!("bootstrap user '{name}' needs uid on macOS"))?;
                 let gid = primary_gid
-                    .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
+                    .ok_or_else(|| err!("cannot find the GID of group '{group}' for '{name}'"))?;
                 let record = format!("/Users/{name}");
                 check_new_record(directory, &record)?;
                 check_free_id(directory, "/Users", "UniqueID", uid, &name)?;
@@ -2112,9 +2371,10 @@ impl AccountAction {
                 subordinate_ids: _,
                 planned_uid: _,
                 inspected_uid: _,
+                linger: _,
             } => {
                 let gid = primary_gid
-                    .ok_or_else(|| eyre!("cannot find the GID of group '{group}' for '{name}'"))?;
+                    .ok_or_else(|| err!("cannot find the GID of group '{group}' for '{name}'"))?;
                 let mut groups = groups.unwrap_or_default();
                 let record = format!("/Users/{name}");
                 // `dscl -create` writes an attribute by creating the record
@@ -2178,6 +2438,9 @@ impl AccountAction {
                 for group in groups {
                     steps.push(dseditgroup("-a", &name, &group));
                 }
+            }
+            Self::DisableLinger { name, .. } => {
+                bail!("bootstrap user '{name}' cannot have lingering on macOS")
             }
             Self::RemoveUser { name, remove_home } => {
                 if remove_home {
@@ -2295,6 +2558,10 @@ impl AccountStep {
             Self::Run { program, args } => format!("{program} {}", args.join(" ")),
             Self::CreateHome { path, .. } => format!("creating home {}", path.display()),
             Self::CheckUid { user, uid } => format!("checking that {user} has UID {uid}"),
+            Self::Linger { user, enable } => format!(
+                "{} lingering for {user}",
+                if *enable { "enabling" } else { "disabling" }
+            ),
             Self::DefaultSubordinateIds { user, kinds, .. } => format!(
                 "giving {user} default {}",
                 kinds
@@ -2335,6 +2602,7 @@ impl AccountStep {
                 }
                 Ok(None)
             }
+            Self::Linger { user, enable } => set_linger(&user, enable).map(|()| None),
             Self::SubordinateIds { user, uid, ranges } => {
                 subordinate_ids::apply(&user, uid, &ranges, &|args| {
                     run_account_command("usermod", args)
@@ -2436,7 +2704,7 @@ fn create_home(path: &Path, uid: u32, gid: u32) -> Result<Option<CreatedHome>> {
             {
                 warn!("could not remove {}: {cleanup}", path.display());
             }
-            return Err(eyre!("could not open new home {}: {error}", path.display()));
+            return Err(err!("could not open new home {}: {error}", path.display()));
         }
     };
     let created = CreatedHome {
@@ -2491,7 +2759,7 @@ impl MacosDirectory for DsclDirectory {
         parse_dscl_attribute(&output, "PrimaryGroupID")
             .map(|gid| {
                 gid.parse()
-                    .map_err(|_| eyre!("group '{group}' has an invalid PrimaryGroupID '{gid}'"))
+                    .map_err(|_| err!("group '{group}' has an invalid PrimaryGroupID '{gid}'"))
             })
             .transpose()
     }
@@ -2565,12 +2833,17 @@ fn parse_dscl_search(output: &str) -> Vec<String> {
         .collect()
 }
 
-fn run_account_command(program: &str, args: &[String]) -> Result<()> {
-    let path = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+/// Where the system keeps `program`, whatever `PATH` says.
+fn account_program(program: &str) -> Option<PathBuf> {
+    ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
         .iter()
         .map(|dir| PathBuf::from(dir).join(program))
         .find(|path| path.is_file())
-        .ok_or_else(|| eyre!("required account command '{program}' was not found"))?;
+}
+
+fn run_account_command(program: &str, args: &[String]) -> Result<()> {
+    let path = account_program(program)
+        .ok_or_else(|| err!("required account command '{program}' was not found"))?;
     info!("$ {} {}", path.display(), args.join(" "));
     let status = Command::new(&path).args(args).status()?;
     if !status.success() {
@@ -2579,6 +2852,31 @@ fn run_account_command(program: &str, args: &[String]) -> Result<()> {
             status,
         }
         .into());
+    }
+    Ok(())
+}
+
+/// Turn lingering for `user` on or off. Enabling it only asks systemd to start
+/// the user manager, so wait for that: the user units later in this run need
+/// it.
+fn set_linger(user: &str, enable: bool) -> Result<()> {
+    let verb = if enable {
+        "enable-linger"
+    } else {
+        "disable-linger"
+    };
+    run_account_command("loginctl", &[verb.to_string(), user.to_string()])?;
+    if !enable {
+        return Ok(());
+    }
+    let Some(account) = mise_util::unix_accounts::user_by_name(user)? else {
+        bail!("user {user} was removed while mise enabled lingering for it");
+    };
+    let unit = format!("user@{}.service", account.uid.as_raw());
+    // Lingering is on either way, and a user manager that does not start is
+    // reported again by the units that need it.
+    if let Err(error) = run_account_command("systemctl", &["start".to_string(), unit]) {
+        warn!("lingering is enabled for {user}, but its user manager did not start: {error}");
     }
     Ok(())
 }
@@ -2606,7 +2904,7 @@ impl std::error::Error for AccountCommandFailed {}
 /// account from another tool's. Every failure is reported either way.
 fn useradd_wrote_account(
     result: &Result<()>,
-    exit_code: impl Fn(&eyre::Report) -> Option<i32>,
+    exit_code: impl Fn(&jdx_err::Report) -> Option<i32>,
 ) -> bool {
     match result {
         Ok(()) => true,
@@ -2614,7 +2912,7 @@ fn useradd_wrote_account(
     }
 }
 
-fn account_command_exit_code(error: &eyre::Report) -> Option<i32> {
+fn account_command_exit_code(error: &jdx_err::Report) -> Option<i32> {
     error
         .downcast_ref::<AccountCommandFailed>()
         .and_then(|failed| failed.status.code())
@@ -2654,6 +2952,7 @@ mod tests {
             remove_home: false,
             hidden: None,
             subordinate_ids: vec![],
+            linger: None,
             primary_gid: None,
             nonlocal_groups: vec![],
             platform,
@@ -2693,6 +2992,7 @@ mod tests {
             shell: PathBuf::from("/usr/bin/false"),
             comment: String::new(),
             hidden: false,
+            linger: Lingering::Off,
         }
     }
 
@@ -2810,6 +3110,192 @@ mod tests {
         let error = validate_user_for_platform(Platform::Linux, "example", &config).unwrap_err();
         assert!(error.to_string().contains("only applies on macOS"));
         assert!(validate_user_for_platform(Platform::Macos, "example", &config).is_ok());
+    }
+
+    #[test]
+    fn linger_is_linux_only() {
+        let config = UserTomlConfig {
+            group: Some("example".to_string()),
+            linger: Some(false),
+            ..Default::default()
+        };
+        let error = validate_user_for_platform(Platform::Macos, "example", &config).unwrap_err();
+        assert!(error.to_string().contains("only applies on Linux"));
+        assert!(validate_user_for_platform(Platform::Linux, "example", &config).is_ok());
+    }
+
+    #[test]
+    fn an_absent_user_takes_no_linger() {
+        let error = UserRequest::from_toml(
+            Platform::Linux,
+            "example".to_string(),
+            UserTomlConfig {
+                state: AccountState::Absent,
+                linger: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("may only set state"), "{error}");
+    }
+
+    #[test]
+    fn a_linger_file_names_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!lingers_in(dir.path(), "example"));
+        std::fs::write(dir.path().join("example"), "").unwrap();
+        assert!(lingers_in(dir.path(), "example"));
+        assert!(!lingers_in(&dir.path().join("missing"), "example"));
+    }
+
+    #[test]
+    fn a_manager_on_its_way_up_or_down_is_not_running() {
+        for state in ["inactive", "failed", "activating", "deactivating"] {
+            assert!(is_stopped_state(state.as_bytes()), "{state}");
+        }
+        // Empty is what systemctl leaves on stdout where systemd does not run.
+        for state in ["active", "reloading", "unknown", ""] {
+            assert!(!is_stopped_state(state.as_bytes()), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_manager_counts_except_for_root() {
+        assert_eq!(lingering(1500, true, || true), Lingering::Stopped);
+        assert_eq!(lingering(1500, true, || false), Lingering::On);
+        assert_eq!(lingering(1500, false, || true), Lingering::Off);
+        assert_eq!(lingering(0, true, || true), Lingering::On);
+        assert_eq!(lingering(0, false, || true), Lingering::Off);
+    }
+
+    #[test]
+    fn turning_lingering_off_can_wait() {
+        let named = |name: &str, linger, inspection| UserRequest {
+            name: name.to_string(),
+            linger,
+            ..user(Platform::Linux, inspection)
+        };
+        let mut lingering = present_user(1500, &[]);
+        if let UserInspection::Present { linger, .. } = &mut lingering {
+            *linger = Lingering::On;
+        }
+        let mut root = lingering.clone();
+        if let UserInspection::Present { uid, .. } = &mut root {
+            *uid = 0;
+        }
+        let mut requests = AccountRequests {
+            groups: vec![],
+            users: vec![
+                named("off", Some(false), lingering.clone()),
+                named("root", Some(false), root),
+                named("keeps", Some(true), lingering),
+                named("already", Some(false), present_user(1501, &[])),
+                named("new", Some(false), UserInspection::Missing),
+            ],
+        };
+        let held = requests.hold_linger_off();
+        // A run that ends early names the user it did not get to.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(held.still_on(dir.path()).is_none());
+        std::fs::write(dir.path().join("off"), "").unwrap();
+        assert!(
+            held.still_on(dir.path())
+                .unwrap()
+                .contains("still on for off;")
+        );
+        assert_eq!(
+            held.users,
+            [LingerOff {
+                name: "off".to_string(),
+                uid: 1500,
+            }]
+        );
+        assert_eq!(requests.users[0].plan().action, ResourceAction::Noop);
+        // mise does not change root, and says so before anything is applied.
+        assert_eq!(requests.users[1].plan().action, ResourceAction::Unknown);
+        assert_eq!(requests.users[2].linger, Some(true));
+        assert_eq!(requests.users[4].linger, Some(false));
+        assert_eq!(
+            AccountAction::DisableLinger {
+                name: "off".to_string(),
+                uid: 1500,
+            }
+            .linux_steps(),
+            [
+                AccountStep::CheckUid {
+                    user: "off".to_string(),
+                    uid: 1500,
+                },
+                AccountStep::Linger {
+                    user: "off".to_string(),
+                    enable: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn linger_is_compared_and_changed_last() {
+        let linger = |enable| AccountStep::Linger {
+            user: "example".to_string(),
+            enable,
+        };
+        let mut request = user(Platform::Linux, present_user(1500, &[]));
+        // Not declared, so neither compared nor shown.
+        assert!(!request.plan().current.contains("linger"));
+        request.linger = Some(false);
+        assert_eq!(request.plan().action, ResourceAction::Noop);
+        request.linger = Some(true);
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Update);
+        assert!(plan.current.ends_with("linger false"), "{plan:?}");
+        assert!(plan.desired.ends_with("linger true"), "{plan:?}");
+        assert_eq!(
+            request.action().unwrap().unwrap().linux_steps(),
+            vec![
+                run("usermod", &["--gid", "example", "example"]),
+                linger(true)
+            ]
+        );
+
+        // Lingering is on, but nothing starts the manager before the next boot.
+        if let UserInspection::Present { linger, .. } = &mut request.inspection {
+            *linger = Lingering::Stopped;
+        }
+        let plan = request.plan();
+        assert_eq!(plan.action, ResourceAction::Update);
+        assert!(plan.current.ends_with("is not running"), "{plan:?}");
+        let steps = request.action().unwrap().unwrap().linux_steps();
+        assert_eq!(steps.last(), Some(&linger(true)));
+        request.linger = Some(false);
+        assert_eq!(request.plan().action, ResourceAction::Update);
+        if let UserInspection::Present { linger, .. } = &mut request.inspection {
+            *linger = Lingering::Off;
+        }
+
+        // A change to something else leaves lingering alone.
+        request.linger = Some(false);
+        request.comment = Some("Example".to_string());
+        assert_eq!(
+            request.action().unwrap().unwrap().linux_steps(),
+            vec![run(
+                "usermod",
+                &["--gid", "example", "--comment", "Example", "example"]
+            )]
+        );
+
+        // A new user may have the name of a removed one that lingered.
+        request.inspection = UserInspection::Missing;
+        let steps = request.action().unwrap().unwrap().linux_steps();
+        assert_eq!(steps.last(), Some(&linger(false)));
+
+        // The user manager starts units that may need the sub-IDs.
+        let mut request = user_with_subuids(UserInspection::Missing, "");
+        request.linger = Some(true);
+        let passes = linux_passes(vec![request.action().unwrap().unwrap()]);
+        assert_eq!(passes.commands.len(), 1);
+        assert_eq!(passes.ranges.len(), 1);
+        assert_eq!(passes.linger, vec![linger(true)]);
     }
 
     #[test]
@@ -3593,7 +4079,7 @@ mod tests {
 
     #[test]
     fn useradd_wrote_the_account_unless_it_failed_early() {
-        let failed: Result<()> = Err(eyre!("useradd failed"));
+        let failed: Result<()> = Err(err!("useradd failed"));
         assert!(useradd_wrote_account(&Ok(()), |_| None));
         assert!(useradd_wrote_account(&failed, |_| Some(12)));
         assert!(useradd_wrote_account(&failed, |_| Some(13)));
@@ -3603,9 +4089,9 @@ mod tests {
         assert!(!useradd_wrote_account(&failed, |_| Some(9)));
         // Killed by a signal, or not an account command at all.
         assert!(!useradd_wrote_account(&failed, |_| None));
-        assert_eq!(account_command_exit_code(&eyre!("other")), None);
+        assert_eq!(account_command_exit_code(&err!("other")), None);
         use std::os::unix::process::ExitStatusExt;
-        let home = eyre::Report::new(AccountCommandFailed {
+        let home = jdx_err::Report::new(AccountCommandFailed {
             program: "useradd".to_string(),
             status: std::process::ExitStatus::from_raw(12 << 8),
         });

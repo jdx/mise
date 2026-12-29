@@ -3,8 +3,8 @@ use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use eyre::{Context, Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Context, Result, bail, err};
 
 use crate::host::Config;
 pub use mise_config::remote::DEFAULT_INSTALL_MISE_PATH;
@@ -663,9 +663,9 @@ async fn run_inner(
     first_run_grant: bool,
 ) -> Result<Option<u64>> {
     let ssh = mise_util::file::which_spawnable("ssh")
-        .ok_or_else(|| eyre!("required command 'ssh' not found"))?;
+        .ok_or_else(|| err!("required command 'ssh' not found"))?;
     let tar = mise_util::file::which_spawnable("tar")
-        .ok_or_else(|| eyre!("required command 'tar' not found"))?;
+        .ok_or_else(|| err!("required command 'tar' not found"))?;
     let control_directory = if cfg!(unix) {
         Some(
             tempfile::Builder::new()
@@ -727,7 +727,7 @@ pub(crate) async fn finish_session<T>(
         if retain {
             warn!("remote staging retained on {}: {path}", session.host.name);
         } else {
-            let mut cleanup = Err(eyre!("remote cleanup not attempted"));
+            let mut cleanup = Err(err!("remote cleanup not attempted"));
             for _ in 0..2 {
                 cleanup = session.cleanup(path).await;
                 if cleanup.is_ok() {
@@ -1020,7 +1020,7 @@ async fn run_staged(
                 // only a refusal of the flag means an older mise; a dropped
                 // connection or a broken install keeps its own error
                 if format!("{err:#}").contains("--forwarded-env") {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "the mise on remote host '{}' ({mise}) is too old to receive forwarded secrets; update it, or set remote_mise, mise_bin, or bootstrap_command to a newer one",
                         session.host.name
                     )
@@ -1198,7 +1198,7 @@ async fn start_relay(
     let control = session
         .control_path
         .as_ref()
-        .ok_or_else(|| eyre!("relay requires an owned SSH control connection"))?;
+        .ok_or_else(|| err!("relay requires an owned SSH control connection"))?;
     let status = tokio::process::Command::new(&session.ssh)
         .kill_on_drop(true)
         .arg("-S")
@@ -1246,7 +1246,7 @@ async fn start_sudo_answers(
     let control = session
         .control_path
         .as_ref()
-        .ok_or_else(|| eyre!("answering sudo requires an owned SSH control connection"))?;
+        .ok_or_else(|| err!("answering sudo requires an owned SSH control connection"))?;
     let status = tokio::process::Command::new(&session.ssh)
         .kill_on_drop(true)
         .arg("-S")
@@ -1273,7 +1273,7 @@ pub async fn prepare_sudo(
     let session = SshSession {
         relay: false,
         ssh: mise_util::file::which_spawnable("ssh")
-            .ok_or_else(|| eyre!("required command 'ssh' not found"))?,
+            .ok_or_else(|| err!("required command 'ssh' not found"))?,
         host,
         connect_timeout,
         control_path: None,
@@ -1352,7 +1352,7 @@ pub async fn ssh(
         .prefix("mise-ssh-")
         .tempdir_in("/tmp")?;
     let session = SshSession {
-        ssh: mise_util::file::which_spawnable("ssh").ok_or_else(|| eyre!("ssh not found"))?,
+        ssh: mise_util::file::which_spawnable("ssh").ok_or_else(|| err!("ssh not found"))?,
         host,
         relay: true,
         connect_timeout: 10,
@@ -2402,7 +2402,7 @@ fn resolve_remote_mise_path(
         if suffix.is_empty() {
             bail!("remote mise path does not name an executable: {command:?}");
         }
-        let home = remote_home.ok_or_else(|| eyre!("remote login home was not resolved"))?;
+        let home = remote_home.ok_or_else(|| err!("remote login home was not resolved"))?;
         return Ok(format!("{}/{suffix}", home.trim_end_matches('/')));
     }
 
@@ -2646,7 +2646,7 @@ impl ReleaseManifest {
         self.checksums
             .get(asset)
             .map(String::as_str)
-            .ok_or_else(|| eyre!("signed mise release manifest does not contain {asset}"))
+            .ok_or_else(|| err!("signed mise release manifest does not contain {asset}"))
     }
 }
 
@@ -2926,7 +2926,7 @@ async fn validate_default_binary_compatibility(
     };
     let local_output = Command::new(&interpreter).arg("--version").output()?;
     let local_libc = parse_libc_flavor(&combined_output(&local_output)).ok_or_else(|| {
-        eyre!(
+        err!(
             "could not identify the libc used by local mise loader {interpreter}; set mise_bin, remote_mise, or bootstrap_command"
         )
     })?;
@@ -2945,7 +2945,7 @@ async fn validate_default_binary_compatibility(
         );
     }
     let remote_libc = parse_libc_flavor(&remote_output).ok_or_else(|| {
-        eyre!(
+        err!(
             "could not identify the libc provided by remote loader {interpreter} on '{}'; set mise_bin, remote_mise, or bootstrap_command",
             session.host.name
         )
@@ -2958,13 +2958,13 @@ async fn validate_default_binary_compatibility(
     }
     let required = match local_libc {
         LibcFlavor::Glibc => max_required_glibc_version(&binary_bytes).ok_or_else(|| {
-            eyre!(
+            err!(
                 "could not determine the glibc ABI required by local mise; set mise_bin, remote_mise, or bootstrap_command"
             )
         })?,
         LibcFlavor::Musl => parse_musl_runtime_version(&combined_output(&local_output))
             .ok_or_else(|| {
-                eyre!(
+                err!(
                     "could not determine the musl version used by local mise loader {interpreter}; set mise_bin, remote_mise, or bootstrap_command"
                 )
             })?,
@@ -2974,7 +2974,7 @@ async fn validate_default_binary_compatibility(
         LibcFlavor::Musl => parse_musl_runtime_version(&remote_output),
     }
     .ok_or_else(|| {
-        eyre!(
+        err!(
             "could not determine the {remote_libc:?} version provided by remote loader {interpreter} on '{}'; set mise_bin, remote_mise, or bootstrap_command",
             session.host.name
         )
@@ -3057,7 +3057,7 @@ fn elf_interpreter(bytes: &[u8]) -> Result<Option<String>> {
     if !bytes.starts_with(ELF_MAGIC) {
         bail!("local mise is not an ELF executable");
     }
-    let class = *bytes.get(4).ok_or_else(|| eyre!("truncated ELF header"))?;
+    let class = *bytes.get(4).ok_or_else(|| err!("truncated ELF header"))?;
     let little_endian = match bytes.get(5) {
         Some(1) => true,
         Some(2) => false,
@@ -3088,9 +3088,9 @@ fn elf_interpreter(bytes: &[u8]) -> Result<Option<String>> {
             .checked_add(
                 index
                     .checked_mul(entry_size)
-                    .ok_or_else(|| eyre!("invalid ELF program headers"))?,
+                    .ok_or_else(|| err!("invalid ELF program headers"))?,
             )
-            .ok_or_else(|| eyre!("invalid ELF program headers"))?;
+            .ok_or_else(|| err!("invalid ELF program headers"))?;
         if read_elf_int(bytes, start, 4, little_endian)? != PT_INTERP {
             continue;
         }
@@ -3111,9 +3111,9 @@ fn elf_interpreter(bytes: &[u8]) -> Result<Option<String>> {
                 offset
                     ..offset
                         .checked_add(size)
-                        .ok_or_else(|| eyre!("invalid ELF interpreter"))?,
+                        .ok_or_else(|| err!("invalid ELF interpreter"))?,
             )
-            .ok_or_else(|| eyre!("truncated ELF interpreter"))?;
+            .ok_or_else(|| err!("truncated ELF interpreter"))?;
         let value = value.strip_suffix(&[0]).unwrap_or(value);
         let interpreter = String::from_utf8(value.to_vec())?;
         if !interpreter.starts_with('/') || interpreter.contains('\0') || interpreter.contains('\n')
@@ -3131,9 +3131,9 @@ fn read_elf_int(bytes: &[u8], offset: usize, size: usize, little_endian: bool) -
             offset
                 ..offset
                     .checked_add(size)
-                    .ok_or_else(|| eyre!("invalid ELF field"))?,
+                    .ok_or_else(|| err!("invalid ELF field"))?,
         )
-        .ok_or_else(|| eyre!("truncated ELF field"))?;
+        .ok_or_else(|| err!("truncated ELF field"))?;
     let mut padded = [0_u8; 8];
     if little_endian {
         padded[..size].copy_from_slice(value);
@@ -3512,7 +3512,7 @@ impl SshSession<'_> {
         }
         let status = tokio::time::timeout(std::time::Duration::from_secs(5), command.status())
             .await
-            .map_err(|_| eyre!("remote cleanup timed out"))??;
+            .map_err(|_| err!("remote cleanup timed out"))??;
         if !status.success() {
             bail!("remote cleanup failed with {status}");
         }
@@ -3925,7 +3925,7 @@ mod tests {
         ] {
             let host = source_host(&source, &excludes)?;
             check_source(&host, &home, 1024, 100)
-                .map_err(|err| eyre!("exclude {excludes:?} was not honored: {err}"))?;
+                .map_err(|err| err!("exclude {excludes:?} was not honored: {err}"))?;
         }
         // braces are literal for tar, so this excludes nothing
         let host = source_host(&source, &["{cache,vendor}"])?;
@@ -3950,7 +3950,7 @@ mod tests {
             expected.push("--no-xattrs".into());
         }
         expected.push("-h".into());
-        assert!(host.exclude.contains(&"*.log".to_string()));
+        assert!(host.exclude.iter().any(|i| i == "*.log"));
         for exclude in &host.exclude {
             expected.push(format!("--exclude={exclude}").into());
         }

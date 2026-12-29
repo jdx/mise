@@ -2,8 +2,8 @@
 //! independent pin published by this installation authorizes local replay.
 use super::super::{gc, roots};
 use super::runtime;
-use eyre::{Result, WrapErr, ensure};
 use jdix_nix_build::LocalBuildReceipt;
+use jdx_err::{Result, WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -30,7 +30,7 @@ pub(super) const OFFLINE_MISS: &str =
 /// How to get rid of a finished build that `pin` refers to, unless `err` says
 /// that the system refused to read or write. Then nothing is known to be wrong
 /// with that build, and a new one needs the same access.
-pub(super) fn from_scratch(pin: &Path, err: &eyre::Report) -> String {
+pub(super) fn from_scratch(pin: &Path, err: &jdx_err::Report) -> String {
     use nix::errno::Errno::*;
     let refused = err
         .chain()
@@ -122,12 +122,16 @@ pub(super) fn take_inputs(
         File::create(generations.join(EMPTIED))?;
         gc::sync_dir(generations)?;
         for name in ["store", "builds"] {
-            let target = trash.join(format!("{prefix}{id}-{name}"));
-            match fs::rename(work.join(name), &target) {
-                Ok(()) => taken.push(target),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
+            let source = work.join(name);
+            let meta = match source.symlink_metadata() {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            // Another install makes these folders again. The inode tells them from what an
+            // interrupted removal left.
+            let target = trash.join(format!("{prefix}{id}-{name}-{}", meta.ino()));
+            fs::rename(source, &target)?;
+            taken.push(target);
         }
     }
     fs::remove_file(generations.join(SPENT))?;
@@ -135,14 +139,17 @@ pub(super) fn take_inputs(
 }
 
 /// Remove what builds in `local` left behind because mise was killed, which can be gigabytes,
-/// and return how many there were. The lock of [Entry] shows which builds still have a mise.
+/// and return how many there were, and what failed. The lock of [Entry] shows which builds still have a mise.
 /// The caller has checked that `local` itself is a private folder and no link.
-pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
+pub(super) fn remove_unfinished(
+    local: &Path,
+    dry_run: bool,
+) -> Result<(usize, Vec<jdx_err::Report>)> {
+    let (mut count, mut errors) = (0, Vec::new());
     let entries = match fs::read_dir(local) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((count, errors)),
         other => other?,
     };
-    let mut count = 0;
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() || !is_key(&entry.file_name()) {
@@ -151,20 +158,20 @@ pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
         let generations = entry.path();
         // One bad folder must not keep the others, or the rest of a cleanup.
         let removed = open_generations(&generations)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|lock| match lock.try_lock() {
-                Ok(()) => remove_unfinished_of(&generations, dry_run),
+                Ok(()) => remove_unfinished_of(&generations, dry_run, &mut errors),
                 Err(_) => Ok(0),
             });
         match removed {
             Ok(removed) => count += removed,
-            Err(err) => warn!(
-                "failed to look for unfinished local Nix builds in {}: {err:#}",
+            Err(err) => errors.push(err.wrap_err(format!(
+                "failed to look for unfinished local Nix builds in {}",
                 generations.display()
-            ),
+            ))),
         }
     }
-    Ok(count)
+    Ok((count, errors))
 }
 
 /// Whether [Entry] gives the folder of a build such a name, which is a SHA-256 in hex.
@@ -177,7 +184,11 @@ fn is_key(name: &std::ffi::OsStr) -> bool {
 /// receipt never finished, so nothing was ever started from it, and nobody publishes what is in
 /// it. On Linux its sandbox ends with mise. On macOS its builder runs on. That works in folders
 /// of its own in `/tmp`, which this leaves alone, and only mise would have copied the result here.
-fn remove_unfinished_of(generations: &Path, dry_run: bool) -> Result<usize> {
+fn remove_unfinished_of(
+    generations: &Path,
+    dry_run: bool,
+    errors: &mut Vec<jdx_err::Report>,
+) -> Result<usize> {
     let mut count = 0;
     for entry in fs::read_dir(generations)? {
         let entry = entry?;
@@ -192,10 +203,10 @@ fn remove_unfinished_of(generations: &Path, dry_run: bool) -> Result<usize> {
             continue;
         }
         if !dry_run && let Err(err) = crate::file::remove_all(entry.path()) {
-            warn!(
-                "failed to remove the unfinished local Nix build {}: {err}",
+            errors.push(err.wrap_err(format!(
+                "failed to remove the unfinished local Nix build {}",
                 entry.path().display()
-            );
+            )));
             continue;
         }
         count += 1;
@@ -210,10 +221,17 @@ fn open_generations(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Whether nothing is left, or will be after the next cleanup, that can make the finished
+/// build in `generations` again.
+pub(super) fn is_only_result(generations: &Path) -> bool {
+    is_spent(generations) || generations.join(EMPTIED).exists()
+}
+
 /// Forget a finished build whose inputs are gone, so that the next one starts from scratch.
-pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
+/// Returns whether it was one.
+pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<bool> {
     if !generations.join(EMPTIED).try_exists()? {
-        return Ok(());
+        return Ok(false);
     }
     // The pin first, so that it never names a build that is gone. The mark goes
     // last: if this is interrupted, the next one deletes the rest.
@@ -233,7 +251,7 @@ pub(super) fn forget_emptied(pin: &Path, generations: &Path) -> Result<()> {
         }
     }
     fs::remove_file(generations.join(EMPTIED))?;
-    Ok(())
+    Ok(true)
 }
 
 // TempDir alone may leave read-only Nix store trees behind on failure.
@@ -275,6 +293,17 @@ pub(super) fn is_id(name: &str) -> bool {
 /// The generation that `pin` names, if there is a pin.
 pub(super) fn pinned_generation(pin: &Path) -> Result<Option<String>> {
     Ok(read_pin(pin)?.map(|(id, _)| id))
+}
+
+/// Whether the folder `dir`, which was on the disk `device`, is there, so that what is missing
+/// in it was deleted. Without its disk it is gone too, or an empty mount point. The number of a
+/// disk can change with a restart, so another number alone says nothing.
+pub(super) fn is_there(dir: &Path, device: Option<u64>) -> bool {
+    dir.metadata().is_ok_and(|meta| {
+        meta.is_dir()
+            && (Some(meta.dev()) == device
+                || fs::read_dir(dir).is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_)))))
+    })
 }
 
 /// What a local build was made from, for its cleanup only. The time of the file is that of
@@ -344,14 +373,7 @@ impl Origin {
         if !(project.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
             return false;
         }
-        // Without its disk, the folder above is gone too, or an empty mount point. The number
-        // of a disk can change with a restart, so another number alone says nothing.
-        parent.metadata().is_ok_and(|meta| {
-            meta.is_dir()
-                && (Some(meta.dev()) == self.device
-                    || fs::read_dir(parent)
-                        .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_)))))
-        })
+        is_there(parent, self.device)
     }
 
     /// `None` without a record that this version can read.
@@ -429,7 +451,7 @@ impl Entry {
                 .symlink_metadata()
                 .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
-            eyre::bail!("{message}");
+            jdx_err::bail!("{message}");
         }
         let meta = data.metadata()?;
         ensure!(
@@ -535,14 +557,19 @@ impl Entry {
     /// Before a use that needs more than the relocated copy.
     pub(super) fn need_inputs(&self, offline: bool) -> Result<()> {
         ensure!(!offline || !self.is_emptied()?, OFFLINE_MISS);
-        forget_emptied(&self.pin, &self.generations)
+        forget_emptied(&self.pin, &self.generations).map(drop)
     }
 
     pub(super) fn stage(&self) -> Result<(Staged, PathBuf, PathBuf)> {
         // Before this one needs the space. A failure must not stop it.
-        let removed = remove_unfinished_of(&self.generations, false)
+        let mut errors = Vec::new();
+        let removed = remove_unfinished_of(&self.generations, false, &mut errors)
             .and_then(|_| remove_unfinished(self.generations.parent().unwrap(), false));
-        if let Err(err) = removed {
+        match removed {
+            Ok((_, others)) => errors.extend(others),
+            Err(err) => errors.push(err),
+        }
+        for err in errors {
             debug!("not removing unfinished local Nix builds: {err:#}");
         }
         let dir = tempfile::Builder::new()
@@ -750,7 +777,7 @@ pub(super) fn hash_prefix_tree(root: &Path) -> Result<[u8; 32]> {
                 }
                 hasher.update(total.to_le_bytes());
             } else {
-                eyre::bail!(
+                jdx_err::bail!(
                     "unexpected non-regular entry in retained build prefix at {}",
                     path.display()
                 );
@@ -965,7 +992,7 @@ mod tests {
     fn only_unfinished_builds_that_do_not_run_are_removed() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let local = tmp.path().join("local");
-        assert_eq!(remove_unfinished(&local, false)?, 0);
+        assert_eq!(remove_unfinished(&local, false)?.0, 0);
         let make = |key: &str, id: &str| -> Result<PathBuf> {
             let work = local.join(key).join(id);
             fs::create_dir_all(work.join("store"))?;
@@ -990,17 +1017,37 @@ mod tests {
         symlink(elsewhere.parent().unwrap(), local.join("c".repeat(64)))?;
         symlink(&elsewhere, local.join(a).join("d".repeat(ID)))?;
 
-        assert_eq!(remove_unfinished(&local, true)?, 1);
+        assert_eq!(remove_unfinished(&local, true)?.0, 1);
         assert!(killed.exists());
-        assert_eq!(remove_unfinished(&local, false)?, 1);
+        assert_eq!(remove_unfinished(&local, false)?.0, 1);
         assert!(!killed.exists());
         for kept in [&finished, &unknown, &running, &elsewhere, &photos, &upper] {
             assert!(kept.exists(), "{}", kept.display());
         }
         drop(lock);
-        assert_eq!(remove_unfinished(&local, false)?, 1);
+        assert_eq!(remove_unfinished(&local, false)?.0, 1);
         assert!(!running.exists());
         Ok(())
+    }
+
+    #[test]
+    fn a_system_error_is_found_behind_its_contexts() {
+        let error = |kind: io::ErrorKind| {
+            let err = jdx_err::Report::from(io::Error::from(kind));
+            err.wrap_err("reading").wrap_err(format!("a build: {kind}"))
+        };
+        let refused = |errno| {
+            let err = jdx_err::Report::from(io::Error::from_raw_os_error(errno));
+            from_scratch(
+                Path::new("/pin"),
+                &err.wrap_err("reading").wrap_err("a build"),
+            )
+        };
+        assert_eq!(refused(nix::libc::EACCES), "");
+        assert!(refused(nix::libc::ENOENT).contains("delete /pin"));
+        let missing = error(io::ErrorKind::NotFound);
+        let found = missing.downcast_ref::<io::Error>().map(io::Error::kind);
+        assert_eq!(found, Some(io::ErrorKind::NotFound));
     }
 
     #[test]
@@ -1021,7 +1068,8 @@ mod tests {
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
         let removed = remove_unfinished(tmp.path(), false);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o700))?;
-        assert_eq!(removed?, 2);
+        let (count, errors) = removed?;
+        assert_eq!((count, errors.len()), (2, 1));
         assert!(!work('a').exists() && work('b').exists() && !work('c').exists());
         Ok(())
     }

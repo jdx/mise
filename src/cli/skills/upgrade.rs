@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::Config;
 use crate::install_before::resolve_cli_minimum_release_age;

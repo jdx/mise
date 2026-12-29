@@ -15,13 +15,13 @@ impl Store {
         let repo = self
             .repo
             .as_ref()
-            .ok_or_else(|| eyre::eyre!("Git is unavailable"))?;
+            .ok_or_else(|| jdx_err::err!("Git is unavailable"))?;
         let mut checkpoint = repo.read_meta(before)?;
         let tree = repo.output_tree_of(before)?;
         let head = repo
             .ref_oid(HistoryRepo::HISTORY_REF)?
-            .ok_or_else(|| eyre::eyre!("history branch disappeared"))?;
-        eyre::ensure!(
+            .ok_or_else(|| jdx_err::err!("history branch disappeared"))?;
+        jdx_err::ensure!(
             repo.output_tree_of(&head)? == tree,
             "history changed during the operation; cannot replace its before state"
         );
@@ -44,7 +44,7 @@ impl Store {
             .collect();
         let next = repo.compose(&tree, &overlays)?;
         let mut manifest = Manifest::read(repo, &next)?
-            .ok_or_else(|| eyre::eyre!("before commit is missing enrollment metadata"))?;
+            .ok_or_else(|| jdx_err::err!("before commit is missing enrollment metadata"))?;
         manifest.capture_permissions(&tracked.entries, &promotion.modes)?;
         let next = manifest.write(repo, &next)?;
         if next == tree && promotion.modes == checkpoint.tree.modes {
@@ -131,7 +131,7 @@ impl Promotion<'_> {
                         name,
                         console::user_attended_stderr(),
                     )?
-                    .ok_or_else(|| eyre::eyre!("invalid encrypted-file recipient"))
+                    .ok_or_else(|| jdx_err::err!("invalid encrypted-file recipient"))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let scheme = mise_util::hash::hash_sha256_to_str(&names.join("\n"));
@@ -251,7 +251,7 @@ impl Promotion<'_> {
             }
             PathSnapshot::Unrecorded { reason, .. } => {
                 if self.eligible(path)? {
-                    eyre::bail!("cannot protect {}: {reason}", display_path(path));
+                    jdx_err::bail!("cannot protect {}: {reason}", display_path(path));
                 }
             }
         }

@@ -6,9 +6,9 @@ use crate::http::HTTP;
 use crate::toolset::{RawBackendOptions, ToolVersion, ToolVersionOptions};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{dirs, file};
-use eyre::{Context, Result, bail, ensure};
 use heck::ToShoutySnakeCase;
 use indexmap::IndexMap;
+use jdx_err::{Context, Result, bail, ensure};
 use serde::Serialize as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -481,7 +481,7 @@ fn parse_registry_archive(path: &Path) -> Result<Registry> {
         let short = file_path
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .ok_or_else(|| eyre::eyre!("invalid registry filename: {}", path.display()))?
+            .ok_or_else(|| jdx_err::err!("invalid registry filename: {}", path.display()))?
             .to_string();
         let mut source = String::new();
         entry.read_to_string(&mut source)?;
@@ -510,7 +510,7 @@ fn track_registry_archive_entry(
     );
     *archive_size = archive_size
         .checked_add(entry_size)
-        .ok_or_else(|| eyre::eyre!("registry archive size overflow"))?;
+        .ok_or_else(|| jdx_err::err!("registry archive size overflow"))?;
     ensure!(
         *archive_size <= MAX_REGISTRY_ARCHIVE_SIZE,
         "registry archive is too large"
@@ -538,11 +538,11 @@ fn registry_from_sources(sources: BTreeMap<String, String>) -> Result<Registry> 
 fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool, bool)> {
     let table = value
         .as_table()
-        .ok_or_else(|| eyre::eyre!("registry tool must be a TOML table"))?;
+        .ok_or_else(|| jdx_err::err!("registry tool must be a TOML table"))?;
     let backends = table
         .get("backends")
         .and_then(toml::Value::as_array)
-        .ok_or_else(|| eyre::eyre!("backends must be an array"))?
+        .ok_or_else(|| jdx_err::err!("backends must be an array"))?
         .iter()
         .map(parse_registry_backend)
         .collect::<Result<Vec<_>>>()?;
@@ -581,12 +581,12 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
         .map(|value| {
             value
                 .as_table()
-                .ok_or_else(|| eyre::eyre!("version_aliases must be a table"))?
+                .ok_or_else(|| jdx_err::err!("version_aliases must be a table"))?
                 .iter()
                 .map(|(from, to)| {
-                    let to = to
-                        .as_str()
-                        .ok_or_else(|| eyre::eyre!("version_aliases must contain only strings"))?;
+                    let to = to.as_str().ok_or_else(|| {
+                        jdx_err::err!("version_aliases must contain only strings")
+                    })?;
                     Ok((leak_string(from.to_string()), leak_string(to.to_string())))
                 })
                 .collect::<Result<Vec<_>>>()
@@ -616,7 +616,7 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
             value
                 .as_str()
                 .map(|value| leak_string(value.to_string()))
-                .ok_or_else(|| eyre::eyre!("description must be a string"))
+                .ok_or_else(|| jdx_err::err!("description must be a string"))
         })
         .transpose()?;
     let url = table
@@ -627,7 +627,7 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
                 .filter(|value| crate::registry_url::is_project_url(value))
                 .map(|value| leak_string(value.to_string()))
                 .ok_or_else(|| {
-                    eyre::eyre!("url must be a project homepage or repository URL, not {value}")
+                    jdx_err::err!("url must be a project homepage or repository URL, not {value}")
                 })
         })
         .transpose()?;
@@ -637,7 +637,7 @@ fn parse_registry_tool(short: &str, value: &toml::Value) -> Result<(RegistryTool
             value
                 .as_str()
                 .map(|value| leak_string(value.to_string()))
-                .ok_or_else(|| eyre::eyre!("deprecated must be a string"))
+                .ok_or_else(|| jdx_err::err!("deprecated must be a string"))
         })
         .transpose()?;
     let test = table.get("test").map(parse_registry_test).transpose()?;
@@ -677,7 +677,7 @@ fn parse_registry_idiomatic_files(
         .map(|value| {
             value
                 .as_array()
-                .ok_or_else(|| eyre::eyre!("idiomatic_files must be an array"))?
+                .ok_or_else(|| jdx_err::err!("idiomatic_files must be an array"))?
                 .iter()
                 // A file an older registry marked `deprecated` is no longer read.
                 .filter(|file| file.get("deprecated").is_none())
@@ -715,12 +715,12 @@ fn parse_registry_idiomatic_file(value: &toml::Value) -> Result<RegistryIdiomati
                         value
                             .as_str()
                             .map(|value| leak_string(value.to_string()))
-                            .ok_or_else(|| eyre::eyre!("idiomatic_files.{key} must be a string"))
+                            .ok_or_else(|| jdx_err::err!("idiomatic_files.{key} must be a string"))
                     })
                     .transpose()
             };
             let path = string("path")?
-                .ok_or_else(|| eyre::eyre!("idiomatic_files.path must be a string"))?;
+                .ok_or_else(|| jdx_err::err!("idiomatic_files.path must be a string"))?;
             Ok(RegistryIdiomaticFile {
                 path,
                 version_regex: string("version_regex")?,
@@ -728,7 +728,7 @@ fn parse_registry_idiomatic_file(value: &toml::Value) -> Result<RegistryIdiomati
                 version_expr: string("version_expr")?,
             })
         }
-        _ => Err(eyre::eyre!(
+        _ => Err(jdx_err::err!(
             "idiomatic_files entries must be strings or tables"
         )),
     }
@@ -754,7 +754,7 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
             let full = table
                 .get("full")
                 .and_then(toml::Value::as_str)
-                .ok_or_else(|| eyre::eyre!("backend full must be a string"))?;
+                .ok_or_else(|| jdx_err::err!("backend full must be a string"))?;
             let platforms = string_array(table.get("platforms"), "backend platforms")?;
             let version_bound = |key: &str| {
                 table
@@ -762,11 +762,11 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
                     .map(|value| {
                         let value = value
                             .as_str()
-                            .ok_or_else(|| eyre::eyre!("backend {key} must be a string"))?;
+                            .ok_or_else(|| jdx_err::err!("backend {key} must be a string"))?;
                         let version = semver::Version::parse(value).wrap_err_with(|| {
                             format!("backend {key} must be a semantic version")
                         })?;
-                        Ok::<_, eyre::Report>((leak_string(value.to_string()), version))
+                        Ok::<_, jdx_err::Report>((leak_string(value.to_string()), version))
                     })
                     .transpose()
             };
@@ -784,7 +784,7 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
                 .get("attestations_since")
                 .map(|value| {
                     let value = value.as_str().ok_or_else(|| {
-                        eyre::eyre!("backend attestations_since must be a string")
+                        jdx_err::err!("backend attestations_since must be a string")
                     })?;
                     ensure!(
                         full.starts_with("github:") || full.starts_with("aqua:"),
@@ -792,7 +792,7 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
                     );
                     semver::Version::parse(value)
                         .wrap_err("backend attestations_since must be a semantic version")?;
-                    Ok::<_, eyre::Report>(leak_string(value.to_string()))
+                    Ok::<_, jdx_err::Report>(leak_string(value.to_string()))
                 })
                 .transpose()?;
             let options = table
@@ -828,7 +828,7 @@ mod registry_completions;
 
 fn parse_registry_completions(value: Option<&toml::Value>) -> Result<Vec<RegistryCompletion>> {
     Ok(registry_completions::parse(value)
-        .map_err(eyre::Report::msg)?
+        .map_err(jdx_err::Report::msg)?
         .into_iter()
         .map(|entry| {
             let value = leak_string(entry.value.to_owned());
@@ -861,15 +861,15 @@ fn parse_registry_completions(value: Option<&toml::Value>) -> Result<Vec<Registr
 fn parse_registry_test(value: &toml::Value) -> Result<RegistryToolTest> {
     let table = value
         .as_table()
-        .ok_or_else(|| eyre::eyre!("test must be a table"))?;
+        .ok_or_else(|| jdx_err::err!("test must be a table"))?;
     let cmd = table
         .get("cmd")
         .and_then(toml::Value::as_str)
-        .ok_or_else(|| eyre::eyre!("test.cmd must be a string"))?;
+        .ok_or_else(|| jdx_err::err!("test.cmd must be a string"))?;
     let expected = table
         .get("expected")
         .and_then(toml::Value::as_str)
-        .ok_or_else(|| eyre::eyre!("test.expected must be a string"))?;
+        .ok_or_else(|| jdx_err::err!("test.expected must be a string"))?;
     let tools = string_array(table.get("tools"), "test.tools")?;
     Ok(RegistryToolTest {
         cmd: leak_string(cmd.to_string()),
@@ -883,13 +883,13 @@ fn string_array(value: Option<&toml::Value>, name: &str) -> Result<Vec<&'static 
         .map(|value| {
             value
                 .as_array()
-                .ok_or_else(|| eyre::eyre!("{name} must be an array"))?
+                .ok_or_else(|| jdx_err::err!("{name} must be an array"))?
                 .iter()
                 .map(|value| {
                     value
                         .as_str()
                         .map(|value| leak_string(value.to_string()))
-                        .ok_or_else(|| eyre::eyre!("{name} must contain only strings"))
+                        .ok_or_else(|| jdx_err::err!("{name} must contain only strings"))
                 })
                 .collect()
         })
@@ -1330,70 +1330,13 @@ fn request_range(request: &str) -> Option<(semver::Version, semver::Version)> {
     }
 }
 
-/// Whether no platform matches both selector lists. An empty list matches
-/// every platform. A selector is an OS, an architecture, or `os-arch`.
-pub(crate) fn platforms_disjoint<S: AsRef<str>>(a: &[S], b: &[S]) -> bool {
-    const ARCHES: [&str; 5] = ["x64", "arm64", "x86", "loongarch64", "riscv64"];
-    let split = |selector: &str| -> (Option<String>, Option<String>) {
-        match selector.split_once('-') {
-            Some((os, arch)) => (Some(os.to_string()), Some(arch.to_string())),
-            None if ARCHES.contains(&selector) => (None, Some(selector.to_string())),
-            None => (Some(selector.to_string()), None),
-        }
-    };
-    let differ =
-        |x: &Option<String>, y: &Option<String>| matches!((x, y), (Some(x), Some(y)) if x != y);
-    // Windows on arm64 also matches x64 selectors, as `backend_matches_platform` does.
-    let windows_arm64 = |list: &[S]| {
-        list.iter().any(|s| {
-            matches!(
-                s.as_ref(),
-                "windows" | "arm64" | "windows-arm64" | "x64" | "windows-x64"
-            )
-        })
-    };
-    if a.is_empty() || b.is_empty() || (windows_arm64(a) && windows_arm64(b)) {
-        return false;
-    }
-    a.iter().all(|a| {
-        let (a_os, a_arch) = split(a.as_ref());
-        b.iter().all(|b| {
-            let (b_os, b_arch) = split(b.as_ref());
-            differ(&a_os, &b_os) || differ(&a_arch, &b_arch)
-        })
-    })
-}
+#[path = "../build/registry_platform.rs"]
+mod registry_platform;
+use registry_platform::platforms_disjoint;
 
-/// Matches registry backend selectors using the schema's normalized platform names.
-///
-/// Unlike `backends.options.platforms.*` lookup, this is deliberately not
-/// alias-tolerant: registry selectors use canonical names such as `macos-x64`,
-/// while option lookup accepts release asset aliases such as `darwin-amd64`.
-///
-/// Windows on arm64 additionally matches the x64 selectors. That is not alias
-/// tolerance creeping in — `windows-x64` still names a different platform than
-/// `windows-arm64` — it is the same capability rule the aqua backend already
-/// applies in `is_platform_supported`: Windows arm64 runs amd64 binaries under
-/// emulation. Without it the registry drops a backend here, before aqua is ever
-/// asked whether it supports the platform, and aqua would have said yes.
 fn backend_matches_platform(platforms: &[&str], settings: &Settings) -> bool {
-    if platforms.is_empty() {
-        return true;
-    }
-    let os = settings.os();
-    let arch = settings.arch();
-
-    platforms.contains(&os)
-        || platforms.contains(&arch)
-        // `{os}-{arch}`, compared without building the string.
-        || platforms.iter().any(|p| {
-            p.strip_prefix(os)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(|rest| rest == arch)
-        })
-        || (os == "windows"
-            && arch == "arm64"
-            && (platforms.contains(&"x64") || platforms.contains(&"windows-x64")))
+    platforms.is_empty()
+        || registry_platform::matches_platform(platforms, settings.os(), settings.arch())
 }
 
 /// Whether the mise registry says `full` (a backend, without options) publishes
@@ -1500,11 +1443,11 @@ pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
     name_matches_official_remote || official_registry_plugin_remotes().contains(&normalized_url)
 }
 
-pub(crate) fn normalize_remote(remote: &str) -> eyre::Result<String> {
+pub(crate) fn normalize_remote(remote: &str) -> jdx_err::Result<String> {
     let url = Url::parse(remote)?;
     let host = url
         .host_str()
-        .ok_or_else(|| eyre::eyre!("URL has no host: {remote}"))?;
+        .ok_or_else(|| jdx_err::err!("URL has no host: {remote}"))?;
     let path = url.path().trim_end_matches(".git");
     Ok(format!("{host}{path}"))
 }
@@ -1798,6 +1741,11 @@ backends = [
             (&["linux-x64"], &["arm64"], true),
             (&["windows-x64"], &["windows-arm64"], false),
             (&["x64"], &["arm64"], false),
+            (&["=windows-x64"], &["windows-arm64"], true),
+            (&["windows", "!windows-arm64"], &["arm64"], true),
+            (&["!windows"], &["windows-x64"], true),
+            (&["!windows"], &["!linux"], false),
+            (&["!windows-arm64"], &["x64"], false),
             (&["linux-x64"], &["windows-arm64"], true),
             (&["macos"], &["macos-arm64"], false),
             (&[], &["windows"], false),
@@ -2550,6 +2498,25 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
 
         assert!(!keys.is_empty());
         assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn test_backend_platform_exclusions() {
+        use super::registry_platform::matches_platform;
+        let matches = |selectors: &[&str]| matches_platform(selectors, "windows", "arm64");
+        assert!(!matches(&["windows-x64", "!windows-arm64"]));
+        assert!(!matches(&["!arm64", "windows"]));
+        assert!(!matches(&["!windows"]));
+        assert!(matches(&["!windows-x64", "!linux"]));
+        assert!(matches(&["windows-x64", "!x64"]));
+        assert!(!matches(&["=windows-x64"]));
+        assert!(matches(&["=windows-arm64"]));
+        assert!(matches_platform(&["=windows-x64"], "windows", "x64"));
+        assert!(!matches_platform(
+            &["windows", "!windows-arm64"],
+            "linux",
+            "x64"
+        ));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::process::Command;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::bootstrap_hooks_enabled;
 use super::source::global_option_takes_value;

@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::path::PathBuf;
 
 /// Open an SSH session, optionally borrowing read-only GitHub access
@@ -116,10 +116,10 @@ impl Ssh {
         if let Some(bundle) = self.repository_bundle {
             let origin = self
                 .repository_origin
-                .ok_or_else(|| eyre::eyre!("missing repository origin"))?;
+                .ok_or_else(|| jdx_err::err!("missing repository origin"))?;
             let revision = self
                 .repository_revision
-                .ok_or_else(|| eyre::eyre!("missing repository revision"))?;
+                .ok_or_else(|| jdx_err::err!("missing repository revision"))?;
             // a history-managed setup repository is set up from, never
             // checked out into the configuration directory
             if let Some(branch) =
@@ -150,7 +150,7 @@ impl Ssh {
                     let preview = outcome
                         .preview_config
                         .as_ref()
-                        .ok_or_else(|| eyre::eyre!("missing setup configuration preview"))?;
+                        .ok_or_else(|| jdx_err::err!("missing setup configuration preview"))?;
                     // The remote runner supplies a new directory inside its
                     // private staging area; never overwrite an existing tree.
                     std::fs::create_dir(directory)?;
@@ -214,7 +214,7 @@ impl Ssh {
         }
         let destination = self
             .destination
-            .ok_or_else(|| eyre::eyre!("an SSH destination is required"))?;
+            .ok_or_else(|| jdx_err::err!("an SSH destination is required"))?;
         if let Some(scope) = scope {
             #[cfg(unix)]
             {

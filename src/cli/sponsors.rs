@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 /// Show the companies sponsoring mise and the jdx.dev open source tools
 ///

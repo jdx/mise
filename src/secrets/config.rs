@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use std::sync::Arc;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::Config;
 use crate::config::Settings;
@@ -58,7 +58,7 @@ impl SecretsToml {
     pub(crate) fn from_value(v: &toml::Value, path: &Path) -> Result<SecretsToml> {
         let file = display_path(path);
         let not_table = || {
-            eyre::eyre!(
+            jdx_err::err!(
                 "invalid [secrets.fnox] in {file}: expected a table such as [secrets.fnox] profile = \"dev\""
             )
         };

@@ -1,8 +1,8 @@
 //! User-owned servers. A provider is never a member of a consumer's lifecycle.
 use super::host::ConfigMap;
 use super::{Daemon, DaemonSet, ports, presets, runtime};
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use mise_util::env_diff::EnvMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ impl Provider {
     pub fn daemon(&self) -> Result<Daemon> {
         let mut table = self.declaration.clone();
         let preset = super::take_string(&mut table, "preset")?
-            .ok_or_else(|| eyre::eyre!("provider {} requires preset", self.name))?;
+            .ok_or_else(|| jdx_err::err!("provider {} requires preset", self.name))?;
         if !PROVIDER_PRESETS.contains(&preset.as_str()) {
             bail!(
                 "provider {}: supported presets are postgres, cockroachdb and nats",
@@ -94,7 +94,7 @@ impl Provider {
             );
         }
         let version = super::take_string(&mut table, "version")?
-            .ok_or_else(|| eyre::eyre!("provider {} requires version", self.name))?;
+            .ok_or_else(|| jdx_err::err!("provider {} requires version", self.name))?;
         for value in [
             Some(version.as_str()),
             table.get("tool").and_then(toml::Value::as_str),
@@ -532,7 +532,7 @@ pub async fn drop_owned(owned: &OwnedResource, still_gone: impl Fn() -> bool) ->
         Err(err) => Err(err),
     }
     .map_err(|err| {
-        eyre::eyre!(
+        jdx_err::err!(
             "cannot tell whether provider {} is running, so database {} was not dropped; {start_it}: {err:#}",
             owned.provider,
             owned.resource
@@ -712,7 +712,7 @@ pub fn binding(
     root: PathBuf,
 ) -> Result<Daemon> {
     let provider_name = super::take_string(&mut table, "provider")?
-        .ok_or_else(|| eyre::eyre!("provider must be a string"))?;
+        .ok_or_else(|| jdx_err::err!("provider must be a string"))?;
     let resource = match super::take_string(&mut table, "resource")? {
         // The prefix belongs to generated names. `mise daemons prune` drops a
         // generated database once its checkout is gone, so one selected here by
@@ -732,7 +732,7 @@ pub fn binding(
     let provider = providers
         .get(&provider_name)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "unknown daemon provider {provider_name:?}; define it in global [daemon_providers]"
             )
         })?
@@ -751,7 +751,7 @@ pub fn binding(
             .entry("options".to_string())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
-            .ok_or_else(|| eyre::eyre!("provider options must be a table"))?;
+            .ok_or_else(|| jdx_err::err!("provider options must be a table"))?;
         options.insert("database".into(), resource.clone().into());
         export_provider.daemon()?.exports
     };

@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
-use eyre::{OptionExt, Result, WrapErr};
 use itertools::Itertools;
+use jdx_err::{OptionExt, Result, WrapErr};
 use jiff::Timestamp;
 
 use self::pom::{Kind, Pom, Repositories, Wanted};
@@ -99,6 +99,11 @@ fn read_pom(
     let dir = dir.parent().unwrap_or(root).display().to_string();
     let pom = Pom::parse(&text, &dir, given)?;
     Ok((text, is_editable, pom))
+}
+
+/// Where Gradle's `mavenLocal()` can be.
+pub(super) fn local(tools: &Tools) -> Result<Vec<PathBuf>> {
+    settings::local(tools)
 }
 
 impl Project {
@@ -367,7 +372,7 @@ impl Repos {
         let taken = (pin.path.clone(), pin.span.start, package.to_string());
         let repos = self.known.get(&taken);
         Ok(repos
-            .ok_or_eyre("the package has no repositories")?
+            .wrap_err("the package has no repositories")?
             .as_deref())
     }
 }

@@ -5,9 +5,9 @@
 use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
 use crate::backend::nix_backend::{gc, roots};
-use eyre::{Result, WrapErr, ensure};
+use jdx_err::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -79,6 +79,42 @@ struct Record {
     ino: u64,
     /// `--out-link` paths. The output stays while any still points into it.
     links: Vec<OsString>,
+    /// The folders of installed tools that some of the links are in, with their disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    installs: Vec<(OsString, Option<u64>)>,
+}
+
+impl Record {
+    /// Whether a link still leads to `prefix`, or may do so once its disk is back.
+    fn is_linked(&self, prefix: &Path) -> bool {
+        let away = |link: &Path| {
+            let mut installs = self.installs.iter();
+            installs.any(|(dir, device)| {
+                link.starts_with(dir) && !generation::is_there(Path::new(dir), *device)
+            })
+        };
+        let mut links = self.links.iter().map(Path::new);
+        links.any(|link| points_into(link, prefix) || away(link))
+    }
+}
+
+/// What failed for single builds, which must not keep the others.
+#[derive(Default)]
+struct Errors(Vec<String>);
+
+impl Errors {
+    /// The value of `result`, or `None` after noting its error, which is about `dir`.
+    fn note<T>(&mut self, dir: &Path, result: Result<T>) -> Option<T> {
+        result
+            .map_err(|err| self.0.push(format!("{}: {err:#}", dir.display())))
+            .ok()
+    }
+
+    /// `value`, if nothing failed.
+    fn result<T>(self, value: T) -> Result<T> {
+        ensure!(self.0.is_empty(), "{}", self.0.join("\n"));
+        Ok(value)
+    }
 }
 
 /// The record directory, locked against other writers of records.
@@ -151,6 +187,7 @@ pub(super) fn enroll(prefix: &Path, logical: &str) -> Result<()> {
             dev: meta.dev(),
             ino: meta.ino(),
             links: Vec::new(),
+            installs: Vec::new(),
         },
     )
 }
@@ -158,6 +195,16 @@ pub(super) fn enroll(prefix: &Path, logical: &str) -> Result<()> {
 /// Note that a build reused `prefix`, and that `link` is about to point into
 /// it. A prefix without a record is left without one.
 pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
+    keep_in(prefix, link, None)
+}
+
+/// [keep] for an installed tool. If the folder `installs` with all of them is missing, that
+/// doesn't mean that this one was uninstalled.
+pub(in super::super) fn keep_in(
+    prefix: &Path,
+    link: Option<&Path>,
+    installs: Option<&Path>,
+) -> Result<()> {
     let (Some(root), Some(id)) = (prefix.parent(), prefix_id(prefix)) else {
         return Ok(());
     };
@@ -178,6 +225,11 @@ pub(in super::super) fn keep(prefix: &Path, link: Option<&Path>) -> Result<()> {
         if !record.links.contains(&link) {
             record.links.push(link);
         }
+    }
+    if let Some(installs) = installs {
+        let device = installs.metadata()?.dev();
+        record.installs.retain(|(dir, _)| dir != installs);
+        record.installs.push((installs.into(), Some(device)));
     }
     records.write(id, &record)
 }
@@ -228,16 +280,12 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
     };
     for root in roots {
         tell_old_markers(&root, now);
-        let pass = Pass::Automatic;
-        // If one of them fails, the others still run.
-        let removed = [
-            remove_unfinished(&root, false).map(drop),
-            remove_inputs(&root, &data, pass).map(drop),
-            (collect(&root, &data, now, pass))
-                .and_then(|_| generations::collect((&root, &data), now, using, pass))
-                .map(drop),
-        ];
-        for err in removed.into_iter().filter_map(Result::err) {
+        let mut errors = match remove_unfinished(&root, false) {
+            Ok((_, errors)) => errors,
+            Err(err) => vec![err],
+        };
+        errors.extend(remove_finished(&root, &data, now, using, Pass::Automatic).1);
+        for err in errors {
             debug!(
                 "Skipping cleanup of Nix builds at {}: {err:#}",
                 root.display()
@@ -264,16 +312,61 @@ fn tell_old_markers(root: &Path, now: SystemTime) {
     }
 }
 
+/// All cleanups of `root` but [remove_unfinished]. If one of them fails, the others still run.
+/// Returns how many local builds went, and the errors.
+fn remove_finished(
+    root: &Path,
+    data: &Path,
+    now: SystemTime,
+    using: Option<&str>,
+    pass: Pass,
+) -> (usize, Vec<jdx_err::Report>) {
+    let inputs = remove_inputs(root, data, pass);
+    let outputs = collect(root, data, now, pass);
+    let builds = generations::collect((root, data), now, using, pass);
+    let count = *builds.as_ref().unwrap_or(&0);
+    let errors = [inputs, outputs, builds].into_iter();
+    (count, errors.filter_map(Result::err).collect())
+}
+
+/// `Ok` without errors. Otherwise the last one, after a warning about each of the others. Those
+/// that say the same, as if a program uses the root, count once.
+fn all_done(errors: Vec<jdx_err::Report>) -> Result<()> {
+    let mut unique: BTreeMap<String, jdx_err::Report> = BTreeMap::new();
+    for err in errors {
+        unique.entry(format!("{err:#}")).or_insert(err);
+    }
+    let Some((_, last)) = unique.pop_last() else {
+        return Ok(());
+    };
+    for message in unique.keys() {
+        warn!("{message}");
+    }
+    Err(last)
+}
+
 /// Do on demand all that [clean] would do over time, or with `dry_run` only list it. Returns
-/// whether there is a root with builds.
+/// whether there is a root with builds. An error comes after everything else was done.
 pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<bool> {
     let (data, roots) = roots::with_builds()?;
+    let mut errors = Vec::new();
+    let failed = |root: &Path, err: jdx_err::Report| {
+        err.wrap_err(format!(
+            "cannot clean up local Nix builds at {}",
+            root.display()
+        ))
+    };
     let done = if dry_run { "[dryrun]" } else { "removed" };
     // First, as this works while other builds run, which stop the rest.
     for root in &roots {
-        let count = remove_unfinished(root, dry_run)?;
-        if count > 0 {
-            info!("{} {done} unfinished builds: {count}", root.display());
+        match remove_unfinished(root, dry_run) {
+            Ok((count, errs)) => {
+                if count > 0 {
+                    info!("{} {done} unfinished builds: {count}", root.display());
+                }
+                errors.extend(errs.into_iter().map(|err| failed(root, err)));
+            }
+            Err(err) => errors.push(failed(root, err)),
         }
     }
     let mut found = false;
@@ -283,14 +376,14 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<boo
             continue;
         }
         found = true;
-        let now = SystemTime::now();
         let pass = Pass::OnDemand { dry_run };
-        let count = remove_inputs(root, &data, pass)
-            .and_then(|_| collect(root, &data, now, pass))
-            .and_then(|_| generations::collect((root, &data), now, None, pass))
-            .wrap_err_with(|| format!("cannot clean up local Nix builds at {}", root.display()))?;
-        info!("{} {done} {count} old local builds", root.display());
+        let (count, errs) = remove_finished(root, &data, SystemTime::now(), None, pass);
+        if errs.is_empty() || count > 0 {
+            info!("{} {done} {count} old local builds", root.display());
+        }
+        errors.extend(errs.into_iter().map(|err| failed(root, err)));
     }
+    all_done(errors)?;
     Ok(found)
 }
 
@@ -301,10 +394,10 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
 }
 
 /// Remove what killed builds left in `root`, which [roots::with_builds] checked.
-fn remove_unfinished(root: &Path, dry_run: bool) -> Result<usize> {
+fn remove_unfinished(root: &Path, dry_run: bool) -> Result<(usize, Vec<jdx_err::Report>)> {
     let local = root.join("runtime/local");
     if !local.is_dir() {
-        return Ok(0);
+        return Ok(Default::default());
     }
     // Not through a link, which could lead to files of the user.
     roots::private(&local)?;
@@ -339,16 +432,14 @@ fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
     }
     let records = Records::open(root)?;
     let mut doomed = Vec::new();
+    let mut errors = Errors::default();
     for dir in &dirs {
-        doomed.extend(generation::take_inputs(
-            data,
-            dir,
-            (&records.dir, REMOVING),
-        )?);
+        let taken = generation::take_inputs(data, dir, (&records.dir, REMOVING));
+        doomed.extend(errors.note(dir, taken).unwrap_or_default());
     }
     drop(records);
     delete(&guard, doomed)?;
-    Ok(dirs.len())
+    errors.result(dirs.len())
 }
 
 /// Delete trees that no build can reach any more. That is slow and needs neither lock. The
@@ -463,7 +554,7 @@ fn unused(root: &Path, records: &Records, now: SystemTime) -> Result<(Vec<Output
         let prefix = root.join(id);
         if !same_build(&prefix, &record)? {
             stale.push(path);
-        } else if !(record.links.iter()).any(|link| points_into(Path::new(link), &prefix)) {
+        } else if !record.is_linked(&prefix) {
             outputs.push((id.to_owned(), record));
         }
     }
@@ -590,11 +681,16 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
         if fs::read(&path)?.starts_with(id.as_bytes()) {
             // This was all that was left of it. First, as the next pass finds the rest by `path`
             // if this is interrupted.
-            generation::forget_emptied(&path.with_extension(""), &runtime.join("local").join(key))?;
+            let local = runtime.join("local").join(key);
+            let emptied = generation::forget_emptied(&path.with_extension(""), &local)?;
             fs::remove_file(&path)?;
             // Without the pin it says nothing.
             let _ = fs::remove_file(path.with_extension(TRANSFORM));
             gc::sync_dir(&pins)?;
+            if emptied {
+                // Only the record of what it was built from.
+                crate::file::remove_all(&local)?;
+            }
         }
     }
     Ok(())
@@ -669,6 +765,39 @@ mod tests {
         assert!(prefix.exists());
         fs::remove_file(&link)?;
         assert_eq!(fixture.collect_after(LATER * 2)?, 1);
+        assert!(!prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_tool_whose_installs_folder_is_away_keeps_its_output() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let prefix = fixture.build()?;
+        let installs = fixture.data.join("disk/installs");
+        let tool = installs.join("nix-sample/1.0");
+        fs::create_dir_all(&tool)?;
+        let link = tool.join(".mise-nix-build");
+        keep_in(&prefix, Some(&link), Some(&installs))?;
+        symlink(&prefix, &link)?;
+        // The disk is not mounted, and then its mount point is empty. The test can't mount
+        // one, so change the number of the recorded disk.
+        let away = fixture.data.join("away");
+        fs::rename(&installs, &away)?;
+        assert_eq!(fixture.collect_after(LATER)?, 0);
+        let path = fixture.root.join("runtime/builds");
+        let path = path.join(prefix_id(&prefix).unwrap());
+        let mut record: Record = serde_json::from_slice(&fs::read(&path)?)?;
+        record.installs[0].1 = record.installs[0].1.map(|device| device + 1);
+        fs::write(&path, serde_json::to_vec(&record)?)?;
+        fs::create_dir(&installs)?;
+        assert_eq!(fixture.collect_after(LATER * 2)?, 0);
+        assert!(prefix.exists());
+        // It is back, without this tool.
+        fs::remove_dir(&installs)?;
+        fs::rename(&away, &installs)?;
+        assert_eq!(fixture.collect_after(LATER * 3)?, 0);
+        fs::remove_dir_all(&tool)?;
+        assert_eq!(fixture.collect_after(LATER * 4)?, 1);
         assert!(!prefix.exists());
         Ok(())
     }

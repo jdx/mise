@@ -8,11 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::BTreeSet, sync::Arc};
 
 use base64::prelude::*;
-use eyre::{Result, bail};
 use flate2::Compression;
 use flate2::write::{ZlibDecoder, ZlibEncoder};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock as Lazy;
 
@@ -74,6 +74,22 @@ fn write_last_full_check(timestamp: u128) {
     }
     if let Err(e) = std::fs::write(last_check_file_for_dir(cwd), timestamp.to_string()) {
         trace!("failed to write last check file: {e}");
+    }
+}
+
+/// The `hook_env.cache_ttl` setting in milliseconds, 0 when it is off.
+fn cache_ttl_ms(settings: &Settings) -> u128 {
+    duration::parse_duration(&settings.hook_env.cache_ttl)
+        .map(|d| d.as_millis())
+        .inspect_err(|e| warn!("invalid hook_env.cache_ttl setting: {e}"))
+        .unwrap_or(0)
+}
+
+/// Starts the `hook_env.cache_ttl` window, if that is on, after a full `hook-env`. Not part of
+/// [`build_session`]: a session that no shell gets must not keep prompts from checking files.
+pub fn record_full_check() {
+    if cache_ttl_ms(&Settings::get()) > 0 {
+        write_last_full_check(mtime_to_millis(SystemTime::now()));
     }
 }
 
@@ -269,11 +285,7 @@ fn check_exit_early_fast() -> bool {
         (false, 0)
     } else {
         let settings = Settings::get();
-        let cache_ttl_ms = duration::parse_duration(&settings.hook_env.cache_ttl)
-            .map(|d| d.as_millis())
-            .inspect_err(|e| warn!("invalid hook_env.cache_ttl setting: {e}"))
-            .unwrap_or(0);
-        (settings.hook_env.chpwd_only, cache_ttl_ms)
+        (settings.hook_env.chpwd_only, cache_ttl_ms(&settings))
     };
 
     // Compute TTL window check only if cache_ttl is enabled (avoid unnecessary file read)
@@ -379,13 +391,32 @@ fn session_files_changed(
     {
         return true;
     }
+    let Some(version_filenames) = &session.version_filenames else {
+        return true;
+    };
     // Check if any directory in the config search path has been modified
     // This catches new config files created anywhere in the hierarchy.
     // The slow path has no equivalent check, which is exactly why the
     // FAST_PATH_FORCED_FULL_RUN handshake exists.
-    config_search_dir_mtimes()
+    config_search_dir_mtimes(version_filenames)
         .into_iter()
         .any(|modified| mtime_to_millis(modified) > session.latest_update)
+}
+
+/// Whether something [`session_files_changed`] looks at was written since `start`, when the run
+/// that built `session` began. That run may have read it before. A file dated in the future was
+/// not necessarily written now.
+fn session_files_changed_during_run(session: &HookEnvSession, start: SystemTime) -> bool {
+    let modified = |path: &Path| path.metadata().and_then(|file| file.modified()).ok();
+    let run = start..=SystemTime::now();
+    session_files(session)
+        .filter(|path| !session.moved_to_share(path))
+        .filter_map(|path| modified(path))
+        .chain(modified(&dirs::DATA))
+        .chain(config_search_dir_mtimes(
+            session.version_filenames.as_deref().unwrap_or_default(),
+        ))
+        .any(|modified| run.contains(&modified))
 }
 
 /// Whether the session the shell exported still describes this process: the
@@ -608,6 +639,10 @@ pub struct HookEnvSession {
     /// that should be watched for changes.
     #[serde(default, with = "session_paths")]
     pub tera_files: Vec<PathBuf>,
+    /// Names of the enabled version files, such as `.nvmrc`, one of which may still appear.
+    /// `None` in sessions from older mise versions, which a full run replaces.
+    #[serde(default)]
+    version_filenames: Option<Vec<String>>,
     /// Resolved file paths from [[watch_files]] config patterns and env plugin watch_files.
     /// Stored so the fast-path can detect changes without loading config.
     #[serde(default, with = "session_paths")]
@@ -810,7 +845,10 @@ pub(crate) fn deserialize<T: serde::de::DeserializeOwned>(raw: String) -> Result
 /// editor swap files), and each one would otherwise force a full run at every
 /// prompt. Config subdirectories such as `.config/mise` are still compared by
 /// directory mtime, since a file added to one changes that directory's mtime.
-fn config_search_dir_mtimes() -> Vec<SystemTime> {
+///
+/// `version_filenames` are the enabled version files, such as `.nvmrc`. Which those are takes the
+/// settings to know, so a session lists them.
+fn config_search_dir_mtimes(version_filenames: &[String]) -> Vec<SystemTime> {
     let mut mtimes = Vec::new();
     if let Some(cwd) = &*dirs::CWD
         && let Ok(ancestor_dirs) = file::all_dirs(cwd, &env::MISE_CEILING_PATHS)
@@ -826,10 +864,14 @@ fn config_search_dir_mtimes() -> Vec<SystemTime> {
             .unique()
             .collect::<Vec<_>>();
         for dir in ancestor_dirs {
+            let version_files = version_filenames.iter().map(|name| dir.join(name));
             // `Config::watch_files` only lists lockfiles that exist, so a new one
             // is noticed here. The names for the active environments are finite,
             // so stat them rather than scanning the directory.
-            for path in crate::lockfile::active_lockfile_paths_in_dir(&dir) {
+            for path in crate::lockfile::active_lockfile_paths_in_dir(&dir)
+                .into_iter()
+                .chain(version_files)
+            {
                 if skip_config_on_share(&path) {
                     continue;
                 }
@@ -928,7 +970,8 @@ pub async fn build_session(
     if let Ok(Ok(modified)) = dirs::DATA.metadata().map(|m| m.modified()) {
         max_modtime = std::cmp::max(modified, max_modtime);
     }
-    for modified in config_search_dir_mtimes() {
+    let version_filenames = crate::config::enabled_version_filenames();
+    for modified in config_search_dir_mtimes(&version_filenames) {
         max_modtime = std::cmp::max(modified, max_modtime);
     }
 
@@ -955,19 +998,6 @@ pub async fn build_session(
         .collect();
 
     let settings = Settings::get();
-    let cache_ttl_ms = duration::parse_duration(&settings.hook_env.cache_ttl)
-        .map(|d| d.as_millis())
-        .inspect_err(|e| warn!("invalid hook_env.cache_ttl setting: {e}"))
-        .unwrap_or(0);
-    // Update the last full check timestamp (only if cache_ttl feature is enabled)
-    if cache_ttl_ms > 0 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        write_last_full_check(now);
-    }
-
     let on_share = files_on_share(
         loaded_configs
             .iter()
@@ -986,6 +1016,7 @@ pub async fn build_session(
             .collect(),
         aliases,
         tera_files: config.tera_files.clone(),
+        version_filenames: Some(version_filenames),
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
         missing_includes: crate::config::skipped_include_files(),
@@ -1004,7 +1035,7 @@ pub async fn build_session(
         config_paths,
         latest_update: mtime_to_millis(max_modtime),
         env_only: false,
-        hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
+        hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms(&settings) == 0,
     })
 }
 
@@ -1630,6 +1661,9 @@ mod tests {
         .unwrap();
         let session: HookEnvSession = deserialize(legacy).unwrap();
         assert_eq!(session.v, 1);
+        // It cannot say which version files to look for, so it is never current.
+        assert_eq!(session.version_filenames, None);
+        assert!(super::session_files_changed(&session, drop));
         assert!(env_value_matches(session.v, &session.env["K"], "secret"));
 
         let current = HookEnvSession {

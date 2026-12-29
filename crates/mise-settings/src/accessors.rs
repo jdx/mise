@@ -58,7 +58,7 @@ impl Settings {
 
     pub fn ensure_experimental(&self, what: &str) -> Result<()> {
         if !self.experimental {
-            bail!("{what} is experimental. Enable it with `mise settings experimental=true`");
+            bail!(ExperimentalDisabled(what.to_owned()));
         }
         Ok(())
     }
@@ -83,7 +83,7 @@ impl Settings {
         self.enable_tools.as_ref().map(normalize_tool_names)
     }
 
-    pub fn partial_as_dict(partial: &SettingsPartial) -> eyre::Result<toml::Table> {
+    pub fn partial_as_dict(partial: &SettingsPartial) -> jdx_err::Result<toml::Table> {
         let s = toml::to_string(partial)?;
         let mut table = toml::from_str(&s)?;
         remove_empty_nested_settings(&mut table, "");

@@ -5,7 +5,6 @@
 use super::super::super::install;
 use super::super::fetches;
 use super::{Settings, SettingsExt};
-use eyre::{Result, ensure, eyre};
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use jdix_nix_build::{
     BuildError, GoProxyRequest, GoRefusal, GoSettings, LocalBuildReceipt, LocalFlake, LocalPackage,
@@ -13,6 +12,7 @@ use jdix_nix_build::{
 };
 #[cfg(target_os = "linux")]
 use jdix_nix_build::{FlakeClosure, GoVendorPackage};
+use jdx_err::{Result, ensure, err};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -185,7 +185,7 @@ impl Approvals {
             modules.len()
         );
         let mut approvals = Self::from_versions(&modules, vendor)?
-            .ok_or_else(|| eyre!("missing Go module approvals"))?;
+            .ok_or_else(|| err!("missing Go module approvals"))?;
         approvals.reviewed_sum = Some(expected);
         Ok(Some(approvals))
     }
@@ -214,7 +214,7 @@ impl Approvals {
             .iter()
             .map(|arg| {
                 arg.split_once('@')
-                    .ok_or_else(|| eyre!("expected public Go module@version"))
+                    .ok_or_else(|| err!("expected public Go module@version"))
             })
             .collect::<Result<Vec<_>>>()?;
         let policy = PublicGoProxy::new(versions.iter().copied())?;

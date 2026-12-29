@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use eyre::{Result, WrapErr, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail};
 use mise_config::completions::CompletionDecl;
 
 use crate::backend::Backend;
@@ -320,14 +320,14 @@ async fn read_script(
     let executable = backend
         .which(config, tv, command)
         .await?
-        .ok_or_else(|| eyre::eyre!("cannot locate {command} in {}", tv.style()))?;
+        .ok_or_else(|| jdx_err::err!("cannot locate {command} in {}", tv.style()))?;
     // Only absence should retire the loader. Other I/O errors may clear
     // before the next Tab, so preserve the ordinary error status for them.
-    let read_error = |err: std::io::Error| -> eyre::Report {
+    let read_error = |err: std::io::Error| -> jdx_err::Report {
         if err.kind() == std::io::ErrorKind::NotFound {
             missing().into()
         } else {
-            eyre::Report::new(err).wrap_err(format!(
+            jdx_err::Report::new(err).wrap_err(format!(
                 "cannot read {shell} completion for {command} at {name}"
             ))
         }
@@ -384,7 +384,7 @@ pub struct NoScript(pub(crate) String);
 pub const NO_SCRIPT_STATUS: i32 = 3;
 
 /// Whether `err` says the tool has no completion script ([`NoScript`]).
-pub fn is_no_script(err: &eyre::Report) -> bool {
+pub fn is_no_script(err: &jdx_err::Report) -> bool {
     err.chain().any(|cause| cause.is::<NoScript>())
 }
 

@@ -4,12 +4,12 @@ use super::super::inputs;
 use super::super::runtime::Lease;
 use super::go;
 use super::{Local, output};
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{Client, Report};
 use jdix_nix_build::{
     BuildDirs, BuildError, FetchedSources, LocalPackage, MissingOfflineInput, PlanOptions,
     ResolvedInstallable, SandboxCheck, check_sandbox,
 };
+use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::io::{self, Read};
@@ -45,7 +45,7 @@ impl Earlier {
     }
 
     /// Use this one if `err`, from making it again, is [Unavailable].
-    fn instead(self, logical: &str, err: eyre::Report) -> Result<(output::Prefix, PathBuf)> {
+    fn instead(self, logical: &str, err: jdx_err::Report) -> Result<(output::Prefix, PathBuf)> {
         if !err.is::<Unavailable>() {
             let hint = match inputs::is_wrong(&err) {
                 true => String::new(),
@@ -156,8 +156,8 @@ impl Local<'_> {
         &self,
         root: &Path,
         package: (&ResolvedInstallable, &str),
-        no_answer: eyre::Report,
-    ) -> Result<eyre::Report> {
+        no_answer: jdx_err::Report,
+    ) -> Result<jdx_err::Report> {
         let pinned = self
             .key(root, package)
             .and_then(|key| Entry::pinned(self.data, key));
@@ -264,7 +264,7 @@ impl Local<'_> {
         let logical = &selection.resolved.closure.outputs()[selection.name];
         let store_name = logical
             .strip_prefix("/nix/store/")
-            .ok_or_else(|| eyre!("invalid Nix store path {logical}"))?;
+            .ok_or_else(|| err!("invalid Nix store path {logical}"))?;
         let entry = self.entry(root, (selection.resolved, selection.name), offline)?;
         let mut earlier = None;
         if entry.existing()?.is_some()
@@ -303,12 +303,12 @@ impl Local<'_> {
                     .path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .ok_or_else(|| eyre!("invalid flake build prefix name"))?;
+                    .ok_or_else(|| err!("invalid flake build prefix name"))?;
                 // Relocation shortens a name that leaves no room for the prefix.
                 let name = selected
                     .strip_prefix(&prefix)?
                     .to_str()
-                    .ok_or_else(|| eyre!("invalid flake build output name"))?;
+                    .ok_or_else(|| err!("invalid flake build output name"))?;
                 let build = RetainedBuild {
                     id: id.to_owned(),
                     digest,
@@ -424,7 +424,7 @@ impl Local<'_> {
         let _build = super::super::runtime::interrupt::build()?;
         let (mut work, store, builds) = entry.stage()?;
         let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
-            .ok_or_else(|| eyre!("invalid output path"))?;
+            .ok_or_else(|| err!("invalid output path"))?;
         // As in Nix, every definite narinfo miss is built or fetched. Any
         // other cache failure stops planning.
         let cache = |key: &str| {
@@ -541,7 +541,7 @@ impl Attempts {
     fn run<T>(
         &self,
         attempt: impl FnOnce() -> Result<T>,
-        missing: impl Fn(&eyre::Report) -> bool,
+        missing: impl Fn(&jdx_err::Report) -> bool,
     ) -> Result<T> {
         // jdix goes on after some failed checks: an object from the cache with
         // another hash than the pinned one is built instead, and then it is an
@@ -570,7 +570,7 @@ impl Attempts {
 }
 
 /// The system refused to write. No check has these errors.
-fn is_full(err: &eyre::Report) -> bool {
+fn is_full(err: &jdx_err::Report) -> bool {
     use io::ErrorKind::*;
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<io::Error>())
@@ -584,7 +584,7 @@ fn is_full(err: &eyre::Report) -> bool {
 
 /// Whether restoring from the originals in `store` failed as one of them is not
 /// there.
-fn is_missing(err: &eyre::Report, store: &Path) -> bool {
+fn is_missing(err: &jdx_err::Report, store: &Path) -> bool {
     let is_gone = |path: &str| {
         path.strip_prefix("/nix/store/").is_some_and(|name| {
             // A dangling link is there.
@@ -634,7 +634,7 @@ mod tests {
         let unavailable = |err: BuildError| {
             let attempts = Attempts::default();
             let failed = attempts.run(
-                || Err::<(), _>(eyre::Report::from(err).wrap_err("context")),
+                || Err::<(), _>(jdx_err::Report::from(err).wrap_err("context")),
                 |err| is_missing(err, store.path()),
             );
             attempts.finish(failed).unwrap_err().is::<Unavailable>()
@@ -729,7 +729,7 @@ mod tests {
                 false,
             ),
             (BuildError::from(os(nix::errno::Errno::EIO)).into(), false),
-            (eyre::Report::from(full).wrap_err("syncing"), false),
+            (jdx_err::Report::from(full).wrap_err("syncing"), false),
         ] {
             let dir = output::Prefix::new(store.path(), &lease)?;
             let earlier = Earlier {
@@ -740,7 +740,7 @@ mod tests {
                 pin: "/pins/key".into(),
             };
             let output = earlier.selected.display().to_string();
-            let err: eyre::Report = err;
+            let err: jdx_err::Report = err;
             let err = earlier.instead("output", err).err().unwrap().to_string();
             assert!(err.ends_with(&format!(". The earlier output is {output}")));
             let says = err.contains("delete /pins/key and run this again with network access");
@@ -773,7 +773,7 @@ mod tests {
                 std::fs::write(&selected, "changed")?;
             }
             let full = io::Error::from(io::ErrorKind::StorageFull);
-            let full = eyre::Report::from(full).wrap_err(Unavailable);
+            let full = jdx_err::Report::from(full).wrap_err(Unavailable);
             let used = earlier.instead("output", full);
             if changes {
                 let err = used.map(|_| ()).unwrap_err();

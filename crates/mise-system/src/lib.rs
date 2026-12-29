@@ -41,9 +41,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::Result;
-use eyre::bail;
 use indexmap::IndexMap;
+use jdx_err::Result;
+use jdx_err::bail;
 use serde::Deserialize;
 
 use crate::defaults::{DefaultsRequest, DefaultsScope, DefaultsValue, HostScope, canonical_domain};
@@ -470,7 +470,7 @@ pub struct ManagerPackages {
 /// Split a `"manager:package"` spec (config key or CLI argument). Only the
 /// first `:` separates — apt arch qualifiers ("apt:gcc:arm64") and brew
 /// versioned formula names ("brew:postgresql@17") stay part of the package.
-pub fn parse_spec(spec: &str) -> eyre::Result<(String, String)> {
+pub fn parse_spec(spec: &str) -> jdx_err::Result<(String, String)> {
     match spec.split_once(':') {
         Some((mgr, pkg)) if !mgr.is_empty() && !pkg.is_empty() => {
             Ok((mgr.to_string(), pkg.to_string()))
@@ -533,7 +533,7 @@ fn resolve_unprefixed(
     key: &str,
     package: &PackageTomlConfig,
     available: &[String],
-) -> eyre::Result<(String, String)> {
+) -> jdx_err::Result<(String, String)> {
     let settings = mise_settings::Settings::get();
     let configured = settings.system_packages.prefer.as_deref();
     let candidates: Vec<&str> = match configured {
@@ -566,7 +566,7 @@ fn resolve_unprefixed(
 /// Homebrew names (`postgresql@17` — that name IS brew's versioning
 /// mechanism), and bottles/casks can't be installed at a pinned version
 /// anyway. mas uses numeric ADAM IDs only.
-pub fn parse_use_spec(spec: &str) -> eyre::Result<(String, PackageRequest)> {
+pub fn parse_use_spec(spec: &str) -> jdx_err::Result<(String, PackageRequest)> {
     let (mgr, rest) = parse_spec(spec)?;
     let rest = normalize_use_spec_package_name(&mgr, &rest)?;
     validate_package_name(&mgr, rest)?;
@@ -618,7 +618,7 @@ pub fn parse_use_spec(spec: &str) -> eyre::Result<(String, PackageRequest)> {
 pub fn packages_from_requests(
     by_mgr: IndexMap<String, Vec<PackageRequest>>,
     config: &Config,
-) -> eyre::Result<Vec<ManagerPackages>> {
+) -> jdx_err::Result<Vec<ManagerPackages>> {
     let known = all_manager_names();
     let mut canonical: IndexMap<String, Vec<PackageRequest>> = IndexMap::new();
     for (mgr, requests) in by_mgr {
@@ -2766,7 +2766,7 @@ pub(crate) fn hooks_from_config_files(config_files: &ConfigMap) -> Vec<hooks::Bo
 pub fn packages_from_specs_with_config(
     specs: &[String],
     config: Option<&Config>,
-) -> eyre::Result<Vec<ManagerPackages>> {
+) -> jdx_err::Result<Vec<ManagerPackages>> {
     let config_files = config
         .map(|config| config.config_files())
         .unwrap_or_default();
@@ -2826,7 +2826,7 @@ fn unprefixed_app_declaration<'a>(
 fn packages_from_specs_with_config_files(
     specs: &[String],
     config_files: &ConfigMap,
-) -> eyre::Result<Vec<ManagerPackages>> {
+) -> jdx_err::Result<Vec<ManagerPackages>> {
     let brew_taps = brew_taps_from_config_files(config_files);
     #[cfg(unix)]
     let brew_adopt = brew_adopt_from_config_files(config_files);
@@ -2929,13 +2929,13 @@ fn packages_from_specs_with_config_files(
                 .get(&format!("{mgr}:{name}"))
                 .or_else(|| unprefixed_app_declaration(&package_configs, &name))
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "macos-app:{name} is not declared in [bootstrap.packages]; it needs a cask, or url, sha256, artifact, and an explicit version"
                     )
                 })?;
             if let Some((cask, version)) = configured.app_cask() {
                 if configured.has_app_download_fields() {
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "macos-app:{name} sets both 'cask' and url/sha256/artifact; use one or the other"
                     );
                 }
@@ -2945,7 +2945,7 @@ fn packages_from_specs_with_config_files(
             } else {
                 let (url, sha256, artifact, version) =
                     configured.app_fields().ok_or_else(|| {
-                        eyre::eyre!(
+                        jdx_err::err!(
                             "macos-app:{name} is missing 'url'; macos-app entries need a cask, or url, sha256, artifact, and an explicit version"
                         )
                     })?;
@@ -3073,7 +3073,7 @@ fn is_opaque_package_manager(mgr: &str) -> bool {
     is_brew_manager(mgr) || matches!(mgr, "mas" | "nix")
 }
 
-fn normalize_use_spec_package_name<'a>(mgr: &str, name: &'a str) -> eyre::Result<&'a str> {
+fn normalize_use_spec_package_name<'a>(mgr: &str, name: &'a str) -> jdx_err::Result<&'a str> {
     if mgr == "mas"
         && let Some(name) = name.strip_suffix("@latest")
     {
@@ -3085,7 +3085,7 @@ fn normalize_use_spec_package_name<'a>(mgr: &str, name: &'a str) -> eyre::Result
     Ok(name)
 }
 
-fn validate_package_name(mgr: &str, name: &str) -> eyre::Result<()> {
+fn validate_package_name(mgr: &str, name: &str) -> jdx_err::Result<()> {
     if mgr == "nix" {
         packages::nix::Installable::parse(name)?;
     }
@@ -3110,7 +3110,7 @@ fn snap_options_for(
     mgr: &str,
     name: &str,
     package: &PackageTomlConfig,
-) -> eyre::Result<Option<packages::snap::SnapOptions>> {
+) -> jdx_err::Result<Option<packages::snap::SnapOptions>> {
     let Some(options) = package.snap_options() else {
         return Ok(None);
     };
@@ -3165,7 +3165,7 @@ fn apt_sources_from_config_files(
         .filter_map(|(name, value)| {
             let parsed = value
                 .try_into::<packages::apt_sources::AptSourceTomlConfig>()
-                .map_err(|err| eyre::eyre!("{name}: {err}"))
+                .map_err(|err| jdx_err::err!("{name}: {err}"))
                 .and_then(|config| packages::apt_sources::AptSource::parse(&name, config));
             match parsed {
                 Ok(source) => Some(source),
@@ -3194,7 +3194,7 @@ fn dnf_repos_from_config_files(config_files: &ConfigMap) -> Vec<packages::dnf_re
         .filter_map(|(name, value)| {
             let parsed = value
                 .try_into::<packages::dnf_repos::DnfRepoTomlConfig>()
-                .map_err(|err| eyre::eyre!("{name}: {err}"))
+                .map_err(|err| jdx_err::err!("{name}: {err}"))
                 .and_then(|config| packages::dnf_repos::DnfRepo::parse(&name, config));
             match parsed {
                 Ok(repo) => Some(repo),
@@ -3237,7 +3237,7 @@ fn insert_package_sources(
 fn configured_snap_options(
     package_configs: &IndexMap<String, PackageTomlConfig>,
     name: &str,
-) -> eyre::Result<Option<packages::snap::SnapOptions>> {
+) -> jdx_err::Result<Option<packages::snap::SnapOptions>> {
     match package_configs.get(&format!("snap:{name}")) {
         Some(configured) => snap_options_for("snap", name, configured),
         None => Ok(None),
@@ -3252,7 +3252,9 @@ fn configured_snap_options(
 /// acts on the file; a real `use` loads it, trust check included, before it
 /// installs. Safe mode skips that trust check, so a project file's packages
 /// are dropped here as loading would drop its `[bootstrap]` section.
-pub fn declared_packages_in_file(path: &Path) -> eyre::Result<IndexMap<String, PackageTomlConfig>> {
+pub fn declared_packages_in_file(
+    path: &Path,
+) -> jdx_err::Result<IndexMap<String, PackageTomlConfig>> {
     #[derive(Default, Deserialize)]
     struct File {
         #[serde(default)]
@@ -3263,7 +3265,7 @@ pub fn declared_packages_in_file(path: &Path) -> eyre::Result<IndexMap<String, P
         #[serde(default)]
         packages: IndexMap<String, PackageTomlConfig>,
     }
-    use eyre::WrapErr;
+    use jdx_err::WrapErr;
 
     if !path.exists() || crate::host::safe_mode_ignores_bootstrap(path) {
         return Ok(IndexMap::new());
@@ -3284,7 +3286,7 @@ pub fn declared_packages_in_file(path: &Path) -> eyre::Result<IndexMap<String, P
 pub fn attach_snap_options(
     declared: &IndexMap<String, PackageTomlConfig>,
     mgrs: &mut [ManagerPackages],
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     for mp in mgrs.iter_mut().filter(|mp| mp.manager.name() == "snap") {
         let mut packages = BTreeMap::new();
         for request in &mp.requests {
@@ -3478,7 +3480,7 @@ fn resolve_managers(
     mut manager_options: IndexMap<String, ManagerPackageOptions>,
     _brew_taps: &IndexMap<String, String>,
     opts: ResolveOpts,
-) -> eyre::Result<Vec<ManagerPackages>> {
+) -> jdx_err::Result<Vec<ManagerPackages>> {
     #[cfg(unix)]
     if by_mgr.contains_key("brew") && !_brew_taps.is_empty() {
         let entry =
