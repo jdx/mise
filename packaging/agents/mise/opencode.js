@@ -21,10 +21,14 @@ export default {
       if (!shell) return;
       pending.delete(call.input.command);
       const key = JSON.stringify([call.sessionID, shell.cwd]);
-      // A failed call has no result to add the notice to.
-      if (shell.notice && call.status !== "completed") return;
-      const notice = unseen(key, shell.notice);
-      if (notice) call.result = withNotice(call.result, notice);
+      if (!shell.notice) {
+        unseen(key);
+        return;
+      }
+      // Without a text to add it to, such as in a failed call, the next one has it.
+      const result =
+        call.status === "completed" && withNotice(call.result, shell.notice);
+      if (result && unseen(key, shell.notice)) call.result = result;
     });
 
     const path = fileURLToPath(
@@ -52,5 +56,4 @@ function withNotice(result, notice) {
   if (content === undefined && typeof output === "string") {
     return { ...result, output: notice + output };
   }
-  return result;
 }

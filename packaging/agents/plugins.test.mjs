@@ -153,7 +153,10 @@ test("a failed lookup says why, without the values in mise's error", async (t) =
   });
 
   const empty = { PATH: join(dir, "empty") };
-  assert.match((await miseEnv(dir, empty)).notice, /not on the agent's PATH/);
+  assert.match(
+    (await miseEnv(dir, empty)).notice,
+    /could not be started\. Check .* PATH/,
+  );
   // The command itself reports a directory that is gone.
   assert.deepEqual(await miseEnv(join(dir, "gone"), trusted), {
     env: {},
@@ -231,6 +234,7 @@ test("OpenCode 2 adds the reason to what the model reads", async (t) => {
   assert.deepEqual(await run("d", { output: { code: 0 } }), {
     output: { code: 0 },
   });
+  assert.match((await run("d", { content: "" })).content, untrusted);
   assert.equal(await run("e", undefined, "error"), undefined);
   assert.match((await run("e", { content: "" })).content, untrusted);
   await run("e", undefined, "error", trusted);

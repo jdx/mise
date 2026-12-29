@@ -10,7 +10,9 @@ function reason(err, cwd) {
   const stderr = String(err.stderr ?? "");
   if (err.code === "ENOENT") {
     // The same code as for a missing directory, which the command reports.
-    return existsSync(cwd) ? "`mise` is not on the agent's PATH." : undefined;
+    return existsSync(cwd)
+      ? "`mise` could not be started. Check that it is installed and on the agent's PATH."
+      : undefined;
   }
   if (err.killed && !err.code) {
     return "`mise env` took longer than 10 seconds. Run `mise doctor` to check the setup.";
