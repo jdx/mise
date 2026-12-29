@@ -278,6 +278,66 @@ To use an unfree package from nixpkgs, allow it by name in your project's
 nixpkgs dropped Intel Macs in 26.11. On one, use the `nixpkgs-26.05-darwin`
 branch instead of `nixos-unstable` and add `"x86_64-darwin"` to `systems`.
 
+### Extensions, completions, and `JAVA_HOME` {#extensions}
+
+A `nix:` tool is one package on its own. A Python module, a PostgreSQL extension,
+or another plugin is a separate package that its program does not look for, so
+adding it as a second `nix:` tool has no effect or fails.
+
+nixpkgs instead builds the program together with its extensions, with functions
+such as `withPackages`. Use them in the development shell of a [flake](#flakes):
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  outputs = { nixpkgs, ... }: let
+    systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
+  in {
+    devShells = nixpkgs.lib.genAttrs systems (system: let
+      pkgs = nixpkgs.legacyPackages.${system};
+    in {
+      default = pkgs.mkShell {
+        packages = [
+          (pkgs.python3.withPackages (ps: [ ps.numpy ]))
+          (pkgs.postgresql.withPackages (ps: [ ps.pgvector ]))
+        ];
+      };
+    });
+  };
+}
+```
+
+Create `flake.lock` with `mise nix lock`, then
+[select the shell in `mise.toml`](#project-flake). Remove `nix:python3` and
+`nix:postgresql` from the project's `[tools]`, since those win over the shell.
+
+**`JAVA_HOME`:** `nix:jdk` does not set it. On Linux, set it for programs that
+read it:
+
+```toml
+[tools]
+"nix:jdk" = "latest"
+
+[env]
+JAVA_HOME = { value = "{{ tools['nix:jdk'].path }}/lib/openjdk", tools = true }
+```
+
+**Shell completions:** many packages contain completions, but fish and zsh do
+not look for them in mise's folders. Add the folder of a globally installed tool
+in your shell's configuration, for zsh before `compinit`:
+
+::: code-group
+
+```sh [zsh]
+fpath=("$(mise where nix:ripgrep)/share/zsh/site-functions" $fpath)
+```
+
+```fish [fish]
+set -a fish_complete_path (mise where nix:ripgrep)/share/fish/vendor_completions.d
+```
+
+:::
+
 ## Use a local flake {#flakes}
 
 mise can evaluate, build, run, and open development shells from a `flake.nix`
@@ -655,7 +715,8 @@ By default, mise keeps Nix objects in a private directory owned by your user,
 either `~/.local/share/mise/nix` or `~/.mpkg`, and relocates downloaded
 binaries so they run without `/nix/store`. mise chooses the shorter `~/.mpkg`
 path automatically when your data directory path is too long for ELF path
-relocation.
+relocation. In a project whose config has `nix:` tools, `nix:` packages or `[flake]`, [`mise doctor`](/cli/doctor.html)
+shows which folder it uses, the free space there, and whether something is wrong with it.
 
 If your home directory path is still too long for a package closure, mise tells
 you to set `MISE_NIX_ROOT` to a shorter private directory you own outside `/nix`

@@ -10,10 +10,11 @@ use crate::lock_file::LockFile;
 use crate::toolset::Toolset;
 use crate::{backend, plugins};
 use indexmap::IndexMap;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone, Debug)]
@@ -76,6 +77,72 @@ pub(crate) fn load_venv(
     Venv {
         venv_path: venv_root.join(venv_bin_dir),
         env,
+    }
+}
+
+/// Virtualenvs, and whether each was there. `None` for one that appeared or went away during the
+/// run: the environment can hold either, so nothing made then is used again.
+pub(crate) type SeenVenvs = BTreeMap<PathBuf, Option<bool>>;
+
+/// The virtualenvs this run looked for.
+static SEEN_VENVS: Mutex<SeenVenvs> = Mutex::new(BTreeMap::new());
+
+/// Records that this run activated the virtualenv at `venv`, or did not because it was missing.
+pub(crate) fn note_venv(venv: &Path, exists: bool) {
+    SEEN_VENVS
+        .lock()
+        .unwrap()
+        .entry(venv.to_path_buf())
+        .and_modify(|seen| *seen = seen.filter(|seen| *seen == exists))
+        .or_insert(Some(exists));
+}
+
+pub(crate) fn seen_venvs() -> SeenVenvs {
+    SEEN_VENVS.lock().unwrap().clone()
+}
+
+/// Whether a result that depends on `venvs` can be used again. If so, this run depends on them.
+pub(crate) fn reuse_venvs(venvs: &SeenVenvs) -> bool {
+    let current = venvs.iter().all(|(venv, was)| Some(venv.exists()) == *was);
+    if current {
+        for (venv, was) in venvs {
+            note_venv(venv, was.unwrap_or_default());
+        }
+    }
+    current
+}
+
+/// What decides, beside the files a config names, whether a virtualenv is active: one can be
+/// created or removed without a change to any of them.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct VenvState {
+    /// Whether `python.uv_venv_auto` looks for a uv project.
+    uv_auto: bool,
+    /// The uv project it found.
+    uv_root: Option<PathBuf>,
+    venvs: SeenVenvs,
+}
+
+impl VenvState {
+    pub(crate) fn new(config: &Config) -> Self {
+        let mut venvs = seen_venvs();
+        let uv_auto = Settings::get().python.uv_venv_auto.should_source();
+        let uv_root = uv_auto.then(crate::uv::uv_root).flatten();
+        if let Some(root) = &uv_root {
+            let venv = crate::uv::uv_venv_path(config, root);
+            let exists = venv.exists();
+            // Noted already if this run looked for it, which may have been before it appeared.
+            venvs.entry(venv).or_insert(Some(exists));
+        }
+        Self {
+            uv_auto,
+            uv_root,
+            venvs,
+        }
+    }
+
+    pub(crate) fn changed(&self) -> bool {
+        (self.uv_auto && crate::uv::uv_root() != self.uv_root) || !reuse_venvs(&self.venvs)
     }
 }
 
@@ -335,7 +402,9 @@ impl EnvResults {
             create_python_venv(ctx.config, &ts, &venv, ctx.exec_env.clone(), options).await?;
         }
         drop(venv_lock);
-        if venv.exists() {
+        let exists = venv.exists();
+        note_venv(&venv, exists);
+        if exists {
             let Venv {
                 venv_path,
                 env: venv_env,
@@ -368,6 +437,30 @@ mod tests {
     use crate::tera::BASE_CONTEXT;
     use crate::test::replace_path;
     use insta::assert_debug_snapshot;
+
+    #[test]
+    fn test_venv_seen_both_ways_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = |venv: &Path| BTreeMap::from([(venv.to_path_buf(), seen_venvs()[venv])]);
+
+        let steady = dir.path().join("steady");
+        note_venv(&steady, false);
+        note_venv(&steady, false);
+        assert!(reuse_venvs(&seen(&steady)));
+        std::fs::create_dir(&steady).unwrap();
+        assert!(!reuse_venvs(&seen(&steady)));
+
+        // One check missed it and a later one found it, so neither state fits the result.
+        let appeared = dir.path().join("appeared");
+        note_venv(&appeared, false);
+        std::fs::create_dir(&appeared).unwrap();
+        note_venv(&appeared, true);
+        assert!(!reuse_venvs(&seen(&appeared)));
+        std::fs::remove_dir(&appeared).unwrap();
+        assert!(!reuse_venvs(&seen(&appeared)));
+        note_venv(&appeared, false);
+        assert!(!reuse_venvs(&seen(&appeared)));
+    }
 
     #[tokio::test]
     async fn test_venv_path() {

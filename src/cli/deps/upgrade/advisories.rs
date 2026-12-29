@@ -449,8 +449,9 @@ impl ProjectLock {
 
     /// Whether a bump may raise the requirement `current` of `name` to `version`. An
     /// update for advisories raises only one that a version with an advisory is
-    /// locked for, and stays with that version's own line when it has a fix. What
-    /// else is locked, for other packages, says nothing about it.
+    /// locked for, to a fix later than that version or past it, and stays with the
+    /// version's own line when that has one. With several such versions, one that needs another line is enough
+    /// to leave it. What else is locked, for other packages, says nothing about it.
     pub(super) fn may_bump_to(&self, name: &str, current: &str, version: &str) -> bool {
         if self.security.is_none() {
             return true;
@@ -477,18 +478,17 @@ impl ProjectLock {
         let Some(version) = self.release(version) else {
             return false;
         };
+        let has_fix = |locked: &Release| {
+            // An older fix is one for another locked version.
+            let later = || self.fixes_of(name).filter(|fix| *fix > locked);
+            let is_near = later().any(|fix| fix.is_same_line(locked));
+            later().any(|fix| *fix <= version) && (!is_near || version.is_same_line(locked))
+        };
         let affected = self.fixes.affected.iter();
         let mut affected = affected
             .filter(|(n, locked)| n == name && is_for(locked))
-            .filter_map(|(_, version)| self.release(version))
-            .peekable();
-        if affected.peek().is_none() {
-            return false;
-        }
-        let mut fixed = affected
-            .filter(|locked| self.fixes_of(name).any(|fix| fix.is_same_line(locked)))
-            .peekable();
-        fixed.peek().is_none() || fixed.any(|locked| locked.is_same_line(&version))
+            .filter_map(|(_, version)| self.release(version));
+        affected.any(|locked| has_fix(&locked))
     }
 
     /// Whether every version of `name` in `contents`, a later version of its

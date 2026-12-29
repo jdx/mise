@@ -560,6 +560,22 @@ where
         .collect())
 }
 
+/// A feature gated by the experimental setting.
+#[derive(Debug)]
+pub struct ExperimentalDisabled(pub String);
+
+impl Display for ExperimentalDisabled {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is experimental. Enable it with `mise settings experimental=true`",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ExperimentalDisabled {}
+
 mod accessors;
 mod cache;
 pub use cache::{Loader, clear, is_loaded, last_cached, load_defaults, set_loader, store};

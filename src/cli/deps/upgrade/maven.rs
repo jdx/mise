@@ -101,6 +101,11 @@ fn read_pom(
     Ok((text, is_editable, pom))
 }
 
+/// Where Gradle's `mavenLocal()` can be.
+pub(super) fn local(tools: &Tools) -> Result<Vec<PathBuf>> {
+    settings::local(tools)
+}
+
 impl Project {
     /// Adds the parents that the search for files leaves out: links, what Git
     /// ignores, and those above the project. What they say counts, and mise edits none of them.

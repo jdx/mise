@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::config::env_name_matches;
 use crate::env_diff::EnvMap;
 use crate::github::oauth::{EXPORT_MARKER_ENV, is_export_marker};
+use crate::hook_env::replay;
 use crate::shell::{ShellType, get_shell};
 use crate::toolset::{InstallOptions, ResolveOptions, Toolset, ToolsetBuilder};
 use indexmap::IndexSet;
@@ -208,13 +209,16 @@ impl Env {
         ts: Toolset,
         redacted_keys: &Option<RedactedKeys>,
     ) -> Result<()> {
-        let mut env = ts.env_with_path(config).await?;
+        let mut split = ts.child_env_split(config).await?;
 
         if let Some(keys) = redacted_keys {
-            keys.retain(&mut env);
+            keys.retain(&mut split.env);
         }
 
-        miseprintln!("{}", serde_json::to_string_pretty(&env)?);
+        miseprintln!("{}", serde_json::to_string_pretty(&split.env)?);
+        if replay::is_agent_env(&crate::env::ARGS.read().unwrap()) {
+            replay::save_env(config, &split).await;
+        }
         Ok(())
     }
 

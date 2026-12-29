@@ -792,6 +792,34 @@ mod tests {
         assert!(!other.may_bump_to("a", "1", "3.0.0"));
         // No version with an advisory is locked for it.
         assert!(!other.may_bump_to("a", "2.4", "3.0.0"));
+        // A fix for another locked version of its line is not one for 1.5.0.
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        for version in ["1.0.0", "1.5.0"] {
+            fixes.affected.insert(("a".into(), version.into()));
+        }
+        for fix in ["1.0.1", "2.0.0"] {
+            let fix = crate::audit::Release::parse("npm", fix).unwrap();
+            fixes.releases.entry("a".into()).or_default().insert(fix);
+        }
+        let mut two = lock.clone();
+        two.provider = "npm";
+        two.fixes = fixes.into();
+        assert!(two.may_bump_to("a", "^1.5.0", "2.0.0"));
+        assert!(!two.may_bump_to("a", "~1.0.0", "2.0.0"));
+        assert!(two.may_bump_to("a", "~1.0.0", "1.0.1"));
+        // A requirement for both has to leave the line for 1.5.0.
+        assert!(two.may_bump_to("a", "^1.0.0", "2.0.0"));
+        // Short of the fix there is nothing to gain, nor when there is no later one.
+        assert!(!two.may_bump_to("a", "^1.5.0", "1.6.0"));
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        for version in ["1.0.0", "2.5.0"] {
+            fixes.affected.insert(("a".into(), version.into()));
+        }
+        let fix = crate::audit::Release::parse("npm", "1.0.1").unwrap();
+        fixes.releases.entry("a".into()).or_default().insert(fix);
+        two.fixes = fixes.into();
+        assert!(two.may_bump_to("a", "~1.0.0", "1.0.1"));
+        assert!(!two.may_bump_to("a", "^2.5.0", "3.0.0"));
         // A bare version is a caret range for Cargo, and only itself for npm.
         assert!(other.may_bump_to("a", "2.1.0", "3.0.0"));
         let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();

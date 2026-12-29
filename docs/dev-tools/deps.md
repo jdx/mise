@@ -750,6 +750,69 @@ Maven Central is never offered.
 
 A new major version, or a new minor version before 1.0, counts as breaking.
 
+### Gradle {#gradle}
+
+`mise deps upgrade gradle` updates the versions in Gradle builds of the project.
+Without `--bump` a package stays within its major version, and before 1.0 within its
+minor version. mise reads the files and never runs a build script, so Gradle need not be installed.
+
+```sh
+mise deps upgrade gradle --dry-run
+mise deps upgrade gradle --package com.google.guava:guava
+mise deps upgrade gradle --package gradle
+mise deps upgrade gradle --bump --minimum-release-age 7d --pr
+```
+
+It covers:
+
+- Libraries and plugins in version catalogs, such as `gradle/libs.versions.toml`.
+  Those that share a version are one update, named after the first of them or the
+  one you asked for, and move to the newest version they all have.
+- Versions written out in `*.gradle` and `*.gradle.kts` files, as in
+  `implementation("com.google.guava:guava:33.0-jre")` and
+  `id("com.diffplug.spotless") version "6.25.0"`. A variable, as in
+  `"io.ktor:ktor-client-core:$ktor"`, is followed when one place in the project, such as
+  `gradle.properties`, sets it.
+- Gradle itself, as the package `gradle`, in
+  `gradle/wrapper/gradle-wrapper.properties`, with its `distributionSha256Sum` if there
+  is one. A wrapper that comes from a server other than Gradle's own stays as it is.
+  `gradlew` and `gradle-wrapper.jar` stay too; `./gradlew wrapper` refreshes them.
+
+Libraries are named `group:name`, and plugins by their id. Ranges, versions such as
+`1.+`, strict versions with `!!`, snapshots, modules that `pluginManagement` names, as in
+`useModule("com.example:plugin:1.0")`, and versions in the source code of plugins stay as
+they are. mise does not check that the packages an update brings
+along fit. Set `verify` in the [group](/dev-tools/update-groups.html) to a task that
+builds the project.
+
+#### Lock files and verification metadata {#gradle-lock}
+
+If the project has a `gradle.lockfile` or `gradle/verification-metadata.xml`, mise
+updates only the wrapper and says so. Those files have to change with the
+dependencies, and only Gradle can do that, by running the build scripts. To update
+such a project, write a [custom provider](#upgrade-another-ecosystem) that runs Gradle.
+
+#### Repositories {#gradle-repositories}
+
+mise reads `repositories` blocks in the project's scripts and in the init scripts
+of `~/.gradle`, as one list for the whole build. It asks a public repository, such as Maven Central, Google's or the
+plugin portal, about a package only when every other one said that it has none. If
+one of those cannot be asked, or a script works out its address, mise warns and
+keeps the version.
+
+- The filters in `content` and `exclusiveContent` apply, for groups and modules.
+- A login comes from `credentials`: from text, `System.getenv`, a Gradle property, or
+  `PasswordCredentials` with the properties `<name>Username` and
+  `<name>Password`. Properties can be in `~/.gradle/gradle.properties` or
+  `ORG_GRADLE_PROJECT_<property>`. Only the server of a repository gets its login,
+  over HTTPS unless it is on this computer.
+- mise does not see the repositories that a settings plugin adds. If yours adds a
+  private one, leave those packages out with `--exclude-package`.
+- In a pull request run, a login cannot use the token variables of GitHub or of the service the project is on. Give the
+  repository a variable of its own.
+
+A new major version, or a new minor version before 1.0, counts as breaking.
+
 ### Raise version requirements
 
 Use `--bump` with a single provider to change the manifest and refresh the
@@ -788,10 +851,10 @@ mise deps upgrade npm --bump --allowed-version 'typescript=<7'
 ```
 
 `--exclude-package` takes globs for `cargo`, `npm`, `go`, `bundler`, `composer`,
-`nuget`, `maven` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
+`nuget`, `maven`, `gradle` and custom `plan` providers. `--allowed-version` takes a Cargo or npm range, for those two
 providers. If another package's update needs an excluded package to move, or a
 version that is not allowed, mise reports it and keeps the previous lockfile.
-The Maven provider does not look at what an update brings along, and the NuGet one
+The Maven and Gradle providers do not look at what an update brings along, and the NuGet one
 does only when it refreshes a lock file. A
 custom provider is not checked: mise only leaves the package out of what it asks for.
 With Cargo, both need version 1.97 or newer. The same limits for scheduled pull
@@ -856,7 +919,7 @@ mise upgrade --bump --deps --pr --pr-verify test
 ### Open a pull request for one provider {#pull-requests}
 
 `mise deps upgrade --pr` opens a pull request for any provider, including the
-ones you have to name, such as `composer`, `nuget`, `maven`, `docker`, `github-actions`, `git-submodule` and
+ones you have to name, such as `composer`, `nuget`, `maven`, `gradle`, `docker`, `github-actions`, `git-submodule` and
 `nix`, and `--bump`, which `mise upgrade --deps` does not run. Each provider gets
 its own branch, `mise/deps-<provider>`, so separate updates can land separately:
 

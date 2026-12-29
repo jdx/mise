@@ -158,6 +158,7 @@ impl HookEnv {
             env: mut mise_env,
             env_remove,
             mut caller_env_keys,
+            redaction_exclusions: _,
             user_paths,
             tool_paths,
             watch_files: env_watch_files,
@@ -307,6 +308,7 @@ impl HookEnv {
         }
 
         hook_env::ensure_env_fits(&patches)?;
+        hook_env::record_full_check();
         let output = hook_env::build_env_commands(&*shell, &patches);
         miseprint!("{old_output}{output}")?;
         if !untrusted_configs.is_empty()
@@ -343,7 +345,7 @@ impl HookEnv {
                 let refused = if !untrusted_configs.is_empty() {
                     Some("a config is not trusted")
                 } else if !cacheable {
-                    Some("it has decrypted or redacted values or a directive that is not cacheable")
+                    Some(hook_env::replay::NOT_CACHEABLE)
                 } else if !daemon_commands.is_empty() {
                     Some("it starts daemons")
                 } else {
@@ -351,7 +353,9 @@ impl HookEnv {
                 };
                 match refused {
                     Some(reason) => hook_env::replay::discard(dir, &shell.to_string(), reason),
-                    None => hook_env::replay::save(dir, &*shell, session, &patches),
+                    None => {
+                        hook_env::replay::save(&config, dir, &shell.to_string(), session, &patches)
+                    }
                 }
             }
             return Ok(());
