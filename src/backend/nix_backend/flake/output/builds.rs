@@ -4,6 +4,7 @@
 //! outputs built before this record existed, whose links mise never saw, stay.
 use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
+use crate::backend::nix_backend::install::installs_of;
 use crate::backend::nix_backend::{BUILT_LINK, gc, roots};
 use jdx_err::{Result, WrapErr, ensure, err};
 use serde::{Deserialize, Serialize};
@@ -98,11 +99,11 @@ impl Record {
         let away = |link: &Path| {
             let of = |(dir, _): &&(OsString, _)| link.starts_with(dir);
             let mut installs = self.installs.iter().filter(of).peekable();
-            // A tool whose folder was not recorded, or another one was. The one that it is in
-            // must be there then.
+            // A tool whose folder was not recorded, or another one was.
             if installs.peek().is_none() && link.ends_with(BUILT_LINK) {
-                let dir = link.ancestors().nth(2);
-                return dir.is_none_or(|dir| !generation::is_there(dir, None));
+                let dir = link.parent().map(installs_of);
+                return !dir
+                    .is_some_and(|dir| dir.is_ok_and(|dir| generation::is_there(&dir, None)));
             }
             installs.any(|(dir, device)| !generation::is_there(Path::new(dir), *device))
         };
