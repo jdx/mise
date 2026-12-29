@@ -179,6 +179,24 @@ fn version_listing_hint(tr: &ToolRequest) -> String {
         .unwrap_or_default()
 }
 
+/// The messages of `error` and its causes. Some errors contain the text of their cause, which is
+/// then left out.
+pub fn cause_messages(error: &Report) -> Vec<String> {
+    let mut messages: Vec<String> = vec![];
+    for cause in error.chain() {
+        let message = cause.to_string();
+        if !(messages.last()).is_some_and(|parent| parent.contains(&message)) {
+            messages.push(message);
+        }
+    }
+    messages
+}
+
+/// `error` with its causes, as `{:#}`, but each cause once.
+fn with_causes(error: &Report) -> String {
+    cause_messages(error).join(": ")
+}
+
 fn format_install_failures(failed_installations: &[(ToolRequest, Report)]) -> String {
     if failed_installations.is_empty() {
         return "Installation failed".to_string();
@@ -188,13 +206,12 @@ fn format_install_failures(failed_installations: &[(ToolRequest, Report)]) -> St
     // the original error location for better debugging
     if failed_installations.len() == 1 {
         let (tr, error) = &failed_installations[0];
-        // Show the underlying error with the tool context
-        // Use {:#} to show full error chain (includes wrapped errors)
+        // Show the underlying error with the tool context and its causes
         return format!(
-            "Failed to install {}@{}: {:#}{}",
+            "Failed to install {}@{}: {}{}",
             tr.ba().full(),
             tr.version(),
-            error,
+            with_causes(error),
             version_listing_hint(tr)
         );
     }
@@ -206,7 +223,7 @@ fn format_install_failures(failed_installations: &[(ToolRequest, Report)]) -> St
         .map(|(tr, err)| {
             (
                 format!("{}@{}", tr.ba().full(), tr.version()),
-                format!("{err:#}{}", version_listing_hint(tr)),
+                format!("{}{}", with_causes(err), version_listing_hint(tr)),
             )
         })
         .collect();
@@ -224,7 +241,6 @@ fn format_install_failures(failed_installations: &[(ToolRequest, Report)]) -> St
     ));
 
     // Show detailed errors for each failure (in sorted order)
-    // Use {:#} to show full error chain (includes wrapped errors)
     for (name, error) in sorted_failures.iter() {
         output.push(format!("\n{name}: {error}"));
     }
@@ -328,6 +344,21 @@ mod docs_reference;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cause_that_its_parent_contains_is_shown_once() {
+        #[derive(Debug, Error)]
+        #[error("cannot publish: {0}")]
+        struct Publish(#[from] std::io::Error);
+        let err = Report::new(Publish(std::io::Error::other("no program"))).wrap_err("step");
+        assert_eq!(
+            format!("{err:#}"),
+            "step: cannot publish: no program: no program"
+        );
+        assert_eq!(with_causes(&err), "step: cannot publish: no program");
+        let err = eyre::eyre!("cause").wrap_err("one").wrap_err("two");
+        assert_eq!(with_causes(&err), format!("{err:#}"));
+    }
 
     #[test]
     fn detects_not_in_lockfile() {

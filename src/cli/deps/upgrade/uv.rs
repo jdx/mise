@@ -1219,7 +1219,7 @@ sibling = { path = "../sibling" }
             ]
         );
         let extras = &own["optional-dependencies"];
-        assert_eq!(strings(&extras["all"]), ["demo[extra]"]);
+        assert_eq!(strings(&extras["all"]), ["Demo[extra]"]);
         assert_eq!(strings(&extras["extra"]), ["torch>=2.4"]);
         let groups = &copy["dependency-groups"];
         assert_eq!(strings(&groups["dev"]), ["(group)", "ruff"]);
