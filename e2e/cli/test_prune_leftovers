@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# An install or uninstall that fails partway leaves a directory that is no installed
+# version any more, so nothing lists it. `mise prune` finds and deletes it.
+#
+# See: https://github.com/jdx/mise/issues/17863
+
+installs="$MISE_DATA_DIR/installs"
+dry_run() { mise prune --dry-run 2>&1; }
+
+echo "=== legacy layout ==="
+mise use tiny@2.0.0 dummy@2.0.0
+mise install tiny@1.0.0
+# As an uninstall leaves it that could not delete every file.
+mkdir -p "$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0"
+touch "$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0/incomplete"
+assert_not_contains "mise ls --installed tiny" "1.0.0"
+
+# Of an install that was killed while it unpacked, and of one that may still be running.
+mkdir "$installs/tiny/.tmpAbC123" "$installs/tiny/.tmpNew456" "$installs/tiny/.tmp-mine"
+touch -d "2 days ago" "$installs/tiny/.tmpAbC123" "$installs/tiny/.tmp-mine" 2>/dev/null ||
+  touch -t 202001010000 "$installs/tiny/.tmpAbC123" "$installs/tiny/.tmp-mine"
+
+plan="$(dry_run)"
+[[ $plan == *"installs/tiny/1.0.0: an install or uninstall that did not finish"* ]] || fail "not planned: $plan"
+[[ $plan != *".tmpNew456"* && $plan != *".tmp-mine"* ]] || fail "planned too much: $plan"
+[[ $plan != *"2.0.0"* ]] || fail "a complete version was planned: $plan"
+assert_fail "mise prune --dry-run-code"
+assert "ls -d '$installs/tiny/1.0.0'"
+
+# Only the tools that were named, and none that are excluded.
+assert_not_contains "mise prune --dry-run dummy 2>&1" "tiny"
+assert_contains "mise prune --dry-run tiny 2>&1" "installs/tiny/1.0.0"
+assert_not_contains "MISE_PRUNE_EXCLUDE=tiny mise prune --dry-run 2>&1" "installs/tiny/1.0.0"
+# A failed install that is kept to look at.
+assert_not_contains "MISE_ALWAYS_KEEP_INSTALL=1 mise prune --dry-run 2>&1" "installs/tiny/1.0.0"
+
+assert_fail_contains "MISE_YES=0 mise prune 2>&1" "there was nobody to ask"
+assert "ls -d '$installs/tiny/1.0.0'"
+
+# One that a process still runs from stays. The copy keeps its name, since `sleep` can be
+# a multicall binary.
+cp "$(command -v sleep)" "$installs/tiny/1.0.0/sleep"
+"$installs/tiny/1.0.0/sleep" 60 &
+held=$!
+sleep 0.2
+if [[ $(uname) == Linux ]]; then
+  assert_contains "mise prune --yes 2>&1" "installs/tiny/1.0.0 is kept: still running as pid $held"
+  assert "ls -d '$installs/tiny/1.0.0'"
+fi
+kill "$held"
+wait "$held" || true
+
+assert "mise prune --yes"
+assert_fail "ls -d '$installs/tiny/1.0.0'"
+assert_fail "ls '$MISE_STATE_DIR/incomplete-installs/tiny/1.0.0/incomplete'"
+assert "ls -d '$installs/tiny/.tmpNew456' '$installs/tiny/.tmp-mine' '$installs/tiny/2.0.0' '$installs/dummy/2.0.0'"
+assert_succeed "mise prune --dry-run-code"
+
+echo "=== identity layout ==="
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+mise use tiny@3.0.0
+mise install tiny@1.1.0
+half="$(mise where tiny@1.1.0)"
+[[ $(dirname "$half") == "$installs" ]] || fail "not in the identity layout: $half"
+kept="$(mise where tiny@3.0.0)"
+rm "$installs/.mise-receipts/$(basename "$half")"
+# Looks like an installation, but mise never assigned the name.
+mkdir "$installs/mine-abcdefgh"
+
+assert_contains "mise prune --dry-run 2>&1" "$(basename "$half"): an install or uninstall that did not finish"
+assert "mise prune --yes"
+assert_fail "ls -d '$half'"
+assert "ls -d '$kept' '$installs/mine-abcdefgh'"
+# Neither the version link nor an alias that went through it is left dangling.
+assert "find '$installs/tiny' -type l ! -exec test -e {} \; -print" ""
+assert "mise install tiny@1.1.0"
+assert "ls -d '$half'"

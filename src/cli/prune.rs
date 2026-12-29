@@ -7,6 +7,7 @@ use crate::config::tracking::Tracker;
 use crate::config::{Config, ReadProblem, Settings};
 use crate::file::display_path;
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
+use crate::install_leftovers::{self, LeftoverKind, Leftovers};
 use crate::runtime_symlinks;
 use crate::tool_uninstall_hooks;
 use crate::toolset::{
@@ -32,6 +33,12 @@ use super::trust::Trust;
 /// only for `mise exec <TOOL>@<VERSION>` or through `MISE_<TOOL>_VERSION` are
 /// deleted. Versions that a running process was started from are kept, so a
 /// long-running program keeps its files.
+///
+/// It also deletes what an install or uninstall that did not finish left in your
+/// installs directory, for example because a program in it was still running:
+/// partial installations, temporary directories older than a day, and links to
+/// versions that are gone. Partial installations stay when `always_keep_install`
+/// is set.
 ///
 /// It also forgets tracked, trusted, and ignored config files that no longer
 /// exist; without it, mise forgets a missing tracked file a week after its last
@@ -71,7 +78,7 @@ pub(crate) struct Prune {
     #[usage(long, conflicts = ["system"])]
     pub configs: bool,
 
-    /// Like --dry-run, but exit with code 1 if there are tools to prune
+    /// Like --dry-run, but exit with code 1 if there is anything to delete
     ///
     /// Use it in scripts that check whether tools need pruning.
     #[usage(long)]
@@ -121,7 +128,7 @@ impl Prune {
                 .installed_tool
                 .as_ref()
                 .map(|it| it.iter().map(|ta| ta.ba.as_ref()).collect());
-            let tools = backends.unwrap_or_default();
+            let tools: Vec<&BackendArg> = backends.unwrap_or_default();
             let scope = if self.system {
                 PruneScope::System
             } else {
@@ -132,11 +139,24 @@ impl Prune {
                 needed,
                 running,
                 remembered,
-            } = scan_prunable(&config, tools, scope).await?;
+            } = scan_prunable(&config, tools.clone(), scope).await?;
             keep_unremovable(&mut to_delete);
             explain_remembered(&remembered);
             explain_running(&running);
-            let has_work = !to_delete.is_empty();
+            // Those in the system installs directory can belong to other users.
+            let leftovers = if self.system {
+                Leftovers::default()
+            } else {
+                install_leftovers::find(&tools)?
+            };
+            for (path, processes) in &leftovers.running {
+                info!(
+                    "{} is kept: still running as {}",
+                    display_path(path),
+                    held_by(processes)
+                );
+            }
+            let has_work = !to_delete.is_empty() || !leftovers.found.is_empty();
             if self.system && has_work {
                 warn!(
                     "mise only knows the config files your user has loaded; other users must reinstall a removed version they still use"
@@ -153,16 +173,19 @@ impl Prune {
                 UnavailableConfirmation::Error,
             )
             .await?;
+            let leftovers_removed = remove_leftovers(&leftovers, self.is_dry_run());
             if self.dry_run_code && has_work {
                 return Err(exit::request(1));
             }
             if self.is_dry_run() {
-                return Ok(());
+                return leftovers_removed;
             }
             config = Config::reset().await?;
             let ts = config.get_toolset().await?;
             config::rebuild_shims_and_runtime_symlinks_after_removal(&config, ts, &removed_paths)
                 .await?;
+            // Said last, so what could be removed has its links and shims rebuilt.
+            leftovers_removed?;
         }
         Ok(())
     }
@@ -283,6 +306,51 @@ fn keep_unremovable(to_delete: &mut Vec<(Arc<dyn Backend>, ToolVersion)>) {
     let _ = to_delete;
 }
 
+/// Confirms and deletes what unfinished installs and uninstalls left behind. One that
+/// cannot be deleted, for example because it is in use, does not keep the others.
+fn remove_leftovers(leftovers: &Leftovers, dry_run: bool) -> Result<()> {
+    let mut failed = 0;
+    for leftover in &leftovers.found {
+        let path = display_path(&leftover.path);
+        let what = leftover.kind.describe();
+        if dry_run {
+            info!("{} remove {path}: {what}", style("[dryrun]").bold());
+            continue;
+        }
+        // Links are kept in step with the versions without asking, here as elsewhere.
+        if leftover.kind == LeftoverKind::Link {
+            continue;
+        }
+        if !Settings::get().yes {
+            match prompt::confirm_with_all(format!("remove {path} ({what}) ?"))? {
+                Confirmation::Yes => {}
+                Confirmation::No | Confirmation::Unanswered => continue,
+                Confirmation::Unavailable => jdx_err::bail!(CONFIRMATION_UNAVAILABLE),
+            }
+        }
+        match install_leftovers::remove(leftover) {
+            Ok(true) => info!("removed {path}: {what}"),
+            Ok(false) => info!("{path} is kept: it is being installed"),
+            Err(err) => {
+                warn!("{err:#}");
+                failed += 1;
+            }
+        }
+    }
+    if !dry_run {
+        leftovers.remove_links()?;
+    }
+    if failed > 0 {
+        jdx_err::bail!(
+            "failed to remove {failed} director{} left behind by unfinished installs or uninstalls",
+            if failed == 1 { "y" } else { "ies" }
+        );
+    }
+    Ok(())
+}
+
+const CONFIRMATION_UNAVAILABLE: &str = "mise prune requires confirmation but there was nobody to ask; pass --yes to prune non-interactively";
+
 /// How a caller wants to handle a confirmation prompt that nobody can answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnavailableConfirmation {
@@ -336,9 +404,7 @@ async fn delete(
             Confirmation::Unavailable if unavailable == UnavailableConfirmation::Decline => {
                 declined.push(tv)
             }
-            Confirmation::Unavailable => jdx_err::bail!(
-                "mise prune requires confirmation but there was nobody to ask; pass --yes to prune non-interactively"
-            ),
+            Confirmation::Unavailable => jdx_err::bail!(CONFIRMATION_UNAVAILABLE),
         }
     }
 
@@ -444,19 +510,28 @@ fn explain_remembered(remembered: &[(ToolVersion, BTreeMap<PathBuf, ReadProblem>
 /// Nothing tracked needs these, so without this a version left behind after a
 /// prune would look like a mistake.
 fn explain_running(running: &[(ToolVersion, Vec<RunningProcess>)]) {
-    const SHOWN: usize = 3;
     for (tv, processes) in running {
-        let mut held_by = processes
-            .iter()
-            .take(SHOWN)
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        if processes.len() > SHOWN {
-            held_by.push_str(&format!(" and {} more", processes.len() - SHOWN));
-        }
-        info!("{} is kept: still running as {held_by}", tv.style());
+        info!(
+            "{} is kept: still running as {}",
+            tv.style(),
+            held_by(processes)
+        );
     }
+}
+
+/// The first few of `processes`, and how many more there are.
+fn held_by(processes: &[RunningProcess]) -> String {
+    const SHOWN: usize = 3;
+    let mut held_by = processes
+        .iter()
+        .take(SHOWN)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if processes.len() > SHOWN {
+        held_by.push_str(&format!(" and {} more", processes.len() - SHOWN));
+    }
+    held_by
 }
 
 /// Say why `tv` is up for removal.

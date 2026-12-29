@@ -9,7 +9,7 @@ use crate::backend::pipx::PIPXBackend;
 use crate::config::config_file::ToolDeclaration;
 use crate::config::{Config, Settings, SettingsExt, config_file};
 use crate::errors::{Error, split_install_result};
-use crate::file::display_path;
+use crate::file::{self, display_path};
 use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::install_before::{
     effective_minimum_release_age_for_tool, format_hidden_release_details,
@@ -2507,11 +2507,19 @@ impl Upgrade {
                         uninstalled.push(info);
                     }
                     match result {
-                        Err(e) => warn!(
-                            "Failed to uninstall old version of {}: {}",
-                            crate::toolset::install_state::state_short(&old_tv.ba().short),
-                            e
-                        ),
+                        Err(e) => {
+                            warn!(
+                                "Failed to uninstall old version of {}: {}",
+                                crate::toolset::install_state::state_short(&old_tv.ba().short),
+                                e
+                            );
+                            // It may be half deleted, and then no other command lists it.
+                            if file::entry_exists(old_tv.install_path()) {
+                                info!(
+                                    "run `mise prune` to delete what is left of it once nothing uses it"
+                                );
+                            }
+                        }
                     Ok(()) => {
                         if let Err(err) = crate::tool_purgatory::forget_path(&old_tv.install_path())
                         {

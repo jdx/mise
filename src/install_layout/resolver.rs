@@ -899,7 +899,7 @@ fn legacy_dir(tv: &ToolVersion, identity: &InstallIdentity) -> Option<PathBuf> {
 /// it resolves to now, and every backend the registry routes this tool to, so a
 /// tool that moved between backends (or splits versions across them) still lists
 /// the versions installed from each.
-fn backends_of(ba: &crate::args::BackendArg) -> Vec<String> {
+pub(crate) fn backends_of(ba: &crate::args::BackendArg) -> Vec<String> {
     let mut out = vec![canonical_backend(&ba.full())];
     if let Some(tool) = ba.registry_tool() {
         for backend in tool.backends {

@@ -78,6 +78,22 @@ pub(crate) fn processes_running_from(tvs: &[&ToolVersion]) -> Running {
     scan(&candidates)
 }
 
+/// The processes running from each of the directories `paths`, which no runtime link
+/// of a tool leads to.
+pub(crate) fn processes_running_in(paths: &[PathBuf]) -> Running {
+    if paths.is_empty() {
+        return Running::default();
+    }
+    let candidates = paths
+        .iter()
+        .map(|path| Candidate {
+            path: path.clone(),
+            links_dirs: vec![],
+        })
+        .collect::<Vec<_>>();
+    scan(&candidates)
+}
+
 /// The directories holding the runtime links that may point at `install_path`.
 /// A `<tool>/<version>` installation keeps them beside it, which for a system
 /// or shared copy of a version is not the backend's own `installs_path`. The

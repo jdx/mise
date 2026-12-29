@@ -19,6 +19,12 @@ only for `mise exec <TOOL>@<VERSION>` or through `MISE_<TOOL>_VERSION` are
 deleted. Versions that a running process was started from are kept, so a
 long-running program keeps its files.
 
+It also deletes what an install or uninstall that did not finish left in your
+installs directory, for example because a program in it was still running:
+partial installations, temporary directories older than a day, and links to
+versions that are gone. Partial installations stay when `always_keep_install`
+is set.
+
 It also forgets tracked, trusted, and ignored config files that no longer
 exist; without it, mise forgets a missing tracked file a week after its last
 use, and one unused for `prune.forget_unused_after`. Pass `--tools` or `--configs` to do only one of the two. List the
@@ -36,7 +42,7 @@ of them names.
 ## Flags
 - **`-n --dry-run`** — Show what would change without changing anything
 - **`--configs`** — Only forget tracked, trusted, and ignored config files that no longer exist
-- **`--dry-run-code`** — Like --dry-run, but exit with code 1 if there are tools to prune
+- **`--dry-run-code`** — Like --dry-run, but exit with code 1 if there is anything to delete
 
   Use it in scripts that check whether tools need pruning.
 - **`--system`** — Delete unused versions from the system installs directory instead of your own
