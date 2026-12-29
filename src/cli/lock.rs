@@ -4793,6 +4793,7 @@ impl Lock {
                 lockfile::generate::use_locked_nixpkgs(lockfile, &ba, &mut tv, options);
             }
             // Say why a platform is left out also if the lockfile records that already.
+            // An install in merge mode doesn't get here: `auto_lock_new_versions` skips those.
             tv.lock_unsupported_platforms.clear();
             jset.spawn(async move {
                 let _permit = semaphore.acquire().await;
