@@ -341,7 +341,9 @@ impl Project {
         // One that is written with escapes, or over lines, stays.
         let is_plain = |path: &PathBuf, variable: &Variable| {
             let text = project.files.get(path);
-            text.is_some_and(|text| text.get(variable.span.clone()) == Some(variable.value.as_str()))
+            text.is_some_and(|text| {
+                text.get(variable.span.clone()) == Some(variable.value.as_str())
+            })
         };
         for (user, named) in named {
             // That is the version of the project itself.
