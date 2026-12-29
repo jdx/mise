@@ -312,10 +312,8 @@ if "audit" in args:
     print(json.dumps({"advisories": {"acme/bad": [{}], "acme/stuck": [{}], **pair}}))
     sys.exit(1)
 names = args[args.index("--") + 1 :] if "--" in args else [p["name"] for p in lock["packages"]]
-# These two can need each other's new version, which is old enough for the second.
 is_pair = "COMPOSER_PAIR" in os.environ
-is_apart = is_pair and len({"acme/bad", "acme/fine"} & set(names)) == 1
-if "acme/stuck" in names or is_apart:
+if "acme/stuck" in names:
     # Composer refuses to install any version with an advisory.
     print("Your requirements could not be resolved to an installable set of packages.")
     sys.exit(2)
@@ -328,6 +326,11 @@ for package in lock["packages"]:
     package["version"] = ripe[-1]
     time = now - datetime.timedelta(days=ages[ripe[-1]])
     package["time"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+# Each of these two can require the same version of the other.
+pair = {p["version"] for p in lock["packages"] if p["name"] in ("acme/bad", "acme/fine")}
+if is_pair and len(pair) > 1:
+    print("Your requirements could not be resolved to an installable set of packages.")
+    sys.exit(2)
 json.dump(lock, open(path, "w"))
 PY
 chmod +x ../bin/composer
