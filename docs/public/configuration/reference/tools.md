@@ -231,6 +231,8 @@ dev tools to use.
 - `tools.<cargo:…>.crate` (`string`): crate to install when a git repository contains several.
 - `tools.<cargo:…>.locked` (`boolean | string | integer`): pass --locked to cargo install (default true). Choices: `0`, `1`.
 - `tools.<cargo:…>.registry` (`string`): name of a Cargo registry to install from, overriding cargo.registry_name; "crates-io" for crates.io.
+- `tools.<nix:…>` (`(string | table)[] | string | table`, experimental): a tool installed from the Nix binary cache.
+- `tools.<nix:…>.build` (`boolean`): build the tool on this machine if the Nix binary cache doesn't have it (default false).
 - `tools.<npm:…>` (`(string | table)[] | string | table`): a tool installed with the npm backend.
 - `tools.<npm:…>.allow_builds` (`boolean | string | string[]`): dependency packages whose build scripts are approved; true approves all.
 - `tools.<npm:…>.trust_policy_excludes` (`string | string[]`): packages or version ranges exempt from aube's trustPolicy no-downgrade check.

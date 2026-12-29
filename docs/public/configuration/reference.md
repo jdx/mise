@@ -7,7 +7,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Tools
 
-- [`tools`](https://mise.jdx.dev/configuration/reference/tools.md): dev tools to use (309 keys). Guide: [Dev tools](https://mise.jdx.dev/dev-tools/)
+- [`tools`](https://mise.jdx.dev/configuration/reference/tools.md): dev tools to use (311 keys). Guide: [Dev tools](https://mise.jdx.dev/dev-tools/)
 - [`tool_alias`](https://mise.jdx.dev/configuration/reference/tool_alias.md): Tool version aliases (8 keys). Guide: [Tool aliases](https://mise.jdx.dev/dev-tools/aliases.html)
 - [`tool_config`](https://mise.jdx.dev/configuration/reference/tool_config.md): policy for tools declared by this config root (1 key). Guide: [Tool policy](https://mise.jdx.dev/configuration.html#tool-config)
 - [`plugins`](https://mise.jdx.dev/configuration/reference/plugins.md): plugins to use (1 key). Guide: [Plugins](https://mise.jdx.dev/configuration.html#plugins)
@@ -23,7 +23,7 @@ page you can filter and browse: https://mise.jdx.dev/configuration/reference.htm
 
 ## Tasks
 
-- [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md): task runner tasks (115 keys). Guide: [Tasks](https://mise.jdx.dev/tasks/)
+- [`tasks`](https://mise.jdx.dev/configuration/reference/tasks.md): task runner tasks (117 keys). Guide: [Tasks](https://mise.jdx.dev/tasks/)
 - [`task_config`](https://mise.jdx.dev/configuration/reference/task_config.md): configuration for task execution and management (20 keys). Guide: [Task configuration](https://mise.jdx.dev/tasks/task-configuration.html#task-config-options)
 - [`task_templates`](https://mise.jdx.dev/configuration/reference/task_templates.md): task templates that can be extended by tasks via extends (57 keys). Guide: [Task templates](https://mise.jdx.dev/tasks/templates.html)
 - [`monorepo`](https://mise.jdx.dev/configuration/reference/monorepo.md): configuration for monorepo task discovery (16 keys). Guide: [Monorepo tasks](https://mise.jdx.dev/tasks/monorepo.html)

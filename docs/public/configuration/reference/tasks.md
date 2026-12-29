@@ -40,6 +40,8 @@ task runner tasks.
 - `tasks.<name>.tools.<s3:…>` (`string | table`): a tool installed with the s3 backend. Same keys as `tools.<s3:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
 - `tasks.<name>.tools.<aqua:…>` (`string | table`): a tool installed with the aqua backend. Same keys as `tools.<aqua:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
 - `tasks.<name>.tools.<cargo:…>` (`string | table`): a tool installed with the cargo backend. Same keys as `tools.<cargo:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
+- `tasks.<name>.tools.<nix:…>` (`string | table`, experimental): a tool installed from the Nix binary cache.
+- `tasks.<name>.tools.<nix:…>.build` (`boolean`): build the tool on this machine if the Nix binary cache doesn't have it (default false).
 - `tasks.<name>.tools.<npm:…>` (`string | table`): a tool installed with the npm backend. Same keys as `tools.<npm:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
 - `tasks.<name>.tools.<pypi:…>` (`string | table`): a tool installed with the pypi backend. Same keys as `tools.<pypi:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
 - `tasks.<name>.tools.<pipx:…>` (`string | table`): a tool installed with the pypi backend. Same keys as `tools.<pypi:…>`, in [`tools`](https://mise.jdx.dev/configuration/reference/tools.md).
