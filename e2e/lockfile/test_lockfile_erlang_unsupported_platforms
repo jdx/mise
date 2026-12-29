@@ -13,7 +13,8 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   echo "Skipping Linux-specific test on non-Linux OS"
   exit 0
 fi
-if type -P ldd >/dev/null && ldd --version 2>&1 | grep -qi musl; then
+# Not a pipe into grep: musl's ldd --version exits 1, and tests run with pipefail
+if type -P ldd >/dev/null && [[ $(ldd --version 2>&1) == *musl* ]]; then
   echo "Skipping Erlang precompiled lockfile test on musl Linux"
   exit 0
 fi
