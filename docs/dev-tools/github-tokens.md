@@ -443,6 +443,30 @@ gh auth login --hostname github.mycompany.com
 gh auth login --hostname github.other-company.com
 ```
 
+### GitLab and Forgejo servers without https {#plain-http}
+
+::: warning Deprecated
+A GitLab or Forgejo token still goes to a server whose `api_url` has plain `http`,
+where anyone on the way can read it. mise warns when it sends one, and stops
+sending it in 2027.12.21.
+:::
+
+Give the server https, or name it with `http://` in the environment to keep
+sending the token there. mise then does not warn:
+
+```sh
+export GITLAB_HOST=http://gitlab.mycompany.com
+export FORGEJO_SERVER_URL=http://forgejo.mycompany.com:3000
+```
+
+The scheme, the host and the port must be those of `api_url`. In a GitLab CI job,
+the `CI_SERVER_URL` that the server sets is not enough. In a Forgejo or Gitea
+Actions job, the server that runs the job counts as named.
+
+This is not about a server on the same computer, or about a token that
+[git's credential helpers](#git-credential-helpers) have for the `http://` server:
+mise keeps sending those.
+
 ### Enterprise URLs outside the github backend {#enterprise-hosts}
 
 Any server can answer on an `/api/v3` path, so mise does not send your GitHub
