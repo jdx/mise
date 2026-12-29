@@ -134,9 +134,10 @@ struct BootstrapPullInstall {
     /// The bootstrap still runs as root, but sees this account as `SUDO_USER`
     /// and `MISE_BOOTSTRAP_USER`, as if the account had run
     /// `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew
-    /// packages, per-user macOS preferences, LaunchAgents, dotfiles, shell
-    /// activation, repositories and tools are applied as the account. Without
-    /// it, root acts for itself. Installing again keeps the pinned one.
+    /// packages, per-user macOS preferences, LaunchAgents, systemd user units,
+    /// user services, dotfiles, shell activation, repositories and tools are
+    /// applied as the account. Without it, root acts for itself. Installing
+    /// again keeps the pinned one.
     #[usage(long, value_name = "NAME", conflicts = "--no-user")]
     user: Option<String>,
 
