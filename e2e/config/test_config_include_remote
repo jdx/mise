@@ -125,7 +125,8 @@ cat >gitsrc/tasks/shared.toml <<'TOML'
 [shared-task]
 run = "echo shared"
 TOML
-git -C gitsrc add base/other.toml tasks/shared.toml
+ln -s base gitsrc/linked
+git -C gitsrc add base/other.toml tasks/shared.toml linked
 git -C gitsrc -c user.email=e2e@example.com -c user.name=e2e commit -q -m other
 GIT_SHA="$(git -C gitsrc rev-parse HEAD)"
 clones() {
@@ -160,6 +161,14 @@ assert_not_contains "MISE_DEBUG=1 mise tasks ls 2>&1" "cloning https://example.t
 # a file that was removed from the clone is fetched again
 rm -r "$MISE_CACHE_DIR/config-includes" "$MISE_CACHE_DIR"/remote-git-tasks-cache/*/base/mise.toml
 assert "version_of tiny" "3"
+# also one that the include reaches through a link in the repository
+mkdir -p linked
+cat >linked/mise.toml <<TOML
+include = ["git::https://example.test/org/platform.git//linked/mise.toml?ref=$GIT_SHA"]
+TOML
+rm "$MISE_CACHE_DIR"/remote-git-tasks-cache/*/base/mise.toml
+assert_contains "MISE_DEBUG=1 mise -C linked ls 2>&1" "cloning https://example.test"
+rm -r linked
 # a clone whose lock cannot be taken is still read
 rm -r "$MISE_CACHE_DIR/config-includes"
 chmod -R a-w "$MISE_CACHE_DIR/lockfiles"

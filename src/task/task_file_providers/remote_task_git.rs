@@ -175,10 +175,7 @@ impl RemoteTaskGit {
         }
         let git = git::Git::new(checkout);
         matches!(git.resolve_commit(commit), Ok(Some(_)))
-            && matches!(
-                git.object_at(commit, Path::new(&repo_structure.path)),
-                Ok(None)
-            )
+            && matches!(git.lacks_path(commit, &repo_structure.path), Ok(true))
     }
 
     fn read_from_checkout(checkout: &Path, path: &Path) -> Result<String> {

@@ -50,6 +50,33 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\trefs/tags/release
 }
 
 #[test]
+#[cfg(unix)]
+fn a_missing_path_is_looked_up_through_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let run = |args: &[&str]| {
+        let status = Command::new("git").args(args).current_dir(root).status();
+        assert!(status.unwrap().success(), "git {args:?} failed");
+    };
+    run(&["-c", "init.defaultBranch=main", "init", "-q"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::create_dir(root.join("base")).unwrap();
+    std::fs::write(root.join("base/file"), "x\n").unwrap();
+    std::os::unix::fs::symlink("base", root.join("linked")).unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "first"]);
+    std::fs::remove_file(root.join("base/file")).unwrap();
+
+    let lacks = |path: &str| Git::new(root).lacks_path("HEAD", path).unwrap();
+    assert!(!lacks("base/file"));
+    assert!(!lacks("linked/file"));
+    for path in ["none", "base/none", "linked/none", "base/file/none"] {
+        assert!(lacks(path), "{path}");
+    }
+}
+
+#[test]
 fn reads_files_from_the_merge_base_and_head() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
