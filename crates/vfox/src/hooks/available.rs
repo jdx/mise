@@ -123,7 +123,7 @@ mod tests {
     #[tokio::test]
     async fn test_nodejs_async() {
         let versions = run_async("test-nodejs").await;
-        assert!(versions.contains(&"20.0.0".to_string()));
+        assert!(versions.iter().any(|i| i == "20.0.0"));
     }
 
     #[tokio::test]

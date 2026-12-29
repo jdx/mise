@@ -53,6 +53,6 @@ dummy = "1"' >mise.toml
 assert "mise uninstall dummy@1.1.0"
 assert "mise install dummy@1.0.0"
 mise upgrade --prune >out.txt 2>&1
-assert_contains "cat out.txt" "upgrade ignored 3 problem(s) with tracked configs"
+assert_contains "cat out.txt" "upgrade ignored tracked config problems: config failed to load (1), unknown field (2)"
 assert_not_contains "cat out.txt" "brand_new_other"
 assert_contains "cat out.txt" "brand_new_fragment"

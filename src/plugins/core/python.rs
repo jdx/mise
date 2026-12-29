@@ -8,6 +8,7 @@ use crate::backend::{Backend, VersionCacheManager, VersionInfo};
 use crate::cache::{CacheManager, CacheManagerBuilder};
 use crate::cmd::CmdLineRunner;
 use crate::config::config_file::{is_ignored, is_project_dir_trusted, project_dir_trust_hint};
+use crate::config::env_directive::venv::note_venv;
 use crate::config::{CompilePurpose, Config, Settings, SettingsExt};
 use crate::file::{ExtractOptions, ExtractionFormat, display_path};
 use crate::git::{CloneOptions, Git};
@@ -809,7 +810,9 @@ impl PythonPlugin {
                 }
                 virtualenv = project_root.join(virtualenv);
             }
-            if !virtualenv.exists() {
+            let exists = virtualenv.exists();
+            note_venv(&virtualenv, exists);
+            if !exists {
                 warn!(
                     "no venv found at: {p}\n\n\
                     To create a virtualenv manually, run:\n\

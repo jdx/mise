@@ -583,6 +583,8 @@ enum Commands {
     ServiceExec(BootstrapServiceExec),
     #[usage(name = "__as-user", hide = true)]
     AsUser(as_user::BootstrapAsUser),
+    #[usage(name = "__run-hook", hide = true)]
+    RunHook(as_user::BootstrapRunHook),
     Accounts(BootstrapAccounts),
     #[usage(hide = true)]
     ConfigRoots(BootstrapConfigRoots),
@@ -845,6 +847,10 @@ impl Bootstrap {
         // account's share of a part applies
         let as_user = system::bootstrap_user::BootstrapUser::from_env()?;
         let in_user_part = system::bootstrap_user::running_as_user();
+        if bootstrap_hooks_enabled() {
+            let run = |hook: &&hooks::BootstrapHook| !skip.contains(&hook_part(hook.phase));
+            hooks::check_accounts(hooks.iter().filter(run))?;
+        }
         let part_flags = as_user::PartFlags {
             dry_run: self.dry_run,
             update: self.update,
@@ -1045,13 +1051,19 @@ impl Bootstrap {
             system::host_settings::apply(host, self.dry_run)?;
         }
 
+        // turned off at the end of the run, which may still need the user managers
+        let mut linger_off = system::accounts::HeldLinger::default();
         let allow_pending_accounts = if let Some(accounts) = managed_accounts {
             if accounts.groups.is_empty() && accounts.users.is_empty() {
                 debug!("bootstrap: no [bootstrap.groups] or [bootstrap.users] configured");
                 true
             } else {
                 info!("bootstrap: accounts");
-                system::accounts::apply(accounts, self.dry_run, self.yes)?
+                let mut accounts = accounts.clone();
+                if !self.dry_run {
+                    linger_off = accounts.hold_linger_off();
+                }
+                system::accounts::apply(&accounts, self.dry_run, self.yes)?
             }
         } else {
             debug!("bootstrap: accounts skipped");
@@ -1848,6 +1860,12 @@ impl Bootstrap {
             }
             return Err(err);
         }
+        // last, because the task and the hooks may use the user managers too, and
+        // a run that fails must not stop them
+        if allow_pending_accounts && !linger_off.is_empty() {
+            info!("bootstrap: turning lingering off");
+            linger_off.turn_off(self.yes)?;
+        }
         Ok(summary)
     }
 
@@ -2377,6 +2395,7 @@ impl Commands {
             Self::InstallCommandLineTools(cmd) => Box::pin(async move { cmd.run() }),
             Self::ServiceExec(cmd) => Box::pin(cmd.run()),
             Self::AsUser(cmd) => Box::pin(async move { cmd.run() }),
+            Self::RunHook(cmd) => Box::pin(cmd.run()),
             Self::Accounts(cmd) => Box::pin(cmd.run()),
             Self::ConfigRoots(cmd) => Box::pin(cmd.run()),
             Self::Compose(cmd) => Box::pin(cmd.run()),
@@ -2435,6 +2454,20 @@ fn bootstrap_hooks_enabled() -> bool {
         || config::Settings::get().safe)
 }
 
+/// The part a hook runs with: it is skipped when that is.
+fn hook_part(phase: BootstrapHookPhase) -> BootstrapPart {
+    use BootstrapHookPhase as Phase;
+    match phase {
+        Phase::PrePackages | Phase::PostPackages => BootstrapPart::Packages,
+        Phase::PreRepos | Phase::PostRepos => BootstrapPart::Repos,
+        Phase::PreDotfiles | Phase::PostDotfiles => BootstrapPart::Dotfiles,
+        Phase::PreDefaults | Phase::PostDefaults => BootstrapPart::Defaults,
+        Phase::PreUser | Phase::PostUser => BootstrapPart::User,
+        Phase::PreTools | Phase::PostTools => BootstrapPart::Tools,
+        Phase::Final => BootstrapPart::FinalHook,
+    }
+}
+
 async fn run_bootstrap_hooks(
     config: &Config,
     hooks: &[hooks::BootstrapHook],
@@ -2445,7 +2478,7 @@ async fn run_bootstrap_hooks(
         debug!("bootstrap: {phase} hooks disabled");
         return Ok(());
     }
-    let result = hooks::run_phase(config, hooks, phase, dry_run).await;
+    let result = hooks::run_phase(config, hooks, phase, dry_run, as_user::run_hook).await;
     if !dry_run && hooks.iter().any(|hook| hook.phase == phase) {
         // a hook may have installed a tool, which this mise did not see
         crate::toolset::install_state::reset_tools();

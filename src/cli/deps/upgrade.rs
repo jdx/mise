@@ -12,6 +12,7 @@ mod gemfile;
 mod go;
 mod go_imports;
 mod go_majors;
+mod gradle;
 pub(in crate::cli) use ci::actions::references as action_references;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
@@ -67,6 +68,9 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// major versions.
 /// Select maven explicitly to update dependencies, BOMs, plugins and parents
 /// in pom.xml files. Maven is not run. Add --bump for new major versions.
+/// Select gradle explicitly to update version catalogs, the versions written
+/// out in build scripts, and the Gradle wrapper. Gradle is not run. Add --bump
+/// for new major versions.
 /// Select docker explicitly to pin the container images in Dockerfiles,
 /// Compose files and GitHub workflows. Add --bump for numeric tags.
 /// Select kubernetes explicitly to do the same in Kubernetes manifests, which
@@ -124,17 +128,17 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with nuget, maven, docker, kubernetes, helm or terraform (repeatable)
+    /// Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm or terraform (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
     /// Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
     ///
-    /// A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Poetry, uv and planners, such as `aws-*`, and an
+    /// A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle, Poetry, uv and planners, such as `aws-*`, and an
     /// exact name for github-actions, docker, kubernetes, helm, git-submodule, nix
     /// and terraform.
     /// An update that would still move the package, because another one needs a
@@ -156,7 +160,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, npm, Composer, NuGet or Maven package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+    /// Exempt a crate, npm, Composer, NuGet, Maven or Gradle package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -174,7 +178,7 @@ pub(super) struct DepsUpgrade {
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, composer.lock, the files nuget, maven, docker, kubernetes, helm, github-actions and
+    /// --bump edits, composer.lock, the files nuget, maven, gradle, docker, kubernetes, helm, github-actions and
     /// terraform edit, flake.lock, or the commits git-submodule records) to
     /// the `mise/deps-<provider>` branch, or `mise/deps` without a provider
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates

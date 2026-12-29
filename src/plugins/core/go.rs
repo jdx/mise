@@ -114,6 +114,8 @@ impl GoPlugin {
             .with_pr(pr)
             .arg("version")
             .env_values(tv.install_env())
+            // Migration may have moved the activated Go installation aside.
+            .env("GOROOT", self.goroot(tv))
             .execute()
     }
 

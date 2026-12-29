@@ -232,7 +232,7 @@ impl Config {
                     skip_unread(&path, ReadProblem::of_failed_load(&path));
                 }
                 Err(failure) => {
-                    report_tracked_problem(&failure.message);
+                    report_tracked_cause("config failed to load", &failure.message);
                     failure.reported = true;
                     skip_unread(&path, ReadProblem::of_failed_load(&path));
                 }
@@ -984,23 +984,26 @@ async fn load_reporting<T>(
         return load.await;
     }
     let (loaded, problems) = with_quiet_tracked_config_errors(load).await;
-    *uncacheable |= problems > 0;
+    *uncacheable |= !problems.is_empty();
     loaded
 }
 
 /// Runs `future` with problems in tracked configs and stubs demoted to debug output.
-/// Returns its result and how many problems there were. A command uses it while it
+/// Returns its result and problem counts by cause. A command uses it while it
 /// scans every tracked config for something the user did not ask about directly
 /// (which old versions an upgrade may remove, the deferred tool-purgatory cleanup).
 pub async fn with_quiet_tracked_config_errors<T>(
     future: impl std::future::Future<Output = T>,
-) -> (T, usize) {
+) -> (T, mise_util::quiet_problems::Summary) {
     mise_util::quiet_problems::scope(future).await
 }
 
 /// Reports a tracked config that could not be loaded.
 pub(crate) fn report_tracked_config_error(path: &Path, err: &eyre::Report) {
-    report_tracked_problem(&tracked_config_error_message(path, err));
+    report_tracked_cause(
+        "config failed to load",
+        &tracked_config_error_message(path, err),
+    );
 }
 
 fn tracked_config_error_message(path: &Path, err: &eyre::Report) -> String {
@@ -1012,8 +1015,8 @@ fn tracked_config_error_message(path: &Path, err: &eyre::Report) -> String {
 
 /// Whether problems with tracked configs are being counted rather than shown, see
 /// [`with_quiet_tracked_config_errors`]. Counts the problem when they are.
-pub(crate) fn count_quiet_tracked_problem() -> bool {
-    mise_util::quiet_problems::count()
+pub(crate) fn count_quiet_tracked_problem(cause: &'static str) -> bool {
+    mise_util::quiet_problems::count(cause)
 }
 
 static REPORTED_PROBLEMS: AtomicUsize = AtomicUsize::new(0);
@@ -1027,8 +1030,12 @@ pub(crate) fn tracked_problems_reported() -> usize {
 /// Warns about a problem with a tracked config or stub, or counts it and logs it at
 /// debug level inside [`with_quiet_tracked_config_errors`].
 pub(crate) fn report_tracked_problem(message: &str) {
+    report_tracked_cause("config or stub warning", message);
+}
+
+pub(crate) fn report_tracked_cause(cause: &'static str, message: &str) {
     REPORTED_PROBLEMS.fetch_add(1, Ordering::Relaxed);
-    if count_quiet_tracked_problem() {
+    if count_quiet_tracked_problem(cause) {
         debug!("{message}");
     } else {
         warn!("{message}");
@@ -1037,10 +1044,14 @@ pub(crate) fn report_tracked_problem(message: &str) {
 
 /// The warning for the problems [`with_quiet_tracked_config_errors`] counted while doing
 /// `what`.
-pub fn warn_quiet_tracked_problems(count: usize, what: &str) {
-    if count > 0 {
+pub fn warn_quiet_tracked_problems(problems: mise_util::quiet_problems::Summary, what: &str) {
+    if !problems.is_empty() {
+        let causes = problems
+            .iter()
+            .map(|(cause, count)| format!("{cause} ({count})"))
+            .join(", ");
         warn!(
-            "{what} ignored {count} problem(s) with tracked configs; run `mise prune --dry-run` to see them"
+            "{what} ignored tracked config problems: {causes}. Run `mise prune --dry-run` for details"
         );
     }
 }
@@ -1081,7 +1092,7 @@ mod tests {
         let (read, problems) =
             with_quiet_tracked_config_errors(config.get_tracked_config_files()).await;
         read?;
-        assert!(problems >= 2, "{problems}");
+        assert!(problems.values().sum::<usize>() >= 2, "{problems:?}");
         assert_eq!(cached(&broken), Some(true));
         assert_eq!(cached(&unknown), Some(false));
         Ok(())

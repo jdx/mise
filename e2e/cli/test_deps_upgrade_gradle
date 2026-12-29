@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# `mise deps upgrade gradle` against stand-ins for the public repositories, a
+# private one and Gradle's own site. Gradle must not run.
+export MISE_EXPERIMENTAL=1
+require_cmd jq
+
+export REQUESTS="$PWD/requests"
+touch "$REQUESTS"
+start_http_server --handler - <<'PY'
+import base64
+import http.server
+import json
+import os
+
+OLD, NEW = "Wed, 01 Jan 2020 00:00:00 GMT", "Tue, 01 Jan 2999 00:00:00 GMT"
+REPOS = {
+    "central": {
+        "com.acme:log": {"1.0": OLD, "1.2": OLD, "1.10": OLD, "2.0": OLD, "2.1": NEW, "3.0-rc1": OLD},
+        "com.acme:log-extra": {"1.0": OLD, "1.10": OLD, "2.0": OLD, "2.1": NEW},
+        "com.acme:util": {"1.0-jre": OLD, "1.1-jre": OLD, "1.2-android": OLD},
+        "com.corp:auth": {"9.0": OLD},
+    },
+    "portal": {"com.acme.lint:com.acme.lint.gradle.plugin": {"1.0": OLD, "1.1": OLD}},
+    "corp": {"com.corp:auth": {"1.0": OLD, "1.1": OLD}},
+}
+FILES = {
+    "gradle": {
+        "versions/all": json.dumps(
+            [
+                {"version": "9.0.0", "buildTime": "20200101000000+0000"},
+                {"version": "8.11-rc-1", "buildTime": "20200101000000+0000"},
+                {"version": "8.10.2", "buildTime": "29990101000000+0000"},
+                {"version": "8.10.1", "buildTime": "20200101000000+0000", "broken": True},
+                {"version": "8.10", "buildTime": "20200101000000+0000"},
+                {"version": "8.9", "buildTime": "20200101000000+0000"},
+            ]
+        ),
+        **{f"distributions/gradle-{v}-bin.zip.sha256": c * 64 for v, c in {"8.10": "a", "8.10.2": "b", "9.0.0": "c"}.items()},
+    }
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body="", date=None):
+        self.send_response(status)
+        if date:
+            self.send_header("Last-Modified", date)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body.encode())
+
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "-")
+        with open(os.environ["REQUESTS"], "a") as log:
+            log.write(f"{self.command} {self.path} {auth}\n")
+        repo, _, path = self.path.lstrip("/").partition("/")
+        if repo == "corp" and auth != "Basic " + base64.b64encode(b"me:secret ").decode():
+            return self.reply(401)
+        if path in FILES.get(repo, {}):
+            return self.reply(200, FILES[repo][path])
+        parts = path.split("/")
+        if parts[-1] == "maven-metadata.xml":
+            package = REPOS[repo].get(".".join(parts[:-2]) + ":" + parts[-2])
+            if package is None:
+                return self.reply(404)
+            versions = "".join(f"<version>{version}</version>" for version in package)
+            return self.reply(200, f"<metadata><versioning><versions>{versions}</versions></versioning></metadata>")
+        package = REPOS[repo].get(".".join(parts[:-3]) + ":" + parts[-3], {})
+        self.reply(200, date=package[parts[-2]]) if parts[-2] in package else self.reply(404)
+
+    do_HEAD = do_GET
+PY
+base="http://127.0.0.1:$HTTP_PORT"
+export MISE_URL_REPLACEMENTS="{\"https://repo.maven.apache.org/maven2\": \"$base/central\", \"https://plugins.gradle.org/m2\": \"$base/portal\", \"https://services.gradle.org\": \"$base/gradle\"}"
+upgrade="mise deps upgrade gradle"
+changes="jq -c '.[] | [.path, .name, .from, .to, .breaking, .deferred]'"
+
+mkdir -p project/gradle/wrapper project/app
+cd project || exit
+printf '#!/bin/sh\ntouch %s/ran\n' "$PWD" >gradlew
+chmod +x gradlew
+reset() {
+  cat >settings.gradle.kts <<'KTS'
+dependencyResolutionManagement { repositories { mavenCentral() } }
+KTS
+  cat >gradle/libs.versions.toml <<'TOML'
+[versions]
+log = "1.0" # keep together
+
+[libraries]
+log = { module = "com.acme:log", version.ref = "log" }
+log-extra = { module = "com.acme:log-extra", version.ref = "log" }
+
+[plugins]
+lint = { id = "com.acme.lint", version = "1.0" }
+TOML
+  cat >app/build.gradle.kts <<'KTS'
+dependencies {
+    implementation(libs.log)
+    // implementation("com.acme:util:1.0-jre")
+    implementation("com.acme:util:1.0-jre") // for the JVM
+    implementation("com.acme:open:1.+")
+}
+KTS
+  cat >gradle/wrapper/gradle-wrapper.properties <<'EOP'
+distributionBase=GRADLE_USER_HOME
+distributionSha256Sum=0000000000000000000000000000000000000000000000000000000000000000
+distributionUrl=https\://services.gradle.org/distributions/gradle-8.9-bin.zip
+EOP
+}
+reset
+cp -R . ../before
+
+# Without --bump versions stay within the major one, and keep their flavor.
+assert "$upgrade --dry-run --json | $changes" '["app/build.gradle.kts","com.acme:util","1.0-jre","1.1-jre",false,false]
+["gradle/libs.versions.toml","com.acme:log","1.0","1.10",false,false]
+["gradle/libs.versions.toml","com.acme.lint","1.0","1.1",false,false]
+["gradle/wrapper/gradle-wrapper.properties","gradle","8.9","8.10.2",false,false]'
+assert_empty "diff -r . ../before"
+$upgrade
+assert "cat app/build.gradle.kts" "$(sed '4s/1.0-jre/1.1-jre/' ../before/app/build.gradle.kts)"
+assert "cat gradle/libs.versions.toml" "$(sed '2s/1.0/1.10/; s/version = "1.0"/version = "1.1"/' ../before/gradle/libs.versions.toml)"
+assert "cat gradle/wrapper/gradle-wrapper.properties" "distributionBase=GRADLE_USER_HOME
+distributionSha256Sum=$(printf 'b%.0s' {1..64})
+distributionUrl=https\://services.gradle.org/distributions/gradle-8.10.2-bin.zip"
+assert "$upgrade --dry-run --json" "[]"
+
+# --bump takes new major versions, but no prerelease.
+reset
+only="$upgrade --bump --package com.acme:log"
+assert "$only --dry-run --json | $changes" '["gradle/libs.versions.toml","com.acme:log","1.0","2.1",true,false]'
+assert "$only --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "2.0"
+assert "$only --minimum-release-age 7d --age-exclude 'com.acme:log*' --dry-run --json | jq -r '.[].to'" "2.1"
+assert "$upgrade --package gradle --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "8.10"
+assert "$upgrade --bump --package gradle --dry-run --json | jq -r '.[].to'" "9.0.0"
+assert "$upgrade --exclude-package 'com.acme*' --dry-run --json | jq -r '.[].name'" "gradle"
+assert "$upgrade --exclude-path gradle --dry-run --json | jq -r '.[].name'" "com.acme:util"
+assert_fail_contains "$upgrade --package com.acme:none 2>&1" "no version of com.acme:none that mise can update"
+
+# Only Gradle can refresh these, so the dependencies stay. The wrapper does not.
+for file in app/gradle.lockfile gradle/verification-metadata.xml; do
+  touch "$file"
+  assert "$upgrade --dry-run --json | jq -r '.[].name'" "gradle"
+  assert_contains "$upgrade --dry-run 2>&1" "$file would have to change too, and only Gradle can do that"
+  rm "$file"
+done
+assert_fail "test -e ran"
+
+# A private package is never looked up in a public repository.
+mkdir ../private
+cd ../private || exit
+cat >build.gradle <<GROOVY
+repositories {
+    mavenCentral()
+    maven {
+        name = 'corp'
+        url '$base/corp'
+        credentials(PasswordCredentials)
+    }
+}
+dependencies { implementation 'com.corp:auth:1.0' }
+GROOVY
+: >"$REQUESTS"
+assert_contains "$upgrade --bump --dry-run 2>&1" "keeping com.corp:auth: cannot ask the repository corp"
+assert_not_contains "cat $REQUESTS" "/central/"
+mkdir -p ~/.gradle
+# Java reads that file, with escapes and the space at the end.
+printf 'corpUsername=me\ncorpPassword=sec\\u0072et \n' >~/.gradle/gradle.properties
+assert "$upgrade --bump --minimum-release-age 7d --dry-run --json | jq -r '.[].to'" "1.1"
+assert_not_contains "cat $REQUESTS" "/central/"
+# One the repository lacks comes from Maven Central, which gets no login.
+sed -i.bak 's/com.corp:auth/com.acme:log/' build.gradle
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
+assert_contains "cat $REQUESTS" "GET /central/com/acme/log/maven-metadata.xml -"
+# A repository that the script works out is not guessed at.
+sed -i.bak "s|url '.*'|url corpUrl()|" build.gradle
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where the repository corp is"
+assert_empty "cat $REQUESTS"
+echo "dependencies { implementation 'com.acme:log:1.0' }" >build.gradle
+assert_contains "$upgrade --dry-run 2>&1" "the build scripts name no repository for it"
+# Nor is one that a script of the user can add.
+echo "repositories { mavenCentral() }" >>build.gradle
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
+echo "apply from: 'private.gradle'" >~/.gradle/init.gradle
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where the repository that"
+assert_empty "cat $REQUESTS"
+rm ~/.gradle/init.gradle
+# Nor one that it has where mise cannot look.
+ln -s init.d ~/.gradle/init.d
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where the repository that"
+rm ~/.gradle/init.d
+# What was built on this machine can be anywhere that Maven's settings say.
+echo "repositories { mavenLocal() }" >>build.gradle
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
+mkdir -p ~/.m2
+ln -s settings.xml ~/.m2/settings.xml
+: >"$REQUESTS"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where mavenLocal() is"
+assert_empty "cat $REQUESTS"
+rm ~/.m2/settings.xml
+# Those that came with Maven do not count when those of the user name it.
+mkdir -p ../maven/conf
+ln -s settings.xml ../maven/conf/settings.xml
+export M2_HOME="$PWD/../maven"
+assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where mavenLocal() is"
+echo "<settings><localRepository>$PWD/../built</localRepository></settings>" >~/.m2/settings.xml
+assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
+rm ~/.m2/settings.xml ../maven/conf/settings.xml
+# Gradle looks only in M2_HOME for them, not where Maven is.
+mkdir -p ../other/conf ../built/com/acme/log
+: >../built/com/acme/log/maven-metadata-local.xml
+echo "<settings><localRepository>$PWD/../none</localRepository></settings>" >../other/conf/settings.xml
+echo "<settings><localRepository>$PWD/../built</localRepository></settings>" >../maven/conf/settings.xml
+: >"$REQUESTS"
+assert_contains "MAVEN_HOME=$PWD/../other $upgrade --dry-run 2>&1" "keeping com.acme:log: it was built on this machine"
+assert_empty "cat $REQUESTS"
+unset M2_HOME
+MAVEN_HOME="$PWD/../maven" assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
+
+# mise's own groups take it, with each new major version on its own.
+cd ../project || exit
+git init -q -b main
+git add -A
+git -c user.name=t -c user.email=t@example.com commit -qm init
+git remote add origin https://github.com/acme/app.git
+assert_contains "mise upgrade --pr --dry-run 2>&1" "mise/upgrade-gradle"
+assert_contains "mise upgrade --pr --dry-run 2>&1" "gradle com.acme:log 1.0 -> 2.0 (breaking)"
