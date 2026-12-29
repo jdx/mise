@@ -58,7 +58,7 @@ for _ in $(seq 300); do
   sleep 0.1
 done
 assert_contains "cat err.txt" "waiting for command"
-assert "cat out.txt" ""
+assert_succeed "test ! -s out.txt"
 touch gate
 wait "$call"
 assert "cat out.txt" "ready:yes args:hi"
