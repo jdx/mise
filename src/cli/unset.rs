@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::cli::set::get_mise_toml;
 use crate::config::config_file::{self, ConfigFile};

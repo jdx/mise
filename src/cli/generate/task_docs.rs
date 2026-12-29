@@ -1,7 +1,7 @@
 use crate::config::{self, Config};
 use crate::task::task_fetcher::TaskFetcher;
 use crate::{dirs, file};
-use color_eyre::eyre::bail;
+use jdx_err::bail;
 use std::path::{Path, PathBuf};
 
 const TASK_PLACEHOLDER_START: &str = "<!-- mise-tasks -->";
@@ -68,7 +68,7 @@ enum TaskDocsStyle {
 }
 
 impl TaskDocs {
-    pub(super) async fn run(self) -> eyre::Result<()> {
+    pub(super) async fn run(self) -> jdx_err::Result<()> {
         let config = Config::get().await?;
         let dir = dirs::CWD.as_ref().unwrap();
         let mut tasks: Vec<_> = config::load_tasks_in_dir(&config, dir, &config.config_files)
@@ -122,7 +122,7 @@ impl TaskDocs {
                         miseprintln!("Wrote to {}", file::display_path(&path));
                     }
                 } else {
-                    return Err(eyre::eyre!(
+                    return Err(jdx_err::err!(
                         "`--output` must be a directory when `--multi` is set"
                     ));
                 }
@@ -165,7 +165,7 @@ impl TaskDocs {
 /// a marker is missing this errors instead of writing anything: falling back to
 /// "the block starts at byte 0" truncated files that had no markers at all, and
 /// panicked outright on files shorter than the marker (discussions/4676).
-fn inject_task_docs(contents: &str, doc: &str, output: &Path) -> eyre::Result<String> {
+fn inject_task_docs(contents: &str, doc: &str, output: &Path) -> jdx_err::Result<String> {
     let Some(start) = contents.find(TASK_PLACEHOLDER_START) else {
         bail!(
             "{} does not contain the `{TASK_PLACEHOLDER_START}` marker required by --inject, add:\n\n{TASK_PLACEHOLDER_START}\n{TASK_PLACEHOLDER_END}",
@@ -192,7 +192,7 @@ mod tests {
     use super::{TASK_PLACEHOLDER_END, TASK_PLACEHOLDER_START, inject_task_docs};
     use std::path::Path;
 
-    fn inject(contents: &str) -> eyre::Result<String> {
+    fn inject(contents: &str) -> jdx_err::Result<String> {
         inject_task_docs(contents, "\n## `task`\n", Path::new("README.md"))
     }
 

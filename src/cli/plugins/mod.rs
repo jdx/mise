@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use eyre::{Report, Result, WrapErr, eyre};
+use jdx_err::{Report, Result, WrapErr, err};
 use tokio::task::{Id, JoinSet};
 
 use crate::config::Config;
@@ -76,7 +76,7 @@ async fn join_plugin_tasks(
                 .map(|(plugin, err)| format!("{plugin}: {err:#}"))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            Err(eyre!("Failed to {operation} plugins: {names}\n\n{details}"))
+            Err(err!("Failed to {operation} plugins: {names}\n\n{details}"))
         }
     }
 }
@@ -176,7 +176,7 @@ mod tests {
         let mut tasks = JoinSet::new();
         let mut task_names = PluginTaskNames::new();
         spawn_plugin_task(&mut tasks, &mut task_names, "failed", async {
-            Err(eyre!("failed immediately"))
+            Err(err!("failed immediately"))
         });
         spawn_plugin_task(&mut tasks, &mut task_names, "completed", {
             let completed = completed.clone();
@@ -203,10 +203,10 @@ mod tests {
         let mut tasks = JoinSet::new();
         let mut task_names = PluginTaskNames::new();
         spawn_plugin_task(&mut tasks, &mut task_names, "zeta", async {
-            Err(eyre!("zeta detail"))
+            Err(err!("zeta detail"))
         });
         spawn_plugin_task(&mut tasks, &mut task_names, "alpha", async {
-            Err(eyre!("alpha detail"))
+            Err(err!("alpha detail"))
         });
 
         let err = join_plugin_tasks(tasks, task_names, "install")
@@ -226,7 +226,7 @@ mod tests {
         let mut tasks = JoinSet::new();
         let mut task_names = PluginTaskNames::new();
         spawn_plugin_task(&mut tasks, &mut task_names, "tiny", async {
-            Err(eyre!("inner failure").wrap_err("outer context"))
+            Err(err!("inner failure").wrap_err("outer context"))
         });
 
         let err = join_plugin_tasks(tasks, task_names, "update")

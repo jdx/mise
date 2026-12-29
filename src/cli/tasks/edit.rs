@@ -1,9 +1,9 @@
 use crate::config::{Config, config_file};
 use crate::task::Task;
 use crate::{dirs, file};
-use eyre::{Result, bail};
 use indoc::formatdoc;
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use std::path::{MAIN_SEPARATOR_STR, Path};
 
 /// Open a task in your editor

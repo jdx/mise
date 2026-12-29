@@ -32,7 +32,7 @@
 //! however it ends. If the connection is lost first, the next `mise bootstrap`
 //! on the host removes it ([`crate::first_run_grant::clean_up`]).
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 
 use crate::first_run_grant::{self, PATH as GRANT_PATH, is_account_name};
 use crate::remote::{
@@ -140,7 +140,7 @@ fn fresh_session<'a>(
 }
 
 fn ssh_command() -> Result<std::path::PathBuf> {
-    mise_util::file::which_spawnable("ssh").ok_or_else(|| eyre!("required command 'ssh' not found"))
+    mise_util::file::which_spawnable("ssh").ok_or_else(|| err!("required command 'ssh' not found"))
 }
 
 /// Exits 0 when the account can sudo without a password, or is root.
@@ -274,7 +274,7 @@ pub(crate) async fn hand_over(
         let project = format!("{path}/project");
         session.output_async(&["mkdir", "-p", &project]).await?;
         let tar = mise_util::file::which_spawnable("tar")
-            .ok_or_else(|| eyre!("required command 'tar' not found"))?;
+            .ok_or_else(|| err!("required command 'tar' not found"))?;
         upload_source(&session, &tar, &project).await?;
         let provisioned = provision_mise(&session, &path, &project, options.dry_run, artifacts).await?;
         let env = bootstrap_env(&session, host, &path, &project, true, &[])?;

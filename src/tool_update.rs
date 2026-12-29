@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::settings::AutoUpdate;
 use crate::config::{Config, Settings, SettingsExt, is_global_config};
@@ -452,7 +452,7 @@ pub fn record_result(tool_id: &str, result: &Result<()>) {
                 error: mise_util::redactions::redact_output(&format!("{err:#}")),
             };
             serde_json::to_string(&failure)
-                .map_err(eyre::Report::from)
+                .map_err(jdx_err::Report::from)
                 .and_then(|json| file::write_atomic(&path, json))
         }
     };

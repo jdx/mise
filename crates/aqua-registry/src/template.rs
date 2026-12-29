@@ -1,6 +1,6 @@
-use eyre::{ContextCompat, Result, bail, eyre};
 use heck::ToTitleCase;
 use itertools::Itertools;
+use jdx_err::{ContextCompat, Result, bail, err};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::LazyLock;
@@ -39,7 +39,7 @@ impl Value for StringValue {
     }
 
     fn get_property(&self, _prop: &str) -> Result<String> {
-        Err(eyre!("cannot access property on string"))
+        Err(err!("cannot access property on string"))
     }
 }
 
@@ -62,7 +62,7 @@ impl Value for SemVerValue {
             "Major" => self.major.to_string(),
             "Minor" => self.minor.to_string(),
             "Patch" => self.patch.to_string(),
-            _ => return Err(eyre!("unknown semver property: {prop}")),
+            _ => return Err(err!("unknown semver property: {prop}")),
         })
     }
 }
@@ -304,7 +304,7 @@ fn parse_primary(tokens: &mut std::iter::Peekable<std::slice::Iter<Token>>) -> R
 
             Expr::FuncCall(func_name, args)
         }
-        _ => return Err(eyre!("unexpected token: {token:?}")),
+        _ => return Err(err!("unexpected token: {token:?}")),
     };
 
     parse_property_chain(tokens, expr)
@@ -333,7 +333,7 @@ fn parse_arg(tokens: &mut std::iter::Peekable<std::slice::Iter<Token>>) -> Resul
             tokens.next();
             Ok(Expr::Literal(s.to_string()))
         }
-        _ => Err(eyre!("expected argument")),
+        _ => Err(err!("expected argument")),
     }
 }
 
@@ -489,7 +489,7 @@ impl<'a> Evaluator<'a> {
                 full_args.push(Expr::Literal(input.as_string()));
                 self.eval_func(func, &full_args)
             }
-            _ => Err(eyre!("can only pipe to function calls")),
+            _ => Err(err!("can only pipe to function calls")),
         }
     }
 
@@ -517,7 +517,7 @@ impl<'a> Evaluator<'a> {
         if let Some(func_impl) = FUNCTION_REGISTRY.get(func) {
             func_impl(&evaluated_args)
         } else {
-            Err(eyre!("unknown function: {func}"))
+            Err(err!("unknown function: {func}"))
         }
     }
 }

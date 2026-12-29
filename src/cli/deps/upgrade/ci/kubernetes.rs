@@ -1,5 +1,5 @@
 //! Where Kubernetes manifests and Kustomize files name images.
-use eyre::Result;
+use jdx_err::Result;
 use yaml_edit::{AnchorRegistry, Document, YamlFile, YamlNode};
 
 use super::docker::{Image, merged, scalar_image, scalar_span, split_image};

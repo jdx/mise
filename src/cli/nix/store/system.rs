@@ -1,7 +1,7 @@
 use crate::config::{Settings, SettingsExt};
 use crate::ui::prompt;
-use eyre::{Result, bail};
 use jdix_store::system::{self, Action, Plan, Sudo};
+use jdx_err::{Result, bail};
 
 const SETTING: &str = "nix.system_store";
 const REOPEN: &str = "  then: reopen /nix/store, which an unfinished teardown closed";
@@ -309,6 +309,6 @@ fn confirm(question: &str, command: &str) -> Result<()> {
 
 fn run(plan: &Plan) -> Result<()> {
     plan.run(&mut Sudo).map_err(|err| {
-        eyre::eyre!("{err}. Steps before it are done. Run the command again to continue")
+        jdx_err::err!("{err}. Steps before it are done. Run the command again to continue")
     })
 }

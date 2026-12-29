@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use async_trait::async_trait;
-use eyre::{OptionExt, Result, WrapErr, bail};
+use jdx_err::{OptionExt, Result, WrapErr, bail};
 use jiff::Timestamp;
 use regex::Regex;
 use semver::{Comparator, Op, Version, VersionReq};
@@ -185,10 +185,7 @@ impl Listing {
             Source::Index(url) => {
                 let text = HTTP.get_text(url.as_str()).await?;
                 let indexes: Vec<Index> = mise_util::yaml::from_lockfile_str(&text)?;
-                let index = indexes
-                    .into_iter()
-                    .next()
-                    .ok_or_eyre("the index is empty")?;
+                let index = indexes.into_iter().next().wrap_err("the index is empty")?;
                 let releases = |entries: Vec<Entry>| {
                     let release = |entry: &Entry| {
                         let created = entry.created.as_ref().and_then(|date| date.parse().ok());
@@ -523,7 +520,7 @@ fn check_lock(manifest: &Listed, lock: &Listed) -> Result<()> {
     let same =
         |(a, b): (&Dependency, &Dependency)| a.name == b.name && a.repository == b.repository;
     let (required, locked) = (&manifest.dependencies, &lock.dependencies);
-    let digest = lock.digest.clone().ok_or_eyre("Chart.lock has no digest")?;
+    let digest = lock.digest.clone().wrap_err("Chart.lock has no digest")?;
     if required.len() != locked.len()
         || !required.iter().zip(locked).all(same)
         || lock.text[digest] != lock_digest(required, locked)?
@@ -691,7 +688,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             }
             let deadline = cutoff.filter(|_| !opts.age_exclude.contains(&dep.name));
             let current = locked.as_ref().map(|locked| locked[i].version.clone());
-            let keep = |err: &eyre::Report| {
+            let keep = |err: &jdx_err::Report| {
                 warn!("keeping {} {}: {err:#}", dep.name, dep.version);
             };
             if !listings.contains_key(&source) {

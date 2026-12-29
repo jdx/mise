@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 /// [experimental] Resolve a package, app or development shell to its Nix store paths
 ///
@@ -78,7 +78,7 @@ impl Eval {
 
     #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!(
+        jdx_err::bail!(
             "local Nix flake resolution requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         )
     }

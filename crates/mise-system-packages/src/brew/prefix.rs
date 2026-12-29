@@ -3,9 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::bail;
+use jdx_err::bail;
 
-use eyre::Result;
+use jdx_err::Result;
 use mise_ui::sudo;
 
 /// subdirectories brew's install.sh creates, mirrored here

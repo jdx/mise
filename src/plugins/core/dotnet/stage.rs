@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 
@@ -52,7 +52,7 @@ pub(super) fn check_version(version_dir: &Path, framework: Option<&str>) -> Resu
         |name| format!("{name}.deps.json"),
     );
     if version_dir.is_dir() && !version_dir.join(&marker).is_file() {
-        eyre::bail!(
+        jdx_err::bail!(
             "the shared .NET version at {} is incomplete (missing {marker}); repair or move that directory before retrying, or choose a different .NET root",
             display_path(version_dir)
         );
@@ -83,7 +83,7 @@ pub(super) fn check_layout(root: &Path, version_dir: &Path, runtime_only: bool) 
         .chain([version_dir.to_owned()])
     {
         match fs::symlink_metadata(&path) {
-            Ok(meta) if !meta.is_dir() => eyre::bail!(
+            Ok(meta) if !meta.is_dir() => jdx_err::bail!(
                 "cannot update the shared .NET root: {} must be a real directory, not a symlink or file; choose a different .NET root or enable dotnet.isolated",
                 display_path(&path)
             ),
@@ -303,8 +303,8 @@ impl Drop for StagedRoot {
     }
 }
 
-fn incompatible_entry(path: &Path) -> eyre::Report {
-    eyre::eyre!(
+fn incompatible_entry(path: &Path) -> jdx_err::Report {
+    jdx_err::err!(
         "cannot publish .NET SDK entry over {}: incompatible file type",
         display_path(path)
     )

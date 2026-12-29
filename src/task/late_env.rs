@@ -3,7 +3,7 @@
 
 use super::Task;
 use crate::config::env_directive::EnvDirective;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use std::path::{Path, PathBuf};
 
 impl Task {
@@ -19,7 +19,7 @@ impl Task {
                 && template::has_secret_ref(value)
             {
                 let refs = template::secret_refs(value)
-                    .map_err(|_| eyre!("{}", template::mixed_message(&self.name, key)))?;
+                    .map_err(|_| err!("{}", template::mixed_message(&self.name, key)))?;
                 if template::dollar_before_ref(value) {
                     bail!(
                         "{}",

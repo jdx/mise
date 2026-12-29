@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::bail;
+use jdx_err::bail;
 use serde::Deserialize;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
-use eyre::Result;
+use jdx_err::Result;
 
 /// `scoop bucket add` exit code for a bucket that is already present.
 const BUCKET_ALREADY_EXISTS: i32 = 2;
@@ -328,7 +328,7 @@ fn json_body(output: &str) -> &str {
 fn parse_export(output: &str) -> Result<ScoopExport> {
     let body = json_body(output);
     serde_json::from_str(body).map_err(|err| {
-        eyre::eyre!(
+        jdx_err::err!(
             "failed to parse `scoop export` output: {err}\n{}",
             body.trim()
         )
@@ -338,7 +338,8 @@ fn parse_export(output: &str) -> Result<ScoopExport> {
 /// Scoop ships as a PowerShell script behind a `scoop.cmd` shim, so the
 /// resolved path is spawned rather than the bare name.
 fn scoop_bin() -> Result<PathBuf> {
-    mise_util::file::which_spawnable("scoop").ok_or_else(|| eyre::eyre!("scoop not found on PATH"))
+    mise_util::file::which_spawnable("scoop")
+        .ok_or_else(|| jdx_err::err!("scoop not found on PATH"))
 }
 
 /// Reads Scoop's installed apps and buckets. Side-effect free.

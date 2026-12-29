@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use serde::Deserialize;
 
 use crate::host::Config;
@@ -163,7 +163,7 @@ fn declared(config: &Config, path: &Path, table: toml::Table) -> Result<Declared
         .is_some_and(mise_util::tera::contains_template_syntax);
     let section: Templated<HostSettingsTomlConfig> =
         Templated::deserialize(toml::Value::Table(table)).map_err(|err| {
-            eyre!(
+            err!(
                 "invalid [bootstrap.settings.host] in {}: {err}",
                 path.display()
             )
@@ -207,11 +207,11 @@ struct Declared {
 fn finish(settings: HostSettings, path: &Path, leaves_hostname: bool) -> Result<Declared> {
     if let Some(hostname) = &settings.hostname {
         validate_hostname(hostname)
-            .map_err(|err| eyre!("[bootstrap.settings.host] in {}: {err}", path.display()))?;
+            .map_err(|err| err!("[bootstrap.settings.host] in {}: {err}", path.display()))?;
     }
     if let Some(timezone) = &settings.timezone {
         validate_timezone(timezone)
-            .map_err(|err| eyre!("[bootstrap.settings.host] in {}: {err}", path.display()))?;
+            .map_err(|err| err!("[bootstrap.settings.host] in {}: {err}", path.display()))?;
     }
     Ok(Declared {
         settings,
@@ -323,7 +323,7 @@ pub fn status(settings: &HostSettings) -> Vec<KeyStatus> {
         .into_iter()
         .map(|(key, desired)| {
             let read = if !is_available() {
-                Err(eyre!(unavailable_reason()))
+                Err(err!(unavailable_reason()))
             } else if key == "hostname" {
                 hostname_status(desired)
             } else {
@@ -502,15 +502,15 @@ fn hostname_status(desired: &str) -> Result<(String, KeyState)> {
     let configured = match std::fs::read_to_string("/etc/hostname") {
         Ok(content) => parse_etc_hostname(&content),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(eyre!("cannot read /etc/hostname: {err}")),
+        Err(err) => return Err(err!("cannot read /etc/hostname: {err}")),
     };
     let running = nix::unistd::gethostname()
         .map(|name| name.to_string_lossy().into_owned())
-        .map_err(|err| eyre!("cannot read the running hostname: {err}"))?;
+        .map_err(|err| err!("cannot read the running hostname: {err}"))?;
     let hosts = match std::fs::read_to_string("/etc/hosts") {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(eyre!("cannot read /etc/hosts: {err}")),
+        Err(err) => return Err(err!("cannot read /etc/hosts: {err}")),
     };
     let status = linux_hostname_parts(configured, &running, &hosts, desired).status(desired);
     if status.1 != KeyState::Set
@@ -655,7 +655,7 @@ fn hostname_status(desired: &str) -> Result<(String, KeyState)> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn hostname_status(_desired: &str) -> Result<(String, KeyState)> {
-    Err(eyre!(unavailable_reason()))
+    Err(err!(unavailable_reason()))
 }
 
 /// The Bonjour name macOS gives a hostname: its first label, since `LocalHostName` holds no dots.
@@ -670,7 +670,7 @@ fn scutil_get(key: &str) -> Result<Option<String>> {
     let output = std::process::Command::new("/usr/sbin/scutil")
         .args(["--get", key])
         .output()
-        .map_err(|err| eyre!("cannot run scutil: {err}"))?;
+        .map_err(|err| err!("cannot run scutil: {err}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if output.status.success() {
         return Ok(Some(stdout).filter(|name| !name.is_empty()));
@@ -733,7 +733,7 @@ fn current_timezone(desired_file: &Path) -> Result<Option<String>> {
     let localtime = Path::new("/etc/localtime");
     match std::fs::read_link(localtime) {
         Ok(target) => zone_from_link(&target).map(Some).ok_or_else(|| {
-            eyre!(
+            err!(
                 "/etc/localtime links to {}, which is not in a zoneinfo directory",
                 target.display()
             )
@@ -741,7 +741,7 @@ fn current_timezone(desired_file: &Path) -> Result<Option<String>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
             let copy = std::fs::read(localtime)
-                .map_err(|err| eyre!("cannot read /etc/localtime: {err}"))?;
+                .map_err(|err| err!("cannot read /etc/localtime: {err}"))?;
             if std::fs::read(desired_file).is_ok_and(|zone| zone == copy) {
                 return Ok(Some(zone_name(desired_file)));
             }
@@ -762,7 +762,7 @@ fn current_timezone(desired_file: &Path) -> Result<Option<String>> {
                 },
             ))
         }
-        Err(err) => Err(eyre!("cannot read /etc/localtime: {err}")),
+        Err(err) => Err(err!("cannot read /etc/localtime: {err}")),
     }
 }
 
@@ -796,7 +796,7 @@ pub(crate) fn set_hostname(hostname: &str) -> Result<()> {
     let hosts = match std::fs::read_to_string(hosts_path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(eyre!("cannot read /etc/hosts: {err}")),
+        Err(err) => return Err(err!("cannot read /etc/hosts: {err}")),
     };
     let edit = hosts_edit(&hosts, hostname);
     // refused before the hostname changes, so a run never leaves them disagreeing
@@ -876,10 +876,10 @@ fn link_localtime(localtime: &Path, zone_file: &Path) -> Result<()> {
     let temp = dir.join(format!(".localtime.mise-{}", std::process::id()));
     let _ = std::fs::remove_file(&temp);
     std::os::unix::fs::symlink(zone_file, &temp)
-        .map_err(|err| eyre!("cannot create {}: {err}", temp.display()))?;
+        .map_err(|err| err!("cannot create {}: {err}", temp.display()))?;
     std::fs::rename(&temp, localtime).map_err(|err| {
         let _ = std::fs::remove_file(&temp);
-        eyre!("cannot replace {}: {err}", localtime.display())
+        err!("cannot replace {}: {err}", localtime.display())
     })
 }
 
@@ -940,7 +940,7 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => Some(metadata),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(eyre!("cannot read {}: {err}", path.display())),
+        Err(err) => return Err(err!("cannot read {}: {err}", path.display())),
     };
     if let Some(reason) = linked_hosts(path) {
         bail!("{reason}");
@@ -953,7 +953,7 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
     let backup = match std::fs::read(path) {
         Ok(old) => Some(keep_backup(path, &old)?),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(eyre!("cannot read {}: {err}", path.display())),
+        Err(err) => return Err(err!("cannot read {}: {err}", path.display())),
     };
     let written = std::fs::OpenOptions::new()
         .write(true)
@@ -970,12 +970,12 @@ fn replace_hosts(path: &Path, content: &str) -> Result<()> {
             }
             Ok(())
         }
-        (Err(err), Some(backup)) => Err(eyre!(
+        (Err(err), Some(backup)) => Err(err!(
             "cannot write {}: {err}; its previous content is in {}",
             path.display(),
             backup.display()
         )),
-        (Err(err), None) => Err(eyre!("cannot write {}: {err}", path.display())),
+        (Err(err), None) => Err(err!("cannot write {}: {err}", path.display())),
     }
 }
 
@@ -1008,7 +1008,7 @@ fn replace_by_rename(
             debug!("cannot replace {} by a rename: {err}", path.display());
             return Ok(false);
         }
-        Err(err) => return Err(eyre!("cannot write {}: {err}", path.display())),
+        Err(err) => return Err(err!("cannot write {}: {err}", path.display())),
     };
     let mode = metadata.map_or(0o644, |metadata| metadata.mode() & 0o7777);
     let written = temp
@@ -1026,7 +1026,7 @@ fn replace_by_rename(
             None => Ok(()),
         })
         .and_then(|()| temp.as_file().sync_all());
-    written.map_err(|err| eyre!("cannot write {}: {err}", path.display()))?;
+    written.map_err(|err| err!("cannot write {}: {err}", path.display()))?;
     // after the mode, which an ACL's mask follows
     if metadata.is_some() && !copy_attributes(path, temp.as_file()) {
         debug!(
@@ -1044,7 +1044,7 @@ fn replace_by_rename(
         {
             Ok(false)
         }
-        Err(err) => Err(eyre!("cannot replace {}: {}", path.display(), err.error)),
+        Err(err) => Err(err!("cannot replace {}: {}", path.display(), err.error)),
     }
 }
 
@@ -1098,13 +1098,13 @@ fn keep_backup(path: &Path, old: &[u8]) -> Result<std::path::PathBuf> {
     let mut temp = tempfile::Builder::new()
         .prefix("hosts.mise-bak-")
         .tempfile()
-        .map_err(|err| eyre!("cannot keep a copy of {}: {err}", path.display()))?;
+        .map_err(|err| err!("cannot keep a copy of {}: {err}", path.display()))?;
     std::io::Write::write_all(&mut temp, old)
         .and_then(|()| temp.as_file().sync_all())
-        .map_err(|err| eyre!("cannot keep a copy of {}: {err}", path.display()))?;
+        .map_err(|err| err!("cannot keep a copy of {}: {err}", path.display()))?;
     let (_, backup) = temp
         .keep()
-        .map_err(|err| eyre!("cannot keep a copy of {}: {}", path.display(), err.error))?;
+        .map_err(|err| err!("cannot keep a copy of {}: {}", path.display(), err.error))?;
     Ok(backup)
 }
 

@@ -6,8 +6,8 @@
 
 use std::collections::HashSet;
 
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 
 use crate::args::{BackendArg, ToolArg, strip_opts};
 use crate::toolset::install_state;

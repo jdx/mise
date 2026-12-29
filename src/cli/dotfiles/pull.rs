@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::system::history::sync::apply::{self, ApplyRequest};
 

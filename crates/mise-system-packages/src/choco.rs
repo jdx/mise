@@ -1,7 +1,7 @@
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
 

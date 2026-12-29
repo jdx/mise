@@ -102,7 +102,7 @@ pub(super) fn announce_in(state_dir: &Path, operation: Option<&str>) -> Stopping
     }
 }
 
-fn publish(state_dir: &Path, operation: &str) -> eyre::Result<Announced> {
+fn publish(state_dir: &Path, operation: &str) -> jdx_err::Result<Announced> {
     let announcers = open_announcers(state_dir)?;
     announcers.lock_shared()?;
     let notice = notice_in(state_dir);

@@ -5,9 +5,9 @@ use crate::file::display_path;
 use crate::task::task_sources::TaskOutputs;
 use crate::task::{Task, TaskCacheConfig, TaskRustCacheConfig, TaskTemplate};
 use crate::tera::{contains_template_syntax, render_str};
-use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
@@ -163,7 +163,7 @@ pub(super) fn resolve_task_template(task: &mut Task, definitions: &TaskDefinitio
 pub(crate) fn apply_named_template(task: &mut Task, definitions: &TaskDefinitions) -> Result<()> {
     if let Some(template_name) = &task.extends {
         let template = definitions.templates.get(template_name).ok_or_else(|| {
-            eyre!(
+            err!(
                 "Task '{}' extends template '{}' which was not found. \
                  Available templates: {}",
                 task.name,
@@ -477,7 +477,7 @@ fn expand_task_inputs(
             continue;
         };
         let (inputs, group_root, _) = task_inputs.input_groups.get(group).ok_or_else(|| {
-            eyre!("task {task_name} references undefined input group {group:?} with {entry:?}")
+            err!("task {task_name} references undefined input group {group:?} with {entry:?}")
         })?;
         if let Some(cycle_start) = stack.iter().position(|name| name == group) {
             let mut cycle = stack[cycle_start..].to_vec();

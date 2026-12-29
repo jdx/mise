@@ -471,7 +471,7 @@ fn table(entries: impl Iterator<Item = (String, String)>) -> String {
 
 fn remove_json(target: &str, paths: &[&[String]]) -> Result<String> {
     let existing: IndexMap<String, Box<RawValue>> =
-        serde_json::from_str(target).map_err(|e| eyre!("failed to parse the JSON target: {e}"))?;
+        serde_json::from_str(target).map_err(|e| err!("failed to parse the JSON target: {e}"))?;
     let mut out = String::new();
     let left = remove_json_keys(existing, paths)?;
     print_json_object(&left, 0, &json_indent(target), &mut out)?;
@@ -507,7 +507,7 @@ fn remove_json_keys(
 }
 
 fn remove_jsonc(target: &str, paths: &[&[String]]) -> Result<String> {
-    let root = parse_jsonc(target).map_err(|e| eyre!("failed to parse the JSONC target: {e}"))?;
+    let root = parse_jsonc(target).map_err(|e| err!("failed to parse the JSONC target: {e}"))?;
     for path in paths {
         let Some((last, tables)) = path.split_last() else {
             continue;
@@ -528,7 +528,7 @@ fn remove_jsonc(target: &str, paths: &[&[String]]) -> Result<String> {
 
 fn remove_yaml(target: &str, paths: &[&[String]]) -> Result<String> {
     let file = yaml_edit::YamlFile::from_str(target)
-        .map_err(|e| eyre!("failed to parse the YAML target: {e}"))?;
+        .map_err(|e| err!("failed to parse the YAML target: {e}"))?;
     for path in paths {
         let Some(root) = root_mapping(&file, "target", false)? else {
             break;
@@ -555,7 +555,7 @@ fn remove_yaml(target: &str, paths: &[&[String]]) -> Result<String> {
 fn remove_toml(target: &str, paths: &[&[String]]) -> Result<String> {
     let mut doc = target
         .parse::<DocumentMut>()
-        .map_err(|e| eyre!("failed to parse the TOML target: {e}"))?;
+        .map_err(|e| err!("failed to parse the TOML target: {e}"))?;
     for path in paths {
         let Some((last, tables)) = path.split_last() else {
             continue;

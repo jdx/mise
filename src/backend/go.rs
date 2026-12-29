@@ -13,7 +13,7 @@ use crate::install_context::InstallContext;
 use crate::timeout;
 use crate::toolset::{ToolRequest, ToolVersion, ToolVersionOptions};
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, eyre};
+use jdx_err::{Result, WrapErr, err};
 use serde_json::Deserializer;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
@@ -70,7 +70,7 @@ impl Backend for GoBackend {
         &self.ba
     }
 
-    fn get_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["go"])
     }
 
@@ -88,7 +88,10 @@ impl Backend for GoBackend {
     }
 
     /// List Go module versions through the configured proxy or Go's module command.
-    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         // Check if go is available
         self.warn_if_dependency_missing(
             config,
@@ -146,7 +149,7 @@ impl Backend for GoBackend {
     async fn latest_stable_version_info(
         &self,
         config: &Arc<Config>,
-    ) -> eyre::Result<Option<VersionInfo>> {
+    ) -> jdx_err::Result<Option<VersionInfo>> {
         if Settings::get().offline() {
             trace!("Skipping latest stable Go module version due to offline mode");
             return Ok(None);
@@ -197,7 +200,7 @@ impl Backend for GoBackend {
         &self,
         config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         if Settings::get().offline() {
             trace!("Skipping Go module release date for {version} due to offline mode");
             return Ok(None);
@@ -253,7 +256,7 @@ impl Backend for GoBackend {
         &self,
         _config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         // Go module versions are strict semver, so a full semver request is
         // exact. `go install mod@vX.Y.Z` validates the version against the
         // module proxy and fails when it does not exist.
@@ -268,7 +271,7 @@ impl Backend for GoBackend {
         &self,
         _ctx: &InstallContext,
         _tv: &ToolVersion,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         self.module_candidates().map(|_| ())
     }
 
@@ -276,7 +279,7 @@ impl Backend for GoBackend {
         &self,
         ctx: &InstallContext,
         tv: ToolVersion,
-    ) -> eyre::Result<ToolVersion> {
+    ) -> jdx_err::Result<ToolVersion> {
         // Check if go is available
         self.warn_if_dependency_missing(
             &ctx.config,
@@ -565,8 +568,11 @@ fn strip_major_version_suffix(module: &str) -> &str {
     }
 }
 
-fn go_install_retry_error(first_error: eyre::Report, retry_error: eyre::Report) -> eyre::Report {
-    eyre!("{first_error:#}\nRetry without the 'v' prefix also failed: {retry_error:#}")
+fn go_install_retry_error(
+    first_error: jdx_err::Report,
+    retry_error: jdx_err::Report,
+) -> jdx_err::Report {
+    err!("{first_error:#}\nRetry without the 'v' prefix also failed: {retry_error:#}")
 }
 
 /// Returns install-time-only option keys for Go backend.
@@ -628,7 +634,7 @@ impl GoBackend {
     fn module_candidates(&self) -> Result<&[String]> {
         match &self.module_candidates {
             Ok(candidates) => Ok(candidates),
-            Err(err) => Err(eyre!("{err}")),
+            Err(err) => Err(err!("{err}")),
         }
     }
 
@@ -641,7 +647,7 @@ impl GoBackend {
         &self,
         config: &Arc<Config>,
         candidates: &[String],
-    ) -> eyre::Result<Option<Vec<VersionInfo>>> {
+    ) -> jdx_err::Result<Option<Vec<VersionInfo>>> {
         let env = self.go_routing_env(config).await?;
         if go_native_resolution_enabled(&env) {
             return Ok(None);
@@ -675,7 +681,7 @@ impl GoBackend {
             // answer with no limit. An error is not cached, so the next listing
             // asks again.
             ProxyModule::Failed(path) => {
-                return Err(eyre!(
+                return Err(err!(
                     "module proxy could not be reached to list the versions of {path}"
                 ));
             }
@@ -703,7 +709,7 @@ impl GoBackend {
     async fn go_routing_settings(
         &self,
         config: &Arc<Config>,
-    ) -> eyre::Result<(BTreeMap<String, String>, Option<BTreeMap<String, String>>)> {
+    ) -> jdx_err::Result<(BTreeMap<String, String>, Option<BTreeMap<String, String>>)> {
         let env = self.dependency_env(config).await?;
         let go = self.lookup_go(config).await;
         let routing = effective_go_routing(&go, &env, GO_ENV_DEADLINE).await;
@@ -713,7 +719,10 @@ impl GoBackend {
     /// The environment for every lookup of versions and their dates: mise's
     /// own, with the module routing settings as Go reads them, and no route to
     /// `direct` when Go could not say what they are (see [`apply_go_routing`]).
-    async fn go_routing_env(&self, config: &Arc<Config>) -> eyre::Result<BTreeMap<String, String>> {
+    async fn go_routing_env(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let (mut env, routing) = self.go_routing_settings(config).await?;
         apply_go_routing(&mut env, routing);
         Ok(env)
@@ -736,7 +745,7 @@ impl GoBackend {
     ///
     /// `GOPROXY` is narrowed to `direct` or `off` by [`restrict_go_list_routes`],
     /// so `go list` never reads a module proxy's answer with no size limit.
-    async fn go_list_env(&self, config: &Arc<Config>) -> eyre::Result<BTreeMap<String, String>> {
+    async fn go_list_env(&self, config: &Arc<Config>) -> jdx_err::Result<BTreeMap<String, String>> {
         let mut env = self.go_routing_env(config).await?;
         env.insert("GOTOOLCHAIN".to_string(), "local".to_string());
         env.insert("GOWORK".to_string(), "off".to_string());
@@ -748,7 +757,7 @@ impl GoBackend {
         &self,
         config: &Arc<Config>,
         mod_path: &str,
-    ) -> eyre::Result<Option<Vec<VersionInfo>>> {
+    ) -> jdx_err::Result<Option<Vec<VersionInfo>>> {
         let go = self.lookup_go(config).await;
         let raw = match go_list(
             &go,
@@ -874,7 +883,7 @@ impl GoBackend {
         config: &Arc<Config>,
         mod_path: &str,
         version: &str,
-    ) -> eyre::Result<GoModuleVersionMetadata> {
+    ) -> jdx_err::Result<GoModuleVersionMetadata> {
         let env = self.go_list_env(config).await?;
         let go = self.lookup_go(config).await;
         let target = format!("{mod_path}@{version}");
@@ -946,7 +955,7 @@ impl GoBackend {
         &self,
         config: &Arc<Config>,
         mod_path: &str,
-    ) -> eyre::Result<Option<Vec<VersionInfo>>> {
+    ) -> jdx_err::Result<Option<Vec<VersionInfo>>> {
         let env = self.go_list_env(config).await?;
         let go = self.lookup_go(config).await;
         let latest = format!("{mod_path}@latest");
@@ -1063,13 +1072,13 @@ fn go_program(program: &OsStr, env: &BTreeMap<String, String>) -> Result<std::ff
         return Ok(program.to_os_string());
     }
     if !is_bare_program_name(path) {
-        return Err(eyre!(
+        return Err(err!(
             "{} is not an absolute path, and go is only run from one",
             path.display()
         ));
     }
     let not_found = || {
-        eyre!(
+        err!(
             "{} was not found in an absolute PATH entry",
             program.to_string_lossy()
         )
@@ -1440,7 +1449,7 @@ enum ProxyReleaseDate {
     /// `go list` is not asked: it would ask the same proxies again and read
     /// their answer with no limit on its size, or date the version from a
     /// parent module, which is another release.
-    Unknown(eyre::Report),
+    Unknown(jdx_err::Report),
     /// No proxy is used, or every proxy answers 404 or 410 for every
     /// candidate's `.info`. Go itself goes on to the next GOPROXY entry then,
     /// which can be `direct`.
@@ -1489,7 +1498,7 @@ async fn proxy_release_date(
         let result = match info.await {
             Ok(result) => result,
             Err(e) => {
-                return ProxyReleaseDate::Unknown(eyre!(
+                return ProxyReleaseDate::Unknown(err!(
                     "module proxy query for {path}@{version} failed: {e}"
                 ));
             }
@@ -1503,12 +1512,12 @@ async fn proxy_release_date(
             }
             ProxyVersionInfoResult::NotFound => {}
             ProxyVersionInfoResult::Error => {
-                return ProxyReleaseDate::Unknown(eyre!(
+                return ProxyReleaseDate::Unknown(err!(
                     "module proxy could not be reached for {path}@{version}"
                 ));
             }
             ProxyVersionInfoResult::TooLarge => {
-                return ProxyReleaseDate::Unknown(eyre!(
+                return ProxyReleaseDate::Unknown(err!(
                     "module proxy answered with more than {} KiB for {path}@{version}",
                     GO_PROXY_VERSION_INFO_MAX_BYTES / 1024
                 ));
@@ -1566,7 +1575,7 @@ where
                     tokio::time::timeout(go_list_deadline, answer)
                         .await
                         .unwrap_or_else(|_| {
-                            Err(eyre!("go list did not answer within {go_list_deadline:?}"))
+                            Err(err!("go list did not answer within {go_list_deadline:?}"))
                         })
                 }
             })
@@ -1585,7 +1594,7 @@ where
     }
     match proxy_time {
         Some(time) => Ok(time),
-        None if !native_route => Err(eyre!(
+        None if !native_route => Err(err!(
             "no GOPROXY entry serves {tool}@{version}, and none goes to its source"
         )),
         // Only versions the listing already produced reach this, so the
@@ -1594,7 +1603,7 @@ where
         // under the default `proxy,direct` GOPROXY is not on the proxy, and
         // reporting no date for it would hand the cutoff an undated version
         // to treat as eligible.
-        None => Err(eyre!("no route Go takes has {tool}@{version}")),
+        None => Err(err!("no route Go takes has {tool}@{version}")),
     }
 }
 
@@ -2508,7 +2517,7 @@ mod tests {
 
     #[test]
     fn go_install_retry_reports_original_error_first() {
-        let error = go_install_retry_error(eyre!("original failure"), eyre!("retry failure"));
+        let error = go_install_retry_error(err!("original failure"), err!("retry failure"));
         let message = format!("{error:#}");
         assert!(message.starts_with("original failure"));
         assert!(message.contains("retry failure"));
@@ -3376,8 +3385,8 @@ mod tests {
     /// reports it, when Go says the module has no such version. Go 1.21 and
     /// Go 1.27 print the same words for a module that is a directory of its
     /// repository.
-    fn no_such_version(module: &str, version: &str, revision: &str) -> eyre::Report {
-        eyre!(
+    fn no_such_version(module: &str, version: &str, revision: &str) -> jdx_err::Report {
+        err!(
             "go list -mod=readonly -m -json -- {module}@{version} failed: exit code 1\n\
              go: {module}@{version}: invalid version: unknown revision {revision}"
         )
@@ -3497,7 +3506,7 @@ mod tests {
             "example.com/tool/cmd/tool",
             "v1.0.0",
             &candidates,
-            ProxyReleaseDate::Unknown(eyre!("module proxy could not be reached")),
+            ProxyReleaseDate::Unknown(err!("module proxy could not be reached")),
             true,
             NO_DEADLINE,
             never_asked,
@@ -3524,7 +3533,7 @@ mod tests {
             true,
             NO_DEADLINE,
             |_: &String| async {
-                Err(eyre!(
+                Err(err!(
                     "go: example.com/tool/cmd/tool@v1.0.0: invalid version: git ls-remote -q --end-of-options https://example.com/tool: exit status 128:\n\tfatal: unable to access 'https://example.com/tool/': Could not resolve host: example.com"
                 ))
             },

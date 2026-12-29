@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::{display_arg, local_time, short};
 use crate::system::history::journal;

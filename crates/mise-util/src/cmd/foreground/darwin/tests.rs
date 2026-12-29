@@ -20,7 +20,7 @@ fn helper(case: &str) -> io::Result<Command> {
 }
 
 #[test]
-fn foreground_interrupt() -> eyre::Result<()> {
+fn foreground_interrupt() -> jdx_err::Result<()> {
     if let Ok(case) = std::env::var(CASE) {
         if case == "app" {
             static HITS: AtomicUsize = AtomicUsize::new(0);
@@ -56,7 +56,7 @@ fn foreground_interrupt() -> eyre::Result<()> {
             if Instant::now() >= limit {
                 let _ = child.kill();
                 let _ = child.wait();
-                eyre::bail!("timeout in {case}");
+                jdx_err::bail!("timeout in {case}");
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -64,7 +64,7 @@ fn foreground_interrupt() -> eyre::Result<()> {
     Ok(())
 }
 
-fn exercise(case: &str) -> eyre::Result<()> {
+fn exercise(case: &str) -> jdx_err::Result<()> {
     track_sigint();
     nix::unistd::setsid()?;
     let pty = nix::pty::openpty(None, None)?;

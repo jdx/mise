@@ -25,7 +25,7 @@ fn logo() -> Option<std::path::PathBuf> {
 }
 
 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
-fn cache_logo(path: &std::path::Path) -> eyre::Result<()> {
+fn cache_logo(path: &std::path::Path) -> jdx_err::Result<()> {
     if std::fs::read(path).ok().as_deref() != Some(LOGO) {
         if let Some(parent) = path.parent() {
             mise_util::file::create_dir_all(parent)?;
@@ -88,7 +88,7 @@ pub fn summary() -> String {
 /// Sends a notification and waits for the notifier, so that a refusal can be
 /// reported. On macOS the first call asks for permission, which can take up
 /// to the helper's 30 second prompt timeout.
-pub fn send_test() -> eyre::Result<()> {
+pub fn send_test() -> jdx_err::Result<()> {
     let mut command = notifier("mise", "Notifications are working.")?;
     let output = command
         .stdin(Stdio::null())
@@ -99,7 +99,7 @@ pub fn send_test() -> eyre::Result<()> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
-    eyre::bail!("{}", failure_message(output.status.code(), stderr.trim()))
+    jdx_err::bail!("{}", failure_message(output.status.code(), stderr.trim()))
 }
 
 /// The macOS helper's exit codes 3 and 4 mean the permission prompt was
@@ -183,9 +183,9 @@ fn dispatch(
 }
 
 #[cfg(target_os = "linux")]
-fn notifier(title: &str, body: &str) -> eyre::Result<Command> {
+fn notifier(title: &str, body: &str) -> jdx_err::Result<Command> {
     let Some(bin) = mise_util::file::which_spawnable("notify-send") else {
-        eyre::bail!("`notify-send` not found");
+        jdx_err::bail!("`notify-send` not found");
     };
     Ok(linux_notification(&bin, title, body, logo().as_deref()))
 }
@@ -207,13 +207,13 @@ fn linux_notification(
 }
 
 #[cfg(target_os = "macos")]
-fn notifier(title: &str, body: &str) -> eyre::Result<Command> {
+fn notifier(title: &str, body: &str) -> jdx_err::Result<Command> {
     macos::notification(title, body)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn notifier(_title: &str, _body: &str) -> eyre::Result<Command> {
-    eyre::bail!("not supported on this platform")
+fn notifier(_title: &str, _body: &str) -> jdx_err::Result<Command> {
+    jdx_err::bail!("not supported on this platform")
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

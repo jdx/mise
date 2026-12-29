@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Report, Result, bail, ensure, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Report, Result, bail, ensure, err};
 use jiff::Timestamp;
 use mise_config::skills::{ROOT_PATH, SkillDecl, group_dir};
 use mise_util::remote_source::RemoteSource;
@@ -82,7 +82,7 @@ type Candidate = Vec<(String, SkillDecl)>;
 
 fn parse_location(source: &str, paths: &[String]) -> Result<Location> {
     let expected = || {
-        eyre!(
+        err!(
             "invalid skill source {source:?}: expected a GitHub URL such as \
              https://github.com/owner/repo/tree/main/skills/name, or github:owner/repo. A \
              GitHub Enterprise host has to be listed in `github.enterprise_hosts`"
@@ -242,7 +242,7 @@ fn entry(
     // the default branch is what no `ref` means
     let git_ref = git_ref.filter(|r| *r != "HEAD");
     let decl = SkillDecl::new(name, source, path, git_ref)
-        .map_err(|err| eyre!("cannot add skill {name:?}: {}", err.message()))?;
+        .map_err(|err| err!("cannot add skill {name:?}: {}", err.message()))?;
     Ok((name.to_string(), decl))
 }
 
@@ -305,7 +305,7 @@ fn splits(tail: &[String], git_ref: Option<&str>) -> Result<std::ops::Range<usiz
             let at = (1..=tail.len())
                 .find(|at| tail[..*at].join("/") == git_ref)
                 .ok_or_else(|| {
-                    eyre!("--ref {git_ref} is not the ref the URL names a skill directory under")
+                    err!("--ref {git_ref} is not the ref the URL names a skill directory under")
                 })?;
             at..at + 1
         }

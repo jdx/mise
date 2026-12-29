@@ -30,7 +30,7 @@ pub fn encode_spec_path(path: &std::path::Path) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn decode_spec_path(encoded: &str) -> eyre::Result<std::path::PathBuf> {
+pub fn decode_spec_path(encoded: &str) -> jdx_err::Result<std::path::PathBuf> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded)?;
     #[cfg(unix)]
@@ -42,7 +42,7 @@ pub fn decode_spec_path(encoded: &str) -> eyre::Result<std::path::PathBuf> {
     let path = {
         use std::os::windows::ffi::OsStringExt;
         if !bytes.len().is_multiple_of(2) {
-            eyre::bail!("invalid completion specification path");
+            jdx_err::bail!("invalid completion specification path");
         }
         let (pairs, _) = bytes.as_chunks::<2>();
         let wide: Vec<_> = pairs.iter().map(|b| u16::from_le_bytes(*b)).collect();

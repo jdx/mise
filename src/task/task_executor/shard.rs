@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::task::Task;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 

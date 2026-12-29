@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::ManagerPackages;
 use crate::packages::{
@@ -113,7 +113,7 @@ pub async fn run(mgrs: Vec<ManagerPackages>, action: Action, d: &DriverOpts) -> 
 
 /// Fold the per-manager failures of a run into its result. A single failure
 /// is returned untouched, so its message reads as it always has.
-fn combine_failures(mut failures: Vec<(String, eyre::Report)>) -> Result<()> {
+fn combine_failures(mut failures: Vec<(String, jdx_err::Report)>) -> Result<()> {
     if failures.len() <= 1 {
         return failures.pop().map_or(Ok(()), |(_, err)| Err(err));
     }
@@ -185,7 +185,7 @@ async fn run_manager(
     action: Action,
     d: &DriverOpts,
     opts: &InstallOpts,
-    failures: &mut Vec<eyre::Report>,
+    failures: &mut Vec<jdx_err::Report>,
 ) -> Result<()> {
     let name = mp.manager.name();
     if mp.disabled {
@@ -272,7 +272,7 @@ async fn run_manager(
     // is reported with the run's other failures and the rest still apply
     for status in &statuses {
         if let Some(reason) = status.state.unresolved_reason() {
-            failures.push(eyre::eyre!("{name}: {}: {reason}", status.request));
+            failures.push(jdx_err::err!("{name}: {}: {reason}", status.request));
         }
     }
     let missing = statuses

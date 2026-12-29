@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::Result;
 use serde_json::{Value, json};
 use toml_edit::Item;
 use url::Url;

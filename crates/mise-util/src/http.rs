@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use eyre::{Report, Result, WrapErr, bail, ensure, eyre};
+use jdx_err::{Report, Result, WrapErr, bail, ensure, err};
 use regex::Regex;
 use reqwest::StatusCode;
 use reqwest::header::{
@@ -897,17 +897,17 @@ const DOWNLOAD_STATE_PREFIX: &str = ".mise-download-state.";
 /// the measurement: it breaks at a 253-character target while `fs::rename` on the same tree
 /// succeeds at 415. So on Windows this is the first thing to fail as a directory approaches
 /// `MAX_PATH`, and until now it failed as a bare `os error 3` with nothing naming the cause.
-fn io_error(err: std::io::Error, doing: &str, path: &Path) -> eyre::Report {
+fn io_error(err: std::io::Error, doing: &str, path: &Path) -> jdx_err::Report {
     // The hint is resolved while `err` is still borrowable, then the error becomes the source and
     // the message the context -- the same order `PreparedAtomicWrite::commit` uses.
     let msg = file::with_io_hint(format!("{doing}: {}", display_path(path)), path, &err);
-    eyre::Report::new(err).wrap_err(msg)
+    jdx_err::Report::new(err).wrap_err(msg)
 }
 
 impl PartialDownload {
     fn new(destination: &Path, request_hash: String) -> Result<Self> {
         let parent = destination.parent().ok_or_else(|| {
-            eyre!(
+            err!(
                 "download destination has no parent: {}",
                 destination.display()
             )
@@ -915,7 +915,7 @@ impl PartialDownload {
         let filename = destination
             .file_name()
             .ok_or_else(|| {
-                eyre!(
+                err!(
                     "download destination has no filename: {}",
                     destination.display()
                 )
@@ -1452,7 +1452,7 @@ impl Client {
     pub fn reqwest(&self) -> Result<&reqwest::Client> {
         self.reqwest
             .as_ref()
-            .map_err(|err| eyre!("Could not initialize the HTTP client: {err}"))
+            .map_err(|err| err!("Could not initialize the HTTP client: {err}"))
     }
 
     /// [`Client::reqwest`] without following redirects, for a request whose
@@ -1478,7 +1478,7 @@ impl Client {
                 .map_err(|err| format!("{err:#}"))
             })
             .as_ref()
-            .map_err(|err| eyre!("Could not initialize the HTTP client: {err}"))
+            .map_err(|err| err!("Could not initialize the HTTP client: {err}"))
     }
 
     /// [`Client::reqwest`] with every `Content-Encoding` decoder off: a body
@@ -1500,7 +1500,7 @@ impl Client {
                 .map_err(|err| format!("{err:#}"))
             })
             .as_ref()
-            .map_err(|err| eyre!("Could not initialize the HTTP client: {err}"))
+            .map_err(|err| err!("Could not initialize the HTTP client: {err}"))
     }
 
     /// Send `req`, following redirects ourselves when `headers` hold a credential that
@@ -2211,7 +2211,7 @@ impl Client {
                             DownloadLimits::new(options, headers),
                         )
                         .await?;
-                    Ok::<_, eyre::Report>((directory, metadata))
+                    Ok::<_, jdx_err::Report>((directory, metadata))
                 })
                 .await?;
             if let Some(parent) = path.parent() {
@@ -2363,7 +2363,7 @@ impl Client {
     ) -> Result<DownloadFileMetadata> {
         let name = dest
             .file_name()
-            .ok_or_else(|| eyre!("download destination has no filename: {}", dest.display()))?
+            .ok_or_else(|| err!("download destination has no filename: {}", dest.display()))?
             .to_string_lossy()
             .to_string();
         let request_hash = download_request_hash(&url, headers);
@@ -2586,7 +2586,7 @@ impl Client {
                 .checked_sub(started.elapsed())
                 .filter(|left| !left.is_zero())
                 .ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "HTTP download timed out after {} for {}",
                         format_duration(total_timeout),
                         log_url(&url)
@@ -2622,7 +2622,7 @@ impl Client {
     ) -> Result<DownloadFileMetadata> {
         let max_bytes = outcome.max_bytes;
         let too_large = |max: u64| {
-            eyre!(
+            err!(
                 "download from {} is larger than {}",
                 log_url(&url),
                 bytesize::ByteSize::b(max).display().iec()
@@ -3177,7 +3177,7 @@ impl Client {
             .await
         {
             Ok(resp) => resp,
-            Err(SendError::Refused(message)) => return Err(eyre!(message)),
+            Err(SendError::Refused(message)) => return Err(err!(message)),
             Err(SendError::Reqwest(err)) => {
                 let err = err.without_url();
                 if crate::network::prefer_offline(&Settings::get())
@@ -3479,7 +3479,7 @@ impl TextRequest<'_> {
             !crate::network::offline(&Settings::get()),
             "offline mode is enabled"
         );
-        let mut url = self.url.clone().map_err(|e| eyre!(e))?;
+        let mut url = self.url.clone().map_err(|e| err!(e))?;
         // Merge GitHub headers with any extra headers provided
         // Without host auth no token is looked up, but a GitHub API URL still
         // gets the media type, or the Contents API answers with JSON.
@@ -3628,7 +3628,7 @@ pub struct BodyTooLarge {
 
 impl BodyTooLarge {
     /// Whether `err` is, or was caused by, a body over its limit.
-    pub fn is_cause_of(err: &eyre::Report) -> bool {
+    pub fn is_cause_of(err: &jdx_err::Report) -> bool {
         err.chain().any(|cause| cause.is::<Self>())
     }
 }
@@ -3653,7 +3653,7 @@ impl std::error::Error for BodyTooLarge {}
 /// transport error, so neither is retried.
 pub async fn buffer_body_with_limit(mut resp: Response, limit: usize) -> Result<Response> {
     let too_large = |url: &Url| {
-        eyre::Report::new(BodyTooLarge {
+        jdx_err::Report::new(BodyTooLarge {
             url: log_url(url).into_owned(),
             limit,
         })
@@ -3838,7 +3838,7 @@ fn github_unauthorized_report(
     } else {
         String::new()
     };
-    eyre!("{status_error}\ngithub auth: {auth}\ngithub response: {body}{hint}")
+    err!("{status_error}\ngithub auth: {auth}\ngithub response: {body}{hint}")
 }
 
 fn github_forbidden_report(
@@ -3858,7 +3858,7 @@ fn github_forbidden_report(
     if rate_limited {
         return GithubRateLimited(message).into();
     }
-    eyre!("{message}")
+    err!("{message}")
 }
 
 /// Whether a GitHub 403 is a rate limit rather than a refusal.

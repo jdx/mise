@@ -7,7 +7,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use nix::errno::Errno;
 
 /// `ACL_TYPE_EXTENDED` from `<sys/acl.h>`, the only ACL type macOS has.
@@ -55,7 +55,7 @@ impl Drop for Owned {
 /// error, so callers fail closed.
 pub fn others_can_change(path: &Path) -> Result<Option<String>> {
     let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| eyre!("{} contains a NUL byte", path.display()))?;
+        .map_err(|_| err!("{} contains a NUL byte", path.display()))?;
     // SAFETY: `c_path` is a NUL-terminated string that outlives the call
     let acl = unsafe { acl_get_link_np(c_path.as_ptr(), ACL_TYPE_EXTENDED) };
     if acl.is_null() {

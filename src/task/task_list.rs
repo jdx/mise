@@ -10,8 +10,8 @@ use crate::ui::{prompt, style};
 use crate::{dirs, file};
 use console::Term;
 use demand::{DemandOption, MultiSelect, Select};
-use eyre::{Result, bail, ensure, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, bail, ensure, err};
 use path_absolutize::Absolutize;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
@@ -512,7 +512,7 @@ async fn prompt_for_tasks(config: &Arc<Config>, picker: Picker) -> Result<Vec<Ta
             .collect(),
         Err(err) => {
             Term::stderr().show_cursor()?;
-            Err(eyre!(err))
+            Err(err!(err))
         }
     }
 }
@@ -547,7 +547,7 @@ async fn prompt_for_task(config: &Arc<Config>, picker: Picker) -> Result<Task> {
         },
         Err(err) => {
             Term::stderr().show_cursor()?;
-            Err(eyre!(err))
+            Err(err!(err))
         }
     }
 }

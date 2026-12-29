@@ -5,7 +5,7 @@ use super::{
     workers,
 };
 use crate::backend::nix_backend::roots;
-use eyre::{Result, ensure, eyre};
+use jdx_err::{Result, ensure, err};
 use nix::libc;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -118,7 +118,7 @@ fn reap() -> Result<()> {
     let mut receipt = [0; 32];
     file.read_exact_at(&mut receipt, 0)?;
     ensure!(receipt == binding(&pipe, &prefix, &marker));
-    let root = prefix.parent().ok_or_else(|| eyre!("no prefix root"))?;
+    let root = prefix.parent().ok_or_else(|| err!("no prefix root"))?;
     ensure!(prefix.is_absolute());
     let (store, system) = leased_store(root, &marker)?;
     ensure!(
@@ -141,7 +141,7 @@ fn reap() -> Result<()> {
         // The run leased the user's own /nix/store. Wait for its workers
         // and finish its cleanup only while that store is still set up for
         // this user, never in a /nix/store someone else controls.
-        jdix_store::system::SystemStore::open().map_err(|refusal| eyre!("{refusal}"))?;
+        jdix_store::system::SystemStore::open().map_err(|refusal| err!("{refusal}"))?;
     }
     roots::private(&store)?;
     roots::private(&prefix)?;
@@ -180,7 +180,7 @@ fn leased_store(root: &Path, marker: &Path) -> Result<(std::path::PathBuf, bool)
     match marker.parent() {
         Some(parent) if parent == private => Ok((private, false)),
         Some(parent) if parent == system => Ok((system.to_path_buf(), true)),
-        _ => Err(eyre!("the marker is in no store a run leases")),
+        _ => Err(err!("the marker is in no store a run leases")),
     }
 }
 

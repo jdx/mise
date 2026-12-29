@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::file::display_path;
 use crate::install_layout::resolver;

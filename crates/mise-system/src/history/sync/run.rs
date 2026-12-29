@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use super::SyncMode;
@@ -290,7 +290,7 @@ pub(crate) fn sync_locked(
     };
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("synchronizing requires git"))?;
+        .ok_or_else(|| jdx_err::err!("synchronizing requires git"))?;
     let mode = SyncMode::current()?;
     let allow_plaintext_history = request.allow_plaintext_history
         || mise_settings::Settings::get()
@@ -560,7 +560,7 @@ pub fn lock(store: &Store) -> Result<fslock::LockFile> {
 pub(crate) fn lock_in(state_dir: &Path) -> Result<fslock::LockFile> {
     let lock = mise_util::lock_file::LockFile::at(&lock_path(state_dir))
         .try_lock()?
-        .ok_or_else(|| eyre::eyre!("another setup sync or pull is running; retry shortly"))?;
+        .ok_or_else(|| jdx_err::err!("another setup sync or pull is running; retry shortly"))?;
     finish_conversion(state_dir)?;
     Ok(lock)
 }
@@ -744,7 +744,7 @@ pub fn refresh_with_interaction(
 ) -> Result<()> {
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("planning requires git"))?;
+        .ok_or_else(|| jdx_err::err!("planning requires git"))?;
     let shared = share::current(repo, tracked)?;
     let upstream = reconcile::upstream_with_interaction(
         repo,
@@ -907,7 +907,7 @@ fn prepare(
                 });
             }
         }
-        Ok::<_, eyre::Report>(plans)
+        Ok::<_, jdx_err::Report>(plans)
     };
     let mut plans = reconcile_set(tracked)?;
     apply_resolutions(repo, status, shared, upstream, &mut plans)?;
@@ -978,7 +978,7 @@ fn holds_incoming(
         .is_ok_and(|live| super::apply::same_object(&live, &Some(incoming.clone())))
 }
 
-fn repository_conflict(status: &mut SyncStatus, error: &eyre::Report) {
+fn repository_conflict(status: &mut SyncStatus, error: &jdx_err::Report) {
     status.pending_repository = true;
     status.validation_error = Some(format!("{error:#}"));
     status.conflicts = vec![Conflict {
@@ -1422,7 +1422,7 @@ pub(super) fn incoming_tracking(
         return Ok(tracked.clone());
     };
     let remote = Manifest::read(repo, remote)?
-        .ok_or_else(|| eyre::eyre!("setup repository has no enrollment metadata"))?;
+        .ok_or_else(|| jdx_err::err!("setup repository has no enrollment metadata"))?;
     let manifest = match (&heads.local, &heads.base) {
         (None, _) => remote,
         (Some(local), Some(base)) => Manifest::merge(
@@ -1578,7 +1578,7 @@ mod capture_tests {
     fn unsaved_observation_only_conflicts_when_there_is_an_incoming_write() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let store = Store::open_in(temp.path())?;
-        let repo = store.repo().ok_or_else(|| eyre::eyre!("git required"))?;
+        let repo = store.repo().ok_or_else(|| jdx_err::err!("git required"))?;
         let path = format!("home/.mise-test-{}", crate::history::store::new_uuid());
         let saved = ("100644".into(), repo.hash_blob(b"saved")?);
         let incoming = ("100644".into(), repo.hash_blob(b"incoming")?);
@@ -1612,7 +1612,7 @@ mod capture_tests {
     fn a_directory_in_the_way_is_not_reported_as_a_type_change() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let store = Store::open_in(temp.path())?;
-        let repo = store.repo().ok_or_else(|| eyre::eyre!("git required"))?;
+        let repo = store.repo().ok_or_else(|| jdx_err::err!("git required"))?;
         let roots = Roots::current();
         // The live side is a directory: nothing changed type on either side
         // of the repository, so neither resolution applies until it is gone.
@@ -1621,7 +1621,7 @@ mod capture_tests {
             .tempdir_in(&roots.home)?;
         let branch_path = roots
             .branch_path(live.path(), None)
-            .ok_or_else(|| eyre::eyre!("path is not under a root"))?;
+            .ok_or_else(|| jdx_err::err!("path is not under a root"))?;
         let saved = ("100644".into(), repo.hash_blob(b"saved")?);
         let incoming = ("100644".into(), repo.hash_blob(b"incoming")?);
         let shared = BTreeMap::from([(branch_path.clone(), saved.clone())]);
@@ -1644,7 +1644,7 @@ mod capture_tests {
     fn sync_capture_does_not_observe_an_active_write_operation() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let store = Store::open_in(temp.path())?;
-        let repo = store.repo().ok_or_else(|| eyre::eyre!("git required"))?;
+        let repo = store.repo().ok_or_else(|| jdx_err::err!("git required"))?;
         let roots = Roots::current();
         let live = tempfile::Builder::new()
             .prefix(".mise-lock-test-")

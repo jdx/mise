@@ -15,7 +15,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use jdx_tar::{Builder, EntryType, Header};
 use serde::Serialize;
 
@@ -94,7 +94,7 @@ pub fn load_into_docker(image_dir: &Path, tag: &str) -> Result<()> {
         .wrap_err("waiting for `docker load`")?;
     let write_result = writer
         .join()
-        .map_err(|_| eyre::eyre!("docker archive writer thread panicked"))?;
+        .map_err(|_| jdx_err::err!("docker archive writer thread panicked"))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -110,7 +110,7 @@ pub fn load_into_docker(image_dir: &Path, tag: &str) -> Result<()> {
 }
 
 /// The message for a `docker load` that exited with `status`.
-fn load_failure(status: &str, stderr: &str, write_error: Option<&eyre::Report>) -> String {
+fn load_failure(status: &str, stderr: &str, write_error: Option<&jdx_err::Report>) -> String {
     let mut msg = format!(
         "`docker load` failed ({status}): {}. Ensure the docker daemon is running and \
          your user has access to the socket.",

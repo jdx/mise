@@ -68,7 +68,7 @@ struct DevcontainerMount {
 }
 
 impl Devcontainer {
-    pub(super) async fn run(self) -> eyre::Result<()> {
+    pub(super) async fn run(self) -> jdx_err::Result<()> {
         let output = self.generate()?;
 
         if self.write {
@@ -89,7 +89,7 @@ impl Devcontainer {
         Ok(())
     }
 
-    fn generate(&self) -> eyre::Result<String> {
+    fn generate(&self) -> jdx_err::Result<String> {
         let name = self.name.as_deref().unwrap_or("mise");
         let image = self
             .image

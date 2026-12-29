@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 /// [experimental] Build a local flake package using the signed Nix cache
 ///
@@ -147,7 +147,7 @@ impl From<Approvals> for crate::backend::nix_flake::BuildOptions {
 impl Build {
     #[cfg(nix_store)]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::ensure!(
+        jdx_err::ensure!(
             !(self.preview && self.out_link.is_some()),
             "mise nix build has no dry run, so -n cannot preview --out-link; run it without -n"
         );
@@ -160,7 +160,7 @@ impl Build {
         )
         .await?;
         if let Some(link) = &self.out_link {
-            use eyre::WrapErr;
+            use jdx_err::WrapErr;
             let link = crate::backend::nix_flake::link_location(link)
                 .wrap_err_with(|| format!("linking {}", link.display()))?;
             // Recorded first: a link cleanup does not know of would dangle.
@@ -178,7 +178,7 @@ impl Build {
 
     #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!(
+        jdx_err::bail!(
             "building Nix flake packages requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         )
     }
@@ -213,7 +213,7 @@ fn out_link_with(
     link: &std::path::Path,
     mut between: impl FnMut(),
 ) -> Result<()> {
-    use eyre::WrapErr;
+    use jdx_err::WrapErr;
     use rustix::{
         fs::{CWD, RenameFlags, renameat_with},
         io::Errno,
@@ -233,7 +233,7 @@ fn out_link_with(
         }
         match link.symlink_metadata() {
             Ok(meta) if meta.is_symlink() => {}
-            Ok(_) => eyre::bail!("{} exists and is not a symlink", link.display()),
+            Ok(_) => jdx_err::bail!("{} exists and is not a symlink", link.display()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err).wrap_err_with(context),
         }
@@ -264,14 +264,14 @@ fn out_link_with(
             return Ok(());
         }
         let kept = scratch.keep().join("link");
-        eyre::bail!(
+        jdx_err::bail!(
             "{} changed to something other than a symlink while it was linked; \
              it now links to the build, and what had appeared there is at {}",
             link.display(),
             kept.display()
         );
     }
-    eyre::bail!("{} kept changing while it was linked", link.display())
+    jdx_err::bail!("{} kept changing while it was linked", link.display())
 }
 
 #[cfg(nix_store)]

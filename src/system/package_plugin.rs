@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use eyre::{WrapErr, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{WrapErr, bail, err};
 use mise_util::env::env_key_eq;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
@@ -21,7 +21,7 @@ use crate::system::packages::{
     InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager,
 };
 use crate::toolset::{ConfigScope, ToolsetBuilder};
-use eyre::Result;
+use jdx_err::Result;
 
 const STATE_SCHEMA_VERSION: u8 = 1;
 
@@ -533,7 +533,7 @@ impl PackagePluginManager {
         self.save_state(&state)?;
         action_result?;
         if !remaining.is_empty() {
-            return Err(eyre!(
+            return Err(err!(
                 "package plugin '{}' did not uninstall: {}",
                 self.name,
                 remaining.join(", ")

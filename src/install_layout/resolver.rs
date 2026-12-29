@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dashmap::DashMap;
-use eyre::Result;
+use jdx_err::Result;
 
 use super::catalog::{
     Catalog, drop_receipt, forget_receipt, has_receipt, read_receipt, receipt_hidden,
@@ -824,7 +824,7 @@ fn next_generation(catalog: &Catalog, key: &InstallIdentity) -> u32 {
 }
 
 /// Why an unlocked request with no selection cannot just use an installation.
-fn ambiguity_error(tv: &ToolVersion, installations: &[Located]) -> eyre::Report {
+fn ambiguity_error(tv: &ToolVersion, installations: &[Located]) -> jdx_err::Report {
     // Full paths: the same identity has the same name in each root that has it.
     let list = installations
         .iter()
@@ -842,7 +842,7 @@ fn ambiguity_error(tv: &ToolVersion, installations: &[Located]) -> eyre::Report 
         })
         .collect::<Vec<_>>()
         .join("\n");
-    eyre::eyre!(
+    jdx_err::err!(
         "{} matches several installations and none is selected:\n{list}\n\
          Choose one with `mise installs select <dir>`, or install a fresh one with \
          `mise install --force {}@{}`",
@@ -1064,7 +1064,7 @@ pub(crate) fn guard_removal(path: &Path) -> Result<()> {
     if read_receipt(path).is_some() || root.join(".mise").join("names").join(name).exists() {
         return Ok(());
     }
-    eyre::bail!(
+    jdx_err::bail!(
         "refusing to remove {}: it is not an installation mise created",
         path.display()
     )
@@ -1408,7 +1408,7 @@ pub(crate) fn allocate(tv: &ToolVersion, refresh: bool) -> Result<Option<Allocat
             // The installation selected in another root is gone: say so rather than
             // quietly installing a replacement and moving every project's selection.
             Unlocked::Selected(located) if !refresh && !is_primary_root(&located.root) => {
-                eyre::bail!(
+                jdx_err::bail!(
                     "the installation selected for {} is in {}, which no longer has it. \
                      Select another with `mise installs select <dir>`, or install a fresh one \
                      with `mise install --force {}@{}`",
@@ -1541,7 +1541,7 @@ fn check_restored_artifact(
     if recorded == acquired {
         return Ok(());
     }
-    eyre::bail!(
+    jdx_err::bail!(
         "{} was installed from an artifact with checksum {recorded}, but the artifact now \
          available has checksum {acquired}. Run `mise install --force {}@{}` to adopt the new \
          artifact deliberately",
@@ -1928,13 +1928,13 @@ pub fn select(installation: &str) -> Result<Installation> {
             .map(|(_, c)| format!("  {}", c.store().join(&name).display()))
             .collect::<Vec<_>>()
             .join("\n");
-        eyre::bail!("{name} is in more than one installs directory; pass its path:\n{paths}");
+        jdx_err::bail!("{name} is in more than one installs directory; pass its path:\n{paths}");
     }
     let Some((root, catalog)) = found.pop() else {
-        eyre::bail!("{installation} is not an installation; `mise installs ls` lists them");
+        jdx_err::bail!("{installation} is not an installation; `mise installs ls` lists them");
     };
     let dir = catalog.store().join(&name);
-    let receipt = read_receipt(&dir).ok_or_else(|| eyre::eyre!("{name} has no receipt"))?;
+    let receipt = read_receipt(&dir).ok_or_else(|| jdx_err::err!("{name} has no receipt"))?;
     // A selection is resolved through the catalog that lists the installation.
     // The user's own catalog is rebuilt from receipts if it lost the record; a
     // shared root's is read-only, so its installation's receipt stands in for
@@ -1945,13 +1945,13 @@ pub fn select(installation: &str) -> Result<Installation> {
         Some(record) => record,
         None if is_primary_root(&root) => {
             catalog.rebuild_from_receipts()?;
-            lookup().ok_or_else(|| eyre::eyre!("{name} could not be added to the catalog"))?
+            lookup().ok_or_else(|| jdx_err::err!("{name} could not be added to the catalog"))?
         }
         // The receipt of the very directory being selected.
         None if receipt.record.dir == name && receipt.record.is_consistent() => {
             receipt.record.clone()
         }
-        None => eyre::bail!(
+        None => jdx_err::bail!(
             "{} is not listed in the catalog of {}, so it cannot be selected",
             name,
             root.display()
@@ -1967,7 +1967,7 @@ pub fn select(installation: &str) -> Result<Installation> {
     drop(lock);
     reset_cache();
     describe(&primary, &catalog, &root, &name)
-        .ok_or_else(|| eyre::eyre!("{name} is no longer installed"))
+        .ok_or_else(|| jdx_err::err!("{name} is no longer installed"))
 }
 
 /// Forget the unlocked selections that name the installation `dir`, after
@@ -2130,7 +2130,7 @@ pub fn relocate(tv: &ToolVersion, from: &Path) -> Result<PathBuf> {
     bare.install_path = None;
     let allocated = allocate(&bare, false)?
         .filter(|a| !a.read_only)
-        .ok_or_else(|| eyre::eyre!("the identity layout does not govern it"))?;
+        .ok_or_else(|| jdx_err::err!("the identity layout does not govern it"))?;
     let _lock = lock_install(&allocated.dir, &|_| {})?;
     // Under the lock: an install that finished there while this waited is
     // someone else's, and is neither written to nor recorded as ours. What a
@@ -2155,7 +2155,7 @@ fn clear_leftover(dir: &Path) -> Result<()> {
         return Ok(());
     };
     if !meta.is_dir() || meta.file_type().is_symlink() || is_complete(dir) {
-        eyre::bail!("{} already exists", dir.display());
+        jdx_err::bail!("{} already exists", dir.display());
     }
     file::remove_all(dir)
 }

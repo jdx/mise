@@ -29,11 +29,11 @@ use std::cmp::Ordering::{self, Equal, Greater, Less};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use eyre::{bail, eyre};
+use jdx_err::{bail, err};
 use regex::Regex;
 
 use super::open_trusted_directory;
-use eyre::Result;
+use jdx_err::Result;
 
 pub(super) struct AppVersion {
     pub(super) short: Option<String>,
@@ -62,14 +62,14 @@ pub(super) fn read_app_version(app: &Path) -> Result<AppVersion> {
     let plist = plist::Value::from_reader(std::fs::File::from(fd))?;
     let dict = plist
         .as_dictionary()
-        .ok_or_else(|| eyre!("app Info.plist must be a dictionary"))?;
+        .ok_or_else(|| err!("app Info.plist must be a dictionary"))?;
     let field = |key| -> Result<Option<String>> {
         dict.get(key)
             .map(|value| {
                 value
                     .as_string()
                     .map(str::to_owned)
-                    .ok_or_else(|| eyre!("app {key} must be a string"))
+                    .ok_or_else(|| err!("app {key} must be a string"))
             })
             .transpose()
     };

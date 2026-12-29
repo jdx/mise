@@ -16,8 +16,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 
-use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail, err};
 use mise_config::bootstrap::BootstrapTomlConfig;
 use mise_config::repeat::RepeatTomlConfig;
 use mise_util::tera::{TeraEngine, contains_template_syntax, get_tera_without_exec};
@@ -182,7 +182,7 @@ fn expand_block(
         item_ctx.insert("repeat", &repeat);
         let mut copy = body.clone();
         render_body(&mut copy, &mut tera, &item_ctx, config_path)
-            .map_err(|err| eyre!("item {item}: {err}"))?;
+            .map_err(|err| err!("item {item}: {err}"))?;
         let mut parsed: BootstrapTomlConfig =
             serde_ignored::deserialize(toml::Value::Table(copy), |path| {
                 let path = path.to_string();
@@ -190,7 +190,7 @@ fn expand_block(
                     unknown.push(path);
                 }
             })
-            .map_err(|err| eyre!("item {item}: {err}"))?;
+            .map_err(|err| err!("item {item}: {err}"))?;
         // a templated file's content renders when it is applied, in its own context; a file
         // without templates keeps none, so it still matches the same file declared elsewhere
         for file in parsed.files.values_mut().filter(|file| file.template) {
@@ -260,7 +260,7 @@ fn items(
         toml::Value::String(s) => {
             let rendered = if contains_template_syntax(s) {
                 crate::host::render_config_str(tera, s, ctx, config_path)
-                    .map_err(|err| eyre!("failed to render for_each: {err}"))?
+                    .map_err(|err| err!("failed to render for_each: {err}"))?
             } else {
                 s.clone()
             };
@@ -379,7 +379,7 @@ fn render_str(s: &str, tera: &mut TeraEngine, ctx: &Context, config_path: &Path)
         return Ok(s.to_string());
     }
     crate::host::render_config_str(tera, s, ctx, config_path)
-        .map_err(|err| eyre!("failed to render {s:?}: {err}"))
+        .map_err(|err| err!("failed to render {s:?}: {err}"))
 }
 
 /// Add the entries of `new` to `own`, keeping `own`'s where both declare a key. Returns the

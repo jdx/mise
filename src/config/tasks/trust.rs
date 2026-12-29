@@ -4,7 +4,7 @@ use crate::file::display_path;
 use crate::task::{RunEntry, Task};
 use crate::tera::contains_template_syntax;
 use crate::{dirs, file};
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use path_absolutize::Absolutize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

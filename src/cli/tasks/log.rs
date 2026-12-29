@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::{Config, Settings};
 use crate::file::display_path;

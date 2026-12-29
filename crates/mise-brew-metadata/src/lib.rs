@@ -4,7 +4,7 @@ pub mod cask;
 
 use std::collections::HashMap;
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -217,7 +217,7 @@ impl Formula {
             } else {
                 format!("it declares: {}", declared.join(", "))
             };
-            return Err(eyre!(
+            return Err(err!(
                 "{}: formula has no option {unknown:?}; {declared}",
                 self.name
             ));
@@ -239,7 +239,7 @@ impl Formula {
             .versions
             .stable
             .as_ref()
-            .ok_or_else(|| eyre!("formula {} has no stable version", self.name))?;
+            .ok_or_else(|| err!("formula {} has no stable version", self.name))?;
         Ok(if self.revision > 0 {
             format!("{stable}_{}", self.revision)
         } else {

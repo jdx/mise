@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 use serde_json::{Value, json};
 
 use super::macos::{

@@ -19,7 +19,7 @@ use crate::ui::progress_report::ProgressIcon;
 use crate::ui::prompt::{self, Confirmation};
 use crate::{backend::Backend, config, exit};
 use console::style;
-use eyre::Result;
+use jdx_err::Result;
 
 use super::trust::Trust;
 
@@ -102,7 +102,7 @@ impl Prune {
 
     pub(crate) async fn run(self) -> Result<()> {
         if self.monorepo {
-            eyre::bail!("--monorepo is not supported by mise prune yet");
+            jdx_err::bail!("--monorepo is not supported by mise prune yet");
         }
         // Prune inspects the project it runs in from whatever environment it was
         // started in, including when it rebuilds shims afterwards; none of that is
@@ -336,7 +336,7 @@ async fn delete(
             Confirmation::Unavailable if unavailable == UnavailableConfirmation::Decline => {
                 declined.push(tv)
             }
-            Confirmation::Unavailable => eyre::bail!(
+            Confirmation::Unavailable => jdx_err::bail!(
                 "mise prune requires confirmation but there was nobody to ask; pass --yes to prune non-interactively"
             ),
         }

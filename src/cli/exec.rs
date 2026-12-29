@@ -3,11 +3,11 @@ use std::ffi::OsString;
 use std::sync::Arc;
 
 use duct::IntoExecutablePath;
-#[cfg(not(any(test, windows)))]
-use eyre::{Result, bail};
-#[cfg(any(test, windows))]
-use eyre::{Result, eyre};
 use itertools::Itertools;
+#[cfg(not(any(test, windows)))]
+use jdx_err::{Result, bail};
+#[cfg(any(test, windows))]
+use jdx_err::{Result, err};
 
 use crate::args::ToolArg;
 use crate::cli::flake_args::{self, FlakeArgs, FlakeLayer};
@@ -178,7 +178,7 @@ pub(crate) struct Exec {
 
 impl Exec {
     #[async_backtrace::framed]
-    pub async fn run(mut self) -> eyre::Result<()> {
+    pub async fn run(mut self) -> jdx_err::Result<()> {
         self.flake.check_next_word()?;
 
         // Temporarily unset cache key to force fresh env computation
@@ -274,14 +274,14 @@ impl Exec {
 
         // The hook would run before the command with everything the command
         // gets, so it would receive the secrets granted to the command alone.
-        eyre::ensure!(
+        jdx_err::ensure!(
             !(self.flake.hook && (self.secrets_all || !self.secrets.is_empty())),
             "--hook cannot be combined with --secrets or --secrets-all: the flake shell's hook \
              would receive the command's secrets"
         );
         // The sandbox does not grant the flake shell's inputs yet. Refused
         // before the flake asks for trust or approval, or stages anything.
-        eyre::ensure!(
+        jdx_err::ensure!(
             !(self.sandbox_config().is_active() && self.flake.explicit(&config)),
             "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
@@ -335,7 +335,7 @@ impl Exec {
 
     /// Applies `shims.untrusted_config` when a shim runs this `mise x`. Called before any
     /// config loads.
-    pub(crate) fn apply_native_shim_untrusted_config(&self) -> eyre::Result<()> {
+    pub(crate) fn apply_native_shim_untrusted_config(&self) -> jdx_err::Result<()> {
         if env::MISE_SHIM_PATH.read().unwrap().is_none() {
             return Ok(());
         }
@@ -371,7 +371,7 @@ impl Exec {
         self,
         config: Arc<Config>,
         ts: Toolset,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         self.run_with_context(
             config,
             ts,
@@ -416,7 +416,7 @@ impl Exec {
         config: Arc<Config>,
         ts: Toolset,
         wrapper_env: BTreeMap<String, String>,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         self.run_with_context(
             config,
             ts,
@@ -436,7 +436,7 @@ impl Exec {
         has_explicit_latest: bool,
         wrapper_env: BTreeMap<String, String>,
         layer: Option<FlakeLayer>,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let opts = InstallOptions {
             force: false,
             jobs: self.jobs,
@@ -483,7 +483,7 @@ impl Exec {
             for arg in std::iter::once(&mut program).chain(args.iter_mut()) {
                 if arg.contains("{{") || arg.contains("{%") || arg.contains("{#") {
                     *arg = crate::tera::render_str(&mut tera, arg, &ctx)
-                        .map_err(|err| eyre::eyre!("failed to render daemon command: {err:#}"))?;
+                        .map_err(|err| jdx_err::err!("failed to render daemon command: {err:#}"))?;
                 }
             }
         }
@@ -638,7 +638,7 @@ impl Exec {
         // Build sandbox config from settings and CLI flags.
         let mut sandbox = self.sandbox_config();
         // The sandbox does not grant the flake shell's inputs yet.
-        eyre::ensure!(
+        jdx_err::ensure!(
             layer.is_none() || !sandbox.is_active(),
             "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
@@ -961,9 +961,9 @@ async fn pitchfork_tera_ctx(
 ) -> Result<tera::Context> {
     let mut ctx = ts.tera_ctx(config).await?.clone();
     let serde_json::Value::Object(variables) = serde_json::from_str(pitchfork)
-        .map_err(|err| eyre::eyre!("invalid {PITCHFORK_TEMPLATE_CONTEXT_ENV}: {err}"))?
+        .map_err(|err| jdx_err::err!("invalid {PITCHFORK_TEMPLATE_CONTEXT_ENV}: {err}"))?
     else {
-        return Err(eyre::eyre!(
+        return Err(jdx_err::err!(
             "invalid {PITCHFORK_TEMPLATE_CONTEXT_ENV}: expected an object"
         ));
     };
@@ -1287,7 +1287,7 @@ where
     };
     if crate::file::is_active_mise_shim(std::path::Path::new(&program)) {
         scrub_env(scrub_on_failure);
-        return Err(eyre::eyre!(
+        return Err(jdx_err::err!(
             "recursive shim invocation detected: {}",
             program.to_string_lossy()
         ));
@@ -1360,10 +1360,10 @@ where
 /// writes to no config file, so its tool dirs never join the PATH `mise exec`
 /// builds (discussion #4407).
 #[cfg(all(windows, not(test)))]
-async fn err_cannot_find_binary_path(program_name: &str) -> eyre::Report {
-    let base: eyre::Report = which::Error::CannotFindBinaryPath.into();
+async fn err_cannot_find_binary_path(program_name: &str) -> jdx_err::Report {
+    let base: jdx_err::Report = which::Error::CannotFindBinaryPath.into();
     match crate::shims::exec_resolution_hint(program_name).await {
-        Some(hint) => eyre!("{base}\n\n{hint}"),
+        Some(hint) => err!("{base}\n\n{hint}"),
         None => base,
     }
 }
@@ -1593,7 +1593,7 @@ where
             mise_util::windows_process::disinherit_std_handles();
             match c.status()?.code() {
                 Some(code) => return Err(crate::request_exit(code)),
-                None => return Err(eyre!("command failed: terminated by signal")),
+                None => return Err(err!("command failed: terminated by signal")),
             }
         }
     }
@@ -1611,7 +1611,7 @@ where
         mise_util::windows_process::disinherit_std_handles();
         match c.status()?.code() {
             Some(code) => return Err(crate::request_exit(code)),
-            None => return Err(eyre!("command failed: terminated by signal")),
+            None => return Err(err!("command failed: terminated by signal")),
         }
     }
 
@@ -1639,7 +1639,7 @@ where
             };
         return match status.code() {
             Some(code) => Err(crate::request_exit(code)),
-            None => Err(eyre!("command failed: terminated by signal")),
+            None => Err(err!("command failed: terminated by signal")),
         };
     }
 
@@ -1668,7 +1668,7 @@ where
     };
     match status.code() {
         Some(code) => Err(crate::request_exit(code)),
-        None => Err(eyre!("command failed: terminated by signal")),
+        None => Err(err!("command failed: terminated by signal")),
     }
 }
 
@@ -1709,7 +1709,7 @@ fn script_command(
         .iter()
         .find_map(|name| Some((find(name)?, name)))
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "cannot run {}: {} not found on PATH",
                 crate::file::display_path(script),
                 shell.join(" or ")
@@ -1760,14 +1760,14 @@ where
     let res = cmd.unchecked().run()?;
     match res.status.code() {
         Some(0) => Ok(()),
-        Some(code) => Err(eyre!("command failed: exit code {}", code)),
-        None => Err(eyre!("command failed: terminated by signal")),
+        Some(code) => Err(err!("command failed: exit code {}", code)),
+        None => Err(err!("command failed: terminated by signal")),
     }
 }
 
 #[cfg(all(windows, not(test)))]
 mod win_exec {
-    use eyre::{Result, eyre};
+    use jdx_err::{Result, err};
     use winapi::shared::minwindef::{BOOL, DWORD, FALSE, TRUE};
     use winapi::um::consoleapi::SetConsoleCtrlHandler;
     // Windows way of creating a process is to just go ahead and pop a new process
@@ -1786,7 +1786,7 @@ mod win_exec {
 
     pub(super) fn set_ctrlc_handler() -> Result<()> {
         if unsafe { SetConsoleCtrlHandler(Some(ctrlc_handler), TRUE) } == FALSE {
-            Err(eyre!("Could not set Ctrl-C handler."))
+            Err(err!("Could not set Ctrl-C handler."))
         } else {
             Ok(())
         }

@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::{fs::File, sync::Arc};
 
-use eyre::Result;
+use jdx_err::Result;
 use xx::file;
 
 use crate::config::Config;
