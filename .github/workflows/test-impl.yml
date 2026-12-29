@@ -17,8 +17,6 @@ on:
         required: false
       MISE_GH_TOKEN:
         required: false
-      MISE_VERSIONS_API_SECRET:
-        required: false
 
 permissions:
   contents: read
@@ -363,12 +361,6 @@ jobs:
           persist-credentials: false
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.head_ref }}
-      - name: Use a token from the pool
-        uses: $/.github/actions/fetch-token
-        with:
-          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
-          github-token: ${{ secrets.MISE_GH_TOKEN }}
-          export: "true"
       # The self-hosted Macs keep their mbx store and Cargo downloads between
       # jobs, so neither Namespace cache applies there.
       - name: Cache mbx objects on Namespace
@@ -476,12 +468,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Use a token from the pool
-        uses: $/.github/actions/fetch-token
-        with:
-          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
-          github-token: ${{ secrets.MISE_GH_TOKEN }}
-          export: "true"
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
@@ -525,12 +511,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Use a token from the pool
-        uses: $/.github/actions/fetch-token
-        with:
-          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
-          github-token: ${{ secrets.MISE_GH_TOKEN }}
-          export: "true"
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -649,12 +629,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Fetch tokens
-        id: tokens
-        uses: $/.github/actions/fetch-token
-        with:
-          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
-          count: "8"
       - parallel:
           - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
             with:
@@ -672,8 +646,8 @@ jobs:
         env:
           MISE_E2E_RUNNER_DOCKER: "1"
       # Tests run in ephemeral containers and do not need host mise tools.
-      # Four branches on a large runner; each handles two token-isolated
-      # tranches sequentially, capped at eight containers total.
+      # Four branches on a large runner; each handles two tranches
+      # sequentially, capped at eight containers total.
       - parallel:
           - name: Test tranches 0 and 4
             timeout-minutes: 60
@@ -686,12 +660,10 @@ jobs:
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 0
               TRANCHE_B: 4
-              TOKEN_A: ${{ steps.tokens.outputs.token_0 || secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-              TOKEN_B: ${{ steps.tokens.outputs.token_4 || secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
             run: &e2e-run |
               e2e_status=0
-              MISE_GITHUB_TOKEN="$TOKEN_A" GITHUB_TOKEN="$TOKEN_A" TEST_TRANCHE="$TRANCHE_A" ./e2e/run_all_tests || e2e_status=$?
-              MISE_GITHUB_TOKEN="$TOKEN_B" GITHUB_TOKEN="$TOKEN_B" TEST_TRANCHE="$TRANCHE_B" ./e2e/run_all_tests || e2e_status=$?
+              TEST_TRANCHE="$TRANCHE_A" ./e2e/run_all_tests || e2e_status=$?
+              TEST_TRANCHE="$TRANCHE_B" ./e2e/run_all_tests || e2e_status=$?
               exit "$e2e_status"
           - name: Test tranches 1 and 5
             timeout-minutes: 60
@@ -704,8 +676,6 @@ jobs:
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 1
               TRANCHE_B: 5
-              TOKEN_A: ${{ steps.tokens.outputs.token_1 || secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-              TOKEN_B: ${{ steps.tokens.outputs.token_5 || secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
             run: *e2e-run
           - name: Test tranches 2 and 6
             timeout-minutes: 60
@@ -718,8 +688,6 @@ jobs:
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 2
               TRANCHE_B: 6
-              TOKEN_A: ${{ steps.tokens.outputs.token_2 || secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-              TOKEN_B: ${{ steps.tokens.outputs.token_6 || secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
             run: *e2e-run
           - name: Test tranches 3 and 7
             timeout-minutes: 60
@@ -732,8 +700,6 @@ jobs:
               TEST_TRANCHE_COUNT: 8
               TRANCHE_A: 3
               TRANCHE_B: 7
-              TOKEN_A: ${{ steps.tokens.outputs.token_3 || secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-              TOKEN_B: ${{ steps.tokens.outputs.token_7 || secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
             run: *e2e-run
 
   # FreeBSD release binaries are best-effort and nothing runs them, so this
@@ -799,14 +765,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Use a token from the pool
-        uses: $/.github/actions/fetch-token
-        # The tests can run without it, on the built-in token.
-        continue-on-error: true
-        with:
-          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
-          github-token: ${{ secrets.MISE_GH_TOKEN }}
-          export: "true"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ needs.classify-changes.outputs.windows-self-hosted != 'true' }}
         with:
@@ -892,12 +850,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Use a token from the pool
-        uses: $/.github/actions/fetch-token
-        with:
-          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
-          github-token: ${{ secrets.MISE_GH_TOKEN }}
-          export: "true"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mise-windows-latest
