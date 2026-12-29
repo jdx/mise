@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use color_eyre::eyre::{Result, eyre};
 use console::style;
+use jdx_err::{Result, err};
 use path_absolutize::Absolutize;
 
 use crate::backend::unalias_backend;
@@ -64,7 +64,7 @@ impl PluginsLink {
             if self.force {
                 remove_all(&symlink)?;
             } else {
-                return Err(eyre!(
+                return Err(err!(
                     "plugin {} already exists, use --force to overwrite",
                     style(&name).blue().for_stderr()
                 ));

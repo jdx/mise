@@ -2,11 +2,11 @@
 use super::{install, roots};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure};
 use jdix_index::{
     Shard,
     feed::{Client, ClientError},
 };
+use jdx_err::{Result, WrapErr, ensure};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -157,7 +157,7 @@ fn open(state: &Path, initialize: bool) -> Result<Client> {
 #[error("verified hosted manifest has no matching Nix shard")]
 pub(super) struct Absent;
 
-fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
+fn lookup_error(tool: &str, system: &str, error: ClientError) -> jdx_err::Report {
     match error {
         ClientError::Index(jdix_index::Error::Missing) => {
             super::catalog::unsupported(tool, system).wrap_err(Absent)
@@ -168,7 +168,7 @@ fn lookup_error(tool: &str, system: &str, error: ClientError) -> eyre::Report {
 
 /// Whether `error` says only that the index or nixpkgs could not be asked: mise is offline, or
 /// got no answer. Anything that was received and is wrong is a different error.
-pub(super) fn is_unreachable(error: &eyre::Report) -> bool {
+pub(super) fn is_unreachable(error: &jdx_err::Report) -> bool {
     error.is::<Stale>()
         || super::flake::is_missing_input(error)
         || error
@@ -188,7 +188,7 @@ enum ReadPolicy {
 
 /// Whether the server did not say which index is the newest. For a locked tool this can be wider
 /// than [Unavailable], since no other source is chosen.
-fn no_pointer(error: &eyre::Report) -> bool {
+fn no_pointer(error: &jdx_err::Report) -> bool {
     error.is::<Unavailable>()
         || error
             .downcast_ref::<io::Error>()
@@ -304,12 +304,12 @@ fn read<T>(
             // The client distinguishes a never-fetched digest from deletion
             // under its publication lock. No I/O error authorizes fallback.
             ClientError::Unfetched if matches!(policy, ReadPolicy::AutomaticOffline) => {
-                eyre::Report::new(error).wrap_err(Unavailable)
+                jdx_err::Report::new(error).wrap_err(Unavailable)
             }
             ClientError::Feed(jdix_index::feed::Error::Expired)
                 if matches!(policy, ReadPolicy::AutomaticOffline) =>
             {
-                eyre::Report::new(error).wrap_err(Stale)
+                jdx_err::Report::new(error).wrap_err(Stale)
             }
             other => lookup_error(tool, system, other),
         })

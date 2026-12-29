@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::process::Stdio;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use mise_ui::sudo;
 
 use crate::pacman_prune::PrunePackage;

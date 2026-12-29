@@ -4,14 +4,14 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use eyre::{WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 use serde_json::json;
 
 use super::api::BottleFile;
 use super::prefix;
 use super::relocate;
 use super::resolve::ResolvedFormula;
-use eyre::Result;
+use jdx_err::Result;
 use mise_ui::progress_report::SingleReport;
 use mise_util::file::{ExtractOptions, ExtractionFormat};
 
@@ -354,7 +354,7 @@ pub(super) fn strict_package_root(name: &str) -> Result<PathBuf> {
 }
 
 /// Retain the filesystem error while adding lookup context and actionable recovery guidance.
-fn package_root_io_error(name: &str, path: &Path, err: std::io::Error) -> eyre::Report {
+fn package_root_io_error(name: &str, path: &Path, err: std::io::Error) -> jdx_err::Report {
     let context = if err.kind() == std::io::ErrorKind::NotFound {
         format!(
             "brew:{name} has no usable installed opt link: {}; install or reconcile it with `mise bootstrap packages apply brew:{name}`",
@@ -366,7 +366,7 @@ fn package_root_io_error(name: &str, path: &Path, err: std::io::Error) -> eyre::
             path.display()
         )
     };
-    eyre::Report::new(err).wrap_err(context)
+    jdx_err::Report::new(err).wrap_err(context)
 }
 
 /// Return the active keg version and whether one of its active records can be repaired locally.
@@ -810,7 +810,7 @@ fn check_unpacked_size(staging: &Path, tarball: &Path, name: &str) -> Result<()>
         let meta = entry.metadata()?;
         total = total.saturating_add(meta.len());
         if total > limit {
-            return Err(eyre::Report::new(mise_util::file::extract_limit_error(
+            return Err(jdx_err::Report::new(mise_util::file::extract_limit_error(
                 limit,
             )))
             .wrap_err_with(|| {
@@ -1463,7 +1463,7 @@ fn link_into_prefix(name: &str, pkg_version: &str, keg_only: bool) -> Result<()>
     // version's links, opt included) so a failed link restores all of them
     let mut created: Vec<PathBuf> = vec![];
     let mut replaced: Vec<(PathBuf, PathBuf)> = vec![];
-    let mut failure: Option<eyre::Report> = None;
+    let mut failure: Option<jdx_err::Report> = None;
     for (dest, target) in &links {
         let made = (|| -> Result<()> {
             // a parent that is a brew directory symlink must become a real

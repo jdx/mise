@@ -5,8 +5,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use regex::Regex;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -214,7 +214,7 @@ impl ForgejoRepo {
     fn api_client(&self) -> Result<Api<'static>> {
         let token = self.token();
         let token =
-            token.ok_or_else(|| eyre!("there is no Forgejo token for {}", self.address.server))?;
+            token.ok_or_else(|| err!("there is no Forgejo token for {}", self.address.server))?;
         Ok(Api {
             service: "Forgejo",
             token,
@@ -365,7 +365,7 @@ impl ForgejoRepo {
         .into_iter()
         .find(|(allowed, _)| *allowed)
         .map(|(_, method)| method)
-        .ok_or_else(|| eyre!("the repository allows no merge method mise uses"))
+        .ok_or_else(|| err!("the repository allows no merge method mise uses"))
     }
 
     /// Has the server merge pull request `number` once the checks of `head`

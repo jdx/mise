@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::Deserialize;
 use serde_json::Value;
 

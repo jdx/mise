@@ -6,7 +6,7 @@ use crate::args::BackendArg;
 use crate::toolset::{ToolRequest, ToolSource};
 use crate::ui::style;
 use console::style;
-use eyre::bail;
+use jdx_err::bail;
 use xx::regex;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -29,9 +29,9 @@ pub enum ToolVersionType {
 }
 
 impl FromStr for ToolArg {
-    type Err = eyre::Error;
+    type Err = jdx_err::Error;
 
-    fn from_str(input: &str) -> eyre::Result<Self> {
+    fn from_str(input: &str) -> jdx_err::Result<Self> {
         let (backend_input, version) = split_tool_version(input);
 
         let ba: Arc<BackendArg> = Arc::new(backend_input.parse()?);
@@ -58,7 +58,7 @@ impl FromStr for ToolArg {
 }
 
 impl FromStr for ToolVersionType {
-    type Err = eyre::Error;
+    type Err = jdx_err::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         trace!("parsing ToolVersionType from: {}", s);
@@ -100,7 +100,7 @@ impl ToolArg {
     ///
     /// We can detect this, and we know what they meant, so make it work the way
     /// they expected.
-    pub fn double_tool_condition(tools: &[ToolArg]) -> eyre::Result<Vec<ToolArg>> {
+    pub fn double_tool_condition(tools: &[ToolArg]) -> jdx_err::Result<Vec<ToolArg>> {
         let mut tools = tools.to_vec();
         if tools.len() == 2 {
             let re = regex!(r"^\d+(\.\d+)*$");
@@ -125,7 +125,7 @@ impl ToolArg {
     /// A tool and its version from separate parts, as a task declares one. An
     /// npm tarball URL is the whole tool name, `@` included, so its version
     /// cannot be joined on and split off again.
-    pub fn from_parts(tool: &str, version: &str) -> eyre::Result<Self> {
+    pub fn from_parts(tool: &str, version: &str) -> jdx_err::Result<Self> {
         let tarball = tool
             .strip_prefix("npm:")
             .is_some_and(|rest| rest.starts_with("https://") || rest.starts_with("http://"));

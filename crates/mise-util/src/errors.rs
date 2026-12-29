@@ -2,7 +2,7 @@
 
 use std::process::ExitStatus;
 
-use eyre::Report;
+use jdx_err::Report;
 use thiserror::Error;
 
 #[derive(Debug, Error)]

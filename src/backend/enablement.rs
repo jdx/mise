@@ -5,7 +5,7 @@ use std::fmt::Debug;
 use super::backend_type::BackendType;
 use crate::config::Settings;
 use crate::toolset::install_state;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 /// Why the `disable_backends` and `enable_backends` settings rule a backend out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

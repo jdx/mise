@@ -2,8 +2,8 @@
 //! independent pin published by this installation authorizes local replay.
 use super::super::{gc, roots};
 use super::runtime;
-use eyre::{Result, WrapErr, ensure};
 use jdix_nix_build::LocalBuildReceipt;
+use jdx_err::{Result, WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -28,7 +28,7 @@ pub(super) const OFFLINE_MISS: &str =
 /// How to get rid of a finished build that `pin` refers to, unless `err` says
 /// that the system refused to read or write. Then nothing is known to be wrong
 /// with that build, and a new one needs the same access.
-pub(super) fn from_scratch(pin: &Path, err: &eyre::Report) -> String {
+pub(super) fn from_scratch(pin: &Path, err: &jdx_err::Report) -> String {
     use nix::errno::Errno::*;
     let refused = err
         .chain()
@@ -149,7 +149,7 @@ pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
         let generations = entry.path();
         // One bad folder must not keep the others, or the rest of a cleanup.
         let removed = open_generations(&generations)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|lock| match lock.try_lock() {
                 Ok(()) => remove_unfinished_of(&generations, dry_run),
                 Err(_) => Ok(0),
@@ -422,7 +422,7 @@ impl Entry {
                 .symlink_metadata()
                 .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
-            eyre::bail!("{message}");
+            jdx_err::bail!("{message}");
         }
         let meta = data.metadata()?;
         ensure!(
@@ -743,7 +743,7 @@ pub(super) fn hash_prefix_tree(root: &Path) -> Result<[u8; 32]> {
                 }
                 hasher.update(total.to_le_bytes());
             } else {
-                eyre::bail!(
+                jdx_err::bail!(
                     "unexpected non-regular entry in retained build prefix at {}",
                     path.display()
                 );

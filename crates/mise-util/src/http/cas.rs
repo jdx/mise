@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 
 use super::DownloadValidator;
@@ -308,7 +308,7 @@ pub(super) fn place(blob: &Path, dest: &Path, link: bool) -> Result<()> {
 /// Name the step and the path, with the Windows hint for an over-long path:
 /// `tempfile` doesn't get the extended-length handling `std::fs` does, so this
 /// is the call that fails first as a directory approaches `MAX_PATH`.
-fn placing(err: std::io::Error, dest: &Path) -> eyre::Report {
+fn placing(err: std::io::Error, dest: &Path) -> jdx_err::Report {
     let msg = file::with_io_hint(
         format!(
             "failed to move the downloaded file into place: {}",
@@ -317,7 +317,7 @@ fn placing(err: std::io::Error, dest: &Path) -> eyre::Report {
         dest,
         &err,
     );
-    eyre::Report::new(err).wrap_err(msg)
+    jdx_err::Report::new(err).wrap_err(msg)
 }
 
 /// Write `contents` to `path` so a reader never sees a partial file. The
@@ -530,7 +530,7 @@ pub(super) fn record_pin(
             if !wait.is_zero() {
                 *gave_up = Some(pin_now());
             }
-            eyre::bail!("another process held the pin index for {wait:?}");
+            jdx_err::bail!("another process held the pin index for {wait:?}");
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
@@ -560,7 +560,7 @@ fn recorded_urls(path: &Path, blake3: &str) -> Result<Vec<PinnedUrl>> {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => {
-            return Err(eyre::Report::new(err).wrap_err(format!(
+            return Err(jdx_err::Report::new(err).wrap_err(format!(
                 "failed to read the pin entry {}",
                 file::display_path(path)
             )));

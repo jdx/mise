@@ -8,7 +8,7 @@ use crate::file::display_path;
 use crate::progress::SingleReport;
 use blake3::Hasher as Blake3Hasher;
 use digest::Digest;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use md5::Md5;
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};

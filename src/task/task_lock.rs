@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Settings;
@@ -420,7 +420,7 @@ impl<'a> LockAcquisition<'a> {
     /// admission lock, which is held only for this attempt and never while waiting.
     fn try_take_slots(&self, key: &LockKey) -> Result<Option<Vec<(u32, fslock::LockFile)>>> {
         let fail = |err: std::io::Error| {
-            eyre::Report::new(err).wrap_err(format!(
+            jdx_err::Report::new(err).wrap_err(format!(
                 "task {}: cannot take lock {}",
                 self.task.name, key.display
             ))

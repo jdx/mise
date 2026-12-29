@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::BTreeMap;
 use tabled::{Table, Tabled};
 
@@ -134,7 +134,7 @@ impl PluginsLs {
                     (name, local_sha, remote_sha, remote_url, abbrev_ref)
                 })
                 .await
-                .map_err(|e| eyre::eyre!(e))
+                .map_err(|e| jdx_err::err!(e))
             })
             .await?;
             let mut data: Vec<_> = results

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 use toml_edit::DocumentMut;
 
 use crate::file::{self, display_path};
@@ -24,7 +24,7 @@ pub fn read_document(path: &Path) -> Result<DocumentMut> {
         let text = file::read_to_string(path)?;
         Ok(text
             .parse::<DocumentMut>()
-            .map_err(|err| eyre::eyre!("parsing {}: {err}", display_path(path)))?)
+            .map_err(|err| jdx_err::err!("parsing {}: {err}", display_path(path)))?)
     } else {
         Ok(DocumentMut::new())
     }

@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use serde::de::DeserializeOwned;
 use tera::Context;
 
@@ -60,7 +60,7 @@ impl<T: DeserializeOwned> TemplatedExt<T> for Templated<T> {
         )
         .map_err(|err| render_error(config_path, err))?;
         T::deserialize(raw).map_err(|err| {
-            eyre!(
+            err!(
                 "rendered template is no longer valid in {}: {err}",
                 config_path.display()
             )
@@ -79,8 +79,8 @@ fn declaration_context(config: &Config, config_path: &Path) -> Context {
     ctx
 }
 
-fn render_error(config_path: &Path, err: tera::Error) -> eyre::Report {
-    eyre!(
+fn render_error(config_path: &Path, err: tera::Error) -> jdx_err::Report {
+    err!(
         "failed to render template in {}: {err}",
         config_path.display()
     )

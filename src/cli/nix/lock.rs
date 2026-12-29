@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 /// [experimental] Create or complete a flake's flake.lock
 ///
@@ -68,7 +68,7 @@ impl Lock {
 
     #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!(
+        jdx_err::bail!(
             "locking a Nix flake requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         )
     }

@@ -1,7 +1,7 @@
 //! What a pom.xml says about versions, and about where packages come from.
 use std::collections::{BTreeMap, BTreeSet};
 
-use eyre::Result;
+use jdx_err::Result;
 use roxmltree::Node;
 
 use super::super::xml::{self, Value};

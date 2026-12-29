@@ -4,7 +4,7 @@ use crate::file;
 use crate::file::display_path;
 use crate::shims::{find_mise_shim_bin, is_generated_task_stub};
 use crate::task::Task;
-use eyre::{WrapErr, bail};
+use jdx_err::{WrapErr, bail};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -84,7 +84,7 @@ enum WindowsLauncher {
 }
 
 impl TaskStubs {
-    pub(super) async fn run(self) -> eyre::Result<()> {
+    pub(super) async fn run(self) -> jdx_err::Result<()> {
         let config = Config::get().await?;
         let launchers = Launchers::resolve(self.windows_launcher)?;
         let all_tasks = config.tasks().await?;

@@ -9,9 +9,9 @@ use crate::toolset::outdated_info::OutdatedInfo;
 use crate::toolset::outdated_info::drop_replaced_inactive;
 use crate::toolset::{ConfigScope, OutdatedSelection, ResolveOptions, ToolSource, ToolsetBuilder};
 use crate::ui::table;
-use eyre::Result;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::Result;
 use serde::Serialize;
 use tabled::Tabled;
 use tabled::builder::Builder;
@@ -138,7 +138,7 @@ impl Outdated {
             self.bump = true;
         }
         if self.monorepo {
-            eyre::bail!("--monorepo is not supported by mise outdated yet");
+            jdx_err::bail!("--monorepo is not supported by mise outdated yet");
         }
         if self.global && super::tool_update::needs_global_scope() {
             return super::tool_update::rerun_in_global_scope();

@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 /// [internal] publish a staged system installation as root
 ///
@@ -17,7 +17,7 @@ impl PublishSystemInstall {
         }
         #[cfg(not(unix))]
         {
-            eyre::bail!("system installation publication is only supported on Unix")
+            jdx_err::bail!("system installation publication is only supported on Unix")
         }
     }
 }

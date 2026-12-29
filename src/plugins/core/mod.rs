@@ -1,5 +1,5 @@
-use color_eyre::eyre::Context;
-use eyre::Result;
+use jdx_err::Context;
+use jdx_err::Result;
 use std::ffi::OsString;
 use std::future::Future;
 use std::sync::Arc;
@@ -193,7 +193,9 @@ pub(crate) fn lists_default_packages(path: impl AsRef<std::path::Path>) -> bool 
 /// names never contain a path separator.
 pub(crate) fn build_definition_name(version: &str) -> Result<&str> {
     if version.contains(['/', '\\']) {
-        eyre::bail!("invalid tool version {version:?}: a build definition name cannot be a path");
+        jdx_err::bail!(
+            "invalid tool version {version:?}: a build definition name cannot be a path"
+        );
     }
     Ok(version)
 }

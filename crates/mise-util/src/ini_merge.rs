@@ -23,8 +23,8 @@
 //! line by line: lines of keys the source does not set are never rewritten, so
 //! comments, blank lines and spacing stay.
 
-use eyre::{Result, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, err};
 use std::collections::HashMap;
 
 /// A key and the lines it spans.
@@ -65,7 +65,7 @@ type Effective<'a> = IndexMap<Option<&'a str>, IndexMap<&'a str, &'a Entry>>;
 
 fn parse(text: &str, what: &str) -> Result<Doc> {
     let fail =
-        |line: usize, msg: &str| eyre!("failed to parse the INI {what}: line {}: {msg}", line + 1);
+        |line: usize, msg: &str| err!("failed to parse the INI {what}: line {}: {msg}", line + 1);
     let text = text.strip_prefix(BOM).unwrap_or(text);
     let lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut sections = vec![];

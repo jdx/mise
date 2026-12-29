@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use eyre::Context;
 use itertools::Itertools;
+use jdx_err::Context;
 use serde::Serialize;
 
 use crate::Result;

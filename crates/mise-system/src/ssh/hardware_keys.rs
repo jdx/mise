@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use mise_util::file::display_path;
 use serde::{Deserialize, Serialize};
 
@@ -425,7 +425,7 @@ mod account {
                 None => output?,
             };
             let reply: Reply = serde_json::from_slice(&output)?;
-            reply.result.map_err(|error| eyre::eyre!(error))
+            reply.result.map_err(|error| jdx_err::err!(error))
         }
     }
 
@@ -465,7 +465,7 @@ mod account {
             bail!("{} failed: {}", session.join(" "), output.status);
         }
         let reply: Reply = serde_json::from_slice(&output.stdout)?;
-        reply.result.map_err(|error| eyre::eyre!(error))
+        reply.result.map_err(|error| jdx_err::err!(error))
     }
 
     fn run_plan(plan: &Plan) -> Result<KeyState> {

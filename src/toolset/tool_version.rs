@@ -28,8 +28,8 @@ use crate::versions_index::IndexPick;
 use crate::{dirs, env};
 use console::style;
 use dashmap::DashMap;
-use eyre::Result;
 use indexmap::IndexMap;
+use jdx_err::Result;
 use jiff::Timestamp;
 #[cfg(windows)]
 use path_absolutize::Absolutize;
@@ -161,16 +161,16 @@ impl ToolVersion {
         minimum_release_age: Option<&str>,
         suggest_exact_pin: bool,
         selection_opts: Option<&ToolVersionOptions>,
-    ) -> eyre::Report {
+    ) -> jdx_err::Report {
         let id = backend.id();
         // The version list is also empty when fetching it failed, in which case
         // no filter was ever applied — blaming the date filter sends users
         // looking for a cutoff that isn't the problem.
         if let Some(cause) = crate::backend::version_listing_failure(backend.ba()) {
-            return eyre::eyre!("unable to fetch versions for {id}: {cause}");
+            return jdx_err::err!("unable to fetch versions for {id}: {cause}");
         }
         let Some(before) = before_date else {
-            return eyre::eyre!("no versions found for {id}");
+            return jdx_err::err!("no versions found for {id}");
         };
         let hidden = backend
             .versions_hidden_by_before_date(config, query, before, selection_opts)
@@ -193,11 +193,11 @@ impl ToolVersion {
         before: Timestamp,
         minimum_release_age: Option<&str>,
         suggest_exact_pin: bool,
-    ) -> eyre::Report {
+    ) -> jdx_err::Report {
         let id = backend.id();
         // The cutoff is only to blame when it actually removed a candidate.
         let Some(newest) = hidden.last() else {
-            return eyre::eyre!("no versions found for {id}");
+            return jdx_err::err!("no versions found for {id}");
         };
         let tz = jiff::tz::TimeZone::system();
         let age = minimum_release_age_label(backend.ba(), minimum_release_age, before);
@@ -235,7 +235,7 @@ impl ToolVersion {
             )
         };
         // Typed, so `mise lock --bump` can tell a cutoff hold from an empty list.
-        eyre::Report::new(crate::errors::Error::ReleaseAgeHidAllVersions(format!(
+        jdx_err::Report::new(crate::errors::Error::ReleaseAgeHidAllVersions(format!(
             "no versions found for {id} matching minimum_release_age{age_fragment}: \
              it hid {count} release{plural}{cutoff}, the newest being {}{released}.{remedy}",
             newest.version,
@@ -642,7 +642,7 @@ impl ToolVersion {
     /// Why each dependency graph the lockfile records for this version cannot
     /// be read: a sidecar that is missing, unreadable, or edited since its
     /// digest was recorded.
-    pub fn locked_graph_errors(&self) -> Vec<eyre::Report> {
+    pub fn locked_graph_errors(&self) -> Vec<jdx_err::Report> {
         let aube = self.aube_lock.as_ref().and_then(|g| g.load().err());
         let uv = self.uv_lock.as_ref().and_then(|g| g.load().err());
         aube.into_iter().chain(uv).collect()
@@ -1319,7 +1319,7 @@ impl ToolVersion {
                     backend: Box::new(backend.ba().as_ref().clone()),
                     version: v.clone(),
                 };
-                return Err(eyre::Report::new(err).wrap_err(format!(
+                return Err(jdx_err::Report::new(err).wrap_err(format!(
                     "cannot resolve rolling channel {backend}@{v} while offline; create a lockfile or install a concrete channel version first"
                 )));
             }
@@ -1707,7 +1707,7 @@ impl ToolVersion {
             && Settings::get().offline()
             && config.resolve_alias(&backend, v).await? == "latest"
         {
-            eyre::bail!("cannot resolve {request} offline");
+            jdx_err::bail!("cannot resolve {request} offline");
         }
         let v = resolve_sub_base(
             config,

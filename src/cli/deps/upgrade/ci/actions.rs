@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use mise_util::yaml;
 use regex::Regex;
 use serde::Deserialize;

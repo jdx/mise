@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 use tempfile::TempDir;
 
 use crate::cli::oci::common::{mise_binary_path, perform_build};

@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 /// What an agent reads in `AGENTS.md`. `mise status` is the part that says it
 /// is there already, whatever the rest of the line says.

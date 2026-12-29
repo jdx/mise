@@ -4,8 +4,8 @@ use super::render::tera_template_has_usage_ref;
 use super::{Task, task_fetcher, task_source_checker, task_source_gitignore, workspace};
 use crate::config::{Config, desymlink_project_root};
 use crate::file;
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
@@ -120,7 +120,7 @@ impl Task {
         );
         let dirs = upstream
             .dirs
-            .map_err(|reason| eyre!("{reason}"))
+            .map_err(|reason| err!("{reason}"))
             .wrap_err_with(|| context.clone())?;
         // The directory the up-to-date check resolves `sources` from.
         let task_dir = task_source_checker::task_cwd(self, config)
@@ -131,7 +131,7 @@ impl Task {
             .iter()
             .map(|dir| {
                 relative_source_dir(&task_dir, dir).ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "upstream project {} is on a different drive from the task directory {}",
                         dir.display(),
                         task_dir.display()

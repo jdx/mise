@@ -12,10 +12,10 @@
 
 use std::path::Path;
 
-use eyre::bail;
+use jdx_err::bail;
 
 use super::{Replacement, replace_text};
-use eyre::Result;
+use jdx_err::Result;
 
 const MH_MAGIC_64_LE: u32 = 0xfeedfacf;
 const FAT_MAGIC_BE: u32 = 0xcafebabe;

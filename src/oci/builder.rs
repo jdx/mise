@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Context, Result, bail};
 use indexmap::{IndexMap, IndexSet};
+use jdx_err::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::backend::backend_type::BackendType;
@@ -281,7 +281,7 @@ impl Builder {
                 .and_then(|r| r.get("diff_ids"))
                 .and_then(|d| d.as_array())
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "pulled base image {ref_} has no rootfs.diff_ids in its config \
                          — cannot produce a valid OCI image on top of it"
                     )
@@ -290,7 +290,7 @@ impl Builder {
                 .iter()
                 .map(|v| {
                     v.as_str().map(String::from).ok_or_else(|| {
-                        eyre::eyre!("base image {ref_} has a non-string entry in rootfs.diff_ids")
+                        jdx_err::err!("base image {ref_} has a non-string entry in rootfs.diff_ids")
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -541,7 +541,7 @@ impl Builder {
         // --- 5. Arbitrary host-path layers ---
         let mut copy_layers: Vec<(&OciCopy, LayerBlob)> = Vec::new();
         for copy in copies {
-            copy.validate().map_err(eyre::Report::msg)?;
+            copy.validate().map_err(jdx_err::Report::msg)?;
             warn!(
                 "mise oci build: copying host path {} into the image at {} — review its \
                  contents for secrets or credentials before sharing the image",
@@ -1426,7 +1426,7 @@ fn layer_link(
 
 fn oci_join(target: &str, rel: &std::path::Path) -> Result<String> {
     let path = format!("{target}/{}", rel.to_string_lossy().replace('\\', "/"));
-    safe_oci_path(&path).ok_or_else(|| eyre::eyre!("[dotfiles]: {path:?} is not a safe OCI path"))
+    safe_oci_path(&path).ok_or_else(|| jdx_err::err!("[dotfiles]: {path:?} is not a safe OCI path"))
 }
 
 fn collect_source_as_files(
@@ -1575,12 +1575,12 @@ fn oci_target_path(req: &FileRequest) -> Result<String> {
     } else {
         req.target
             .strip_prefix("/")
-            .map_err(|_| eyre::eyre!("dotfile target must be absolute: {}", req.target_raw))?
+            .map_err(|_| jdx_err::err!("dotfile target must be absolute: {}", req.target_raw))?
             .to_string_lossy()
             .replace('\\', "/")
     };
     safe_oci_path(&path).ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "[dotfiles].\"{}\": target is not a safe OCI path",
             req.target_raw
         )
@@ -2272,7 +2272,7 @@ mod tests {
                 .args(args)
                 .stdout(std::process::Stdio::null())
                 .status()?;
-            eyre::ensure!(status.success(), "git {args:?} failed");
+            jdx_err::ensure!(status.success(), "git {args:?} failed");
             Ok(())
         };
         git(&["init", "-q"])?;

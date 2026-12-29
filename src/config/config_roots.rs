@@ -1,8 +1,8 @@
 use super::settings::{Settings, SettingsExt};
 use crate::file;
 use crate::file::display_path;
-use eyre::{Context, Result, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Context, Result, bail, err};
 use mise_util::git::{has_dot_git, may_be_sparse_checkout, repository_is_off_limits};
 use path_absolutize::Absolutize;
 use std::path::{Component, Path, PathBuf};
@@ -30,12 +30,12 @@ pub(super) fn monorepo_config_root_dirs_for(
     filenames: Option<&[String]>,
 ) -> Result<Vec<PathBuf>> {
     let monorepo_config = find_monorepo_config(config_files)
-        .ok_or_else(|| eyre!("no config file in scope sets monorepo_root = true"))?;
+        .ok_or_else(|| err!("no config file in scope sets monorepo_root = true"))?;
     let monorepo_root = monorepo_config.root;
     let patterns = monorepo_config
         .monorepo
         .config_roots
-        .ok_or_else(|| eyre!("[monorepo].config_roots is required for monorepo operations"))?;
+        .ok_or_else(|| err!("[monorepo].config_roots is required for monorepo operations"))?;
     if patterns.is_empty() {
         bail!("[monorepo].config_roots is required for monorepo operations");
     }

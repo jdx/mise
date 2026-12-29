@@ -8,7 +8,7 @@
 //! The one a project's `[flake]` selects is the project's base: above the
 //! tools of global and other outer config, and below the project's own tools
 //! and every `[env]`.
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -285,7 +285,7 @@ impl FlakeEnv {
             }
             // Captured names and values are valid UTF-8, and so is `below`.
             let (Ok(key), Ok(value)) = (key.into_string(), value.into_string()) else {
-                eyre::bail!("invalid development shell variable");
+                jdx_err::bail!("invalid development shell variable");
             };
             env_remove.remove(&key);
             env.insert(key, value);

@@ -2,9 +2,9 @@
 use super::super::roots::NixRoot;
 use super::{Config, Selection, Settings, SettingsExt, Target, evaluate_with_trees};
 use super::{asked, output, runtime};
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{LocalFlake, ResolvedInstallable};
+use jdx_err::{Result, WrapErr, ensure, err};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -227,7 +227,7 @@ impl Selection {
             Self::Git(answer) if count > 0 && answer.pins().count() == count => {
                 Ok(Some(answer.sources()?))
             }
-            _ => Err(eyre!(
+            _ => Err(err!(
                 "--allow-shallow-git must match exactly the trees demanded by this build"
             )),
         }
@@ -240,7 +240,7 @@ fn select<'a>(resolved: &'a ResolvedInstallable, requested: Option<&str>) -> Res
     let name = requested
         .or(resolved.closure.output_name.as_deref())
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "no default output for {}. Select --output from [{}]",
                 resolved.closure.attribute,
                 available()
@@ -250,7 +250,7 @@ fn select<'a>(resolved: &'a ResolvedInstallable, requested: Option<&str>) -> Res
         .get_key_value(name)
         .map(|(name, _)| name.as_str())
         .ok_or_else(|| {
-            eyre!(
+            err!(
                 "no output {name:?} for {}. Select --output from [{}]",
                 resolved.closure.attribute,
                 available()
@@ -327,7 +327,7 @@ pub(super) fn stage<R: Read>(
         return Ok((dir, path));
     }
     let policy = local.ok_or_else(|| {
-        eyre!(
+        err!(
             "{logical} is missing from the signed Nix cache, and {}",
             no_local_builds_reason()
         )

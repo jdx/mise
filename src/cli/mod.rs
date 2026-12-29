@@ -7,8 +7,8 @@ use crate::{Result, backend, request_exit};
 use crate::{cli::args::ToolArg, path::PathExt};
 use crate::{hook_env as hook_env_module, logger, migrate};
 use confique::Layer as _;
-use eyre::{Report, bail};
 use futures_util::future::LocalBoxFuture;
+use jdx_err::{Report, bail};
 use std::path::PathBuf;
 use usage_rs::config::{Layers, PropMeta, Registry as SettingsRegistry, Ty, Value};
 

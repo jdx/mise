@@ -150,7 +150,7 @@ fn companions(form: &str, key: &str) -> &'static str {
     }
 }
 
-fn load_one(table: &toml::Table) -> eyre::Result<Daemon> {
+fn load_one(table: &toml::Table) -> jdx_err::Result<Daemon> {
     let path = PathBuf::from("/project/mise.toml");
     let body = toml::to_string(&toml::Table::from_iter([(
         "daemons".to_string(),
@@ -165,7 +165,7 @@ fn load_one(table: &toml::Table) -> eyre::Result<Daemon> {
     let mut set = crate::load(&config)?;
     set.daemons
         .shift_remove("app")
-        .ok_or_else(|| eyre::eyre!("the daemon did not load"))
+        .ok_or_else(|| jdx_err::err!("the daemon did not load"))
 }
 
 #[derive(Debug, PartialEq)]

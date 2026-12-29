@@ -1,6 +1,6 @@
 use crate::{file, hash};
-use eyre::Result;
-use eyre::{bail, eyre};
+use jdx_err::Result;
+use jdx_err::{bail, err};
 use pgp::composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey};
 use pgp::packet::{KeyFlags, Signature, SignatureType, SubpacketData};
 use pgp::ser::Serialize;
@@ -144,15 +144,15 @@ pub fn parse_keyring(data: &[u8]) -> Result<Vec<KeyringKey>> {
         parse_public_keys(&String::from_utf8_lossy(data))?
     } else {
         SignedPublicKey::from_bytes_many(Cursor::new(data))
-            .map_err(|e| eyre!("parsing key: {e}"))?
+            .map_err(|e| err!("parsing key: {e}"))?
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| eyre!("parsing key: {e}"))?
+            .map_err(|e| err!("parsing key: {e}"))?
     };
     keys.into_iter()
         .map(|key| {
             Ok(KeyringKey {
                 fingerprint: format!("{:X}", key.fingerprint()),
-                bytes: key.to_bytes().map_err(|e| eyre!("encoding key: {e}"))?,
+                bytes: key.to_bytes().map_err(|e| err!("encoding key: {e}"))?,
             })
         })
         .collect()
@@ -387,9 +387,9 @@ fn parse_public_keys(asc: &str) -> Result<Vec<SignedPublicKey>> {
     let mut keys = Vec::new();
     for block in split_armor_blocks(asc, "PGP PUBLIC KEY BLOCK") {
         let (iter, _headers) =
-            SignedPublicKey::from_string_many(&block).map_err(|e| eyre!("parsing key: {e}"))?;
+            SignedPublicKey::from_string_many(&block).map_err(|e| err!("parsing key: {e}"))?;
         for key in iter {
-            keys.push(key.map_err(|e| eyre!("parsing key: {e}"))?);
+            keys.push(key.map_err(|e| err!("parsing key: {e}"))?);
         }
     }
     Ok(keys)
@@ -413,15 +413,15 @@ fn parse_signatures(signature: &[u8]) -> Result<Vec<DetachedSignature>> {
     let mut signatures = Vec::new();
     if is_armored(signature) {
         let (iter, _headers) = DetachedSignature::from_armor_many(signature)
-            .map_err(|e| eyre!("parsing signature: {e}"))?;
+            .map_err(|e| err!("parsing signature: {e}"))?;
         for sig in iter {
-            signatures.push(sig.map_err(|e| eyre!("parsing signature: {e}"))?);
+            signatures.push(sig.map_err(|e| err!("parsing signature: {e}"))?);
         }
     } else {
         for sig in DetachedSignature::from_bytes_many(signature)
-            .map_err(|e| eyre!("parsing signature: {e}"))?
+            .map_err(|e| err!("parsing signature: {e}"))?
         {
-            signatures.push(sig.map_err(|e| eyre!("parsing signature: {e}"))?);
+            signatures.push(sig.map_err(|e| err!("parsing signature: {e}"))?);
         }
     }
     Ok(signatures)

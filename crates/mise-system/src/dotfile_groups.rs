@@ -31,8 +31,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::created_dirs::CreatedDirs;
@@ -359,7 +359,7 @@ fn expand_group(
                 ),
                 err,
             );
-            eyre::eyre!("entries.{key:?}: {err}")
+            jdx_err::err!("entries.{key:?}: {err}")
         })?;
         if is_edit_entry(&value) {
             edits.push(group_edit_entry(&defaults, &key, value, &origin.config)?);
@@ -703,7 +703,7 @@ fn group_edit_entry(
         );
     }
     let request = edits::group_edit(name, key, value, root, config_path)
-        .map_err(|err| eyre::eyre!("entries.{key:?}: {err}"))?;
+        .map_err(|err| jdx_err::err!("entries.{key:?}: {err}"))?;
     let source = request
         .op
         .source_file()
@@ -1504,7 +1504,7 @@ pub fn remove_recorded(record: &GroupRecord, opts: &RemoveOpts) -> Result<Vec<Pa
 /// tree.
 #[cfg(unix)]
 fn remove_no_follow(root: &Path, target: &Path) -> Result<()> {
-    use eyre::WrapErr;
+    use jdx_err::WrapErr;
     use nix::fcntl::{OFlag, open, openat};
     use nix::sys::stat::Mode;
     use nix::unistd::{UnlinkatFlags, unlinkat};

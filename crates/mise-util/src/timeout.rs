@@ -3,7 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::time::format_duration;
-use eyre::{Report, Result};
+use jdx_err::{Report, Result};
 use std::fmt::{Display, Formatter};
 
 #[derive(Debug, Clone, Copy)]

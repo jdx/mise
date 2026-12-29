@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::cli::oci::common::{mise_binary_path, perform_build, short_digest};
 use crate::config::Settings;
