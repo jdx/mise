@@ -2129,7 +2129,10 @@ fn install_app_in(
     let stage_name = std::ffi::OsString::from(format!(".mise-tmp-{name_hash}"));
     remove_all_at(&parent.fd, &stage_name)?;
     let stage = create_stage_dir_at(&parent.fd, &stage_name)?;
-    ditto_into(&source, &stage, &name, manager)?;
+    ditto_into(&source, &stage, &name, manager).inspect_err(|_| {
+        // Nothing has been activated yet. Preserve the staging error if cleanup fails.
+        let _ = remove_all_at(&parent.fd, &stage_name);
+    })?;
     if defer_if_running && app_is_running(&logical_target) {
         remove_all_at(&parent.fd, &stage_name)?;
         file::remove_all(&caskroom_app)?;
