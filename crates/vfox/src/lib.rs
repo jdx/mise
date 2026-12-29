@@ -27,6 +27,7 @@ pub use metadata::{Metadata, SystemDependency};
 pub use plugin::Plugin;
 pub use vfox::GithubTokenResolver;
 pub use vfox::InstallResult;
+pub use vfox::LockedUrl;
 pub use vfox::TerminalLock;
 pub use vfox::Vfox;
 

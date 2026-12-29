@@ -28,7 +28,7 @@ use crate::toolset::{ToolSource, ToolVersion};
 mod release;
 pub mod sarif;
 
-pub use release::Release;
+pub use release::{Release, composer, nuget};
 
 const OSV_API: &str = "https://api.osv.dev/v1";
 /// Where OSV publishes every advisory of an ecosystem in one archive.

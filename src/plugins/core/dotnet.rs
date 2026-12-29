@@ -486,6 +486,11 @@ impl Backend for DotnetPlugin {
         Ok(tv)
     }
 
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        // Uninstalling removes the SDK from the root that every version shares.
+        Self::is_isolated()
+    }
+
     async fn uninstall_version_impl(
         &self,
         _config: &Arc<Config>,

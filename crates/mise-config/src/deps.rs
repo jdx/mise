@@ -29,7 +29,7 @@ pub const BUILTIN_PROVIDERS: &[&str] = &[
 ];
 
 /// The providers `mise deps upgrade` has built in, whose names a project's own
-/// `[deps.<name>.upgrade]` cannot take. The first five refresh a lockfile, and the others plan
+/// `[deps.<name>.upgrade]` cannot take. The first six refresh a lockfile, and the others plan
 /// their edits ahead; a test in mise compares both with the code.
 pub const UPGRADE_PROVIDERS: &[&str] = &[
     "cargo",
@@ -37,6 +37,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "go",
     "bundler",
     "uv",
+    "poetry",
     "composer",
     "nuget",
     "maven",
@@ -48,6 +49,7 @@ pub const UPGRADE_PROVIDERS: &[&str] = &[
     "git-submodule",
     "nix",
     "terraform",
+    "pip",
 ];
 
 /// Refresh the project's dependencies in a temporary copy of the listed files.

@@ -98,7 +98,11 @@ if [[ $os == "macos" ]]; then
 	# The notification helper is embedded as a complete signed app. Local builds
 	# use an ad-hoc identity; release builds use the same Developer ID certificate
 	# as the outer mise binary so macOS can validate it after extraction.
-	export MISE_NOTIFICATION_SIGN_IDENTITY="Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
+	if [[ ${DRY_RUN:-0} == 1 ]]; then
+		export MISE_NOTIFICATION_SIGN_IDENTITY=-
+	else
+		export MISE_NOTIFICATION_SIGN_IDENTITY="Developer ID Application: Jeffrey Dickey (4993Y37DX6)"
+	fi
 fi
 
 case "$RUST_TRIPLE" in
@@ -196,7 +200,7 @@ fi
 
 cd dist
 
-if [[ $os == "macos" ]]; then
+if [[ $os == "macos" && ${DRY_RUN:-0} != 1 ]]; then
 	# --options runtime and --timestamp are what the notary service requires;
 	# without them a submission comes back Invalid.
 	codesign -f --options runtime --timestamp --prefix dev.jdx. \

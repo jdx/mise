@@ -369,7 +369,11 @@ impl Backend for NixBackend {
                 catalog::left_out(error, &self.tool_name(), &platform, &tv.version, pinned).await
         {
             // Lock the platforms that have this version, instead of none.
-            warn_once!("{message}");
+            if tv.lock_unsupported_platforms.contains(&platform) {
+                debug!("{message}");
+            } else {
+                warn_once!("{message}");
+            }
             return Err(crate::errors::Error::UnsupportedTarget(message).into());
         }
         #[cfg(nix_store)]
@@ -378,7 +382,13 @@ impl Backend for NixBackend {
             false => error,
         };
         #[cfg(nix_store)]
-        let output = output.map_err(unreachable);
+        let output = output.map_err(unreachable).map_err(|error| {
+            if platform == self.get_platform_key() {
+                error
+            } else {
+                catalog::not_known(error, &platform)
+            }
+        });
         let output = output?;
         #[cfg(nix_store)]
         let output = if !build {
@@ -525,6 +535,11 @@ impl Backend for NixBackend {
         }
         certificates::update();
         Ok(())
+    }
+
+    /// Cleaning up retires the private copy the slot links to.
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        false
     }
 
     #[cfg(nix_store)]

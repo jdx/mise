@@ -294,11 +294,12 @@ pub async fn prepare_layer(
             // An installed shell asks the cache for nothing.
             let fetched = AtomicBool::new(false);
             let signed = signed_transport(closure, build_local);
-            let (plan, lease, _) =
-                session.plan(&client, Settings::get().offline(), |key: &str| {
+            let (plan, lease, _) = session
+                .plan(&client, Settings::get().offline(), |key: &str| {
                     fetched.store(true, Ordering::Relaxed);
                     signed(key)
-                })?;
+                })
+                .map_err(|error| go::explain_layer(error, project, name))?;
             // Now, since a retry after a later failure fetches nothing any more.
             if fetched.into_inner() {
                 certificates::update();

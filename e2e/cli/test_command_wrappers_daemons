@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# `daemons` on a command wrapper starts them before the command, for the calls that need them
+export MISE_EXPERIMENTAL=1
+
+# Set MISE_TEST_PITCHFORK to test a local build instead of the released version.
+if [[ -z ${MISE_TEST_PITCHFORK:-} ]]; then
+  # Exercise this exact release even during the default release-age delay.
+  mise install pitchfork@2.25.0 --minimum-release-age 0s
+  MISE_TEST_PITCHFORK="$(mise which pitchfork --tool pitchfork@2.25.0)"
+fi
+export PITCHFORK_STATE_DIR="$TMPDIR/pf"
+export PITCHFORK_CONFIG_DIR="$TMPDIR/pf-config"
+export PITCHFORK_INTERVAL=100ms
+export PITCHFORK_PROXY_ENABLE=false
+mkdir -p "$PITCHFORK_STATE_DIR" "$PITCHFORK_CONFIG_DIR" ~/bin
+cp "$MISE_TEST_PITCHFORK" ~/bin/pitchfork
+cat >~/bin/mycli <<'SH'
+#!/usr/bin/env bash
+echo "port:$API_URL ready:$(test -e "$READY_FILE" && echo yes || echo no) args:$*"
+SH
+cp ~/bin/mycli ~/bin/always
+chmod +x ~/bin/mycli ~/bin/always
+export PATH="$HOME/bin:$PATH"
+trap 'pitchfork supervisor stop >/dev/null 2>&1 || true' EXIT
+
+mkdir -p project/sub
+cd project || exit 1
+export READY_FILE="$PWD/ready"
+cat >mise.toml <<'TOML'
+[tools]
+pitchfork = "system"
+
+[daemons.api]
+run = "sleep 1; touch ready; exec sleep 600"
+port = 47113
+ready_cmd = "test -e ready"
+
+# Its probe and its process call commands whose wrappers need it.
+[daemons.selfish]
+run = "always run >run.txt; exec sleep 600"
+ready_cmd = "always probe >probe.txt"
+
+[wrappers.mycli]
+command = "mycli"
+daemons = { api = "{{ argv[0] == 'chat' }}" }
+env.API_URL = "{{ env.API_PORT }}"
+
+[wrappers.always]
+command = "always"
+daemons = "selfish"
+
+[wrappers.typo]
+command = "mycli"
+daemons = ["nope"]
+
+[wrappers.unclear]
+command = "mycli"
+daemons = { api = "{{ argv[0] }}" }
+TOML
+
+mise reshim
+eval "$(mise activate bash --shims)"
+
+running() {
+  mise daemons ls --json | jq -r --arg name "$1" '.[] | select(.name == $name) | .status'
+}
+export -f running
+
+# A call that does not need the daemon does not start it, whatever else its arguments hold.
+assert "mycli list chat" "port:47113 ready:no args:list chat"
+assert "mycli" "port:47113 ready:no args:"
+assert_not_contains "running api" "running"
+# Nor does completing a word.
+assert_contains "mycli __complete_word__ chat" "ready:no"
+
+# A call that needs it waits until it is ready, from a subdirectory too. Only the command
+# writes to stdout.
+assert "cd sub && mycli chat hello 2>/dev/null" "port:47113 ready:yes args:chat hello"
+assert_contains "running api" "running"
+# It stays up, and is reused.
+assert "mycli chat again 2>/dev/null" "port:47113 ready:yes args:chat again"
+assert_not_contains "mycli chat again 2>&1" "already running"
+assert_contains "running api" "running"
+
+# Wrapped commands in a daemon and its probe do not wait for the daemon they belong to.
+assert_contains "timeout 60 always hi" "args:hi"
+assert_contains "cat probe.txt" "args:probe"
+assert_contains "cat run.txt" "args:run"
+
+assert_fail_contains "typo" 'command wrapper for typo requires daemon "nope", which is not defined in [daemons]'
+assert_fail_contains "unclear maybe" 'daemons.api must be true or false, got "maybe"'
+assert_contains "unclear false" "args:false"
+
+# A wrapper in global config means the daemons of the project it is called in.
+cp ~/bin/mycli ~/bin/everywhere
+mkdir -p "$MISE_CONFIG_DIR"
+cat >"$MISE_CONFIG_DIR/config.toml" <<'TOML'
+[wrappers.everywhere]
+command = "everywhere"
+daemons = "api"
+TOML
+mise reshim
+mise daemons stop api
+rm ready
+assert_contains "everywhere hi" "ready:yes args:hi"
+assert_fail_contains "cd ~ && everywhere hi" 'command wrapper for everywhere requires daemon "api"'
+
+# A subproject that overrides a daemon gets its own from an inherited wrapper, which is the
+# one its port variable is for.
+mise daemons stop api
+mkdir child
+cat >child/mise.toml <<'TOML'
+[daemons.api]
+run = "touch ready; exec sleep 600"
+port = 47114
+ready_cmd = "test -e ready"
+TOML
+assert "cd child && READY_FILE=$PWD/child/ready mycli chat 2>/dev/null" "port:47114 ready:yes args:chat"
+assert_contains "cd child && running api" "running"
+assert_not_contains "running api" "running"
+
+# Only a call that needs a daemon needs the experimental setting.
+assert_fail_contains "MISE_EXPERIMENTAL=0 mycli chat" "requires experimental = true"
+
+# In an activated shell, a daemon that stopped is started again.
+eval "$(mise activate bash)"
+eval "$(mise hook-env -s bash --force)"
+assert_contains "always hi" "args:hi"
+mise daemons stop selfish
+assert_contains "always hi" "args:hi"
+assert_contains "running selfish" "running"
