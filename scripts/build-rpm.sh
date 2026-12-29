@@ -42,6 +42,10 @@ EOF
 mkdir -p dist/rpmrepo/packages
 cp -v packaging/rpm/mise.repo dist/rpmrepo
 cp -v ./*.rpm dist/rpmrepo/packages
-rpm --addsign dist/rpmrepo/packages/*.rpm
+if [[ ${DRY_RUN:-0} != 1 ]]; then
+	rpm --addsign dist/rpmrepo/packages/*.rpm
+fi
 createrepo dist/rpmrepo
-gpg --batch --yes --detach-sign --armor dist/rpmrepo/repodata/repomd.xml
+if [[ ${DRY_RUN:-0} != 1 ]]; then
+	gpg --batch --yes --detach-sign --armor dist/rpmrepo/repodata/repomd.xml
+fi

@@ -465,20 +465,32 @@ pub fn run(program: &str, args: &[String], envs: &[(String, String)]) -> Result<
     // path would have set (e.g. DEBIAN_FRONTEND=noninteractive)
     let manual_cmd = manual_command(program, args, envs);
     ensure_elevation_available(&manual_cmd)?;
-    attempt(&manual_cmd, || {
-        let _progress_pause = pause_progress_for_child();
-        log::info!("$ {}", argv.join(" "));
-        let mut cmd = CmdLineRunner::new(&argv[0]);
-        for arg in &argv[1..] {
-            cmd = cmd.arg(arg);
-        }
-        for (k, v) in envs {
-            cmd = cmd.env(k, v);
-        }
-        // inherited stdio: sudo password prompts and apt progress go straight to
-        // the user's terminal
-        cmd.raw(true).execute()
-    })
+    attempt(&manual_cmd, || execute(&argv, envs))
+}
+
+/// Run `program args...` as the current user, whatever the elevation settings
+/// say, for a package manager that must not run as root (apt in Termux). Logs
+/// and shares the terminal as [`run`] does.
+pub fn run_unelevated(program: &str, args: &[String], envs: &[(String, String)]) -> Result<()> {
+    let argv = std::iter::once(program.to_string())
+        .chain(args.iter().cloned())
+        .collect::<Vec<_>>();
+    execute(&argv, envs)
+}
+
+fn execute(argv: &[String], envs: &[(String, String)]) -> Result<()> {
+    let _progress_pause = pause_progress_for_child();
+    log::info!("$ {}", argv.join(" "));
+    let mut cmd = CmdLineRunner::new(&argv[0]);
+    for arg in &argv[1..] {
+        cmd = cmd.arg(arg);
+    }
+    for (k, v) in envs {
+        cmd = cmd.env(k, v);
+    }
+    // inherited stdio: sudo password prompts and apt progress go straight to
+    // the user's terminal
+    cmd.raw(true).execute()
 }
 
 /// Run `program args...` elevated, with the child's working directory bound to

@@ -91,6 +91,7 @@ Some features need a newer pitchfork release:
 | [Daemons that run a task](#daemons-that-run-a-task)                                                                  | 2.28.0            |
 | Clean PostgreSQL shutdown on [Windows](/daemons/presets.html#windows)                                                | 2.29.0            |
 | <code v-pre>{{ env.NAME }}</code> and <code v-pre>{{ vars.NAME }}</code> in [`run`](#use-env-and-vars-in-run)        | 2.30.0            |
+| [Command wrappers](/dev-tools/shims.html#wrapper-daemons) that wait for a running daemon that is not ready yet       | 2.34.0            |
 | <code v-pre>{{ daemons.NAME.url }}</code> for a [project reference](/daemons/sharing.html#environment-and-lifecycle) | 2.36.0            |
 
 ## Declare a daemon
@@ -325,6 +326,9 @@ Only the tasks resolved before the run starts, the tasks you name and their
 does not. See the [`daemons` task option](/tasks/dependency-order.html#daemons)
 for name resolution in monorepos, `--dry-run`, and safe mode, and run
 `mise tasks info <task>` to see a task's daemons.
+
+To start daemons when you call a command directly, without `mise run`, set
+[`daemons` on a command wrapper](/dev-tools/shims.html#wrapper-daemons).
 
 ## Run a task as a daemon {#daemons-that-run-a-task}
 

@@ -1,12 +1,13 @@
 ---
-description: "Install and remove Debian and Ubuntu packages and apt sources with apt-get from mise.toml, including version pins."
+description: "Install and remove Debian, Ubuntu and Termux packages with apt-get from mise.toml, including version pins, and manage apt sources on Debian and Ubuntu."
 ---
 
 # Debian and Ubuntu packages (apt)
 
 The `apt` manager installs and removes packages on Debian, Ubuntu, and other
 Debian-based distributions with `apt-get`. It checks installed state with `dpkg-query` and
-uses [sudo](/bootstrap/packages/#sudo) when mise is not running as root.
+uses [sudo](/bootstrap/packages/#sudo) when mise is not running as root. It also
+works in [Termux](#termux) on Android, without sudo.
 
 ```toml
 [bootstrap.packages]
@@ -23,13 +24,36 @@ mise bootstrap packages apply --manager apt
 
 ## Prerequisites
 
-The manager is available on Linux when `apt-get` is on `PATH`. On other
+The manager is available on Linux and Android when `apt-get` is on `PATH`. On other
 machines, its entries show as
 [`skipped`](/bootstrap/packages/#choose-platforms).
 
 mise sets `DEBIAN_FRONTEND=noninteractive`, so debconf questions take their
 defaults. A maintainer script that reads from the terminal directly can still
 prompt.
+
+## Termux on Android {#termux}
+
+In Termux, mise runs `apt-get` as your user: Termux's apt refuses to run as
+root, so mise never puts `sudo` or
+[`system_packages.elevate_with`](/configuration/settings.html#system_packages.elevate_with)
+in front of it. Installing, upgrading, removing and pruning work as on Linux.
+
+Termux has its own repositories, and some packages have other names there. In a
+config shared with Linux machines, use `os` for those. Android is `android`, and
+`linux` does not include it:
+
+```toml
+[bootstrap.packages]
+"apt:ripgrep" = "latest"
+"apt:libssl-dev" = { os = "linux" }
+"apt:openssl" = { os = "android" }
+```
+
+mise skips [`[bootstrap.apt.sources]`](#sources) on Android, because the
+packages in Debian and Ubuntu repositories do not run in Termux. A tool's
+[system dependencies](/configuration/settings.html#system_deps) are not installed
+with apt there either, because tools name them as Debian does.
 
 ## Package names
 
@@ -171,8 +195,8 @@ longer carry.
 
 ## Package lists {#metadata-refresh}
 
-mise runs `apt-get update` before installing when `/var/lib/apt/lists` holds
-no package lists (fresh containers), or when a simulated install
+mise runs `apt-get update` before installing when `/var/lib/apt/lists` (under
+`$PREFIX` in Termux) holds no package lists (fresh containers), or when a simulated install
 (`apt-get --simulate`, which needs no root) fails against the current lists,
 for example because of a package or pinned version the lists do not contain. If
 the simulation succeeds, mise installs without refreshing. To force a refresh

@@ -2261,6 +2261,7 @@ impl Lock {
             config: Some(run.setup.config),
             after_install: run.setup.installed.is_some(),
             not_known: Some(&run.not_known),
+            refresh_rolling: self.bump,
         };
         *lockfile = lockfile::generate::generate(
             lockfile,

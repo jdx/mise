@@ -57,6 +57,16 @@ pub struct InstallResult {
     pub checksum_verified: bool,
 }
 
+/// A download URL recorded in the caller's lockfile.
+#[derive(Debug, Clone)]
+pub struct LockedUrl {
+    pub url: String,
+    /// Whether the recorded URL (first) names the artifact at the URL a plugin
+    /// returned (second). The caller decides, since it may record a URL without
+    /// the login the plugin's has.
+    pub same_artifact: fn(&str, &str) -> bool,
+}
+
 pub struct Vfox {
     pub runtime_version: String,
     pub install_dir: PathBuf,
@@ -72,6 +82,11 @@ pub struct Vfox {
     /// `sha512`). Set by the caller in locked mode from the lockfile, so an artifact
     /// that differs from the locked one fails even when the plugin supplies no checksum.
     pub locked_checksum: Option<String>,
+    /// The URL the lockfile records for the artifact `locked_checksum` pins.
+    /// When `PreInstall` names another artifact now, as a rolling channel does
+    /// once it moves, this one is installed instead. Without a
+    /// `locked_checksum` it is not used, since nothing would check the download.
+    pub locked_url: Option<LockedUrl>,
     /// Set by the caller in locked mode when the lockfile records no URL for this
     /// platform. A plugin whose PreInstall returns no URL then installs as usual
     /// (the locked version is all there is to pin), but one that returns a URL
@@ -160,6 +175,7 @@ impl std::fmt::Debug for Vfox {
             .field("download_dir", &self.download_dir)
             .field("skip_verification", &self.skip_verification)
             .field("locked_checksum", &self.locked_checksum)
+            .field("locked_url", &self.locked_url)
             .field("locked_without_url", &self.locked_without_url)
             .field("cmd_env", &self.cmd_env)
             .field("hook_dependencies", &self.hook_dependencies)
@@ -471,6 +487,7 @@ impl Default for Vfox {
             install_dir: home().join(".version-fox/installs"),
             skip_verification: false,
             locked_checksum: None,
+            locked_url: None,
             locked_without_url: false,
             cmd_env: None,
             hook_dependencies: None,

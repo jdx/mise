@@ -1,7 +1,9 @@
 use crate::config::SettingsExt;
 use indexmap::IndexMap;
 
-pub use mise_config::wrappers::{CommandWrapper, CommandWrapperOptions};
+pub use mise_config::wrappers::{
+    CommandWrapper, CommandWrapperOptions, WrapperDaemonCondition, WrapperDaemons,
+};
 
 /// Rust's opt-in wrapper shares the same dispatch path as explicit wrappers.
 /// Inspect effective requests so project, platform, and runtime selection apply.
@@ -60,6 +62,7 @@ pub(crate) fn add_rust_wrapper<'a>(
             command: "mbx".into(),
             args: Vec::new(),
             env: [("MBX_CARGO_SHIM_MODE".into(), "1".into())].into(),
+            daemons: None,
         }),
     );
     Ok(())

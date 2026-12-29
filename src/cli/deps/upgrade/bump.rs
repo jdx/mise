@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
@@ -14,6 +15,7 @@ use toml_edit::{Document, Item, TableLike};
 
 use super::ProjectLock;
 use super::clauses::Clause;
+use super::exempt::Raised;
 use crate::backend::{crates_io_versions, npm_package_versions};
 use crate::task::workspace::{WorkspaceProvider, cargo::CargoWorkspaceProvider};
 
@@ -228,6 +230,8 @@ impl std::fmt::Display for Change {
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     files: BTreeMap<PathBuf, (String, String)>,
+    /// What `ProjectLock::raised` is for the update.
+    pub raised: Option<Arc<Raised>>,
 }
 
 fn valid_name(name: &str, cargo: bool) -> bool {
@@ -337,6 +341,7 @@ impl ProjectLock {
     pub(super) fn requirement_names(&self) -> Result<BTreeSet<String>> {
         match self.provider {
             "uv" => return self.uv_requirement_names(),
+            "poetry" => return self.poetry_requirement_names(),
             "bundler" => return self.gem_requirement_names(),
             _ => {}
         }
@@ -456,8 +461,9 @@ impl ProjectLock {
         removed: &BTreeSet<String>,
     ) -> Result<Plan> {
         match self.provider {
-            "uv" => return self.plan_uv(selected, env, removed),
-            "bundler" => return self.plan_gems(selected, env, removed),
+            "uv" => return self.plan_uv(selected, env, removed).await,
+            "poetry" => return self.plan_poetry(selected, env, removed),
+            "bundler" => return self.plan_gems(selected, env, removed).await,
             _ => {}
         }
         let cargo = self.provider == "cargo";
@@ -645,15 +651,20 @@ impl Plan {
         pr: Option<(&Path, &BTreeSet<PathBuf>)>,
     ) -> Result<Option<(PathBuf, String)>> {
         lock.check_files()?;
-        // Bundler's lockfile is written last, and only over the one it read. uv
-        // writes its own only when it is done.
-        let isolated = lock.verifies_cargo() || matches!(lock.provider, "bundler" | "uv");
+        // Bundler's lockfile is written last, and only over the one it read. uv and
+        // Poetry write theirs only when they are done.
+        let isolated =
+            lock.verifies_cargo() || matches!(lock.provider, "bundler" | "uv" | "poetry");
         let original = if isolated {
             None
         } else {
             Some(std::fs::read(&lock.lockfile)?)
         };
         let edited = Edits::apply(&self.files)?;
+        let lock = &ProjectLock {
+            raised: self.raised.clone(),
+            ..lock.clone()
+        };
         let result = super::run_updates(std::slice::from_ref(lock), &[], pr).await;
         let verified = match result {
             Ok(verified) => verified,

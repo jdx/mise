@@ -11,7 +11,6 @@ use std::io::Write;
 use std::process::Stdio;
 
 use jdx_err::{Result, WrapErr, bail};
-use mise_ui::sudo;
 
 use crate::pacman_prune::PrunePackage;
 
@@ -87,11 +86,7 @@ pub async fn apply_prune_plan(plan: &[PrunePackage]) -> Result<()> {
     check_removal(plan).await?;
     let mut args = vec!["-y".to_string()];
     args.extend(remove_args(plan));
-    sudo::run(
-        "apt-get",
-        &args,
-        &[("DEBIAN_FRONTEND".into(), "noninteractive".into())],
-    )
+    crate::apt::run_apt_get(&args)
 }
 
 fn remove_args(plan: &[PrunePackage]) -> Vec<String> {

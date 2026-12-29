@@ -1,4 +1,4 @@
-//! Starting the daemons a task declares with `daemons = [...]`.
+//! Starting the daemons a task or a command wrapper declares with `daemons = [...]`.
 //!
 //! This replaces hand-written prerequisite tasks that start a background
 //! process and then poll it: pitchfork owns both the process and the readiness
@@ -8,7 +8,7 @@
 use super::glue::DaemonSetExt;
 use super::{DaemonSet, runtime};
 use crate::config::{Config, Settings, SettingsExt};
-use crate::task::Task;
+use crate::task::{Task, TaskDaemons};
 use crate::ui::ctrlc;
 use indexmap::{IndexMap, IndexSet};
 use jdx_err::{Result, bail};
@@ -20,10 +20,30 @@ use std::sync::{Arc, Mutex};
 /// so such a task never touches daemon configuration and must not be judged
 /// against it.
 pub fn declares_daemons(task: &Task) -> bool {
-    match &task.daemons {
-        None | Some(crate::task::TaskDaemons::All(false)) => false,
-        Some(crate::task::TaskDaemons::Names(names)) => !names.is_empty(),
-        Some(_) => true,
+    task.daemons.as_ref().is_some_and(asks_for_daemons)
+}
+
+fn asks_for_daemons(daemons: &TaskDaemons) -> bool {
+    match daemons {
+        TaskDaemons::All(all) => *all,
+        TaskDaemons::Names(names) => !names.is_empty(),
+        TaskDaemons::One(_) => true,
+    }
+}
+
+/// The daemons a task or a command wrapper requires.
+pub(crate) struct Requirement {
+    /// What requires them, for messages: `task dev`.
+    by: String,
+    daemons: TaskDaemons,
+}
+
+impl Requirement {
+    fn of_task(task: &Task) -> Option<Self> {
+        Some(Self {
+            by: format!("task {}", task.display_name),
+            daemons: task.daemons.clone()?,
+        })
     }
 }
 
@@ -38,14 +58,18 @@ pub(crate) async fn left_out_for(
     let Some(root) = task.config_root.clone() else {
         return Ok(None);
     };
-    let skipped = &config.daemons()?.skipped;
-    // The worktree is inside the main checkout, so its own tasks are under that root too.
-    if !skipped.iter().any(|(left, _)| root.starts_with(left))
-        || mise_util::git::in_linked_worktree(&root)
-    {
+    if !leaves_out(config, &root)? {
         return Ok(None);
     }
     Ok(task.dir(config).await?.map(|dir| (root, dir)))
+}
+
+/// Whether `root` is a project whose daemons this nested worktree left out.
+fn leaves_out(config: &Config, root: &Path) -> Result<bool> {
+    let skipped = &config.daemons()?.skipped;
+    // The worktree is inside the main checkout, so its own tasks are under that root too.
+    Ok(skipped.iter().any(|(left, _)| root.starts_with(left))
+        && !mise_util::git::in_linked_worktree(root))
 }
 
 fn project_for_task(project_root: Option<&Path>, task: &Task) -> Result<Option<PathBuf>> {
@@ -273,29 +297,28 @@ impl StopAfter {
     }
 }
 
-/// Daemons required by `tasks`, in declaration order, as keys into `set`, and
-/// whether to stop each after the run. One requirement that does not ask for
+/// Daemons required by `requirements`, in declaration order, as keys into `set`,
+/// and whether to stop each after the run. One requirement that does not ask for
 /// that keeps the daemon running.
-pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexMap<String, bool>> {
+pub(crate) fn required(
+    requirements: &[Requirement],
+    set: &DaemonSet,
+) -> Result<IndexMap<String, bool>> {
     let mut names = IndexMap::new();
-    for task in tasks {
-        let Some(daemons) = &task.daemons else {
-            continue;
-        };
+    for Requirement { by, daemons } in requirements {
         let requested: Vec<(String, bool)> = match daemons {
-            crate::task::TaskDaemons::All(false) => continue,
+            TaskDaemons::All(false) => continue,
             // "every daemon" means the ones this project declares. A daemon
             // imported from elsewhere belongs to that project, and starting it
             // because a local task said `true` would reach further than asked.
-            crate::task::TaskDaemons::All(true) => {
+            TaskDaemons::All(true) => {
                 // A `main_checkout` daemon that could not be read is one this
                 // project declares, so running without it would be silent.
                 if let Some(failed) = set.shared_errors.iter().next()
                     && let Some(err) = set.import_errors.get(failed)
                 {
                     bail!(
-                        "task {} requires every daemon, but {:?} is unavailable: {err}",
-                        task.display_name,
+                        "{by} requires every daemon, but {:?} is unavailable: {err}",
                         failed.1
                     );
                 }
@@ -305,7 +328,7 @@ pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexMap<Strin
                     .map(|(key, _)| (key.clone(), false))
                     .collect()
             }
-            crate::task::TaskDaemons::One(_) | crate::task::TaskDaemons::Names(_) => daemons
+            TaskDaemons::One(_) | TaskDaemons::Names(_) => daemons
                 .entries()
                 .iter()
                 .map(|entry| (entry.name().to_string(), entry.stops_after()))
@@ -318,10 +341,7 @@ pub(crate) fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexMap<Strin
                 } else {
                     ""
                 };
-                bail!(
-                    "task {} requires daemon {name:?}, which is not defined in [daemons]{hint}",
-                    task.display_name
-                );
+                bail!("{by} requires daemon {name:?}, which is not defined in [daemons]{hint}");
             };
             *names.entry(key).or_insert(true) &= stop;
         }
@@ -374,7 +394,7 @@ pub async fn start(
         return Ok(false);
     }
     Settings::ensure_not_safe("starting task daemons")?;
-    let mut by_project: IndexMap<PathBuf, Vec<Task>> = IndexMap::new();
+    let mut by_project: IndexMap<PathBuf, Vec<Requirement>> = IndexMap::new();
     for task in tasks {
         let Some(mut project) = project_for_task(config.project_root.as_deref(), task)? else {
             continue;
@@ -384,8 +404,82 @@ pub async fn start(
         {
             project = dir;
         }
-        by_project.entry(project).or_default().push(task.clone());
+        by_project
+            .entry(project)
+            .or_default()
+            .extend(Requirement::of_task(task));
     }
+    start_required(
+        config,
+        by_project,
+        dry_run,
+        install_tools,
+        quiet,
+        false,
+        stop_after,
+    )
+    .await
+}
+
+/// Start the daemons the command wrapper for `name` requires for this call, and wait
+/// until they are ready.
+///
+/// The names mean the daemons of the directory the wrapper is called in, wherever the
+/// wrapper is declared. The command gets that directory's environment, so a project that
+/// overrides a daemon of the one above it gets the daemon its `<NAME>_PORT` is for.
+///
+/// Nothing stops them again: a wrapper hands its process over to the command, so no
+/// mise is left to do it.
+pub async fn start_for_wrapper(
+    config: &Arc<Config>,
+    name: &str,
+    daemons: TaskDaemons,
+) -> Result<()> {
+    // Pitchfork sets this for a daemon and for its probes. The start that is waiting for
+    // that daemon holds the project lock, so a wrapped command in `run` or `ready_cmd`
+    // would wait for the start that waits for it.
+    if !asks_for_daemons(&daemons)
+        || std::env::var_os("PITCHFORK_DAEMON_ID").is_some()
+        || crate::env::var_is_true(super::DAEMON_TASK_MARKER)
+    {
+        return Ok(());
+    }
+    if !Settings::get().experimental_enabled(&mise_config::experimental::DAEMONS) {
+        bail!("{}", super::EXPERIMENTAL);
+    }
+    Settings::ensure_not_safe("starting a command wrapper's daemons")?;
+    let Some(dir) = crate::dirs::CWD.clone() else {
+        bail!("command wrapper for {name} requires daemons but has no current directory");
+    };
+    let requirement = Requirement {
+        by: format!("command wrapper for {name}"),
+        daemons,
+    };
+    start_required(
+        config,
+        [(dir, vec![requirement])].into(),
+        false,
+        Settings::get().not_found_auto_install,
+        false,
+        true,
+        &StopAfter::default(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// With `hide_running`, nothing is printed for daemons that are all running and ready.
+/// Pitchfork says so on every start, `--quiet` or not, and a wrapped command is called over
+/// and over by a user who did not ask about daemons.
+async fn start_required(
+    config: &Arc<Config>,
+    by_project: IndexMap<PathBuf, Vec<Requirement>>,
+    dry_run: bool,
+    install_tools: bool,
+    quiet: bool,
+    hide_running: bool,
+    stop_after: &StopAfter,
+) -> Result<bool> {
     // A daemon root can be shared by several projects, so collect the whole
     // request before touching pitchfork. Only the names travel: each root's
     // configuration is loaded from the invoking config below, not from the
@@ -401,10 +495,10 @@ pub async fn start(
     // What every requirement of agrees to have stopped after the run.
     let mut stopping: IndexMap<PathBuf, IndexSet<String>> = IndexMap::new();
     let mut kept: IndexMap<PathBuf, IndexSet<String>> = IndexMap::new();
-    for (project, tasks) in by_project {
+    for (project, requirements) in by_project {
         let scoped = super::glue::config_for_root(config, &project).await?;
         let set = scoped.daemons()?;
-        let keys = required(&tasks, set)?;
+        let keys = required(&requirements, set)?;
         // Pitchfork starts a daemon's dependencies with it, so this covers what
         // comes along and not only what the task named.
         let starting = set.with_dependencies(&keys.keys().cloned().collect::<Vec<_>>());
@@ -673,8 +767,18 @@ pub async fn start(
         if hush {
             args.push("--quiet".into());
         }
-        rt.start(&root, [args, ids].concat(), &checked, &ports)
-            .await?;
+        // With the dependencies too, which a start would bring back.
+        let mut running = hide_running;
+        for id in &checked {
+            running = running && rt.is_running(&root, id).await;
+        }
+        let args = [args, ids].concat();
+        // One that runs may not be ready yet, when the start that waited for it was
+        // interrupted.
+        if !(running && rt.already_ready(&root, &args).await) {
+            // Stdout belongs to the task or the wrapped command.
+            rt.start(&root, args, &checked, &ports, true).await?;
+        }
         // Only a successful start can cancel another run's cleanup. The
         // project lock still excludes that run's stop until this is done.
         for id in checked {
@@ -693,7 +797,6 @@ pub async fn start(
 mod tests {
     use super::*;
     use crate::daemons::Daemon;
-    use crate::task::TaskDaemons;
     use mise_config::task::{TaskDaemon, TaskDaemonOptions, TaskDaemonStop};
 
     #[test]
@@ -723,6 +826,11 @@ mod tests {
             daemons,
             ..Default::default()
         }
+    }
+
+    fn required(tasks: &[Task], set: &DaemonSet) -> Result<IndexMap<String, bool>> {
+        let requirements: Vec<_> = tasks.iter().filter_map(Requirement::of_task).collect();
+        super::required(&requirements, set)
     }
 
     /// A set holding one local daemon and one imported from another project,

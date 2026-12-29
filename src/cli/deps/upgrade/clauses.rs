@@ -79,7 +79,7 @@ pub(super) fn is_supported(clauses: &[Clause]) -> bool {
     clauses.iter().all(|clause| {
         let version = match clause.op.as_str() {
             "" | "=" | "==" | "!=" => clause.version.strip_suffix(".*"),
-            "~=" | "~>" | ">=" | ">" | "<" | "<=" => None,
+            "~=" | "~>" | "~" | "^" | ">=" | ">" | "<" | "<=" => None,
             _ => return false,
         };
         let version = version.unwrap_or(&clause.version);
@@ -125,7 +125,7 @@ pub(super) fn raise(clauses: &[Clause], target: &Target) -> Option<Vec<String>> 
         let version = clause.version.as_str();
         match clause.op.as_str() {
             ">" | "!=" => Some(version.to_string()),
-            "~=" | "~>" | ">=" => same_length(version),
+            "~=" | "~>" | "~" | "^" | ">=" => same_length(version),
             "" | "=" | "==" => match version.strip_suffix(".*") {
                 Some(series) => Some(format!("{}.*", same_length(series)?)),
                 None => Some(target.text.clone()),
@@ -144,6 +144,20 @@ pub(super) fn raise(clauses: &[Clause], target: &Target) -> Option<Vec<String>> 
         }
     });
     raised.collect()
+}
+
+/// The first version that Poetry's `^version` or `~version` no longer takes: the
+/// next one of the first number that is not zero, or of the second number.
+pub(super) fn poetry_end(op: &str, version: &str) -> Option<String> {
+    let numbers = Numbers::parse(version)?;
+    let last = numbers.release.len().checked_sub(1)?;
+    let at = match op {
+        "^" => (numbers.release.iter().position(|number| *number != 0)).unwrap_or(last),
+        _ => last.min(1),
+    };
+    let mut end = numbers.first(at + 1);
+    end[at] += 1;
+    Some(numbers.write(&end))
 }
 
 /// Whether going from `old` to `target` changes the first number, or the first
@@ -230,6 +244,27 @@ mod tests {
         }
         assert_eq!(raised("===1.0", "2.0"), None);
         assert_eq!(raised("<0", "2.0"), None);
+    }
+
+    #[test]
+    fn poetry_stops_at_the_next_version() {
+        for (op, version, end) in [
+            ("^", "1.2.3", "2"),
+            ("^", "0.2.3", "0.3"),
+            ("^", "0.0.3", "0.0.4"),
+            ("^", "0.0", "0.1"),
+            ("^", "0", "1"),
+            ("~", "1.2.3", "1.3"),
+            ("~", "1.2", "1.3"),
+            ("~", "1", "2"),
+        ] {
+            assert_eq!(
+                poetry_end(op, version).as_deref(),
+                Some(end),
+                "{op}{version}"
+            );
+        }
+        assert_eq!(poetry_end("^", "1.0rc1"), None);
     }
 
     #[test]

@@ -797,7 +797,9 @@ impl Daemons {
         // Register and validate every dependency root before pitchfork starts
         // anything, regardless of the order projects appear in the config.
         for (runtime, root, forwarded, selected, ports, _project_lock) in pending {
-            runtime.start(&root, forwarded, &selected, &ports).await?;
+            runtime
+                .start(&root, forwarded, &selected, &ports, false)
+                .await?;
         }
         if matches!(action, "ls" | "urls") {
             if json {

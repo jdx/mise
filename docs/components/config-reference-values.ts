@@ -258,6 +258,8 @@ export const values: Record<string, string> = {
   "wrappers.<command>.args": '["--locked"]',
   "wrappers.<command>.env": '{ CARGO_TERM_COLOR = "always" }',
   "wrappers.<command>.env.<NAME>": '"always"',
+  "wrappers.<command>.daemons": '"postgres"',
+  "wrappers.<command>.daemons.<name>": "\"{{ argv[0] == 'chat' }}\"",
   "completions.<key>.run": '"kubectl completion {shell}"',
   "completions.<key>.shells": '["bash", "zsh", "fish"]',
   "completions.<key>.env": '{ _APM_COMPLETE = "{shell}_source" }',

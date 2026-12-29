@@ -13,7 +13,7 @@ use jdx_err::{Result, WrapErr, bail};
 use regex::Regex;
 
 use super::clauses::{self, Clause, Target};
-use super::{ProjectLock, bump, inputs};
+use super::{DepsCommand, ProjectLock, bump, inputs};
 use crate::cli::upgrade_pr::lock_changes::all_packages;
 
 /// The Gemfile Bundler resolves instead of the project's.
@@ -134,7 +134,7 @@ impl ProjectLock {
     }
 
     /// Plans raising the requirements of `selected`, or of every gem.
-    pub(super) fn plan_gems(
+    pub(super) async fn plan_gems(
         &self,
         selected: &[String],
         env: &BTreeMap<String, String>,
@@ -184,7 +184,9 @@ impl ProjectLock {
             return Ok(plan);
         }
         let asked: BTreeSet<_> = gems.iter().copied().map(at).collect();
-        let (after, calls) = self.resolve_gems(&path, &gems, &before, env, remove)?;
+        let (after, calls) = self
+            .resolve_gems(&path, &gems, &before, env, remove)
+            .await?;
         let texts = (before.clone(), after.clone());
         if selected.is_empty() {
             for call in &calls {
@@ -252,6 +254,7 @@ impl ProjectLock {
         }
         if !plan.changes.is_empty() {
             self.limits.check(&self.lockfile, &texts.0, &texts.1)?;
+            plan.raised = self.raised(&plan, &texts.0, &texts.1)?;
         }
         plan.edit(&path, &text, edits);
         Ok(plan)
@@ -259,7 +262,7 @@ impl ProjectLock {
 
     /// The lockfile Bundler makes when `gems` can take any newer release, and
     /// what it read of the Gemfile on the way.
-    fn resolve_gems(
+    async fn resolve_gems(
         &self,
         gemfile: &std::path::Path,
         gems: &[&Gem],
@@ -310,22 +313,27 @@ impl ProjectLock {
         cmd.args
             .extend(gems.iter().map(|gem| gem.name.clone()).unique());
         self.configure_age(&mut cmd);
-        let args = cmd.args.iter().map(String::as_str).collect_vec();
         // Paths in the environment lead where they do for the project.
         let mut env = env.clone();
         env.remove("BUNDLE_APP_CONFIG");
-        let output = super::probe(&cmd, &env, remove, root, &args)?;
-        if !output.status.success() {
-            let (stdout, stderr) = (&output.stdout, &output.stderr);
-            let said = [stderr, stdout].map(|said| String::from_utf8_lossy(said));
-            bail!(
-                "bundler could not resolve newer releases: {}",
-                said.iter().map(|said| said.trim()).join("\n").trim()
-            );
-        }
+        let execute = |cmd: &DepsCommand| -> Result<()> {
+            let args = cmd.args.iter().map(String::as_str).collect_vec();
+            let output = super::probe(cmd, &env, remove, root, &args)?;
+            if !output.status.success() {
+                let (stdout, stderr) = (&output.stdout, &output.stderr);
+                let said = [stderr, stdout].map(|said| String::from_utf8_lossy(said));
+                bail!(
+                    "bundler could not resolve newer releases: {}",
+                    said.iter().map(|said| said.trim()).join("\n").trim()
+                );
+            }
+            Ok(())
+        };
+        self.update_locked_gems(&cmd, &lock, &execute).await?;
         let calls = std::fs::read_to_string(dir.join("calls"))
             .wrap_err("reading what Bundler read from the Gemfile")?;
         let calls = calls.lines().filter_map(Call::parse).collect();
+        self.take_gem_fixes(&cmd, &lock, &execute).await?;
         Ok((std::fs::read_to_string(lock)?, calls))
     }
 }

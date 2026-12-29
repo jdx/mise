@@ -269,7 +269,7 @@ jobs:
       # empty volume would save its objects there. Untrusted runs get the
       # github backend, which has nothing to restore unless an untrusted push
       # to main saved an entry, so they usually build cold.
-      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           backend: ${{ inputs.trusted && 'local' || 'github' }}
           cache-generation: build-ubuntu-v2
@@ -383,7 +383,7 @@ jobs:
       # The empty-volume fallback is off: main uses the github backend here, so
       # no run would save the entry that an empty volume restores from.
       # Install mbx before bootstrapping this checkout's mise.
-      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           backend: ${{ inputs.trusted && !(github.event_name == 'push' && github.ref == 'refs/heads/main') && 'local' || 'github' }}
           cache-generation: unit-macos-v2
@@ -471,7 +471,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
-      - uses: jdx/mr-boxington-action@b150db08a5c8bee93ac1dd6a04088a542b425718 # v1.10.1
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           backend: github
           cache-generation: unit-linux-v1
@@ -572,6 +572,7 @@ jobs:
           - run: mise run test:crates-standalone
           - run: ./scripts/test-standalone.sh
           - run: ./scripts/test-check-glibc.sh
+          - run: bash scripts/test-release-dry-run.sh
           - run: mise run test:registry-add-bins
           # Online checks (action refs, known-vulnerable actions, impostor commits)
           # run here only; locally: ARBITRE_ONLINE=1 hk check --all
@@ -787,7 +788,7 @@ jobs:
           # Pushes to main rarely overflow to hosted runners, so windows-cache.yml saves this too.
           save-if: ${{ inputs.trusted && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || startsWith(github.ref, 'refs/tags/v'))) || (inputs.windows-hosted && github.ref == 'refs/heads/main')) }}
       - name: cargo test
-        uses: jdx/workflows/retry@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
+        uses: jdx/workflows/retry@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         with:
           timeout_minutes: 30
           retry_wait_seconds: 30
@@ -825,7 +826,7 @@ jobs:
       # about once in 120 runs with a transient "directory name is invalid" (os error 267).
       # Two 17-minute attempts plus the wait fit inside the job's 40-minute limit.
       - name: Run Clippy on Windows
-        uses: jdx/workflows/retry@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
+        uses: jdx/workflows/retry@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         with:
           timeout_minutes: 17
           retry_wait_seconds: 30
@@ -873,7 +874,7 @@ jobs:
       - run: Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE\target\debug"
       - uses: $/.github/actions/mise-tools
       - name: e2e
-        uses: jdx/workflows/retry@6134812fbb052ed02b9c46731bf032985d99c0ef # v1.4.0
+        uses: jdx/workflows/retry@70c416727cc1ecd495dfc01330b7c7a120ea0e03 # v1.5.0
         with:
           timeout_minutes: 30
           retry_wait_seconds: 30
