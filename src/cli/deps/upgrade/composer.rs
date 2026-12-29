@@ -1013,7 +1013,7 @@ impl Update<'_> {
             return Ok(vulnerable);
         }
         for (name, old, new) in self.moved(resolved) {
-            if new.is_public() && self.known.is_public(name) {
+            if new.is_public() {
                 let (from, to) = (&old.version, &new.version);
                 if !self.known.is_safe(name, from, to).await? {
                     vulnerable.insert(name.clone());

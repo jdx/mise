@@ -445,8 +445,8 @@ if "COMPOSER_BRINGS" in os.environ and "--with-all-dependencies" in args:
 for package in lock["packages"]:
     if package["name"] in names:
         package["version"] = only.get(package["name"], os.environ.get("COMPOSER_TAKES", "1.0.2"))
-        if "COMPOSER_PRIVATE" in os.environ:
-            package["notification-url"] = "https://satis.corp.example/downloads/"
+        host = "satis.corp.example" if "COMPOSER_PRIVATE" in os.environ else "packagist.org"
+        package["notification-url"] = f"https://{host}/downloads/"
 bad = lock["packages"][0]
 if bad["version"] in os.environ.get("COMPOSER_ADDS", "").split():
     bad["require"] = {"acme/new": "*"}
@@ -505,6 +505,13 @@ brings="COMPOSER_BRINGS=acme/fine $security --dry-run --json --group php 2>../ou
 assert "$brings" '[["acme/bad","1.0.2"],["acme/fine","1.0.2"]]'
 touch "$API_LOG.later-fine"
 assert "$brings" '[["acme/bad","1.0.2"]]'
+# Also when the version it has came from another repository.
+sed '3s|packagist.org|satis.corp.example|' composer.lock >new.lock && mv new.lock composer.lock
+git commit -qam mirrored
+git push -q -f "$REMOTE" HEAD:main
+assert "$brings" '[["acme/bad","1.0.2"]]'
+git reset -q --hard HEAD~1
+git push -q -f "$REMOTE" HEAD:main
 rm "$API_LOG.later-fine"
 # Nor can an update add a package that has one. The fix can do without it here.
 adds="$security --dry-run --json --group php 2>../out | jq -c '[.[].packages[] | [.name, .to]]'"
