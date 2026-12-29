@@ -90,6 +90,7 @@ assert_contains "cat mise.lock" "unsupported_platforms = [\"$other_platform\"]"
 assert_not_contains "mise install dummy 2>&1" "pinned nixpkgs provides"
 assert_not_contains "mise install --force dummy 2>&1" "pinned nixpkgs provides"
 assert_contains "mise lock $both 2>&1" "$warning"
+assert_contains "MISE_LOCKFILE_MODE=merge mise lock $both 2>&1" "$warning"
 unset MISE_LOCKFILE_PLATFORMS
 
 # The same entry as the other platform makes it: its version, only its record, this platform
