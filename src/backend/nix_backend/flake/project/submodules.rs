@@ -208,7 +208,8 @@ impl Selection {
             };
             ensure!(
                 self.files.remove(path) == Some(actual),
-                "dirty tracked Git path {}. {COMMIT_FIRST}",
+                "dirty tracked Git path {}. {COMMIT_FIRST}, and not if a filter such as Git LFS \
+                 changes the file on checkout",
                 path.display()
             );
         }
