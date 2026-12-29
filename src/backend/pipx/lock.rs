@@ -1269,7 +1269,8 @@ impl PIPXBackend {
 
 /// What `uv_lock_command` leaves `key` set to: the tool's `install_env`, else the
 /// configuration, else the variable mise itself runs with. `false` in either of the first
-/// two unsets it. Names compare as the platform compares them.
+/// two unsets it. Names compare as the platform compares them, and the last of several
+/// spellings of one name wins, as it does for the command.
 fn child_env_value(
     key: &str,
     install_env: &IndexMap<String, EnvValue>,
@@ -1277,10 +1278,18 @@ fn child_env_value(
     removed: &BTreeSet<String>,
     inherited: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
-    if let Some((_, value)) = install_env.iter().find(|(name, _)| env_key_eq(name, key)) {
+    if let Some((_, value)) = install_env
+        .iter()
+        .rev()
+        .find(|(name, _)| env_key_eq(name, key))
+    {
         return value.clone().into_string();
     }
-    if let Some((_, value)) = config_env.iter().find(|(name, _)| env_key_eq(name, key)) {
+    if let Some((_, value)) = config_env
+        .iter()
+        .rev()
+        .find(|(name, _)| env_key_eq(name, key))
+    {
         return Some(value.clone());
     }
     if removed.iter().any(|name| env_key_eq(name, key)) {
@@ -1622,6 +1631,11 @@ mod tests {
             value(&none, &unset, &removed(&lower)).as_deref(),
             expected(None)
         );
+        let both = IndexMap::from([
+            (lower, EnvValue::Boolean(false)),
+            (KEY.to_string(), string("tool")),
+        ]);
+        assert_eq!(value(&both, &unset, &kept).as_deref(), Some("tool"));
     }
 
     /// Runs `DISCOVER_SCRIPTS` as if on Windows against a fake distribution
