@@ -328,7 +328,7 @@ pub(super) struct Origin {
 }
 
 impl Origin {
-    const FILE: &str = ".origin.json";
+    pub(super) const FILE: &str = ".origin.json";
 
     /// `selection` tells this package or shell from others of the flake in the folder
     /// `flake_dir` of `project`. `name` is its part that people know.

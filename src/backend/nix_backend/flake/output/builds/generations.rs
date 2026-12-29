@@ -15,15 +15,12 @@ use super::{
     Errors, GRACE, MARKER, Pass, REMOVING, Records, TRANSFORM, delete, older, prefix_id, unused,
 };
 use crate::backend::nix_backend::{gc, roots};
-use jdx_err::Result;
+use jdx_err::{Result, WrapErr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-
-/// Builds removed per automatic pass. One can run after each new build, so it keeps up.
-const BATCH: usize = 8;
 
 /// A directory in `runtime/local`, for one version of the sources.
 struct Selection {
@@ -60,6 +57,17 @@ impl Selection {
             pinned,
             used,
         })
+    }
+
+    /// Whether only the record of what it was built from is left, as of a removal that was
+    /// interrupted.
+    fn is_bare(&self) -> bool {
+        let is_missing = is_missing(&self.pin.with_extension("build"));
+        is_missing
+            && self.pinned.is_none()
+            && fs::read_dir(&self.dir).is_ok_and(|mut entries| {
+                entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == Origin::FILE))
+            })
     }
 
     fn describe(&self, reason: &Reason) -> String {
@@ -222,6 +230,13 @@ fn due<'a>(
             due.push((selection, reason, vec![selection.dir.clone()]));
             continue;
         }
+        // A build that is just starting holds the root.
+        if used.is_some_and(|(_, used)| now.duration_since(*used).is_ok_and(|age| age >= GRACE))
+            && selection.is_bare()
+        {
+            due.push((selection, Reason::Unpinned, vec![selection.dir.clone()]));
+            continue;
+        }
         let trees = errors.note(&selection.dir, selection.leftovers(now));
         if let Some(trees) = trees.filter(|trees| !trees.is_empty()) {
             due.push((selection, Reason::Unpinned, trees));
@@ -236,9 +251,10 @@ fn is_missing(path: &Path) -> bool {
 
 /// The outputs that an `--out-link` still leads to, by the store path they were copied from.
 /// There can be several copies of one, as another version of mise relocates it again. One whose
-/// record can't be read may have a link, and adds to `errors`.
-fn linked(root: &Path, records: &Records, errors: &mut Errors) -> Result<BTreeSet<String>> {
-    let mut linked = BTreeSet::new();
+/// record can't be read may have a link, and adds to `errors`. `None` if it can't be told what
+/// that one was copied from.
+fn linked(root: &Path, records: &Records, errors: &mut Errors) -> Result<Option<BTreeSet<String>>> {
+    let (mut linked, mut known) = (BTreeSet::new(), true);
     for entry in fs::read_dir(&records.dir)? {
         let path = entry?.path();
         let Some(id) = prefix_id(&path) else {
@@ -253,11 +269,23 @@ fn linked(root: &Path, records: &Records, errors: &mut Errors) -> Result<BTreeSe
             Some(_) => {}
             // The output itself says what it is.
             None => {
-                linked.insert(fs::read_to_string(prefix.join(MARKER))?);
+                let logical = fs::read_to_string(prefix.join(MARKER)).wrap_err_with(|| {
+                    format!(
+                        "can't tell which build this output is from, so all finished builds \
+                         stay. Make it and {} readable again. If that isn't possible, delete \
+                         both once nothing uses the output. What links to it then has to be \
+                         built again",
+                        path.display()
+                    )
+                });
+                match errors.note(&prefix, logical) {
+                    Some(logical) => drop(linked.insert(logical)),
+                    None => known = false,
+                }
             }
         }
     }
-    Ok(linked)
+    Ok(known.then_some(linked))
 }
 
 /// The builds that the outputs of an `--out-link` can be relocated from again. Of several with
@@ -301,12 +329,15 @@ fn unneeded<'a>(
     }
     let linked = match records {
         Some(records) => linked(root, records, errors)?,
-        None => BTreeSet::new(),
+        None => Some(BTreeSet::new()),
     };
-    let needed = needed(&linked, selections, now);
+    // Without it, every finished build may be needed.
+    let needed = linked.map(|linked| needed(&linked, selections, now));
     due.retain(|(selection, reason, _)| {
         matches!(reason, Reason::Unpinned)
-            || !(selection.may_be_linked(root, records) || needed.contains(&*selection.dir))
+            || needed.as_ref().is_some_and(|needed| {
+                !selection.may_be_linked(root, records) && !needed.contains(&*selection.dir)
+            })
     });
     Ok(due)
 }
@@ -366,9 +397,8 @@ pub(super) fn collect(
     };
 
     let mut doomed = interrupted(&root.join("runtime/builds"))?;
-    if pass == Pass::Automatic {
-        doomed.truncate(BATCH);
-    }
+    // Those could be ones that can't be deleted, so they don't count.
+    let batch = doomed.len().saturating_add(pass.batch());
     // A dry run left the outputs that a real one has removed by now.
     let outputs = match &records {
         // [super::collect] has reported those that can't be read.
@@ -388,7 +418,7 @@ pub(super) fn collect(
         using,
         &mut errors,
     )? {
-        if pass == Pass::Automatic && doomed.len() >= BATCH {
+        if doomed.len() >= batch {
             break;
         }
         let finished = !matches!(reason, Reason::Unpinned);
@@ -406,7 +436,7 @@ pub(super) fn collect(
             }
             for tree in trees {
                 // The rest of several unfinished ones is for a later pass.
-                if pass == Pass::Automatic && doomed.len() >= BATCH {
+                if doomed.len() >= batch {
                     break;
                 }
                 // Any version of mise deletes what has this name.
@@ -426,7 +456,7 @@ pub(super) fn collect(
     gc::sync_dir(&root.join("runtime/local"))?;
     // As for outputs: no build can reach them any more, so builds can run meanwhile.
     drop((records, workloads));
-    delete(&guard, doomed, &mut errors)?;
+    delete(&guard, doomed, pass.batch(), &mut errors)?;
     errors.result(removed)
 }
 
