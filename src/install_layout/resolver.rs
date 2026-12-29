@@ -1070,15 +1070,15 @@ pub(crate) fn guard_removal(path: &Path) -> Result<()> {
     )
 }
 
-/// Remove every version link in the installs root that names the installation
-/// `dir`, from whichever tool directory holds it (`age` and
-/// `aqua:FiloSottile/age` each have their own). Best effort: a link left behind
-/// dangles and is collected by the next rebuild.
-pub(crate) fn unlink_installation(dir: &Path) {
+/// Every version link in the installs root that names the installation `dir`, with its
+/// target, from whichever tool directory holds it (`age` and `aqua:FiloSottile/age` each
+/// have their own).
+pub(crate) fn version_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     let (Some(name), Some(root)) = (dir.file_name(), dir.parent().and_then(root_of_store)) else {
-        return;
+        return vec![];
     };
     let root = root.as_path();
+    let mut links = vec![];
     for tool in file::dir_subdirs(root).unwrap_or_default() {
         if is_reserved_dir(root, &tool) {
             continue;
@@ -1090,15 +1090,23 @@ pub(crate) fn unlink_installation(dir: &Path) {
             }
             // The whole target is compared, not its name: a link to the same
             // identity in another root's store has the same name.
-            let names_it = file::resolve_symlink(&entry)
-                .ok()
-                .flatten()
-                .is_some_and(|target| {
-                    target.file_name() == Some(name) && same_path(&tool_dir.join(&target), dir)
-                });
-            if names_it && let Err(err) = file::remove_dir_link(&entry) {
-                debug!("could not remove version link {}: {err:#}", entry.display());
+            if let Some(target) = file::resolve_symlink(&entry).ok().flatten()
+                && target.file_name() == Some(name)
+                && same_path(&tool_dir.join(&target), dir)
+            {
+                links.push((entry, target));
             }
+        }
+    }
+    links
+}
+
+/// Remove every version link that names the installation `dir`. Best effort: a
+/// link left behind dangles and is collected by the next rebuild.
+pub(crate) fn unlink_installation(dir: &Path) {
+    for (link, _) in version_links(dir) {
+        if let Err(err) = file::remove_dir_link(&link) {
+            debug!("could not remove version link {}: {err:#}", link.display());
         }
     }
     reset_cache();

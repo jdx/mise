@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# A failed reinstall leaves the installation it was to replace as it was:
+# https://github.com/jdx/mise/discussions/17817
+
+FIXTURES="$TMPDIR/fixtures"
+mkdir -p "$FIXTURES"
+publish() {
+  printf '#!/usr/bin/env bash\necho "%s"\n' "$1" >"$FIXTURES/keeper"
+  chmod +x "$FIXTURES/keeper"
+}
+no_leftovers() {
+  assert_empty "find '$MISE_DATA_DIR/installs' -name '*.mise-previous'"
+}
+start_http_server --dir "$FIXTURES"
+
+echo "=== a checksum mismatch ==="
+publish one
+cat >mise.toml <<EOF2
+[tools."http:keeper"]
+version = "1.0.0"
+url = "http://127.0.0.1:$HTTP_PORT/keeper"
+preuninstall = "echo removing keeper"
+EOF2
+touch mise.lock
+mise install
+assert "mise x -- keeper" "one"
+
+publish two
+assert_contains "mise install --force 2>&1 || true" "kept the previous installation"
+assert_fail "mise install --force" "hecksum"
+assert "mise x -- keeper" "one"
+assert "$MISE_DATA_DIR/installs/http-keeper/latest/keeper" "one"
+assert_contains "mise ls --installed http:keeper" "1.0.0"
+assert_contains "mise install 2>&1" "all tools are installed"
+no_leftovers
+
+echo "=== a reinstall that works replaces it ==="
+rm mise.lock
+mise install --force
+assert "mise x -- keeper" "two"
+no_leftovers
+
+echo "=== the uninstall hooks of the kept installation are kept too ==="
+rm "$FIXTURES/keeper"
+assert_fail "mise install --force"
+assert "mise x -- keeper" "two"
+assert_contains "mise uninstall http:keeper@1.0.0 2>&1" "removing keeper"
+assert_fail "test -e '$MISE_DATA_DIR/installs/http-keeper/1.0.0'"
+rm mise.toml
+
+echo "=== files that differ from mise.lock are not put back ==="
+publish three
+cat >mise.toml <<EOF2
+[settings]
+experimental = true
+verify_installs = true
+[tools."http:keeper"]
+version = "2.0.0"
+url = "http://127.0.0.1:$HTTP_PORT/keeper"
+EOF2
+touch mise.lock
+mise install
+assert_contains "cat mise.lock" "tree = "
+echo 'echo tampered' >>"$MISE_DATA_DIR/installs/http-keeper/2.0.0/keeper"
+rm "$FIXTURES/keeper"
+assert_fail "mise install" "differ from mise.lock"
+assert_fail "test -e '$MISE_DATA_DIR/installs/http-keeper/2.0.0'"
+no_leftovers
+rm mise.toml mise.lock
+
+echo "=== a plugin's install script that fails, or is interrupted ==="
+plugin="$MISE_DATA_DIR/plugins/baked"
+mkdir -p "$plugin/bin"
+printf '#!/usr/bin/env bash\necho 1.0.0\n' >"$plugin/bin/list-all"
+cat >"$plugin/bin/install" <<'EOF2'
+#!/usr/bin/env bash
+mkdir -p "$ASDF_INSTALL_PATH/bin"
+touch "$ASDF_INSTALL_PATH/partial"
+if [[ -n ${BAKED_HANG:-} ]]; then
+  touch "$BAKED_HANG"
+  sleep 60
+fi
+[[ -z ${BAKED_FAIL:-} ]] || exit 1
+rm "$ASDF_INSTALL_PATH/partial"
+# Works only where it was installed.
+echo "$ASDF_INSTALL_PATH" >"$ASDF_INSTALL_PATH/prefix"
+printf '#!/usr/bin/env bash\ncat "%s/prefix"\n' "$ASDF_INSTALL_PATH" >"$ASDF_INSTALL_PATH/bin/baked"
+chmod +x "$ASDF_INSTALL_PATH/bin/baked"
+EOF2
+chmod +x "$plugin"/bin/*
+baked="$MISE_DATA_DIR/installs/baked/1.0.0"
+mise install baked@1.0.0
+assert "mise x baked@1.0.0 -- baked" "$baked"
+
+assert_fail "BAKED_FAIL=1 mise install --force baked@1.0.0"
+assert "mise x baked@1.0.0 -- baked" "$baked"
+assert_fail "test -e '$baked/partial'"
+no_leftovers
+
+BAKED_HANG="$TMPDIR/hanging" mise install --force baked@1.0.0 &
+pid=$!
+for _ in $(seq 100); do
+  [[ -e "$TMPDIR/hanging" ]] && break
+  sleep 0.1
+done
+assert "test -e '$TMPDIR/hanging'"
+kill -INT "$pid"
+wait "$pid" || true
+assert "mise x baked@1.0.0 -- baked" "$baked"
+assert_fail "test -e '$baked/partial'"
+no_leftovers
+
+echo "=== what a killed mise left aside goes with the next install or uninstall ==="
+mkdir "$MISE_DATA_DIR/installs/baked/.1.0.0.mise-previous"
+assert_not_contains "mise ls --installed baked" "previous"
+mise install --force baked@1.0.0
+no_leftovers
+mkdir "$MISE_DATA_DIR/installs/baked/.1.0.0.mise-previous"
+mise uninstall baked@1.0.0
+no_leftovers
+
+echo "=== always_keep_install keeps the failed install instead ==="
+mise install baked@1.0.0
+assert_fail "MISE_ALWAYS_KEEP_INSTALL=1 BAKED_FAIL=1 mise install --force baked@1.0.0"
+assert "test -e '$baked/partial'"
+assert_not_contains "mise ls --installed baked" "1.0.0"
+mise install baked@1.0.0
+
+echo "=== a plugin with an uninstall script has already run it ==="
+printf '#!/usr/bin/env bash\n' >"$plugin/bin/uninstall"
+chmod +x "$plugin/bin/uninstall"
+assert_fail "BAKED_FAIL=1 mise install --force baked@1.0.0"
+assert_fail "test -e '$baked'"
+no_leftovers
+
+echo "=== the identity layout gets its receipt and version link back ==="
+rm "$plugin/bin/uninstall"
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+mise install baked@1.0.0
+dir="$(mise where baked@1.0.0)"
+receipt="$(cat "$(receipt_of "$dir")")"
+link="$(readlink "$MISE_DATA_DIR/installs/baked/1.0.0")"
+assert_fail "BAKED_FAIL=1 mise install --force baked@1.0.0"
+assert "mise where baked@1.0.0" "$dir"
+assert "mise x baked@1.0.0 -- baked" "$dir"
+assert "cat '$(receipt_of "$dir")'" "$receipt"
+assert "readlink '$MISE_DATA_DIR/installs/baked/1.0.0'" "$link"
+no_leftovers

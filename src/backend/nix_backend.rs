@@ -527,6 +527,11 @@ impl Backend for NixBackend {
         Ok(())
     }
 
+    /// Cleaning up retires the private copy the slot links to.
+    async fn can_restore_install(&self, _config: &Arc<Config>, _tv: &ToolVersion) -> bool {
+        false
+    }
+
     #[cfg(nix_store)]
     fn check_install_resources(&self, tv: &ToolVersion) -> Result<()> {
         // A wrong override or ownership mismatch must leave the existing

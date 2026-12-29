@@ -547,6 +547,19 @@ pub(crate) fn write_receipt(install_dir: &Path, receipt: &Receipt) -> Result<()>
     Ok(())
 }
 
+/// The catalog's receipt of `install_dir` as it is written, for [`restore_receipt`].
+pub(crate) fn receipt_text(install_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(receipt_path(install_dir)?).ok()
+}
+
+/// Write back the receipt of an installation that is in place again.
+pub(crate) fn restore_receipt(install_dir: &Path, text: &str) -> Result<()> {
+    match receipt_path(install_dir) {
+        Some(path) => write_file(&path, text),
+        None => Ok(()),
+    }
+}
+
 /// Whether the file at `path` is a mise receipt for the directory named `dir`.
 fn is_receipt_of(path: &Path, dir: &str) -> bool {
     std::fs::read_to_string(path)
