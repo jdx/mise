@@ -9,8 +9,10 @@ use std::process::{Command, Stdio};
 use eyre::{Result, WrapErr, bail};
 
 use super::{BootstrapFollowUp, BootstrapPart, bootstrap_part_name};
+use crate::config::Config;
 use crate::hash;
 use crate::system::bootstrap_user::{self, BootstrapUser};
+use crate::system::hooks::BootstrapHook;
 use crate::system::restart_gate;
 
 /// The exit code of a part that finished but left settings a person has to
@@ -74,13 +76,18 @@ pub(super) fn applied() -> impl Fn(&str) -> bool {
 /// and streams a copy of its configuration on stdin. The first part of each
 /// root run replaces `bootstrap-user/config` in mise's state directory,
 /// which only this account can read, with the copy, and `mise bootstrap --only <PART>` runs there, trusted,
-/// without hooks: the root bootstrap runs those.
+/// without hooks: the root bootstrap runs those, and starts this with `--hook`
+/// for one that belongs to the account.
 #[derive(Debug, usage_rs::Args)]
 #[usage(verbatim_doc_comment)]
 pub(super) struct BootstrapAsUser {
     /// The part to apply, as `--only` names it
-    #[usage(long, value_name = "PART")]
-    part: String,
+    #[usage(long, value_name = "PART", required_unless = "hook")]
+    part: Option<String>,
+
+    /// The hook to run instead of a part, as JSON
+    #[usage(long, value_name = "HOOK", conflicts = "part")]
+    hook: Option<String>,
 
     /// Show what would change without changing anything
     #[usage(long)]
@@ -109,6 +116,30 @@ pub(super) struct BootstrapAsUser {
     /// The root run this part belongs to; its first part replaces the copy
     #[usage(long, value_name = "ID")]
     run: String,
+}
+
+/// Run one bootstrap hook in the account's copy of the configuration
+///
+/// `mise bootstrap __as-user --hook` starts this there.
+#[derive(Debug, usage_rs::Args)]
+#[usage(verbatim_doc_comment)]
+pub(super) struct BootstrapRunHook {
+    /// The hook, as JSON
+    #[usage(value_name = "HOOK")]
+    hook: String,
+}
+
+impl BootstrapRunHook {
+    pub(super) async fn run(self) -> Result<()> {
+        if crate::system::sudo::is_root() {
+            bail!("this runs as the account a root bootstrap acts for, not as root");
+        }
+        let mut hook: BootstrapHook = serde_json::from_str(&self.hook)?;
+        // root names the file as it is in the checkout
+        hook.config_path = std::env::current_dir()?.join(hook.config_path);
+        let config = Config::get().await?;
+        hook.run(&*config).await
+    }
 }
 
 /// The flags of the root bootstrap that a part run as the account keeps.
@@ -397,13 +428,22 @@ impl BootstrapAsUser {
             after_tools: false,
         };
         let mut command = Command::new(std::env::current_exe()?);
-        if self.after_tools {
-            command.env(AFTER_TOOLS_ENV, "1");
+        command.arg("bootstrap");
+        if let Some(hook) = &self.hook {
+            // a mise that the hook starts is the account's own, not a part
+            command
+                .args(["__run-hook", hook])
+                .env_remove(bootstrap_user::AS_USER_ENV);
+        } else {
+            command
+                .args(["--yes", "--only", self.part.as_deref().unwrap_or_default()])
+                .args(flags.args())
+                .env(APPLIED_FILE_ENV, &applied_file);
+            if self.after_tools {
+                command.env(AFTER_TOOLS_ENV, "1");
+            }
         }
-        command.env(APPLIED_FILE_ENV, &applied_file);
         let status = command
-            .args(["bootstrap", "--yes", "--only", &self.part])
-            .args(flags.args())
             .current_dir(&workdir)
             .stdin(Stdio::null())
             // the copy is what the root bootstrap trusted
@@ -417,13 +457,21 @@ impl BootstrapAsUser {
             )
             .status()
             .wrap_err("running mise bootstrap")?;
+        let Some(part) = &self.part else {
+            // the hook's mise has printed the error, and its code means nothing here
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(crate::request_exit(1))
+            };
+        };
         if status.code() == Some(DEFERRED_EXIT_CODE) {
             return Err(crate::request_exit(DEFERRED_EXIT_CODE));
         }
         if !status.success() {
-            bail!("mise bootstrap --only {} failed with {status}", self.part);
+            bail!("mise bootstrap --only {part} failed with {status}");
         }
-        if self.part == bootstrap_part_name(&BootstrapPart::Dotfiles)
+        if *part == bootstrap_part_name(&BootstrapPart::Dotfiles)
             && !self.after_tools
             && std::fs::read_to_string(&applied_file)
                 .is_ok_and(|applied| applied.lines().any(|line| line == WAITING))
@@ -510,20 +558,51 @@ pub(super) fn run_part_deferring(
     }
 }
 
+/// Runs `hook` as `user` in the account's copy of the checkout, and waits for it.
+pub(super) fn run_hook(user: &BootstrapUser, hook: &BootstrapHook) -> Result<()> {
+    let mut hook = hook.clone();
+    // the account finds the file in its copy; one elsewhere keeps its path
+    if let Ok(path) = hook.config_path.strip_prefix(std::env::current_dir()?) {
+        hook.config_path = path.to_path_buf();
+    }
+    let name = format!("{} hook", hook.phase);
+    let args = ["--hook".to_string(), serde_json::to_string(&hook)?];
+    run_status(user, &name, &args, |_| {}).map(drop)
+}
+
 /// Runs `part` as `user` and returns its exit code: 0, or one of those above.
 fn run_part_status(user: &BootstrapUser, part: BootstrapPart, flags: PartFlags) -> Result<i32> {
     let name = bootstrap_part_name(&part);
+    let args = ["--part", &name]
+        .into_iter()
+        .chain(flags.args())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    run_status(user, &name, &args, |command| {
+        if restart_gate::forced() {
+            command.env(restart_gate::FORCE_ENV, "1");
+        }
+    })
+}
+
+/// Starts `mise bootstrap __as-user` with `args` as `user`, sends it the
+/// checkout, and returns its exit code: 0, or one of those above. `name` is
+/// what messages call it.
+fn run_status(
+    user: &BootstrapUser,
+    name: &str,
+    args: &[String],
+    prepare: impl FnOnce(&mut Command),
+) -> Result<i32> {
     info!("bootstrap: {name} as {}", user.name);
     let root = std::env::current_dir()?;
     let mut command = user.command(&std::env::current_exe()?)?;
     command
-        .args(["bootstrap", "__as-user", "--part", &name, "--run", run_id()])
-        .args(flags.args())
+        .args(["bootstrap", "__as-user", "--run", run_id()])
+        .args(args)
         .envs(crate::env::mise_env_for_child())
         .stdin(Stdio::piped());
-    if restart_gate::forced() {
-        command.env(restart_gate::FORCE_ENV, "1");
-    }
+    prepare(&mut command);
     let mut child = command.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
             eyre::eyre!(

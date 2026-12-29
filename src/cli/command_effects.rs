@@ -67,6 +67,8 @@ pub(super) const EFFECTS: &[(&str, SpecCommandEffect)] = &[
     ("bootstrap __inspect-system-files", Read),
     ("bootstrap __install-command-line-tools", Write),
     ("bootstrap __read-authorized-keys", Read),
+    // Runs one bootstrap hook as the account a root bootstrap acts for.
+    ("bootstrap __run-hook", Destructive),
     ("bootstrap accounts", Read),
     ("bootstrap accounts apply", Destructive),
     ("bootstrap accounts status", Read),

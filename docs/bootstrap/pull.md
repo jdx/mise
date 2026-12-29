@@ -105,7 +105,9 @@ sudo mise bootstrap pull install --repo ... --allowed-signers ... --user admin
 ```
 
 The bootstrap still runs as root, and parts that need root, such as system
-files, LaunchDaemons, system services, and hooks, run as root. With `--user`:
+files, LaunchDaemons, system services, and hooks, run as root. A hook with
+[`run_as = "bootstrap-user"`](/bootstrap.html#run-as) runs as the account. With
+`--user`:
 
 - The bootstrap sees the account as `SUDO_USER`, `SUDO_UID`, and `SUDO_GID`,
   as if the account had run `sudo mise bootstrap`, and as
@@ -137,14 +139,15 @@ In parts that run as root, `~` is root's home, not the account's. For example,
 `[bootstrap.files."~/app.conf"]` writes `/root/app.conf` on Linux, also with
 `--user`. Use [dotfiles](/dotfiles.html) for files in the account's home.
 
-### How per-user parts run
+### How per-user parts run {#as-user}
 
 For each per-user part, root starts a `mise` process as the account and sends
 it a copy of the checkout (without `.git`) on stdin. That process unpacks the
 copy into `bootstrap-user/config` inside its own
 [state directory](/directories.html), normally
 `~/.local/state/mise/bootstrap-user/config`, which only the account can read,
-and applies the part from there without hooks.
+and applies the part from there without hooks. A hook with
+[`run_as = "bootstrap-user"`](/bootstrap.html#run-as) runs in the same directory.
 
 The first per-user part of a run replaces that directory. Each later part
 updates only what changed in root's checkout since, for example in a hook: it

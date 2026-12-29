@@ -489,6 +489,37 @@ These hooks run on the machine being bootstrapped, so in a
 run on your own machine before and after a remote run, or around each host, see
 [`[bootstrap.remote.hooks]`](/bootstrap/remote-fleet.html#controller-hooks).
 
+### Run a hook as the bootstrap user {#run-as}
+
+When [pull mode](/bootstrap/pull.html#user) acts for an account, hooks run as
+root, from a checkout that the account cannot read. Set `run_as` on a hook that
+belongs to the account, such as a script that writes to its home:
+
+```toml
+[bootstrap.hooks.post-tools]
+run = "./scripts/setup-account.sh"
+run_as = "bootstrap-user"
+```
+
+Root then runs the hook the way it runs the account's other parts: as the
+account, in [the account's copy of the checkout](/bootstrap/pull.html#as-user),
+with `HOME` and `USER` from its account entry. The command can read other files
+in the repository, <code v-pre>{{ config_root }}</code> is that copy, and
+`mise exec --` finds the tools that the account's `[tools]` step installed. To
+run a task as the account, start it from the hook, as in
+`run = "mise run setup-account"`.
+
+When the account runs `mise bootstrap` itself, or
+[`mise bootstrap remote`](/bootstrap/remote.html) logs in as it, hooks already
+run as the account and `run_as` changes nothing. When root runs the bootstrap
+and acts for no account, as in pull mode without `--user` or with
+`sudo mise bootstrap`, a run that includes such a hook fails before it applies
+anything. A dry run prints the account after the command.
+
+mise versions without `run_as` warn about an unknown key and run the hook as
+root, so set [`min_version`](/configuration.html#minimum-mise-version) in a
+configuration that uses it.
+
 ## The bootstrap task
 
 After the other parts, `mise bootstrap` runs the task named `bootstrap` if one
