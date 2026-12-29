@@ -120,7 +120,9 @@ assert_fail_contains "MISE_OFFLINE=1 mise install --shared $PWD/shared nix:jq@1.
 assert_fail_contains "MISE_NIX_ROOT=/nix MISE_OFFLINE=1 mise install --locked" "outside /nix"
 assert_fail_contains "MISE_NIX_ROOT=/very-long-private-installation-path-which-cannot-fit MISE_OFFLINE=1 mise install --locked" "such as /mise"
 # A custom store can serve more than one data directory.
-managed=$(mktemp -d "$(dirname "$HOME")/m.XXXXXX")
+# Short, so that the store fits in $managed/d even under macOS /private/tmp.
+managed=$(dirname "$HOME")/m
+mkdir -m 700 "$managed"
 # First-install dry runs must check the prospective store without creating DATA.
 assert_succeed "MISE_DATA_DIR=d MISE_OFFLINE=1 mise install --locked --dry-run"
 assert_directory_not_exists "$PWD/d"

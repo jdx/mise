@@ -282,7 +282,7 @@ mod tests {
     fn top_level_keys_come_from_the_schema() {
         let keys = values("", None);
         for key in ["env", "tools", "tasks", "settings", "vars"] {
-            assert!(keys.contains(&key.to_string()), "{key} missing: {keys:?}");
+            assert!(keys.iter().any(|i| i == key), "{key} missing: {keys:?}");
         }
         let tools = candidates("to", None)
             .into_iter()
@@ -294,11 +294,11 @@ mod tests {
     #[test]
     fn settings_follow_refs() {
         let keys = values("settings.", None);
-        assert!(keys.contains(&"settings.jobs".to_string()), "{keys:?}");
-        assert!(keys.contains(&"settings.python".to_string()), "{keys:?}");
+        assert!(keys.iter().any(|i| i == "settings.jobs"), "{keys:?}");
+        assert!(keys.iter().any(|i| i == "settings.python"), "{keys:?}");
         let python = values("settings.python.", None);
         assert!(
-            python.contains(&"settings.python.uv_venv_auto".to_string()),
+            python.iter().any(|i| i == "settings.python.uv_venv_auto"),
             "{python:?}"
         );
     }
@@ -307,7 +307,7 @@ mod tests {
     fn deprecated_keys_are_not_offered() {
         let keys = values("settings.", None);
         assert!(
-            !keys.contains(&"settings.legacy_version_file".to_string()),
+            !keys.iter().any(|i| i == "settings.legacy_version_file"),
             "{keys:?}"
         );
     }
@@ -316,10 +316,10 @@ mod tests {
     fn tool_options_follow_additional_properties() {
         let keys = values("tools.node.", None);
         assert!(
-            keys.contains(&"tools.node.postinstall".to_string()),
+            keys.iter().any(|i| i == "tools.node.postinstall"),
             "{keys:?}"
         );
-        assert!(keys.contains(&"tools.node.version".to_string()), "{keys:?}");
+        assert!(keys.iter().any(|i| i == "tools.node.version"), "{keys:?}");
     }
 
     #[test]
@@ -342,9 +342,9 @@ mod tests {
         assert_eq!(values("tools.", Some(&file)), vec!["tools.node"]);
         assert_eq!(values("env.", Some(&file)), vec!["env.FOO", "env._"]);
         let build = values("tasks.build.", Some(&file));
-        assert!(build.contains(&"tasks.build.run".to_string()), "{build:?}");
+        assert!(build.iter().any(|i| i == "tasks.build.run"), "{build:?}");
         assert!(
-            build.contains(&"tasks.build.depends".to_string()),
+            build.iter().any(|i| i == "tasks.build.depends"),
             "{build:?}"
         );
     }
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(values("tasks.", Some(&file)), [r#"tasks."hello.sh""#]);
         let task = values(r#"tasks."hello.sh"."#, Some(&file));
         assert!(
-            task.contains(&r#"tasks."hello.sh".run"#.to_string()),
+            task.iter().any(|i| i == r#"tasks."hello.sh".run"#),
             "{task:?}"
         );
     }

@@ -16,7 +16,7 @@ use std::hash::Hash;
 
 impl Task {
     pub fn is_match(&self, pat: &str) -> bool {
-        if self.name == pat || self.aliases.contains(&pat.to_string()) {
+        if self.name == pat || self.aliases.iter().any(|i| i == pat) {
             return true;
         }
 
@@ -49,7 +49,7 @@ impl Task {
             strip(&self.name) == strip(pat)
         };
 
-        matches || self.aliases.contains(&pat.to_string())
+        matches || self.aliases.iter().any(|i| i == pat)
     }
 }
 

@@ -570,6 +570,10 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.ssh.authorized_keys.<key>.key_files` (`string[]`): files of authorized_keys lines, such as .pub files, relative to the declaring config file or starting with ~/; blank lines and # comments are skipped.
 - `bootstrap.ssh.authorized_keys.<key>.mode` (`"ensure" | "exact"`): "ensure" adds the declared keys and keeps the others; "exact" writes only the declared keys and removes every other one, after a backup.
 - `bootstrap.ssh.authorized_keys.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
+- `bootstrap.ssh.hardware_keys` (`table`): an SSH key each user holds in this machine's hardware, keyed by user name: the Secure Enclave on macOS, the TPM on Linux; created when missing, never replaced or deleted.
+- `bootstrap.ssh.hardware_keys.<key>` (`table`): an SSH key one user holds in this machine's hardware.
+- `bootstrap.ssh.hardware_keys.<key>.name` (`string`): file name of the key in the user's ~/.ssh; the public key is this name with .pub. Default: `"id_hardware"`.
+- `bootstrap.ssh.hardware_keys.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.ssh.config` (`table`): Host entries mise keeps in a marked region of the current user's ~/.ssh/config, keyed by the Host pattern, such as "*" or "ci-* !ci-old".
 - `bootstrap.ssh.config.<key>` (`table`): one Host entry in ~/.ssh/config.
 - `bootstrap.ssh.config.<key>.hostname` (`string`): HostName: the real host name or address to connect to.
@@ -578,6 +582,7 @@ empty without `allow_empty`; fnox runs only when a template needs the value.
 - `bootstrap.ssh.config.<key>.identity_agent` (`string`): IdentityAgent: the agent socket to use, such as ~/.ssh/tpm-agent.sock; "secretive" and "1password" name those apps' macOS sockets, and "none" turns the agent off.
 - `bootstrap.ssh.config.<key>.identity_file` (`string`): IdentityFile: the key to offer; for a key held by an agent, the .pub file picks it.
 - `bootstrap.ssh.config.<key>.identities_only` (`boolean`): IdentitiesOnly: offer only the configured identity, not every key the agent holds.
+- `bootstrap.ssh.config.<key>.security_key_provider` (`string`): SecurityKeyProvider: the library that reaches a security key; /usr/lib/ssh-keychain.dylib is the Mac's Secure Enclave.
 - `bootstrap.ssh.config.<key>.os` (`string | string[]`): OS or OS/arch selectors; entries on other platforms are skipped.
 - `bootstrap.tools` (`table`): tools that mise bootstrap installs as another account, keyed by account name.
 - `bootstrap.tools.<account>` (`table`): tools that mise bootstrap installs as another account, with that account's home and environment.
@@ -1437,6 +1442,33 @@ os = ["macos"]
 key_files = ["keys/bamboo-tpm.pub"]
 ```
 
+### `bootstrap.ssh.hardware_keys`
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy] # ~deploy/.ssh/id_hardware.pub
+```
+
+### `bootstrap.ssh.hardware_keys.<key>`
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy]
+name = "id_ecdsa_tpm" # ~deploy/.ssh/id_ecdsa_tpm.pub
+```
+
+### `bootstrap.ssh.hardware_keys.<key>.name`
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy]
+name = "id_ecdsa_tpm"
+```
+
+### `bootstrap.ssh.hardware_keys.<key>.os`
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy]
+os = ["linux"]
+```
+
 ### `bootstrap.ssh.config`
 
 ```toml
@@ -1484,6 +1516,15 @@ identity_agent = "secretive" # or "1password", "none", or a socket path
 [bootstrap.ssh.config."mac-ci-*"]
 identity_agent = "~/.ssh/tpm-agent.sock"
 identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+```
+
+### `bootstrap.ssh.config.<key>.security_key_provider`
+
+```toml
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_file = "~/.ssh/id_hardware"
+security_key_provider = "/usr/lib/ssh-keychain.dylib"
 ```
 
 ### `bootstrap.ssh.config.<key>.os`
