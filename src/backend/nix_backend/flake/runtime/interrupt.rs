@@ -87,19 +87,23 @@ impl Drop for Build {
 /// also those that jdix still starts before it notices.
 fn watch() {
     let mut asked = None;
-    let mut ended = Vec::new();
+    let mut reaper = Reaper::new();
     loop {
         let (mut builds, _) = CHANGED
             .wait_timeout_while(builds(), TICK, |builds| builds.count != 0)
             .unwrap_or_else(|err| err.into_inner());
         if builds.count == 0 {
             builds.watched = false;
+            drop(builds);
+            if let Ok(processes) = Processes::read() {
+                processes.reap_sandboxes();
+            }
             return;
         }
         drop(builds);
         if !wind_down::requested() {
             asked = None;
-            reap_watchers(&mut ended);
+            reaper.run();
             continue;
         }
         let asked = *asked.get_or_insert_with(Instant::now);
@@ -168,9 +172,26 @@ impl Process {
     /// Whether it has ended and waits for its parent. A process whose first thread ended
     /// looks the same, but still has others.
     fn is_dead(&self, pid: i32) -> bool {
-        matches!(self.state, 'Z' | 'X')
-            && fs::read_dir(format!("/proc/{pid}/task")).map_or(true, |tasks| tasks.count() <= 1)
+        matches!(self.state, 'Z' | 'X') && !has_threads(count_tasks(pid))
     }
+}
+
+fn count_tasks(pid: i32) -> io::Result<usize> {
+    let tasks = fs::read_dir(format!("/proc/{pid}/task"))?;
+    Ok(tasks.collect::<io::Result<Vec<_>>>()?.len())
+}
+
+/// Whether a process whose first thread ended has others. If that can't be told, it does.
+fn has_threads(tasks: io::Result<usize>) -> bool {
+    match tasks {
+        Ok(tasks) => tasks > 1,
+        Err(err) => !is_gone(&err),
+    }
+}
+
+/// Whether reading a file of a process failed because there is no such process any more.
+fn is_gone(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
 }
 
 /// How many PID namespaces a process is in, counted from the one of `/proc`.
@@ -207,9 +228,7 @@ impl Processes {
                     all.insert(pid, process);
                 }
                 // It ended after the folder was read.
-                Err(err)
-                    if err.kind() == io::ErrorKind::NotFound
-                        || err.raw_os_error() == Some(libc::ESRCH) => {}
+                Err(err) if is_gone(&err) => {}
                 Err(err) => return Err(err),
             }
         }
@@ -239,6 +258,23 @@ impl Processes {
         self.all
             .iter()
             .any(|(pid, process)| self.descends(*pid) != Some(false) && !process.is_dead(*pid))
+    }
+
+    /// The first process of a sandbox can end after Bubblewrap's outer one, and then
+    /// becomes a child of mise that nothing else reaps. What mise starts itself, and may
+    /// still wait for, is in the PID namespace of mise.
+    fn reap_sandboxes(&self) {
+        let Some(outside) = namespaces(self.own) else {
+            return;
+        };
+        for (pid, process) in &self.all {
+            if process.parent == self.own
+                && process.is_dead(*pid)
+                && namespaces(*pid).is_some_and(|inside| inside > outside)
+            {
+                reap(*pid);
+            }
+        }
     }
 
     /// Kill the first process of each sandbox that Bubblewrap made for this mise. Its
@@ -298,37 +334,65 @@ fn kill(pid: i32, expected: &Process) -> io::Result<()> {
     Ok(())
 }
 
-/// jdix starts a small shell beside each sandbox, in a session of its own. It outlives its
-/// parent for a moment, so it becomes a child of mise, and nothing else would reap it.
-/// Commands that mise runs itself are reaped by who started them, long before the second
-/// time that this sees them.
-fn reap_watchers(ended: &mut Vec<(i32, u64)>) {
-    const EVERY: Duration = Duration::from_secs(5);
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|err| err.into_inner());
-    if last.is_some_and(|last| last.elapsed() < EVERY) {
-        return;
+/// Never waits for a living process.
+fn reap(pid: i32) {
+    // SAFETY: no status pointer.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+}
+
+/// Reap what a sandbox leaves behind, so that a long build doesn't fill the process table.
+struct Reaper {
+    last: Instant,
+    shells: Vec<(i32, u64, Instant)>,
+}
+
+impl Reaper {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            shells: Vec::new(),
+        }
     }
-    *last = Some(Instant::now());
-    let Ok(processes) = Processes::read() else {
-        return;
-    };
-    let now: Vec<_> = processes
-        .all
-        .iter()
-        .filter(|(pid, process)| {
+
+    /// Reads the process table at most once a second.
+    fn run(&mut self) {
+        if self.last.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last = Instant::now();
+        if let Ok(processes) = Processes::read() {
+            processes.reap_sandboxes();
+            self.reap_shells(&processes);
+        }
+    }
+
+    /// jdix starts a small shell beside each sandbox, in a session of its own. It outlives
+    /// its parent for a moment, so it becomes a child of mise, and nothing else would reap
+    /// it. Commands that mise runs itself are reaped by who started them, long before this
+    /// does it.
+    fn reap_shells(&mut self, processes: &Processes) {
+        const AFTER: Duration = Duration::from_secs(5);
+        let dead = processes.all.iter().filter(|(pid, process)| {
             process.parent == processes.own
                 && process.session == **pid
                 && matches!(process.name.as_str(), "sh" | "bash" | "dash" | "busybox")
                 && process.is_dead(**pid)
-        })
-        .map(|(pid, process)| (*pid, process.started))
-        .collect();
-    for (pid, _) in now.iter().filter(|process| ended.contains(process)) {
-        // SAFETY: no status pointer. Never waits for a living process.
-        unsafe { libc::waitpid(*pid, std::ptr::null_mut(), libc::WNOHANG) };
+        });
+        let mut shells = Vec::new();
+        for (pid, process) in dead {
+            let known = self
+                .shells
+                .iter()
+                .find(|(known, started, _)| (known, started) == (pid, &process.started));
+            let since = known.map_or_else(Instant::now, |(_, _, since)| *since);
+            if since.elapsed() >= AFTER {
+                reap(*pid);
+            } else {
+                shells.push((*pid, process.started, since));
+            }
+        }
+        self.shells = shells;
     }
-    *ended = now;
 }
 
 #[cfg(test)]
@@ -380,6 +444,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_a_missing_process_has_no_threads() {
+        assert!(!has_threads(Ok(1)) && has_threads(Ok(2)));
+        let error = |code| Err(io::Error::from_raw_os_error(code));
+        assert!(!has_threads(error(libc::ENOENT)));
+        assert!(has_threads(error(libc::EMFILE)));
+        assert!(has_threads(error(libc::EACCES)));
+    }
+
     // In a process of its own, as it looks at all children.
     #[test]
     fn a_detached_grandchild_counts_until_it_ends() {
@@ -398,7 +471,7 @@ mod tests {
         assert!(confirm_gone().is_err());
         let build = build();
         confirm_gone().unwrap();
-        let script = "setsid sh -c 'trap \"\" TERM INT HUP; echo $$; exec sleep 0.3' &";
+        let script = "setsid sh -c 'trap \"\" TERM INT HUP; echo $$; exec sleep 0.2' &";
         let output = std::process::Command::new("sh")
             .args(["-c", script])
             .stdout(std::process::Stdio::null())

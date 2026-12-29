@@ -104,6 +104,10 @@ pub fn termination_signal() -> Option<i32> {
 /// parent sees the same status as without a [`Guard`].
 pub fn exit_if_terminated() {
     if let Some(signal) = termination_signal() {
+        // The first process of a container can't end itself with a signal.
+        if std::process::id() == 1 {
+            std::process::exit(128 + signal);
+        }
         let _ = signal_hook::low_level::emulate_default_handler(signal);
     }
 }
@@ -127,8 +131,12 @@ mod termination {
     extern "C" fn note(signal: libc::c_int) {
         if TERMINATION.swap(signal, Ordering::SeqCst) != 0 {
             // The second one. It is blocked until this returns, and then ends mise.
-            // SAFETY: both calls are async-signal-safe.
+            // SAFETY: all calls are async-signal-safe.
             unsafe {
+                // The signal would do nothing there, see `exit_if_terminated`.
+                if libc::getpid() == 1 {
+                    libc::_exit(128 + signal);
+                }
                 libc::signal(signal, libc::SIG_DFL);
                 libc::raise(signal);
             }
