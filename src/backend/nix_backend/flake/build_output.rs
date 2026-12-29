@@ -5,7 +5,7 @@
 use crate::config::Settings;
 use crate::file::display_path;
 use jdix_core::progress::{Event, Outcome, Sink, TaskId, scoped};
-use mise_util::redactions::redact_output;
+use mise_util::redactions::{redact_cut_output, redact_output};
 use std::collections::{HashMap, VecDeque};
 use std::fs::DirBuilder;
 use std::io::Write;
@@ -27,6 +27,9 @@ const TAIL: usize = 25;
 /// How much of a line of output is shown while the build runs, and in the end.
 const SHORT_LINE: usize = 80;
 const LONG_LINE: usize = 500;
+/// jdix drops the rest of a line that has more bytes.
+const MAX_LINE: usize = 64 << 10;
+const MISSING: &str = "… [mise did not get the rest of this line]";
 
 /// Run `build`, which starts builders on this thread or in jdix's own workers,
 /// and tell the user about them.
@@ -42,8 +45,9 @@ pub(super) fn reported<T>(build: impl FnOnce() -> T) -> T {
             let output = output.clone();
             move || {
                 while wait.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
-                    let lines = output.lock().tick(Instant::now());
-                    lines.iter().for_each(Line::print);
+                    // Printed under the lock, so that no build is done before its line.
+                    let mut builds = output.lock();
+                    builds.tick(Instant::now()).iter().for_each(Line::print);
                 }
             }
         });
@@ -65,17 +69,10 @@ impl Sink for Output {
     fn event(&self, event: &Event) {
         let mut builds = self.lock();
         // A build that Ctrl-C stopped did not fail, and its log goes.
-        if let Event::Finish {
-            id,
-            outcome: Outcome::Failed,
-        } = event
-            && crate::ui::ctrlc::is_cancelled()
-        {
-            builds.running.remove(id);
+        if crate::ui::ctrlc::is_cancelled() && builds.is_failure(event) {
             return;
         }
         let lines = builds.event(event, Instant::now());
-        drop(builds);
         lines.iter().for_each(Line::print);
     }
 }
@@ -138,11 +135,17 @@ impl Builds {
                 _ => vec![],
             },
             Event::Log { id, line } => {
+                let is_cut = line.len() >= MAX_LINE;
+                let line = plain(line);
                 // Messages to Nix about the phase of the build.
                 if line.trim_start().starts_with("@nix {") {
                     return vec![];
                 }
-                let line = plain(line);
+                // The whole line, before anything shortens it.
+                let line = match is_cut {
+                    true => redact_cut_output(&line, 64) + MISSING,
+                    false => redact_output(&line),
+                };
                 match self.running.get_mut(id) {
                     Some(build) if self.verbose => {
                         vec![Line::Info(format!("{}> {line}", build.name))]
@@ -160,6 +163,22 @@ impl Builds {
                 None => vec![],
             },
             _ => vec![],
+        }
+    }
+
+    /// Whether `event` only says that a build failed. Forgets that build.
+    fn is_failure(&mut self, event: &Event) -> bool {
+        match event {
+            Event::Finish {
+                id,
+                outcome: Outcome::Failed,
+            } => {
+                self.running.remove(id);
+                true
+            }
+            // What jdix says once a build is over, such as which one failed.
+            Event::Log { id, .. } => !self.running.contains_key(id),
+            _ => false,
         }
     }
 
@@ -203,7 +222,7 @@ impl Build {
             };
         }
         if let Some(log) = &mut self.log
-            && let Err(err) = writeln!(log, "{}", redact_output(&line))
+            && let Err(err) = writeln!(log, "{line}")
         {
             debug!("cannot write the log of {}: {err}", self.name);
             self.log = None;
@@ -241,7 +260,8 @@ impl Build {
                 text.push_str(&format!("\n  {}", cut(line, LONG_LINE)));
             }
         }
-        let cut_off = self.lines > shown || self.tail.iter().any(|line| line.len() > LONG_LINE);
+        let is_long = |line: &String| line.chars().count() > LONG_LINE;
+        let cut_off = self.lines > shown || self.tail.iter().any(is_long);
         if cut_off && let Some(log) = self.log {
             match log.keep() {
                 Ok((_, path)) => {
@@ -410,6 +430,89 @@ mod tests {
     }
 
     #[test]
+    fn a_build_that_was_stopped_leaves_nothing_to_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builds = builds(dir.path(), false);
+        let now = Instant::now();
+        let start = start("building bad-1", None);
+        assert!(!builds.is_failure(&start));
+        builds.event(&start, now);
+        assert!(!builds.is_failure(&log("line")));
+        builds.event(&log("line"), now);
+        assert!(!builds.is_failure(&finish(Outcome::Done)));
+        assert!(builds.is_failure(&finish(Outcome::Failed)));
+        assert!(builds.running.is_empty());
+        assert!(builds.is_failure(&log("bad-1.drv failed to build")));
+        assert_eq!(builds.logs.read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_shortened_line_shows_no_part_of_a_secret() {
+        const SECRET: &str = "registered-build-output-secret";
+        {
+            use mise_util::redactions::GLOBAL_REDACTOR;
+            let mut redactor = GLOBAL_REDACTOR.lock().unwrap();
+            *redactor = redactor.with_additional([SECRET.to_string()]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let shows = |text: &str| {
+            for part in ["reg", "user", "hunter"] {
+                assert!(!text.contains(part), "{text}");
+            }
+        };
+        for secret in [SECRET, "https://user:hunter2hunter2@host/file"] {
+            for limit in [SHORT_LINE, LONG_LINE, MAX_LINE] {
+                // It starts before the limit and ends after it.
+                for before in [4, 10, 20] {
+                    let start_of_line = "-".repeat(limit - before);
+                    let mut line = format!("{start_of_line}{secret} and more");
+                    // As jdix does.
+                    line.truncate(MAX_LINE);
+                    let mut builds = builds(dir.path(), false);
+                    builds.event(&start("building bad-1", None), now);
+                    builds.event(&log(line.clone()), now);
+                    let running = builds.tick(now + FIRST_WAIT);
+                    let failed = builds.event(&finish(Outcome::Failed), now);
+                    let [Line::Info(running)] = &running[..] else {
+                        panic!("{running:?}");
+                    };
+                    let [Line::Failure(failed)] = &failed[..] else {
+                        panic!("{failed:?}");
+                    };
+                    shows(running);
+                    shows(failed);
+                    for file in builds.logs.read_dir().into_iter().flatten().flatten() {
+                        let kept = std::fs::read_to_string(file.path()).unwrap();
+                        shows(&kept);
+                        assert_eq!(kept.trim_end().ends_with(MISSING), limit == MAX_LINE);
+                        std::fs::remove_file(file.path()).unwrap();
+                    }
+                    builds.verbose = true;
+                    builds.event(&start("building bad-1", None), now);
+                    let shown = builds.event(&log(line), now);
+                    let [Line::Info(shown)] = &shown[..] else {
+                        panic!("{shown:?}");
+                    };
+                    shows(shown);
+                    assert_eq!(shown.ends_with(MISSING), limit == MAX_LINE);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_whole_line_of_wide_characters_needs_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builds = builds(dir.path(), false);
+        let now = Instant::now();
+        builds.event(&start("building bad-1", None), now);
+        builds.event(&log("字".repeat(LONG_LINE)), now);
+        let failed = builds.event(&finish(Outcome::Failed), now);
+        assert!(!format!("{failed:?}").contains("The whole log"));
+    }
+
+    #[test]
     fn verbose_shows_the_output_as_it_comes() {
         let dir = tempfile::tempdir().unwrap();
         let mut builds = builds(dir.path(), true);
@@ -418,7 +521,7 @@ mod tests {
         let shown = builds.event(&log("10%\r20%\r\u{7}30%\r"), now);
         assert_eq!(shown, info("hello-1> 30%"));
         assert_eq!(
-            builds.event(&log("@nix { \"action\": \"setPhase\" }"), now),
+            builds.event(&log("10%\r@nix { \"action\": \"setPhase\" }"), now),
             []
         );
         let failed = builds.event(&finish(Outcome::Failed), now);

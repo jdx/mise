@@ -696,9 +696,10 @@ outputs (such as source tarballs) over HTTPS and verify their pinned hashes,
 and build remaining derivations locally in a sandbox with no network,
 credentials, or home directory (Bubblewrap on Linux, Seatbelt on macOS). Before
 starting, mise lists what it plans to download and says how many packages it
-builds. It then names each build as it starts. The output of a build is only
-shown if it fails: the last lines, and where the whole log is. To see all of it,
-use `--verbose`.
+builds. It then names each build as it starts. A build that runs for long shows
+the last line of its output from time to time. If a build fails, mise shows the
+last lines and where the whole log is. To see all output, use `--verbose`. mise
+only gets the first 64 KiB of a line, and says so where the rest is missing.
 
 There is one exception to the missing network: dependencies that mise cannot
 download itself, such as npm packages, are downloaded by their own builder and
