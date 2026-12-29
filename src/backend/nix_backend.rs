@@ -382,7 +382,13 @@ impl Backend for NixBackend {
             false => error,
         };
         #[cfg(nix_store)]
-        let output = output.map_err(unreachable);
+        let output = output.map_err(unreachable).map_err(|error| {
+            if platform == self.get_platform_key() {
+                error
+            } else {
+                catalog::not_known(error, &platform)
+            }
+        });
         let output = output?;
         #[cfg(nix_store)]
         let output = if !build {
