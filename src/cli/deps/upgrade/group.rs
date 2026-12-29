@@ -18,7 +18,7 @@ use super::pins::Pin;
 use super::planner::Planner;
 use super::{
     DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, bump, custom,
-    discover, pins, planner, publishing_token_vars, uv,
+    discover, pins, planner, poetry, publishing_token_vars, uv,
 };
 use crate::config::Config;
 use crate::deps::DepsCommand;
@@ -43,7 +43,7 @@ pub(in crate::cli) fn excluding_paths() -> String {
 /// Whether `age_exclude` can exempt a package of `provider`. These look for
 /// releases themselves, with one age for all.
 pub(in crate::cli) fn exempts_packages(provider: &str) -> bool {
-    !matches!(provider, "bundler" | "uv")
+    !matches!(provider, "bundler" | "poetry" | "uv")
 }
 
 /// Which of a provider's packages a group takes.
@@ -359,6 +359,7 @@ pub(in crate::cli) async fn package_names(
         "go" => Some(go_modules(&read(&lock.manifest)?)),
         "bundler" => Some(locked_gems(&read(&lock.lockfile)?)),
         "uv" => Some(uv::locked_names(&read(&lock.lockfile)?)?),
+        "poetry" => Some(poetry::locked_names(&read(&lock.lockfile)?)?),
         _ => None,
     })
 }
@@ -910,7 +911,7 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
             return plan_go_bump(lock, only, req).await;
         }
         if !super::bumps(provider) {
-            bail!("bump needs the cargo, npm, go, bundler or uv provider, not {provider}");
+            bail!("bump needs the cargo, npm, go, bundler, uv or poetry provider, not {provider}");
         }
         return plan_bump(provider, lock, only, req).await;
     }
@@ -1265,6 +1266,7 @@ async fn plan_bump(
         let locked = match provider {
             "bundler" => locked_gems(&text),
             "uv" => uv::locked_names(&text)?,
+            "poetry" => poetry::locked_names(&text)?,
             _ => locked_names(&text)?,
         };
         let names = if whole_refresh {
@@ -1324,11 +1326,11 @@ async fn plan_bump(
         let plan = lock
             .plan(only.as_deref().unwrap_or_default(), &env, &remove)
             .await?;
-        // Bundler and uv find releases that fit together, so without the held
+        // Bundler, uv and Poetry find releases that fit together, so without the held
         // packages another one can go further than it did next to them.
         let further = plan.changes.iter().filter(|change| change.breaking);
         let further: BTreeSet<_> = further.map(|change| change.name.clone()).collect();
-        if matches!(provider, "bundler" | "uv")
+        if matches!(provider, "bundler" | "uv" | "poetry")
             && !held.is_empty()
             && !further.is_empty()
             && let Some(names) = &mut only

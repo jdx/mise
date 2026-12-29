@@ -55,22 +55,22 @@ and cross major versions. To keep a request such as `node = "24"`,
 [start with a restricted group](/dev-tools/update-migration.html#pilot).
 Otherwise, mise considers the following groups when their inputs exist.
 
-| Pull request                  | What it updates                                                                                                                               |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools                            |
-| `mise/upgrade-<manager>`      | Dependencies of `cargo`, `npm`, `bundler` and `uv`, including new major versions, when a manifest and lockfile exist in the project directory |
-| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)                                 |
-| `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions                            |
-| `mise/upgrade-nuget`          | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions                          |
-| `mise/upgrade-maven`          | [Maven packages](/dev-tools/deps.html#maven), including new major versions                                                                    |
-| `mise/upgrade-gradle`         | [Gradle packages](/dev-tools/deps.html#gradle) and the Gradle wrapper, including new major versions                                           |
-| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                                          |
-| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                                                    |
-| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                                                  |
-| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                                                 |
-| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch                                        |
-| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                                             |
-| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions                                  |
+| Pull request                  | What it updates                                                                                                                                         |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools                                      |
+| `mise/upgrade-<manager>`      | Dependencies of `cargo`, `npm`, `bundler`, `poetry` and `uv`, including new major versions, when a manifest and lockfile exist in the project directory |
+| `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)                                           |
+| `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions                                      |
+| `mise/upgrade-nuget`          | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions                                    |
+| `mise/upgrade-maven`          | [Maven packages](/dev-tools/deps.html#maven), including new major versions                                                                              |
+| `mise/upgrade-gradle`         | [Gradle packages](/dev-tools/deps.html#gradle) and the Gradle wrapper, including new major versions                                                     |
+| `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                                                    |
+| `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                                                              |
+| `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                                                            |
+| `mise/upgrade-helm`           | [Charts a Helm chart depends on](/dev-tools/deps.html#helm), in `Chart.yaml` and `Chart.lock`                                                           |
+| `mise/upgrade-git-submodule`  | [Submodules](/dev-tools/deps.html#git-submodules), to a newer tag or the newest commit of their branch                                                  |
+| `mise/upgrade-nix`            | The inputs in [`flake.lock`](/dev-tools/deps.html#nix-flakes), on Linux and macOS                                                                       |
+| `mise/upgrade-terraform`      | [Terraform and OpenTofu](/dev-tools/deps.html#terraform) providers and modules, including new major versions                                            |
 
 With these built-in groups:
 
@@ -659,7 +659,7 @@ them, the old and new versions:
 - Packages in a lockfile list the advisories from [OSV.dev](https://osv.dev)
   that affect only the old version. NuGet packages from nuget.org and GitHub
   Actions with a version do too.
-- Lockfile updates (`Cargo.lock`, `uv.lock`, `Gemfile.lock`, `go.mod`, and
+- Lockfile updates (`Cargo.lock`, `uv.lock`, `poetry.lock`, `Gemfile.lock`, `go.mod`, and
   JavaScript lockfiles) include a table of packages whose versions moved, so an
   update touching only a lockfile still shows what changed.
 - GitHub Actions and Docker images are shown by version or tag (with the first
