@@ -213,8 +213,26 @@ mise -C . version
 assert_succeed "test -e '$HOME/late-gem-ran'"
 assert_directory_exists "$installs/ruby/3.3.9"
 
-# Without that gem it goes.
+# When it cannot tell, it keeps the Ruby and looks again later, not on every command.
+# Root can read any directory.
+if [[ $(id -u) != 0 ]]; then
+  cat >"$HOME/late-gem" <<EOF
+#!/bin/sh
 rm -r "$installs/gem-late"
+mkdir -p "$installs/locked/1.0.0"
+chmod 000 "$installs/locked"
+EOF
+  expire_receipts
+  output="$(mise -C . version 2>&1)"
+  chmod 755 "$installs/locked"
+  assert_contains_text "$output" "cannot tell whether anything runs on ruby@3.3.9"
+  assert_directory_exists "$installs/ruby/3.3.9"
+  assert "jq '[.entries[] | select(.remove_after == 0)] | length' '$MISE_STATE_DIR/tool-purgatory.json'" "0"
+  rm -r "$installs/locked"
+fi
+
+# Without that gem it goes.
+rm -rf "$installs/gem-late"
 printf '#!/bin/sh\n' >"$HOME/late-gem"
 expire_receipts
 mise -C . version

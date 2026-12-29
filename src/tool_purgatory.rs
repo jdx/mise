@@ -359,8 +359,16 @@ pub async fn auto_prune() -> Result<()> {
     let mut held = HashSet::new();
     // A hook, another process or a reinstall can have put an environment or gem on it
     // since the scan above.
-    let still_runs_an_env = |tv: &ToolVersion| -> Result<bool> {
-        Ok(crate::toolset::is_env_runtime(tv.ba()) && crate::toolset::runs_an_installed_env(tv)?)
+    let still_runs_an_env = |tv: &ToolVersion| {
+        crate::toolset::is_env_runtime(tv.ba())
+            && crate::toolset::runs_an_installed_env(tv).unwrap_or_else(|err| {
+                // Kept, and so looked at again after the usual interval.
+                warn!(
+                    "cannot tell whether anything runs on {}: {err:#}",
+                    tv.style()
+                );
+                true
+            })
     };
 
     // Keep blocked versions out of both the hook batch and the removal
@@ -449,7 +457,7 @@ pub async fn auto_prune() -> Result<()> {
             let pr = mpr.add(&format!("uninstall {display}"));
             // An install since the pass began, also by one of the hooks, cancels the removal.
             let wanted =
-                || Ok(load_state()?.entries.get(&key) == Some(&entry) && !still_runs_an_env(tv)?);
+                || Ok(load_state()?.entries.get(&key) == Some(&entry) && !still_runs_an_env(tv));
             match crate::tool_uninstall_hooks::uninstall_version_if(
                 backend,
                 &config,
