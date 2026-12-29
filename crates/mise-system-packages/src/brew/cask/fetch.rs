@@ -469,7 +469,7 @@ pub(super) fn extract_archive_into(
     if cask.container.nested.is_some() || cask.container.kind.as_deref() != Some("naked") {
         extract_nested_cask_archives(extract_dir, pr)?;
     }
-    normalize_cask_permissions(extract_dir, cask)?;
+    clear_shared_write_bits(extract_dir)?;
     Ok(())
 }
 
@@ -629,24 +629,9 @@ fn extract_declared_nested_archive(
 /// write bits does not change a code signature. Symlinks are skipped: their
 /// mode is not used, and changing it would follow the link.
 #[cfg(unix)]
-pub(super) fn normalize_cask_permissions(root: &Path, cask: &Cask) -> Result<()> {
+pub(super) fn clear_shared_write_bits(root: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    // Resolve the same sources as install_app: a cask may rename a directory
-    // without an .app suffix when installing it.
-    let apps = if cfg!(target_os = "macos")
-        && cask.manager == CaskManager::BrewCask
-        && !cask.artifacts.is_empty()
-    {
-        cask_artifacts(cask)?
-            .apps
-            .iter()
-            .filter_map(|app| find_app(root, &app.source))
-            .filter(|path| path.starts_with(root))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
     for entry in walkdir::WalkDir::new(root).follow_links(false) {
         let entry = entry?;
         let metadata = entry.path().symlink_metadata()?;
@@ -654,18 +639,11 @@ pub(super) fn normalize_cask_permissions(root: &Path, cask: &Cask) -> Result<()>
             continue;
         }
         let mode = metadata.permissions().mode();
-        let mut normalized = mode & !0o022;
-        // Homebrew adds owner write access when propagating quarantine. Even
-        // without that attribute, a postflight xattr -dr fails on read-only
-        // bundle entries. Do this before ditto copies their modes into the app.
-        if mode & 0o200 == 0 && apps.iter().any(|app| entry.path().starts_with(app)) {
-            normalized |= 0o200;
-        }
-        if normalized != mode {
-            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(normalized))
+        if mode & 0o022 != 0 {
+            std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(mode & !0o022))
                 .wrap_err_with(|| {
                     format!(
-                        "brew-cask: cannot normalize permissions on {}",
+                        "brew-cask: cannot clear write bits on {}",
                         entry.path().display()
                     )
                 })?;
@@ -675,7 +653,7 @@ pub(super) fn normalize_cask_permissions(root: &Path, cask: &Cask) -> Result<()>
 }
 
 #[cfg(not(unix))]
-pub(super) fn normalize_cask_permissions(_root: &Path, _cask: &Cask) -> Result<()> {
+pub(super) fn clear_shared_write_bits(_root: &Path) -> Result<()> {
     Ok(())
 }
 
