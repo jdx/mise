@@ -776,8 +776,9 @@ It covers:
   `gradlew` and `gradle-wrapper.jar` stay too; `./gradlew wrapper` refreshes them.
 
 Libraries are named `group:name`, and plugins by their id. Ranges, versions such as
-`1.+`, strict versions with `!!`, snapshots, and versions in the source code of
-plugins stay as they are. mise does not check that the packages an update brings
+`1.+`, strict versions with `!!`, snapshots, modules that `pluginManagement` names, as in
+`useModule("com.example:plugin:1.0")`, and versions in the source code of plugins stay as
+they are. mise does not check that the packages an update brings
 along fit. Set `verify` in the [group](/dev-tools/update-groups.html) to a task that
 builds the project.
 

@@ -519,7 +519,15 @@ impl Script {
                 "resolutionStrategy",
                 "imports",
             ]);
-            if of_packages {
+            // A module for a plugin comes from the repositories of plugins, and its name
+            // does not say so. It stays, with the variables it has.
+            if of_packages && within(&["pluginManagement"]) {
+                match token {
+                    Token::Word(word) => script.parts.extend([word.clone()]),
+                    Token::Text(text, ..) => script.count(text),
+                    Token::Mark(_) => {}
+                }
+            } else if of_packages {
                 script.dependency(&tokens, at);
             }
             if within(&["plugins"]) {
@@ -1203,6 +1211,22 @@ mod tests {
             assert_eq!(count("build.gradle", text), groovy, "{text}");
             assert_eq!(count("build.gradle.kts", text), kotlin, "{text}");
         }
+    }
+
+    #[test]
+    fn a_module_for_a_plugin_stays() {
+        let rules = r#"resolutionStrategy { eachPlugin {
+            useModule("com.corp:build:1.0")
+            useModule("com.corp:build:$corpVersion")
+            useVersion(otherVersion)
+        } }"#;
+        let script = Script::parse(&format!("pluginManagement {{ {rules} }}"));
+        assert!(script.found.is_empty() && script.named.is_empty());
+        for name in ["corpVersion", "otherVersion"] {
+            assert!(script.parts.contains(name), "{name}");
+        }
+        // Those of a project come from where its libraries do.
+        assert_eq!(Script::parse(rules).found.len(), 1);
     }
 
     #[test]
