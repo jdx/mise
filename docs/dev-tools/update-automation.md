@@ -180,10 +180,11 @@ mise unticks the box right before it pushes. If it cannot, or if someone changed
 the box since the check, it pushes nothing: a box left ticked would let a later
 run replace commits pushed since. An edit that lands in the moment between mise's
 last look at the comment and its own edit is lost: if your tick is gone and
-nothing was redone for it, tick again. A run that publishes nothing, or fails after the
-check, unticks it too so ticking it again retries. The box stays
-ticked if mise cannot untick it or the run is interrupted: untick it yourself,
-then tick it again.
+nothing was redone for it, tick again.
+
+A run that publishes nothing, or fails after the check, unticks the box too. To
+retry, tick it again. If it is still ticked, because mise could not untick it or
+the run was interrupted, untick it first.
 
 On Forgejo and Gitea, the [workflow in the setup](/dev-tools/upgrade-prs.html#forgejo-workflow)
 does the same. On GitLab, ticking the box starts nothing by itself. See
