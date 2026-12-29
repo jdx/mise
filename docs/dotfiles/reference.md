@@ -163,7 +163,10 @@ path; see [Different contents on different machines](/dotfiles/history.html#vari
 Patterns in a whole-file entry's `exclude`, a group's `exclude`, and a tracked
 entry's `exclude` and `include` are relative to the entry's directory: the
 source directory for deployed entries and groups, and the tracked directory
-for tracked entries.
+for tracked entries. Patterns in the
+[`dotfiles.exclude`](/configuration/settings.html#dotfiles.exclude) setting
+use the same syntax, relative to each deployed entry's or group's source
+directory.
 
 | Pattern             | Matches                                                                             |
 | ------------------- | ----------------------------------------------------------------------------------- |
@@ -710,17 +713,17 @@ project. `[settings.history]` holds the [settings](/configuration/settings.html)
 that control the watcher and sync, which you can also set with
 `mise settings` or environment variables.
 
-| Table                      | Keys                                                                                                                                              | Purpose                                                                                                                                                                     |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `[history]`                | `exclude`                                                                                                                                         | Globs that history never saves; see [Global exclude patterns](#global-exclude-patterns)                                                                                     |
-| `[history]`                | `git_email`                                                                                                                                       | Author and committer email for history commits; see [Identify commits by machine](/dotfiles/sync.html#identify-commits-by-machine)                                          |
-| `[history]`                | `git_name`                                                                                                                                        | Author and committer name for history commits; see [Identify commits by machine](/dotfiles/sync.html#identify-commits-by-machine)                                           |
-| `[history]`                | `machine`                                                                                                                                         | This machine's name for [`machine` variants](/dotfiles/history.html#machine-variants)                                                                                       |
-| `[history.reload]`         | `"<glob>" = "<command>"`                                                                                                                          | Commands to run after rollback, undo, pull, or apply writes matching files; see [Reload an application](/dotfiles/history.html#reload-an-application-after-restoring-files) |
-| `[history.encryption]`     | `recipients`                                                                                                                                      | Public keys that encrypted files are encrypted to; see [Encrypted files](/dotfiles/encryption.html)                                                                         |
-| `[history.origin]`         | `url`, `branch`                                                                                                                                   | The origin, written to `config.local.toml` by `mise dot origin set`; see [Sync across machines](/dotfiles/sync.html)                                                        |
-| `[settings.history]`       | `enabled`, `sync`, `sync_interval`, `fetch_interval`, `notify`, `lock_wait`, `allow_plaintext_history`, `allow_secret_values`, `describe_command` | When history records and how it syncs                                                                                                                                       |
-| `[settings.history.watch]` | `debounce`, `max_interval`, `reconcile`                                                                                                           | Watcher timing; see [Adaptive scheduling](#adaptive-scheduling) and [Scans and failures](#reconciliation-and-failures)                                                      |
+| Table                      | Keys                                                                                                                                                                    | Purpose                                                                                                                                                                     |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[history]`                | `exclude`                                                                                                                                                               | Globs that history never saves; see [Global exclude patterns](#global-exclude-patterns)                                                                                     |
+| `[history]`                | `git_email`                                                                                                                                                             | Author and committer email for history commits; see [Identify commits by machine](/dotfiles/sync.html#identify-commits-by-machine)                                          |
+| `[history]`                | `git_name`                                                                                                                                                              | Author and committer name for history commits; see [Identify commits by machine](/dotfiles/sync.html#identify-commits-by-machine)                                           |
+| `[history]`                | `machine`                                                                                                                                                               | This machine's name for [`machine` variants](/dotfiles/history.html#machine-variants)                                                                                       |
+| `[history.reload]`         | `"<glob>" = "<command>"`                                                                                                                                                | Commands to run after rollback, undo, pull, or apply writes matching files; see [Reload an application](/dotfiles/history.html#reload-an-application-after-restoring-files) |
+| `[history.encryption]`     | `recipients`                                                                                                                                                            | Public keys that encrypted files are encrypted to; see [Encrypted files](/dotfiles/encryption.html)                                                                         |
+| `[history.origin]`         | `url`, `branch`                                                                                                                                                         | The origin, written to `config.local.toml` by `mise dot origin set`; see [Sync across machines](/dotfiles/sync.html)                                                        |
+| `[settings.history]`       | `enabled`, `sync`, `sync_interval`, `fetch_interval`, `notify`, `lock_wait`, `allow_plaintext_history`, `allow_secret_paths`, `allow_secret_values`, `describe_command` | When history records and how it syncs                                                                                                                                       |
+| `[settings.history.watch]` | `debounce`, `max_interval`, `reconcile`                                                                                                                                 | Watcher timing; see [Adaptive scheduling](#adaptive-scheduling) and [Scans and failures](#reconciliation-and-failures)                                                      |
 
 Write settings as TOML tables, for example:
 
@@ -730,8 +733,8 @@ sync = "manual"
 notify = false
 ```
 
-`allow_plaintext_history`, `allow_secret_values`, and `describe_command` are
-read only from global or system config.
+`allow_plaintext_history`, `allow_secret_paths`, `allow_secret_values`, and
+`describe_command` are read only from global or system config.
 
 <script setup>
 import Settings from '/components/settings.vue';

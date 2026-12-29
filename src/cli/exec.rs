@@ -503,6 +503,9 @@ impl Exec {
             // as missing below.
             missing = ts.list_missing_versions_for_install(&config).await;
         }
+        if !opts.dry_run {
+            crate::shims::ensure_static_shims(&config).await;
+        }
         if ts.has_lazy_declarations()
             && !opts.dry_run
             && let Err(err) = crate::shims::ensure_lazy_shims(&missing).await

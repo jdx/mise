@@ -148,7 +148,7 @@ or `--no-prune` to keep it; set
 [`upgrade.auto_prune`](/configuration/settings.html#upgrade.auto_prune) to
 `false` to keep replaced versions by default.
 
-For scheduled updates on GitHub or GitLab, [preview automated pull requests](/dev-tools/upgrade-prs.html)
+For scheduled updates on GitHub, GitLab or Forgejo, [preview automated pull requests](/dev-tools/upgrade-prs.html)
 with `mise upgrade --pr --dry-run` (experimental). Already using Renovate
 or Dependabot? [Compare one update group](/dev-tools/update-migration.html#pilot)
 before switching.

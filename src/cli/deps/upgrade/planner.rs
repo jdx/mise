@@ -17,14 +17,15 @@ use serde::Serialize;
 
 use super::submodules::{self, Gitlinks};
 use super::{
-    DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, helm, nuget,
-    requirements, terraform,
+    DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, helm, maven,
+    nuget, requirements, terraform,
 };
 
 /// Every planner, in the order mise's own groups run them.
 const PLANNERS: &[&dyn Planner] = &[
     &composer::Composer,
     &nuget::NuGet,
+    &maven::Maven,
     &ci::actions::Actions,
     &ci::docker::Docker,
     &ci::docker::Kubernetes,
