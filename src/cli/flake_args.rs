@@ -133,6 +133,7 @@ impl FlakeArgs {
                 hook: self.hook,
                 selection,
                 record: false,
+                repeat: true,
             };
             let layer = nix_flake::prepare_layer(config.clone(), request, prepare).await?;
             if self.hook
@@ -163,7 +164,7 @@ impl FlakeArgs {
                 reference,
                 project: None,
             };
-            let layer = prepare_and_record(config, &selection, true).await?;
+            let layer = prepare_and_record(config, &selection, true, false).await?;
             let scheme = if selection.reference.starts_with("path:") {
                 "path:"
             } else {
@@ -210,7 +211,7 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
             }
             return Ok(!prepared);
         }
-        prepare_and_record(config, &selection, false)
+        prepare_and_record(config, &selection, false, true)
             .await
             .wrap_err_with(|| format!("preparing the flake shell {}", selection.reference))?;
         if !prepared {

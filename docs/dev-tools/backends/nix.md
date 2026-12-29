@@ -538,8 +538,9 @@ is off or because they run through a shim, behave like the prompt.
 **Code never runs on entry.** mise does nothing with the flake before you trust
 the project. The flake's `shellHook` does not run, and variables and functions
 that make programs load code, such as `BASH_ENV`, `PAGER`, and `LD_PRELOAD`, are
-left out and listed in a warning. To run the hook, ask for it for one command
-with [`mise exec --flake --hook`](#flake-layer).
+left out. mise lists them when it prepares the shell and when you enter the
+project. To run the hook, ask for it for one command with
+[`mise exec --flake --hook`](#flake-layer).
 
 `MISE_FLAKE` selects a shell for a whole terminal, whatever project you are in.
 It takes the same reference as `--flake` and, like it, goes

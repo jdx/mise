@@ -62,12 +62,16 @@ assert_empty "ls '$MISE_NIX_ROOT'"
 
 # Commands prepare what they need, except those that may not install.
 assert_contains "MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo only=\${FLAKE_ONLY:-none}' 2>&1" "only=none"
+assert_contains "mise x -- printenv FLAKE_ONLY 2>&1" "applied only with --hook: PAGER"
 assert "mise x -- printenv FLAKE_ONLY" "one"
 assert_succeed "mise install --dry-run-code"
 assert "mise x -- printenv MIXED" "mise"
 assert_contains "mise x -- sh -c 'command -v jq'" "$MISE_NIX_ROOT/"
 assert_fail "mise x -- printenv PAGER"
-assert_contains "mise x -- true 2>&1" "PAGER"
+# What is left out is said when the shell is prepared, not for each command.
+assert_not_contains "mise x -- true 2>&1" "PAGER"
+assert_not_contains "mise run show 2>&1" "PAGER"
+assert_contains "mise install 2>&1" "applied only with --hook: PAGER"
 assert_fail "mise x --no-flake -- printenv FLAKE_ONLY"
 assert "mise x --flake -- printenv MIXED" "flake"
 assert "mise env --json | jq -r '.MIXED + .FLAKE_ONLY'" "miseone"
@@ -137,6 +141,16 @@ assert_fail "mise install --dry-run-code"
 assert_fail_contains "mise x -- true" "label"
 git add label
 assert "mise x -- printenv FLAKE_ONLY" "one"
+
+# Neither if it is evaluated for each command, as with the revision.
+cp flake.nix ../flake.nix
+sed -i.bak 's/PAGER = "flake-pager";/& REVISION = self.rev or "none";/' flake.nix
+rm flake.nix.bak
+assert_contains "mise x -- true 2>&1" "applied only with --hook: PAGER"
+assert_not_contains "mise x -- true 2>&1" "PAGER"
+echo "# edit" >>flake.nix
+assert_not_contains "mise x -- true 2>&1" "PAGER"
+cp ../flake.nix flake.nix
 
 # A broken flake fails the commands that need it, not the prompt.
 cp flake.nix ../flake.nix
