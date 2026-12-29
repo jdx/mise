@@ -17,8 +17,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use packslip::forge;
 use packslip::model::{ReleaseListStatement, ReleaseRef};
 use packslip::sigstore::Policy;
@@ -66,7 +66,7 @@ impl Stamper {
             })
         } else {
             let key = pinned_key(pin)
-                .map_err(|e| eyre!("packslip.stampers entry for {host}: pubkey: {e}"))?;
+                .map_err(|e| err!("packslip.stampers entry for {host}: pubkey: {e}"))?;
             Pin::Key(key)
         };
         Ok(Stamper {
@@ -198,9 +198,9 @@ impl Stamps {
     }
 
     /// Why a version is not installable.
-    pub(crate) fn refusal(&self, project: &str, version: &str) -> eyre::Report {
+    pub(crate) fn refusal(&self, project: &str, version: &str) -> jdx_err::Report {
         if let Some(by) = self.yanked.get(version) {
-            return eyre!("packslip:{project}@{version} was withdrawn by {by}");
+            return err!("packslip:{project}@{version} was withdrawn by {by}");
         }
         // Safe mode takes the exemption from global config only, see `fetch`.
         let options = if Settings::safe_mode() {
@@ -208,7 +208,7 @@ impl Stamps {
         } else {
             "the tool's options"
         };
-        eyre!(
+        err!(
             "packslip:{project}@{version} carries no stamp from {}; mise installs only versions a trusted stamper lists. Set `trust = \"vendor\"` in {options} to take the vendor's own manifest instead",
             self.hosts.iter().join(", ")
         )

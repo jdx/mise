@@ -1,7 +1,7 @@
 //! Ordinary branch ancestry. Reconciliation supplies a fully validated tree;
 //! this layer preserves commit identities and never constructs another history.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::network::UPSTREAM_REF;
 use crate::history::shadow::HistoryRepo;

@@ -5,8 +5,8 @@ use super::{Purpose, Stores, short_root};
 use crate::backend::nix_backend::{NixRoot, gc};
 use crate::config::Settings;
 use crate::dirs;
-use eyre::{Result, bail, ensure, eyre};
 use jdix_lib::nix::Client;
+use jdx_err::{Result, bail, ensure, err};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
@@ -175,8 +175,8 @@ fn read_record(record: &Path) -> Result<Option<String>> {
 fn write_record(record: &Path, text: &str) -> Result<()> {
     let dir = record
         .parent()
-        .ok_or_else(|| eyre!("invalid repair record"))?;
-    let runtime = dir.parent().ok_or_else(|| eyre!("invalid repair record"))?;
+        .ok_or_else(|| err!("invalid repair record"))?;
+    let runtime = dir.parent().ok_or_else(|| err!("invalid repair record"))?;
     // A runtime directory always holds the workload markers' store, which
     // cleanup checks whenever runtime exists.
     for dir in [runtime, &runtime.join("store"), dir] {
@@ -212,7 +212,7 @@ fn object_name(path: &str) -> Result<&str> {
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.starts_with('.'))
-        .ok_or_else(|| eyre!("expected a Nix store path, not {path}"))
+        .ok_or_else(|| err!("expected a Nix store path, not {path}"))
 }
 
 /// The store directory a path in mise's store names, or `None` for the

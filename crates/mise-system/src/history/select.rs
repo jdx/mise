@@ -34,7 +34,7 @@ impl Variant {
     /// stream. Naming this machine fails when its name cannot be read or
     /// kept, and the history operation stops: another name could be a
     /// stream some other machine also writes.
-    pub(crate) fn name(&self) -> eyre::Result<String> {
+    pub(crate) fn name(&self) -> jdx_err::Result<String> {
         if self.machine {
             return Ok(format!(
                 "{MACHINE_STREAM_PREFIX}{}",
@@ -134,20 +134,22 @@ pub enum Selection {
 /// Reject fallbacks whose selectors would be ignored during selection, and
 /// a per-machine variant beside anything else: it already selects every
 /// machine, so another selector could never win.
-pub(crate) fn validate(variants: &[Variant]) -> eyre::Result<()> {
+pub(crate) fn validate(variants: &[Variant]) -> jdx_err::Result<()> {
     if variants.iter().any(|variant| variant.machine)
         && !matches!(
             variants,
             [only] if only.os.is_empty() && only.profile.is_none() && !only.default
         )
     {
-        eyre::bail!("a machine variant must be the only variant, without os, profile, or default");
+        jdx_err::bail!(
+            "a machine variant must be the only variant, without os, profile, or default"
+        );
     }
     let mut default_seen = false;
     for variant in variants {
         if variant.default {
             if default_seen || !variant.os.is_empty() || variant.profile.is_some() {
-                eyre::bail!("variants allow only one default, without os or profile selectors");
+                jdx_err::bail!("variants allow only one default, without os or profile selectors");
             }
             default_seen = true;
         }

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::collections::HashSet;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr, bail, err};
 use path_absolutize::Absolutize;
 use serde::{Deserialize, Serialize};
 
@@ -2918,7 +2918,7 @@ fn plan_file(request: &ManagedFileRequest) -> Result<ResourcePlan> {
     let inspection = request
         .inspection
         .as_ref()
-        .ok_or_else(|| eyre!("managed file was not inspected: {}", request.path.display()))?;
+        .ok_or_else(|| err!("managed file was not inspected: {}", request.path.display()))?;
     match (request.state, inspection) {
         (_, PathInspection::NeedsElevation) => Ok(ResourcePlan::new(
             id,
@@ -3102,7 +3102,7 @@ fn plan_directory(request: &ManagedDirectoryRequest) -> Result<ResourcePlan> {
     };
     let id = ResourceId::new("directory", request.path.to_string_lossy());
     let inspection = request.inspection.as_ref().ok_or_else(|| {
-        eyre!(
+        err!(
             "managed directory was not inspected: {}",
             request.path.display()
         )
@@ -3584,7 +3584,7 @@ fn user_can_write_entry(path: &Path, entry: Option<&EntryMetadata>, uid: u32) ->
     })
 }
 
-pub(crate) fn is_permission_denied(error: &eyre::Report) -> bool {
+pub(crate) fn is_permission_denied(error: &jdx_err::Report) -> bool {
     error.chain().any(|error| {
         let io_permission_denied = error
             .downcast_ref::<std::io::Error>()
@@ -3786,12 +3786,12 @@ impl ManagedPathKind {
 
 #[cfg(unix)]
 fn resolve_user(name: &str) -> Result<u32> {
-    lookup_user(name)?.ok_or_else(|| eyre!("user '{name}' does not exist"))
+    lookup_user(name)?.ok_or_else(|| err!("user '{name}' does not exist"))
 }
 
 #[cfg(unix)]
 fn resolve_group(name: &str) -> Result<u32> {
-    lookup_group(name)?.ok_or_else(|| eyre!("group '{name}' does not exist"))
+    lookup_group(name)?.ok_or_else(|| err!("group '{name}' does not exist"))
 }
 
 /// An owner or group written only in digits is a numeric ID, used as given
@@ -3856,7 +3856,7 @@ fn write_file(
     }
     let parent = path
         .parent()
-        .ok_or_else(|| eyre!("managed file has no parent: {}", path.display()))?;
+        .ok_or_else(|| err!("managed file has no parent: {}", path.display()))?;
     match fs::metadata(parent) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => bail!(
@@ -3892,7 +3892,7 @@ fn write_file_as_user(parent: &Path, path: &Path, write: &FileWrite<'_>) -> Resu
 
     let name = path
         .file_name()
-        .ok_or_else(|| eyre!("managed file has no parent: {}", path.display()))?;
+        .ok_or_else(|| err!("managed file has no parent: {}", path.display()))?;
     let parent = open(
         parent,
         OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
@@ -4445,7 +4445,7 @@ impl std::error::Error for UntrustedSymlink {}
 
 /// The symlink the strict walk refused, if that is why it failed.
 #[cfg(unix)]
-fn untrusted_symlink(error: &eyre::Report) -> Option<&Path> {
+fn untrusted_symlink(error: &jdx_err::Report) -> Option<&Path> {
     error
         .chain()
         .find_map(|error| error.downcast_ref::<UntrustedSymlink>())
@@ -4460,7 +4460,7 @@ fn untrusted_parent_reason(symlink: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn has_errno(error: &eyre::Report, errno: nix::errno::Errno) -> bool {
+fn has_errno(error: &jdx_err::Report, errno: nix::errno::Errno) -> bool {
     error
         .chain()
         .any(|error| error.downcast_ref::<nix::errno::Errno>() == Some(&errno))
@@ -4757,7 +4757,7 @@ fn untrusted_parent_symlink(_path: &Path) -> Result<Option<PathBuf>> {
 /// Classify a failed strict walk: the symlink it refused, `None` when a
 /// component is missing, or the error itself.
 #[cfg(unix)]
-fn untrusted_parent_symlink_from(error: eyre::Report) -> Result<Option<PathBuf>> {
+fn untrusted_parent_symlink_from(error: jdx_err::Report) -> Result<Option<PathBuf>> {
     if let Some(symlink) = untrusted_symlink(&error) {
         Ok(Some(symlink.to_path_buf()))
     } else if has_errno(&error, nix::errno::Errno::ENOENT) {
@@ -4819,7 +4819,7 @@ pub(crate) fn untrusted_parent_for(_path: &Path, _as_root: bool) -> Result<Optio
 /// symlink, like a missing one: the lookup fails there too.
 #[cfg(unix)]
 fn untrusted_lookup_symlink(path: &Path) -> Result<Option<PathBuf>> {
-    let refused = |error: eyre::Report| {
+    let refused = |error: jdx_err::Report| {
         if has_errno(&error, nix::errno::Errno::ENOTDIR) {
             Ok(None)
         } else {
@@ -4950,7 +4950,7 @@ fn set_unreadable_file_metadata(
     let descriptor_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
     let (uid, gid) = resolve_owner_and_group(owner, group)?;
     let result = nix::unistd::chown(&descriptor_path, uid, gid)
-        .map_err(eyre::Report::from)
+        .map_err(jdx_err::Report::from)
         .and_then(|()| match mode {
             Some(mode) => nix::sys::stat::fchmodat(
                 nix::fcntl::AT_FDCWD,
@@ -5182,10 +5182,11 @@ mod tests {
 
         #[cfg(unix)]
         {
-            let nix_error: eyre::Report = nix::errno::Errno::EPERM.into();
+            let nix_error: jdx_err::Report = nix::errno::Errno::EPERM.into();
             assert!(is_permission_denied(&nix_error));
         }
-        let other_error: eyre::Report = std::io::Error::from(std::io::ErrorKind::NotFound).into();
+        let other_error: jdx_err::Report =
+            std::io::Error::from(std::io::ErrorKind::NotFound).into();
         assert!(!is_permission_denied(&other_error));
     }
 
@@ -6617,7 +6618,7 @@ mod tests {
             names.sort();
             names
         };
-        let assert_refused = |error: eyre::Report| {
+        let assert_refused = |error: jdx_err::Report| {
             assert_eq!(
                 untrusted_symlink(&error),
                 Some(linked.as_path()),
@@ -6851,7 +6852,7 @@ mod tests {
         fs::write(outside.path().join("file"), "kept").unwrap();
         let linked = temp.path().join("linked");
         std::os::unix::fs::symlink(outside.path(), &linked).unwrap();
-        let assert_refused = |error: eyre::Report| {
+        let assert_refused = |error: jdx_err::Report| {
             assert_eq!(
                 untrusted_symlink(&error),
                 Some(linked.as_path()),

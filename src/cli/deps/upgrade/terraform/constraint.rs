@@ -1,8 +1,8 @@
 //! Terraform's version constraints, such as `~> 5.0, != 5.3.1`.
 use std::cmp::Ordering;
 
-use eyre::{Result, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use semver::Version;
 
 /// The operators, in the order a lock file lists them for one version. `~>`
@@ -134,7 +134,7 @@ impl Part {
 pub(super) fn parse(text: &str) -> Result<Vec<Part>> {
     text.split(',')
         .map(|part| {
-            Part::parse(part).ok_or_else(|| eyre!("cannot read the version constraint {text:?}"))
+            Part::parse(part).ok_or_else(|| err!("cannot read the version constraint {text:?}"))
         })
         .collect()
 }
@@ -164,7 +164,7 @@ pub(super) fn reaches(parts: &[Part], version: &Version) -> bool {
 pub(super) fn raise(text: &str, target: &Version) -> Result<String> {
     let raised = text.split(',').map(|piece| {
         let part = Part::parse(piece)
-            .ok_or_else(|| eyre!("cannot read the version constraint {text:?}"))?;
+            .ok_or_else(|| err!("cannot read the version constraint {text:?}"))?;
         if part.stays() || part.accepts(target) {
             return Ok(piece.to_owned());
         }
@@ -175,7 +175,7 @@ pub(super) fn raise(text: &str, target: &Version) -> Result<String> {
     });
     let raised = raised.collect::<Result<Vec<_>>>()?.join(",");
     if !accepts(&parse(&raised)?, target) {
-        return Err(eyre!("cannot raise {text:?} to accept {target}"));
+        return Err(err!("cannot raise {text:?} to accept {target}"));
     }
     Ok(raised)
 }

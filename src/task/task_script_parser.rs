@@ -5,10 +5,10 @@ use crate::shell::ShellType;
 use crate::task::task_source_checker::SourceBaseline;
 use crate::task::{Task, TaskTemplateExtras, parse_task_usage_field};
 use crate::tera::{TeraEngine, contains_template_syntax, get_tera, render_str};
-use eyre::{Context, Result};
 use heck::ToSnakeCase;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{Value as JsonValue, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -127,12 +127,12 @@ impl TaskScriptParser {
             .with_context(|| format!("Failed to render task script: {}", script))
     }
 
-    fn task_script_tera_error(err: tera::Error) -> eyre::Report {
+    fn task_script_tera_error(err: tera::Error) -> jdx_err::Report {
         match err.kind() {
             tera::ErrorKind::RenderingError(report) | tera::ErrorKind::SyntaxError(report) => {
-                eyre::eyre!("{}", report.message())
+                jdx_err::err!("{}", report.message())
             }
-            _ => eyre::Report::new(err),
+            _ => jdx_err::Report::new(err),
         }
     }
 
@@ -1082,7 +1082,7 @@ impl TaskScriptParser {
                         } else {
                             ("shell", "env bash -c")
                         };
-                        eyre::bail!(
+                        jdx_err::bail!(
                             "task {}: mise cannot tell which program its {what} `{}` starts, so \
                              it cannot quote the values of arg(), option() and flag() for it. Name \
                              the program after `env` and its options, for example `{example}`.",
@@ -1090,7 +1090,7 @@ impl TaskScriptParser {
                             unknown.words.join(" "),
                         );
                     }
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "task {}: its script renders to run under {}, but arg(), option() and \
                          flag() quoted their values for {}. Write the shebang without a template.",
                         task.name,

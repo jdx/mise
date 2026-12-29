@@ -1,5 +1,5 @@
 use comfy_table::Cell;
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::args::BackendArg;
 use crate::file::display_path;

@@ -4,7 +4,7 @@ use super::usage_script::TaskScript;
 use super::{Task, task_fetcher};
 use crate::config::{self, Config, SettingsExt};
 use crate::file::display_path;
-use eyre::Result;
+use jdx_err::Result;
 use std::path::Path;
 use std::sync::Arc;
 

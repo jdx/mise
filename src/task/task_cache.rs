@@ -17,9 +17,9 @@ use crate::task::task_source_checker::{
 use crate::task::{RunEntry, Task};
 use crate::toolset::Toolset;
 use bytesize::ByteSize;
-use eyre::{Context, Report, Result, bail, eyre};
 use ignore::overrides::Override;
 use itertools::Itertools;
+use jdx_err::{Context, Report, Result, bail, err};
 use jdx_tar::{Builder, EntryType, Header};
 use mise_cache_core::RemoteCacheConfig;
 use serde::{Deserialize, Serialize};
@@ -63,9 +63,9 @@ impl TaskCacheMode {
         };
         let value = value
             .into_string()
-            .map_err(|_| eyre!("MISE_TASK_CACHE must be valid UTF-8"))?;
+            .map_err(|_| err!("MISE_TASK_CACHE must be valid UTF-8"))?;
         <Self as usage_rs::spec::ValueEnum>::from_choice(&value).ok_or_else(|| {
-            eyre!(
+            err!(
                 "invalid MISE_TASK_CACHE value {value:?}; expected read-write, read-only, \
                  write-only, off, or local-only"
             )
@@ -486,7 +486,7 @@ impl TaskArtifactCacheBuilder {
                 .map(str::trim)
                 .filter(|namespace| !namespace.is_empty())
                 .ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "task.cache.remote_namespace is required when task.cache.remote_url is set"
                     )
                 })?
@@ -782,7 +782,7 @@ impl TaskArtifactCache {
                 .artifact
                 .as_ref()
                 .map(|artifact| artifact.path())
-                .ok_or_else(|| eyre!("task cache archive is missing"))?;
+                .ok_or_else(|| err!("task cache archive is missing"))?;
 
             let staging = tempfile::Builder::new()
                 .prefix(".mise-task-cache-")
@@ -998,7 +998,7 @@ fn task_cache_limits() -> Result<TaskCacheLimits> {
         .map(|size| {
             size.parse::<ByteSize>()
                 .map(|size| size.as_u64())
-                .map_err(|err| eyre!(err))
+                .map_err(|err| err!(err))
         })
         .transpose()
         .wrap_err("invalid task.cache_max_size")?
@@ -1259,7 +1259,7 @@ fn verify_artifact_checksum(manifest: &CacheManifest, archive_path: Option<&Path
     let archive_path = if manifest.roots.is_empty() {
         None
     } else {
-        Some(archive_path.ok_or_else(|| eyre!("task cache archive is missing"))?)
+        Some(archive_path.ok_or_else(|| err!("task cache archive is missing"))?)
     };
     let actual = calculate_artifact_checksum(manifest, archive_path)?;
     if actual != *expected {
@@ -1975,7 +1975,7 @@ fn install_transactionally(
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
-                let err = eyre!(
+                let err = err!(
                     "failed to inspect existing output {}: {err}",
                     from.display()
                 );
@@ -2822,7 +2822,7 @@ mod tests {
             root.path(),
             &[],
             &[PathBuf::from("blocked/output")],
-            eyre!("install failed"),
+            err!("install failed"),
         )
         .unwrap_err();
 

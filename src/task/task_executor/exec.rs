@@ -12,8 +12,8 @@ use crate::task::task_source_checker::{remove_auto_output, task_cwd};
 use crate::task::{Task, TaskCacheAudit, TaskCacheOutput};
 use crate::ui::style;
 use duct::IntoExecutablePath;
-use eyre::{Context, Result, bail};
 use itertools::Itertools;
+use jdx_err::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::ops::Deref;
@@ -172,7 +172,7 @@ impl TaskExecutor {
         let mut inputs = Vec::with_capacity(cache.command_inputs.len());
         for command in &cache.command_inputs {
             if command.trim().is_empty() {
-                eyre::bail!(
+                jdx_err::bail!(
                     "task {} cache command input must not be empty: {command:?}",
                     task.name
                 );
@@ -187,7 +187,7 @@ impl TaskExecutor {
             // `run_task`), so there is nothing to exempt.
             #[cfg(windows)]
             if cmd_shell_cannot_use_dir(&program, &root) {
-                eyre::bail!("{}", unc_working_dir_error(&root));
+                jdx_err::bail!("{}", unc_working_dir_error(&root));
             }
             #[cfg(not(windows))]
             let _ = cmd_verbatim;
@@ -408,7 +408,7 @@ impl TaskExecutor {
         };
         // The sandbox does not grant the flake shell's inputs yet, so the
         // task could not run what the shell puts on its PATH.
-        eyre::ensure!(
+        jdx_err::ensure!(
             self.context_builder.flake.is_none() || !sandbox.is_active(),
             "task {} has sandbox restrictions, which --flake cannot be combined with yet",
             task.name
@@ -889,7 +889,7 @@ impl TaskExecutor {
         // reason to fail on where it would have run.
         #[cfg(windows)]
         if !self.dry_run && cmd_shell_cannot_use_dir(&requested_program, &dir) {
-            eyre::bail!("{}", unc_working_dir_error(&dir));
+            jdx_err::bail!("{}", unc_working_dir_error(&dir));
         }
         cmd = cmd.current_dir(dir);
         if self.dry_run {

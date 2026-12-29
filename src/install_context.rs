@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
+use jdx_err::{Result, WrapErr, bail, err};
 use jiff::Timestamp;
 use tokio::sync::OnceCell;
 
@@ -67,7 +67,7 @@ impl InstallDependencyDeclarations {
 
     pub(crate) fn validate(&self) -> Result<()> {
         match &self.metadata_error {
-            Some(err) => Err(eyre!(err.clone())),
+            Some(err) => Err(err!(err.clone())),
             None => Ok(()),
         }
     }

@@ -251,11 +251,11 @@ mod macos {
         parse_identities(&String::from_utf8_lossy(&output.stdout)).ok_or_else(|| {
             let message = message(&output);
             if message.contains("Usage:") {
-                eyre::eyre!(
+                jdx_err::err!(
                     "this macOS cannot create Secure Enclave keys for ssh: its sc_auth has no list-ctk-identities"
                 )
             } else {
-                eyre::eyre!("sc_auth could not list the Secure Enclave keys: {message}")
+                jdx_err::err!("sc_auth could not list the Secure Enclave keys: {message}")
             }
         })
     }

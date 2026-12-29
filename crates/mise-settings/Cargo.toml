@@ -9,7 +9,7 @@ include = ["src/**/*", "build.rs", "settings.toml"]
 
 [dependencies]
 confique = { version = "0.5", default-features = false }
-eyre = "0.6"
+jdx-err = "0.1"
 indexmap = { version = "2", features = ["serde"] }
 itertools = "0.16"
 log = "0.4"

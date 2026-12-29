@@ -1,7 +1,7 @@
 //! `mise bootstrap linux`: systemd user units, and the legacy
 //! `mise bootstrap systemd` spelling.
 
-use eyre::Result;
+use jdx_err::Result;
 use serde_json::json;
 
 use crate::cli::system::install;

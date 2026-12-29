@@ -2,7 +2,7 @@
 use std::ops::Range;
 use std::sync::LazyLock;
 
-use eyre::{Result, WrapErr, ensure};
+use jdx_err::{Result, WrapErr, ensure};
 use regex::Regex;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
@@ -89,7 +89,7 @@ pub(super) async fn releases() -> Result<Vec<Release>> {
             )),
             version: listed.version,
         });
-        eyre::Ok(released.collect())
+        jdx_err::Ok(released.collect())
     };
     Ok(KNOWN.get_or_try_init(ask).await?.clone())
 }

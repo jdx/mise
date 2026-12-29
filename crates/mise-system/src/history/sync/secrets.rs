@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use regex::Regex;
 
 use crate::history::shadow::HistoryRepo;
@@ -529,7 +529,7 @@ impl AllowedPaths {
                     .literal_separator(true)
                     .build()
                     .map_err(|err| {
-                        eyre::eyre!(
+                        jdx_err::err!(
                             "invalid glob in `history.allow_secret_paths` ({pattern}): {err}"
                         )
                     })?;
@@ -539,7 +539,7 @@ impl AllowedPaths {
                     .literal_separator(true)
                     .build()
                     .map_err(|err| {
-                        eyre::eyre!(
+                        jdx_err::err!(
                             "invalid glob in `history.allow_secret_paths` ({pattern}): {err}"
                         )
                     })?;

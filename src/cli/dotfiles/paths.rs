@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::Serialize;
 
 use crate::file::display_path;
@@ -234,7 +234,7 @@ impl DotfilesPaths {
 pub(crate) fn edit_exclude(glob: &str, add: bool) -> Result<()> {
     let glob = glob.trim();
     if glob.is_empty() {
-        eyre::bail!("a glob is required");
+        jdx_err::bail!("a glob is required");
     }
     // the refusal lives in the writer, so every caller gets it
     let global = crate::config::global_config_path();

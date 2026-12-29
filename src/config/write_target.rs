@@ -1,9 +1,9 @@
 use super::settings::Settings;
 use crate::file::display_path;
 use crate::{dirs, env, file, lockfile};
-use eyre::{Result, bail};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use path_absolutize::Absolutize;
 use std::collections::BTreeSet;
 use std::fmt::Debug;

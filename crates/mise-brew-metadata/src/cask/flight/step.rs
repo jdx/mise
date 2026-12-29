@@ -2,13 +2,13 @@ use super::*;
 
 pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<FlightStep> {
     let object = value.as_object().ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} step metadata format",
             cask.token
         )
     })?;
     let step_type = object.get("type").and_then(Value::as_str).ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} step metadata format",
             cask.token
         )
@@ -43,7 +43,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                 .get("paths")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "brew-cask:{}: unsupported {kind} remove step metadata format",
                         cask.token
                     )
@@ -71,7 +71,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                 .get("paths")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "brew-cask:{}: unsupported {kind} set_permissions step metadata format",
                         cask.token
                     )
@@ -84,7 +84,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                 .and_then(Value::as_str)
                 .filter(|permissions| !permissions.is_empty())
                 .ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "brew-cask:{}: unsupported {kind} set_permissions step permissions",
                         cask.token
                     )
@@ -111,7 +111,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                 .get("paths")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    eyre!(
+                    err!(
                         "brew-cask:{}: unsupported {kind} set_ownership step metadata format",
                         cask.token
                     )
@@ -231,7 +231,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                 .map(|args| {
                     args.as_array()
                         .ok_or_else(|| {
-                            eyre!(
+                            err!(
                                 "brew-cask:{}: unsupported {kind} run args metadata format",
                                 cask.token
                             )
@@ -239,7 +239,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                         .iter()
                         .map(|arg| {
                             arg.as_str().map(str::to_string).ok_or_else(|| {
-                                eyre!(
+                                err!(
                                     "brew-cask:{}: unsupported {kind} run argument metadata format",
                                     cask.token
                                 )
@@ -254,7 +254,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                 .map(|env| {
                     env.as_object()
                         .ok_or_else(|| {
-                            eyre!(
+                            err!(
                                 "brew-cask:{}: unsupported {kind} run env metadata format",
                                 cask.token
                             )
@@ -265,7 +265,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                                 .as_str()
                                 .map(|value| (key.clone(), value.to_string()))
                                 .ok_or_else(|| {
-                                    eyre!(
+                                    err!(
                                         "brew-cask:{}: unsupported {kind} run env value metadata format",
                                         cask.token
                                     )
@@ -303,7 +303,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                 ],
             )?;
             let name = object.get("name").and_then(Value::as_str).ok_or_else(|| {
-                eyre!(
+                err!(
                     "brew-cask:{}: {kind} terminate_process name must be a string",
                     cask.token
                 )
@@ -333,7 +333,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                     .and_then(|value| usize::try_from(value).ok())
                     .filter(|value| *value > 0)
                     .ok_or_else(|| {
-                        eyre!(
+                        err!(
                             "brew-cask:{}: {kind} terminate_process attempts must be a positive integer",
                             cask.token
                         )
@@ -345,7 +345,7 @@ pub fn parse_flight_step(cask: &Cask, kind: &str, value: &Value) -> Result<Fligh
                     .iter()
                     .map(|value| {
                         value.as_str().map(str::to_string).ok_or_else(|| {
-                            eyre!(
+                            err!(
                                 "brew-cask:{}: {kind} terminate_process notices must be strings",
                                 cask.token
                             )

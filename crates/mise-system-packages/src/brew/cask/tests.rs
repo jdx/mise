@@ -2116,7 +2116,7 @@ fn structured_symlink_preserves_relative_source() -> Result<()> {
     file::create_dir_all(
         target
             .parent()
-            .ok_or_else(|| eyre!("missing target parent"))?,
+            .ok_or_else(|| err!("missing target parent"))?,
     )?;
     let step = FlightStep::Symlink {
         source: FlightPath {
@@ -3052,7 +3052,7 @@ fn staged_symlink_sources_become_caskroom_owned() -> Result<()> {
     file::create_dir_all(
         target
             .parent()
-            .ok_or_else(|| eyre!("missing target parent"))?,
+            .ok_or_else(|| err!("missing target parent"))?,
     )?;
     file::make_symlink(&source, &target)?;
     targets.record_installed(target.clone());
@@ -3474,7 +3474,7 @@ fn terminate_process_retries_with_direct_argv_and_nonfatal_exhaustion() -> Resul
         "1.2.3",
         |command, args, sudo| {
             calls.push((command.to_path_buf(), args.to_vec(), sudo));
-            Err(eyre!("still running"))
+            Err(err!("still running"))
         },
         |duration| sleeps.push(duration),
     )?;
@@ -3511,7 +3511,7 @@ fn terminate_process_name_mode_stops_after_success() -> Result<()> {
             assert_eq!(args, &["Example"]);
             assert!(!sudo);
             if attempts == 1 {
-                Err(eyre!("retry"))
+                Err(err!("retry"))
             } else {
                 Ok(())
             }
@@ -3538,7 +3538,7 @@ fn terminate_process_must_succeed_returns_final_error() {
         Path::new("/tmp/stage"),
         Path::new("/Applications"),
         "1.0.0",
-        |_, _, _| Err(eyre!("still running")),
+        |_, _, _| Err(err!("still running")),
         |_| {},
     )
     .unwrap_err();
@@ -6069,7 +6069,7 @@ fn parses_and_installs_generic_artifact() -> Result<()> {
         ],
         "target": "$HOMEBREW_PREFIX/include/cbl"
     });
-    let artifact = parse_generic_artifact(&value)?.ok_or_else(|| eyre!("missing artifact"))?;
+    let artifact = parse_generic_artifact(&value)?.ok_or_else(|| err!("missing artifact"))?;
     assert_eq!(
         artifact,
         GenericArtifact {
@@ -6303,8 +6303,8 @@ fn sudo_invoking_ids_are_trusted_only_for_effective_root() {
 
 #[test]
 fn permission_detection_follows_wrapped_error_sources() {
-    let err =
-        eyre::Report::from(nix::errno::Errno::EACCES).wrap_err("cannot create operation directory");
+    let err = jdx_err::Report::from(nix::errno::Errno::EACCES)
+        .wrap_err("cannot create operation directory");
 
     assert!(is_permission_denied(&err));
 }
@@ -10360,7 +10360,7 @@ fn failed_activation_restores_caskroom_and_external_links() -> Result<()> {
     let err = replace_caskroom(&cask, &staged, &destination, || {
         file::make_symlink(&destination.join(relative), &target)?;
         file::make_symlink(&destination.join("bin/new-tool"), &new_target)?;
-        Err(eyre!("link failed"))
+        Err(err!("link failed"))
     })
     .unwrap_err();
     link_transaction.rollback()?;

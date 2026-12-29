@@ -6,9 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use eyre::{Context, Result, bail, eyre};
 use indexmap::IndexMap;
 use ipnet::IpNet;
+use jdx_err::{Context, Result, bail, err};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -1179,7 +1179,7 @@ fn record_enabled_unit(path: &Path, unit: &str) -> Result<()> {
 fn restore_boot_units(path: &Path, only: Option<&str>) -> Result<()> {
     restore_boot_units_with(path, only, |unit| {
         let systemctl =
-            mise_util::file::which("systemctl").ok_or_else(|| eyre!("systemctl not found"))?;
+            mise_util::file::which("systemctl").ok_or_else(|| err!("systemctl not found"))?;
         match run(&systemctl, &["disable", "--", unit]) {
             Ok(()) => Ok(()),
             Err(_) if unit_uninstalled(&systemctl, unit) => Ok(()),
@@ -1525,7 +1525,7 @@ fn apply_backend(
         }),
         FirewallBackend::Firewalld => apply_firewalld(request, digest),
         FirewallBackend::Ufw => {
-            let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
+            let ufw = mise_util::file::which("ufw").ok_or_else(|| err!("ufw not found"))?;
             apply_ufw(&ufw, &UfwFiles::system(), request)?;
             // `ufw enable` loads the rules and says they load at boot, but
             // leaves `ufw.service` as it was: when the unit is disabled they
@@ -1563,7 +1563,7 @@ fn disable_backend(backend: FirewallBackend) -> Result<()> {
         FirewallBackend::Nftables => remove_nftables(Removal::Disable),
         FirewallBackend::Firewalld => remove_firewalld(),
         FirewallBackend::Ufw => {
-            let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
+            let ufw = mise_util::file::which("ufw").ok_or_else(|| err!("ufw not found"))?;
             run(&ufw, &["--force", "disable"])
         }
         FirewallBackend::Auto => unreachable!(),
@@ -1596,9 +1596,9 @@ struct NftablesPlan {
 /// go, so that a full disk fails here, before a switch removes the old
 /// backend's rules; none of it changes what is in force.
 fn nftables_preflight(request: &FirewallRequest, digest: &str) -> Result<NftablesPlan> {
-    let nft = mise_util::file::which("nft").ok_or_else(|| eyre!("nft not found"))?;
+    let nft = mise_util::file::which("nft").ok_or_else(|| err!("nft not found"))?;
     let systemctl = mise_util::file::which("systemctl")
-        .ok_or_else(|| eyre!("nftables persistence requires systemctl"))?;
+        .ok_or_else(|| err!("nftables persistence requires systemctl"))?;
     // writing the unit file would replace a mask's link to /dev/null
     check_nftables_boot_unit(
         Path::new(NFT_UNIT_PATH),
@@ -2018,7 +2018,7 @@ fn package_backend_preflight(
     let has_systemctl = mise_util::file::which("systemctl").is_some();
     match backend {
         FirewallBackend::Ufw => {
-            let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
+            let ufw = mise_util::file::which("ufw").ok_or_else(|| err!("ufw not found"))?;
             if effective.state == FirewallState::Enabled {
                 check_package_boot_unit(
                     boot_unit_state(FirewallBackend::Ufw).as_ref(),
@@ -2036,7 +2036,7 @@ fn package_backend_preflight(
                 || managed_backend_present(FirewallBackend::Firewalld);
             if needs_daemon {
                 mise_util::file::which("firewall-cmd")
-                    .ok_or_else(|| eyre!("firewall-cmd not found"))?;
+                    .ok_or_else(|| err!("firewall-cmd not found"))?;
                 let unit = boot_unit_state(FirewallBackend::Firewalld);
                 let running = backend_active(FirewallBackend::Firewalld);
                 if !running && !has_systemctl {
@@ -2111,7 +2111,7 @@ fn ensure_boot_unit(backend: FirewallBackend) -> Result<()> {
     }
     let systemctl = mise_util::file::which("systemctl");
     check_package_boot_unit(Some(&unit), systemctl.is_some(), true)?;
-    let systemctl = systemctl.ok_or_else(|| eyre!("enabling {} requires systemctl", unit.name))?;
+    let systemctl = systemctl.ok_or_else(|| err!("enabling {} requires systemctl", unit.name))?;
     run(&systemctl, &["enable", "--now", &unit.name])
 }
 
@@ -3306,7 +3306,7 @@ fn commit_ufw_reorder(
         let mut kept = HashSet::new();
         for change in written {
             let restored = fs::metadata(&change.path)
-                .map_err(eyre::Report::from)
+                .map_err(jdx_err::Report::from)
                 .and_then(|metadata| {
                     let mode = metadata.permissions().mode() & 0o7777;
                     write(&change.path, change.previous.as_bytes(), mode)
@@ -3330,7 +3330,7 @@ fn commit_ufw_reorder(
         }
         failures
     };
-    let fail = |error: eyre::Report, step: &str, path: &Path, failures: Vec<String>| {
+    let fail = |error: jdx_err::Report, step: &str, path: &Path, failures: Vec<String>| {
         let path = path.display();
         if failures.is_empty() {
             error.wrap_err(format!(
@@ -3355,7 +3355,7 @@ fn commit_ufw_reorder(
     }
     for (at, change) in changes.iter().enumerate() {
         let written = fs::metadata(&change.path)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|metadata| {
                 let mode = metadata.permissions().mode() & 0o7777;
                 write(&change.path, change.text.as_bytes(), mode)
@@ -3427,7 +3427,7 @@ fn ufw_preview_layout(rules: &[FirewallRule]) -> Result<UfwPreviewLayout> {
 }
 
 fn ufw_added_rules() -> Result<Vec<String>> {
-    let ufw = mise_util::file::which("ufw").ok_or_else(|| eyre!("ufw not found"))?;
+    let ufw = mise_util::file::which("ufw").ok_or_else(|| err!("ufw not found"))?;
     ufw_added_rules_at(&ufw)
 }
 
@@ -3567,7 +3567,7 @@ fn preview_commands(request: &FirewallRequest) -> Result<&[Vec<String>]> {
         .inspection
         .as_ref()
         .and_then(|inspection| inspection.preview.as_deref())
-        .ok_or_else(|| eyre!("firewall inspection did not include a dry-run preview"))
+        .ok_or_else(|| err!("firewall inspection did not include a dry-run preview"))
 }
 
 fn effective_preview_commands(
@@ -3700,10 +3700,10 @@ fn request_digest(request: &FirewallRequest, backend: FirewallBackend) -> Result
 /// at boot, which would drop mise's policies on the next boot.
 fn ensure_firewalld_running() -> Result<PathBuf> {
     let firewall_cmd =
-        mise_util::file::which("firewall-cmd").ok_or_else(|| eyre!("firewall-cmd not found"))?;
+        mise_util::file::which("firewall-cmd").ok_or_else(|| err!("firewall-cmd not found"))?;
     if !backend_active(FirewallBackend::Firewalld) {
         let systemctl = mise_util::file::which("systemctl")
-            .ok_or_else(|| eyre!("starting firewalld requires systemctl"))?;
+            .ok_or_else(|| err!("starting firewalld requires systemctl"))?;
         // only start it: an enabled apply enables it afterwards, and removing
         // mise's policies leaves its enablement as it was
         run(&systemctl, &["start", FIREWALLD_UNIT])?;
@@ -3752,7 +3752,7 @@ fn write_atomic(path: &Path, body: &[u8], mode: u32) -> Result<()> {
 fn stage_atomic(path: &Path, body: &[u8], mode: u32) -> Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
-        .ok_or_else(|| eyre!("{} has no parent", path.display()))?;
+        .ok_or_else(|| err!("{} has no parent", path.display()))?;
     fs::create_dir_all(parent)?;
     let prefix = format!(
         ".{}.mise-",
@@ -3770,7 +3770,7 @@ fn stage_atomic(path: &Path, body: &[u8], mode: u32) -> Result<tempfile::NamedTe
 }
 
 fn command_output(program: &str, args: &[&str]) -> Result<Output> {
-    let path = mise_util::file::which(program).ok_or_else(|| eyre!("{program} not found"))?;
+    let path = mise_util::file::which(program).ok_or_else(|| err!("{program} not found"))?;
     command_output_path(&path, args)
 }
 
@@ -3817,8 +3817,8 @@ fn run_with_stdin(program: &Path, args: &[&str], input: &[u8]) -> Result<()> {
     }
 }
 
-fn command_error(program: &str, args: &[&str], output: &Output) -> eyre::Report {
-    eyre!(
+fn command_error(program: &str, args: &[&str], output: &Output) -> jdx_err::Report {
+    err!(
         "{} failed with {}: {}",
         shell_words::join(
             std::iter::once(program.to_string()).chain(args.iter().map(|arg| (*arg).to_string()))
@@ -4469,7 +4469,7 @@ COMMIT
                 .map(|command| command.join(" "))
                 .collect::<Vec<_>>()
         };
-        let unreadable = preview(Err(eyre!(
+        let unreadable = preview(Err(err!(
             "could not read UFW's rules from /etc/ufw/user.rules"
         )));
         assert_eq!(

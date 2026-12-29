@@ -1,6 +1,6 @@
 //! Publish the ordinary local branch, never a filtered publication history.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::collections::BTreeSet;
 
 use super::graph::Heads;

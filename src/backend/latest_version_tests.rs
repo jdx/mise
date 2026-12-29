@@ -135,7 +135,7 @@ impl LatestBackend {
 
 #[async_trait]
 impl Backend for LatestBackend {
-    fn version_order(&self, opts: &ToolVersionOptions) -> eyre::Result<VersionOrder> {
+    fn version_order(&self, opts: &ToolVersionOptions) -> jdx_err::Result<VersionOrder> {
         VersionOrder::from_options(opts)
     }
 
@@ -147,7 +147,10 @@ impl Backend for LatestBackend {
         self.listing_keys
     }
 
-    async fn _list_remote_versions(&self, _config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        _config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.remote_versions.clone())
     }
@@ -160,7 +163,7 @@ impl Backend for LatestBackend {
         &self,
         _config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         self.lazy_date_calls.fetch_add(1, Ordering::SeqCst);
         if self.lazy_dates_fail {
             bail!("simulated release-date lookup failure");
@@ -177,7 +180,10 @@ impl Backend for LatestBackend {
         Ok(self.lazy_dates.get(version).cloned())
     }
 
-    async fn latest_stable_version(&self, _config: &Arc<Config>) -> eyre::Result<Option<String>> {
+    async fn latest_stable_version(
+        &self,
+        _config: &Arc<Config>,
+    ) -> jdx_err::Result<Option<String>> {
         self.stable_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.stable_result.clone())
     }
@@ -185,7 +191,7 @@ impl Backend for LatestBackend {
     async fn latest_stable_version_info(
         &self,
         _config: &Arc<Config>,
-    ) -> eyre::Result<Option<VersionInfo>> {
+    ) -> jdx_err::Result<Option<VersionInfo>> {
         self.stable_info_calls.fetch_add(1, Ordering::SeqCst);
         Ok(self.stable_info.clone())
     }

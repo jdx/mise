@@ -352,7 +352,7 @@ impl Recovery<'_> {
             Some(&self.journal),
             || {
                 fs::rename(&self.store, &self.unavailable)?;
-                eyre::bail!("publication failed")
+                jdx_err::bail!("publication failed")
             },
         )
         .unwrap_err();
@@ -393,7 +393,7 @@ impl Recovery<'_> {
                 infos,
                 &self.root,
                 Some(&self.journal),
-                || eyre::bail!("publication failed"),
+                || jdx_err::bail!("publication failed"),
             )
             .is_err()
         );

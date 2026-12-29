@@ -32,7 +32,7 @@ impl ToolVersionList {
         &mut self,
         config: &Arc<Config>,
         opts: &ResolveOptions,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         self.versions.clear();
         self.not_in_lockfile = None;
         let configured_opts;

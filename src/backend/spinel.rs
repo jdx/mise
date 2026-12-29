@@ -10,8 +10,8 @@ use crate::config::{Settings, SettingsExt};
 use crate::toolset::ToolVersionOptions;
 use crate::{backend::Backend, config::Config, file, timeout};
 use async_trait::async_trait;
-use eyre::{Result, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 
 pub(crate) const EXPERIMENTAL: bool = true;
 
@@ -263,7 +263,7 @@ fn validate_sha(sha: &str) -> Result<&str> {
 
 fn validate_tag(tag: &str) -> Result<()> {
     if tag.starts_with('-') || tag.contains("..") || tag.chars().any(|c| c.is_whitespace()) {
-        return Err(eyre!("invalid git tag {tag:?}"));
+        return Err(err!("invalid git tag {tag:?}"));
     }
     Ok(())
 }

@@ -2,7 +2,6 @@
 //! never select a transport, an executable or a file for the archive.
 use super::{ClosureProfile, LocalFlake, entry_type, index_path, revision, worktree_kind};
 use base64::prelude::*;
-use eyre::{Result, WrapErr, ensure, eyre};
 use gix::hash::Kind::Sha1;
 use gix::index::entry::{Mode, Stage};
 use gix::objs::{
@@ -10,6 +9,7 @@ use gix::objs::{
     tree::{Entry as TreeEntry, EntryKind},
 };
 use jdix_store::source::Entry;
+use jdx_err::{Result, WrapErr, ensure, err};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -102,7 +102,7 @@ impl Selection {
             let mode = entry
                 .mode
                 .to_tree_entry_mode()
-                .ok_or_else(|| eyre!("invalid Git mode"))?;
+                .ok_or_else(|| err!("invalid Git mode"))?;
             push(&mut pending, bytes, mode, entry.id);
             if link {
                 children.push((relative, entry.id));
@@ -185,7 +185,7 @@ impl Selection {
             );
         }
         if let Some(path) = self.files.keys().next() {
-            eyre::bail!("missing tracked Git path {}", path.display());
+            jdx_err::bail!("missing tracked Git path {}", path.display());
         }
         Ok(())
     }
@@ -223,7 +223,7 @@ fn checkout(parent: &gix::Repository, dir: &Path) -> Result<gix::Repository> {
         let bytes = fs::read(marker)?;
         let raw = bytes
             .strip_prefix(b"gitdir: ")
-            .ok_or_else(|| eyre!("invalid gitdir file"))?;
+            .ok_or_else(|| err!("invalid gitdir file"))?;
         let path = dir
             .join(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(raw)))
             .canonicalize()?;

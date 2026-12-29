@@ -4,7 +4,7 @@ use super::file_task::{is_header_key_assignment, scan_mise_header_entries};
 use crate::config::{self, SettingsExt};
 use crate::env_diff::EnvMap;
 use crate::file;
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use xx::regex;
@@ -193,7 +193,7 @@ pub(crate) fn parse_task_usage_field(
         false => refuse_usage_file_reads(Path::new(""), spec).and_then(|()| spec.parse()),
     };
     parsed.map_err(|err| {
-        eyre!(
+        err!(
             "invalid usage spec for task '{task_name}'\n{}",
             render_usage_err(err)
         )
@@ -223,7 +223,7 @@ pub(super) fn parse_task_script_usage_checked(
             );
             Ok(usage::Spec::default())
         }
-        Err(err) => Err(eyre!(
+        Err(err) => Err(err!(
             "invalid usage spec in task file {}\n{}",
             file::display_path(file),
             render_usage_err(err)

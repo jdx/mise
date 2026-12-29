@@ -5,7 +5,7 @@
 
 use std::fmt;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::Serialize;
 
 pub use mise_config::bootstrap::{MacosAutoLogin, MacosExpectTomlConfig};
@@ -451,7 +451,7 @@ fn current_user() -> Result<String> {
     let uid = nix::unistd::getuid();
     mise_util::unix_accounts::user_by_uid(uid)?
         .map(|user| user.name)
-        .ok_or_else(|| eyre::eyre!("no user name for uid {uid}"))
+        .ok_or_else(|| jdx_err::err!("no user name for uid {uid}"))
 }
 
 #[cfg(not(unix))]
@@ -485,7 +485,7 @@ mod tests {
         }
         fn screen_lock(&self) -> Result<String> {
             if self.screen_lock == "ERR" {
-                eyre::bail!("sysadminctl failed");
+                jdx_err::bail!("sysadminctl failed");
             }
             Ok(self.screen_lock.into())
         }

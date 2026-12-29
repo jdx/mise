@@ -2,7 +2,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::args::ToolArg;
 use crate::config::{Config, Settings, SettingsExt};
@@ -92,7 +92,7 @@ fn start_due_updates(ts: &Toolset) {
             // The claim stays, so a failure that persists (resource limits, a
             // moved executable) warns once per interval, not at every prompt.
             warn!("could not start an update of {tool_id}: {err}");
-            tool_update::record_result(&tool_id, &Err(eyre::eyre!("could not start it: {err}")));
+            tool_update::record_result(&tool_id, &Err(jdx_err::err!("could not start it: {err}")));
         }
     }
 }
@@ -158,13 +158,13 @@ async fn update_in_background_process(tool: ToolArg, tool_id: String) -> Result<
     // one replaced it. A failure is also recorded for the tool, so `mise
     // doctor` shows why it did not update.
     if let Err(err) = super::self_update::update_before_tools().await {
-        tool_update::record_result(&tool_id, &Err(eyre::eyre!("{err:#}")));
+        tool_update::record_result(&tool_id, &Err(jdx_err::err!("{err:#}")));
         return Err(err);
     }
     let started = std::time::Instant::now();
     let mut update =
         Tick::start(update_command(&[&tool.ba.short, "--id", &tool_id])).inspect_err(|err| {
-            tool_update::record_result(&tool_id, &Err(eyre::eyre!("could not start it: {err:#}")))
+            tool_update::record_result(&tool_id, &Err(jdx_err::err!("could not start it: {err:#}")))
         })?;
     let result = update.wait(TICK_TIMEOUT).await;
     // The child records its own failures; only a stop it could not report is
@@ -172,7 +172,7 @@ async fn update_in_background_process(tool: ToolArg, tool_id: String) -> Result<
     if let Err(err) = &result
         && started.elapsed() >= TICK_TIMEOUT
     {
-        tool_update::record_result(&tool_id, &Err(eyre::eyre!("{err:#}")));
+        tool_update::record_result(&tool_id, &Err(jdx_err::err!("{err:#}")));
     }
     result
 }
@@ -191,7 +191,7 @@ async fn update_tool(tool: ToolArg, tool_id: String, in_pass: bool) -> Result<()
             // stopped first (timed out, service stopped).
             tool_update::record_result(
                 &tool_id,
-                &Err(eyre::eyre!(
+                &Err(jdx_err::err!(
                     "the update did not finish: it was stopped after {TICK_TIMEOUT:?} or the service stopped"
                 )),
             );

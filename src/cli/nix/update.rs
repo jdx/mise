@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 /// [experimental] Update the inputs in a flake's flake.lock
 ///
@@ -54,7 +54,7 @@ impl Update {
 
     #[cfg(not(nix_store))]
     pub(super) async fn run(self) -> Result<()> {
-        eyre::bail!(
+        jdx_err::bail!(
             "updating a Nix flake requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         )
     }

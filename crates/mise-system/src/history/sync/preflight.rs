@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::layout::{Roots, is_configuration};
 use super::reconcile::{Object, PathPlan};

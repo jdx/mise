@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
 use std::sync::Arc;
 
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 
 use crate::cli::Cli;
 use crate::cli::install::Install;

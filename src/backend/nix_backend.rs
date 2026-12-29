@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
-use eyre::{Result, ensure, eyre};
+use jdx_err::{Result, ensure, err};
 
 use crate::args::BackendArg;
 use crate::backend::backend_type::BackendType;
@@ -67,7 +67,7 @@ fn build_option(value: Option<&toml::Value>) -> Result<bool> {
         // As `mise use` writes it. A number is text by now too, and 1 is not true here.
         Some(toml::Value::String(text)) if text.eq_ignore_ascii_case("true") => Ok(true),
         Some(toml::Value::String(text)) if text.eq_ignore_ascii_case("false") => Ok(false),
-        Some(value) => eyre::bail!("the `build` option must be true or false, not {value}"),
+        Some(value) => jdx_err::bail!("the `build` option must be true or false, not {value}"),
     }
 }
 
@@ -142,9 +142,8 @@ impl NixBackend {
             preferred,
         } = listing;
         if query == "latest" {
-            let version = preferred.ok_or_else(|| {
-                eyre!("ambiguous Nix version preference for {}", self.tool_name())
-            })?;
+            let version = preferred
+                .ok_or_else(|| err!("ambiguous Nix version preference for {}", self.tool_name()))?;
             return Ok(vec![version]);
         }
         let matches = self.fuzzy_match_filter(versions, query, filter_prereleases);
@@ -397,7 +396,7 @@ impl Backend for NixBackend {
         _tv: &ToolVersion,
         platform: &str,
         locked: Option<&PlatformInfo>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         Settings::get()
             .ensure_experimental(mise_config::experimental::NIX.what)
             .and_then(|()| catalog::check_entry(&self.tool_name(), platform, locked))
@@ -508,7 +507,7 @@ impl Backend for NixBackend {
             Ok(tv)
         }
         #[cfg(not(nix_store))]
-        eyre::bail!("cannot install {tv} on this host")
+        jdx_err::bail!("cannot install {tv} on this host")
     }
 
     #[cfg(nix_store)]
@@ -540,7 +539,7 @@ impl Backend for NixBackend {
     /// before uninstall deletes the slot and leaves the prefix behind.
     #[cfg(all(nix_platform, not(nix_store)))]
     fn check_install_resources(&self, tv: &ToolVersion) -> Result<()> {
-        eyre::bail!(
+        jdx_err::bail!(
             "removing {tv} requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         )
     }

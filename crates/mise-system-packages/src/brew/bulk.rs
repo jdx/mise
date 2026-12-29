@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use reqwest::header::{HeaderMap, HeaderValue, IF_MODIFIED_SINCE, LAST_MODIFIED};
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
@@ -360,7 +360,7 @@ async fn refresh(b: &Bulk) -> Result<()> {
     // cache existed.
     mise_util::file::create_dir_all(dir(b))
         .wrap_err_with(|| format!("the Homebrew {} index cache is not writable", b.kind))?;
-    eyre::ensure!(
+    jdx_err::ensure!(
         cache_is_writable(b),
         "the Homebrew {} index cache directory is not writable",
         b.kind
@@ -653,7 +653,7 @@ fn build_index(b: &Bulk, body: &[u8]) -> Result<Index> {
     }
 
     if entries.is_empty() {
-        eyre::bail!("the Homebrew {} index parsed to zero entries", b.kind);
+        jdx_err::bail!("the Homebrew {} index parsed to zero entries", b.kind);
     }
 
     // Drop any alias that names a live cask. `cask()` prefers the token map
@@ -685,7 +685,7 @@ fn top_level_elements(body: &[u8]) -> Result<Vec<(usize, usize)>> {
         .skip_while(|(_, b)| b.is_ascii_whitespace());
     match iter.next() {
         Some((_, b'[')) => {}
-        _ => eyre::bail!("a Homebrew bulk index is not a JSON array"),
+        _ => jdx_err::bail!("a Homebrew bulk index is not a JSON array"),
     }
 
     let mut depth = 0usize;

@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, err};
 
 use crate::args::BackendArg;
 use crate::config::config_file::ConfigFile;
@@ -65,7 +65,7 @@ fn owning_dir(path: &Path) -> PathBuf {
 /// `MISE_NODE_VERSION` replaces, which would hide the version a file names.
 pub fn nearest_project_tool_requests(config: &Config) -> Result<(PathBuf, Vec<ToolRequest>)> {
     let (root, files) = nearest_project_configs(config).ok_or_else(|| {
-        eyre!(
+        err!(
             "no config file found in {} or a parent directory",
             dirs::CWD.as_deref().map(display_path).unwrap_or_default()
         )

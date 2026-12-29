@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use eyre::Result;
+use jdx_err::Result;
 
 #[cfg(nix_platform)]
 use crate::backend::NixStoreRemoval;

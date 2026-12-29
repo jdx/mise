@@ -1,5 +1,5 @@
 use crate::env;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use mise_settings::Settings;
 use std::{collections::BTreeMap, fmt, sync::LazyLock as Lazy};
 

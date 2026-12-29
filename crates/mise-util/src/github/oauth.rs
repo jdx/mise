@@ -1,6 +1,6 @@
 use crate::env;
 use crate::env_diff::EnvMap;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use mise_settings::Settings;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -703,7 +703,7 @@ async fn refresh_token(cached: &CachedToken) -> Result<Option<CachedToken>> {
 fn token_response_to_cache(response: TokenResponse) -> Result<CachedToken> {
     let access_token = response
         .access_token
-        .ok_or_else(|| eyre!("GitHub token response did not include access_token"))?;
+        .ok_or_else(|| err!("GitHub token response did not include access_token"))?;
     let now = jiff::Timestamp::now();
     Ok(CachedToken {
         access_token,
@@ -900,7 +900,7 @@ fn read_cache() -> Result<TokenCache> {
             }
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TokenCache::default()),
-        Err(err) => Err(eyre!(
+        Err(err) => Err(err!(
             "failed to read GitHub OAuth token cache at {}: {err}",
             path.display()
         )),
@@ -921,7 +921,7 @@ fn write_cache(cache: &TokenCache) -> Result<()> {
     let content = toml::to_string_pretty(cache)?;
     let parent = path
         .parent()
-        .ok_or_else(|| eyre!("GitHub OAuth cache path has no parent"))?;
+        .ok_or_else(|| err!("GitHub OAuth cache path has no parent"))?;
     let mut tmp = tempfile::NamedTempFile::with_prefix_in(".github-oauth-tokens.", parent)?;
     #[cfg(unix)]
     {
@@ -978,7 +978,7 @@ fn store() -> Option<Store> {
         }
         let helper = ENCLAVE_HELPER
             .get()
-            .ok_or_else(|| eyre!("the Secure Enclave is only available on macOS"))
+            .ok_or_else(|| err!("the Secure Enclave is only available on macOS"))
             .and_then(|f| f());
         match helper {
             Ok(helper) => return Some(Store::Enclave { helper }),
@@ -1020,7 +1020,7 @@ fn store_command(cmd: &str) -> Result<std::process::Command> {
     // The store holds every host's refresh tokens in one value, so the command
     // must not see a host to pick an entry by.
     let mut command = crate::tokens::credential_command_process("github", cmd, "")
-        .ok_or_else(|| eyre!("the default inline shell is empty"))?;
+        .ok_or_else(|| err!("the default inline shell is empty"))?;
     command.env_remove("MISE_CREDENTIAL_HOST");
     Ok(command)
 }
@@ -1049,7 +1049,7 @@ fn run_store_process(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| eyre!("failed to run {name}: {err}"))?;
+        .map_err(|err| err!("failed to run {name}: {err}"))?;
     // The readers are joined only on success. After a kill, a grandchild of the
     // shell can still hold the pipes open, so joining on the failure paths could
     // hang the call the timeout is there to bound. The threads end when the
@@ -1130,12 +1130,12 @@ fn store_read() -> Result<HashMap<String, String>> {
         }
     };
     let sealed = sealed_input;
-    let stdout = String::from_utf8(stdout).map_err(|_| eyre!("{name} did not print UTF-8"))?;
+    let stdout = String::from_utf8(stdout).map_err(|_| err!("{name} did not print UTF-8"))?;
     let tokens: HashMap<String, String> = if stdout.trim().is_empty() {
         HashMap::new()
     } else {
         toml::from_str(&stdout)
-            .map_err(|_| eyre!("{name} did not print what the refresh token store was given"))?
+            .map_err(|_| err!("{name} did not print what the refresh token store was given"))?
     };
     if let Some(sealed) = sealed {
         *ENCLAVE_TOKENS.lock().unwrap() = Some((sealed, tokens.clone()));
@@ -1172,7 +1172,7 @@ fn store_write(tokens: &HashMap<String, String>) -> Result<()> {
 fn write_private_file(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| eyre!("{} has no parent", path.display()))?;
+        .ok_or_else(|| err!("{} has no parent", path.display()))?;
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::NamedTempFile::with_prefix_in(".github-oauth-sealed.", parent)?;
     #[cfg(unix)]
@@ -1277,7 +1277,7 @@ fn lock_cache(path: &Path) -> Result<fslock::LockFile> {
         .lock()
 }
 
-pub fn log_refresh_error(err: &eyre::Report) {
+pub fn log_refresh_error(err: &jdx_err::Report) {
     if err.downcast_ref::<RefreshRejected>().is_some() {
         warn_once!("{err}");
     } else {
