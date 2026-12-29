@@ -11,7 +11,9 @@
 //! again. One without a record, from a mise that made none, stays too, and so does one with
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
-use super::{Errors, GRACE, Pass, REMOVING, Records, TRANSFORM, older, prefix_id, unused};
+use super::{
+    Errors, GRACE, MARKER, Pass, REMOVING, Records, TRANSFORM, delete, older, prefix_id, unused,
+};
 use crate::backend::nix_backend::{gc, roots};
 use jdx_err::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -233,17 +235,26 @@ fn is_missing(path: &Path) -> bool {
 }
 
 /// The outputs that an `--out-link` still leads to, by the store path they were copied from.
-/// There can be several copies of one, as another version of mise relocates it again.
-fn linked(root: &Path, records: &Records) -> Result<BTreeSet<String>> {
+/// There can be several copies of one, as another version of mise relocates it again. One whose
+/// record can't be read may have a link, and adds to `errors`.
+fn linked(root: &Path, records: &Records, errors: &mut Errors) -> Result<BTreeSet<String>> {
     let mut linked = BTreeSet::new();
     for entry in fs::read_dir(&records.dir)? {
         let path = entry?.path();
-        if let Some(id) = prefix_id(&path)
-            && let Some(record) = records.read(id)?
-            && !is_missing(&root.join(id))
-            && record.is_linked(&root.join(id))
-        {
-            linked.insert(record.logical);
+        let Some(id) = prefix_id(&path) else {
+            continue;
+        };
+        let prefix = root.join(id);
+        match errors.note(&path, records.read(id)) {
+            _ if is_missing(&prefix) => {}
+            Some(Some(record)) if record.is_linked(&prefix) => {
+                linked.insert(record.logical);
+            }
+            Some(_) => {}
+            // The output itself says what it is.
+            None => {
+                linked.insert(fs::read_to_string(prefix.join(MARKER))?);
+            }
         }
     }
     Ok(linked)
@@ -289,7 +300,7 @@ fn unneeded<'a>(
         return Ok(due);
     }
     let linked = match records {
-        Some(records) => linked(root, records)?,
+        Some(records) => linked(root, records, errors)?,
         None => BTreeSet::new(),
     };
     let needed = needed(&linked, selections, now);
@@ -360,7 +371,8 @@ pub(super) fn collect(
     }
     // A dry run left the outputs that a real one has removed by now.
     let outputs = match &records {
-        Some(records) if dry_run => unused(root, records, now)?.0,
+        // [super::collect] has reported those that can't be read.
+        Some(records) if dry_run => unused(root, records, now, &mut Errors::default())?.0,
         _ => Vec::new(),
     };
     let outputs = outputs.into_iter().map(|(id, _)| id).collect();
@@ -414,12 +426,7 @@ pub(super) fn collect(
     gc::sync_dir(&root.join("runtime/local"))?;
     // As for outputs: no build can reach them any more, so builds can run meanwhile.
     drop((records, workloads));
-    guard.unlock()?;
-    if guard.try_lock_shared().is_ok() {
-        for path in doomed {
-            crate::file::remove_all(&path)?;
-        }
-    }
+    delete(&guard, doomed, &mut errors)?;
     errors.result(removed)
 }
 

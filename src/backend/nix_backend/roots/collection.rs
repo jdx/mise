@@ -10,7 +10,7 @@ use jdix_lib::nix::{
     Client, Object,
     gc::{Collected, Registry, Root, RootKind},
 };
-use jdx_err::{Result, WrapErr, ensure};
+use jdx_err::{Result, WrapErr, ensure, err};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -40,13 +40,7 @@ impl NixRoot {
         let builds = super::super::flake::collect_local_builds(dry_run);
         // An error there is no reason to keep the unused objects of a store.
         let store = Self::prune_objects(dry_run, *builds.as_ref().unwrap_or(&true));
-        match (builds, store) {
-            (Err(err), Err(last)) => {
-                warn!("{err:#}");
-                Err(last)
-            }
-            (builds, store) => builds.and(store),
-        }
+        both(builds.map(drop), store)
     }
 
     /// With `builds`, there are local builds, so a missing store is nothing to mention.
@@ -81,6 +75,14 @@ impl NixRoot {
             store.warn_kept(&client, &found);
         }
         Ok(())
+    }
+}
+
+/// With both errors in one, as a warning is not shown with --quiet.
+fn both(first: Result<()>, second: Result<()>) -> Result<()> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(err!("{first:#}\n{second:#}")),
+        (first, second) => first.and(second),
     }
 }
 

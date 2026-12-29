@@ -317,6 +317,26 @@ fn an_out_link_keeps_the_build_too() -> Result<()> {
 }
 
 #[test]
+fn an_unreadable_record_keeps_only_the_builds_of_its_output() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let linked = fixture.build(1, "one", "old", 90)?;
+    fixture.build(2, "one", "new", 0)?;
+    let other = fixture.build(3, "two", "old", 90)?;
+    fixture.build(4, "two", "new", 0)?;
+    let output = fixture.output(&linked, &fixture.data.join("result"))?;
+    // Nothing but the record leads from the output to the build.
+    fs::remove_file(fixture.pin(&linked).with_extension("build"))?;
+    let record = fixture.root.join("runtime/builds");
+    let record = record.join(prefix_id(&output).unwrap());
+    fs::remove_file(&record)?;
+    fs::create_dir(&record)?;
+    let err = fixture.collect().unwrap_err().to_string();
+    assert!(err.contains(record.to_str().unwrap()), "{err}");
+    assert!(linked.exists() && !other.exists());
+    Ok(())
+}
+
+#[test]
 fn an_out_link_keeps_one_of_several_builds_with_the_same_output() -> Result<()> {
     let fixture = Fixture::new()?;
     let link = fixture.data.join("result");
