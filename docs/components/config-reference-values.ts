@@ -32,6 +32,7 @@ export const values: Record<string, string> = {
   "tools.<tool>.install_env.<key>": '"1"',
   "tools.<tool>.lazy_bins": '["node", "npm", "npx"]',
   "tools.<tool>.exclude_bins": '["corepack"]',
+  "tools.<tool>.shim": '"static"',
   "tools.<tool>.postinstall.run": '"corepack enable"',
   "tools.<tool>.postinstall.when": '"always"',
 

@@ -946,12 +946,12 @@ mod tests {
     fn a_stuck_daemon_adds_no_daemon_but_not_non_interactive() {
         let s = source(None);
         let fresh = s.resolve_argv(&sel(&["A"]), true);
-        assert!(!fresh.contains(&"--no-daemon".to_string()));
-        assert!(!fresh.contains(&"--non-interactive".to_string()));
+        assert!(!fresh.iter().any(|i| i == "--no-daemon"));
+        assert!(!fresh.iter().any(|i| i == "--non-interactive"));
         s.mark_daemon_stuck();
         let stuck = s.resolve_argv(&sel(&["A"]), true);
-        assert!(stuck.contains(&"--no-daemon".to_string()));
-        assert!(!stuck.contains(&"--non-interactive".to_string()));
+        assert!(stuck.iter().any(|i| i == "--no-daemon"));
+        assert!(!stuck.iter().any(|i| i == "--non-interactive"));
     }
 
     #[test]
@@ -1170,7 +1170,8 @@ mod tests {
         assert!(
             !source(None)
                 .resolve_argv(&KeySelection::AllInScope, true)
-                .contains(&"--keys".to_string())
+                .iter()
+                .any(|i| i == "--keys")
         );
     }
 

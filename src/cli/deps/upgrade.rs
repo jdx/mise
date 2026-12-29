@@ -5,15 +5,18 @@ mod cargo_lock;
 mod ci;
 mod composer;
 mod custom;
+mod exempt;
 mod flakes;
 mod go;
 mod go_imports;
 mod go_majors;
+pub(in crate::cli) use ci::actions::references as action_references;
 pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod helm;
 mod inputs;
 pub(in crate::cli) mod limits;
+mod maven;
 mod nuget;
 mod pins;
 pub(in crate::cli) mod planner;
@@ -57,6 +60,8 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Directory.Packages.props, global.json and .NET tool manifests. A
 /// packages.lock.json is refreshed with `dotnet restore`. Add --bump for new
 /// major versions.
+/// Select maven explicitly to update dependencies, BOMs, plugins and parents
+/// in pom.xml files. Maven is not run. Add --bump for new major versions.
 /// Select docker explicitly to pin the container images in Dockerfiles,
 /// Compose files and GitHub workflows. Add --bump for numeric tags.
 /// Select kubernetes explicitly to do the same in Kubernetes manifests, which
@@ -111,17 +116,17 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, Composer, NuGet, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with nuget, docker, kubernetes, helm or terraform (repeatable)
+    /// Skip this project-relative file or directory with nuget, maven, docker, kubernetes, helm or terraform (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
     /// Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
     ///
-    /// A glob for Cargo, npm, Go, Bundler, Composer, NuGet and planners, such as `aws-*`, and an
+    /// A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven and planners, such as `aws-*`, and an
     /// exact name for github-actions, docker, kubernetes, helm, git-submodule, nix
     /// and terraform.
     /// An update that would still move the package, because another one needs a
@@ -143,7 +148,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, npm, Composer or NuGet package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+    /// Exempt a crate, npm, Composer, NuGet or Maven package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -155,13 +160,13 @@ pub(super) struct DepsUpgrade {
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
 
-    /// Commit the update to a branch and open a GitHub pull request or GitLab merge request for it
+    /// Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
     ///
     /// Works with every provider, and with --bump and --package where the
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, composer.lock, the files nuget, docker, kubernetes, helm, github-actions and
+    /// --bump edits, composer.lock, the files nuget, maven, docker, kubernetes, helm, github-actions and
     /// terraform edit, flake.lock, or the commits git-submodule records) to
     /// the `mise/deps-<provider>` branch, or `mise/deps` without a provider
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
@@ -181,8 +186,8 @@ pub(super) struct DepsUpgrade {
     /// alone until it is deleted. An amend that changes only the message is
     /// replaced.
     ///
-    /// Needs a clean working tree and a GitHub or GitLab token, as
-    /// `mise upgrade --pr` does. Experimental.
+    /// Needs a clean working tree and a token for the service the project is
+    /// on, as `mise upgrade --pr` does. Experimental.
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
@@ -240,6 +245,9 @@ impl DepsUpgrade {
         if pr.is_some() && dry_run {
             bail!("--pr cannot be combined with --dry-run");
         }
+        if pr.is_some() {
+            crate::cli::upgrade_pr::check_job_token()?;
+        }
         // Planning runs tools the project picks, such as arbitre. Keep
         // them from reading the token from this process's environment.
         #[cfg(target_os = "linux")]
@@ -289,7 +297,7 @@ impl DepsUpgrade {
             automerge: false,
             release_notes: None,
         };
-        crate::cli::upgrade_pr::run(opts, async { Ok(()) })
+        crate::cli::upgrade_pr::run(&opts, async { Ok(()) })
             .await
             .map(drop)
     }
@@ -779,7 +787,7 @@ impl ProjectLock {
     }
 
     // Run the manager against copies, keeping partial writes out of the checkout.
-    fn refresh_isolated(
+    async fn refresh_isolated(
         &self,
         mut cmd: DepsCommand,
         env: &BTreeMap<String, String>,
@@ -807,6 +815,10 @@ impl ProjectLock {
                 .insert(1, format!("--lockfile={}", output.display()));
         }
         execute(&cmd)?;
+        if self.provider == "bundler" {
+            let copy = dir.join("Gemfile.lock");
+            self.take_gem_fixes(&cmd, &copy, &execute).await?;
+        }
         if tidy {
             // go get leaves checksums in go.sum that nothing uses any more.
             cmd.args = vec!["mod".into(), "tidy".into(), cmd.args.swap_remove(1)];
@@ -1003,6 +1015,8 @@ pub(in crate::cli) struct PlannedChange {
     /// The page of the release it moves to, where the name and version alone
     /// tell its address.
     pub release: Option<String>,
+    /// The provider that planned it, if a built-in one did.
+    pub planner: Option<&'static str>,
 }
 
 impl PlannedChange {
@@ -1493,7 +1507,8 @@ pub(in crate::cli) async fn run_updates(
         if lock.resolves_go() {
             lock.update_go(&cmd, &env, &remove, execute)?;
         } else if matches!(lock.provider, "bundler" | "go") {
-            lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())?;
+            lock.refresh_isolated(cmd, &env, &remove, execute, pr.is_some())
+                .await?;
         } else if lock.verifies_cargo() {
             let accepted = lock.accepted_cargo_lock(&cmd, &env, &remove)?;
             let contents = lock.update_cargo(&cmd, accepted, execute).await?;
@@ -1525,6 +1540,8 @@ pub(in crate::cli) async fn run_updates(
             }
         } else if lock.provider == "npm" && !lock.limits.is_empty() {
             lock.update_npm(cmd, &env, &remove, execute).await?;
+        } else if lock.provider == "uv" {
+            lock.update_uv(&cmd, execute).await?;
         } else {
             execute(&cmd)?;
         }

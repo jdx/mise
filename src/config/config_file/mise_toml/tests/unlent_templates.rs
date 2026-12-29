@@ -390,8 +390,8 @@ fn a_platform_whose_own_url_goes_takes_the_top_level_url_it_falls_back_to() {
     .collect();
     let removed =
         super::drop_unverified_platform_urls(&mut o, &Default::default(), &[], lost, false, HTTP);
-    assert!(removed.contains(&"platforms_linux_x64_url".to_string()));
-    assert!(removed.contains(&"url".to_string()), "{removed:?}");
+    assert!(removed.iter().any(|i| i == "platforms_linux_x64_url"));
+    assert!(removed.iter().any(|i| i == "url"), "{removed:?}");
     assert!(o.is_empty(), "{o:?}");
 }
 

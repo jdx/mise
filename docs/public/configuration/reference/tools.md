@@ -19,6 +19,7 @@ dev tools to use.
 - `tools.<tool>.bump` (`boolean | string | integer`): false keeps the tool out of `mise upgrade --bump` and `mise outdated --bump`, which then treat it like a plain upgrade, and out of the note about newer versions outside the configured ranges. Choices: `0`, `1`.
 - `tools.<tool>.skills` (`boolean | string | integer`): false leaves the agent skills this tool ships out of `mise skills sync` and `mise skills ls`. Choices: `0`, `1`.
 - `tools.<tool>.exclude_bins` (`string | string[]`): command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH.
+- `tools.<tool>.shim` (`string`, experimental): "static" makes this tool's shims start its global version without running mise first, except in projects that declare the tool; only read from global config. Choices: `"static"`.
 - `tools.<tool>.prerelease` (`boolean | string | integer`): include pre-release versions when listing versions and resolving latest. Choices: `0`, `1`.
 - `tools.<tool>.platforms` (`table`): per-platform option overrides keyed by `<os>-<arch>`, such as linux-x64 or macos-arm64.
 - `tools.<tool>.platforms.<key>` (`table`): options for this platform, overriding the same options set for the whole tool.

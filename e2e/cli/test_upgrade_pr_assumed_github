@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+
+# `mise upgrade --pr` takes a server that nothing identifies for a GitHub
+# Enterprise Server and sends it a GitHub token. That is deprecated, so mise says
+# so, and is silent about a server it knows. A server that only says 404 stands in
+# for one: the token has been sent by then.
+
+export MISE_EXPERIMENTAL=1 GIT_TERMINAL_PROMPT=0
+export MISE_GITHUB_TOKEN=secret-token GITHUB_TOKEN=secret-token
+unset GITHUB_API_TOKEN MISE_GITHUB_ENTERPRISE_TOKEN GITHUB_ACTIONS GITHUB_SERVER_URL
+unset GITLAB_HOST GITLAB_CI FORGEJO_SERVER_URL FORGEJO_ACTIONS GITEA_ACTIONS
+unset GH_CONFIG_DIR MISE_UPGRADE_PR_FORGE
+export AUTH_LOG="$PWD/auth.log"
+
+start_http_server --handler - "$AUTH_LOG" <<'PY'
+import http.server
+import sys
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        with open(sys.argv[1], "a") as f:
+            f.write(f"{self.path} {self.headers.get('Authorization')}\n")
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+PY
+SERVER="127.0.0.1:$HTTP_PORT"
+
+mkdir app
+cd app || exit 1
+git init -q -b main
+git remote add origin "http://$SERVER/acme/app.git"
+
+said='Set upgrade.pr_forge = "github" if 127.0.0.1 is a GitHub Enterprise Server'
+# What a run with the variables in $1 prints, with whether the server got the
+# token as the last line.
+run() {
+  : >"$AUTH_LOG"
+  env ${1:+"$@"} mise upgrade --pr --pr-rebase 1 2>&1 || true
+  if grep -q '/api/v3/repos/acme/app/pulls/1 Bearer secret-token' "$AUTH_LOG"; then echo "token sent"; fi
+}
+
+# The message is in the debug output until the warning starts.
+out="$(run MISE_DEBUG=1)"
+assert_contains_text "$out" "$said"
+assert_contains_text "$out" "token sent"
+assert_not_contains_text "$out" "secret-token"
+
+out="$(run)"
+assert_contains_text "$out" "token sent"
+if [[ "$(printf '%s\n' 2027.6.0 "$(mise version --json | jq -r '.version | split(" ")[0] | split("-")[0]')" | sort -V | head -1)" == 2027.6.0 ]]; then
+  assert_contains_text "$out" "deprecated [upgrade-pr-assumed-github]: $said"
+else
+  assert_not_contains_text "$out" "$said"
+fi
+
+# Everything that identifies the server keeps mise silent, and the token goes there
+# as before.
+silent() {
+  local out
+  out="$(run MISE_DEBUG=1 "$@")"
+  assert_contains_text "$out" "token sent"
+  assert_not_contains_text "$out" "$said"
+}
+silent MISE_UPGRADE_PR_FORGE=github
+silent MISE_GITHUB_ENTERPRISE_HOSTS=127.0.0.1
+silent "MISE_GITHUB_OAUTH_API_URL=http://$SERVER/api/v3"
+silent GITHUB_ACTIONS=true "GITHUB_SERVER_URL=http://$SERVER"
+
+mkdir -p "$MISE_CONFIG_DIR" gh
+printf '[tokens."%s"]\ntoken = "other"\n' "$SERVER" >"$MISE_CONFIG_DIR/github_tokens.toml"
+silent
+# One for the host alone is for all its ports.
+printf '[tokens."127.0.0.1"]\ntoken = "other"\n' >"$MISE_CONFIG_DIR/github_tokens.toml"
+silent
+rm "$MISE_CONFIG_DIR/github_tokens.toml"
+printf '"%s":\n  oauth_token: other\n' "$SERVER" >gh/hosts.yml
+silent GH_CONFIG_DIR="$PWD/gh"
+
+# These name another server.
+printf '[tokens."git.example.com"]\ntoken = "other"\n[tokens."127.0.0.1:1"]\ntoken = "other"\n' >"$MISE_CONFIG_DIR/github_tokens.toml"
+assert_contains_text "$(run MISE_DEBUG=1 GITHUB_ACTIONS=true GITHUB_SERVER_URL=https://github.com)" "$said"

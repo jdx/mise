@@ -3578,15 +3578,9 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
 
         let platforms = list_available_platforms_with_key(&opts, "url");
 
-        assert!(platforms.contains(&"lnux-x64".to_string()), "{platforms:?}");
-        assert!(
-            platforms.contains(&"linux_x64".to_string()),
-            "{platforms:?}"
-        );
-        assert!(
-            platforms.contains(&"plan9-mips".to_string()),
-            "{platforms:?}"
-        );
+        assert!(platforms.iter().any(|i| i == "lnux-x64"), "{platforms:?}");
+        assert!(platforms.iter().any(|i| i == "linux_x64"), "{platforms:?}");
+        assert!(platforms.iter().any(|i| i == "plan9-mips"), "{platforms:?}");
     }
 
     #[test]
@@ -3604,7 +3598,7 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
         let platforms = list_available_platforms_with_key(&opts, "url");
 
         for expected in ["linux-x64", "macos-arm64", "windows-x64"] {
-            assert!(platforms.contains(&expected.to_string()), "{platforms:?}");
+            assert!(platforms.iter().any(|i| i == expected), "{platforms:?}");
         }
     }
 
@@ -3690,9 +3684,9 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
 
         let platforms = list_available_platforms_with_key(&tool_opts, "url");
 
-        assert!(platforms.contains(&"lnux-x64".to_string()), "{platforms:?}");
+        assert!(platforms.iter().any(|i| i == "lnux-x64"), "{platforms:?}");
         assert!(
-            platforms.contains(&"macos-arm64".to_string()),
+            platforms.iter().any(|i| i == "macos-arm64"),
             "{platforms:?}"
         );
     }
@@ -3723,11 +3717,11 @@ Path      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip
         let platforms = list_available_platforms_with_key(&tool_opts, "url");
 
         // Should convert only the OS/arch separator underscore to dash
-        assert!(platforms.contains(&"macos-x86_64".to_string()));
-        assert!(!platforms.contains(&"macos-x86-64".to_string()));
+        assert!(platforms.iter().any(|i| i == "macos-x86_64"));
+        assert!(!platforms.iter().any(|i| i == "macos-x86-64"));
 
-        assert!(platforms.contains(&"linux-x64".to_string()));
-        assert!(platforms.contains(&"windows-arm64".to_string()));
+        assert!(platforms.iter().any(|i| i == "linux-x64"));
+        assert!(platforms.iter().any(|i| i == "windows-arm64"));
     }
 
     #[test]
@@ -4565,7 +4559,7 @@ bin = "tool.exe"
         // is the only candidate that names the tag it came from.
         let candidates = tag_candidates("a-1.2.3", Some("a-"), Some("test/repo"));
         assert_eq!(candidates.first().map(String::as_str), Some("a-a-1.2.3"));
-        assert!(candidates.contains(&"a-1.2.3".to_string()));
+        assert!(candidates.iter().any(|i| i == "a-1.2.3"));
     }
 
     #[test]

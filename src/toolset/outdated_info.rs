@@ -426,13 +426,7 @@ pub(crate) fn check_semver_bump(old: &str, new: &str) -> Option<String> {
         return Some(old.to_string());
     }
     if !old_chunks.is_empty() && !new_chunks.is_empty() {
-        if old_chunks.len() > new_chunks.len() {
-            warn!(
-                "something weird happened with versioning, old: {old:?}, new: {new:?}",
-                old = old_chunks,
-                new = new_chunks,
-            );
-        }
+        // A stable release can have fewer chunks than a prerelease.
         let bump = new_chunks
             .into_iter()
             .take(old_chunks.len())
@@ -905,6 +899,10 @@ mod tests {
 
     #[test]
     fn test_check_semver_bump() {
+        assert_eq!(
+            check_semver_bump("1.0.0-beta.10", "1.4.0").as_deref(),
+            Some("1.4.0")
+        );
         std::assert_eq!(check_semver_bump("20", "20.0.0"), None);
         std::assert_eq!(check_semver_bump("20.0", "20.0.0"), None);
         std::assert_eq!(check_semver_bump("20.0.0", "20.0.0"), None);

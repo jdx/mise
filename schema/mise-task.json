@@ -2171,6 +2171,10 @@
           "description": "command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH",
           "$ref": "#/$defs/tool_command_names"
         },
+        "shim": {
+          "description": "[experimental] \"static\" makes this tool's shims start its global version without running mise first, except in projects that declare the tool; only read from global config",
+          "enum": ["static"]
+        },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
           "$ref": "#/$defs/tool_bool"

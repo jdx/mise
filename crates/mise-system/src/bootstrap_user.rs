@@ -45,6 +45,14 @@ pub fn running_as_user() -> bool {
     std::env::var_os(AS_USER_ENV).is_some_and(|value| !value.is_empty())
 }
 
+/// Whether this mise is a root bootstrap acting for an account, whose own
+/// services it cannot see: the account's parts manage those.
+pub(crate) fn acting_for_account() -> bool {
+    !running_as_user()
+        && crate::sudo::is_root()
+        && std::env::var_os(USER_ENV).is_some_and(|name| !name.is_empty())
+}
+
 /// Checks that `name` can be a login name, and that it is not root's: root
 /// runs the bootstrap already.
 pub fn validate_name(name: &str) -> Result<()> {
@@ -130,9 +138,24 @@ impl BootstrapUser {
         ]
     }
 
+    /// The account's `XDG_RUNTIME_DIR`, which exists while its systemd user
+    /// manager runs: during a login session, or always with lingering.
+    #[cfg(unix)]
+    pub(crate) fn runtime_dir(&self) -> Option<PathBuf> {
+        cfg!(target_os = "linux")
+            .then(|| runtime_dir_in(Path::new("/run/user"), self.uid))
+            .flatten()
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn runtime_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// `exe` as this account: its IDs and groups, an environment built from
     /// its passwd entry with mise's display settings and `PATH`, and `/` as
-    /// the working directory. Needs root.
+    /// the working directory. On Linux it reaches the account's systemd user
+    /// manager if that runs. Needs root.
     #[cfg(unix)]
     pub fn command(&self, exe: &Path) -> Result<std::process::Command> {
         use std::os::unix::process::CommandExt;
@@ -160,6 +183,9 @@ impl BootstrapUser {
                 cmd.env(key, value);
             }
         }
+        if let Some(dir) = self.runtime_dir() {
+            cmd.env("XDG_RUNTIME_DIR", dir);
+        }
         cmd.current_dir("/");
         let uid = nix::unistd::Uid::from_raw(self.uid);
         let gid = nix::unistd::Gid::from_raw(self.gid);
@@ -176,6 +202,16 @@ impl BootstrapUser {
     pub fn command(&self, _exe: &Path) -> Result<std::process::Command> {
         bail!("a bootstrap user needs macOS or Linux")
     }
+}
+
+/// `base/<uid>`, if it is a directory that `uid` owns.
+#[cfg(unix)]
+fn runtime_dir_in(base: &Path, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = base.join(uid.to_string());
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    (meta.is_dir() && meta.uid() == uid).then_some(dir)
 }
 
 /// What the account's mise keeps from root's environment: the search path,
@@ -352,6 +388,23 @@ mod tests {
                 ("SUDO_GID", "20".to_string()),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_dir_is_a_directory_of_the_account() {
+        let base = tempfile::tempdir().unwrap();
+        let uid = nix::unistd::geteuid().as_raw();
+        let dir = base.path().join(uid.to_string());
+        assert_eq!(runtime_dir_in(base.path(), uid), None);
+        std::os::unix::fs::symlink(base.path(), &dir).unwrap();
+        assert_eq!(runtime_dir_in(base.path(), uid), None);
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(runtime_dir_in(base.path(), uid), Some(dir));
+        // one that another account owns
+        std::fs::create_dir(base.path().join((uid + 1).to_string())).unwrap();
+        assert_eq!(runtime_dir_in(base.path(), uid + 1), None);
     }
 
     #[cfg(unix)]

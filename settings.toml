@@ -628,6 +628,39 @@ enum = [
 env = "MISE_DOTFILES_DEFAULT_MODE"
 type = "String"
 
+[dotfiles.exclude]
+default = []
+description = "Glob patterns of source paths to skip in every dotfiles directory mise deploys."
+docs = """
+Applies to every directory mise walks to deploy: `[dotfile_groups]` trees and
+their entries, and `[dotfiles]` entries with `mode = "symlink-each"` or `mode =
+"copy"`. The `exclude` list of a group or entry adds to these patterns and
+cannot undo them:
+
+```toml
+[settings.dotfiles]
+exclude = [".git", ".DS_Store", "node_modules", "__pycache__"]
+
+[dotfile_groups.zsh] # skips the four names above
+
+[dotfile_groups.kitty]
+exclude = ["README.md"] # skips README.md too
+```
+
+A pattern without `/` matches a name at any depth, and one with `/` starts at
+the root of each directory. See
+[Pattern syntax](/dotfiles/reference.html#patterns).
+
+A directory linked as a whole (`mode = "symlink"`) is not walked, so nothing in
+it is skipped. Tracked files are not affected either: use
+[`[history] exclude`](/dotfiles/reference.html#global-exclude-patterns) for
+those.
+"""
+env = "MISE_DOTFILES_EXCLUDE"
+parse_env = "list_by_comma"
+rust_type = "Vec<String>"
+type = "ListString"
+
 [dotfiles.relative_symlinks]
 default = false
 description = "Create dotfile symlinks with relative targets instead of absolute ones."
@@ -1756,6 +1789,35 @@ still follow each file's encryption policy. For a single publish, run
 env = "MISE_HISTORY_ALLOW_PLAINTEXT_HISTORY"
 global_only = true
 type = "Bool"
+
+[history.allow_secret_paths]
+default = []
+description = "Path globs skipped by the secret scan of saved versions."
+docs = """
+Before a push, mise refuses to publish saved versions with lines that look like
+secrets. Paths matching a glob listed here are skipped by that content scan, so a
+vendored or minified file stops blocking sync without turning off the scan for
+everything else:
+
+```toml [~/.config/mise/config.toml]
+[settings.history]
+allow_secret_paths = ["~/.config/doom/debug-adapters/js-debug/**"]
+```
+
+Globs use `/` separators where `*` stops at `/` and `**` crosses directories.
+Patterns may be written with `~/` (matching files under `home/` and any
+`home@<variant>/` in saved history) or as the saved history path shown in the
+error (such as `home/.config/...` or `config/...`). Unlike
+[`history.allow_plaintext_history`](#history.allow_plaintext_history), this does
+not skip the check for files that are now encrypted. mise ignores this setting
+in project config. See
+[Secrets in saved versions](/dotfiles/encryption.html#secrets-in-saved-versions).
+"""
+env = "MISE_HISTORY_ALLOW_SECRET_PATHS"
+global_only = true
+parse_env = "list_by_comma"
+rust_type = "Vec<String>"
+type = "ListString"
 
 [history.allow_secret_values]
 default = []
@@ -5513,16 +5575,28 @@ type = "Bool"
 default_docs = "found from the `origin` remote"
 description = "[experimental] Kind of server that `mise upgrade --pr` opens pull requests on, when it is a self-hosted one."
 docs = """
-mise knows github.com, `*.ghe.com` and gitlab.com, and ignores this setting for
-them. It takes another server for a GitLab one when `GITLAB_HOST` names it, when
-it runs the current GitLab CI job, or when `gitlab_tokens.toml` or the glab CLI
-has a token for it, and for a GitHub Enterprise Server otherwise. Set this when
-that is wrong. It does not say which token to use; see
-[Update pull requests on GitLab](/dev-tools/upgrade-prs.html#gitlab).
+mise knows github.com, `*.ghe.com`, gitlab.com and codeberg.org, and ignores
+this setting for them. It takes another server for a GitLab one when
+`GITLAB_HOST` names it, when it runs the current GitLab CI job, or when
+`gitlab_tokens.toml` or the glab CLI has a token for it. It takes one for a
+Forgejo or Gitea server when `FORGEJO_SERVER_URL` names it, when it runs the
+current Forgejo or Gitea Actions job, or when `forgejo_tokens.toml` or the fj CLI
+has a token for it. Set this for any other server. It does not say which token to
+use; see update pull requests on
+[GitLab](/dev-tools/upgrade-prs.html#gitlab),
+[Forgejo and Gitea](/dev-tools/upgrade-prs.html#forgejo) and
+[GitHub Enterprise Server](/dev-tools/upgrade-prs.html#github-enterprise-server).
+
+::: warning Deprecated
+mise takes a server that nothing identifies for a GitHub Enterprise Server, and
+sends it a GitHub token. That is deprecated: mise warns about it from 2027.6.0,
+and stops in 2028.6.0. Set this to `github` if the server is one.
+:::
 """
 enum = [
   { value = "github", description = "a GitHub Enterprise Server" },
   { value = "gitlab", description = "a self-managed GitLab server" },
+  { value = "forgejo", description = "a Forgejo or Gitea server" },
 ]
 env = "MISE_UPGRADE_PR_FORGE"
 optional = true

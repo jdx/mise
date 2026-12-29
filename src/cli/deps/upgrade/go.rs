@@ -573,7 +573,7 @@ impl ProjectLock {
     }
 
     /// The newest of each list of releases, newest first and by module path,
-    /// that is old enough. The name of a list can be exempt too.
+    /// that is old enough or fixes an advisory. The name of a list can be exempt too.
     pub(super) fn newest_old_enough(
         &self,
         go: &Go,
@@ -609,9 +609,10 @@ impl ProjectLock {
                     continue;
                 }
                 let date = module.date();
+                let is_fix = self.fixes_advisory(&module);
                 let release = (module.path, module.version);
                 if let Some((order, name)) = asked.get(&release)
-                    && (self.old_enough(name, date) || self.old_enough(&release.0, date))
+                    && (is_fix || self.old_enough(name, date) || self.old_enough(&release.0, date))
                     && dated.get(name).is_none_or(|(first, _)| order < first)
                 {
                     dated.insert(name.clone(), (*order, release));
@@ -633,6 +634,18 @@ impl ProjectLock {
             || self
                 .cutoff
                 .is_none_or(|cutoff| date.is_some_and(|date| date <= cutoff))
+    }
+
+    /// Whether the project takes this release now. One that fixes an advisory does
+    /// not have to be old enough.
+    fn takes_now(&self, module: &Module) -> bool {
+        self.old_enough(&module.path, module.built().date()) || self.fixes_advisory(module)
+    }
+
+    /// Whether this release fixes an advisory for the version in go.mod. With a
+    /// `replace`, something else is built.
+    fn fixes_advisory(&self, module: &Module) -> bool {
+        module.replace.is_none() && self.is_fix(&module.path, &module.version)
     }
 
     /// The newest release each module can go to.
@@ -678,7 +691,7 @@ impl ProjectLock {
             };
             if crosses {
                 young.push(module.path.clone());
-            } else if !self.old_enough(&module.path, update.date()) {
+            } else if !self.takes_now(update) {
                 young.push(module.path.clone());
                 held.push(match update.date() {
                     Some(date) => format!("{} {} ({date})", module.path, update.version),
@@ -794,7 +807,7 @@ impl ProjectLock {
                 && is_crossing(from, version)
             {
                 format!("{name} {version} is a new major version")
-            } else if exempt(name) || self.old_enough(name, built.date()) {
+            } else if exempt(name) || self.takes_now(&module) {
                 continue;
             } else {
                 match (built.date(), &module.error) {
@@ -929,6 +942,16 @@ impl ProjectLock {
                 bail!("{reason}, and no update that could be held back needs it");
             }
             info!("holding back {}: {reason}", culprits.iter().join(", "));
+            for name in &culprits {
+                if let Some(target) = targets.get(name)
+                    && self.is_fix(name, &target.to)
+                {
+                    warn!(
+                        "{name} {} fixes an advisory, but waits, as it needs a release the project cannot take yet",
+                        target.to
+                    );
+                }
+            }
             names.extend(culprits);
         }
         Ok(names)

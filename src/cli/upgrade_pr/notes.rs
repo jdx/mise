@@ -1226,7 +1226,7 @@ mod tests {
     fn a_package_has_its_own_tags_first() {
         let tags = tags(Source::Npm, "@babel/core", "7.1.0");
         assert_eq!(tags[0], "@babel/core@7.1.0");
-        assert!(tags.contains(&"core-v7.1.0".to_string()));
+        assert!(tags.iter().any(|i| i == "core-v7.1.0"));
         assert_eq!(tags[tags.len() - 2..], ["v7.1.0", "7.1.0"]);
     }
 
@@ -1391,6 +1391,7 @@ mod tests {
             to: "def".into(),
             shown: Some(("v4.0.0".into(), "v5.0.0".into())),
             release: Some("https://github.com/actions/cache/releases/tag/v5.0.0".into()),
+            planner: Some("github-actions"),
         };
         // Its own registry's packages are not looked up in the public one.
         let asked = |names: &[(&str, bool)]| {
