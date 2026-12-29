@@ -997,7 +997,7 @@ mod tests {
             file.set_modified(time).unwrap();
             used()
         };
-        let days = |days| Duration::from_secs(days * 24 * 60 * 60);
+        let days = |days: u64| Duration::from_secs(days * 24 * 60 * 60);
         let old = set(SystemTime::now() - days(8));
         record("../local/ab12").note_build(tmp.path());
         assert_eq!(used(), old);
