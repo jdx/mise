@@ -57,14 +57,16 @@ pub fn find(tools: &[&BackendArg]) -> Result<Leftovers> {
         return Ok(Leftovers::default());
     }
     let catalog = Catalog::new(&**dirs::INSTALLS);
-    let mut by_path = BTreeMap::<PathBuf, Vec<String>>::new();
+    let mut by_path = BTreeMap::<PathBuf, (Vec<String>, BTreeSet<String>)>::new();
     for marker in install_state::incomplete_markers()? {
         if let Some(path) = path_of(&catalog, &marker) {
-            by_path.entry(path).or_default().push(marker.tool);
+            let (marked_by, linked_by) = by_path.entry(path).or_default();
+            marked_by.push(marker.tool);
+            linked_by.extend(marker.linked_by);
         }
     }
     let mut leftovers = Leftovers::default();
-    for (path, marked_by) in by_path {
+    for (path, (marked_by, linked_by)) in by_path {
         let named = tools.is_empty()
             || tools
                 .iter()
@@ -80,7 +82,7 @@ pub fn find(tools: &[&BackendArg]) -> Result<Leftovers> {
             continue;
         }
         leftovers.found.push(Leftover {
-            links_dirs: links_dirs_of(&path, &marked_by, &backends)?,
+            links_dirs: links_dirs_of(&path, marked_by.iter().chain(&linked_by), &backends)?,
             path,
             tools: marked_by,
         });
@@ -173,12 +175,15 @@ fn installed_from(catalog: &Catalog, path: &Path, tools: &[String]) -> Vec<Strin
     backends
 }
 
-/// The tool directories whose links can lead to the installation `path`. In the identity
-/// layout every spelling of a tool links the same one, and only the spelling that was
-/// removed has a marker. Those links may be gone already, so the backend counts too.
-fn links_dirs_of(path: &Path, tools: &[String], backends: &[String]) -> Result<Vec<PathBuf>> {
+/// The tool directories whose links can lead to the installation `path`: those of `tools`,
+/// which its markers name. In the identity layout every spelling of a tool links the same
+/// one, so the links there are and the `backends` count too, for a marker of an older mise.
+fn links_dirs_of<'a>(
+    path: &Path,
+    tools: impl Iterator<Item = &'a String>,
+    backends: &[String],
+) -> Result<Vec<PathBuf>> {
     let mut found = tools
-        .iter()
         .map(|tool| dirs::INSTALLS.join(tool))
         .collect::<BTreeSet<_>>();
     if resolver::is_primary_install(path) {
@@ -278,6 +283,7 @@ mod tests {
                 tool: "leftover".into(),
                 version: version.into(),
                 path,
+                linked_by: BTreeSet::new(),
             };
             path_of(&catalog, &marker)
         };

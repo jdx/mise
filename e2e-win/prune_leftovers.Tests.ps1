@@ -25,6 +25,19 @@ Describe 'prune after an uninstall that failed because the tool was running' {
         }
         $script:installDir = (mise where jq@1.8.1) | Select-Object -Last 1
         $script:toolDir = Join-Path $env:MISE_DATA_DIR 'installs\jq'
+        # Another spelling of the tool, which links the same installation.
+        $full = (mise tool jq --backend) | Select-Object -Last 1
+        mise install "$full@1.8.1" | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "mise install $full failed with exit code $LASTEXITCODE"
+        }
+        if ((mise where "$full@1.8.1" | Select-Object -Last 1) -ne $script:installDir) {
+            throw "$full does not share the installation of jq"
+        }
+        $script:otherDir = Join-Path $env:MISE_DATA_DIR "installs\$($full -replace '[:/]', '-')"
+        if (-not (Test-Path -LiteralPath $script:otherDir)) {
+            throw "no tool directory at $($script:otherDir)"
+        }
 
         # jq blocks on stdin, so its file cannot be deleted until it is killed.
         $psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $script:installDir 'jq.exe'), '.')
@@ -59,6 +72,8 @@ Describe 'prune after an uninstall that failed because the tool was running' {
         & mise uninstall jq@1.8.1 2>&1 | Out-Null
         $LASTEXITCODE | Should -Not -Be 0
         Test-Path -LiteralPath $script:installDir | Should -BeTrue
+        $marker = Get-ChildItem -Path $env:MISE_STATE_DIR -Recurse -File -Filter incomplete
+        Get-Content -LiteralPath $marker.FullName | Should -Be (@($script:installDir) + (@('jq', (Split-Path $script:otherDir -Leaf)) | Sort-Object))
 
         $out = & mise prune 2>&1 | Out-String
         $LASTEXITCODE | Should -Be 0 -Because $out
@@ -66,10 +81,11 @@ Describe 'prune after an uninstall that failed because the tool was running' {
         Test-Path -LiteralPath $script:installDir | Should -BeTrue
     }
 
-    It 'keeps it for a script that was started through a link to it' {
+    It 'keeps it for a script that was started through a link of another spelling' {
         $script:held.Kill()
         $script:held.WaitForExit()
-        $link = Join-Path $script:toolDir 'through-link'
+        New-Item -ItemType Directory -Path $script:otherDir -Force | Out-Null
+        $link = Join-Path $script:otherDir 'through-link'
         New-Item -ItemType Junction -Path $link -Target $script:installDir | Out-Null
         'Start-Sleep -Seconds 120' | Out-File -FilePath (Join-Path $script:installDir 'loop.ps1') -Encoding utf8NoBOM
         $pwsh = (Get-Process -Id $PID).Path
@@ -95,7 +111,7 @@ Describe 'prune after an uninstall that failed because the tool was running' {
         $LASTEXITCODE | Should -Be 0 -Because $out
         Test-Path -LiteralPath $script:installDir | Should -BeFalse -Because $out
         # Listed rather than tested one by one: a junction to nowhere fails Test-Path.
-        $links = @(Get-ChildItem -LiteralPath $script:toolDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.LinkType })
+        $links = @(Get-ChildItem -LiteralPath $script:toolDir, $script:otherDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.LinkType })
         $links.Count | Should -Be 0 -Because ($links.Name -join ', ')
     }
 }
