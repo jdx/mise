@@ -154,7 +154,14 @@ automerge = true
 docker = ["*"]
 bump = true
 breaking = "separate"
-exclude_paths = ["test", "tests", "examples"]
+# The showreel's Debian digest goes with the package snapshot date in the same
+# Dockerfile, and changing either means recording its captures again.
+exclude_paths = [
+  "test",
+  "tests",
+  "examples",
+  "docs/.vitepress/showreel-capture",
+]
 age_exclude = ["ghcr.io/jdx/mise"]
 # The copr builder is rebuilt from packaging/copr/Dockerfile, so a digest would
 # go stale; the perf runner has a provider of its own below.
