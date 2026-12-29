@@ -20,12 +20,77 @@ use crate::system::hooks::{BootstrapHook, BootstrapHookPhase, check_accounts};
 
 /// What a dry-run simulation knows about each config target: the text it
 /// would write, the targets whose text is not known because a template would
-/// have to be rendered, and the targets the simulated config leaves out.
+/// have to be rendered, and what else changes in the simulated config. A file
+/// mise has under several paths is held under each of them.
 #[derive(Default)]
 pub(super) struct DryRunTexts {
     bodies: indexmap::IndexMap<PathBuf, String>,
     unavailable: HashSet<PathBuf>,
-    pub(super) removed: HashSet<PathBuf>,
+    pub(super) changes: config::DryRunChanges,
+}
+
+impl DryRunTexts {
+    /// The paths of the config file that an entry calls `target`, or `None`
+    /// when the simulation does not follow that file.
+    fn config_paths(
+        &self,
+        config: &Config,
+        target: &std::path::Path,
+    ) -> Option<indexmap::IndexSet<PathBuf>> {
+        let paths =
+            config.bootstrap_config_paths(target, self.bodies.keys().chain(&self.unavailable));
+        std::iter::once(target)
+            .chain(paths.iter().map(PathBuf::as_path))
+            .any(|path| is_simulated_config_target(config, path))
+            .then_some(paths)
+    }
+
+    /// Take a file out of the simulated config. `body` is the text a later edit
+    /// starts from, or `None` when it is not known.
+    fn remove(
+        &mut self,
+        config_files: &mut config::ConfigMap,
+        paths: indexmap::IndexSet<PathBuf>,
+        body: Option<&str>,
+    ) {
+        for path in paths {
+            config_files.shift_remove(&path);
+            self.changes.root_files.shift_remove(&path);
+            self.changes.removed.insert(path.clone());
+            if let Some(body) = body {
+                self.unavailable.remove(&path);
+                self.bodies.insert(path, body.to_string());
+            } else {
+                self.unavailable.insert(path);
+            }
+        }
+    }
+
+    /// Put a file with this text into the simulated config: once into the main
+    /// config, and into a bootstrap root under the path the root has for it.
+    fn write(
+        &mut self,
+        config_files: &mut config::ConfigMap,
+        paths: indexmap::IndexSet<PathBuf>,
+        body: &str,
+    ) -> Result<()> {
+        let parsed = paths
+            .into_iter()
+            .map(|path| Ok((parse_mise_config_body(&path, body)?, path)))
+            .collect::<Result<Vec<_>>>()?;
+        for (i, (cf, path)) in parsed.into_iter().enumerate() {
+            self.unavailable.remove(&path);
+            self.changes.removed.remove(&path);
+            self.bodies.insert(path.clone(), body.to_string());
+            if i == 0 {
+                self.changes.root_files.shift_remove(&path);
+                config_files.insert(path, cf);
+            } else {
+                self.changes.root_files.insert(path, cf);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The config files after a dotfiles pass. `texts` keeps the simulated text of
@@ -38,25 +103,13 @@ pub(super) fn simulate_dotfiles_dry_run(
     texts: &mut DryRunTexts,
 ) -> Result<config::ConfigMap> {
     let mut config_files = config.config_files.clone();
-    let DryRunTexts {
-        bodies,
-        unavailable: unavailable_bodies,
-        removed,
-    } = texts;
     for file in files {
-        let target =
-            config.bootstrap_config_path(&file.target, bodies.keys().chain(&*unavailable_bodies));
-        if !is_simulated_config_target(config, &file.target)
-            && !is_simulated_config_target(config, &target)
-        {
+        let Some(paths) = texts.config_paths(config, &file.target) else {
             continue;
-        }
+        };
         if file.mode == FileMode::Absent {
             // removed by the apply; a later edit starts from an empty file
-            config_files.shift_remove(&target);
-            removed.insert(target.clone());
-            unavailable_bodies.remove(&target);
-            bodies.insert(target, String::new());
+            texts.remove(&mut config_files, paths, Some(""));
             continue;
         }
         if file.mode != FileMode::Content && !file.source.is_file() {
@@ -71,9 +124,7 @@ pub(super) fn simulate_dotfiles_dry_run(
             match system::files::render_template_for_oci(config, file) {
                 Ok(body) => Some(body),
                 Err(err) => {
-                    config_files.shift_remove(&target);
-                    removed.insert(target.clone());
-                    unavailable_bodies.insert(target);
+                    texts.remove(&mut config_files, paths, None);
                     debug!(
                         "bootstrap: template config target {} not rendered in dry-run config \
                          simulation: {err}",
@@ -93,21 +144,15 @@ pub(super) fn simulate_dotfiles_dry_run(
             crate::file::read_to_string(&file.source)
         };
         match contents {
-            Ok(body) => match parse_mise_config_body(&target, &body) {
-                Ok(cf) => {
-                    unavailable_bodies.remove(&target);
-                    bodies.insert(target.clone(), body);
-                    removed.remove(&target);
-                    config_files.insert(target, cf);
-                }
-                Err(err) => {
+            Ok(body) => {
+                if let Err(err) = texts.write(&mut config_files, paths, &body) {
                     warn!(
                         "[dotfiles].\"{}\": failed to parse config source {}: {err}",
                         file.target_raw,
                         file.source.display()
                     );
                 }
-            },
+            }
             Err(err) => {
                 warn!(
                     "[dotfiles].\"{}\": failed to read config source {}: {err}",
@@ -118,14 +163,10 @@ pub(super) fn simulate_dotfiles_dry_run(
         }
     }
     for edit in edits {
-        let target =
-            config.bootstrap_config_path(&edit.path, bodies.keys().chain(&*unavailable_bodies));
-        if !is_simulated_config_target(config, &edit.path)
-            && !is_simulated_config_target(config, &target)
-        {
+        let Some(paths) = texts.config_paths(config, &edit.path) else {
             continue;
-        }
-        if unavailable_bodies.contains(&target) {
+        };
+        if paths.iter().any(|path| texts.unavailable.contains(path)) {
             debug!(
                 "bootstrap: edit for config target {} skipped in dry-run config simulation \
                  because the preceding file template was not rendered",
@@ -133,7 +174,7 @@ pub(super) fn simulate_dotfiles_dry_run(
             );
             continue;
         }
-        let body = match bodies.get(&target) {
+        let body = match paths.iter().find_map(|path| texts.bodies.get(path)) {
             Some(body) => body.clone(),
             None if edit.path.exists() => match crate::file::read_to_string(&edit.path) {
                 Ok(body) => body,
@@ -149,20 +190,15 @@ pub(super) fn simulate_dotfiles_dry_run(
             None => String::new(),
         };
         match system::edits::apply_dry_run_to_string(config, edit, &body) {
-            Ok(Some(body)) => match parse_mise_config_body(&target, &body) {
-                Ok(cf) => {
-                    bodies.insert(target.clone(), body);
-                    removed.remove(&target);
-                    config_files.insert(target, cf);
-                }
-                Err(err) => {
+            Ok(Some(body)) => {
+                if let Err(err) = texts.write(&mut config_files, paths, &body) {
                     warn!(
                         "[dotfiles].\"{}\": failed to parse edited config target {}: {err}",
                         edit.config_key(),
                         edit.path.display()
                     );
                 }
-            },
+            }
             Ok(None) => {
                 debug!(
                     "bootstrap: edited config target {} skipped in dry-run config simulation \
@@ -283,7 +319,7 @@ pub(crate) async fn run_dotfiles_apply(cmd: DotfilesApply) -> Result<()> {
             first_pass_files = files.clone();
             let mut texts = DryRunTexts::default();
             let config_files = simulate_dotfiles_dry_run(&config, &files, &edits, &mut texts)?;
-            config.with_bootstrap_dry_run_config_files(config_files, &texts.removed)?
+            config.with_bootstrap_dry_run_config_files(config_files, &texts.changes)?
         } else {
             Config::reset().await?
         };
@@ -298,7 +334,7 @@ pub(crate) async fn run_dotfiles_apply(cmd: DotfilesApply) -> Result<()> {
             let mut texts = DryRunTexts::default();
             let config_files =
                 simulate_dotfiles_dry_run(&config, &first_pass_files, &edits, &mut texts)?;
-            config = config.with_bootstrap_dry_run_config_files(config_files, &texts.removed)?;
+            config = config.with_bootstrap_dry_run_config_files(config_files, &texts.changes)?;
             system::hooks_from_config(&config)
         } else {
             config = Config::reset().await?;

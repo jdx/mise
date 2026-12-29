@@ -490,7 +490,7 @@ fn simulate_early_dotfiles(
     // both passes read the files into the configuration on disk, as that step does
     let mut simulate = |base: &Config, (files, edits): &DotfileEntries| {
         let simulated = simulate_dotfiles_dry_run(base, files, edits, texts)?;
-        checked(config.with_bootstrap_dry_run_config_files(simulated, &texts.removed)?)
+        checked(config.with_bootstrap_dry_run_config_files(simulated, &texts.changes)?)
     };
     let (files, mut edits) = early(config)?;
     let files =
@@ -1996,7 +1996,7 @@ impl Bootstrap {
                 let simulated =
                     checked(config.with_bootstrap_dry_run_config_files(
                         simulated,
-                        &simulated_bodies.removed,
+                        &simulated_bodies.changes,
                     )?)?;
                 dry_run_base = Some(simulated.clone());
                 simulated
@@ -2069,7 +2069,7 @@ impl Bootstrap {
             dry_run_config_files = Some(config_files.clone());
             checked(
                 config
-                    .with_bootstrap_dry_run_config_files(config_files, &simulated_bodies.removed)?,
+                    .with_bootstrap_dry_run_config_files(config_files, &simulated_bodies.changes)?,
             )?
         } else {
             checked(Config::reset().await?)?

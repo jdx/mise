@@ -18,6 +18,16 @@ use super::global_config::{GLOBAL_BOOTSTRAP_ROOT_CONFIG_FILES, is_global_config}
 use super::tasks::include_glob::is_glob_pattern;
 use super::{Config, ConfigMap, config_file, load_config_files_from_paths};
 
+/// What a bootstrap dry run does to config files, beyond the main config files it ends with.
+#[derive(Default)]
+pub struct DryRunChanges {
+    /// The files it takes away. A bootstrap root has files that the main config never held, so
+    /// what the main config lacks does not tell.
+    pub removed: HashSet<PathBuf>,
+    /// The files of bootstrap roots it writes that the main config has under another path.
+    pub root_files: ConfigMap,
+}
+
 impl Config {
     /// Build the config view used to preview hooks introduced by dotfiles.
     ///
@@ -26,13 +36,10 @@ impl Config {
     /// on disk yet. Literal vars are folded with normal config precedence; dynamic vars that
     /// loading `self` already resolved, as every command does, are retained only when their
     /// declaring config file is unchanged.
-    ///
-    /// `removed` names the files the simulation takes away. A bootstrap root has files that
-    /// `self.config_files` never held, so what `config_files` lacks does not tell.
     pub fn with_bootstrap_dry_run_config_files(
         &self,
         config_files: ConfigMap,
-        removed: &HashSet<PathBuf>,
+        changes: &DryRunChanges,
     ) -> Result<Arc<Self>> {
         let mut config = self.with_config_files(config_files);
         let bootstrap_roots = self
@@ -69,11 +76,15 @@ impl Config {
         }
         for map in &mut config_mut.bootstrap_config_maps {
             let original_config_files = map.config_files.clone();
-            map.config_files.retain(|path, _| !removed.contains(path));
-            for (path, simulated) in &config_mut.config_files {
+            map.config_files
+                .retain(|path, _| !changes.removed.contains(path));
+            for (path, simulated) in config_mut.config_files.iter().chain(&changes.root_files) {
                 let belongs_to_map = match &map.config_root {
                     Some(root) => path.starts_with(root),
-                    None => !bootstrap_roots.iter().any(|root| path.starts_with(root)),
+                    None => {
+                        !changes.root_files.contains_key(path)
+                            && !bootstrap_roots.iter().any(|root| path.starts_with(root))
+                    }
                 };
                 if belongs_to_map {
                     insert_bootstrap_dry_run_config_file(
@@ -104,44 +115,41 @@ impl Config {
         Ok(config)
     }
 
-    /// The path mise has for the config file that a dotfile entry calls `target`.
+    /// Every path mise has for the config file that a dotfile entry calls `target`: first the one
+    /// for the main config, then the others.
     ///
-    /// An entry keeps the symlinked folders it is written with, while a bootstrap root is found
-    /// by its real path. `earlier` holds the targets that a simulation has already changed.
-    pub fn bootstrap_config_path<'a>(
+    /// An entry keeps the symlinked folders it is written with, and so does the main config,
+    /// while a bootstrap root is found by its real path. `earlier` holds the paths that a
+    /// simulation has already changed.
+    pub fn bootstrap_config_paths<'a>(
         &'a self,
         target: &Path,
         earlier: impl Iterator<Item = &'a PathBuf>,
-    ) -> PathBuf {
-        let known = self
+    ) -> IndexSet<PathBuf> {
+        let same_file = |path: &&PathBuf| crate::lockfile::same_file_path(path, target);
+        let mut paths: IndexSet<PathBuf> = self
             .config_files
             .keys()
-            .chain(
-                self.bootstrap_config_maps
-                    .iter()
-                    .flat_map(|map| map.config_files.keys()),
-            )
-            .chain(earlier)
-            .collect_vec();
-        if known.iter().any(|path| *path == target) {
-            return target.to_path_buf();
-        }
-        if let Some(path) = known
-            .into_iter()
-            .find(|path| crate::lockfile::same_file_path(path, target))
-        {
-            return path.clone();
-        }
-        // a file that a root does not have yet
+            .filter(same_file)
+            .cloned()
+            .collect();
+        // also a file that a root does not have yet
         if let (Some(parent), Some(name)) = (target.parent(), target.file_name())
             && let Ok(parent) = parent.canonicalize()
             && self
                 .selected_bootstrap_config_maps()
                 .any(|(root, _)| parent.starts_with(root))
         {
-            return parent.join(name);
+            paths.insert(parent.join(name));
         }
-        target.to_path_buf()
+        let of_roots = self
+            .selected_bootstrap_config_maps()
+            .flat_map(|(_, config_files)| config_files.keys());
+        paths.extend(of_roots.chain(earlier).filter(same_file).cloned());
+        if paths.is_empty() {
+            paths.insert(target.to_path_buf());
+        }
+        paths
     }
 
     /// Returns the independent config hierarchies that contribute bootstrap resources.
@@ -591,7 +599,10 @@ mod tests {
         let shared = layer(&root, "mise.local.toml", "[vars]\nshared = \"1\"\n");
         let gone = layer(&root, ".mise.toml", "[vars]\ngone = \"1\"\n");
         let kept = layer(&root, "mise.toml", "[vars]\nkept = \"1\"\n");
-        let removed = HashSet::from_iter([shared.0.clone(), gone.0.clone()]);
+        let changes = DryRunChanges {
+            removed: HashSet::from_iter([shared.0.clone(), gone.0.clone()]),
+            ..Default::default()
+        };
         let mut config = Config::get()
             .await
             .unwrap()
@@ -604,7 +615,7 @@ mod tests {
             dry_run_unresolved_vars: Default::default(),
         }];
         let config = config
-            .with_bootstrap_dry_run_config_files(ConfigMap::new(), &removed)
+            .with_bootstrap_dry_run_config_files(ConfigMap::new(), &changes)
             .unwrap();
         let map = &config.bootstrap_config_maps[0];
         assert_eq!(map.config_files.keys().collect_vec(), [&kept.0]);
@@ -612,10 +623,10 @@ mod tests {
         assert_eq!(vars, ["kept"]);
     }
 
-    /// However an entry spells a config of a root, it is the one the root has.
+    /// However an entry spells a config file, all the paths mise has for it are found.
     #[cfg(unix)]
     #[tokio::test]
-    async fn test_bootstrap_config_path_through_links() {
+    async fn test_bootstrap_config_paths_through_links() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().canonicalize().unwrap();
         let root = dir.join("root");
@@ -623,30 +634,63 @@ mod tests {
         for link in ["one", "two"] {
             std::os::unix::fs::symlink(&root, dir.join(link)).unwrap();
         }
-        let own = layer(&root, "mise.toml", "[vars]\n");
+        let own = layer(&root, "mise.toml", "[vars]\nx = \"old\"\n");
+        // the main config has one of the root's files through a link
+        let shared = layer(&root, "mise.local.toml", "[vars]\nshared = \"old\"\n");
+        let linked = layer(
+            &dir.join("one"),
+            "mise.local.toml",
+            "[vars]\nshared = \"old\"\n",
+        );
         let mut config = Config::get()
             .await
             .unwrap()
-            .with_config_files(ConfigMap::new());
+            .with_config_files(ConfigMap::from_iter([linked.clone()]));
         Arc::get_mut(&mut config).unwrap().bootstrap_config_maps = vec![BootstrapConfigMap {
-            config_files: ConfigMap::from_iter([own.clone()]),
+            config_files: ConfigMap::from_iter([shared.clone(), own.clone()]),
             tera_ctx: BASE_CONTEXT.clone(),
             config_root: Some(root.clone()),
             vars_results: Default::default(),
             dry_run_unresolved_vars: Default::default(),
         }];
-        let path = |target: &Path| config.bootstrap_config_path(target, std::iter::empty());
-        assert_eq!(path(&dir.join("one/mise.toml")), own.0);
-        assert_eq!(path(&dir.join("two/mise.toml")), own.0);
-        let new = root.join("mise.local.toml");
-        assert_eq!(path(&dir.join("one/mise.local.toml")), new);
-        // outside a root, the spelling stays unless an earlier entry used another
+        let paths = |target: &Path| {
+            config
+                .bootstrap_config_paths(target, std::iter::empty())
+                .into_iter()
+                .collect_vec()
+        };
+        for folder in ["root", "one", "two"] {
+            let folder = dir.join(folder);
+            assert_eq!(
+                paths(&folder.join("mise.toml")),
+                std::slice::from_ref(&own.0)
+            );
+            let both = [linked.0.clone(), shared.0.clone()];
+            assert_eq!(paths(&folder.join("mise.local.toml")), both);
+            let new = root.join(".mise.toml");
+            assert_eq!(paths(&folder.join(".mise.toml")), [new]);
+        }
+        // outside a root, the spelling stays, and an earlier one counts too
         std::fs::create_dir(dir.join("other")).unwrap();
         std::os::unix::fs::symlink(dir.join("other"), dir.join("alias")).unwrap();
         let (first, second) = (dir.join("alias/mise.toml"), dir.join("other/mise.toml"));
-        assert_eq!(path(&first), first);
-        let again = config.bootstrap_config_path(&second, std::iter::once(&first));
-        assert_eq!(again, first);
+        assert_eq!(paths(&first), std::slice::from_ref(&first));
+        let again = config.bootstrap_config_paths(&second, std::iter::once(&first));
+        assert_eq!(again.into_iter().collect_vec(), [first]);
+
+        // a write reaches the root under its own path, and not the main config twice
+        let written = layer(&root, "mise.local.toml", "[vars]\nshared = \"new\"\n");
+        let changes = DryRunChanges {
+            root_files: ConfigMap::from_iter([written]),
+            ..Default::default()
+        };
+        let config = config
+            .with_bootstrap_dry_run_config_files(config.config_files.clone(), &changes)
+            .unwrap();
+        assert_eq!(config.config_files.keys().collect_vec(), [&linked.0]);
+        let map = &config.bootstrap_config_maps[0];
+        assert_eq!(map.config_files.keys().collect_vec(), [&shared.0, &own.0]);
+        assert_eq!(map.vars_results.vars["shared"].0, "new");
     }
 
     /// A root var that reads the main vars is computed again when one of them
@@ -679,7 +723,7 @@ mod tests {
         }];
         let simulate = |config_files| {
             let mut config = config
-                .with_bootstrap_dry_run_config_files(config_files, &HashSet::new())
+                .with_bootstrap_dry_run_config_files(config_files, &DryRunChanges::default())
                 .unwrap();
             Arc::get_mut(&mut config)
                 .unwrap()
