@@ -216,6 +216,7 @@ pub(crate) async fn install(config: &Arc<Config>, dry_run: bool) -> Result<bool>
         if !prepared {
             info!("prepared flake shell {}", selection.reference);
         }
+        crate::backend::nix_flake::update_certificates();
         Ok(false)
     }
     #[cfg(not(nix_store))]

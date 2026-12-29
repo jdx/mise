@@ -238,6 +238,7 @@ pub(crate) async fn prepare_install(config: &Arc<Config>, tv: &ToolVersion) -> R
                 &platforms,
                 Retained {
                     config: Some(config),
+                    after_install: true,
                     ..Retained::unselected()
                 },
                 PlatformSelection::Default,
@@ -1223,7 +1224,8 @@ pub struct Retained<'a> {
     /// directory mise runs in, as `mise lock` resolves.
     pub config: Option<&'a Arc<Config>>,
     /// The lockfile is updated after an install or a config change, not by `mise lock`.
-    /// Output that is not redrawn then has one line in total, not one per target.
+    /// Output that is not redrawn then has one line in total, not one per target. What
+    /// can't be checked without a network is a warning (see [`Unchecked`]).
     pub after_install: bool,
 }
 
@@ -1265,6 +1267,58 @@ impl Retained<'_> {
     /// Whether `short`'s entries at versions `tools` does not lock are kept.
     fn keeps_unlocked(&self, short: &str) -> bool {
         self.task_file_skipped || self.withholds(short)
+    }
+}
+
+/// What an update after an install could not check, since its source can't be reached. The
+/// tools are installed by then, so this doesn't fail the command, as it does `mise lock`.
+#[derive(Default)]
+struct Unchecked {
+    /// Platforms whose entry stays as it was
+    kept: BTreeMap<String, Vec<String>>,
+    /// Platforms that have no entry yet
+    missing: BTreeMap<String, Vec<String>>,
+}
+
+impl Unchecked {
+    /// The entry of an earlier run to keep for `platform`, if the backend can use it.
+    fn keep(
+        tv: &ToolVersion,
+        platform: &str,
+        previous: Option<&PlatformInfo>,
+    ) -> Option<PlatformInfo> {
+        let backend = tv.backend().ok()?;
+        previous
+            .filter(|info| {
+                backend
+                    .locked_entry_error(tv, platform, Some(info))
+                    .is_none()
+            })
+            .cloned()
+    }
+
+    fn messages(&self) -> Vec<String> {
+        let list = |tools: &BTreeMap<String, Vec<String>>| {
+            tools
+                .iter()
+                .map(|(tool, platforms)| format!("{tool} ({})", platforms.join(", ")))
+                .join(", ")
+        };
+        let mut messages = Vec::new();
+        if !self.kept.is_empty() {
+            messages.push(format!(
+                "kept lockfile entries without checking them, as their source can't be reached: {}",
+                list(&self.kept)
+            ));
+        }
+        if !self.missing.is_empty() {
+            messages.push(format!(
+                "not in the lockfile yet, as their source can't be reached: {}. Run `mise lock` \
+                 when it can",
+                list(&self.missing)
+            ));
+        }
+        messages
     }
 }
 
@@ -1591,7 +1645,31 @@ pub async fn generate(
             ));
             continue;
         }
+        // The other backends reused their entry above.
+        if ba.backend_type() == BackendType::Nix
+            && actual.is_none()
+            && retained.after_install
+            && Settings::get().offline()
+            && let Some(info) = Unchecked::keep(&tv, &platform.to_key(), previous_info.as_ref())
+        {
+            resolved.push((
+                ordinal,
+                tv.request.clone(),
+                (
+                    crate::toolset::install_state::state_short(&ba.short).into_owned(),
+                    tv.version.clone(),
+                    ba.stored_full(),
+                    platform,
+                    Ok(info),
+                    options,
+                    BTreeMap::new(),
+                    LockResolutionStatus::Optional,
+                ),
+            ));
+            continue;
+        }
         use_locked_nixpkgs(previous, &ba, &mut tv, &options);
+        let after_install = retained.after_install;
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
             let _permit = semaphore.acquire().await?;
@@ -1611,6 +1689,15 @@ pub async fn generate(
             } else {
                 resolve(ba, tv.clone(), platform).await?
             };
+            if after_install
+                && resolution.7 == LockResolutionStatus::Unreachable
+                && let Some(info) =
+                    Unchecked::keep(&tv, &resolution.3.to_key(), previous_info.as_ref())
+            {
+                // Exactly as it was. Nothing confirmed the addresses in it, so none is asked.
+                resolution.4 = Ok(info);
+                return Ok((ordinal, tv.request.clone(), resolution));
+            }
             if let Ok(info) = &mut resolution.4 {
                 // They all download the tool's artifacts, so they run in its
                 // safe mode scope, as its install does: a project tool's
@@ -1673,6 +1760,7 @@ pub async fn generate(
     }
     resolved.sort_by_key(|(ordinal, _, _)| *ordinal);
     let mut unsupported = crate::lockfile::UnsupportedPlatforms::new(platform_selection.named());
+    let mut unchecked = Unchecked::default();
     let mut update = super::write::LockfileUpdate::generating(previous);
     // The targets looked up without finding that they have no build.
     let mut not_unsupported = vec![];
@@ -1690,6 +1778,42 @@ pub async fn generate(
             );
             candidate.bind_request(&short, &specifier, &version, &options);
             continue;
+        }
+        if retained.after_install && status == LockResolutionStatus::Unreachable {
+            let key = platform.to_key();
+            let tool = format!("{short}@{version}");
+            match &info {
+                Ok(_) => unchecked.kept.entry(tool).or_default().push(key),
+                Err(error) => {
+                    let old = previous
+                        .tools_for(&short)
+                        .into_iter()
+                        .flatten()
+                        .find(|old| {
+                            old.version == version
+                                && old.options == options
+                                && old.backend.as_deref() == Some(backend.as_str())
+                        });
+                    let own = request.backend()?.get_platform_key() == key;
+                    // mise can't use the entry it has, or has none to install the tool with.
+                    if own || old.is_some_and(|old| old.platforms.contains_key(&key)) {
+                        bail!("{error}");
+                    }
+                    if old.is_some_and(|old| old.unsupported_platforms.contains(&key)) {
+                        candidate.set_unsupported_platform(
+                            &short,
+                            &version,
+                            Some(&backend),
+                            &options,
+                            &key,
+                        );
+                        candidate.bind_request(&short, &specifier, &version, &options);
+                    } else {
+                        unchecked.missing.entry(tool).or_default().push(key);
+                    }
+                    continue;
+                }
+            }
         }
         not_unsupported.push((
             short.clone(),
@@ -1815,6 +1939,12 @@ pub async fn generate(
     }
     for warning in unsupported.messages() {
         warn!("{warning}");
+    }
+    // What runs next to an install is repeated for the lockfile that is written.
+    if IN_BACKGROUND.try_with(|_| ()).is_err() {
+        for warning in unchecked.messages() {
+            warn!("{warning}");
+        }
     }
     for (short, entries) in &mut candidate.tools {
         for entry in entries.iter_mut().filter(|entry| entry.aube.is_none()) {

@@ -7,7 +7,10 @@ use eyre::Result;
 
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::is_project_dir_trusted;
-use crate::config::env_directive::{EnvResolveOptions, EnvResults, ToolsFilter};
+use crate::config::env_directive::{
+    EnvResolveOptions, EnvResults, ToolsFilter, add_caller_spellings, extend_env, remove_name,
+    remove_unset,
+};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::env::{PATH_KEY, WARN_ON_MISSING_REQUIRED_ENV};
 use crate::env_diff::EnvMap;
@@ -217,13 +220,16 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, BTreeSet<String>)> {
-        let (mise_env, env_remove, _) = self.env_before_certificates(config).await?;
+        let (mise_env, env_remove, _, caller_keys) = self.env_and_caller_keys(config).await?;
         let mise_keys = mise_env.keys().cloned().collect();
         let mut env = config.base_env();
-        for key in &env_remove {
-            env.remove(key);
-        }
-        env.extend(mise_env);
+        remove_unset(&mut env, &env_remove);
+        extend_env(&mut env, mise_env);
+        let config_env = config.env_results().await?;
+        add_caller_spellings(
+            &mut env,
+            config_env.caller_env_keys.iter().chain(&caller_keys),
+        );
         Ok((env, env_remove, mise_keys))
     }
 
@@ -251,12 +257,13 @@ impl Toolset {
             && task_dir.starts_with(&uv_root)
         {
             tool_paths.push(venv.venv_path.clone());
-            mise_env.extend(venv.env.clone());
+            extend_env(&mut mise_env, venv.env.clone());
         }
         let (added, below) = self.added_paths(config, &entries);
         tool_paths.extend(added);
         // as in `env()`, the venv's variables win over the tools'
-        mise_env = tool_env.into_iter().chain(mise_env).collect();
+        let venv_env = std::mem::replace(&mut mise_env, tool_env);
+        extend_env(&mut mise_env, venv_env);
         self.prepend_packslip_manpaths(config, &mut mise_env)?;
         tool_paths.extend(self.list_paths_with(config, &below).await);
         let wrappers = !crate::config::load_command_wrappers(
@@ -276,7 +283,7 @@ impl Toolset {
         github::oauth::inject_token_env(&mut mise_env);
         base.keys = mise_env.keys().cloned().collect();
         base.env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
-        base.env.extend(mise_env);
+        extend_env(&mut base.env, mise_env);
         Ok(base)
     }
 
@@ -286,10 +293,8 @@ impl Toolset {
     /// would trigger spurious errors from modules expecting the full PATH.
     pub(crate) async fn full_env_without_tools(&self, config: &Arc<Config>) -> Result<EnvMap> {
         let mut env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
-        for key in &config.env_results().await?.env_remove {
-            env.remove(key);
-        }
-        env.extend(self.env_with_path_without_tools(config).await?);
+        remove_unset(&mut env, &config.env_results().await?.env_remove);
+        extend_env(&mut env, self.env_with_path_without_tools(config).await?);
         let mut removed = config.env_results().await?.env_remove.clone();
         self.certificates(config).decide(&mut env, &mut removed);
         Ok(env)
@@ -425,9 +430,7 @@ impl InstallDependencyContext {
     /// evaluate arbitrary modules.
     pub(crate) async fn base_env_for_install(&self, config: &Arc<Config>) -> Result<EnvMap> {
         let mut full_env = env::PRISTINE_ENV.clone().into_iter().collect::<EnvMap>();
-        for key in &config.env_results().await?.env_remove {
-            full_env.remove(key);
-        }
+        remove_unset(&mut full_env, &config.env_results().await?.env_remove);
         let (mut env, (add_paths, below)) = self.toolset.env(config).await?;
         let mut path_env = PathEnv::new();
         for path in &self.paths {
@@ -446,7 +449,7 @@ impl InstallDependencyContext {
             path_env.add(path);
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
-        full_env.extend(env);
+        extend_env(&mut full_env, env);
         Ok(full_env)
     }
 }
@@ -517,6 +520,16 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
+        let (env, env_remove, paths, _) = self.env_and_caller_keys(config).await?;
+        Ok((env, env_remove, paths))
+    }
+
+    /// `env_before_certificates`, and the names the `tools = true` directives leave to the
+    /// caller.
+    async fn env_and_caller_keys(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>, BTreeSet<String>)> {
         // Try to load from cache if enabled
         if self.env_cache_enabled_for(config)
             && let Some(cached) = self.try_load_env_cache_full(config).await?
@@ -532,7 +545,7 @@ impl Toolset {
             github::oauth::inject_token_env(&mut env);
             let mut env_remove = cached.env_remove;
             leave_activated_flake(&mut env, &mut env_remove);
-            return Ok((env, env_remove, added));
+            return Ok((env, env_remove, added, cached.caller_env_keys));
         }
 
         let (mut env, mut env_results) = self.final_env_before_certificates(config).await?;
@@ -570,6 +583,7 @@ impl Toolset {
             env,
             env_results.env_remove,
             user_paths.into_iter().chain(tool_paths).collect(),
+            env_results.caller_env_keys,
         ))
     }
 
@@ -939,7 +953,7 @@ impl Toolset {
         if let Some(flake) = self.project_flake() {
             flake.apply_variables(&mut env, &mut BTreeSet::new())?;
         }
-        env.extend(compose(false));
+        extend_env(&mut env, compose(false));
         Ok(env)
     }
 
@@ -991,16 +1005,12 @@ impl Toolset {
 
         let mut env = self.compose_tool_env(config, &entries)?;
 
-        env.extend(config.env().await?.clone());
+        extend_env(&mut env, config.env().await?.clone());
         if let Some(venv) = uv::uv_venv(config, self).await? {
-            for (k, v) in venv.env.clone() {
-                env.insert(k, v);
-            }
+            extend_env(&mut env, venv.env.clone());
         }
         self.prepend_packslip_manpaths(config, &mut env)?;
-        for key in &config.env_results().await?.env_remove {
-            env.remove(key);
-        }
+        remove_unset(&mut env, &config.env_results().await?.env_remove);
         time!("env end");
         Ok((env, paths_to_add))
     }
@@ -1041,14 +1051,14 @@ impl Toolset {
     /// The certificates of programs from nixpkgs, `nix:` tools and flake shells, for the
     /// complete environment of a child.
     pub fn certificates(&self, config: &Arc<Config>) -> certificates::Fallback {
-        let from_nixpkgs = || {
+        let programs = || {
             self.flake.is_some()
                 || self
                     .list_current_installed_versions(config)
                     .iter()
                     .any(|(backend, _)| backend.get_type() == BackendType::Nix)
         };
-        certificates::Fallback::new(cfg!(target_os = "macos") && from_nixpkgs())
+        certificates::Fallback::new(cfg!(target_os = "macos") && programs())
     }
 
     /// Resolve the complete environment, including tools-aware directives.
@@ -1067,10 +1077,9 @@ impl Toolset {
         let (mut env, (add_paths, add_paths_below)) = self.env(config).await?;
         let non_tool_env = config.env_results().await?;
         let mut tera_env = config.base_env();
-        for key in &non_tool_env.env_remove {
-            tera_env.remove(key);
-        }
-        tera_env.extend(env.clone());
+        remove_unset(&mut tera_env, &non_tool_env.env_remove);
+        extend_env(&mut tera_env, env.clone());
+        add_caller_spellings(&mut tera_env, &non_tool_env.caller_env_keys);
         let mut path_env = PathEnv::from_iter(self.inherited_path());
 
         for p in config.path_dirs().await?.clone() {
@@ -1111,19 +1120,18 @@ impl Toolset {
         env_results.tool_add_paths = add_paths;
         env_results.tool_add_paths_below = add_paths_below;
 
-        env.extend(
+        extend_env(
+            &mut env,
             env_results
                 .env
                 .iter()
                 .map(|(k, v)| (k.clone(), v.0.clone())),
         );
-        for key in &env_results.env_remove {
-            env.remove(key);
-        }
+        remove_unset(&mut env, &env_results.env_remove);
 
         let mut effective_removals = non_tool_env.env_remove.clone();
         for key in env_results.env.keys() {
-            effective_removals.remove(key);
+            remove_name(&mut effective_removals, key);
         }
         effective_removals.extend(env_results.env_remove.clone());
         env_results.env_remove = effective_removals;
@@ -1143,9 +1151,13 @@ impl Toolset {
 
         // Apply redactions from tools-only env vars (e.g. redact=true + tools=true)
         if !env_results.redactions.is_empty() {
+            // `env` has only what mise sets, and a `default` or `required` may have left the
+            // value to the caller.
+            let mut values = env_results.redactable_env(&tera_env);
+            values.extend(env.clone());
             config.add_redactions_excluding(
                 env_results.redactions.iter().cloned(),
-                &env,
+                &values,
                 &env_results.redaction_exclusions,
             );
         }

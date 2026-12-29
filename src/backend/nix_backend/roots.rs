@@ -54,6 +54,30 @@ pub(in crate::backend::nix_backend) fn owned_by_mise(root: &Path, data: &Path) -
         && fs::read(marker).is_ok_and(|bytes| bytes == data.as_os_str().as_bytes())
 }
 
+/// What to do about `root`, which [owned_by_mise] refuses. `rm -rf` on mise's data deletes the
+/// marker but not the read-only packages. mise can't tell that apart from somebody's own
+/// folder, so it never deletes or reuses such a folder itself.
+fn leftover_hint(root: &Path, data: &Path) -> Option<String> {
+    let marker = root.join(".mise-data").symlink_metadata();
+    if !marker.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+    // The data can be in it by way of a link. Without an answer there is no command.
+    if data.starts_with(root)
+        || data
+            .canonicalize()
+            .ok()?
+            .starts_with(root.canonicalize().ok()?)
+    {
+        return None;
+    }
+    let path = shell_words::quote(root.to_str()?);
+    Some(format!(
+        "If it is what is left of mise data that you deleted, remove it with \
+         `chmod -R u+w {path} && rm -rf {path}`"
+    ))
+}
+
 // Another process can retire and recreate the path between open and lock.
 pub(in crate::backend::nix_backend) fn check_locked_directory(
     directory: &File,
@@ -186,6 +210,18 @@ fn prefer_data_path(data: &Path, limit: usize) -> bool {
     path.as_os_str().len() <= limit && validate_root(&path).is_ok() && !path.is_symlink()
 }
 
+/// The data directory that the store at `path` belongs to, if it is another one than `data` and
+/// still there.
+fn other_owner(path: &Path, data: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let marker = path.join(".mise-data");
+    if !marker.symlink_metadata().ok()?.is_file() || owned_by_mise(path, data) {
+        return None;
+    }
+    let owner = PathBuf::from(std::ffi::OsString::from_vec(fs::read(marker).ok()?));
+    (owner.is_absolute() && owner.is_dir()).then_some(owner)
+}
+
 fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
     private(path)?;
     let marked = match path.join(".mise-data").symlink_metadata() {
@@ -193,10 +229,24 @@ fn check_existing(path: &Path, data: &Path, custom: bool) -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e.into()),
     };
+    if let Some(owner) = other_owner(path, data) {
+        eyre::bail!(
+            "{} belongs to the mise data in {}. Set MISE_NIX_ROOT to another private directory \
+             for the data in {}",
+            path.display(),
+            owner.display(),
+            data.display()
+        );
+    }
     ensure!(
         (custom && !marked) || owned_by_mise(path, data),
-        "{} is not owned by this mise installation. Set MISE_NIX_ROOT to a dedicated private directory",
-        path.display()
+        "{} is not owned by this mise installation. {}",
+        path.display(),
+        match leftover_hint(path, data) {
+            Some(hint) =>
+                format!("{hint}. Otherwise set MISE_NIX_ROOT to a dedicated private directory"),
+            None => "Set MISE_NIX_ROOT to a dedicated private directory".into(),
+        }
     );
     Ok(())
 }

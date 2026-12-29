@@ -1154,7 +1154,7 @@ impl SkipWarnings {
             }
             // Fatal errors are reported by failing the command.
             LockResolutionStatus::Required => {}
-            LockResolutionStatus::Optional => {
+            LockResolutionStatus::Optional | LockResolutionStatus::Unreachable => {
                 self.failures
                     .entry((short.to_string(), version.to_string()))
                     .and_modify(|(count, _)| *count += 1)

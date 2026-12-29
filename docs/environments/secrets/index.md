@@ -172,3 +172,8 @@ This follows the
 [workflow-command escaping in the Actions toolkit](https://github.com/actions/toolkit/blob/main/packages/core/src/command.ts).
 Do not loop over values with word splitting, such as `for value in $(...)`,
 which breaks values that contain spaces or newlines.
+
+The export holds only variables mise sets. A `default` or `required` variable
+that takes its value from the environment of the step is not in it, so mask that
+value where the workflow sets it. GitHub already masks values that come from
+`secrets`.
