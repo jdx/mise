@@ -279,8 +279,13 @@ When the tool works, mise deletes the compilers and other inputs of the build, u
 `MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. After you uninstall the tool, the
 [cleanup](#cleanup) removes the finished build too. If mise is killed during a build, the
 next build that starts, or `mise nix store gc`, removes the files that the build has in mise's
-store. On macOS the build itself can run on after that. Its working copies in `/tmp`, in
-`/tmp/mise-pkg-build-*` and in a folder with a name of five characters, stay there.
+store.
+
+On macOS the build itself runs on until it is done, also after Ctrl-C, but mise does not
+use its result. Until then, installing the same tool again fails and says that the builder
+may still run. After that it works, and builds from the start. The working copies in `/tmp`,
+in `/tmp/mise-pkg-build-*` and in a folder with a name of five characters, stay until mise
+builds the same package again.
 
 #### Unfree packages {#unfree-packages}
 
