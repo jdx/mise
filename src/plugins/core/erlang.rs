@@ -222,12 +222,18 @@ impl ErlangPlugin {
 
     fn linux_precompiled_base_url(target: &PlatformTarget) -> Result<String> {
         if target.libc() == Some("musl") {
-            bail!("precompiled erlang is not supported on musl linux");
+            return Err(no_precompiled_build(
+                "precompiled erlang is not supported on musl linux",
+            ));
         }
         let arch = match target.arch_name() {
             "x64" => "amd64",
             "arm64" => "arm64",
-            other => bail!("unsupported architecture: {other}"),
+            other => {
+                return Err(no_precompiled_build(format!(
+                    "unsupported architecture: {other}"
+                )));
+            }
         };
         let os_ver = Self::linux_precompiled_os_version()?;
         Ok(format!("https://builds.hex.pm/builds/otp/{arch}/{os_ver}"))
@@ -319,7 +325,11 @@ impl ErlangPlugin {
         let arch = match target.arch_name() {
             "x64" => "x86_64",
             "arm64" => "aarch64",
-            other => bail!("unsupported architecture: {other}"),
+            other => {
+                return Err(no_precompiled_build(format!(
+                    "unsupported architecture: {other}"
+                )));
+            }
         };
         Ok(format!("otp-{arch}-apple-darwin.tar.gz"))
     }
@@ -328,7 +338,11 @@ impl ErlangPlugin {
         let os = match target.arch_name() {
             "x64" => "win64",
             "x86" => "win32",
-            other => bail!("unsupported architecture: {other}"),
+            other => {
+                return Err(no_precompiled_build(format!(
+                    "unsupported architecture: {other}"
+                )));
+            }
         };
         Ok(format!("otp_{os}_{version}.zip"))
     }
@@ -339,7 +353,7 @@ impl ErlangPlugin {
             .assets
             .iter()
             .find(|a| a.name == name)
-            .ok_or_else(|| jdx_err::err!("no asset found for {name} in {tag}"))?;
+            .ok_or_else(|| no_precompiled_build(format!("no asset found for {name} in {tag}")))?;
         Ok(PlatformInfo {
             checksum: asset.digest.clone(),
             url: Some(asset.browser_download_url.clone()),
@@ -841,12 +855,20 @@ impl Backend for ErlangPlugin {
                     Err(_) => self.resolve_source_lock_info(&tv.version).await,
                 }
             }
-            os if compile == Some(false) => {
-                bail!("precompiled erlang is not supported on {os}")
-            }
+            os if compile == Some(false) => Err(no_precompiled_build(format!(
+                "precompiled erlang is not supported on {os}"
+            ))),
             _ => self.resolve_source_lock_info(&tv.version).await,
         }
     }
+}
+
+/// The error for a platform nobody publishes a build of this version for. With
+/// `erlang.compile = false` there is no source build to lock instead, so
+/// `mise lock` lists the platform in `unsupported_platforms`. A distribution mise
+/// has no Bob target for is not one of these: `erlang.precompiled_os` fixes that.
+fn no_precompiled_build(reason: impl Into<String>) -> jdx_err::Report {
+    crate::errors::Error::UnsupportedTarget(reason.into()).into()
 }
 
 /// How many versions missing from the release list get a lookup of their own.
