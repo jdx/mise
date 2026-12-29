@@ -126,10 +126,10 @@ fn is_structural_key(line: &str, key_start: usize, key_end: usize) -> bool {
             continue;
         }
         match in_quote {
-            Some('"') if c == '\\' => escaped = true,
+            Some('"' | '`') if c == '\\' => escaped = true,
             Some(q) if c == q => in_quote = None,
             Some(_) => {}
-            None if matches!(c, '"' | '\'') => in_quote = Some(c),
+            None if matches!(c, '"' | '\'' | '`') => in_quote = Some(c),
             None => {}
         }
     }
@@ -296,9 +296,10 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
     let mut covered = Vec::new();
     let mut end = line.len();
     let mut next_command = false;
-    // Cached position of the next ` #` or `\t#` comment on `line`, advanced
-    // monotonically so repeated bare structured assignments stay O(N) overall.
-    let mut next_comment: Option<usize> = None;
+    // Cached `(comment_abs, trimmed_end)` for the next ` #` or `\t#` comment on
+    // `line`, advanced monotonically so repeated bare structured assignments
+    // avoid rescanning both the comment and any trailing whitespace.
+    let mut next_comment: Option<(usize, usize)> = None;
     for found in ASSIGNMENT.captures_iter(line) {
         let Some(value) = ["dq", "sq", "bare"]
             .iter()
@@ -398,20 +399,21 @@ fn scan(line: &str, allowed: &[String], flag_assignments: bool) -> Scan {
             // a plain scalar may hold spaces and `;` and runs to the end of the
             // line or a ` #` comment; approving it takes the whole scalar
             let rest = &line[value.start()..];
-            // a comment starts at a `#` after a space or tab; reuse the cursor
-            // across matches so a long minified line is scanned at most once.
-            let comment_abs = match next_comment {
-                Some(pos) if pos >= value.start() => pos,
+            // a comment starts at a `#` after a space or tab; reuse both the
+            // comment position and trimmed end so long lines stay O(N).
+            let (_, trimmed_end) = match next_comment {
+                Some(cached) if cached.0 >= value.start() => cached,
                 _ => {
-                    let pos = rest
+                    let comment_abs = rest
                         .match_indices('#')
                         .find(|(at, _)| rest[..*at].ends_with([' ', '\t']))
                         .map_or(line.len(), |(at, _)| value.start() + at);
-                    next_comment = Some(pos);
-                    pos
+                    let trimmed_end = line[..comment_abs].trim_end().len();
+                    next_comment = Some((comment_abs, trimmed_end));
+                    (comment_abs, trimmed_end)
                 }
             };
-            let scalar = line[value.start()..comment_abs].trim_end();
+            let scalar = &line[value.start()..trimmed_end.max(value.start())];
             if approved(scalar) {
                 covered.push(value.start()..value.start() + scalar.len());
                 continue;
@@ -1017,6 +1019,18 @@ mod tests {
                 6,
                 "secret-like assignment",
                 "hunter2_password",
+            ),
+            (
+                "const s = `pw hunter2_password=abcdefghijkl`;",
+                15,
+                "secret-like assignment",
+                "hunter2_password",
+            ),
+            (
+                "x=`password=abcdefghijkl`",
+                4,
+                "secret-like assignment",
+                "abcdefghijkl",
             ),
             (
                 "val = ghp_abcdefghijklmnopqrstuvwxyz0123456789",
