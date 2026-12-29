@@ -116,3 +116,28 @@ mise -C project upgrade --global --prune ruby
 assert "shebang_of good" "#!$installs/ruby/3.4/bin/ruby"
 assert "shebang_of picky" "#!$installs/ruby/3.4/bin/ruby"
 assert_directory_exists "$installs/ruby/3.3.9"
+
+# A gem that came from a `source` the config no longer sets is not looked for in
+# the public registry. One whose postinstall fails is not said to be kept.
+export MISE_DATA_DIR="$HOME/options-data"
+installs="$MISE_DATA_DIR/installs"
+write_options_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+"gem:private" = { version = "1.0.0"$2 }
+"gem:configured" = { version = "1.0.0", source = "https://gems.example.com/" }
+"gem:hooked" = { version = "1.0.0", postinstall = "test ! -e '$HOME/fail-hook'" }
+EOF
+}
+write_options_config 3.3.9 ', source = "https://gems.example.com/"'
+mise install
+write_options_config 3 ""
+touch "$HOME/fail-hook"
+output="$(mise upgrade --prune ruby 2>&1)"
+echo "$output"
+assert_contains_text "$output" "could not reinstall gem:private@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "shebang_of private" "#!$installs/ruby/3.3/bin/ruby"
+assert_directory_exists "$installs/ruby/3.3.9"
+assert "shebang_of configured" "#!$installs/ruby/3.4/bin/ruby"
+assert_contains_text "$output" "could not reinstall gem:hooked@1.0.0 for ruby 3.4.7, and it does not work until it is reinstalled"

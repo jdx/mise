@@ -9,7 +9,9 @@ use crate::file;
 use crate::hash;
 use crate::http::{HTTP_FETCH, error_code};
 use crate::install_context::InstallContext;
-use crate::toolset::{ToolSource, ToolVersion, ToolVersionList, Toolset, ToolsetBuilder};
+use crate::toolset::{
+    ToolOptionSource, ToolVersion, ToolVersionList, Toolset, ToolsetBuilder, install_state,
+};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{Result, config::Config};
 use async_trait::async_trait;
@@ -532,7 +534,8 @@ impl RubyBinding {
 /// break, using the new Ruby. `upgraded` pairs each replaced version with its replacement,
 /// and the installs in `replaced` are left alone because the upgrade removes them.
 ///
-/// A gem that cannot be reinstalled is warned about and stays as it was, on its old Ruby.
+/// A gem that cannot be installed is warned about and stays as it was, on its old Ruby. One
+/// whose `postinstall` fails is left unfinished, as after any other install.
 pub async fn reinstall_after_ruby_upgrade(
     config: &Arc<Config>,
     upgraded: &[(String, ToolVersion)],
@@ -546,15 +549,14 @@ pub async fn reinstall_after_ruby_upgrade(
         if b.get_type() != BackendType::Gem || replaced.contains(&install_path) {
             continue;
         }
-        let Some(ruby) =
-            RubyBinding::of(&install_path).replacement(upgraded, |ruby| ruby.version.as_str())
-        else {
+        let binding = RubyBinding::of(&install_path);
+        let Some(ruby) = binding.replacement(upgraded, |ruby| ruby.version.as_str()) else {
             continue;
         };
         let style = tv.style();
         let result = if crate::tool_purgatory::needs_sudo_to_remove(&install_path) {
             Err(jdx_err::err!("replacing it needs sudo"))
-        } else if from_unconfigured_source(&b, &tv) {
+        } else if from_unconfigured_source(config, &tv).await? {
             Err(jdx_err::err!(
                 "it came from a gem `source` that the current config does not set"
             ))
@@ -583,8 +585,17 @@ pub async fn reinstall_after_ruby_upgrade(
             backend.install_version(ctx, tv.clone()).await.map(|_| ())
         };
         if let Err(err) = result {
+            // A failed `postinstall` leaves the new install in place, but unfinished.
+            let outcome = if binding != RubyBinding::Missing
+                && install_path.exists()
+                && RubyBinding::of(&install_path) == binding
+            {
+                "so it stays on the ruby it was installed with"
+            } else {
+                "and it does not work until it is reinstalled"
+            };
             warn!(
-                "could not reinstall {style} for ruby {}, so it stays on the ruby it was installed with: {err:#}\nTo try again, run `mise install --force {}@{}`",
+                "could not reinstall {style} for ruby {}, {outcome}: {err:#}\nTo try again, run `mise install --force {}@{}`",
                 ruby.version,
                 tv.ba().short,
                 tv.version
@@ -597,14 +608,26 @@ pub async fn reinstall_after_ruby_upgrade(
 /// Whether the gem came from a registry that only its install record names. That record
 /// leaves out credentials, and asking without them could install a public gem of the same
 /// name in its place.
-fn from_unconfigured_source(backend: &crate::backend::ABackend, tv: &ToolVersion) -> bool {
-    matches!(tv.request.source(), ToolSource::Unknown)
-        && (backend
-            .ba()
-            .install_manifest_opts()
-            .is_some_and(|opts| opts.opts.contains_key("source"))
+async fn from_unconfigured_source(config: &Arc<Config>, tv: &ToolVersion) -> Result<bool> {
+    let resolved = config
+        .resolve_tool_opts_with_overrides(tv.request.ba())
+        .await?;
+    let origin = resolved.source_for_key("source");
+    let configured = origin.is_some_and(|origin| origin != ToolOptionSource::InstallManifest)
+        && resolved
+            .effective()
+            .get("source")
+            .is_some_and(|source| !source.trim().is_empty());
+    // A gem the config still names, without its `source`, does not carry the record.
+    let recorded = || {
+        origin == Some(ToolOptionSource::InstallManifest)
+            || install_state::list_tools()
+                .get(&*install_state::state_short(&tv.ba().short))
+                .is_some_and(|tool| tool.opts.contains_key("source"))
             || crate::install_layout::resolver::recorded_options(&tv.install_path())
-                .is_some_and(|opts| opts.contains_key("source")))
+                .is_some_and(|opts| opts.contains_key("source"))
+    };
+    Ok(!configured && recorded())
 }
 
 /// Parse and validate a configured `source`, returning `None` when it carries
