@@ -4,7 +4,7 @@
 //! A finished build goes once the same package or shell was built from other sources, and
 //! nothing used this one for [GRACE] since. So the last one always stays, for offline use
 //! and to relocate its output again. One without a record, from a mise that made none,
-//! stays too.
+//! stays too, and so does one with a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
 use super::{GRACE, REMOVING, Records, TRANSFORM, older, open_dir, points_into};
 use crate::backend::nix_backend::{gc, roots};
@@ -30,7 +30,7 @@ struct Selection {
 
 impl Selection {
     /// `None` if it can't be told what is in it. It stays then.
-    fn read(dir: PathBuf, pins: &Path) -> Option<Self> {
+    fn read(dir: PathBuf, pins: &Path, now: SystemTime) -> Option<Self> {
         let key = dir.file_name()?.to_str()?;
         if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -38,7 +38,15 @@ impl Selection {
         roots::private(&dir).ok()?;
         let pin = pins.join(key);
         let pinned = generation::pinned_generation(&pin).ok()?;
-        let used = Origin::read(&dir);
+        let used = Origin::read(&dir).map(|(origin, used)| {
+            // mise 2026.12.21 and older don't record a use, but every version reads the
+            // receipt. Many file systems note that about once a day, some never do.
+            let read = (pinned.as_ref())
+                .and_then(|id| dir.join(id).join("receipt").metadata().ok())
+                .and_then(|meta| meta.accessed().ok())
+                .filter(|read| *read <= now);
+            (origin, read.map_or(used, |read| read.max(used)))
+        });
         Some(Self {
             dir,
             pin,
@@ -147,13 +155,15 @@ pub(super) fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize
     let pins = data.join("nix-local-pins");
     let mut selections = Vec::new();
     for entry in fs::read_dir(&local)? {
-        selections.extend(Selection::read(entry?.path(), &pins));
+        selections.extend(Selection::read(entry?.path(), &pins, now));
     }
     // Of each package or shell, the finished build that was used last.
     let mut last: BTreeMap<&str, &(Origin, SystemTime)> = BTreeMap::new();
     for used in (selections.iter())
         .filter(|selection| selection.is_finished())
         .filter_map(|selection| selection.used.as_ref())
+        // With a time in the future it can't be told which one was last.
+        .filter(|used| used.1 <= now)
     {
         let newest = last.entry(&used.0.selection).or_insert(used);
         if used.1 > newest.1 {

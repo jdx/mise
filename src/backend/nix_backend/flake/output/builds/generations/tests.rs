@@ -82,7 +82,15 @@ impl Fixture {
         let file = fs::File::options()
             .write(true)
             .open(dir.join("origin.json"))?;
-        Ok(file.set_modified(self.now - DAY * days_ago)?)
+        file.set_modified(self.now - DAY * days_ago)?;
+        self.read(dir, days_ago)
+    }
+
+    /// The receipt was read, which all versions of mise do.
+    fn read(&self, dir: &Path, days_ago: u32) -> Result<()> {
+        let receipt = fs::File::open(dir.join("a".repeat(16)).join("receipt"))?;
+        let times = fs::FileTimes::new().set_accessed(self.now - DAY * days_ago);
+        Ok(receipt.set_times(times)?)
     }
 
     fn pin(&self, dir: &Path) -> PathBuf {
@@ -159,6 +167,36 @@ fn going_back_to_older_sources_keeps_their_build() -> Result<()> {
     fixture.used(&first, 0)?;
     assert_eq!(fixture.collect()?, 1);
     assert!(first.exists() && !second.exists());
+    Ok(())
+}
+
+#[test]
+fn a_use_by_an_older_mise_counts() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let old = fixture.build(1, "default", "one", 30)?;
+    let new = fixture.build(2, "default", "two", 20)?;
+    fixture.read(&old, 1)?;
+    // The older mise used the first one last, so that is the one to keep.
+    assert_eq!(fixture.collect()?, 1);
+    assert!(old.exists() && !new.exists());
+    Ok(())
+}
+
+#[test]
+fn a_time_in_the_future_neither_removes_nor_is_removed() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let last = fixture.build(1, "default", "one", 30)?;
+    let future = fixture.build(2, "default", "two", 0)?;
+    let file = fs::File::options()
+        .write(true)
+        .open(future.join("origin.json"))?;
+    file.set_modified(fixture.now + DAY * 400)?;
+    assert_eq!(fixture.collect()?, 0);
+    assert!(last.exists() && future.exists());
+    // Its next use has the right time.
+    fixture.used(&future, 0)?;
+    assert_eq!(fixture.collect()?, 1);
+    assert!(!last.exists() && future.exists());
     Ok(())
 }
 
