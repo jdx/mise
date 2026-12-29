@@ -349,7 +349,8 @@ impl Origin {
         parent.metadata().is_ok_and(|meta| {
             meta.is_dir()
                 && (Some(meta.dev()) == self.device
-                    || fs::read_dir(parent).is_ok_and(|mut entries| entries.next().is_some()))
+                    || fs::read_dir(parent)
+                        .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_)))))
         })
     }
 

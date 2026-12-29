@@ -330,6 +330,11 @@ fn an_out_link_keeps_one_of_several_builds_with_the_same_output() -> Result<()> 
     fixture.build(4, "default", "last", 0)?;
     assert_eq!(fixture.collect()?, 2);
     assert!(builds[2].exists());
+    // Also of two with the same time.
+    let same = fixture.build(5, "default", "5", 30)?;
+    fixture.output(&same, &link)?;
+    assert_eq!(fixture.collect()?, 1);
+    assert!(builds[2].exists() != same.exists());
     fs::remove_file(&link)?;
     assert_eq!(fixture.collect()?, 1);
     Ok(())
@@ -392,26 +397,27 @@ fn removes_a_batch_at_a_time() -> Result<()> {
     assert_eq!(fixture.collect()?, BATCH);
     assert_eq!(fixture.collect()?, 1);
     assert_eq!(fixture.collect()?, 0);
-    // Also of several unfinished ones of the same sources.
+    // Also of several without a pin, of the same sources.
     let dir = fixture.finished(101)?;
-    let unfinished = || -> Result<usize> { Ok(fs::read_dir(&dir)?.count() - 1) };
+    let unpinned = || -> Result<usize> { Ok(fs::read_dir(&dir)?.count() - 1) };
     let abandon = || -> Result<()> {
         for n in 0..BATCH + 2 {
             let build = dir.join(format!("{n:0>16}"));
             private_dir(&build)?;
+            fs::write(build.join("receipt"), "{}")?;
             fs::File::open(build)?.set_modified(fixture.now - DAY * 8)?;
         }
         Ok(())
     };
     abandon()?;
     fixture.collect()?;
-    assert_eq!(unfinished()?, 2);
+    assert_eq!(unpinned()?, 2);
     fixture.collect()?;
-    assert_eq!(unfinished()?, 0);
+    assert_eq!(unpinned()?, 0);
     abandon()?;
     let place = (&*fixture.root, &*fixture.data);
     collect(place, fixture.now, None, Pass::OnDemand { dry_run: false })?;
-    assert_eq!(unfinished()?, 0);
+    assert_eq!(unpinned()?, 0);
     Ok(())
 }
 
