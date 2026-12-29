@@ -152,6 +152,12 @@ impl Known {
         Ok(self.is_fix(name, from, to) || self.are_clean(name, vec![to.to_string()]).await?)
     }
 
+    /// Whether `version` of `name`, a public package that the project can be without,
+    /// has no advisory.
+    pub(super) async fn is_clean(&self, name: &str, version: &str) -> Result<bool> {
+        self.are_clean(name, vec![version.to_string()]).await
+    }
+
     /// Whether none of `versions` of `name`, a public package, has an advisory.
     async fn are_clean(&self, name: &str, versions: Vec<String>) -> Result<bool> {
         let is_affected = |version: &String| {

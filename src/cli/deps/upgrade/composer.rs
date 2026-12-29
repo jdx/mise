@@ -879,25 +879,7 @@ impl Update<'_> {
                 late.insert(name.clone());
                 continue;
             }
-            // A package the update adds goes with what brings it, which can be
-            // others that it adds.
-            let mut bringing = BTreeSet::from([name]);
-            loop {
-                let known = bringing.len();
-                let users = resolved.locked.iter().filter(|(user, locked)| {
-                    let is_added = !self.project.locked.contains_key(*user);
-                    is_added && bringing.iter().any(|name| locked.requires(name))
-                });
-                let users = users.map(|(user, _)| user).collect_vec();
-                bringing.extend(users);
-                if bringing.len() == known {
-                    break;
-                }
-            }
-            let users = self
-                .moved(resolved)
-                .filter(|(.., new)| bringing.iter().any(|name| new.requires(name)));
-            let users = users.map(|(user, ..)| user.clone()).collect_vec();
+            let users = self.bringing(name, resolved);
             ensure!(
                 !users.is_empty(),
                 "the update adds {name} {}, which is newer than the minimum release age allows",
@@ -906,6 +888,28 @@ impl Update<'_> {
             late.extend(users);
         }
         Ok(late)
+    }
+
+    /// The packages whose new versions bring in `added`, which the project did not
+    /// have, also by way of others that the update adds.
+    fn bringing(&self, added: &String, resolved: &Resolved) -> BTreeSet<String> {
+        let mut bringing = BTreeSet::from([added]);
+        loop {
+            let known = bringing.len();
+            let users = resolved.locked.iter().filter(|(user, locked)| {
+                let is_added = !self.project.locked.contains_key(*user);
+                is_added && bringing.iter().any(|name| locked.requires(name))
+            });
+            let users = users.map(|(user, _)| user).collect_vec();
+            bringing.extend(users);
+            if bringing.len() == known {
+                break;
+            }
+        }
+        let users = self
+            .moved(resolved)
+            .filter(|(.., new)| bringing.iter().any(|name| new.requires(name)));
+        users.map(|(user, ..)| user.clone()).collect()
     }
 
     /// The locked packages that Composer refuses to install, as it knows an advisory
@@ -1000,8 +1004,9 @@ impl Update<'_> {
     }
 
     /// The packages that an update for advisories would move to a version with an
-    /// advisory of its own, also those that only come along. Composer refuses such
-    /// versions itself from 2.9 on.
+    /// advisory of its own, also those that only come along, or to one that brings
+    /// in another package with an advisory. Composer refuses such versions itself
+    /// from 2.9 on.
     async fn vulnerable(&self, resolved: &Resolved) -> Result<BTreeSet<String>> {
         let mut vulnerable = BTreeSet::new();
         if !self.opts.security {
@@ -1014,6 +1019,21 @@ impl Update<'_> {
                     vulnerable.insert(name.clone());
                 }
             }
+        }
+        for (name, new) in &resolved.locked {
+            if self.project.locked.contains_key(name)
+                || !new.is_public()
+                || self.known.is_clean(name, &new.version).await?
+            {
+                continue;
+            }
+            let users = self.bringing(name, resolved);
+            ensure!(
+                !users.is_empty(),
+                "the update adds {name} {}, which has an advisory",
+                new.version
+            );
+            vulnerable.extend(users);
         }
         Ok(vulnerable)
     }
@@ -1191,15 +1211,19 @@ impl Update<'_> {
             let mut late = self.too_new(&resolved)?;
             late.extend(self.unfixed(&resolved));
             if late.is_empty() {
-                let mut vulnerable = self.vulnerable(&resolved).await?;
-                vulnerable.retain(|name| !self.capped.contains(name));
+                let vulnerable = self.vulnerable(&resolved).await?;
                 if vulnerable.is_empty() {
                     break resolved;
                 }
-                self.capped.extend(vulnerable);
-                checked = false;
-                audited = false;
-                continue;
+                let known = self.capped.len();
+                self.capped.extend(vulnerable.iter().cloned());
+                if self.capped.len() > known {
+                    checked = false;
+                    audited = false;
+                    continue;
+                }
+                // Their fixes bring in one with an advisory too.
+                late = vulnerable;
             }
             rounds += 1;
             let known = held.len();
