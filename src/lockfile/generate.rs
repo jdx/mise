@@ -274,7 +274,7 @@ fn resolution_key(ba: &crate::args::BackendArg, tv: &ToolVersion, platform: &Pla
     // Safe mode treats a global config's local artifact differently from a
     // project's, so the two never share a cached result.
     format!(
-        "{}\n{}\n{:?}\n{:?}\n{}\n{}\n{:?}",
+        "{}\n{}\n{:?}\n{:?}\n{}\n{}\n{:?}\n{}",
         ba.full(),
         tv.version,
         options,
@@ -290,6 +290,8 @@ fn resolution_key(ba: &crate::args::BackendArg, tv: &ToolVersion, platform: &Pla
                 .map(|(platform, info)| (platform, &info.nix_record, &info.checksum, &info.url))
                 .collect_vec()
         }),
+        // Only what is new is reported.
+        tv.lock_unsupported_platforms.contains(&platform.to_key()),
     )
 }
 
@@ -1776,6 +1778,19 @@ pub async fn generate(
             continue;
         }
         use_locked_nixpkgs(previous, &ba, &mut tv, &options);
+        // An install does not repeat what the lockfile records already.
+        tv.lock_unsupported_platforms = previous
+            .tools_for(&ba.short)
+            .into_iter()
+            .flatten()
+            .filter(|_| retained.after_install)
+            .find(|entry| {
+                entry.version == tv.version
+                    && entry.options == options
+                    && entry.backend.as_deref() == Some(ba.stored_full().as_str())
+            })
+            .map(|entry| entry.unsupported_platforms.clone())
+            .unwrap_or_default();
         let after_install = retained.after_install;
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
