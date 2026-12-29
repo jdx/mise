@@ -76,6 +76,31 @@ impl Nix {
     }
 }
 
+/// What to use instead, for a command that starts a shell in the Nix guides.
+pub(crate) fn usage_hint(
+    argv: &[&std::ffi::OsStr],
+    err: &usage_rs::Error<'_, '_>,
+) -> Option<&'static str> {
+    // The commands that the parser enters. A word can also be the value of a flag, or a tool.
+    let mut parser = usage_rs::Parser::new(crate::cli::Cli::command(), argv);
+    let mut commands = vec![];
+    while let Some(Ok(event)) = parser.next_event() {
+        if let usage_rs::Event::Command(command) = event {
+            commands.push(command.name);
+        }
+    }
+    match err {
+        usage_rs::Error::MissingRequired { .. } if commands == ["nix", "dev"] => Some(
+            "To run one command in the development shell: mise nix develop -- COMMAND\n\
+             To open a shell with it: mise exec --flake -- bash",
+        ),
+        usage_rs::Error::UnexpectedArg { token: b"shell" } if commands == ["nix"] => {
+            Some("To run a tool from nixpkgs: mise exec nix:TOOL -- COMMAND")
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, usage_rs::Args)]
 struct Source {
     /// Local directory with an optional #name (defaults to the nearest flake)

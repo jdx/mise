@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+
+# What somebody who knows the Nix commands, or has never used Nix, tries first.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | linux-arm64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+# shellcheck source=e2e/fixtures/nixpkgs.sh
+source "$ROOT/e2e/fixtures/nixpkgs.sh"
+export MISE_EXPERIMENTAL=1
+
+for command in "mise nix develop" "mise nix dev ." "mise nix develop --no-build" "mise nix -C . develop"; do
+  assert_fail_contains "$command" "To open a shell with it: mise exec --flake -- bash"
+done
+for command in "mise nix shell" "mise nix shell nixpkgs#jq"; do
+  assert_fail_contains "$command" "To run a tool from nixpkgs: mise exec nix:TOOL -- COMMAND"
+done
+assert_not_contains "mise nix develop --unknown -- true 2>&1 || true" "To open a shell"
+assert_not_contains "mise nix unknown 2>&1 || true" "To run a tool"
+# "nix" can also be a word of another command.
+assert_fail_contains "mise config get nix shell" "shell"
+assert_not_contains "mise config get nix shell 2>&1 || true" "To run a tool"
+assert_not_contains "mise exec nix develop 2>&1 || true" "To open a shell"
+
+assert_fail_contains "mise use nix:" "write the tool after the backend, as in 'nix:<tool>'"
+assert_fail_contains "mise use core:" "write the tool after the backend, as in 'asdf:<tool>'"
+
+# Nothing is installed if the config can't be saved. Root can write anywhere.
+mkdir -p readonly/.config
+chmod a-w readonly readonly/.config
+if [[ ! -w readonly ]]; then
+  assert_fail_contains "mise -C readonly use nix:jq" "no permission to write in"
+  assert_fail_contains "mise -C readonly use --path .config/mise/config.toml nix:jq" "no permission to write in"
+  assert_fail_contains "mise -C readonly use --path .tool-versions nix:jq" "no permission to write in"
+  assert_not_contains "mise -C readonly use nix:jq 2>&1 || true" "offline"
+  # A preview writes nothing.
+  assert_not_contains "mise -C readonly use --dry-run nix:jq 2>&1 || true" "no permission"
+fi
+chmod u+w readonly readonly/.config
+assert_not_contains "mise -C readonly use nix:jq 2>&1 || true" "no permission"
+
+# A new file is not in the flake until Git tracks it. The error has the command.
+mkdir repo
+git -C repo init -q
+cat >repo/flake.nix <<'NIX'
+{ outputs = { self }: { packages = builtins.listToAttrs (map (system: {
+  name = system;
+  value.default = derivation { inherit system; name = builtins.readFile ./data.txt; builder = "/unused"; };
+}) [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ]); }; }
+NIX
+echo '{"nodes":{"root":{}},"root":"root","version":7}' >repo/flake.lock
+git -C repo add flake.nix flake.lock
+assert_fail_contains "mise -C repo nix eval" 'missing source file "data.txt"'
+printf data >repo/data.txt
+assert_fail_contains "mise -C repo nix eval" "is not tracked by Git"
+# It is there once, although the cause of the error says the same.
+command=$(MISE_FRIENDLY_ERROR=1 mise -C repo nix eval 2>&1 | grep '^git -C ' || true)
+assert "echo '$command' | wc -l | tr -d ' '" "1"
+assert_succeed "$command"
+assert_contains "mise -C repo nix eval" "data"
