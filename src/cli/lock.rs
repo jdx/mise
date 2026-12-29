@@ -1106,6 +1106,8 @@ struct LockOutcome {
 enum LockTaskStatus {
     Updated,
     Unresolved,
+    /// The backend found that the version has no build for the platform.
+    NoBuild,
     Failed,
     ProvenanceFailed,
 }
@@ -3538,15 +3540,13 @@ impl Lock {
                 if lost_versions.is_empty() {
                     return None;
                 }
-                let no_build = locked_tools.iter().any(|tool| {
-                    result.locks(tool) && tool.unsupported_platforms.contains(&result.platform)
-                });
                 Some(LostPlatform {
                     short: result.short.clone(),
                     version: result.version.clone(),
                     platform: result.platform.clone(),
                     locked: lost_versions,
-                    no_build,
+                    // Not from the entry, which can have it from an earlier run.
+                    no_build: matches!(result.status, LockTaskStatus::NoBuild),
                 })
             })
             .collect::<BTreeSet<_>>()
@@ -4824,6 +4824,8 @@ impl Lock {
                     let resolution_error = resolution.4.as_ref().err().cloned();
                     let error_is_fatal =
                         resolution.7 == crate::lockfile::LockResolutionStatus::Required;
+                    let no_build =
+                        resolution.7 == crate::lockfile::LockResolutionStatus::Unsupported;
                     if let Some(msg) = &resolution_error {
                         skip_warnings.record(&short, &version, &platform_key, msg, resolution.7);
                     }
@@ -4866,6 +4868,10 @@ impl Lock {
                             if let Some(error) = resolution_error {
                                 resolution_errors.push(error);
                             }
+                            let status = match status {
+                                LockTaskStatus::Unresolved if no_build => LockTaskStatus::NoBuild,
+                                status => status,
+                            };
                             results.push(LockTaskResult {
                                 short,
                                 version,
@@ -5737,10 +5743,41 @@ mod tests {
             platform: platform.to_string(),
             backend: Some(new.to_string()),
             options: Some(none),
-            status: LockTaskStatus::Unresolved,
+            status: if unsupported {
+                LockTaskStatus::NoBuild
+            } else {
+                LockTaskStatus::Unresolved
+            },
         }];
         let merge = cmd.platform_regression_errors(&merged, &stale, &results);
         [generate, merge]
+    }
+
+    #[test]
+    fn test_platform_regression_does_not_trust_an_earlier_runs_no_build_marker() {
+        let none = BTreeMap::new();
+        let mut lockfile = lockfile_with_dummy_version("1.0.0", &["linux-x64"]);
+        lockfile.set_unsupported_platform("dummy", "2.0.0", Some("dummy"), &none, "linux-x64");
+        let stale = pruned(&BTreeMap::from([(
+            "dummy".to_string(),
+            vec!["1.0.0".to_string()],
+        )]));
+        for (status, no_build) in [
+            (LockTaskStatus::Unresolved, false),
+            (LockTaskStatus::NoBuild, true),
+        ] {
+            let results = [LockTaskResult {
+                short: "dummy".to_string(),
+                version: "2.0.0".to_string(),
+                platform: "linux-x64".to_string(),
+                backend: Some("dummy".to_string()),
+                options: Some(none.clone()),
+                status,
+            }];
+            let errors = lock_cmd(&[]).platform_regression_errors(&lockfile, &stale, &results);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].no_build, no_build);
+        }
     }
 
     #[test]
