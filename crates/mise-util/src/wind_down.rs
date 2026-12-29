@@ -106,7 +106,8 @@ pub fn exit_if_terminated() {
     if let Some(signal) = termination_signal() {
         // The first process of a container can't end itself with a signal.
         if std::process::id() == 1 {
-            std::process::exit(128 + signal);
+            // SAFETY: ends the process at once, as the signal does elsewhere.
+            unsafe { nix::libc::_exit(128 + signal) };
         }
         let _ = signal_hook::low_level::emulate_default_handler(signal);
     }
