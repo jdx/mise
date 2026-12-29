@@ -73,9 +73,13 @@ pub fn report(uses: Uses) -> Vec<StoreReport> {
         };
         let own_needed = uses.tools && own_fits;
         if own_exists || own_needed {
-            let problem = super::check_cleanup_paths(&own).and_then(|()| match own_exists {
-                true => super::check_existing(&own, &data, false),
-                false => Ok(()),
+            let problem = super::check_cleanup_paths(&own).and_then(|()| {
+                // Otherwise `own_fits` has checked the place.
+                if own_exists {
+                    super::validate_root(&own)?;
+                    super::check_existing(&own, &data, false)?;
+                }
+                Ok(())
             });
             let store = inspect(own, problem.err(), false);
             stores.extend((own_needed || store.tools > 0).then_some(store));

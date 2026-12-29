@@ -790,8 +790,9 @@ impl Doctor {
         let uses = backend::nix_store_report::Uses {
             tools: ts
                 .versions
-                .keys()
-                .any(|ba| ba.backend_type() == BackendType::Nix),
+                .iter()
+                .filter(|(_, versions)| versions.os_supported_requests().next().is_some())
+                .any(|(ba, _)| ba.backend_type() == BackendType::Nix),
             flakes: crate::flake::wanted(config)
                 || config
                     .config_files

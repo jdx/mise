@@ -23,6 +23,9 @@ printf '[flake]\nshell = false\n' >mise.toml
 assert "store" "null"
 echo '[tools]' >mise.toml
 assert "store" "null"
+echo '"nix:probe" = { version = "1.0", os = ["windows"] }' >>mise.toml
+assert "store" "null"
+echo '[tools]' >mise.toml
 assert "doctor | grep -c '^nix_store:' || true" "0"
 
 # Nothing is installed yet, and looking creates nothing.
@@ -69,6 +72,10 @@ MISE_DATA_DIR=$data doctor --json >doctor.json
 rm "$data/nix"
 rm -r "$data"
 assert "jq -c '.nix_store[0] | [.path, .usable]' doctor.json" "[\"$data/nix\",false]"
+# That data directory doesn't exist any more, which is no problem.
+MISE_DATA_DIR=$data doctor --json >doctor.json
+assert "jq -c '.nix_store[0] | [.path, .exists, .usable]' doctor.json" "[\"$data/nix\",false,true]"
+assert_fail "test -e $data"
 
 # A folder of the user's own.
 mkdir -m 700 "$HOME/own"
