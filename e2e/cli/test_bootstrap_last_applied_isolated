@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+
+# The harness keeps the last-applied record of every test inside the test, also
+# where sudo needs no password and mise would write the machine's own record.
+
+mkdir managed
+cat <<TOML >mise.toml
+[bootstrap.files."$PWD/managed/example.conf"]
+content = "first"
+TOML
+
+assert "mise bootstrap status --last-applied --json" "null"
+assert_succeed "mise bootstrap --yes --only files"
+assert_succeed "jq -e '.steps.file.changed == 1' '$MISE_STATE_DIR/bootstrap/last-applied.json'"
+assert_succeed "mise bootstrap status --last-applied --json | jq -e '.steps.file.changed == 1'"
+# and nothing is left that needs root to remove
+assert_fail "test -e '$__MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR'"
