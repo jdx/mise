@@ -15,6 +15,7 @@ mod app;
 pub(super) use app::sandbox_program;
 pub(super) mod go;
 mod local;
+pub(in super::super) mod tool;
 
 #[derive(Clone, Copy)]
 pub(super) struct Local<'a> {
@@ -121,30 +122,39 @@ pub async fn build(
         options,
         move |resolved, root, local| {
             let name = select(resolved, output.as_deref())?;
-            let path = realize(
-                resolved,
-                name,
-                root.path(),
-                &Client::default(),
-                Settings::get().offline(),
-                local,
-                runtime::transport(),
-            )
-            .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
-            // Without a fresh record, cleanup could remove what was just built.
-            let cleanup = match keep_build(&path, None) {
-                Ok(()) => Some(root.path().to_owned()),
-                Err(err) => {
-                    debug!("not recording use of {}: {err:#}", path.display());
-                    None
-                }
-            };
-            // Taken while the build's own lease still keeps cleanup out.
-            let held = output::builds::hold(root.path()).wrap_err("locking the Nix root")?;
-            Ok((path, cleanup, held))
+            realize_held((resolved, name), root.path(), local)
         },
     )
     .await
+}
+
+/// Build or download `name` of `resolved`, for the result of [build].
+fn realize_held(
+    (resolved, name): (&ResolvedInstallable, &str),
+    root: &Path,
+    local: Option<Local<'_>>,
+) -> Result<(PathBuf, Option<PathBuf>, std::fs::File)> {
+    let path = realize(
+        resolved,
+        name,
+        root,
+        &Client::default(),
+        Settings::get().offline(),
+        local,
+        runtime::transport(),
+    )
+    .wrap_err_with(|| format!("realizing {} output {name}", resolved.closure.attribute))?;
+    // Without a fresh record, cleanup could remove what was just built.
+    let cleanup = match keep_build(&path, None) {
+        Ok(()) => Some(root.to_owned()),
+        Err(err) => {
+            debug!("not recording use of {}: {err:#}", path.display());
+            None
+        }
+    };
+    // Taken while the build's own lease still keeps cleanup out.
+    let held = output::builds::hold(root).wrap_err("locking the Nix root")?;
+    Ok((path, cleanup, held))
 }
 
 /// Where `-o path` makes its link: see [`output::builds::link_location`].
@@ -163,6 +173,14 @@ pub fn clean_builds(root: &Path) {
 pub fn keep_build(path: &Path, link: Option<&Path>) -> Result<()> {
     match path.ancestors().nth(2) {
         Some(prefix) => output::builds::keep(prefix, link),
+        None => Ok(()),
+    }
+}
+
+/// [keep_build] for a tool with this link in `installs`, the folder of all installed tools.
+pub(in super::super) fn keep_tool(path: &Path, link: &Path, installs: &Path) -> Result<()> {
+    match path.ancestors().nth(2) {
+        Some(prefix) => output::builds::keep_in(prefix, Some(link), Some(installs)),
         None => Ok(()),
     }
 }
@@ -323,13 +341,15 @@ pub(super) fn stage<R: Read>(
         )
     })?;
     let prepared = prepared.expect("local policy checked above");
+    let checked = policy.go.is_some_and(go::Approvals::is_public);
+    let modules = |url: &str| go::download(url, checked);
     let built = match purpose {
         output::Purpose::Run(app) => policy
-            .realize(prepared, root, client, &dir, offline, (fetch, go::get))
+            .realize(prepared, root, client, &dir, offline, (fetch, modules))
             .and_then(|report| Ok(app.path(&report, &dir.path.join("r"))?))
             .map(|path| (dir, path)),
         output::Purpose::Build(_) => {
-            policy.realize_build(prepared, root, client, dir, offline, (fetch, go::get))
+            policy.realize_build(prepared, root, client, dir, offline, (fetch, modules))
         }
     };
     match no_answer {

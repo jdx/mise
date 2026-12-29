@@ -21,14 +21,16 @@ With --now, it removes everything that nothing uses at this moment, without
 the seven days and the limit. It checks the same as without: installed tools,
 packages of projects and flake shells keep what they need, and it stops if
 another mise command or a program in a flake shell is running. Programs that
-still run from a tool you uninstalled can stop working. A tool or an old
-local build that you want back is downloaded or built again. Use
---now --dry-run to list the names and sizes first.
+still run from a tool you uninstalled can stop working. It also removes
+every output of `mise nix build` without an --out-link, even one that was
+just built. A tool or an old local build that you want back is downloaded
+or built again. Use --now --dry-run to list the names and sizes first.
 
-Also removes and lists the sources and tools that mise kept of old local
-flake builds. They are old if nothing used them for seven days, and a build
-of the same package or shell from other sources was used later or the
-project's folder is gone. An --out-link to the output keeps them.
+Also removes and lists build outputs that nothing used for seven days, what
+only building a `nix:` tool needed, and the sources and tools that mise kept
+of old local flake builds. Those are old if nothing used them for seven
+days, and a build of the same package or shell from other sources was used
+later or the project's folder is gone. An --out-link to the output keeps them.
 
 After Nix installs and tool removals, mise also checks eligible stores
 it created, removing up to eight objects per store per day. Then, and

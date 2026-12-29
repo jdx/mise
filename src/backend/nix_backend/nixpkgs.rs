@@ -162,6 +162,34 @@ fn read_local(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// What a flake needs to lock this source as its input `nixpkgs`.
+pub(super) struct FlakeInput {
+    /// A whole `flake.lock`.
+    pub(super) lock: String,
+    /// The hash and the archive of a source that nothing can download.
+    pub(super) archive: Option<(String, Vec<u8>)>,
+}
+
+/// Names a local source in a lock. It is never downloaded.
+const LOCAL_REV: &str = "0000000000000000000000000000000000000000";
+
+impl Source {
+    /// Lock this source as an input that is no flake, so that nothing but the package in
+    /// it is evaluated.
+    pub(super) fn flake_input(&self) -> Result<FlakeInput> {
+        let (rev, archive) = match &self.origin {
+            Origin::GitHub(rev) => (*rev, None),
+            Origin::Local(path) => (LOCAL_REV, Some((self.hash.clone(), read_local(path)?))),
+        };
+        let mut lock: serde_json::Value = serde_json::from_str(&input_lock(rev, &self.hash))?;
+        lock["nodes"]["nixpkgs"]["flake"] = false.into();
+        Ok(FlakeInput {
+            lock: lock.to_string(),
+            archive,
+        })
+    }
+}
+
 // Construct exactly one input from a reviewed revision and NAR hash.
 // Neither the project nor its lock controls the repository or transport.
 fn input_lock(rev: &str, hash: &str) -> String {

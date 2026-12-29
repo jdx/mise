@@ -6522,11 +6522,23 @@
           "allOf": [
             {
               "$ref": "#/$defs/tool"
+            },
+            {
+              "$ref": "#/$defs/tool_nix_options"
             }
           ],
           "type": "object"
         }
       ]
+    },
+    "tool_nix_options": {
+      "type": "object",
+      "properties": {
+        "build": {
+          "description": "build the tool on this machine if the Nix binary cache doesn't have it (default false)",
+          "$ref": "#/$defs/tool_bool_text"
+        }
+      }
     },
     "tool_npm": {
       "description": "a tool installed with the npm backend",
@@ -8003,6 +8015,14 @@
           }
         },
         "maven": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
+        },
+        "gradle": {
           "type": "object",
           "$ref": "#/$defs/deps_provider",
           "unevaluatedProperties": false,
@@ -12706,6 +12726,10 @@
                   }
                 },
                 "required": ["start", "count"]
+              },
+              "linger": {
+                "type": "boolean",
+                "description": "keep the user's systemd user manager running from boot, without a login session; Linux only"
               }
             },
             "allOf": [
@@ -12731,6 +12755,7 @@
                     "hidden": false,
                     "subuids": false,
                     "subgids": false,
+                    "linger": false,
                     "exclusive_groups": {
                       "const": false
                     },
@@ -13883,7 +13908,7 @@
           "description": "the groups, each opening its own pull request on the branch named after it",
           "additionalProperties": {
             "type": "object",
-            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, composer, nuget, maven, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
+            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, composer, nuget, maven, gradle, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
             "properties": {
               "enabled": {
                 "type": "boolean",
@@ -13939,21 +13964,21 @@
               },
               "age_exclude": {
                 "type": "array",
-                "description": "packages exempt from minimum_release_age: crates, npm, Composer, NuGet and Maven packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
+                "description": "packages exempt from minimum_release_age: crates, npm, Composer, NuGet, Maven and Gradle packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_paths": {
                 "type": "array",
-                "description": "project-relative files or directories the nuget, maven, docker, kubernetes, helm and terraform providers skip",
+                "description": "project-relative files or directories the nuget, maven, gradle, docker, kubernetes, helm and terraform providers skip",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_packages": {
                 "type": "array",
-                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it",
+                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven, gradle and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it",
                 "items": {
                   "type": "string"
                 }
