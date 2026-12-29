@@ -121,8 +121,22 @@ case "$*" in
   *" missing"*) exit 1 ;;
   *"--update demo"*) [ ! -e bundle-fails ] || exit 1 ;;
 esac
+# Fails twice for no reason that lasts, and then works.
+case "$*" in
+  *"--cooldown=7 --update demo"*)
+    if [ -e bundle-flaky ]; then
+      echo >>bundle-flaky
+      [ "$(wc -l <bundle-flaky)" -gt 2 ] || exit 1
+      sed 's/demo (.*/demo (0.9.0)/' "$lock" >new && cat new >"$lock"
+      exit
+    fi
+    ;;
+esac
 case "$*" in
   *"--cooldown=3 --update demo --conservative --patch") sed 's/demo (.*/demo (1.0.0.1)/; s/internal (1.0.0)/internal (1.1.0)/' "$lock" >new && cat new >"$lock" ;;
+  *"--cooldown=3 "*"--update demo"*) ;;
+  # The new release of other does not need demo.
+  *"--cooldown=7 --update other"*) grep -v demo "$lock" >new && cat new >"$lock" ;;
   # Bundler takes a gem that is too young only when the lockfile has it, and it is
   # not told to update that gem.
   *"--cooldown=7 "*"--update demo"*) ! grep -q "demo (1.0.0.1)" "$lock" && ! grep -q 1.0.0.1 Gemfile || exit 1 ;;
@@ -251,6 +265,17 @@ rm bundle-fails
 assert_fail_contains "$upgrade bundler --package missing" "updating "
 assert_fail_contains "$upgrade bundler --package demo --package missing" "updating "
 assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
+# A failure that does not last is not for the age.
+cp Gemfile.lock Gemfile.lock.young
+touch bundle-flaky
+assert_not_contains "$upgrade bundler --package demo 2>&1" "leaving demo as locked"
+assert_contains "cat Gemfile.lock" "demo (0.9.0)"
+rm bundle-flaky
+# A gem that the update of another one removed gets no update of its own.
+awk '{ print } /^    demo / { print "    other (1.0.0)" }' Gemfile.lock.young >Gemfile.lock
+assert_not_contains "$upgrade bundler --package demo --package other 2>&1" "leaving demo as locked"
+assert_contains "cat Gemfile.lock" "other (1.0.0)"
+assert_not_contains "cat Gemfile.lock" "demo"
 : >Gemfile
 
 # When the fix needs a gem from another source too, that has no date to go by, and

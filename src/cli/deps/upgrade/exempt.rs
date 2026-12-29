@@ -451,19 +451,28 @@ impl ProjectLock {
         let mut stay = vec![];
         for (name, published) in &young {
             let before = std::fs::read_to_string(copy)?;
+            // Bundler fails for a gem that an update before this one removed.
+            let locked = all_packages(copy, &before)?;
+            if !locked.iter().any(|(gem, _)| gem == name) {
+                continue;
+            }
             let others = named_gems(cmd).filter(|other| other != name);
-            let others = others.map(String::from).collect();
-            let Err(err) = execute(&without_gems(cmd, &others)) else {
+            let update = without_gems(cmd, &others.map(String::from).collect());
+            let Err(err) = execute(&update) else {
                 continue;
             };
-            // When it works at the age of the locked release, that was the reason.
+            // Age was the reason when it works at the age of the locked release, and
+            // still not without that. It can also have failed only once.
             crate::file::write(copy, &before)?;
             let days = Timestamp::now().duration_since(*published).as_hours() / 24;
-            let mut check = gem_update(cmd, name, "--patch", days);
-            check.description = format!("bundle lock --update {name} (to see why that failed)");
-            if execute(&check).is_err() {
+            if execute(&with_cooldown(&update, name, days)).is_err() {
                 return Err(err);
             }
+            crate::file::write(copy, &before)?;
+            let Err(err) = execute(&update) else {
+                continue;
+            };
+            debug!("{name} stays as locked: {err:#}");
             crate::file::write(copy, &before)?;
             stay.push(name);
         }
@@ -815,6 +824,19 @@ fn without_gems(cmd: &DepsCommand, names: &BTreeSet<String>) -> DepsCommand {
     };
     without.description = format!("bundle lock{update}{cutoff}");
     without
+}
+
+/// `cmd`, a Bundler update of `name` that failed, with a cooldown of `days` and no
+/// other change.
+fn with_cooldown(cmd: &DepsCommand, name: &str, days: i64) -> DepsCommand {
+    let mut cmd = cmd.clone();
+    for arg in &mut cmd.args {
+        if arg.starts_with("--cooldown=") {
+            *arg = format!("--cooldown={days}");
+        }
+    }
+    cmd.description = format!("bundle lock --update {name} (to see why that failed)");
+    cmd
 }
 
 /// `cmd`, a Bundler update, for `name` alone, with a cooldown of `days`.
