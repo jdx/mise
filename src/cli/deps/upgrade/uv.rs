@@ -1195,7 +1195,8 @@ sibling = { path = "../sibling" }
         let root = dunce::canonicalize(dir.path()).unwrap();
         let project = Project::read(&project(&root, MANIFEST)).unwrap();
         let relaxed = ["django", "torch", "pytest"].into();
-        let lock = Lock::parse("requires-python = '>=3.11'").unwrap();
+        let lock = "requires-python = '>=3.11'\n[[package]]\nname = 'demo'\nversion = '1.2'\n";
+        let lock = Lock::parse(lock).unwrap();
         let copy: toml::Table = relaxed_copy(&project, &relaxed, &lock).parse().unwrap();
         let strings = |value: &toml::Value| {
             let list = value.as_array().unwrap().iter();
@@ -1204,6 +1205,7 @@ sibling = { path = "../sibling" }
         };
         let own = &copy["project"];
         assert_eq!(own["requires-python"].as_str(), Some(">=3.11"));
+        assert_eq!(own["version"].as_str(), Some("1.2"));
         assert_eq!(
             strings(&own["dependencies"]),
             [
@@ -1405,7 +1407,7 @@ sibling = { path = "../sibling" }
              [tool.uv.sources]\ndemo = { workspace = true }\n",
         )
         .unwrap();
-        let manifest = "[project]\nname = 'demo'\ndependencies = ['httpx<1', 'api']\n\
+        let manifest = "[project]\nname = 'demo'\nversion = '1'\ndependencies = ['httpx<1', 'api']\n\
              [dependency-groups]\nmise-member-1 = ['rich']\n\
              [tool.uv]\noverride-dependencies = ['api>=1', 'idna<4']\n\
              [tool.uv.workspace]\nmembers = ['packages/*']\n";
