@@ -54,6 +54,50 @@ fn test_protocol_specific_replacement() {
 }
 
 #[test]
+fn a_token_goes_where_a_replacement_on_its_server_leads() {
+    let replacements = IndexMap::from([
+        (
+            "http://git.example.com".to_string(),
+            "https://git.example.com".to_string(),
+        ),
+        (
+            "http://old.example.com".to_string(),
+            "http://mirror.example.com".to_string(),
+        ),
+        (
+            "http://moved.example.com".to_string(),
+            "http://moved.example.com:8080".to_string(),
+        ),
+        (
+            "https://down.example.com".to_string(),
+            "http://down.example.com".to_string(),
+        ),
+    ]);
+    with_test_settings(replacements, || {
+        let destination = |url: &str| {
+            crate::tokens::token_destination(&Url::parse(url).unwrap()).map(|url| url.to_string())
+        };
+        for (url, expected) in [
+            (
+                "http://git.example.com/a",
+                Some("https://git.example.com/a"),
+            ),
+            // Another host or port gets no token.
+            ("http://old.example.com/a", None),
+            ("http://moved.example.com/a", None),
+            // The client refuses to send a token over this one.
+            ("https://down.example.com/a", None),
+            (
+                "http://other.example.com/a",
+                Some("http://other.example.com/a"),
+            ),
+        ] {
+            assert_eq!(destination(url).as_deref(), expected, "{url}");
+        }
+    });
+}
+
+#[test]
 fn test_regex_replacement() {
     let mut replacements = IndexMap::new();
     replacements.insert(

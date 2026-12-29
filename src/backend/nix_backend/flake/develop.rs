@@ -575,7 +575,7 @@ impl Session<'_> {
             closure,
             // Only reviewed public modules reach the Go proxy. Every
             // other fixed output is downloaded by its pinned hash.
-            go::upstream(self.go, go::get, runtime::download),
+            go::upstream(self.go, &builds, go::get, runtime::download),
         );
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);

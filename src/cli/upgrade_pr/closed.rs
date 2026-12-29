@@ -181,6 +181,7 @@ mod tests {
                 to: to.to_string(),
                 shown: None,
                 release: None,
+                planner: None,
             })
             .collect_vec();
         Updates::new(Path::new(""), &[], &BTreeSet::new(), &[], &changes, &[])

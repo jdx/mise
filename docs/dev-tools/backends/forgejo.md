@@ -70,6 +70,12 @@ command name.
 
 ## Authentication
 
+::: warning Deprecated
+Sending a token to a server with plain `http` is deprecated, and stops in
+2027.12.21. Use https, or
+[name the server in `FORGEJO_SERVER_URL`](/dev-tools/github-tokens.html#plain-http).
+:::
+
 Public repositories need no token. For a private repository, another server or
 rate limits, set `MISE_FORGEJO_TOKEN` or another token source; see
 [GitHub, GitLab, and Forgejo tokens](/dev-tools/github-tokens.html). Run

@@ -217,6 +217,7 @@ object = { version = "0.41", default-features = false, features = [
 once_cell = "1"
 packslip = { version = "1.13", default-features = false }
 path-absolutize = "4"
+pep440_rs = "0.7"
 petgraph = "0.8"
 phf = "0.14"
 pulldown-cmark = { version = "0.13", default-features = false }

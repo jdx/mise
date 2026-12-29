@@ -255,7 +255,7 @@ pub(super) struct FixedAdvisory {
     pub id: String,
     pub tool: String,
     pub version: String,
-    /// The lockfile that no longer has the version. `None` for a tool.
+    /// The lockfile that no longer has the version. `None` for a tool or an action.
     pub lockfile: Option<PathBuf>,
     pub summary: String,
     pub url: String,
@@ -493,7 +493,7 @@ pub(super) enum Outcome {
     LeftAlone,
 }
 
-pub(super) async fn run<F>(opts: PrOptions, run: F) -> Result<Outcome>
+pub(super) async fn run<F>(opts: &PrOptions, run: F) -> Result<Outcome>
 where
     F: std::future::Future<Output = Result<()>>,
 {
@@ -548,7 +548,7 @@ where
     git.check_unflagged(command)?;
 
     let config = Config::get().await?;
-    let before = Snapshot::take(&config, &opts, &git.root).await?;
+    let before = Snapshot::take(&config, opts, &git.root).await?;
     let mut known = before.source_paths(&config);
     known.extend(config_paths(&config, &git.root));
     let project = opts.project_files(&git)?;
@@ -650,7 +650,7 @@ where
     let named = std::cell::RefCell::new(vec![]);
     let notes = std::cell::RefCell::new(None);
     let result = publish(
-        &opts,
+        opts,
         &git,
         repo,
         &target,
@@ -1527,6 +1527,7 @@ where
         .iter()
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
+    advisories.extend(fixed_action_advisories(&root, &changes).await);
     let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
     // A planned change names its file relative to the project.
     let project = canonical(&std::env::current_dir()?);
@@ -1859,20 +1860,17 @@ where
         // One request is good for one push. A box that stayed ticked after it
         // would let a later run replace commits made since. Only the boxes the
         // check found are unticked: one ticked since is another request.
-        if repo.github().is_none() {
-            let label = repo.label(number);
-            for comment in &asked.boxes {
-                let unticked = repo.untick_comment(number, comment).await;
-                if !unticked.wrap_err_with(|| {
-                    format!("could not untick the rebase box of {label}, so it was not rebased")
-                })? {
-                    bail!(
-                        "the rebase box of {label} changed during the run, so it was not rebased"
-                    );
-                }
+        let label = repo.label(number);
+        for comment in &asked.boxes {
+            let unticked = repo.untick_comment(number, comment).await;
+            if !unticked.wrap_err_with(|| {
+                format!("could not untick the rebase box of {label}, so it was not rebased")
+            })? {
+                bail!("the rebase box of {label} changed during the run, so it was not rebased");
             }
-            boxes.clear();
         }
+        let ticked = |comment: &Comment| comment.body.as_deref().is_some_and(rebase_ticked);
+        boxes.retain(|comment| !ticked(comment));
     }
     // Auto-merge turned on earlier merges whatever is pushed. Unless the
     // checkout is the base's tip or behind it, the push carries its other
@@ -2784,6 +2782,46 @@ async fn fixed_package_advisories(
         }
     }
     fixed
+}
+
+/// The advisories for GitHub Actions that the update fixes.
+async fn fixed_action_advisories(
+    root: &Path,
+    changes: &[deps_upgrade::PlannedChange],
+) -> Vec<FixedAdvisory> {
+    let actions = changes
+        .iter()
+        .filter(|change| change.planner == Some("github-actions"))
+        .map(|change| {
+            let (from, to) = change.shown();
+            (change.name.as_str(), from, to)
+        })
+        .unique()
+        .collect_vec();
+    if actions.is_empty() {
+        return vec![];
+    }
+    let fixed = async {
+        let used = deps_upgrade::action_references(root)?;
+        deps_upgrade::advisories::fixed_actions(actions, &used).await
+    };
+    match fixed.await {
+        Ok(found) => found
+            .into_iter()
+            .map(|found| FixedAdvisory {
+                id: found.advisory.id,
+                tool: found.package,
+                version: found.version,
+                lockfile: None,
+                summary: found.advisory.summary,
+                url: found.advisory.url,
+            })
+            .collect(),
+        Err(err) => {
+            warn!("could not look up advisories for GitHub Actions: {err:#}");
+            vec![]
+        }
+    }
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -4048,6 +4086,7 @@ mod tests {
             to: to.into(),
             shown: None,
             release: None,
+            planner: None,
         }
     }
 
