@@ -3,6 +3,9 @@
 use super::*;
 use crate::lockfile::{GraphRef, NativeGraph, UvLock};
 use jdx_err::WrapErr;
+use mise_util::env::env_key_eq;
+use mise_util::env_value::EnvValue;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const MIN_UV_VERSION: &str = "0.12.10";
@@ -494,17 +497,10 @@ impl PIPXBackend {
         let removed = &config.env_results().await?.env_remove;
         let install_env = tv.install_env();
         let set = UV_PYTHON_SELECTION_VARS.iter().any(|key| {
-            let value = match install_env.get(*key) {
-                // `false` in `install_env` unsets the variable for uv.
-                Some(value) => value.clone().into_string(),
-                None => config_env.get(*key).cloned().or_else(|| {
-                    // So does `false` in `[env]`, which leaves no value in `config_env`.
-                    (!removed.contains(*key))
-                        .then(|| std::env::var(key).ok())
-                        .flatten()
-                }),
-            };
-            value.is_some_and(|value| !value.is_empty())
+            child_env_value(key, &install_env, &config_env, removed, |key| {
+                std::env::var(key).ok()
+            })
+            .is_some_and(|value| !value.is_empty())
         });
         Ok(set && self.configured_python_identity(config).await.is_none())
     }
@@ -639,7 +635,7 @@ impl PIPXBackend {
             })
             .collect::<Vec<_>>();
         let already_set = |key: &str| {
-            (std::env::var_os(key).is_some() && !removed.contains(key))
+            (std::env::var_os(key).is_some() && !removed.iter().any(|name| env_key_eq(name, key)))
                 || config_env.contains_key(key)
                 || install_env.contains_key(key)
         };
@@ -1271,6 +1267,28 @@ impl PIPXBackend {
     }
 }
 
+/// What `uv_lock_command` leaves `key` set to: the tool's `install_env`, else the
+/// configuration, else the variable mise itself runs with. `false` in either of the first
+/// two unsets it. Names compare as the platform compares them.
+fn child_env_value(
+    key: &str,
+    install_env: &IndexMap<String, EnvValue>,
+    config_env: &IndexMap<String, String>,
+    removed: &BTreeSet<String>,
+    inherited: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some((_, value)) = install_env.iter().find(|(name, _)| env_key_eq(name, key)) {
+        return value.clone().into_string();
+    }
+    if let Some((_, value)) = config_env.iter().find(|(name, _)| env_key_eq(name, key)) {
+        return Some(value.clone());
+    }
+    if removed.iter().any(|name| env_key_eq(name, key)) {
+        return None;
+    }
+    inherited(key)
+}
+
 /// The package and exact version of a requirement that pins one release across the
 /// whole interpreter range, or `None` when the requirement cannot narrow it.
 fn pinned_requirement(requirement: &str) -> Option<(&str, &str)> {
@@ -1557,6 +1575,54 @@ fn validate_portable_urls(value: &toml::Value) -> Result<()> {
 mod tests {
     use super::*;
     use crate::toolset::ToolSource;
+
+    #[test]
+    fn child_env_value_follows_what_uv_is_started_with() {
+        const KEY: &str = "UV_PYTHON_PREFERENCE";
+        let string = |value: &str| EnvValue::from(value.to_string());
+        let install = |name: &str, value| IndexMap::from([(name.to_string(), value)]);
+        let config = |name: &str| IndexMap::from([(name.to_string(), "config".to_string())]);
+        let removed = |name: &str| BTreeSet::from([name.to_string()]);
+        let shell = |_: &str| Some("shell".to_string());
+        let none = IndexMap::new();
+        let unset = IndexMap::new();
+        let kept = BTreeSet::new();
+        let value = |install: &_, config: &_, removed: &_| {
+            child_env_value(KEY, install, config, removed, shell)
+        };
+
+        assert_eq!(value(&none, &unset, &kept).as_deref(), Some("shell"));
+        assert_eq!(value(&none, &unset, &removed(KEY)), None);
+        assert_eq!(value(&none, &config(KEY), &kept).as_deref(), Some("config"));
+        let tool = install(KEY, string("tool"));
+        assert_eq!(
+            value(&tool, &config(KEY), &removed(KEY)).as_deref(),
+            Some("tool")
+        );
+
+        // Windows treats another spelling as the same variable; elsewhere it is another one.
+        let lower = KEY.to_lowercase();
+        let expected = |windows| {
+            if cfg!(windows) {
+                windows
+            } else {
+                Some("shell")
+            }
+        };
+        let tool = install(&lower, string("tool"));
+        assert_eq!(
+            value(&tool, &unset, &kept).as_deref(),
+            expected(Some("tool"))
+        );
+        assert_eq!(
+            value(&none, &config(&lower), &kept).as_deref(),
+            expected(Some("config"))
+        );
+        assert_eq!(
+            value(&none, &unset, &removed(&lower)).as_deref(),
+            expected(None)
+        );
+    }
 
     /// Runs `DISCOVER_SCRIPTS` as if on Windows against a fake distribution
     /// whose entry points are `entry_points` and whose `Scripts` directory holds
