@@ -391,11 +391,14 @@ fn session_files_changed(
     {
         return true;
     }
+    let Some(version_filenames) = &session.version_filenames else {
+        return true;
+    };
     // Check if any directory in the config search path has been modified
     // This catches new config files created anywhere in the hierarchy.
     // The slow path has no equivalent check, which is exactly why the
     // FAST_PATH_FORCED_FULL_RUN handshake exists.
-    config_search_dir_mtimes(&session.version_filenames)
+    config_search_dir_mtimes(version_filenames)
         .into_iter()
         .any(|modified| mtime_to_millis(modified) > session.latest_update)
 }
@@ -410,7 +413,9 @@ fn session_files_changed_during_run(session: &HookEnvSession, start: SystemTime)
         .filter(|path| !session.moved_to_share(path))
         .filter_map(|path| modified(path))
         .chain(modified(&dirs::DATA))
-        .chain(config_search_dir_mtimes(&session.version_filenames))
+        .chain(config_search_dir_mtimes(
+            session.version_filenames.as_deref().unwrap_or_default(),
+        ))
         .any(|modified| run.contains(&modified))
 }
 
@@ -635,8 +640,9 @@ pub struct HookEnvSession {
     #[serde(default, with = "session_paths")]
     pub tera_files: Vec<PathBuf>,
     /// Names of the enabled version files, such as `.nvmrc`, one of which may still appear.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    version_filenames: Vec<String>,
+    /// `None` in sessions from older mise versions, which a full run replaces.
+    #[serde(default)]
+    version_filenames: Option<Vec<String>>,
     /// Resolved file paths from [[watch_files]] config patterns and env plugin watch_files.
     /// Stored so the fast-path can detect changes without loading config.
     #[serde(default, with = "session_paths")]
@@ -1010,7 +1016,7 @@ pub async fn build_session(
             .collect(),
         aliases,
         tera_files: config.tera_files.clone(),
-        version_filenames,
+        version_filenames: Some(version_filenames),
         watch_files: resolved_watch_files.into_iter().collect(),
         watch_patterns,
         missing_includes: crate::config::skipped_include_files(),
@@ -1655,6 +1661,9 @@ mod tests {
         .unwrap();
         let session: HookEnvSession = deserialize(legacy).unwrap();
         assert_eq!(session.v, 1);
+        // It cannot say which version files to look for, so it is never current.
+        assert_eq!(session.version_filenames, None);
+        assert!(super::session_files_changed(&session, drop));
         assert!(env_value_matches(session.v, &session.env["K"], "secret"));
 
         let current = HookEnvSession {
