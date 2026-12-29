@@ -587,9 +587,9 @@ mise shell --unset --flake  # back to what the project selects
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
 - Some flakes read or list a whole directory, such as `src = ./.`, or read their
-  own Git revision. Commands evaluate those again on every run, and the prompt
-  can miss changes there. It also does not notice files you add to or remove
-  from the Git index.
+  own Git revision. Commands compare the whole source for those on every run, and
+  evaluate the flake again if it changed. The prompt can miss changes there. It
+  also does not notice files you add to or remove from the Git index.
 - A task with `sources` does not run again just because the shell changed, as
   with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
   `sources` if its outputs depend on the shell.
@@ -600,11 +600,16 @@ mise shell --unset --flake  # back to what the project selects
 downloads or builds it, and all of them again on each `mise install`. Other
 commands don't check the package files:
 
-| Command                                | Evaluates the flake                                                                    | Checks the package files        |
-| -------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------- |
-| Prompt of `mise activate`              | Never                                                                                  | Never                           |
-| `mise exec`, `mise run`, `mise env`    | If something it read changed, or it reads whole directories or its own Git revision    | Only if the shell is another one |
-| `mise install`                         | If something it read changed                                                           | Always                          |
+| Command                             | Evaluates the flake          | Checks the package files               |
+| ----------------------------------- | ---------------------------- | -------------------------------------- |
+| Prompt of `mise activate`           | Never                        | Never                                  |
+| `mise exec`, `mise run`, `mise env` | If something it read changed | Only if they have to prepare the shell |
+| `mise install`                      | If something it read changed | Always                                 |
+
+Commands have to prepare the shell if it is another one than before, if
+[`nix.local_builds`](/dev-tools/backends/nix.html#nix.local_builds) changed or mise was
+updated, and with `--hook`. A flake that fetches sources which `flake.lock` doesn't
+have is evaluated by every command that compares the source.
 
 If a program of the shell stopped working, for example after a disk error, run
 `mise install`. It finds files that changed and replaces them. If the damage is in

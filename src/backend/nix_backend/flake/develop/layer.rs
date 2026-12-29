@@ -4,7 +4,7 @@
 //! capture what stdenv setup exports, in the sandbox, as data. The command
 //! runs on the host with that environment. Nothing here runs the hook.
 use super::super::super::{certificates, roots::NixRoot};
-use super::super::build::go;
+use super::super::build::{go, local_builds_enabled};
 use super::super::evaluations::Reads;
 use super::super::{
     Request, Selection, Settings, SettingsExt, Target, evaluate_with_trees, separate,
@@ -110,7 +110,13 @@ pub fn last_layer(
     prepared::note_use(&path);
     record.note_build(root.path());
     let notices = record.notices(&shell);
-    let unchanged = record.is_unchanged(&shell);
+    // With `nix.local_builds` turned off, a shell that needed a local build is refused.
+    let conditions = conditions(super::super::system()?, local_builds_enabled(false), None)?;
+    let same_conditions = record.is_made_with(&conditions);
+    if !same_conditions {
+        debug!("flake shell {shell} was not prepared under the conditions {conditions}");
+    }
+    let unchanged = record.is_unchanged(&shell) && same_conditions;
     let exact = unchanged && !record.needs_evaluation();
     let (attribute, dir) = (record.attribute.clone(), record.dir.clone());
     let env = record.env(shell.position(selection));
@@ -132,7 +138,8 @@ pub fn last_layer(
 }
 
 /// What the shells that [prepare_layer] makes depend on besides their derivation. A
-/// record with other conditions is not used for them.
+/// record with other conditions is not used for them. [GoApprovals] are always the default
+/// here, which approves nothing.
 fn conditions(
     system: &str,
     build_local: bool,
