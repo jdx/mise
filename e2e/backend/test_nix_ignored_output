@@ -42,7 +42,8 @@ PY
 export MISE_NIXPKGS_NAR_HASH
 
 lock="mise lock --platform linux-x64,macos-arm64"
-warning="nix:sample.dev names the output \`dev\`, but mise installs \`bin\`"
+# shellcheck disable=SC2016
+warning='nix:sample.dev names the output `dev`, but mise installs `bin`'
 printf '[tools]\n"nix:sample.dev" = "2.3"\n' >mise.toml
 assert_not_contains "mise ls-remote nix:sample.dev 2>&1" "names the output"
 assert_contains "mise install --dry-run 2>&1" "$warning"
