@@ -1,5 +1,5 @@
-use eyre::Result;
 use futures_util::future::LocalBoxFuture;
+use jdx_err::Result;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -193,12 +193,14 @@ impl Dotfiles {
             Commands::Pull(_) => "pull",
             Commands::Sync(_) => "sync",
             _ => {
-                eyre::bail!(
+                jdx_err::bail!(
                     "--local selects this machine's local-only history; declare entries with `mise dot track --local <path>`"
                 )
             }
         };
-        eyre::bail!("`mise dot {name}` does not apply to local-only history, which is never shared")
+        jdx_err::bail!(
+            "`mise dot {name}` does not apply to local-only history, which is never shared"
+        )
     }
 
     /// Boxed rather than `async` to keep debug builds' main stack small;
@@ -253,7 +255,7 @@ pub(crate) async fn route_local(paths: &[std::path::PathBuf]) -> Result<bool> {
     match paths.iter().filter(|path| is_local(path)).count() {
         0 => Ok(false),
         count if count == paths.len() => run_local_argv(false).map(|()| true),
-        _ => eyre::bail!(
+        _ => jdx_err::bail!(
             "these paths are in two histories; name local-only paths in a separate `mise dot --local` command"
         ),
     }
@@ -372,7 +374,7 @@ fn ignored_in_safe_mode_where(config: &Config, declares: fn(&Path) -> bool) -> V
 pub(crate) fn ensure_prune_sees_every_group(config: &Config) -> Result<()> {
     let ignored = ignored_in_safe_mode_where(config, declares_dotfile_selection);
     if !ignored.is_empty() {
-        eyre::bail!(
+        jdx_err::bail!(
             "--prune is unavailable in safe mode (MISE_SAFE=1) while these project config files declare dotfiles it ignores, since their files would look orphaned:\n{}",
             path_list(&ignored)
         );

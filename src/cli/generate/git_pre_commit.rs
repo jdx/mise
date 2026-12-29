@@ -65,7 +65,7 @@ const FILE_ARG_HOOKS: &[&str] = &[
 ];
 
 impl GitPreCommit {
-    pub(super) async fn run(self) -> eyre::Result<()> {
+    pub(super) async fn run(self) -> jdx_err::Result<()> {
         let output = self.generate();
         if self.write {
             let quiet = Settings::get().quiet;

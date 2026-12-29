@@ -7,7 +7,7 @@
 //! operational sync state (`state`), and the orchestrating `sync`
 //! run.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 pub mod apply;
 mod directories;

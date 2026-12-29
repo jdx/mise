@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use eyre::Result;
 use itertools::sorted;
+use jdx_err::Result;
 
 use crate::{
     backend,

@@ -33,9 +33,9 @@ use crate::toolset::{
 };
 use crate::ui::{ctrlc, info, style};
 use bytesize::ByteSize;
-use eyre::{Context, Result, bail, eyre};
 use futures_util::FutureExt;
 use itertools::Itertools;
+use jdx_err::{Context, Result, bail, err};
 use serde::Serialize;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::Mutex;
@@ -1980,12 +1980,12 @@ impl Run {
         // environment. Its inputs stay in place until the run ends, and
         // every task inherits their lock in case mise exits first. A dry run
         // builds and captures nothing.
-        eyre::ensure!(
+        jdx_err::ensure!(
             !self.flake.hook,
             "--hook is not supported by mise run yet: use mise x --flake --hook -- mise run"
         );
         // The sandbox does not grant the flake shell's inputs yet.
-        eyre::ensure!(
+        jdx_err::ensure!(
             !(self.sandbox_flags() && self.flake.explicit(&config)),
             "--flake and MISE_FLAKE cannot be combined with sandbox restrictions yet"
         );
@@ -2139,7 +2139,7 @@ impl Run {
                             debug!("task history: {err}");
                         }
                     }
-                    Err(eyre!("mise run timed out after {:?}", timeout))
+                    Err(err!("mise run timed out after {:?}", timeout))
                 }
             }
         } else {
@@ -2525,7 +2525,7 @@ impl Run {
             {
                 Ok(result) => (result, false),
                 Err(payload) => (
-                    Err(eyre!("task panicked: {}", panic_payload_message(&payload))),
+                    Err(err!("task panicked: {}", panic_payload_message(&payload))),
                     true,
                 ),
             };
@@ -2702,7 +2702,7 @@ impl Run {
         config: &Config,
         task: Task,
         deps_for_remove: Arc<Mutex<Deps>>,
-        err: eyre::Report,
+        err: jdx_err::Report,
     ) {
         let prefix = task.estyled_prefix();
         if Settings::get().verbose {
@@ -3155,7 +3155,7 @@ fn history_status(
 /// Whether the task was abandoned before it started, so the run never reached it. A
 /// Ctrl-C that ends the wait for a busy cache input command says so with a different
 /// error than one that ends the wait for the task's own command.
-fn never_started(err: &eyre::Report) -> bool {
+fn never_started(err: &jdx_err::Report) -> bool {
     Error::is_task_interrupted_before_start(err)
         || (ctrlc::is_cancelled() && Error::is_stopped_before_start(err))
 }

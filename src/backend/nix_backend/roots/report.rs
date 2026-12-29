@@ -2,7 +2,7 @@
 //! nothing and waits for no lock, so all of it can change a moment later.
 use super::{ID_LEN, collection::can_clean_up, prefer_data_path, private, select_root, short_root};
 use crate::dirs;
-use eyre::{Result, ensure};
+use jdx_err::{Result, ensure};
 use nix::unistd::{AccessFlags, access};
 use rustix::fs::statvfs;
 use serde::Serialize;
@@ -113,7 +113,7 @@ fn system_store_problem() -> Result<()> {
 }
 
 /// `uncollected`: mise never cleans up this store, on any file system.
-fn inspect(path: PathBuf, problem: Option<eyre::Report>, uncollected: bool) -> StoreReport {
+fn inspect(path: PathBuf, problem: Option<jdx_err::Report>, uncollected: bool) -> StoreReport {
     let exists = path.is_dir();
     // What it would be created in tells the same about the disk.
     let place = path.ancestors().find(|p| p.is_dir()).unwrap_or(&path);

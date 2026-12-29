@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 
 use crate::config::config_file::ConfigFile;
 use crate::config::config_file::mise_toml::MiseToml;
@@ -178,7 +178,7 @@ struct IncludesTooLarge {
     parent: String,
 }
 
-fn includes_too_large(parent: &Path) -> eyre::Report {
+fn includes_too_large(parent: &Path) -> jdx_err::Report {
     let parent = file::display_path(parent);
     IncludesTooLarge { parent }.into()
 }
@@ -420,7 +420,7 @@ async fn load(
         Some((source, allowance)) => match source.fetch(allowance, parent).await {
             // Not the parser's message: it quotes the file, which only the operator's
             // token may be able to read, and the project's author may see this output.
-            Ok(body) if check_fragment(&body, parent, reference).is_err() => Err(eyre!(
+            Ok(body) if check_fragment(&body, parent, reference).is_err() => Err(err!(
                 "it is not a valid config include; run mise without safe mode to see why"
             )),
             other => other,

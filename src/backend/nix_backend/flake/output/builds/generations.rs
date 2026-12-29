@@ -13,7 +13,7 @@
 use super::super::super::generation::{self, Origin};
 use super::{Errors, Pass, REMOVING, Records, TRANSFORM, is_not_found, older, prefix_id, unused};
 use crate::backend::nix_backend::{gc, roots};
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;

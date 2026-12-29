@@ -2,7 +2,7 @@ use super::keys::{json_text, quote_key, rejoin, split_keys};
 use crate::config::config_file::diagnostic::Positions;
 use crate::config::schema;
 use crate::file::display_path;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde_json::Value;
 use std::path::PathBuf;
 use toml_edit::{Item, TableLike};
@@ -124,7 +124,7 @@ impl ConfigExplain {
         }
         let body = super::read_target(&file)?;
         let doc = toml_edit::Document::parse(body.as_str())
-            .map_err(|e| eyre::eyre!("{}: {e}", display_path(&file)))?;
+            .map_err(|e| jdx_err::err!("{}: {e}", display_path(&file)))?;
         let mut keys = vec![];
         let positions = Positions::new(&body);
         walk(&positions, doc.as_table(), &mut vec![], &mut keys);

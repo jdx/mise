@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::{self, display_filename, display_path};
@@ -155,7 +155,7 @@ impl DepsCommand {
 
         let shell = Settings::get().default_inline_shell()?;
         let (program, shell_args) = shell.split_first().ok_or_else(|| {
-            eyre::eyre!("default inline shell is empty; check unix_default_inline_shell_args / windows_default_inline_shell_args")
+            jdx_err::err!("default inline shell is empty; check unix_default_inline_shell_args / windows_default_inline_shell_args")
         })?;
 
         let mut args: Vec<String> = shell_args.to_vec();
@@ -222,7 +222,7 @@ pub trait DepsProvider: Debug + Send + Sync {
         let base = self.base();
         let config = base.config.rendered(effective_env)?;
         crate::deps::DepsEngine::build_provider(&base.id, &base.project_root, config)
-            .ok_or_else(|| eyre::eyre!("unknown deps provider '{}'", base.id))
+            .ok_or_else(|| jdx_err::err!("unknown deps provider '{}'", base.id))
     }
 
     /// Unique identifier for this provider (e.g., "npm", "cargo", "codegen")
@@ -661,7 +661,7 @@ pub fn create_provider(
     });
 
     DepsEngine::build_provider(ecosystem, &provider_root, provider_config)
-        .ok_or_else(|| eyre::eyre!("unknown deps provider '{ecosystem}'"))
+        .ok_or_else(|| jdx_err::err!("unknown deps provider '{ecosystem}'"))
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use toml_edit::{Item, Value};
 
 use crate::config::Config;

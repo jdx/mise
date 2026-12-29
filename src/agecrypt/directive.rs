@@ -13,7 +13,7 @@ use std::path::Path;
 
 use age::{Decryptor, Encryptor, Identity, Recipient};
 use base64::Engine;
-use eyre::{Result, WrapErr, eyre};
+use jdx_err::{Result, WrapErr, err};
 
 use super::{
     NativeIdentity, ZSTD_COMPRESSION_LEVEL, default_recipient_strings, load_all_identities,
@@ -31,7 +31,7 @@ pub async fn create_age_directive(
     recipients: &[Box<dyn Recipient + Send>],
 ) -> Result<EnvDirective> {
     if recipients.is_empty() {
-        return Err(eyre!(
+        return Err(err!(
             "[experimental] No age recipients provided for encryption"
         ));
     }
@@ -39,7 +39,7 @@ pub async fn create_age_directive(
     let encryptor =
         match Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref() as &dyn Recipient)) {
             Ok(encryptor) => encryptor,
-            Err(e) => return Err(eyre!("[experimental] Failed to create encryptor: {}", e)),
+            Err(e) => return Err(err!("[experimental] Failed to create encryptor: {}", e)),
         };
 
     let mut encrypted = Vec::new();
@@ -133,7 +133,7 @@ pub async fn decrypt_age_directive(directive: &EnvDirective) -> Result<String> {
 
             let loaded = load_all_identities().await;
             if loaded.identities.is_empty() {
-                return Err(eyre!(
+                return Err(err!(
                     "[experimental] No age identities found for decryption{}",
                     loaded.hint()
                 ));
@@ -153,7 +153,7 @@ pub async fn decrypt_age_directive(directive: &EnvDirective) -> Result<String> {
                     reader.read_to_end(&mut decrypted)?;
                 }
                 Err(e) => {
-                    return Err(eyre!(
+                    return Err(err!(
                         "[experimental] Failed to decrypt: {e}{}",
                         loaded.hint()
                     ));
@@ -163,7 +163,7 @@ pub async fn decrypt_age_directive(directive: &EnvDirective) -> Result<String> {
             String::from_utf8(decrypted)
                 .wrap_err("[experimental] Decrypted value is not valid UTF-8")
         }
-        _ => Err(eyre!("[experimental] Not an Age directive")),
+        _ => Err(err!("[experimental] Not an Age directive")),
     }
 }
 
@@ -176,7 +176,7 @@ pub async fn load_recipients_from_defaults() -> Result<Vec<Box<dyn Recipient + S
     }
 
     if parsed_recipients.is_empty() {
-        return Err(eyre!(
+        return Err(err!(
             "[experimental] No age recipients found. Provide --age-recipient, --age-ssh-recipient, or configure settings.age.key_file"
         ));
     }
@@ -188,7 +188,7 @@ pub async fn load_recipients_from_key_file(path: &Path) -> Result<Vec<Box<dyn Re
     let mut recipients: Vec<Box<dyn Recipient + Send>> = Vec::new();
 
     if !path.exists() {
-        return Err(eyre!(
+        return Err(err!(
             "[experimental] Age key file not found: {}",
             path.display()
         ));
@@ -204,7 +204,7 @@ pub async fn load_recipients_from_key_file(path: &Path) -> Result<Vec<Box<dyn Re
     }
 
     if recipients.is_empty() {
-        return Err(eyre!(
+        return Err(err!(
             "[experimental] No valid age identities found in {}",
             path.display()
         ));
@@ -227,19 +227,18 @@ pub async fn load_ssh_recipient_from_path(path: &Path) -> Result<Box<dyn Recipie
         };
         return parse_recipient(trimmed)
             .wrap_err_with(invalid)?
-            .ok_or_else(|| eyre!(invalid()));
+            .ok_or_else(|| err!(invalid()));
     }
 
     // Try to load as private key and derive public
     if path.extension().and_then(|s| s.to_str()) == Some("pub") {
-        Err(eyre!(
+        Err(err!(
             "[experimental] Invalid SSH public key at {}",
             path.display()
         ))
     } else {
         ssh_public_key_for_private(path).await.and_then(|s| {
-            parse_recipient(&s)?
-                .ok_or_else(|| eyre!("[experimental] Failed to parse SSH recipient"))
+            parse_recipient(&s)?.ok_or_else(|| err!("[experimental] Failed to parse SSH recipient"))
         })
     }
 }

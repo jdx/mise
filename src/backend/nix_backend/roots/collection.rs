@@ -7,13 +7,13 @@ use super::{
 use crate::config::Settings;
 use crate::daemons::prune::human_size;
 use crate::dirs;
-use eyre::{Result, WrapErr, ensure};
 #[cfg(target_os = "linux")]
 use jdix_lib::nix::gc::{FilesystemSupport, filesystem_support};
 use jdix_lib::nix::{
     Client, Object,
     gc::{Collected, Entry, Inventory, Registry, Root, RootKind},
 };
+use jdx_err::{Result, WrapErr, ensure};
 #[cfg(target_os = "linux")]
 use nix::sys::statfs::FsType;
 use std::fs::{self, File};

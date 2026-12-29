@@ -12,8 +12,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, ensure};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, ensure};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use url::Url;

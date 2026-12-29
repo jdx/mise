@@ -2,8 +2,8 @@ use super::catalog::Pin;
 use super::roots::{self, ID_LEN, private, validate_root};
 use super::{CACHE, Output, gc};
 use crate::config::{Settings, SettingsExt};
-use eyre::{Result, WrapErr, ensure, eyre};
 use futures_util::TryStreamExt;
+use jdx_err::{Result, WrapErr, ensure, err};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -64,12 +64,13 @@ pub(super) fn is_missing(
     fetch: impl Fn(&str) -> io::Result<Reader>,
     store_path: &str,
 ) -> Result<bool> {
-    let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| eyre!("invalid Nix output path"))?;
+    let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| err!("invalid Nix output path"))?;
     match read_text(&fetch, &key) {
         Ok(_) => Ok(false),
         Err(err) if is_miss(&key, &err) && is_cache(&fetch) => Ok(true),
         Err(err) => {
-            Err(eyre::Report::new(err).wrap_err(format!("asking the Nix cache for {store_path}")))
+            Err(jdx_err::Report::new(err)
+                .wrap_err(format!("asking the Nix cache for {store_path}")))
         }
     }
 }
@@ -333,7 +334,7 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let package = report
         .objects
         .first()
-        .ok_or_else(|| eyre!("empty Nix closure"))?;
+        .ok_or_else(|| err!("empty Nix closure"))?;
     let bin = package.path.join("bin");
     ensure!(bin.is_dir(), "Nix output has no bin directory");
     let receipt = super::catalog::receipt(&output.lock())?;
@@ -361,7 +362,7 @@ pub(super) async fn install_built(
 ) -> Result<()> {
     let tool = output
         .tool()
-        .ok_or_else(|| eyre!("only a package from nixpkgs can be built"))?;
+        .ok_or_else(|| err!("only a package from nixpkgs can be built"))?;
     let record = tool.record();
     let selected = record.selection.clone();
     let name = format!("nix:{}@{}", selected.attr, selected.version);
@@ -384,7 +385,7 @@ fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &s
     let prefix = path
         .ancestors()
         .nth(2)
-        .ok_or_else(|| eyre!("unexpected Nix build at {}", path.display()))?;
+        .ok_or_else(|| err!("unexpected Nix build at {}", path.display()))?;
     fs::create_dir_all(slot)?;
     let link = slot.canonicalize()?.join(super::BUILT_LINK);
     // Recorded first: cleanup would remove a build whose link it does not know.
@@ -466,7 +467,7 @@ pub(super) fn complete_slot(slot: &Path) -> Result<()> {
     let package = bin
         .parent()
         .filter(|path| bin.ends_with("bin") && path.parent() == Some(&prefix.join("r")))
-        .ok_or_else(|| eyre!("unexpected Nix program folder {}", bin.display()))?;
+        .ok_or_else(|| err!("unexpected Nix program folder {}", bin.display()))?;
     link_siblings(package, slot)
 }
 
@@ -486,7 +487,7 @@ fn owned_prefix(slot: &Path) -> Result<Option<(PathBuf, File)>> {
     };
     let root = prefix
         .parent()
-        .ok_or_else(|| eyre!("missing Nix prefix parent"))?;
+        .ok_or_else(|| err!("missing Nix prefix parent"))?;
     // A detached slot can outlive the store and its entire parent chain.
     // No payload can be removed when the recorded root is absent.
     if !root.try_exists()? {
@@ -686,7 +687,7 @@ pub(super) mod tests {
         let mut addresses = DetachedResolver
             .resolve("localhost".parse()?)
             .await
-            .map_err(|err| eyre!(err))?;
+            .map_err(|err| err!(err))?;
         assert!(addresses.all(|address| address.ip().is_loopback()));
         Ok(())
     }

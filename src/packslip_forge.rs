@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use eyre::{Report, eyre};
+use jdx_err::{Report, err};
 use packslip::forge::{Check, Continuity, Expected, ForgePin, IdentityError, PinSource};
 use packslip::{ForgeError, ForgeVerified, Options, Verified, VerifiedList};
 
@@ -217,7 +217,7 @@ impl ForgeExpect {
         project: &str,
         lock: impl IntoIterator<Item = &'a PlatformInfo>,
         bundle: &str,
-    ) -> eyre::Result<Self> {
+    ) -> jdx_err::Result<Self> {
         let mut pins = Vec::new();
         if let Some(pin) = packslip_pins::forge_pin(project)? {
             pins.push((PinSource::Local, pin));
@@ -252,7 +252,7 @@ impl ForgeExpect {
         bundle: &str,
         options: Options<'_>,
         artifacts: &[&Path],
-    ) -> eyre::Result<ForgeVerified<Verified>> {
+    ) -> jdx_err::Result<ForgeVerified<Verified>> {
         packslip::verify_forge(bundle, &self.expected(), options, artifacts)
             .map_err(|err| self.error(err))
     }
@@ -262,7 +262,7 @@ impl ForgeExpect {
         &self,
         bundle: &str,
         options: Options<'_>,
-    ) -> eyre::Result<ForgeVerified<VerifiedList>> {
+    ) -> jdx_err::Result<ForgeVerified<VerifiedList>> {
         packslip::verify_forge_release_list(bundle, &self.expected(), options)
             .map_err(|err| self.error(err))
     }
@@ -279,8 +279,8 @@ impl ForgeExpect {
         signed_project: &str,
         identity: &str,
         issuer: Option<&str>,
-    ) -> eyre::Result<Check> {
-        let source = packslip::sigstore::source_repository(bundle).map_err(|e| eyre!("{e}"))?;
+    ) -> jdx_err::Result<Check> {
+        let source = packslip::sigstore::source_repository(bundle).map_err(|e| err!("{e}"))?;
         packslip::forge::check(
             &self.expected(),
             signed_project,
@@ -302,8 +302,8 @@ impl ForgeExpect {
         signed_project: &str,
         identity: &str,
         issuer: Option<&str>,
-    ) -> eyre::Result<Check> {
-        let source = packslip::sigstore::source_repository(bundle).map_err(|e| eyre!("{e}"))?;
+    ) -> jdx_err::Result<Check> {
+        let source = packslip::sigstore::source_repository(bundle).map_err(|e| err!("{e}"))?;
         packslip::forge::check_source(
             &self.expected(),
             signed_project,
@@ -317,7 +317,7 @@ impl ForgeExpect {
     fn error(&self, err: ForgeError) -> Report {
         match err {
             ForgeError::Identity(err) => self.identity_error(err),
-            err => eyre!("{err}"),
+            err => err!("{err}"),
         }
     }
 
@@ -350,7 +350,7 @@ impl ForgeExpect {
             } => {
                 let kind = id_kind(requested);
                 let Some(cited) = evidence.pin_source() else {
-                    return eyre!(
+                    return err!(
                         "packslip:{requested}: this release was signed by {project} as {kind} {actual}, but {requested} is {kind} {expected} now. \
                          The release comes from a different repository than the one the name belongs to, so mise refuses it."
                     );
@@ -360,13 +360,13 @@ impl ForgeExpect {
                     _ => "mise pinned",
                 };
                 let steps = self.disagreeing(&actual, Some(cited)).steps(requested);
-                eyre!(
+                err!(
                     "packslip:{requested}: this release was signed by {project} as {kind} {actual}, but {pinned} {kind} {expected} for it. \
                      The name now belongs to a different repository, as it would if the original was deleted and someone else created one under its name, so mise refuses it.\n\n\
                      If the vendor re-created the repository itself, {steps}."
                 )
             }
-            err => eyre!("{err}"),
+            err => err!("{err}"),
         }
     }
 }
@@ -431,7 +431,7 @@ mod tests {
     const HK_SIGNER: &str = "sigstore-oidc:https://github.com/jdx/hk/.github/workflows/release.yml";
     const JDX_ID: &str = "216188";
 
-    fn verify(expect: &ForgeExpect) -> eyre::Result<ForgeVerified<Verified>> {
+    fn verify(expect: &ForgeExpect) -> jdx_err::Result<ForgeVerified<Verified>> {
         let root = packslip::sigstore::trusted_root(None).unwrap();
         let options = Options {
             require_log: true,

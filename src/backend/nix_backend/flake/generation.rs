@@ -2,8 +2,8 @@
 //! independent pin published by this installation authorizes local replay.
 use super::super::{gc, roots};
 use super::runtime;
-use eyre::{Result, WrapErr, ensure};
 use jdix_nix_build::LocalBuildReceipt;
+use jdx_err::{Result, WrapErr, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -30,7 +30,7 @@ pub(super) const OFFLINE_MISS: &str =
 /// How to get rid of a finished build that `pin` refers to, unless `err` says
 /// that the system refused to read or write. Then nothing is known to be wrong
 /// with that build, and a new one needs the same access.
-pub(super) fn from_scratch(pin: &Path, err: &eyre::Report) -> String {
+pub(super) fn from_scratch(pin: &Path, err: &jdx_err::Report) -> String {
     use nix::errno::Errno::*;
     let refused = err
         .chain()
@@ -141,7 +141,10 @@ pub(super) fn take_inputs(
 /// Remove what builds in `local` left behind because mise was killed, which can be gigabytes,
 /// and return how many there were, and what failed. The lock of [Entry] shows which builds still have a mise.
 /// The caller has checked that `local` itself is a private folder and no link.
-pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<(usize, Vec<eyre::Report>)> {
+pub(super) fn remove_unfinished(
+    local: &Path,
+    dry_run: bool,
+) -> Result<(usize, Vec<jdx_err::Report>)> {
     let (mut count, mut errors) = (0, Vec::new());
     let entries = match fs::read_dir(local) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((count, errors)),
@@ -155,7 +158,7 @@ pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<(usize, V
         let generations = entry.path();
         // One bad folder must not keep the others, or the rest of a cleanup.
         let removed = open_generations(&generations)
-            .map_err(eyre::Report::from)
+            .map_err(jdx_err::Report::from)
             .and_then(|lock| match lock.try_lock() {
                 Ok(()) => remove_unfinished_of(&generations, dry_run, &mut errors),
                 Err(_) => Ok(0),
@@ -184,7 +187,7 @@ fn is_key(name: &std::ffi::OsStr) -> bool {
 fn remove_unfinished_of(
     generations: &Path,
     dry_run: bool,
-    errors: &mut Vec<eyre::Report>,
+    errors: &mut Vec<jdx_err::Report>,
 ) -> Result<usize> {
     let mut count = 0;
     for entry in fs::read_dir(generations)? {
@@ -448,7 +451,7 @@ impl Entry {
                 .symlink_metadata()
                 .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
         {
-            eyre::bail!("{message}");
+            jdx_err::bail!("{message}");
         }
         let meta = data.metadata()?;
         ensure!(
@@ -774,7 +777,7 @@ pub(super) fn hash_prefix_tree(root: &Path) -> Result<[u8; 32]> {
                 }
                 hasher.update(total.to_le_bytes());
             } else {
-                eyre::bail!(
+                jdx_err::bail!(
                     "unexpected non-regular entry in retained build prefix at {}",
                     path.display()
                 );
@@ -1025,6 +1028,26 @@ mod tests {
         assert_eq!(remove_unfinished(&local, false)?.0, 1);
         assert!(!running.exists());
         Ok(())
+    }
+
+    #[test]
+    fn a_system_error_is_found_behind_its_contexts() {
+        let error = |kind: io::ErrorKind| {
+            let err = jdx_err::Report::from(io::Error::from(kind));
+            err.wrap_err("reading").wrap_err(format!("a build: {kind}"))
+        };
+        let refused = |errno| {
+            let err = jdx_err::Report::from(io::Error::from_raw_os_error(errno));
+            from_scratch(
+                Path::new("/pin"),
+                &err.wrap_err("reading").wrap_err("a build"),
+            )
+        };
+        assert_eq!(refused(nix::libc::EACCES), "");
+        assert!(refused(nix::libc::ENOENT).contains("delete /pin"));
+        let missing = error(io::ErrorKind::NotFound);
+        let found = missing.downcast_ref::<io::Error>().map(io::Error::kind);
+        assert_eq!(found, Some(io::ErrorKind::NotFound));
     }
 
     #[test]

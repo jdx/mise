@@ -6,7 +6,7 @@ use crate::toolset::ToolsetBuilder;
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::prompt;
 use console::style;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use path_absolutize::Absolutize;
 use std::{
     path::{Path, PathBuf},
@@ -57,7 +57,7 @@ impl InstallInto {
         let Some(tv) = ts
             .versions
             .get(self.tool.ba.as_ref())
-            .ok_or_else(|| eyre!("Tool not found"))?
+            .ok_or_else(|| err!("Tool not found"))?
             .versions
             .first()
         else {
@@ -180,8 +180,8 @@ impl InstallInto {
 /// in either direction is refused: an ancestor would take the whole directory
 /// with it, and a descendant could unlink an active lock file, letting the next
 /// process create a replacement and install alongside the holder.
-fn lock_dir_overlap(destination: &Path, lock_dir: &Path) -> eyre::Report {
-    eyre!(
+fn lock_dir_overlap(destination: &Path, lock_dir: &Path) -> jdx_err::Report {
+    err!(
         "install-into destination {} overlaps mise's lock directory {}; choose a different destination",
         display_path(destination),
         display_path(lock_dir)

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 use super::bootstrap_hooks_enabled;
 use super::parts::{BootstrapPartArg, bootstrap_part_name, warn_legacy_part_aliases};
@@ -1369,7 +1369,7 @@ impl BootstrapRemoteStatus {
 
 /// An exit the user asked for (Ctrl-C, TERM, HUP): it ends the whole run
 /// instead of counting as one host's failure.
-fn is_interrupt(error: &eyre::Report) -> bool {
+fn is_interrupt(error: &jdx_err::Report) -> bool {
     matches!(
         crate::exit::requested_exit_code(error),
         Some(129 | 130 | 143)
@@ -1405,7 +1405,7 @@ fn select_remote_inventory(
     let mut selected = indexmap::IndexMap::new();
     for target in targets {
         let host = inventory.get(target).ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "remote inventory target '{target}' not found; configured targets: {}",
                 inventory.keys().cloned().collect::<Vec<_>>().join(", ")
             )

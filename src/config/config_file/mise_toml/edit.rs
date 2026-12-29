@@ -1,7 +1,7 @@
 //! Editing the TOML document of a `mise.toml`: aliases, shell aliases, skills and `[bootstrap]`
 //! entries, keeping the comments and layout around what changes.
 
-use eyre::eyre;
+use jdx_err::err;
 use once_cell::sync::OnceCell;
 use std::sync::MutexGuard;
 #[cfg(unix)]
@@ -16,7 +16,7 @@ use mise_config::packages::PackageTomlConfig;
 use super::MiseToml;
 
 impl MiseToml {
-    pub(super) fn doc(&self) -> eyre::Result<DocumentMut> {
+    pub(super) fn doc(&self) -> jdx_err::Result<DocumentMut> {
         self.doc
             .lock()
             .unwrap()
@@ -42,12 +42,12 @@ impl MiseToml {
             .cloned()
     }
 
-    pub(super) fn doc_mut(&self) -> eyre::Result<MutexGuard<'_, OnceCell<DocumentMut>>> {
+    pub(super) fn doc_mut(&self) -> jdx_err::Result<MutexGuard<'_, OnceCell<DocumentMut>>> {
         self.doc()?;
         Ok(self.doc.lock().unwrap())
     }
 
-    pub fn set_backend_alias(&mut self, fa: &BackendArg, to: &str) -> eyre::Result<()> {
+    pub fn set_backend_alias(&mut self, fa: &BackendArg, to: &str) -> jdx_err::Result<()> {
         let mut doc = self.doc_mut()?;
         let aliases = doc
             .get_mut()
@@ -68,7 +68,7 @@ impl MiseToml {
         Ok(())
     }
 
-    pub fn set_alias(&mut self, fa: &BackendArg, from: &str, to: &str) -> eyre::Result<()> {
+    pub fn set_alias(&mut self, fa: &BackendArg, from: &str, to: &str) -> jdx_err::Result<()> {
         self.tool_alias
             .entry(fa.short.to_string())
             .or_default()
@@ -92,7 +92,7 @@ impl MiseToml {
         Ok(())
     }
 
-    pub fn remove_backend_alias(&mut self, fa: &BackendArg) -> eyre::Result<()> {
+    pub fn remove_backend_alias(&mut self, fa: &BackendArg) -> jdx_err::Result<()> {
         let mut doc = self.doc_mut()?;
         let doc = doc.get_mut().unwrap();
         // Remove from both tool_alias and deprecated alias sections
@@ -107,7 +107,7 @@ impl MiseToml {
         Ok(())
     }
 
-    pub fn remove_alias(&mut self, fa: &BackendArg, from: &str) -> eyre::Result<()> {
+    pub fn remove_alias(&mut self, fa: &BackendArg, from: &str) -> jdx_err::Result<()> {
         // Remove from both tool_alias and deprecated alias in memory
         for alias_map in [&mut self.tool_alias, &mut self.alias] {
             if let Some(aliases) = alias_map.get_mut(&fa.short) {
@@ -150,7 +150,7 @@ impl MiseToml {
         Ok(())
     }
 
-    pub fn set_shell_alias(&mut self, name: &str, command: &str) -> eyre::Result<()> {
+    pub fn set_shell_alias(&mut self, name: &str, command: &str) -> jdx_err::Result<()> {
         self.shell_alias.insert(name.into(), command.into());
         let mut doc = self.doc_mut()?;
         let shell_alias = doc
@@ -168,7 +168,7 @@ impl MiseToml {
         &mut self,
         name: &str,
         decl: &mise_config::skills::SkillDecl,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         self.skills.insert(name.into(), decl.clone());
         let name = name.to_string();
         let decl = decl.clone();
@@ -181,7 +181,7 @@ impl MiseToml {
             let inline = skills.is_inline_table();
             let skills = skills
                 .as_table_like_mut()
-                .ok_or_else(|| eyre!("`skills` is not a table"))?;
+                .ok_or_else(|| err!("`skills` is not a table"))?;
             let entry = skills.entry(&name).or_insert_with(|| {
                 if inline {
                     value(InlineTable::new())
@@ -191,7 +191,7 @@ impl MiseToml {
             });
             let entry = entry
                 .as_table_like_mut()
-                .ok_or_else(|| eyre!("`skills.{name}` is not a table"))?;
+                .ok_or_else(|| err!("`skills.{name}` is not a table"))?;
             for (key, new) in [
                 ("source", Some(decl.source)),
                 ("path", decl.path),
@@ -221,7 +221,7 @@ impl MiseToml {
 
     /// Set the `version` of `[skills.<name>]`, keeping the comment after it.
     /// Returns whether the entry has a `version` to set.
-    pub fn set_skill_version(&mut self, name: &str, version: &str) -> eyre::Result<bool> {
+    pub fn set_skill_version(&mut self, name: &str, version: &str) -> jdx_err::Result<bool> {
         let Some(decl) = self.skills.get_mut(name).filter(|d| d.version.is_some()) else {
             return Ok(false);
         };
@@ -236,7 +236,7 @@ impl MiseToml {
                 .and_then(Item::as_table_like_mut)
                 .and_then(|entry| entry.get_mut("version"))
                 .and_then(Item::as_value_mut)
-                .ok_or_else(|| eyre!("`skills.{name}.version` is not a string"))?;
+                .ok_or_else(|| err!("`skills.{name}.version` is not a string"))?;
             let decor = old.decor().clone();
             *old = version.into();
             *old.decor_mut() = decor;
@@ -252,7 +252,7 @@ impl MiseToml {
         name: &str,
         old: &str,
         version: &str,
-    ) -> eyre::Result<bool> {
+    ) -> jdx_err::Result<bool> {
         let mut found = false;
         self.edit_doc(|doc| {
             let value = doc
@@ -278,7 +278,7 @@ impl MiseToml {
 
     /// Remove `[skills.<name>]`, and `[skills]` when that leaves it empty.
     /// Returns whether there was an entry.
-    pub fn remove_skill(&mut self, name: &str) -> eyre::Result<bool> {
+    pub fn remove_skill(&mut self, name: &str) -> jdx_err::Result<bool> {
         let had = self.skills.shift_remove(name).is_some();
         let name = name.to_string();
         self.edit_doc(move |doc| {
@@ -287,7 +287,7 @@ impl MiseToml {
             };
             let skills = skills
                 .as_table_like_mut()
-                .ok_or_else(|| eyre!("`skills` is not a table"))?;
+                .ok_or_else(|| err!("`skills` is not a table"))?;
             skills.remove(&name);
             if skills.is_empty() {
                 doc.remove("skills");
@@ -297,7 +297,7 @@ impl MiseToml {
         Ok(had)
     }
 
-    pub fn remove_shell_alias(&mut self, name: &str) -> eyre::Result<()> {
+    pub fn remove_shell_alias(&mut self, name: &str) -> jdx_err::Result<()> {
         self.shell_alias.shift_remove(name);
         let mut doc = self.doc_mut()?;
         let doc = doc.get_mut().unwrap();
@@ -314,8 +314,8 @@ impl MiseToml {
     /// an edit that fails part way changes nothing.
     pub(super) fn edit_doc(
         &self,
-        edit: impl FnOnce(&mut DocumentMut) -> eyre::Result<()>,
-    ) -> eyre::Result<()> {
+        edit: impl FnOnce(&mut DocumentMut) -> jdx_err::Result<()>,
+    ) -> jdx_err::Result<()> {
         let mut doc = self.doc_mut()?;
         let doc = doc.get_mut().unwrap();
         let mut edited = doc.clone();
@@ -326,7 +326,7 @@ impl MiseToml {
 
     /// Set `[bootstrap.packages]."<manager>:<package>" = "<version>"`,
     /// creating the tables as needed ("latest" means no pin)
-    pub fn update_bootstrap_package(&mut self, spec: &str, version: &str) -> eyre::Result<()> {
+    pub fn update_bootstrap_package(&mut self, spec: &str, version: &str) -> jdx_err::Result<()> {
         let packages = &mut self.bootstrap.get_or_insert_with(Default::default).packages;
         let (preserve_options, reset_absent) = match packages.get_mut(spec) {
             // writing a package replaces a `skip = true` entry
@@ -391,7 +391,7 @@ impl MiseToml {
         spec: &str,
         version: &str,
         fallback: Option<&PackageTomlConfig>,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let is_missing = self
             .bootstrap
             .as_ref()
@@ -462,7 +462,7 @@ impl MiseToml {
     /// Set `[bootstrap.brew.taps]."<owner>/<tap>" = "<url>"`, creating the
     /// tables as needed. Only used by the `#[cfg(unix)]` brew CLI commands.
     #[cfg(unix)]
-    pub fn update_bootstrap_brew_tap(&mut self, tap: &str, url: &str) -> eyre::Result<()> {
+    pub fn update_bootstrap_brew_tap(&mut self, tap: &str, url: &str) -> jdx_err::Result<()> {
         self.bootstrap
             .get_or_insert_with(Default::default)
             .brew
@@ -497,7 +497,7 @@ impl MiseToml {
     }
 
     #[cfg(unix)]
-    pub fn remove_bootstrap_brew_tap(&mut self, tap: &str) -> eyre::Result<()> {
+    pub fn remove_bootstrap_brew_tap(&mut self, tap: &str) -> jdx_err::Result<()> {
         if let Some(bootstrap) = &mut self.bootstrap {
             bootstrap.brew.taps.shift_remove(tap);
         }

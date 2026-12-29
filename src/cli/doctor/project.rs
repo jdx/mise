@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use eyre::{Result, WrapErr, bail};
 use futures_util::{StreamExt, stream};
+use jdx_err::{Result, WrapErr, bail};
 use serde::Serialize;
 use tokio::sync::watch;
 

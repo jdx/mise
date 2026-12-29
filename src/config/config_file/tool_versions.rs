@@ -5,9 +5,9 @@ use std::{
 };
 
 use console::{Alignment, measure_text_width, pad_str};
-use eyre::Result;
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::Result;
 use tera::Context;
 
 use crate::args::BackendArg;
@@ -175,7 +175,7 @@ impl ToolVersions {
         (pre, plugins)
     }
 
-    fn populate_toolset(&self) -> eyre::Result<()> {
+    fn populate_toolset(&self) -> jdx_err::Result<()> {
         let plugins = self.plugins.lock().unwrap();
         let count = plugins.values().map(|tvp| tvp.versions.len()).sum();
         ensure_tool_request_count(&self.path, count)?;
@@ -188,7 +188,7 @@ impl ToolVersions {
     fn tool_requests(
         &self,
         plugins: &IndexMap<BackendArg, ToolVersionPlugin>,
-    ) -> eyre::Result<ToolRequestSet> {
+    ) -> jdx_err::Result<ToolRequestSet> {
         let source = ToolSource::ToolVersions(self.path.clone());
         let mut tools = ToolRequestSet::new();
         for (ba, tvp) in plugins {
@@ -259,12 +259,12 @@ impl ConfigFile for ToolVersions {
         Ok(())
     }
 
-    fn replace_versions(&self, fa: &BackendArg, versions: Vec<ToolRequest>) -> eyre::Result<()> {
+    fn replace_versions(&self, fa: &BackendArg, versions: Vec<ToolRequest>) -> jdx_err::Result<()> {
         ensure_versions_are_not_templates(&self.path, fa, &versions)?;
         let mut plugins = self.plugins.lock().unwrap();
         let plugin = get_or_create_plugin(&mut plugins, fa);
         let refuse = |what: &str| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "not writing {}: {what} of {fa} is written with a template, which mise would replace with the value it renders to. Edit the file by hand",
                 display_path(&self.path)
             )
@@ -326,13 +326,13 @@ impl ConfigFile for ToolVersions {
 
     fn save(&self) -> Result<()> {
         if self.unread {
-            eyre::bail!(
+            jdx_err::bail!(
                 "not writing {}: it is a symlink to a file of another name, which mise did not read",
                 display_path(&self.path)
             );
         }
         if self.unmapped_templates {
-            eyre::bail!(
+            jdx_err::bail!(
                 "not writing {}: it has a template tag, a template or a value that spans lines, or a template that removes a line break, so mise cannot tell which line a template renders to and would replace every template with its value. Edit the file by hand",
                 display_path(&self.path)
             );
@@ -350,7 +350,7 @@ impl ConfigFile for ToolVersions {
         file::write_atomic(super::checked_write_destination(&self.path)?, s)
     }
 
-    fn dump(&self) -> eyre::Result<String> {
+    fn dump(&self) -> jdx_err::Result<String> {
         let mut s = self.pre.lock().unwrap().clone();
 
         let plugins = self.plugins.lock().unwrap();
@@ -381,7 +381,7 @@ impl ConfigFile for ToolVersions {
         ToolSource::ToolVersions(self.path.clone())
     }
 
-    fn to_tool_request_set(&self) -> eyre::Result<ToolRequestSet> {
+    fn to_tool_request_set(&self) -> jdx_err::Result<ToolRequestSet> {
         Ok(self.tools.lock().unwrap().clone())
     }
 

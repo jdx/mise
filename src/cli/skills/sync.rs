@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use super::agents_md::Outcome;
 use crate::config::{Config, Settings};

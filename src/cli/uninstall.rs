@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use console::style;
-use eyre::{Result, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::Backend;
@@ -248,7 +248,7 @@ impl Uninstall {
             }
             if let Err(err) = result {
                 error!("{err}");
-                failure = Some(eyre!(err).wrap_err(format!("failed to uninstall {tv}")));
+                failure = Some(err!(err).wrap_err(format!("failed to uninstall {tv}")));
                 if info.is_removed() {
                     uninstalled.push(info);
                 }

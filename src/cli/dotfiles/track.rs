@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Value};
 
 pub(crate) use crate::config::edit::{declaration_file, read_document};
@@ -863,7 +863,7 @@ fn declaration_lock_for(config: &Path) -> Result<fslock::LockFile> {
     crate::lock_file::LockFile::new(&config.with_extension("dotfiles-declarations.lock"))
         .try_lock()?
         .ok_or_else(|| {
-            eyre::eyre!("another tracking declaration command is running; retry shortly")
+            jdx_err::err!("another tracking declaration command is running; retry shortly")
         })
 }
 
@@ -1221,14 +1221,14 @@ pub(crate) fn edit_exclude(glob: &str, add: bool) -> Result<ExcludeEdit> {
         .entry("history")
         .or_insert(Item::Table(toml_edit::Table::new()));
     let Some(table) = history.as_table_mut() else {
-        eyre::bail!("[history] in {} is not a table", display_path(&global));
+        jdx_err::bail!("[history] in {} is not a table", display_path(&global));
     };
     table.set_implicit(false);
     let exclude = table
         .entry("exclude")
         .or_insert(Item::Value(Value::Array(toml_edit::Array::new())));
     let Some(array) = exclude.as_array_mut() else {
-        eyre::bail!(
+        jdx_err::bail!(
             "[history] exclude in {} is not an array",
             display_path(&global)
         );

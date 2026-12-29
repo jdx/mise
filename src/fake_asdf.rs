@@ -2,15 +2,15 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use color_eyre::eyre::ErrReport;
 use indoc::formatdoc;
+use jdx_err::Report;
 use once_cell::sync::OnceCell;
 
 use crate::env::PATH_KEY;
 use crate::path_env::PathEnv;
 use crate::{env, file};
 
-pub(crate) fn setup() -> color_eyre::Result<PathBuf> {
+pub(crate) fn setup() -> jdx_err::Result<PathBuf> {
     static SETUP: OnceCell<PathBuf> = OnceCell::new();
     let path = SETUP.get_or_try_init(|| {
         let path = env::MISE_DATA_DIR.join(".fake-asdf");
@@ -28,7 +28,7 @@ pub(crate) fn setup() -> color_eyre::Result<PathBuf> {
             perms.set_mode(0o755);
             fs::set_permissions(&asdf_bin, perms)?;
         }
-        Ok::<PathBuf, ErrReport>(path)
+        Ok::<PathBuf, Report>(path)
     })?;
 
     Ok(path.clone())

@@ -643,7 +643,7 @@ static MIRRORED_ATTESTATIONS: std::sync::LazyLock<
 /// Routing is checked before either cache is read: once `url_replacements`
 /// sends this repository's endpoints elsewhere, that replacement is the only
 /// source, and a set kept from mise-versions earlier must not answer for it.
-async fn mirrored_attestations(repo: &str, digest: &str) -> eyre::Result<MirroredAttestations> {
+async fn mirrored_attestations(repo: &str, digest: &str) -> jdx_err::Result<MirroredAttestations> {
     if !crate::versions_host::enabled_for_github_repo(repo) {
         return Ok(None);
     }
@@ -711,7 +711,7 @@ fn keep_mirrored_attestations(attestations: &MirroredAttestations) -> bool {
 async fn refreshed_mirrored_attestations(
     repo: &str,
     digest: &str,
-) -> eyre::Result<MirroredAttestations> {
+) -> jdx_err::Result<MirroredAttestations> {
     let fresh = crate::versions_host::github_attestations(repo, digest).await?;
     if mise_settings::Settings::get().paranoid.provenance() {
         return Ok(fresh);
@@ -1201,11 +1201,11 @@ enum MirrorVerdict<T = AttestationResult<bool>> {
     /// lookup fails too, the error names both failures; whether that fails
     /// the install is `provenance_api_failures_fatal`'s to say, as for any
     /// failed lookup.
-    RetryGithub(eyre::Report),
+    RetryGithub(jdx_err::Report),
 }
 
 /// The verdict once mise-versions failed to answer for `full`.
-fn mirror_error_verdict(full: &str, err: eyre::Report) -> MirrorVerdict {
+fn mirror_error_verdict(full: &str, err: jdx_err::Report) -> MirrorVerdict {
     if crate::versions_host::retries_on_github(&err) {
         return MirrorVerdict::RetryGithub(err);
     }
@@ -1220,16 +1220,16 @@ fn after_mirror_failure(
     err: AttestationError,
     owner: &str,
     repo: &str,
-    mirror_err: Option<&eyre::Report>,
+    mirror_err: Option<&jdx_err::Report>,
 ) -> AttestationError {
     match mirror_err {
         Some(mirror_err) if is_api_failure(&err) => {
             let failed = crate::versions_host::GithubRetryFailed::new(
                 &format!("GitHub attestations of {owner}/{repo}"),
                 mirror_err,
-                eyre::Report::new(err),
+                jdx_err::Report::new(err),
             );
-            AttestationError::Api(format!("{:#}", eyre::Report::new(failed)))
+            AttestationError::Api(format!("{:#}", jdx_err::Report::new(failed)))
         }
         _ => err,
     }
@@ -1571,7 +1571,7 @@ enum RepoListing {
     /// A 404 here too: the repository is private or gone.
     Unknown,
     /// The listing failed, so mise can't tell which.
-    Failed(eyre::Report),
+    Failed(jdx_err::Report),
 }
 
 async fn repo_listing(full: &str) -> RepoListing {
@@ -1637,7 +1637,7 @@ fn unknown_repo_verdict(full: &str, has_token: bool) -> MirrorVerdict {
     ))))
 }
 
-fn mirror_failure(full: &str, err: &eyre::Report) -> AttestationError {
+fn mirror_failure(full: &str, err: &jdx_err::Report) -> AttestationError {
     AttestationError::Api(format!(
         "{} {err:#}",
         crate::github::versions_host_failure(&format!("GitHub attestations of {full}"))
@@ -2026,7 +2026,7 @@ mod tests {
 
     #[test]
     fn test_github_failure_after_mirror_failure_names_both() {
-        let mirror_err: eyre::Report = crate::versions_host::VersionsHostUnavailable {
+        let mirror_err: jdx_err::Report = crate::versions_host::VersionsHostUnavailable {
             status: Some(503),
             message: "HTTP status server error (503 Service Unavailable)".to_string(),
             html_body: false,
@@ -2259,7 +2259,7 @@ mod tests {
             .build::<MirroredAttestations>();
         let cached = read
             .get_or_try_init_async_if(
-                async || -> eyre::Result<MirroredAttestations> {
+                async || -> jdx_err::Result<MirroredAttestations> {
                     panic!("a fresh cached set must not be fetched again")
                 },
                 |a| a.as_ref().is_some_and(|a| !a.is_empty()),
@@ -2918,7 +2918,7 @@ mod tests {
                 "a failed repository listing",
                 verdict_after_attestation_404(
                     full,
-                    RepoListing::Failed(eyre::eyre!("connection reset")),
+                    RepoListing::Failed(jdx_err::err!("connection reset")),
                     false,
                     || false,
                 ),
@@ -2931,11 +2931,11 @@ mod tests {
             ),
             (
                 "a lookup error",
-                MirrorVerdict::Done(Err(mirror_failure(full, &eyre::eyre!("502")))),
+                MirrorVerdict::Done(Err(mirror_failure(full, &jdx_err::err!("502")))),
             ),
             (
                 "a lookup error GitHub is asked to make up for",
-                MirrorVerdict::RetryGithub(eyre::eyre!("503")),
+                MirrorVerdict::RetryGithub(jdx_err::err!("503")),
             ),
         ];
         for (what, verdict) in refreshes {
@@ -2984,7 +2984,7 @@ mod tests {
         )));
         assert!(matches!(
             unless_rejected(
-                MirrorVerdict::RetryGithub(eyre::eyre!("503")),
+                MirrorVerdict::RetryGithub(jdx_err::err!("503")),
                 &mut rejected
             ),
             MirrorVerdict::ConfirmWithGithub(AttestationError::WorkflowMismatch(_))

@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::Serialize;
 
 use crate::host::Config;
@@ -239,8 +239,9 @@ impl UserServiceRequest {
 
     pub(crate) fn launchd_request(&self) -> Result<LaunchdRequest> {
         let command = self.command.clone().unwrap_or_default();
-        let mut words = shell_words::split(&command)
-            .map_err(|err| eyre::eyre!("user service '{}': invalid `command`: {err}", self.name))?;
+        let mut words = shell_words::split(&command).map_err(|err| {
+            jdx_err::err!("user service '{}': invalid `command`: {err}", self.name)
+        })?;
         let program = if words.is_empty() {
             None
         } else {

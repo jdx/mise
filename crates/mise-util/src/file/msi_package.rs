@@ -12,7 +12,7 @@ use std::io::{BufWriter, Read};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use eyre::{Context, Result, bail, eyre};
+use jdx_err::{Context, Result, bail, err};
 
 use super::cab::Cabinet;
 use super::{ExtractOptions, display_path, extract_limit, extract_limit_error, is_plain_file_name};
@@ -481,7 +481,7 @@ fn extract_folder(
             .wrap_err_with(err)?;
         let file = out
             .into_inner()
-            .map_err(|e| eyre!(e.into_error()))
+            .map_err(|e| err!(e.into_error()))
             .wrap_err_with(err)?;
         if let Some(mtime) = job.mtime {
             file.set_modified(mtime).wrap_err_with(err)?;

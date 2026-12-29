@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use eyre::{Context, Result, bail};
 use glob::{MatchOptions, Pattern};
+use jdx_err::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::config::config_file::diagnostic::hide_linked_source_below;
@@ -133,7 +133,7 @@ impl WorkspaceProvider for CargoWorkspaceProvider {
                 read_manifest(context, &manifest_path, &canonical_root)?
             };
             let package = manifest.package.as_ref().ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "Cargo workspace member at {} is missing [package]",
                     relative.display()
                 )
@@ -312,7 +312,7 @@ fn discover_members(
 
 fn relative_root(workspace_root: &Path, package_root: &Path) -> Result<PathBuf> {
     let relative = package_root.strip_prefix(workspace_root).map_err(|_| {
-        eyre::eyre!(
+        jdx_err::err!(
             "Cargo workspace member {} is outside workspace root {}",
             package_root.display(),
             workspace_root.display()

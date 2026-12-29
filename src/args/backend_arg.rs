@@ -12,8 +12,8 @@ use crate::toolset::{
 };
 use crate::{backend, config, dirs, file, lockfile, registry};
 use contracts::requires;
-use eyre::{Result, bail};
 use heck::ToShoutySnakeCase;
+use jdx_err::{Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::{Debug, Display};
@@ -368,7 +368,7 @@ fn parse_backend_components_fallible(
     let (source, opts) = match split_bracketed_opts(source) {
         Some((name, opts_str)) => (
             name,
-            Some(try_parse_tool_options(opts_str).map_err(|err| eyre::eyre!(err))?),
+            Some(try_parse_tool_options(opts_str).map_err(|err| jdx_err::err!(err))?),
         ),
         None => (source.as_str(), None),
     };
@@ -1583,7 +1583,7 @@ impl BackendArg {
 }
 
 impl FromStr for BackendArg {
-    type Err = eyre::Error;
+    type Err = jdx_err::Error;
 
     fn from_str(s: &str) -> Result<Self> {
         let short = unalias_backend(s).into_owned();

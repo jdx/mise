@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 mod add;
 mod install;
@@ -72,7 +72,7 @@ impl Deps {
 /// Parse a package spec like "npm:react" or "npm:@types/react@19" into (ecosystem, package)
 pub(super) fn parse_package_spec(spec: &str) -> Result<(&str, &str)> {
     spec.split_once(':').ok_or_else(|| {
-        eyre::eyre!(
+        jdx_err::err!(
             "invalid package spec '{spec}', expected format: ecosystem:package (e.g., npm:react)"
         )
     })

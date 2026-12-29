@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::{Config, Settings};
 use crate::system;
@@ -110,13 +110,13 @@ impl DotfilesUnapply {
                         .any(|req| req.group.as_ref() == Some(group))
                     || !system::edits::records_of_groups(&config, std::slice::from_ref(group))?
                         .is_empty() => {}
-                None => eyre::bail!(
+                None => jdx_err::bail!(
                     "dotfile group {group:?} is not configured and has no recorded files"
                 ),
             }
         }
         if !self.group.is_empty() && !self.targets.is_empty() {
-            eyre::bail!("--group cannot be combined with target arguments");
+            jdx_err::bail!("--group cannot be combined with target arguments");
         }
         // a group's record holds what mise wrote, which is the ownership
         // evidence to remove by; the current source may have changed since.
@@ -135,7 +135,7 @@ impl DotfilesUnapply {
             && !self.targets.is_empty()
             && (!all_files.is_empty() || !all_edits.is_empty())
         {
-            eyre::bail!(
+            jdx_err::bail!(
                 "no dotfiles matched target filter: {}",
                 self.targets.join(", ")
             );

@@ -3,9 +3,9 @@ use super::matcher::{
     SourceMatcher, lexical_normalize, normalize_parts, normalize_pattern, split_negation,
 };
 use crate::task::task_source_gitignore::{GitIgnored, is_gitignore_entry};
-use eyre::Result;
 use ignore::overrides::{Override, OverrideBuilder};
 use itertools::Itertools;
+use jdx_err::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use walkdir::{DirEntry, Error as WalkError, WalkDir};

@@ -9,8 +9,8 @@ use crate::task::task_list::find_non_executable_task_files;
 use crate::task::{Task, remove_spec_commands};
 use crate::ui::table::MiseTable;
 use comfy_table::{Attribute, Cell, Row};
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use serde_json::json;
 
 /// List available tasks

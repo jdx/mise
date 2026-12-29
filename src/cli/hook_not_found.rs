@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use crate::request_exit;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::config_file::is_path_trusted;
 use crate::config::{Config, ConfigMap, Settings, is_global_config};

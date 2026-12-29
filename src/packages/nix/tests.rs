@@ -578,7 +578,7 @@ fn check_task_cmake(package: &PackageEnvironment) -> Result<()> {
     use crate::env_diff::EnvMap;
     use crate::packages::activation::paths_for_child;
     let [dev, out] = package.cmake_prefixes.as_slice() else {
-        eyre::bail!("expected only the selected dev and out prefixes");
+        jdx_err::bail!("expected only the selected dev and out prefixes");
     };
     assert!(dev.join("include/zlib.h").is_file());
     assert!(out.join("lib/libz.a").is_file());

@@ -9,7 +9,7 @@ use crate::env_diff::EnvMap;
 use crate::file::display_path;
 use crate::toolset::Toolset;
 use crate::{dirs, env, file};
-use eyre::Result;
+use jdx_err::Result;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock as Lazy;
 use std::{collections::HashMap, sync::Arc};

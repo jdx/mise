@@ -37,9 +37,9 @@ use crate::{
 use crate::{dirs, env, file, hash, versions_host};
 use async_trait::async_trait;
 use backend_type::BackendType;
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use platform_target::PlatformTarget;
 use std::sync::LazyLock as Lazy;
 
@@ -314,7 +314,7 @@ mod tests {
         async fn _list_remote_versions(
             &self,
             _config: &Arc<Config>,
-        ) -> eyre::Result<Vec<VersionInfo>> {
+        ) -> jdx_err::Result<Vec<VersionInfo>> {
             Ok(self.versions.clone())
         }
 
@@ -325,7 +325,7 @@ mod tests {
             _selection_opts: &ToolVersionOptions,
             _refresh: bool,
             _has_local_version_listing_override: bool,
-        ) -> eyre::Result<Vec<VersionInfo>> {
+        ) -> jdx_err::Result<Vec<VersionInfo>> {
             Ok(self.versions.clone())
         }
 
@@ -474,7 +474,7 @@ mod tests {
         async fn _list_remote_versions(
             &self,
             _config: &Arc<Config>,
-        ) -> eyre::Result<Vec<VersionInfo>> {
+        ) -> jdx_err::Result<Vec<VersionInfo>> {
             Ok(vec![])
         }
 
@@ -622,12 +622,12 @@ pub trait Backend: Debug + Send + Sync {
         target: &PlatformTarget,
         key: &str,
         locked: Option<&PlatformInfo>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         let url = locked?.url.as_deref()?;
         if self.locked_url_suits_platform(target, url) {
             return None;
         }
-        Some(eyre::eyre!(
+        Some(jdx_err::err!(
             "{}@{}: the locked url on {key} is a build for another platform; run `mise lock` to update it",
             tv.ba().short,
             tv.version,
@@ -643,7 +643,7 @@ pub trait Backend: Debug + Send + Sync {
         target: &PlatformTarget,
         key: &str,
         locked: Option<&PlatformInfo>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         if let Some(err) = self.locked_platform_error(tv, target, key, locked) {
             return Some(err);
         }
@@ -654,7 +654,7 @@ pub trait Backend: Debug + Send + Sync {
         }
         // Neither URL is printed: the configured one can hold a value from the
         // runner that no redaction knows to hide.
-        Some(eyre::eyre!(
+        Some(jdx_err::err!(
             "{}@{}: the locked url on {key} is not the url the config sets; run `mise lock` to update it",
             tv.ba().short,
             tv.version,
@@ -695,9 +695,9 @@ pub trait Backend: Debug + Send + Sync {
         tv: &ToolVersion,
         platform_key: &str,
         locked_platform: Option<&PlatformInfo>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         if locked_platform.is_none() && tv.lock_unsupported_platforms.contains(platform_key) {
-            return Some(eyre!(
+            return Some(err!(
                 "{} has no build for platform {}, as mise.lock records; set the tool's `os` option to skip that platform (--locked mode)",
                 tv.style(),
                 platform_key
@@ -716,7 +716,7 @@ pub trait Backend: Debug + Send + Sync {
             } else {
                 "Run `mise lock` to generate lockfile URLs, or disable locked mode"
             };
-            return Some(eyre!(
+            return Some(err!(
                 "No lockfile URL found for {} on platform {} (--locked mode)\nhint: {hint}",
                 tv.style(),
                 platform_key
@@ -735,7 +735,7 @@ pub trait Backend: Debug + Send + Sync {
             .flatten()
             .find(|c| !crate::hash::is_verifiable_checksum(c))
         {
-            return Some(eyre!(
+            return Some(err!(
                 "Invalid lockfile checksum {checksum:?} for {} on platform {} (--locked mode)\n\
                 hint: Run `mise lock` to record checksums",
                 tv.style(),
@@ -755,7 +755,7 @@ pub trait Backend: Debug + Send + Sync {
                     .map(|a| (Some(a.url.as_str()), &a.checksum)),
             )
             .find(|(_, checksum)| checksum.is_none())?;
-        Some(eyre!(
+        Some(err!(
             "No lockfile checksum found for {} on platform {}{} \
             (--locked mode)\n\
             hint: Run `mise lock` to record checksums, or set locked_require_checksum = false",
@@ -778,7 +778,7 @@ pub trait Backend: Debug + Send + Sync {
         _tv: &ToolVersion,
         _target: &PlatformTarget,
         _locked_platform: Option<&PlatformInfo>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         None
     }
 
@@ -794,7 +794,7 @@ pub trait Backend: Debug + Send + Sync {
         _tv: &ToolVersion,
         _platform_key: &str,
         _locked_platform: Option<&PlatformInfo>,
-    ) -> Option<eyre::Report> {
+    ) -> Option<jdx_err::Report> {
         None
     }
 
@@ -926,7 +926,7 @@ pub trait Backend: Debug + Send + Sync {
     async fn _list_remote_versions_checked(
         &self,
         config: &Arc<Config>,
-    ) -> eyre::Result<(Vec<VersionInfo>, bool)> {
+    ) -> jdx_err::Result<(Vec<VersionInfo>, bool)> {
         Ok((self._list_remote_versions(config).await?, false))
     }
 
@@ -1001,7 +1001,7 @@ pub trait Backend: Debug + Send + Sync {
         Ok(deps)
     }
 
-    async fn list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<String>> {
+    async fn list_remote_versions(&self, config: &Arc<Config>) -> jdx_err::Result<Vec<String>> {
         Ok(self
             .list_remote_versions_with_info(config)
             .await?
@@ -1021,7 +1021,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         config: &Arc<Config>,
         refresh: bool,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         Ok(self
             .list_remote_versions_with_info_with_refresh(config, refresh)
             .await?
@@ -1041,7 +1041,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         opts: &ToolVersionOptions,
         refresh: bool,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         Ok(self
             .list_remote_versions_with_info_with_selection_options(config, opts, refresh)
             .await?
@@ -1068,7 +1068,7 @@ pub trait Backend: Debug + Send + Sync {
     async fn list_remote_versions_with_info(
         &self,
         config: &Arc<Config>,
-    ) -> eyre::Result<Vec<VersionInfo>> {
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         self.list_remote_versions_with_info_with_refresh(config, false)
             .await
     }
@@ -1077,7 +1077,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         config: &Arc<Config>,
         refresh: bool,
-    ) -> eyre::Result<Vec<VersionInfo>> {
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         let ba = self.ba().clone();
         let resolved_opts = config.resolve_tool_opts_with_overrides(&ba).await?;
         let has_local_version_listing_override = has_local_version_listing_option_override(
@@ -1117,7 +1117,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         opts: &ToolVersionOptions,
         refresh: bool,
-    ) -> eyre::Result<Vec<VersionInfo>> {
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         let ba = self.ba().clone();
         let resolved_opts = config.resolve_tool_opts_with_overrides(&ba).await?;
         let has_local_version_listing_override = has_local_version_listing_option_override(
@@ -1146,7 +1146,7 @@ pub trait Backend: Debug + Send + Sync {
         selection_opts: &ToolVersionOptions,
         refresh: bool,
         has_local_version_listing_override: bool,
-    ) -> eyre::Result<Vec<VersionInfo>> {
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         // The listing-relevant options shape the cached list, so they belong in its key.
         // Only local overrides count: a registry-supplied value is identical for everyone, so
         // one entry is correct for it, and leaving it out keeps the shared versions host
@@ -1438,7 +1438,10 @@ pub trait Backend: Debug + Send + Sync {
     /// Backend implementation for fetching remote versions with metadata.
     /// Override this to provide version listing with optional timestamp information.
     /// Return `VersionInfo` with `created_at: None` if timestamps are not available.
-    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>>;
+    async fn _list_remote_versions(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>>;
 
     /// Release date for a single version, for backends whose listing cannot
     /// afford to date every version it returns.
@@ -1458,7 +1461,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         _config: &Arc<Config>,
         _version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         Ok(None)
     }
 
@@ -1620,7 +1623,10 @@ pub trait Backend: Debug + Send + Sync {
     /// Return `Ok(None)` when the backend does not have a fast path result.
     /// `latest_version` centrally falls back to the shared version-list path,
     /// which can use the remote versions cache in offline mode.
-    async fn latest_stable_version(&self, _config: &Arc<Config>) -> eyre::Result<Option<String>> {
+    async fn latest_stable_version(
+        &self,
+        _config: &Arc<Config>,
+    ) -> jdx_err::Result<Option<String>> {
         Ok(None)
     }
 
@@ -1634,7 +1640,7 @@ pub trait Backend: Debug + Send + Sync {
     async fn latest_stable_version_info(
         &self,
         _config: &Arc<Config>,
-    ) -> eyre::Result<Option<VersionInfo>> {
+    ) -> jdx_err::Result<Option<VersionInfo>> {
         Ok(None)
     }
 
@@ -1646,7 +1652,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         config: &Arc<Config>,
         _before: Option<Timestamp>,
-    ) -> eyre::Result<Option<VersionInfo>> {
+    ) -> jdx_err::Result<Option<VersionInfo>> {
         self.latest_stable_version_info(config).await
     }
 
@@ -1660,7 +1666,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         _config: &Arc<Config>,
         _version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         Ok(None)
     }
 
@@ -1706,7 +1712,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         _config: &Arc<Config>,
         _version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         Ok(None)
     }
 
@@ -1722,7 +1728,7 @@ pub trait Backend: Debug + Send + Sync {
         _version: &str,
         _before: Timestamp,
         _prefer_offline: bool,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         Ok(None)
     }
 
@@ -2398,7 +2404,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         config: &Arc<Config>,
         query: &str,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         let opts = config.get_tool_opts_with_overrides(self.ba()).await?;
         self.list_versions_matching_with_selection_options(config, query, &opts, None, false)
             .await
@@ -2412,7 +2418,7 @@ pub trait Backend: Debug + Send + Sync {
         query: &str,
         before_date: Option<Timestamp>,
         refresh: bool,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         let opts = config.get_tool_opts_with_overrides(self.ba()).await?;
         self.list_versions_matching_with_selection_options(
             config,
@@ -2431,7 +2437,7 @@ pub trait Backend: Debug + Send + Sync {
         selection_opts: &ToolVersionOptions,
         before_date: Option<Timestamp>,
         refresh: bool,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         let versions = match before_date {
             Some(before) => {
                 // Use version info to filter by date
@@ -2486,7 +2492,7 @@ pub trait Backend: Debug + Send + Sync {
         _config: &Arc<Config>,
         _query: &str,
         _selection_opts: &ToolVersionOptions,
-    ) -> eyre::Result<Option<HashSet<String>>> {
+    ) -> jdx_err::Result<Option<HashSet<String>>> {
         Ok(None)
     }
 
@@ -2499,7 +2505,7 @@ pub trait Backend: Debug + Send + Sync {
         query: &str,
         selection_opts: &ToolVersionOptions,
         filter_prereleases: bool,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         let named = self
             .versions_named_by(config, query, selection_opts)
             .await?;
@@ -2522,7 +2528,7 @@ pub trait Backend: Debug + Send + Sync {
         query: &str,
         before: Timestamp,
         selection_opts: Option<&ToolVersionOptions>,
-    ) -> eyre::Result<Vec<VersionInfo>> {
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         // The active request's options, not the first config entry's: a later
         // entry can enable prereleases that the first one does not.
         let opts = match selection_opts {
@@ -2586,7 +2592,7 @@ pub trait Backend: Debug + Send + Sync {
         selection_opts: &ToolVersionOptions,
         before_date: Option<Timestamp>,
         refresh: bool,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         if let Some(version) = Box::pin(resolve_from_versions_index(
             self,
             config,
@@ -2624,7 +2630,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         info: &VersionInfo,
         selection_opts: &ToolVersionOptions,
-    ) -> eyre::Result<bool> {
+    ) -> jdx_err::Result<bool> {
         if info.rolling {
             return Ok(true);
         }
@@ -2644,7 +2650,7 @@ pub trait Backend: Debug + Send + Sync {
         selection_opts: &ToolVersionOptions,
         before_date: Option<Timestamp>,
         refresh: bool,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         let versions = match before_date {
             Some(before) => {
                 let versions_with_info = self
@@ -2708,7 +2714,7 @@ pub trait Backend: Debug + Send + Sync {
         before: Timestamp,
         selection_opts: &ToolVersionOptions,
         query: &str,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         if matches.is_empty() {
             return Ok(());
         }
@@ -2867,7 +2873,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         query: Option<String>,
         before_date: Option<Timestamp>,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         self.latest_version_with_refresh(config, query, before_date, false)
             .await
     }
@@ -2882,7 +2888,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         config: &Arc<Config>,
         query: Option<String>,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         let opts = config.get_tool_opts_with_overrides(self.ba()).await?;
         self.latest_version_unfiltered_with_selection_options(config, query, &opts)
             .await
@@ -2894,7 +2900,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         query: Option<String>,
         selection_opts: &ToolVersionOptions,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         let resolved_query = query.as_deref().unwrap_or("latest");
         self.version_order(selection_opts)?;
         if self.should_use_latest_stable_fast_path(resolved_query, selection_opts) {
@@ -2934,7 +2940,7 @@ pub trait Backend: Debug + Send + Sync {
         query: Option<String>,
         before_date: Option<Timestamp>,
         refresh: bool,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         let opts = config.get_tool_opts_with_overrides(self.ba()).await?;
         self.latest_version_with_selection_options(config, query, &opts, before_date, refresh)
             .await
@@ -3000,7 +3006,7 @@ pub trait Backend: Debug + Send + Sync {
         selection_opts: &ToolVersionOptions,
         before_date: Option<Timestamp>,
         refresh: bool,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         let before_date = effective_latest_before_date(self, selection_opts, before_date)?;
         let resolved_query = query.as_deref().unwrap_or("latest");
         let mut fallback_refresh = refresh;
@@ -3131,7 +3137,7 @@ pub trait Backend: Debug + Send + Sync {
         )
         .await
     }
-    fn latest_installed_version(&self, query: Option<String>) -> eyre::Result<Option<String>> {
+    fn latest_installed_version(&self, query: Option<String>) -> jdx_err::Result<Option<String>> {
         self.latest_installed_version_for(query, &Config::installed_tool_opts(self.ba()))
     }
 
@@ -3141,7 +3147,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         query: Option<String>,
         selection_opts: &ToolVersionOptions,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         match query {
             Some(query) => {
                 let matches = self.list_installed_versions_matching_for(&query, selection_opts);
@@ -3169,7 +3175,7 @@ pub trait Backend: Debug + Send + Sync {
                 {
                     let version = target
                         .file_name()
-                        .ok_or_else(|| eyre!("Invalid symlink target"))?
+                        .ok_or_else(|| err!("Invalid symlink target"))?
                         .to_string_lossy()
                         .to_string();
                     // A `latest` link written before the backend could tell this
@@ -3412,7 +3418,7 @@ pub trait Backend: Debug + Send + Sync {
         }
     }
 
-    fn purge(&self, pr: &dyn SingleReport) -> eyre::Result<()> {
+    fn purge(&self, pr: &dyn SingleReport) -> jdx_err::Result<()> {
         crate::install_layout::resolver::purge_installs(self.ba())?;
         remove_all_with_progress(self.ba().installs_path(), pr)?;
         remove_all_with_progress(self.ba().cache_path(), pr)?;
@@ -3420,7 +3426,7 @@ pub trait Backend: Debug + Send + Sync {
         install_state::clear_incomplete_markers(self.ba())?;
         Ok(())
     }
-    fn get_aliases(&self) -> eyre::Result<BTreeMap<String, String>> {
+    fn get_aliases(&self) -> jdx_err::Result<BTreeMap<String, String>> {
         Ok(BTreeMap::new())
     }
 
@@ -3430,7 +3436,7 @@ pub trait Backend: Debug + Send + Sync {
     ///
     /// Config-defined and `get_aliases` entries win; this is asked last, and
     /// `None` leaves the version as written.
-    async fn resolve_dynamic_alias(&self, _version: &str) -> eyre::Result<Option<String>> {
+    async fn resolve_dynamic_alias(&self, _version: &str) -> jdx_err::Result<Option<String>> {
         Ok(None)
     }
 
@@ -3459,7 +3465,7 @@ pub trait Backend: Debug + Send + Sync {
     /// This handles special files like `package.json` which are parsed natively to avoid
     /// every backend needing to implement `package.json` support. For other files, it
     /// delegates to `_parse_idiomatic_file`.
-    async fn parse_idiomatic_file(&self, path: &Path) -> eyre::Result<Vec<String>> {
+    async fn parse_idiomatic_file(&self, path: &Path) -> jdx_err::Result<Vec<String>> {
         if let Some(versions) = REGISTRY
             .get(self.id())
             .map(|rt| parse_matching_registry_idiomatic_file(path, rt.idiomatic_files))
@@ -3482,7 +3488,7 @@ pub trait Backend: Debug + Send + Sync {
     async fn parse_idiomatic_file_with_options(
         &self,
         path: &Path,
-    ) -> eyre::Result<Vec<(String, ToolVersionOptions)>> {
+    ) -> jdx_err::Result<Vec<(String, ToolVersionOptions)>> {
         let versions = if let Some(versions) = REGISTRY
             .get(self.id())
             .map(|rt| parse_matching_registry_idiomatic_file(path, rt.idiomatic_files))
@@ -3540,7 +3546,7 @@ pub trait Backend: Debug + Send + Sync {
     async fn _parse_idiomatic_file_with_options(
         &self,
         path: &Path,
-    ) -> eyre::Result<Vec<IdiomaticVersion>> {
+    ) -> jdx_err::Result<Vec<IdiomaticVersion>> {
         Ok(self
             .parse_idiomatic_file(path)
             .await?
@@ -3552,7 +3558,7 @@ pub trait Backend: Debug + Send + Sync {
     /// Backend-specific implementation for `parse_idiomatic_file`.
     /// Default implementation reads the file and treats each whitespace-separated token as a version.
     /// Override to provide format-specific parsing; return `Err` on real failures so the plugin is skipped.
-    async fn _parse_idiomatic_file(&self, path: &Path) -> eyre::Result<Vec<String>> {
+    async fn _parse_idiomatic_file(&self, path: &Path) -> jdx_err::Result<Vec<String>> {
         let contents = file::read_to_string(path)?;
         let normalized = normalize_idiomatic_contents(&contents);
         if normalized.is_empty() {
@@ -3577,7 +3583,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         ctx: InstallContext,
         tv: ToolVersion,
-    ) -> eyre::Result<ToolVersion> {
+    ) -> jdx_err::Result<ToolVersion> {
         install::install_version(self, ctx, tv).await
     }
 
@@ -3607,7 +3613,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         ctx: &InstallContext,
         tv: &ToolVersion,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         // Touch the data directory to trigger updates in hook-env after PATH changes.
         if let Err(err) = file::touch_dir(&dirs::DATA) {
             trace!("error touching data directory: {:?}", err);
@@ -3625,7 +3631,7 @@ pub trait Backend: Debug + Send + Sync {
         ctx: &InstallContext,
         tv: &ToolVersion,
         script: &str,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         postinstall::run_postinstall_hook(self, ctx, tv, script).await
     }
 
@@ -3707,7 +3713,7 @@ pub trait Backend: Debug + Send + Sync {
         tv: &ToolVersion,
         pr: &dyn SingleReport,
         dryrun: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         if dryrun {
             return self.uninstall_version_unlocked(config, tv, pr, true).await;
         }
@@ -3722,8 +3728,8 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         tv: &ToolVersion,
         pr: &dyn SingleReport,
-        wanted: &(dyn Fn() -> eyre::Result<bool> + Sync),
-    ) -> eyre::Result<bool> {
+        wanted: &(dyn Fn() -> jdx_err::Result<bool> + Sync),
+    ) -> jdx_err::Result<bool> {
         let _identity_lock =
             crate::install_layout::resolver::lock_install(&tv.install_path(), &|_| {})?;
         let _state_lock = install_state::lock_tool_version(tv.ba(), &tv.state_key())?;
@@ -3740,7 +3746,7 @@ pub trait Backend: Debug + Send + Sync {
         tv: &ToolVersion,
         pr: &dyn SingleReport,
         dryrun: bool,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         pr.set_message("uninstall".into());
 
         if !dryrun {
@@ -3889,7 +3895,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         tv: &ToolVersion,
         bin_name: &str,
-    ) -> eyre::Result<Option<PathBuf>> {
+    ) -> jdx_err::Result<Option<PathBuf>> {
         Ok(which_in_dirs(
             self.list_bin_paths(config, tv)
                 .await?
@@ -3915,7 +3921,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         tv: &ToolVersion,
         bin_name: &str,
-    ) -> eyre::Result<Option<PathBuf>> {
+    ) -> jdx_err::Result<Option<PathBuf>> {
         Ok(which_in_dirs(
             self.list_bin_paths(config, tv)
                 .await?
@@ -3928,17 +3934,17 @@ pub trait Backend: Debug + Send + Sync {
 
     /// Check that private resources can be retired before changing the
     /// installed state of a locked slot.
-    fn check_install_resources(&self, _tv: &ToolVersion) -> eyre::Result<()> {
+    fn check_install_resources(&self, _tv: &ToolVersion) -> jdx_err::Result<()> {
         Ok(())
     }
 
     /// Release private resources on uninstall, replacement or retry.
     /// The slot is locked and marked incomplete.
-    fn cleanup_install_resources(&self, _tv: &ToolVersion) -> eyre::Result<()> {
+    fn cleanup_install_resources(&self, _tv: &ToolVersion) -> jdx_err::Result<()> {
         Ok(())
     }
 
-    fn create_install_dirs(&self, tv: &ToolVersion) -> eyre::Result<()> {
+    fn create_install_dirs(&self, tv: &ToolVersion) -> jdx_err::Result<()> {
         // Mark first: a check that takes no lock (the work list `mise install` builds, which
         // drops what it finds installed) reads a directory without a marker as complete, and
         // would otherwise see one while it is being removed, created or filled in below.
@@ -4062,7 +4068,7 @@ pub trait Backend: Debug + Send + Sync {
         Ok(env::join_paths(path)?)
     }
 
-    async fn dependency_toolset(&self, config: &Arc<Config>) -> eyre::Result<Toolset> {
+    async fn dependency_toolset(&self, config: &Arc<Config>) -> jdx_err::Result<Toolset> {
         self.dependency_toolset_of(config, None).await
     }
 
@@ -4072,7 +4078,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         config: &Arc<Config>,
         only: Option<&str>,
-    ) -> eyre::Result<Toolset> {
+    ) -> jdx_err::Result<Toolset> {
         let dependencies = self
             .get_all_dependencies(true)?
             .into_iter()
@@ -4250,7 +4256,10 @@ pub trait Backend: Debug + Send + Sync {
         }
     }
 
-    async fn dependency_env(&self, config: &Arc<Config>) -> eyre::Result<BTreeMap<String, String>> {
+    async fn dependency_env(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         // Use full_env_without_tools to avoid triggering `tools = true` env module
         // hooks (e.g., MiseEnv Lua hooks). Those modules may depend on tools that
         // are not in the dependency toolset, causing "command not found" errors.
@@ -4279,7 +4288,7 @@ pub trait Backend: Debug + Send + Sync {
         &self,
         ctx: &InstallContext,
         tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let dependencies = ctx.dependency_context(&tv.request).await?;
         let mut env = dependencies.base_env_for_install(&ctx.config).await?;
         // Install hooks also start in the home directory, so a relative
@@ -4289,7 +4298,7 @@ pub trait Backend: Debug + Send + Sync {
         Ok(env)
     }
 
-    fn remove_dependency_shims(&self, env: &mut BTreeMap<String, String>) -> eyre::Result<()> {
+    fn remove_dependency_shims(&self, env: &mut BTreeMap<String, String>) -> jdx_err::Result<()> {
         if let Some(path_val) = env.get(&*env::PATH_KEY) {
             let paths: Vec<_> = env::split_paths(path_val).collect();
             let original_len = paths.len();
@@ -4341,7 +4350,7 @@ pub trait Backend: Debug + Send + Sync {
     /// Backends must opt in explicitly before `version_order` can affect remote
     /// version listing or resolution. This keeps opaque version schemes
     /// source-ordered by default.
-    fn version_order(&self, opts: &ToolVersionOptions) -> eyre::Result<VersionOrder> {
+    fn version_order(&self, opts: &ToolVersionOptions) -> jdx_err::Result<VersionOrder> {
         if opts.opts.contains_key("version_order") {
             bail!("{} backend does not support version_order", self.get_type())
         }
@@ -4405,7 +4414,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         listing_opts: &ToolVersionOptions,
         has_local_version_listing_override: bool,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         // The listing-relevant options shape the cached list, so they belong in its key.
         // Only local overrides count: a registry-supplied value is identical for everyone, so
         // one entry is correct for it, and leaving it out keeps the shared versions host
@@ -4456,7 +4465,7 @@ pub trait Backend: Debug + Send + Sync {
         config: &Arc<Config>,
         listing_opts: &ToolVersionOptions,
         has_local_version_listing_override: bool,
-    ) -> eyre::Result<Arc<TokioMutex<VersionCacheManager>>> {
+    ) -> jdx_err::Result<Arc<TokioMutex<VersionCacheManager>>> {
         let context = self
             .remote_version_cache_context_for(
                 config,

@@ -271,7 +271,7 @@ pub(super) fn allowed_app_target_roots() -> Result<Vec<PathBuf>> {
 pub(super) fn file_name_str<'a>(path: &'a Path, kind: &str) -> Result<&'a str> {
     path.file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| eyre!("brew-cask: invalid {kind} '{}'", path.display()))
+        .ok_or_else(|| err!("brew-cask: invalid {kind} '{}'", path.display()))
 }
 
 pub(super) fn app_bundle_name(target_name: &str) -> Result<&str> {

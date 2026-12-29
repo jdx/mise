@@ -7,7 +7,7 @@
 //! pitchfork; the pitchfork calls live in [`remove`].
 
 use super::runtime::{Runtime, State};
-use eyre::Result;
+use jdx_err::Result;
 use mise_util::file::display_path;
 use std::path::{Path, PathBuf};
 
@@ -465,7 +465,7 @@ async fn confirm_stopped(
     let output = runtime
         .raw_output(cwd, &args)
         .await
-        .map_err(|err| eyre::eyre!(err).wrap_err(format!("cannot check {id}")))?;
+        .map_err(|err| jdx_err::err!(err).wrap_err(format!("cannot check {id}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // Tolerated only when a supervisor that is up says which id it does
@@ -479,16 +479,16 @@ async fn confirm_stopped(
             debug!("pitchfork does not know {id}: {stderr}");
             return Ok(());
         }
-        eyre::bail!("cannot check {id}: {stderr}");
+        jdx_err::bail!("cannot check {id}: {stderr}");
     }
     let status: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|err| eyre::eyre!("cannot read the status of {id}: {err}"))?;
+        .map_err(|err| jdx_err::err!("cannot read the status of {id}: {err}"))?;
     match status["status"].as_str() {
         Some("running" | "waiting" | "stopping") => {
-            eyre::bail!("{id} is still {}", status["status"].as_str().unwrap_or(""))
+            jdx_err::bail!("{id} is still {}", status["status"].as_str().unwrap_or(""))
         }
         Some(_) => Ok(()),
-        None => eyre::bail!("cannot tell whether {id} is running: {status}"),
+        None => jdx_err::bail!("cannot tell whether {id} is running: {status}"),
     }
 }
 
@@ -594,7 +594,7 @@ fn tolerate_unknown(output: Result<std::process::Output>, args: &[String]) -> Re
         debug!("pitchfork {} had nothing to do: {stderr}", args.join(" "));
         return Ok(());
     }
-    eyre::bail!("pitchfork {}: {stderr}", args.join(" "))
+    jdx_err::bail!("pitchfork {}: {stderr}", args.join(" "))
 }
 
 /// The lock file of a database that is still running on this project's data, if

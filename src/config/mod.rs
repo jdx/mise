@@ -1,7 +1,7 @@
 use dashmap::DashMap;
-use eyre::{Context, Result, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Context, Result, bail, err};
 use path_absolutize::Absolutize;
 pub use settings::{CompilePurpose, Settings, SettingsExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -892,7 +892,7 @@ impl Config {
         let _ = self.daemons.set(set);
     }
 
-    pub async fn get_tool_request_set(self: &Arc<Self>) -> eyre::Result<&ToolRequestSet> {
+    pub async fn get_tool_request_set(self: &Arc<Self>) -> jdx_err::Result<&ToolRequestSet> {
         self.tool_request_set
             .get_or_try_init(async || ToolRequestSetBuilder::new().build(self).await)
             .await
@@ -1383,16 +1383,16 @@ impl Config {
                 Ok(MiseToml::init(&settings_path))
             }
             true => MiseToml::from_file(&settings_path)
-                .wrap_err_with(|| eyre!("Error parsing {}", display_path(&settings_path))),
+                .wrap_err_with(|| err!("Error parsing {}", display_path(&settings_path))),
         }
     }
 
-    fn validate(&self) -> eyre::Result<()> {
+    fn validate(&self) -> jdx_err::Result<()> {
         self.validate_versions()?;
         Ok(())
     }
 
-    fn validate_versions(&self) -> eyre::Result<()> {
+    fn validate_versions(&self) -> jdx_err::Result<()> {
         for cf in self.config_files.values() {
             if let Some(spec) = cf.min_version() {
                 Self::enforce_min_version_spec(spec)?;
@@ -1401,7 +1401,7 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn enforce_min_version_spec(spec: &MinVersionSpec) -> eyre::Result<()> {
+    pub(crate) fn enforce_min_version_spec(spec: &MinVersionSpec) -> jdx_err::Result<()> {
         let cur = &*version::V;
         if let Some(required) = spec.hard_violation(cur) {
             let min = style::eyellow(required);

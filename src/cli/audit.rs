@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use console::style;
-use eyre::{Result, ensure};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{Result, ensure};
 use serde::Serialize;
 
 use crate::args::ToolArg;

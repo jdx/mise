@@ -244,7 +244,7 @@ impl ZapHome {
         let relative = relative.components().collect::<PathBuf>();
         let relative = relative
             .to_str()
-            .ok_or_else(|| eyre!("it is not valid UTF-8"))?;
+            .ok_or_else(|| err!("it is not valid UTF-8"))?;
         if !relative.contains(['*', '?', '[', '{']) {
             return Ok((vec![self.root.join(relative)], Vec::new()));
         }
@@ -260,7 +260,7 @@ impl ZapHome {
         let root = self
             .root
             .to_str()
-            .ok_or_else(|| eyre!("the home directory is not valid UTF-8"))?;
+            .ok_or_else(|| err!("the home directory is not valid UTF-8"))?;
         // `require_literal_leading_dot` would drop hidden names even for a
         // component that spells out the dot, so they are filtered here.
         let options = glob::MatchOptions {
@@ -774,7 +774,7 @@ pub(super) fn move_to_trash(
     };
     let name = path
         .file_name()
-        .ok_or_else(|| eyre!("it has no file name"))?;
+        .ok_or_else(|| err!("it has no file name"))?;
     let mut destination = folder.join(name);
     let mut index = 1;
     while destination.symlink_metadata().is_ok() {

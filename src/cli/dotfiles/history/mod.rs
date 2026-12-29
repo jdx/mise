@@ -1,7 +1,7 @@
 //! `mise dot history`: the checkpoint browser for the tracked
 //! configuration files, and the helpers every history command shares.
 
-use eyre::Result;
+use jdx_err::Result;
 
 pub(crate) use crate::system::history::{open, resolve, short};
 

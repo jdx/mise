@@ -35,9 +35,9 @@ use crate::{
 use crate::{file, github, minisign};
 use aqua_registry::{AquaRegistryError, asset_template_ctx};
 use async_trait::async_trait;
-use eyre::{ContextCompat, Result, WrapErr, bail, eyre};
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::{ContextCompat, Result, WrapErr, bail, err};
 use regex::Regex;
 use std::borrow::Cow;
 use std::fmt::Debug;
@@ -1045,7 +1045,7 @@ impl Backend for AquaBackend {
                     selected_libc_sibling,
                 },
             )?;
-            eyre::Ok(())
+            jdx_err::Ok(())
         })
     }
 
@@ -1292,7 +1292,7 @@ impl Backend for AquaBackend {
                 // A release that has the asset, but under a download URL naming another file,
                 // is refused like at install, unless another tag spelling has the asset.
                 let mut refused = None;
-                let mut failed: Option<eyre::Report> = None;
+                let mut failed: Option<jdx_err::Report> = None;
                 for candidate in &candidates {
                     let asset_strs = pkg.asset_strs(candidate, target_os, target_arch)?;
                     match self
@@ -1412,7 +1412,7 @@ impl Backend for AquaBackend {
                             | crate::github::sigstore::DetectError::Fetch(e) => e,
                         })
                     {
-                        return Err(eyre!("{e}")).wrap_err_with(|| {
+                        return Err(err!("{e}")).wrap_err_with(|| {
                             format!(
                                 "GitHub attestation API query failed for {}/{}",
                                 pkg.repo_owner, pkg.repo_name
@@ -1952,7 +1952,7 @@ impl AquaBackend {
             runtime.block_on(AQUA_REGISTRY.package(&id))
         })
         .join()
-        .map_err(|_| eyre!("aqua registry lookup panicked"))?
+        .map_err(|_| err!("aqua registry lookup panicked"))?
     }
 
     fn duplicate(&self) -> Self {
@@ -2625,7 +2625,7 @@ impl AquaBackend {
                 debug!("GitHub attestations verified for {verified_repo}");
                 Ok(GithubAttestationStatus::Verified)
             }
-            Ok(false) => Err(eyre!(
+            Ok(false) => Err(err!(
                 "GitHub artifact attestations verification returned false"
             )),
             Err(crate::github::sigstore::AttestationError::NoAttestations) => {
@@ -2641,7 +2641,7 @@ impl AquaBackend {
                 );
                 Ok(GithubAttestationStatus::Unavailable)
             }
-            Err(e) => Err(eyre!(
+            Err(e) => Err(err!(
                 "GitHub artifact attestations verification failed: {e}"
             )),
         }
@@ -2681,7 +2681,7 @@ impl AquaBackend {
             "http" => slsa
                 .url(&slsa_pkg, v, target_os, target_arch)
                 .map(|url| (url, None)),
-            t => Err(eyre!("unsupported slsa type: {t}")),
+            t => Err(err!("unsupported slsa type: {t}")),
         }
     }
 
@@ -2726,7 +2726,7 @@ impl AquaBackend {
         pr: Option<&dyn SingleReport>,
     ) -> Result<String> {
         let (identity, issuer) = self.slsa_signer_identity(pkg, v)?.ok_or_else(|| {
-            eyre!("SLSA provenance requires signer_identity and signer_issuer in Aqua registry metadata")
+            err!("SLSA provenance requires signer_identity and signer_issuer in Aqua registry metadata")
         })?;
         let source_repository = slsa_source_repository(pkg);
         let source_tag = slsa_source_tag(pkg, release_tag);
@@ -2767,7 +2767,7 @@ impl AquaBackend {
                 debug!("SLSA provenance verified");
                 Ok(provenance_url)
             }
-            Ok(false) => Err(eyre!("SLSA provenance verification failed")),
+            Ok(false) => Err(err!("SLSA provenance verification failed")),
             Err(e) if crate::github::sigstore::is_slsa_subject_mismatch(&e) => {
                 debug!(
                     "SLSA provenance did not cover downloaded artifact; trying archive content subjects: {e}"
@@ -2777,7 +2777,7 @@ impl AquaBackend {
                     .await?
                 {
                     true => Ok(provenance_url),
-                    false => Err(eyre!("SLSA archive content verification failed")),
+                    false => Err(err!("SLSA archive content verification failed")),
                 }
             }
             Err(e) => Err(e.into()),
@@ -2799,7 +2799,7 @@ impl AquaBackend {
         )?;
         let format = Self::effective_extraction_format(pkg, format)?;
         if !format.is_archive() {
-            return Err(eyre!(
+            return Err(err!(
                 "SLSA provenance subject mismatch and content-level fallback is only supported for archives"
             ));
         }
@@ -2822,7 +2822,7 @@ impl AquaBackend {
             signer,
         )
         .await
-        .map_err(|e| eyre!("content-level SLSA verification failed: {e}"))
+        .map_err(|e| err!("content-level SLSA verification failed: {e}"))
     }
 
     /// Download minisign signature and verify against an already-downloaded artifact.
@@ -2953,7 +2953,7 @@ impl AquaBackend {
                     )?;
                     (url.clone(), url)
                 }
-                t => return Err(eyre!("unsupported cosign key type: {t}")),
+                t => return Err(err!("unsupported cosign key type: {t}")),
             };
             let key_path = download_dir.join(get_filename_from_url(&key_url));
             HTTP.download_file(&key_download_url, &key_path, pr).await?;
@@ -2986,7 +2986,7 @@ impl AquaBackend {
                             )?;
                             (url.clone(), url)
                         }
-                        t => return Err(eyre!("unsupported cosign signature type: {t}")),
+                        t => return Err(err!("unsupported cosign signature type: {t}")),
                     };
                 let path = download_dir.join(get_filename_from_url(&sig_url));
                 HTTP.download_file(&sig_download_url, &path, pr).await?;
@@ -3006,8 +3006,8 @@ impl AquaBackend {
                     debug!("cosign (key) verified");
                     Ok(())
                 }
-                Ok(false) => Err(eyre!("cosign key-based verification returned false")),
-                Err(e) => Err(eyre!("cosign key-based verification failed: {e}")),
+                Ok(false) => Err(err!("cosign key-based verification returned false")),
+                Err(e) => Err(err!("cosign key-based verification failed: {e}")),
             }
         } else if let Some(bundle) = &cosign.bundle {
             let mut bundle_pkg = pkg.clone();
@@ -3034,7 +3034,7 @@ impl AquaBackend {
                         )?;
                         (url.clone(), url)
                     }
-                    t => return Err(eyre!("unsupported cosign bundle type: {t}")),
+                    t => return Err(err!("unsupported cosign bundle type: {t}")),
                 };
             let bundle_path = download_dir.join(get_filename_from_url(&bundle_url));
             HTTP.download_file(&bundle_download_url, &bundle_path, pr)
@@ -3070,11 +3070,11 @@ impl AquaBackend {
                     debug!("cosign (bundle) verified");
                     Ok(())
                 }
-                Ok(false) => Err(eyre!("cosign bundle-based verification returned false")),
-                Err(e) => Err(eyre!("cosign bundle-based verification failed: {e}")),
+                Ok(false) => Err(err!("cosign bundle-based verification returned false")),
+                Err(e) => Err(err!("cosign bundle-based verification failed: {e}")),
             }
         } else {
-            Err(eyre!("cosign detected but no key or bundle configured"))
+            Err(err!("cosign detected but no key or bundle configured"))
         }
     }
 
@@ -4183,7 +4183,7 @@ impl AquaBackend {
                 let got_str = got
                     .map(|g| g.to_string())
                     .unwrap_or_else(|| "no verification".to_string());
-                return Err(eyre!(
+                return Err(err!(
                     "Lockfile or mise registry requires {expected} provenance for {tv} but {got_str} was used. \
                      This may indicate a downgrade attack. Enable the corresponding verification setting \
                      or update the lockfile."
@@ -4668,7 +4668,7 @@ impl AquaBackend {
             let launcher_dir = real_dir(launcher)?;
             let jar_real = real_dir(&jar)?.join(jar.file_name().unwrap_or_default());
             let jar_arg = relative_path(&launcher_dir, &jar_real)
-                .ok_or_else(|| eyre!("jar launcher is not inside the install"))?
+                .ok_or_else(|| err!("jar launcher is not inside the install"))?
                 .to_string_lossy()
                 .into_owned();
             // `java` resolves a relative jar from the caller's directory, so the
@@ -4825,7 +4825,7 @@ impl AquaBackend {
             .any(|path| path.is_file() && file::is_executable(&path))
     }
 
-    fn is_registry_unavailable(err: &eyre::Report) -> bool {
+    fn is_registry_unavailable(err: &jdx_err::Report) -> bool {
         matches!(
             err.downcast_ref::<AquaRegistryError>(),
             Some(AquaRegistryError::RegistryNotAvailable(_))
@@ -4982,7 +4982,7 @@ impl AquaBackend {
                     };
                     ensure_plain_bin_name("rename_exe", target)?;
                     let glob = glob::Pattern::new(pattern)
-                        .map_err(|e| eyre!("invalid rename_exe pattern `{pattern}`: {e}"))?;
+                        .map_err(|e| err!("invalid rename_exe pattern `{pattern}`: {e}"))?;
                     targets.push((pattern, glob, target));
                 }
                 for (pattern, glob, target) in targets {
@@ -5240,7 +5240,7 @@ impl AquaBackend {
         let for_windows = crate::backend::static_helpers::unpacks_for_windows();
         if link.hard || (for_windows && link.explicit_link) {
             if link.dst.is_dir() {
-                return Err(eyre!(
+                return Err(err!(
                     "destination is a directory, cannot create hard link: {}",
                     link.dst.display()
                 ));
@@ -6562,7 +6562,7 @@ struct NoReleaseAsset {
 
 /// Report a release without the package's own asset for a platform as one that has
 /// no build for it. Not for the other files of a release, such as its checksums.
-fn no_build_for_target(err: eyre::Report) -> eyre::Report {
+fn no_build_for_target(err: jdx_err::Report) -> jdx_err::Report {
     if err.is::<NoReleaseAsset>() {
         crate::errors::Error::UnsupportedTarget(err.to_string()).into()
     } else {
@@ -6570,7 +6570,7 @@ fn no_build_for_target(err: eyre::Report) -> eyre::Report {
     }
 }
 
-fn says_no_build(err: &eyre::Report) -> bool {
+fn says_no_build(err: &jdx_err::Report) -> bool {
     matches!(
         err.downcast_ref(),
         Some(crate::errors::Error::UnsupportedTarget(_))
@@ -6580,7 +6580,7 @@ fn says_no_build(err: &eyre::Report) -> bool {
 /// The error of a lookup that found nothing under either spelling of the tag.
 /// It says the release has no build for the platform only when nothing else went
 /// wrong: the other spelling has no build either, or names no release.
-fn both_tags_failed(prefixed: eyre::Report, plain: eyre::Report) -> eyre::Report {
+fn both_tags_failed(prefixed: jdx_err::Report, plain: jdx_err::Report) -> jdx_err::Report {
     let no_release = crate::versions_host::is_not_found;
     match (says_no_build(&prefixed), says_no_build(&plain)) {
         (true, true) => prefixed.wrap_err(plain),

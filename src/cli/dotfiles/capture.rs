@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 
 use crate::system::history::OperationScope;
 use crate::system::history::local;
@@ -55,7 +55,7 @@ impl DotfilesCapture {
         let (program, args) = self
             .command
             .split_first()
-            .ok_or_else(|| eyre::eyre!("provide a command after --"))?;
+            .ok_or_else(|| jdx_err::err!("provide a command after --"))?;
         let scope = self.begin().await;
         let alive = alive(scope.as_ref()).await;
         let local_capture = LocalCapture::begin(self.label.as_deref(), &self.command).await;
@@ -284,7 +284,7 @@ impl LocalCapture {
             .wrap_err("running the local-only history")?;
         let stdin = child.stdin.take();
         let Some(stdout) = child.stdout.take() else {
-            eyre::bail!("the local-only history's output is not readable");
+            jdx_err::bail!("the local-only history's output is not readable");
         };
         let mut stdout = BufReader::new(stdout);
         let mut line = String::new();

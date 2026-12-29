@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::config::{Config, LockedProjects};
 use crate::lockfile::LockfileUpdateMode;

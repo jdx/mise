@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use super::{BootstrapPart, bootstrap_hooks_enabled, hook_part, run_bootstrap_hooks};
 

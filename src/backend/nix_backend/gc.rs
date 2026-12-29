@@ -1,12 +1,12 @@
 //! Only the host publishes prefixes. Keep an install guard for each selected
 //! output until its individual receipt is durable and the prefix is visible.
 use super::private;
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::{
     Client, Object,
     gc::{LeasedInstall, Registry},
 };
 use jdix_store::DEFAULT_CONCURRENCY;
+use jdx_err::{Result, WrapErr, ensure, err};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -50,7 +50,7 @@ pub(crate) fn load_infos(path: &Path) -> Result<Infos> {
 pub(crate) fn save_infos(path: &Path, infos: &Infos) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| eyre!("invalid Nix metadata path {}", path.display()))?;
+        .ok_or_else(|| err!("invalid Nix metadata path {}", path.display()))?;
     let data = serde_json::to_vec(infos)?;
     if data.len() as u64 > MAX_INFOS {
         debug!(
@@ -99,7 +99,7 @@ pub(super) fn registry_with(
 ) -> Result<Registry> {
     let parent = store
         .parent()
-        .ok_or_else(|| eyre!("missing Nix store parent"))?;
+        .ok_or_else(|| err!("missing Nix store parent"))?;
     private(parent)?;
     // Serialize first use only. Never bootstrap an empty registry on restart
     // if the store or its root evidence disappeared.
@@ -162,7 +162,7 @@ pub(crate) fn install<'a, R: Read>(
     infos: &mut Infos,
     fetch: impl Fn(&str) -> io::Result<R> + Sync,
 ) -> Result<LeasedInstall<'a>> {
-    let root_key = jdix_lib::narinfo_path(root).ok_or_else(|| eyre!("invalid Nix root"))?;
+    let root_key = jdix_lib::narinfo_path(root).ok_or_else(|| err!("invalid Nix root"))?;
     let known = Mutex::new(std::mem::take(infos));
     let install = registry.install_concurrent(client, root, DEFAULT_CONCURRENCY, |key| {
         if !key.ends_with(".narinfo") {
@@ -210,7 +210,7 @@ pub(super) const DAMAGED: &str = " no longer matches its signed hash";
 
 /// mise-pkg names its own API when an edit through a prefix link damaged a
 /// store object. Name the mise command that repairs it instead.
-pub(crate) fn name_repair<E>(error: E) -> eyre::Report
+pub(crate) fn name_repair<E>(error: E) -> jdx_err::Report
 where
     E: std::error::Error + Send + Sync + 'static,
 {
@@ -225,7 +225,7 @@ where
             && path.starts_with("/nix/store/")
         {
             let text = text.replace(&format!(". {FIX}"), "");
-            return eyre!(
+            return err!(
                 "{text}. Nothing was removed from this store, because it could name something that is \
                  still needed. Run `mise nix store repair {path}`, then reinstall the tools that use it"
             );
@@ -236,7 +236,7 @@ where
             let path = before.rsplit(' ').next().unwrap_or(before);
             let command =
                 format!("Run `mise nix store repair {path}`, then reinstall the tools it lists");
-            return eyre!(text.replace(FIX, &command));
+            return err!(text.replace(FIX, &command));
         }
         cause = current.source();
     }
@@ -338,7 +338,7 @@ impl Record {
     fn save(&self, path: &Path, first: bool) -> Result<()> {
         let parent = path
             .parent()
-            .ok_or_else(|| eyre!("missing receipt parent"))?;
+            .ok_or_else(|| err!("missing receipt parent"))?;
         let pending = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(&pending, self)?;
         ensure!(
@@ -409,10 +409,10 @@ pub(crate) fn publish(
     for install in installs {
         for entry in install.objects() {
             let key = jdix_lib::narinfo_path(&entry.object.store_path)
-                .ok_or_else(|| eyre!("invalid Nix path"))?;
+                .ok_or_else(|| err!("invalid Nix path"))?;
             let info = infos
                 .get(&key)
-                .ok_or_else(|| eyre!("missing Nix metadata"))?;
+                .ok_or_else(|| err!("missing Nix metadata"))?;
             record.infos.entry(key).or_insert_with(|| info.clone());
         }
     }
@@ -424,7 +424,7 @@ pub(crate) fn publish(
     sync_dir(
         prefix
             .parent()
-            .ok_or_else(|| eyre!("missing prefix parent"))?,
+            .ok_or_else(|| err!("missing prefix parent"))?,
     )?;
     // reserve_group already created a group's journal.
     let mut saved = group_journal.is_some();
@@ -478,7 +478,7 @@ pub(crate) fn clear_journal(path: &Path) -> Result<()> {
     fs::remove_file(path)?;
     sync_dir(
         path.parent()
-            .ok_or_else(|| eyre!("missing journal parent"))?,
+            .ok_or_else(|| err!("missing journal parent"))?,
     )
 }
 
@@ -511,7 +511,7 @@ pub(crate) fn replay_group(
     client: &Client,
 ) -> Result<jdix_store::VerifiedGroup> {
     let record = Record::read(&prefix.join(RECORD))?
-        .ok_or_else(|| eyre!("missing Nix package group registration"))?;
+        .ok_or_else(|| err!("missing Nix package group registration"))?;
     ensure!(
         record.group.is_none()
             && record.prefix == prefix
@@ -521,7 +521,7 @@ pub(crate) fn replay_group(
     );
     let store = prefix
         .parent()
-        .ok_or_else(|| eyre!("missing group parent"))?
+        .ok_or_else(|| err!("missing group parent"))?
         .join("store");
     let group = client.replay_group(roots, &store, record.infos)?;
     let registry = Registry::open(&store)?;
@@ -574,7 +574,7 @@ impl Retirement {
         let parent = record
             .prefix
             .parent()
-            .ok_or_else(|| eyre!("missing Nix prefix parent"))?;
+            .ok_or_else(|| err!("missing Nix prefix parent"))?;
         // Authenticate the journal even when the store is unavailable.
         // A completed publication or removal needs no registry access.
         let store = parent.join("store");
@@ -584,7 +584,7 @@ impl Retirement {
                 .resolve(path, |key| replay(&record.infos, key))?
                 .into_iter()
                 .next()
-                .ok_or_else(|| eyre!("empty Nix closure"))?;
+                .ok_or_else(|| err!("empty Nix closure"))?;
             roots.push((object, id.clone()));
         }
         Ok(Self { store, roots })
@@ -620,7 +620,7 @@ impl GroupJournal {
         let reservation = record
             .group
             .take()
-            .ok_or_else(|| eyre!("missing Nix group reservation"))?;
+            .ok_or_else(|| err!("missing Nix group reservation"))?;
         ensure!(
             reservation.journal == path && record.prefix.parent() == path.parent(),
             "wrong Nix group journal"
@@ -697,7 +697,7 @@ impl GroupJournal {
                 self.check_directory(&meta)?;
                 private(root)?;
                 let local = Record::read(&root.join(RECORD))?
-                    .ok_or_else(|| eyre!("missing published Nix registration"))?;
+                    .ok_or_else(|| err!("missing published Nix registration"))?;
                 ensure!(
                     !self.retired()
                         && local.group.is_none()
@@ -762,7 +762,7 @@ impl GroupJournal {
         sync_dir(
             self.prefix()
                 .parent()
-                .ok_or_else(|| eyre!("missing Nix group parent"))?,
+                .ok_or_else(|| err!("missing Nix group parent"))?,
         )
     }
 

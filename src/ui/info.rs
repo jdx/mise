@@ -4,7 +4,7 @@ use indenter::indented;
 use mise_util::redactions::redact_output;
 use std::fmt::{Display, Write};
 
-pub fn section<S: Display>(header: &str, body: S) -> eyre::Result<()> {
+pub fn section<S: Display>(header: &str, body: S) -> jdx_err::Result<()> {
     // Diagnostic output gets pasted into issues and CI logs, and it is printed
     // to stdout, outside the logger, so it is redacted the way the logger would.
     let body = redact_output(&file::replace_paths_in_string(body));
@@ -13,7 +13,7 @@ pub fn section<S: Display>(header: &str, body: S) -> eyre::Result<()> {
     Ok(())
 }
 
-pub fn inline_section<S: Display>(header: &str, body: S) -> eyre::Result<()> {
+pub fn inline_section<S: Display>(header: &str, body: S) -> jdx_err::Result<()> {
     // Diagnostic output gets pasted into issues and CI logs, and it is printed
     // to stdout, outside the logger, so it is redacted the way the logger would.
     let body = redact_output(&file::replace_paths_in_string(body));

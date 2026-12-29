@@ -5,9 +5,9 @@ use super::super::{Evaluation, cache::Cache, dirs, ensure_enabled, project::Proj
 use super::super::{Target, evaluate_project, generation, runtime};
 use super::{Local, go, realize_held};
 use crate::backend::nix_backend::roots::{self, NixRoot};
-use eyre::{Result, ensure};
 use jdix_lib::nix::nixpkgs::Record;
 use jdix_nix_build::{GoSettings, SourceCache};
+use jdx_err::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;

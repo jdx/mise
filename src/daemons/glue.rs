@@ -8,8 +8,8 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 
 use super::runtime::Runtime;
 use super::{Daemon, DaemonSet, providers};
@@ -252,7 +252,7 @@ pub async fn validate_tools(set: &DaemonSet, config: &Arc<Config>, ts: &Toolset)
         let actual = versions
             .versions
             .first()
-            .ok_or_else(|| eyre::eyre!("missing {tool}"))?;
+            .ok_or_else(|| jdx_err::err!("missing {tool}"))?;
         let compatible = ba
             .backend()?
             .list_installed_versions_matching(version)
@@ -296,7 +296,7 @@ pub async fn runtime_from_toolset(
         .and_then(|path| which_pitchfork(std::env::split_paths(path)))
         .or_else(|| fallback.filter(|p| p.is_file()).map(Path::to_path_buf))
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "daemons require pitchfork; run `mise use pitchfork` or `mise daemons start`"
             )
         })?;
@@ -307,7 +307,7 @@ async fn provider_tool_config(name: &str, source: &Path, daemon: &Daemon) -> Res
     let (tool, version) = daemon
         .tool
         .as_ref()
-        .ok_or_else(|| eyre::eyre!("provider needs a tool"))?;
+        .ok_or_else(|| jdx_err::err!("provider needs a tool"))?;
     let doc = toml::Table::from_iter([(
         "tools".into(),
         toml::Value::Table(toml::Table::from_iter([(

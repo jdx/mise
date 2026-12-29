@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use eyre::{Result, WrapErr, bail};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail};
 use jiff::Timestamp;
 use semver::Version;
 
@@ -788,7 +788,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
             updates.providers(name).await?;
             updates.modules(name).await?;
             updates.together(name);
-            Ok::<_, eyre::Report>(())
+            Ok::<_, jdx_err::Report>(())
         };
         update
             .await

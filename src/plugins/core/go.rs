@@ -18,8 +18,8 @@ use crate::toolset::{ToolRequest, ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 use crate::{env, file, github, plugins};
 use async_trait::async_trait;
-use eyre::bail;
 use itertools::Itertools;
+use jdx_err::bail;
 use tempfile::tempdir_in;
 use versions::Versioning;
 use xx::regex;
@@ -74,7 +74,7 @@ impl GoPlugin {
         &self,
         tv: &ToolVersion,
         pr: &dyn SingleReport,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let settings = Settings::get();
         let default_packages_file = file::replace_path(&settings.go.default_packages_file);
         let body = file::read_to_string(default_packages_file).unwrap_or_default();
@@ -106,7 +106,7 @@ impl GoPlugin {
         Ok(())
     }
 
-    fn test_go(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> eyre::Result<()> {
+    fn test_go(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> jdx_err::Result<()> {
         pr.set_message("go version".into());
         CmdLineRunner::new(self.go_bin(tv))
             // run the command in the install path to prevent issues with go.mod version mismatch
@@ -119,12 +119,16 @@ impl GoPlugin {
             .execute()
     }
 
-    async fn download(&self, tv: &mut ToolVersion, pr: &dyn SingleReport) -> eyre::Result<PathBuf> {
+    async fn download(
+        &self,
+        tv: &mut ToolVersion,
+        pr: &dyn SingleReport,
+    ) -> jdx_err::Result<PathBuf> {
         let settings = Settings::get();
         let tarball_url = Arc::new(
             self.get_tarball_url(tv, &PlatformTarget::from_current())
                 .await?
-                .ok_or_else(|| eyre::eyre!("Failed to get go tarball URL"))?,
+                .ok_or_else(|| jdx_err::err!("Failed to get go tarball URL"))?,
         );
         let filename = tarball_url.split('/').next_back().unwrap();
         let tarball_path = tv.download_path().join(filename);
@@ -167,7 +171,7 @@ impl GoPlugin {
         tv: &ToolVersion,
         pr: &dyn SingleReport,
         tarball_path: &Path,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let tarball = tarball_path
             .file_name()
             .unwrap_or_default()
@@ -176,7 +180,7 @@ impl GoPlugin {
         unpack(tarball_path, &tv.install_path(), cfg!(windows), Some(pr))
     }
 
-    fn verify(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> eyre::Result<()> {
+    fn verify(&self, tv: &ToolVersion, pr: &dyn SingleReport) -> jdx_err::Result<()> {
         self.test_go(tv, pr)?;
         if let Err(err) = self.install_default_packages(tv, pr) {
             warn!("failed to install default go packages: {err:#}");
@@ -188,7 +192,7 @@ impl GoPlugin {
         Ok(())
     }
 
-    fn _exec_env(&self, tv: &ToolVersion) -> eyre::Result<BTreeMap<String, String>> {
+    fn _exec_env(&self, tv: &ToolVersion) -> jdx_err::Result<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
         let mut set = |k: &str, v: PathBuf| {
             map.insert(k.to_string(), v.to_string_lossy().to_string());
@@ -229,7 +233,10 @@ impl Backend for GoPlugin {
         }]
     }
 
-    async fn _list_remote_versions(&self, _config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        _config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         // Extract repo name (e.g., "golang/go") from the configured URL
         // The go.repo setting is like "https://github.com/golang/go"
         let settings = Settings::get();
@@ -286,7 +293,7 @@ impl Backend for GoPlugin {
         };
         Ok(versions)
     }
-    async fn _parse_idiomatic_file(&self, path: &Path) -> eyre::Result<Vec<String>> {
+    async fn _parse_idiomatic_file(&self, path: &Path) -> jdx_err::Result<Vec<String>> {
         let v = match path.file_name() {
             // In workspace mode a member module's own directives are not consulted, so a
             // `go.mod` covered by a workspace yields nothing and the `go.work` decides.
@@ -328,7 +335,7 @@ impl Backend for GoPlugin {
         _config: &Arc<Config>,
         _pr: &dyn SingleReport,
         tv: &ToolVersion,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let gopath = self.gopath(tv);
         // The root helper removes a root-owned system install, read-only module
         // cache and all, and this user could not change its permissions.
@@ -342,7 +349,7 @@ impl Backend for GoPlugin {
         &self,
         _config: &Arc<Config>,
         tv: &ToolVersion,
-    ) -> eyre::Result<Vec<PathBuf>> {
+    ) -> jdx_err::Result<Vec<PathBuf>> {
         if let ToolRequest::System { .. } = tv.request {
             return Ok(vec![]);
         }
@@ -355,7 +362,7 @@ impl Backend for GoPlugin {
         _config: &Arc<Config>,
         _ts: &Toolset,
         tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         self._exec_env(tv)
     }
 
@@ -548,7 +555,7 @@ impl Backend for GoPlugin {
         let url = self
             .get_tarball_url(tv, target)
             .await?
-            .ok_or_else(|| eyre::eyre!("Failed to get go tarball URL"))?;
+            .ok_or_else(|| jdx_err::err!("Failed to get go tarball URL"))?;
 
         // Go provides .sha256 files alongside each tarball
         let mut checksum = if !settings.go.skip_checksum {
@@ -720,7 +727,7 @@ fn unpack(
     install_path: &Path,
     zip: bool,
     pr: Option<&dyn SingleReport>,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     let tmp_extract_path = tempdir_in(install_path.parent().unwrap())?;
     if zip {
         file::unzip(archive, tmp_extract_path.path(), &Default::default())?;

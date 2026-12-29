@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 
 use super::{GitPlumbing, PlumbingCall};
 
@@ -93,7 +93,7 @@ impl GitPlumbing {
                 "commit" => map
                     .get(&oid)
                     .cloned()
-                    .ok_or_else(|| eyre!("{name} was not copied"))?,
+                    .ok_or_else(|| err!("{name} was not copied"))?,
                 _ => {
                     let new = self.copy_object(dest, &oid, &format, &mut map)?;
                     dest.run(PlumbingCall::new(["update-ref", &name, &new]))?;
@@ -218,7 +218,7 @@ impl GitPlumbing {
                     let tab = entry
                         .iter()
                         .position(|byte| *byte == b'\t')
-                        .ok_or_else(|| eyre!("unexpected ls-tree output"))?;
+                        .ok_or_else(|| err!("unexpected ls-tree output"))?;
                     let header = String::from_utf8_lossy(&entry[..tab]).to_string();
                     let mut fields = header.split(' ');
                     let (Some(mode), Some(_), Some(child)) =
@@ -295,7 +295,7 @@ impl Batch {
             .and_then(|line| line.strip_prefix("tree "))
             .filter(|_| kind == "commit")
             .map(str::to_string)
-            .ok_or_else(|| eyre!("{commit} is not a commit"))
+            .ok_or_else(|| err!("{commit} is not a commit"))
     }
 
     /// Whether a tree holds no file, nor a link to another repository, at
@@ -320,7 +320,7 @@ impl Batch {
         let mut entries = vec![];
         let mut rest = content.as_slice();
         while !rest.is_empty() {
-            let malformed = || eyre!("malformed tree {tree}");
+            let malformed = || err!("malformed tree {tree}");
             let space = rest.iter().position(|b| *b == b' ').ok_or_else(malformed)?;
             let nul = rest.iter().position(|b| *b == 0).ok_or_else(malformed)?;
             if nul < space || rest.len() < nul + 1 + id_len {
@@ -416,7 +416,7 @@ impl<R: Read, A: Read> Stream<R, A> {
                 let commit = rest
                     .split_once(' ')
                     .map(|(commit, _)| commit)
-                    .ok_or_else(|| eyre!("unexpected fast-export line {command:?}"))?;
+                    .ok_or_else(|| err!("unexpected fast-export line {command:?}"))?;
                 let path = &line["M 160000 ".len() + commit.len() + 1..];
                 write!(
                     self.output,
@@ -428,7 +428,7 @@ impl<R: Read, A: Read> Stream<R, A> {
             } else if let Some(size) = command.strip_prefix("data ") {
                 let size: usize = size
                     .parse()
-                    .map_err(|_| eyre!("unexpected fast-export data header {command:?}"))?;
+                    .map_err(|_| err!("unexpected fast-export data header {command:?}"))?;
                 let mut bytes = vec![0; size];
                 self.input.read_exact(&mut bytes)?;
                 if in_commit {

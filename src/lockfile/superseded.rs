@@ -13,7 +13,7 @@ use crate::config::config_file::idiomatic_version::package_json;
 use crate::config::{Config, Settings, config_file};
 use crate::file::{self, display_path};
 use crate::toolset::{ToolSource, ToolVersion};
-use eyre::Result;
+use jdx_err::Result;
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

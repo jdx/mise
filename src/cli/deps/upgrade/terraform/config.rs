@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Result, bail, eyre};
 use hcl_edit::Span;
 use hcl_edit::expr::{Expression, ObjectKey};
 use hcl_edit::structure::Body;
+use jdx_err::{Result, bail, err};
 use semver::Version;
 
 use super::constraint;
@@ -151,7 +151,7 @@ fn parse(text: &str) -> Result<Body> {
         bail!("it starts with a byte order mark");
     }
     text.parse::<Body>()
-        .map_err(|err| eyre!("{}", err.to_string().trim_end()))
+        .map_err(|err| err!("{}", err.to_string().trim_end()))
 }
 
 fn key(key: &ObjectKey) -> Option<&str> {
@@ -312,7 +312,7 @@ impl Locked {
                         hashes_span: hashes.and_then(|hashes| hashes.value.span()),
                     })
                 };
-                read().ok_or_else(|| eyre!("cannot read its entry for {label:?}"))
+                read().ok_or_else(|| err!("cannot read its entry for {label:?}"))
             })
             .collect()
     }

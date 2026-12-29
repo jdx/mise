@@ -5,7 +5,7 @@
 use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
 use crate::backend::nix_backend::{gc, roots};
-use eyre::{Result, ensure};
+use jdx_err::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -311,7 +311,7 @@ fn remove_finished(
     now: SystemTime,
     using: Option<&str>,
     pass: Pass,
-) -> (usize, Vec<eyre::Report>) {
+) -> (usize, Vec<jdx_err::Report>) {
     let inputs = remove_inputs(root, data, pass);
     let outputs = collect(root, data, now, pass);
     let builds = generations::collect((root, data), now, using, pass);
@@ -322,8 +322,8 @@ fn remove_finished(
 
 /// `Ok` without errors. Otherwise the last one, after a warning about each of the others. Those
 /// that say the same, as if a program uses the root, count once.
-fn all_done(errors: Vec<eyre::Report>) -> Result<()> {
-    let mut unique: BTreeMap<String, eyre::Report> = BTreeMap::new();
+fn all_done(errors: Vec<jdx_err::Report>) -> Result<()> {
+    let mut unique: BTreeMap<String, jdx_err::Report> = BTreeMap::new();
     for err in errors {
         unique.entry(format!("{err:#}")).or_insert(err);
     }
@@ -342,7 +342,7 @@ fn all_done(errors: Vec<eyre::Report>) -> Result<()> {
 pub(in super::super::super) fn collect_local_builds(dry_run: bool, now: bool) -> Result<bool> {
     let (data, roots) = roots::with_builds()?;
     let mut errors = Vec::new();
-    let failed = |root: &Path, err: eyre::Report| {
+    let failed = |root: &Path, err: jdx_err::Report| {
         err.wrap_err(format!(
             "cannot clean up local Nix builds at {}",
             root.display()
@@ -385,12 +385,12 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
         .is_ok_and(|elapsed| elapsed >= age))
 }
 
-fn is_not_found(err: &eyre::Report) -> bool {
+fn is_not_found(err: &jdx_err::Report) -> bool {
     (err.downcast_ref::<io::Error>()).is_some_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
 /// Remove what killed builds left in `root`, which [roots::with_builds] checked.
-fn remove_unfinished(root: &Path, dry_run: bool) -> Result<(usize, Vec<eyre::Report>)> {
+fn remove_unfinished(root: &Path, dry_run: bool) -> Result<(usize, Vec<jdx_err::Report>)> {
     let local = root.join("runtime/local");
     if !local.is_dir() {
         return Ok(Default::default());
@@ -750,6 +750,20 @@ mod tests {
         assert_eq!(fixture.collect_after(LATER)?, 1);
         assert!(!prefix.exists());
         Ok(())
+    }
+
+    #[test]
+    fn a_missing_file_is_told_from_other_errors_behind_contexts() {
+        let error = |kind| jdx_err::Report::from(io::Error::from(kind));
+        let missing = error(io::ErrorKind::NotFound);
+        assert!(is_not_found(&missing));
+        assert!(is_not_found(
+            &missing.wrap_err("reading").wrap_err("a build")
+        ));
+        assert!(!is_not_found(
+            &error(io::ErrorKind::PermissionDenied).wrap_err("a build")
+        ));
+        assert!(!is_not_found(&jdx_err::err!("not found")));
     }
 
     #[test]

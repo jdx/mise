@@ -1,10 +1,10 @@
 //! Select an app in the original store, without creating a host prefix.
 use super::{Local, asked, go, output, runtime};
-use eyre::{Result, ensure, eyre};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
     AppProgram, CachedProgramReceipt, ResolvedInstallable, SandboxedProgram, SubstitutionReceipt,
 };
+use jdx_err::{Result, ensure, err};
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -75,7 +75,7 @@ pub(in super::super) fn sandbox_program<R: Read>(
     // Only a definite signed miss reaches a new build. Offline, the local
     // path can only reopen a previously pinned generation.
     let (policy, selection) = local.zip(prepared).ok_or_else(|| {
-        eyre!(
+        err!(
             "{path} is missing from the signed Nix cache, and {}",
             super::no_local_builds_reason()
         )
