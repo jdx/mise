@@ -2,7 +2,7 @@
 //! `GOPROXY` or fixed-output URL cannot add a destination. An HTTP proxy of the user
 //! only carries the connections, as for other downloads.
 //! A package of mise's own nixpkgs needs no approval ([Approvals::public]).
-use super::super::fetches;
+use super::super::{fetches, project::Project, quoted};
 use super::{Settings, SettingsExt};
 use futures_util::TryStreamExt;
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
@@ -26,17 +26,38 @@ use tokio_util::io::{StreamReader, SyncIoBridge};
 const UNAPPROVED: &str = "public Go proxy fetch requires host approval";
 
 /// `error` with how to approve Go modules, if it is that they are not approved. A shell
-/// from `[flake]` or `--flake` has no options for that.
-pub(in super::super) fn explain_layer(error: Report) -> Report {
+/// from `[flake]` or `--flake` has no options for that. `project` and `name` are the flake
+/// and the shell that were selected.
+pub(in super::super) fn explain_layer(error: Report, project: &Project, name: &str) -> Report {
     let unapproved = (error.chain()).any(|cause| cause.to_string().contains(UNAPPROVED));
     if !unapproved {
         return error;
     }
-    error.wrap_err(
+    let dir: PathBuf = project.root.join(&project.flake_dir).components().collect();
+    let command = dev_command(&dir.to_string_lossy(), project.explicit_path, name);
+    error.wrap_err(format!(
         "the flake's shell needs Go modules that no cache has. [flake] and --flake can't \
-         approve them yet. Use `mise nix dev --public-go-module <MODULE>@<VERSION> -- <COMMAND>` \
-         for modules whose names may be sent to proxy.golang.org",
-    )
+         approve them yet. Use `{command}` for modules whose names may be sent to \
+         proxy.golang.org"
+    ))
+}
+
+/// The command that approves Go modules for the shell `name` of the flake in `dir`, from any
+/// directory. A flake is always a local directory, never a URL, so it holds no login.
+fn dev_command(dir: &str, explicit_path: bool, name: &str) -> String {
+    let scheme = if explicit_path { "path:" } else { "" };
+    let name = match name {
+        "" | "default" => String::new(),
+        name => format!("#{name}"),
+    };
+    // A flake reference ends its path at either.
+    let (cd, dir) = if dir.contains(['#', '?']) {
+        (format!("cd {} && ", quoted(dir)), ".")
+    } else {
+        (String::new(), dir)
+    };
+    let flake = quoted(&format!("{scheme}{dir}{name}"));
+    format!("{cd}mise nix dev --public-go-module <MODULE>@<VERSION> {flake} -- <COMMAND>")
 }
 
 /// Explicit --public-go-module approvals on one command line.
@@ -689,6 +710,26 @@ mod tests {
         let mut bytes = Vec::new();
         archive.read_to_end(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn the_command_to_approve_modules_has_the_selected_shell() {
+        let flake = |dir, explicit, name| {
+            let command = dev_command(dir, explicit, name);
+            let (cd, rest) = command.split_once("mise nix dev ").unwrap();
+            let flake = rest
+                .strip_prefix("--public-go-module <MODULE>@<VERSION> ")
+                .and_then(|rest| rest.strip_suffix(" -- <COMMAND>"));
+            format!("{cd}{}", flake.unwrap())
+        };
+        assert_eq!(flake("/p", false, ""), "/p");
+        assert_eq!(flake("/p", false, "default"), "/p");
+        assert_eq!(flake("/p", false, "go"), "'/p#go'");
+        assert_eq!(flake("/p", true, "go"), "'path:/p#go'");
+        assert_eq!(flake("/a b", false, "it's"), r"'/a b#it'\''s'");
+        assert_eq!(flake("/$(x)", false, ""), "'/$(x)'");
+        assert_eq!(flake("/a#b", false, "go"), "cd '/a#b' && '.#go'");
+        assert_eq!(flake("/a?b", true, ""), "cd '/a?b' && path:.");
     }
 
     #[test]

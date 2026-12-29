@@ -184,6 +184,10 @@ pub async fn prepare_layer(
                 },
             };
             let closure = &resolved.closure;
+            let name = selected
+                .reference
+                .split_once('#')
+                .map_or("", |(_, name)| name);
             // An installed shell asks the cache for nothing.
             let fetched = AtomicBool::new(false);
             let signed = signed_transport(closure, build_local);
@@ -192,7 +196,7 @@ pub async fn prepare_layer(
                     fetched.store(true, Ordering::Relaxed);
                     signed(key)
                 })
-                .map_err(go::explain_layer)?;
+                .map_err(|error| go::explain_layer(error, project, name))?;
             // Now, since a retry after a later failure fetches nothing any more.
             if fetched.into_inner() {
                 certificates::update();
@@ -225,10 +229,6 @@ pub async fn prepare_layer(
             );
             let dir = project.root.join(&project.flake_dir);
             if record {
-                let name = selected
-                    .reference
-                    .split_once('#')
-                    .map_or("", |(_, name)| name);
                 let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
                 let source = snapshot.source()?;
                 let source = prepared::Source {
