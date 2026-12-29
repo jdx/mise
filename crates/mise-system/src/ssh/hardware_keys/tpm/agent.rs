@@ -425,6 +425,52 @@ mod tests {
     }
 
     #[test]
+    fn a_key_bound_to_another_scheme_is_neither_listed_nor_used() {
+        let directory = directory();
+        let listed = ask(directory.path(), &[REQUEST_IDENTITIES]);
+        let mut request = vec![SIGN_REQUEST];
+        // a second key: ECDSA with SHA-256 is as good as none, Schnorr is not
+        for (scheme, usable) in [(b"\x00\x18\x00\x0b", true), (b"\x00\x1c\x00\x0b", false)] {
+            let public = FakeTpm::new(8).public();
+            let halves = device::Halves {
+                public: [&public[..12], scheme, &public[14..]].concat(),
+                private: b"sealed".to_vec(),
+            };
+            let path = directory.path().join("id_bound.tpm");
+            let pem = SealedKey::to_pem(&halves, "deploy@host").unwrap();
+            std::fs::write(&path, &pem).unwrap();
+            if usable {
+                let (_, blob) = SealedKey::from_pem(&pem).unwrap().blob().unwrap();
+                put(&mut request, &blob);
+                put(&mut request, b"data");
+                request.extend([0; 4]);
+            }
+
+            let response = ask(directory.path(), &[REQUEST_IDENTITIES]);
+            assert_eq!(
+                response[..5],
+                [IDENTITIES_ANSWER, 0, 0, 0, 1 + u8::from(usable)]
+            );
+            assert_eq!(response == listed, !usable);
+            let signs = || {
+                let sign = |_: &Identity, _: &_| Ok(([1; 32], [1; 32]));
+                respond(&request, || identities(directory.path(), |_, _| {}), sign).unwrap()
+            };
+            assert_eq!(signs() == [FAILURE], !usable);
+
+            let reasons = std::cell::RefCell::new(vec![]);
+            identities(directory.path(), |skipped, reason| {
+                if skipped == path {
+                    reasons.borrow_mut().push(reason.to_string());
+                }
+            })
+            .unwrap();
+            let reasons = reasons.into_inner().concat();
+            assert_eq!(reasons.contains("other than ECDSA"), !usable, "{reasons}");
+        }
+    }
+
+    #[test]
     fn everything_else_is_refused() {
         let directory = directory();
         let mut unknown = vec![SIGN_REQUEST];
