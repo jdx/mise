@@ -1,6 +1,6 @@
 use console::{Alignment, measure_text_width, pad_str};
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 
 use crate::config::Config;
 use crate::toolset::install_state;

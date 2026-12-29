@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use walkdir::WalkDir;
 
 use super::add::{MovedTarget, move_target, remove_path, stage_target};

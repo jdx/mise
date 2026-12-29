@@ -1,6 +1,6 @@
 //! Requests with a token that no other server may get.
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;

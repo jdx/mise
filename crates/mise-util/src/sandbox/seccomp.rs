@@ -1,4 +1,4 @@
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use nix::libc;
 use seccompiler::{
     BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -17,7 +17,7 @@ fn ioctl_request<T: TryInto<u32>>(request: T) -> Result<u64> {
     request
         .try_into()
         .map(u64::from)
-        .map_err(|_| eyre!("ioctl request number does not fit in 32 bits"))
+        .map_err(|_| err!("ioctl request number does not fit in 32 bits"))
 }
 
 /// Set on a system call number to call it through the x32 ABI.
@@ -73,7 +73,7 @@ pub(super) fn build_filters(network: NetworkPolicy, deny_process: bool) -> Resul
         "aarch64" => TargetArch::aarch64,
         // the terminal rule alone is not worth refusing to run over
         _ if network == NetworkPolicy::Unrestricted && !deny_process => return Ok(Vec::new()),
-        _ => return Err(eyre!("unsupported architecture for seccomp: {arch}")),
+        _ => return Err(err!("unsupported architecture for seccomp: {arch}")),
     };
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
@@ -221,14 +221,14 @@ pub(super) fn install_filters(filters: &[BpfProgram]) -> Result<()> {
     // Must set PR_SET_NO_NEW_PRIVS before installing seccomp filter
     let ret = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
     if ret != 0 {
-        return Err(eyre!(
+        return Err(err!(
             "failed to set PR_SET_NO_NEW_PRIVS: {}",
             std::io::Error::last_os_error()
         ));
     }
     for filter in filters {
         seccompiler::apply_filter(filter)
-            .map_err(|e| eyre!("failed to apply seccomp filter: {e}"))?;
+            .map_err(|e| err!("failed to apply seccomp filter: {e}"))?;
     }
     Ok(())
 }

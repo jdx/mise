@@ -1,7 +1,7 @@
 use comfy_table::{Attribute, Cell, Color, ContentArrangement, Row};
 use console::style;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use mise_util::env::TERM_WIDTH;
 use tabled::Table;
 use tabled::settings::object::{Columns, Rows};

@@ -19,7 +19,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 #[cfg(unix)]
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeroize::Zeroizing;
@@ -128,7 +128,7 @@ fn prompt(host: &str) -> Result<Password> {
 
 async fn askpass_command(command: &str, host: &str, destination: &str) -> Result<Password> {
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
-    let failed = |error: std::io::Error| eyre!("failed to run --sudo-askpass for {host}: {error}");
+    let failed = |error: std::io::Error| err!("failed to run --sudo-askpass for {host}: {error}");
     let mut child = tokio::process::Command::new("sh")
         .args(["-c", command])
         .env("MISE_REMOTE_HOST", host)
@@ -156,7 +156,7 @@ async fn askpass_command(command: &str, host: &str, destination: &str) -> Result
         bail!("--sudo-askpass failed for {host} with {status}");
     }
     password_from_output(&stdout).ok_or_else(|| {
-        eyre!("--sudo-askpass gave {host} no usable password (empty, not UTF-8, or too long)")
+        err!("--sudo-askpass gave {host} no usable password (empty, not UTF-8, or too long)")
     })
 }
 
@@ -351,7 +351,7 @@ impl Drop for PasswordServer {
 pub async fn askpass(socket: &Path) -> Result<()> {
     let mut stream = tokio::net::UnixStream::connect(socket)
         .await
-        .map_err(|error| eyre!("the controlling mise is not answering sudo: {error}"))?;
+        .map_err(|error| err!("the controlling mise is not answering sudo: {error}"))?;
     let mut reply = Zeroizing::new(Vec::new());
     (&mut stream)
         .take(MAX_PASSWORD as u64 + 2)

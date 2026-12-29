@@ -1,8 +1,8 @@
 use super::settings::Settings;
 use crate::{backend, env};
-use eyre::Result;
 use indexmap::IndexSet;
 use itertools::Itertools;
+use jdx_err::Result;
 use path_absolutize::Absolutize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

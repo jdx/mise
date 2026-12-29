@@ -1,6 +1,6 @@
 use crate::config::config_file::mise_toml::MiseToml;
 use crate::file::display_path;
-use eyre::{bail, eyre};
+use jdx_err::{bail, err};
 use std::ops::Range;
 use std::path::PathBuf;
 use toml_edit::{Document, DocumentMut, Item, TableLike, Value};
@@ -75,7 +75,7 @@ fn complete_key(
 }
 
 impl ConfigUnset {
-    pub(super) fn run(self) -> eyre::Result<()> {
+    pub(super) fn run(self) -> jdx_err::Result<()> {
         let file = super::target_file(
             self.file,
             self.global,
@@ -121,7 +121,7 @@ fn get<'a>(table: &'a toml::Table, path: &[String]) -> Option<&'a toml::Value> {
 ///
 /// The text is cut rather than the document written out again, so that what stays is byte for
 /// byte as it was, comments set off from a removed key by a blank line included.
-fn remove_key(raw: &str, path: &[String]) -> eyre::Result<Option<String>> {
+fn remove_key(raw: &str, path: &[String]) -> jdx_err::Result<Option<String>> {
     let doc = Document::parse(raw)?;
     // `tables[i]` is the table that holds `path[i]`.
     let mut tables: Vec<&dyn TableLike> = vec![doc.as_table()];
@@ -147,15 +147,15 @@ fn remove_key(raw: &str, path: &[String]) -> eyre::Result<Option<String>> {
     let edited = match inline {
         Some(i) => {
             let value = tables[i - 1].get(&path[i - 1]).and_then(Item::as_value);
-            let value = value.ok_or_else(|| eyre!("`{}` is not a value", path[..i].join(".")))?;
-            let span = value.span().ok_or_else(|| eyre!("value has no position"))?;
+            let value = value.ok_or_else(|| err!("`{}` is not a value", path[..i].join(".")))?;
+            let span = value.span().ok_or_else(|| err!("value has no position"))?;
             // only a mutable document keeps how the other members are written
             let owned = raw.parse::<DocumentMut>()?;
             let mut value = path[..i]
                 .iter()
                 .try_fold(owned.as_item(), |item, key| item.get(key))
                 .and_then(Item::as_value)
-                .ok_or_else(|| eyre!("`{}` is not a value", path[..i].join(".")))?
+                .ok_or_else(|| err!("`{}` is not a value", path[..i].join(".")))?
                 .clone();
             remove_inline(&mut value, &path[i..=depth]);
             value.decor_mut().clear();
@@ -178,7 +178,7 @@ fn remove_key(raw: &str, path: &[String]) -> eyre::Result<Option<String>> {
         table = table
             .get_mut(key)
             .and_then(toml::Value::as_table_mut)
-            .ok_or_else(|| eyre!("`{key}` is not a table"))?;
+            .ok_or_else(|| err!("`{key}` is not a table"))?;
     }
     table.remove(&path[depth]);
     if !toml::from_str::<toml::Table>(&edited).is_ok_and(|t| same_table(&t, &expected)) {

@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use eyre::{Result, eyre};
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use semver::{Version, VersionReq};
 
 /// Whether `after` holds the same packages as `before`, and differs only in
@@ -257,7 +257,7 @@ impl super::ProjectLock {
             std::fs::write(&lockfile, kept)?;
             let path = lockfile
                 .to_str()
-                .ok_or_else(|| eyre!("temporary path is not UTF-8"))?;
+                .ok_or_else(|| err!("temporary path is not UTF-8"))?;
             let mut cmd = cmd.clone();
             cmd.env
                 .insert("CARGO_RESOLVER_LOCKFILE_PATH".into(), path.into());
@@ -476,7 +476,7 @@ checksum = "cc"
         let settled = settle(&before, after, |lock| {
             // `moved` no longer takes syn 3.
             if lock.matches("syn 4.0.0 (").count() + lock.matches("\"syn 4.0.0\"").count() < 2 {
-                return Err(eyre!("cargo refused"));
+                return Err(err!("cargo refused"));
             }
             Ok(format!("{HEADER}\n{lock}"))
         });
@@ -509,7 +509,7 @@ checksum = "cc"
         let before = update("1.0.0", "3.0.0", "3.0.0");
         let after = update("1.0.1", "2.0.0", "3.0.0");
         for normalize in [
-            |_: &str| Err(eyre!("cargo refused")),
+            |_: &str| Err(err!("cargo refused")),
             // An older Cargo that wrote elsewhere.
             |lock: &str| Ok(lock.to_string()),
             |_: &str| Ok("not a lockfile".to_string()),

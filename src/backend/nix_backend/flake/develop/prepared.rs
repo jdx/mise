@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::file::display_path;
 use crate::flake::{Activation, Selection, Watch};
 use crate::toolset::{FlakeEnv, FlakePosition};
-use eyre::Result;
+use jdx_err::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

@@ -309,10 +309,10 @@ pub(crate) fn optional_u64_header(headers: &HeaderMap, name: &str) -> Result<Opt
     };
     let value = value
         .to_str()
-        .map_err(|_| eyre!("remote cache blob pack {name} header is not valid UTF-8"))?;
+        .map_err(|_| err!("remote cache blob pack {name} header is not valid UTF-8"))?;
     let value = value
         .parse::<u64>()
-        .map_err(|_| eyre!("remote cache blob pack {name} header is not an unsigned integer"))?;
+        .map_err(|_| err!("remote cache blob pack {name} header is not an unsigned integer"))?;
     Ok(Some(value))
 }
 

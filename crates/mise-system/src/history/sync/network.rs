@@ -3,7 +3,7 @@
 //! helpers, ssh, URL rewrites). Only explicit refspecs are ever pushed:
 //! never `--mirror`, never `--all`.
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use mise_util::git::GitPlumbing;
 
 use crate::history::shadow::HistoryRepo;

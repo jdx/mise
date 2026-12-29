@@ -1,7 +1,7 @@
 //! A signed shell and setup script for isolated Linux builder tests.
-use eyre::Result;
 use jdix_lib::nix::Client;
 use jdix_nix_build::FlakeClosure;
+use jdx_err::Result;
 use std::collections::BTreeMap;
 use std::fs;
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use tokio::sync::{Mutex, OnceCell};
 
 use super::grant::{
@@ -198,7 +198,7 @@ impl SourceMemo {
             })
             .await
             .clone()
-            .map_err(|m| eyre!("{m}"))
+            .map_err(|m| err!("{m}"))
     }
 }
 
@@ -485,7 +485,7 @@ fn render_late(
             bail!("{who}: env.{} could not be rendered from secrets", late.key);
         };
         let key = SecretName::new(&late.key).ok_or_else(|| {
-            eyre!(
+            err!(
                 "{who}: env.{} is not a valid environment variable name",
                 late.key
             )
@@ -510,7 +510,7 @@ fn resolve_error(
     memo: &SourceMemo,
     interactive: bool,
     subject: &str,
-) -> (String, eyre::Report) {
+) -> (String, jdx_err::Report) {
     let source_label = memo.source.label();
     let text = match err {
         ResolveError::Invalid {
@@ -559,7 +559,7 @@ fn resolve_error(
         }
         ResolveError::Other(message) => format!("{subject}: {message}"),
     };
-    (text.clone(), eyre::Report::new(ResolveFailed(text)))
+    (text.clone(), jdx_err::Report::new(ResolveFailed(text)))
 }
 
 /// G14 and G15. The executor prints these itself, so `mise run` never reprints them: a later
@@ -568,7 +568,7 @@ fn resolve_error(
 #[derive(Debug)]
 pub(crate) struct ResolveFailed(String);
 
-pub fn is_resolve_failure(err: &eyre::Report) -> bool {
+pub fn is_resolve_failure(err: &jdx_err::Report) -> bool {
     err.downcast_ref::<ResolveFailed>().is_some()
 }
 
@@ -580,12 +580,12 @@ impl std::fmt::Display for ResolveFailed {
 
 impl std::error::Error for ResolveFailed {}
 
-fn g15(subject: &str, earlier: &Earlier) -> eyre::Report {
+fn g15(subject: &str, earlier: &Earlier) -> jdx_err::Report {
     let what = match earlier {
         Earlier::Key(key) => key.to_string(),
         Earlier::All => "the secrets".to_string(),
     };
-    eyre::Report::new(ResolveFailed(format!(
+    jdx_err::Report::new(ResolveFailed(format!(
         "{subject}: not retrying {what}; fnox failed to resolve {} earlier in this run (see above)",
         match earlier {
             Earlier::Key(_) => "it",
@@ -685,7 +685,7 @@ impl SecretBroker {
             })
             .await
             .clone()
-            .map_err(|m| eyre!("{m}"))?;
+            .map_err(|m| err!("{m}"))?;
         Ok(self.memo_for(opened))
     }
 

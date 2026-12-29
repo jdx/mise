@@ -8,8 +8,8 @@ use crate::config::config_file::ConfigFile;
 use crate::config::{Config, Settings, SettingsExt};
 use crate::task::task_list::GlobalTasks;
 use crate::task::{Task, TaskLoadContext};
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 

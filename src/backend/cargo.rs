@@ -3,8 +3,7 @@ use std::path::PathBuf;
 use std::{fmt::Debug, sync::Arc};
 
 use async_trait::async_trait;
-use color_eyre::Section;
-use eyre::{WrapErr, bail, eyre};
+use jdx_err::{WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 use serde_json::Deserializer;
 use url::Url;
@@ -191,11 +190,11 @@ impl Backend for CargoBackend {
         &self.ba
     }
 
-    fn get_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["rust"])
     }
 
-    fn get_optional_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_optional_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["cargo-binstall", "sccache"])
     }
 
@@ -241,7 +240,10 @@ impl Backend for CargoBackend {
         Ok(Some(hash::hash_to_str(&(selected.name, index, has_token))))
     }
 
-    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         if self.git_url().is_some() {
             // TODO: maybe fetch tags/branches from git?
             return Ok(vec![VersionInfo {
@@ -265,7 +267,7 @@ impl Backend for CargoBackend {
         &self,
         _config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         if self.git_url().is_some() {
             return Ok(None);
         }
@@ -470,7 +472,7 @@ impl CargoBackend {
             } else if let Some(tag) = tv.version.strip_prefix("tag:") {
                 cmd = cmd.arg(format!("--tag={tag}"));
             } else if tv.version != "HEAD" {
-                Err(eyre!("Invalid cargo git version: {}", tv.version).note(
+                Err(err!("Invalid cargo git version: {}", tv.version).note(
                     r#"You can specify "rev:", "branch:", or "tag:", e.g.:
       * mise use cargo:eza-community/eza@tag:v0.18.0
       * mise use cargo:eza-community/eza@branch:main"#,
@@ -731,12 +733,12 @@ pub async fn crates_io_versions(name: &str) -> Result<Vec<VersionInfo>> {
     parse_crate_versions(&response)
 }
 
-fn get_crate_url(name: &str) -> eyre::Result<Url> {
+fn get_crate_url(name: &str) -> jdx_err::Result<Url> {
     Ok(Url::parse("https://index.crates.io/")?.join(&crate_index_path(name)?)?)
 }
 
 /// Where a crate's entry sits within a registry index.
-fn crate_index_path(name: &str) -> eyre::Result<String> {
+fn crate_index_path(name: &str) -> jdx_err::Result<String> {
     if name.is_empty() || !name.is_ascii() {
         bail!("invalid Cargo crate name: {name:?}");
     }
@@ -749,7 +751,7 @@ fn crate_index_path(name: &str) -> eyre::Result<String> {
     })
 }
 
-fn parse_crate_versions(response: &str) -> eyre::Result<Vec<VersionInfo>> {
+fn parse_crate_versions(response: &str) -> jdx_err::Result<Vec<VersionInfo>> {
     let mut versions = vec![];
     for version in Deserializer::from_str(response).into_iter::<CrateVersion>() {
         let version = version?;

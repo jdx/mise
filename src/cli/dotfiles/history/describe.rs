@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::system::history::checkpoint::annotate;
 use crate::system::history::store::{Annotation, DescriptionSource};

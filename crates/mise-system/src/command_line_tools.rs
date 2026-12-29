@@ -8,7 +8,7 @@
 //! and removes the marker.
 use std::path::Path;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 /// Where the tools live once installed.
 pub const INSTALL_DIR: &str = "/Library/Developer/CommandLineTools";

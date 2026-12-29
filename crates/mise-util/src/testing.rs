@@ -164,7 +164,7 @@ pub(crate) fn reset_settings(overrides: Option<mise_settings::SettingsPartial>) 
 /// count requests and stored files, which generate mode, the default, shares
 /// and skips.
 #[cfg(test)]
-fn load_test_defaults() -> eyre::Result<std::sync::Arc<mise_settings::Settings>> {
+fn load_test_defaults() -> jdx_err::Result<std::sync::Arc<mise_settings::Settings>> {
     use confique::{Config, Layer};
     let mut partial = mise_settings::SettingsPartial::empty();
     partial.lockfile_mode = Some("merge".into());

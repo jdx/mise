@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use super::layout::{Located, Roots};
 use crate::history::shadow::HistoryRepo;
@@ -41,7 +41,7 @@ impl ShareReport {
 /// Live directory enumeration is never the authority for a saved version.
 pub(crate) fn current(repo: &HistoryRepo, tracked: &TrackedSet) -> Result<ShareReport> {
     if !tracked.invalid.is_empty() {
-        eyre::bail!("invalid dotfile declarations; correct them before publishing");
+        jdx_err::bail!("invalid dotfile declarations; correct them before publishing");
     }
     let mut report = ShareReport::default();
     let Some(head) = repo.ref_oid(HistoryRepo::HISTORY_REF)? else {

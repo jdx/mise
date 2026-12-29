@@ -110,7 +110,7 @@ pub struct VersionConstraint {
 }
 
 impl VersionConstraint {
-    pub(crate) fn parse(s: &str) -> eyre::Result<Self> {
+    pub(crate) fn parse(s: &str) -> jdx_err::Result<Self> {
         let s = s.trim();
         let (op, rest) = if let Some(r) = s.strip_prefix(">=") {
             (VersionOp::AtLeast, r)
@@ -126,7 +126,7 @@ impl VersionConstraint {
             (VersionOp::AtLeast, s)
         };
         let version = Versioning::new(rest.trim())
-            .ok_or_else(|| eyre::eyre!("invalid version constraint '{s}'"))?;
+            .ok_or_else(|| jdx_err::err!("invalid version constraint '{s}'"))?;
         Ok(Self { op, version })
     }
 
@@ -190,15 +190,15 @@ pub struct DepStatus {
 }
 
 impl TryFrom<vfox::SystemDependency> for SystemDep {
-    type Error = eyre::Error;
+    type Error = jdx_err::Error;
 
-    fn try_from(d: vfox::SystemDependency) -> eyre::Result<Self> {
+    fn try_from(d: vfox::SystemDependency) -> jdx_err::Result<Self> {
         let check = match (&d.bin, &d.pkgconfig, &d.sharedlib, &d.command) {
             (Some(b), None, None, None) => SystemDepCheck::Bin(b.clone()),
             (None, Some(p), None, None) => SystemDepCheck::PkgConfig(p.clone()),
             (None, None, Some(s), None) => SystemDepCheck::SharedLib(s.clone()),
             (None, None, None, Some(c)) => SystemDepCheck::Command(c.clone()),
-            _ => eyre::bail!(
+            _ => jdx_err::bail!(
                 "systemDependencies entry must set exactly one of bin/pkgconfig/sharedlib/command"
             ),
         };
@@ -730,10 +730,10 @@ mod tests {
         async fn installed(
             &self,
             _pkgs: &[PackageRequest],
-        ) -> eyre::Result<Vec<crate::packages::PackageStatus>> {
+        ) -> jdx_err::Result<Vec<crate::packages::PackageStatus>> {
             Ok(vec![])
         }
-        async fn available(&self, names: &[String]) -> eyre::Result<Vec<bool>> {
+        async fn available(&self, names: &[String]) -> jdx_err::Result<Vec<bool>> {
             *self.queries.lock().unwrap() += 1;
             Ok(names.iter().map(|n| self.stock.contains(n)).collect())
         }
@@ -741,7 +741,7 @@ mod tests {
             &self,
             _pkgs: &[PackageRequest],
             _opts: &crate::packages::InstallOpts,
-        ) -> eyre::Result<()> {
+        ) -> jdx_err::Result<()> {
             Ok(())
         }
     }
@@ -909,17 +909,17 @@ mod tests {
             async fn installed(
                 &self,
                 _pkgs: &[PackageRequest],
-            ) -> eyre::Result<Vec<crate::packages::PackageStatus>> {
+            ) -> jdx_err::Result<Vec<crate::packages::PackageStatus>> {
                 Ok(vec![])
             }
-            async fn available(&self, _names: &[String]) -> eyre::Result<Vec<bool>> {
-                eyre::bail!("apt-cache not found")
+            async fn available(&self, _names: &[String]) -> jdx_err::Result<Vec<bool>> {
+                jdx_err::bail!("apt-cache not found")
             }
             async fn install(
                 &self,
                 _pkgs: &[PackageRequest],
                 _opts: &crate::packages::InstallOpts,
-            ) -> eyre::Result<()> {
+            ) -> jdx_err::Result<()> {
                 Ok(())
             }
         }

@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 #[cfg(nix_store)]
 mod system;
@@ -8,7 +8,7 @@ mod system;
 /// finish a setup or teardown instead of seeing an unknown command.
 #[cfg(all(nix_platform, not(nix_store)))]
 mod system {
-    use eyre::{Result, bail};
+    use jdx_err::{Result, bail};
 
     fn unavailable(command: &str) -> Result<()> {
         bail!(
@@ -153,7 +153,7 @@ impl Gc {
             crate::backend::NixRoot::prune_store(self.dry_run)
         });
         #[cfg(not(nix_store))]
-        eyre::bail!(
+        jdx_err::bail!(
             "Nix store cleanup requires mise's Nix backend (Linux or macOS, built with the `nix` feature)"
         );
     }
@@ -185,7 +185,7 @@ struct Repair {
 
 impl Repair {
     fn run(self) -> Result<()> {
-        eyre::ensure!(
+        jdx_err::ensure!(
             !self.dry_run,
             "--dry-run is not supported for `mise nix store repair`"
         );
@@ -194,7 +194,7 @@ impl Repair {
             crate::backend::NixRoot::repair_store_object(&self.path)
         });
         #[cfg(not(nix_store))]
-        eyre::bail!(
+        jdx_err::bail!(
             "cannot repair {}: the Nix store requires mise's Nix backend (Linux or macOS, built with the `nix` feature)",
             self.path
         );
@@ -222,7 +222,7 @@ struct ForgetReceipt {
 
 impl ForgetReceipt {
     fn run(self) -> Result<()> {
-        eyre::ensure!(
+        jdx_err::ensure!(
             !self.dry_run,
             "--dry-run is not supported for `mise nix store forget-receipt`"
         );
@@ -236,7 +236,7 @@ impl ForgetReceipt {
             Ok(())
         });
         #[cfg(not(nix_store))]
-        eyre::bail!(
+        jdx_err::bail!(
             "cannot forget receipt {}: the Nix store requires mise's Nix backend (Linux or macOS, built with the `nix` feature)",
             self.selection
         );

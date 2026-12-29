@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::dirs::*;
 use crate::file;
-use eyre::Result;
+use jdx_err::Result;
 
 pub async fn run() {
     tokio::join!(

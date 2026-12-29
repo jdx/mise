@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 pub use std::time::Duration;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use jiff::{Span, Timestamp, ZonedDateTime, civil::date};
 
 pub const HOURLY: Duration = Duration::from_secs(60 * 60);

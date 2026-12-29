@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::bail;
+use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
-use eyre::Result;
+use jdx_err::Result;
 use mise_util::cmd::CmdLineRunner;
 
 struct ResolvedForeignPackage {
@@ -200,7 +200,7 @@ impl SystemPackageManager for AurManager {
         }
         let helper = self
             .helper()
-            .ok_or_else(|| eyre::eyre!(self.unavailable_reason()))?;
+            .ok_or_else(|| jdx_err::err!(self.unavailable_reason()))?;
         super::pacman::check_upgrade_not_failed()?;
         let full_upgrade = super::pacman::full_upgrade_enabled();
         // Upgrade repository packages with pacman itself: a helper's `-Syu`

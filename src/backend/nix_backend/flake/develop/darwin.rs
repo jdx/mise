@@ -1,7 +1,7 @@
 use super::super::runtime;
-use eyre::{Result, WrapErr};
 use jdix_nix_build::{BuildError, DevShellPlan};
 use jdix_store::source::LargeSource;
+use jdx_err::{Result, WrapErr};
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;

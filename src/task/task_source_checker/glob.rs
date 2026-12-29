@@ -1,8 +1,8 @@
 use super::matcher::pattern_from_path;
 use super::pruner::DirPruner;
-use eyre::{Result, bail};
 use ignore::overrides::{Override, OverrideBuilder};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::{DirEntry, Error as WalkError, WalkDir};

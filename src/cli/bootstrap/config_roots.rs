@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use eyre::Result;
+use jdx_err::Result;
 use serde::Serialize;
 
 use crate::config::{self, Config};

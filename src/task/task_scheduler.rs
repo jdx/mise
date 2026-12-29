@@ -1,8 +1,8 @@
 use crate::cmd::CmdLineRunner;
 use crate::config::Config;
 use crate::task::{Deps, Task};
-use eyre::Result;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use jdx_err::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::{Mutex, Semaphore, mpsc};
@@ -475,7 +475,7 @@ mod tests {
         let job_mutex = mutex.clone();
         pending_jobs.push(async move {
             drop(job_mutex.lock().await);
-            Ok::<(), eyre::Report>(())
+            Ok::<(), jdx_err::Report>(())
         });
         // Poll once so the job is queued on the mutex ahead of the loop body.
         assert!(pending_jobs.next().now_or_never().is_none());

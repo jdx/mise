@@ -17,8 +17,8 @@ use crate::toolset::{ResolveOptions, ToolRequest, ToolVersion, ToolVersionOption
 use crate::ui::progress_report::SingleReport;
 use crate::{dirs, env, file, github, plugins};
 use async_trait::async_trait;
-use eyre::{Context, Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Context, Result, bail};
 use xx::regex;
 
 mod nightly_channel;
@@ -42,7 +42,7 @@ fn parse_channel_manifest_date(manifest: &str, channel: &str) -> Result<jiff::ci
     let date = manifest
         .get("date")
         .and_then(toml::Value::as_str)
-        .ok_or_else(|| eyre::eyre!("Rust {channel} channel manifest is missing its date"))?;
+        .ok_or_else(|| jdx_err::err!("Rust {channel} channel manifest is missing its date"))?;
     date.parse::<jiff::civil::Date>()
         .wrap_err_with(|| format!("invalid Rust {channel} channel manifest date: {date}"))
 }
@@ -59,7 +59,7 @@ fn parse_stable_manifest_version(manifest: &str) -> Result<String> {
         .and_then(toml::Value::as_str)
         .and_then(|v| v.split_whitespace().next())
         .filter(|v| regex!(r"^\d+\.\d+\.\d+$").is_match(v))
-        .ok_or_else(|| eyre::eyre!("Rust stable channel manifest is missing its version"))?;
+        .ok_or_else(|| jdx_err::err!("Rust stable channel manifest is missing its version"))?;
     Ok(version.to_string())
 }
 
@@ -680,7 +680,7 @@ impl RustPlugin {
         let exit_code = result.status.code().unwrap_or(-1);
         if exit_code != 0 && exit_code != 100 {
             let stderr = String::from_utf8_lossy(&result.stderr);
-            eyre::bail!(
+            jdx_err::bail!(
                 "command [\"rustup\", \"check\"] exited with code {}. stderr: {}",
                 exit_code,
                 stderr.trim()
@@ -1344,10 +1344,9 @@ fn toolchain_str(toolchain: &toml::Value, key: &str) -> Result<Option<String>> {
     toolchain
         .get(key)
         .map(|value| {
-            value
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| eyre::eyre!("rust-toolchain.toml: toolchain.{key} must be a string"))
+            value.as_str().map(str::to_string).ok_or_else(|| {
+                jdx_err::err!("rust-toolchain.toml: toolchain.{key} must be a string")
+            })
         })
         .transpose()
 }
@@ -1366,7 +1365,9 @@ fn toolchain_str_array(toolchain: &toml::Value, key: &str) -> Result<Option<Vec<
                         .collect::<Option<Vec<_>>>()
                 })
                 .ok_or_else(|| {
-                    eyre::eyre!("rust-toolchain.toml: toolchain.{key} must be an array of strings")
+                    jdx_err::err!(
+                        "rust-toolchain.toml: toolchain.{key} must be an array of strings"
+                    )
                 })
         })
         .transpose()

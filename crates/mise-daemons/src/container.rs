@@ -9,8 +9,8 @@
 //! Everything else (ports, exports, proxy, readiness, supervision, logs) is the
 //! custom-daemon path, so a container gets the same per-worktree ports and
 //! exported variables as any other daemon.
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -109,13 +109,13 @@ impl Runtime {
     fn program(self) -> Result<PathBuf> {
         if let Some(program) = std::env::var_os(RUNTIME_ENV).filter(|v| !v.is_empty()) {
             return which::which(&program).map_err(|_| {
-                eyre::eyre!("{RUNTIME_ENV} is {program:?}, which was not found on PATH")
+                jdx_err::err!("{RUNTIME_ENV} is {program:?}, which was not found on PATH")
             });
         }
         self.candidates()
             .iter()
             .find_map(|name| which::which(name).ok())
-            .ok_or_else(|| eyre::eyre!("{}", self.missing_program()))
+            .ok_or_else(|| jdx_err::err!("{}", self.missing_program()))
     }
 
     fn missing_program(self) -> String {
@@ -313,7 +313,7 @@ fn port_number(name: &str, key: &str, value: &toml::Value) -> Result<u16> {
         .as_integer()
         .and_then(|n| u16::try_from(n).ok())
         .filter(|n| *n > 0)
-        .ok_or_else(|| eyre::eyre!("[daemons.{name}].{key} must be an integer from 1 to 65535"))
+        .ok_or_else(|| jdx_err::err!("[daemons.{name}].{key} must be an integer from 1 to 65535"))
 }
 
 /// A named port becomes a template variable and the middle of an exported
@@ -357,7 +357,7 @@ fn parse_port(name: &str, key: &str, value: &toml::Value) -> Result<PortDecl> {
                 .map(|v| port_number(name, &format!("{at}.container"), v))
                 .transpose()?
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "[daemons.{name}].{at} needs container, the port inside the container"
                     )
                 })?;
@@ -490,7 +490,7 @@ impl Decl {
                         .checked_mul(stride)
                         .and_then(|offset| base.checked_add(offset))
                         .ok_or_else(|| {
-                            eyre::eyre!(
+                            jdx_err::err!(
                                 "[daemons.{name}].ports.{key} base {base} with stride {stride} exceeds 65535 for this worktree; choose a lower base or stride"
                             )
                         })?;
@@ -687,7 +687,7 @@ impl Command {
         match self {
             Self::Argv(argv) => Ok(argv.clone()),
             Self::Line(line) => shell_words::split(line).map_err(|err| {
-                eyre::eyre!("[daemons.{name}].command: {err}; use an array of arguments")
+                jdx_err::err!("[daemons.{name}].command: {err}; use an array of arguments")
             }),
         }
     }
@@ -759,7 +759,7 @@ pub async fn supervise(context: &str) -> Result<i32> {
     // Listen before anything starts, so a stop that comes early is not lost.
     let mut stop = StopRequest::listen()?;
     let rt = launch.runtime.program().map_err(|err| {
-        eyre::eyre!(
+        jdx_err::err!(
             "daemon container {name} needs a container runtime, but {err}. Install Docker, Podman or WSL 2.9.3 or later (for wslc), set runtime on the daemon, or set {RUNTIME_ENV}."
         )
     })?;
@@ -780,7 +780,7 @@ pub async fn supervise(context: &str) -> Result<i32> {
         // is what creating it here is meant to avoid.
         if !dir.exists() {
             std::fs::create_dir_all(dir)
-                .map_err(|err| eyre::eyre!("creating {}: {err}", dir.display()))?;
+                .map_err(|err| jdx_err::err!("creating {}: {err}", dir.display()))?;
         }
     }
     let mut run = Command::new(&rt);

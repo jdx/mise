@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::host::Config;
 use crate::managed_files::{ManagedDirectoryRequest, ManagedFileRequest, ManagedState};
@@ -585,7 +585,7 @@ fn edit_opts(opts: &UnapplyOpts) -> edits::UnapplyOpts {
 
 /// The reason one entry was refused, without the heading and entry prefix the
 /// domain planners add when they report a batch.
-fn skip_reason(error: &eyre::Report) -> String {
+fn skip_reason(error: &jdx_err::Report) -> String {
     let text = format!("{error}");
     let line = text.lines().next_back().unwrap_or_default().trim();
     line.find("\": ")

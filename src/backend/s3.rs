@@ -56,7 +56,7 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::primitives::ByteStream;
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,7 +78,7 @@ struct S3Url {
 impl S3Url {
     /// Parse an S3 URL like "s3://bucket/path/to/object?region=us-west-2"
     fn parse(url_str: &str) -> Result<Self> {
-        let url = Url::parse(url_str).map_err(|e| eyre!("Invalid S3 URL: {e}"))?;
+        let url = Url::parse(url_str).map_err(|e| err!("Invalid S3 URL: {e}"))?;
 
         if url.scheme() != "s3" {
             bail!("URL must use s3:// scheme, got: {}", url.scheme());
@@ -86,7 +86,7 @@ impl S3Url {
 
         let bucket = url
             .host_str()
-            .ok_or_else(|| eyre!("S3 URL must include bucket name"))?
+            .ok_or_else(|| err!("S3 URL must include bucket name"))?
             .to_string();
 
         if bucket.is_empty() {
@@ -226,13 +226,13 @@ impl S3Backend {
     /// Built in one place so the dry-run check and the install itself cannot drift apart.
     /// Names the platform it looked for and the ones the tool does declare, because the fix is
     /// usually to add that key rather than to pick a different tool.
-    fn missing_url_error(&self, opts: &S3Options<'_>) -> eyre::Report {
+    fn missing_url_error(&self, opts: &S3Options<'_>) -> jdx_err::Report {
         let platform_key = self.get_platform_key();
         let available = opts.url_platforms();
         if available.is_empty() {
-            eyre::eyre!("S3 backend requires 'url' option")
+            jdx_err::err!("S3 backend requires 'url' option")
         } else {
-            eyre::eyre!(
+            jdx_err::err!(
                 "No URL for platform {platform_key}. Available: {}. \
                  Provide 'url' or add 'platforms.{platform_key}.url'",
                 available.join(", ")
@@ -336,7 +336,7 @@ impl S3Backend {
         version_regex: &str,
     ) -> Result<Vec<String>> {
         let regex =
-            Regex::new(version_regex).map_err(|e| eyre!("Invalid version_regex pattern: {e}"))?;
+            Regex::new(version_regex).map_err(|e| err!("Invalid version_regex pattern: {e}"))?;
 
         let mut versions = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -416,7 +416,7 @@ impl S3Backend {
             // Extract bucket from url option
             let url_template = opts
                 .url()
-                .ok_or_else(|| eyre!("S3 backend requires 'url' option for version listing"))?;
+                .ok_or_else(|| err!("S3 backend requires 'url' option for version listing"))?;
             let s3_url = S3Url::parse(&url_template)?;
 
             let client = self.get_client(&opts).await?;
@@ -453,7 +453,7 @@ impl S3Backend {
             ctx.pr.set_message(format!("checksum {filename}"));
             let (algo, check) = checksum
                 .split_once(':')
-                .ok_or_else(|| eyre!("Invalid checksum format: {checksum}"))?;
+                .ok_or_else(|| err!("Invalid checksum format: {checksum}"))?;
             hash::ensure_checksum(file_path, check, Some(ctx.pr.as_ref()), algo)?;
         } else if lockfile_enabled {
             ctx.pr.set_message(format!("generate checksum {filename}"));
@@ -466,7 +466,7 @@ impl S3Backend {
             ctx.pr.set_message(format!("verify size {filename}"));
             let actual_size = file_path.metadata()?.len();
             if actual_size != expected_size {
-                return Err(eyre!(
+                return Err(err!(
                     "Size mismatch for {filename}: expected {expected_size}, got {actual_size}"
                 ));
             }
@@ -565,7 +565,7 @@ fn stage_download(dest: &Path) -> Result<StagedDownload> {
 /// whole object has been downloaded.
 fn persist_download(staged: StagedDownload, dest: &Path) -> Result<()> {
     std::fs::rename(&staged.file, dest).map_err(|err| {
-        eyre!(
+        err!(
             "failed to move {} to {}: {err}",
             file::display_path(&staged.file),
             file::display_path(dest)
@@ -590,7 +590,7 @@ async fn write_body(
     while let Some(chunk) = body
         .try_next()
         .await
-        .map_err(|e| eyre!("Failed to read S3 response body: {e}"))?
+        .map_err(|e| err!("Failed to read S3 response body: {e}"))?
     {
         written += chunk.len() as u64;
         if let Some(max) = max_bytes
@@ -608,8 +608,8 @@ async fn write_body(
     Ok(())
 }
 
-fn too_large(s3_url: &S3Url, max_bytes: u64) -> eyre::Report {
-    eyre!(
+fn too_large(s3_url: &S3Url, max_bytes: u64) -> jdx_err::Report {
+    err!(
         "s3://{}/{} is larger than {}",
         s3_url.bucket,
         s3_url.key,
@@ -618,26 +618,26 @@ fn too_large(s3_url: &S3Url, max_bytes: u64) -> eyre::Report {
 }
 
 /// Convert S3 SDK errors to user-friendly error messages
-fn handle_s3_error<E: std::fmt::Debug>(err: E, bucket: &str, key: &str) -> eyre::Report {
+fn handle_s3_error<E: std::fmt::Debug>(err: E, bucket: &str, key: &str) -> jdx_err::Report {
     let err_str = format!("{err:?}");
 
     if err_str.contains("NoSuchKey") {
-        eyre!("S3 object not found: s3://{bucket}/{key}. Check the URL and version.")
+        err!("S3 object not found: s3://{bucket}/{key}. Check the URL and version.")
     } else if err_str.contains("NoSuchBucket") {
-        eyre!("S3 bucket not found: {bucket}. Check the bucket name.")
+        err!("S3 bucket not found: {bucket}. Check the bucket name.")
     } else if err_str.contains("AccessDenied") || err_str.contains("Forbidden") {
-        eyre!(
+        err!(
             "Access denied to S3 bucket '{bucket}'. Check your AWS credentials and IAM permissions.\n\
              Ensure AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are set, or use IAM roles."
         )
     } else if err_str.contains("InvalidAccessKeyId") {
-        eyre!("Invalid AWS access key. Check your AWS_ACCESS_KEY_ID environment variable.")
+        err!("Invalid AWS access key. Check your AWS_ACCESS_KEY_ID environment variable.")
     } else if err_str.contains("SignatureDoesNotMatch") {
-        eyre!("AWS signature mismatch. Check your AWS_SECRET_ACCESS_KEY environment variable.")
+        err!("AWS signature mismatch. Check your AWS_SECRET_ACCESS_KEY environment variable.")
     } else if err_str.contains("timeout") || err_str.contains("Timeout") {
-        eyre!("S3 request timed out. Check your network connection and endpoint URL.")
+        err!("S3 request timed out. Check your network connection and endpoint URL.")
     } else {
-        eyre!("S3 error: {err:?}")
+        err!("S3 error: {err:?}")
     }
 }
 
@@ -718,7 +718,7 @@ impl Backend for S3Backend {
         let opts = S3Options::new(&raw_opts);
 
         let Some(url) = self.lock_url_for_target(&opts, tv, target) else {
-            return Err(eyre!(
+            return Err(err!(
                 "no URL configured for {} on {}; skipping",
                 self.ba.full(),
                 target.to_key()

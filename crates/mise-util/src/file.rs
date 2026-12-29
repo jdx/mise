@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bzip2::read::BzDecoder;
-use eyre::bail;
-use eyre::{Context, Result};
 use flate2::read::GzDecoder;
 use itertools::Itertools;
+use jdx_err::bail;
+use jdx_err::{Context, Result};
 use jdx_tar::{Archive, EntryType, SkipReason, UnpackOptions};
 use path_absolutize::Absolutize;
 use sha2::{Digest, Sha256};
@@ -174,7 +174,7 @@ pub fn remove_all<P: AsRef<Path>>(path: P) -> Result<()> {
                     path,
                     &e,
                 );
-                eyre::eyre!(e).wrap_err(msg)
+                jdx_err::err!(e).wrap_err(msg)
             })?;
         }
         _ => {}
@@ -945,7 +945,7 @@ fn prepare_replacement<C: AsRef<[u8]>>(path: &Path, contents: C) -> Result<Prepa
     let path = target.as_path();
     let parent = path
         .parent()
-        .ok_or_else(|| eyre::eyre!("path has no parent: {}", display_path(path)))?;
+        .ok_or_else(|| jdx_err::err!("path has no parent: {}", display_path(path)))?;
     let prefix = format!(
         ".{}.",
         path.file_name().unwrap_or_default().to_string_lossy()
@@ -1086,8 +1086,8 @@ pub fn read_to_string<P: AsRef<Path>>(path: P) -> Result<String> {
 /// while keeping the cost of a hostile file small.
 pub const CONFIG_FILE_LIMIT: u64 = 16 * 1024 * 1024;
 
-fn config_file_too_large(path: &Path) -> eyre::Report {
-    eyre::eyre!(
+fn config_file_too_large(path: &Path) -> jdx_err::Report {
+    jdx_err::err!(
         "not reading {}: it is larger than {} MiB, the most mise reads from a config file",
         path.display_user(),
         CONFIG_FILE_LIMIT / 1024 / 1024
@@ -4619,7 +4619,7 @@ pub fn unzip(archive: &Path, dest: &Path, opts: &ExtractOptions<'_>) -> Result<(
         for i in 0..zip.len() {
             declared = declared.saturating_add(zip.by_index_raw(i).wrap_err_with(err)?.size());
             if declared > limit {
-                return Err(eyre::Report::new(extract_limit_error(limit)).wrap_err(err()));
+                return Err(jdx_err::Report::new(extract_limit_error(limit)).wrap_err(err()));
             }
         }
         extract_zip(&mut zip, dest).wrap_err_with(err)?;
@@ -5247,8 +5247,8 @@ fn ensure_symlinks_stay_within_steps(root: &Path, mut steps: u64) -> Result<()> 
     Ok(())
 }
 
-fn link_check_over_budget(root: &Path) -> eyre::Report {
-    eyre::eyre!(
+fn link_check_over_budget(root: &Path) -> jdx_err::Report {
+    jdx_err::err!(
         "the symlinks in {} take too long to check (more than {LINK_CHECK_STEPS} steps), so the archive is refused",
         display_path(root)
     )
@@ -5359,7 +5359,7 @@ pub fn rebase_guest_rootfs_absolute_symlinks(root: &Path) -> Result<()> {
                     } else {
                         let target = target.strip_prefix(Path::new("/")).unwrap();
                         let target = target.to_str().ok_or_else(|| {
-                            eyre::eyre!(
+                            jdx_err::err!(
                                 "absolute symlink target is not valid UTF-8: {}",
                                 path.display()
                             )
@@ -5689,7 +5689,7 @@ pub fn clone_dir(from: &PathBuf, to: &PathBuf) -> Result<()> {
         let output = cmd!("robocopy", from, to, "/MIR").unchecked().run()?;
         // A negative code is a crash such as an access violation, not a copy result.
         if !matches!(output.status.code(), Some(0..=7)) {
-            eyre::bail!("robocopy failed with {}", output.status);
+            jdx_err::bail!("robocopy failed with {}", output.status);
         }
     } else {
         cmd!("cp", "--reflink=auto", "-r", from, to).run()?;
@@ -5979,7 +5979,7 @@ fn archive_content_files_zip(
             continue;
         }
         let enclosed_name = file.enclosed_name().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "content-level SLSA verification rejected unsafe zip path: {}",
                 file.name().as_deref().unwrap_or("<unreadable name>")
             )
@@ -6000,7 +6000,7 @@ fn archive_content_files_zip(
 /// declares.
 fn sha256_reader(reader: &mut impl Read, size: u64, budget: &mut u64) -> Result<String> {
     let over_budget = || {
-        eyre::eyre!(
+        jdx_err::err!(
             "content-level SLSA verification rejected an archive that unpacks to more than {ARCHIVE_CONTENT_MAX_RATIO} times its size"
         )
     };

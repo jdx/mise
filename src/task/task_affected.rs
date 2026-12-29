@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use serde::{Serialize, Serializer};
 
 use crate::config::Config;
@@ -312,7 +312,7 @@ impl<'a> AffectedRepos<'a> {
             .iter()
             .chain(config.project_root.iter())
             .find_map(|dir| checkout_root(dir, None))
-            .ok_or_else(|| eyre!("--affected needs a Git repository"))?;
+            .ok_or_else(|| err!("--affected needs a Git repository"))?;
         let mut changes = revisions.changed_paths(&root)?;
         add_submodule_changes(&root, &mut changes, 0);
         Ok(Self {

@@ -9,9 +9,9 @@ use crate::backend::{
     nix_backend::{admission::admit, cache_transport, nixpkgs as inputs, private},
 };
 use crate::{file, hash};
-use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_core::{PackageEnvironment, PackageRequest};
 use jdix_lib::nix::nixpkgs::{self, LargeSource, Output};
+use jdx_err::{Result, WrapErr, ensure, err};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -25,7 +25,7 @@ fn system() -> Result<&'static str> {
         ("aarch64", "linux") => Ok("aarch64-linux"),
         ("x86_64", "macos") => Ok("x86_64-darwin"),
         ("aarch64", "macos") => Ok("aarch64-darwin"),
-        _ => eyre::bail!("unsupported Nix package system"),
+        _ => jdx_err::bail!("unsupported Nix package system"),
     }
 }
 
@@ -33,7 +33,7 @@ fn locked_hash(group: &NixGroup) -> Result<&str> {
     let first = group
         .outputs
         .first()
-        .ok_or_else(|| eyre!("empty locked Nix group"))?;
+        .ok_or_else(|| err!("empty locked Nix group"))?;
     ensure!(
         group
             .outputs
@@ -175,7 +175,7 @@ pub(crate) fn collection_receipt(
     deadline: Option<std::time::Instant>,
 ) -> Result<(PathBuf, BTreeSet<String>)> {
     let (receipt, _) =
-        read_receipt_at(parent, path)?.ok_or_else(|| eyre!("missing Nix package receipt"))?;
+        read_receipt_at(parent, path)?.ok_or_else(|| err!("missing Nix package receipt"))?;
     ensure!(
         receipt_path(parent, &receipt.group)? == path
             && has_group_marker(&receipt.root, path)?
@@ -327,7 +327,7 @@ fn read(parent: &Path, group: &NixGroup) -> Result<Option<PackageEnvironment>> {
         Installation::Ready(env) => Ok(Some(env)),
         Installation::Absent => Ok(None),
         Installation::Damaged(..) => {
-            eyre::bail!("modified Nix package group. Run `mise install` to repair it")
+            jdx_err::bail!("modified Nix package group. Run `mise install` to repair it")
         }
     }
 }
@@ -372,7 +372,7 @@ fn check_requests(group: &NixGroup, requests: &[PackageRequest]) -> Result<()> {
         let dev = records.next_if(|record| record.output == "dev");
         let out = records
             .next()
-            .ok_or_else(|| eyre!("missing nix:{attr} output"))?;
+            .ok_or_else(|| err!("missing nix:{attr} output"))?;
         ensure!(
             out.output == "out"
                 && !out.version.is_empty()
@@ -410,7 +410,7 @@ pub(super) fn develop(
 ) -> Result<jdix_nix_build::DevShellLibraries> {
     check_requests(group, requests)?;
     let (receipt, meta) = read_receipt(parent, group)?
-        .ok_or_else(|| eyre!("missing installed Nix packages. Run `mise install`"))?;
+        .ok_or_else(|| err!("missing installed Nix packages. Run `mise install`"))?;
     // The caller holds NixRoot. Lease the exact generation before hashing.
     // Repair publishes a new generation and preserves existing readers.
     let prefix = receipt.root.clone();
@@ -420,13 +420,13 @@ pub(super) fn develop(
         .open(&prefix)
     {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            eyre::bail!("missing Nix package group. Run `mise install` to repair it")
+            jdx_err::bail!("missing Nix package group. Run `mise install` to repair it")
         }
         lease => lease?,
     };
     lease.try_lock_shared()?;
     let Installation::Ready(_) = inspect_receipt(parent, receipt, meta)? else {
-        eyre::bail!("modified Nix package group. Run `mise install` to repair it");
+        jdx_err::bail!("modified Nix package group. Run `mise install` to repair it");
     };
     let leased = lease.metadata()?;
     let current = prefix.symlink_metadata()?;
@@ -454,7 +454,7 @@ pub(super) fn environment(
 ) -> Result<PackageEnvironment> {
     check_requests(group, requests)?;
     file::run_blocking(|| {
-        existing(group)?.ok_or_else(|| eyre!("native Nix packages are not installed"))
+        existing(group)?.ok_or_else(|| err!("native Nix packages are not installed"))
     })
 }
 

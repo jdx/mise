@@ -78,7 +78,7 @@ pub(crate) fn validate_remote_git_path(
         .canonicalize()?
         .starts_with(checkout_root.canonicalize()?)
     {
-        eyre::bail!(
+        jdx_err::bail!(
             "remote task path escapes its Git checkout: {}",
             display_path(path)
         );
@@ -86,7 +86,7 @@ pub(crate) fn validate_remote_git_path(
     if metadata.file_type().is_file() || metadata.file_type().is_dir() {
         return Ok(metadata);
     }
-    eyre::bail!(
+    jdx_err::bail!(
         "remote task path is not a regular file or directory: {}",
         display_path(path)
     )
@@ -208,7 +208,7 @@ impl RemoteTaskGit {
                 }
                 if let Err(e) = std::fs::rename(&tmp_destination, destination) {
                     let _ = crate::file::remove_all(&tmp_destination);
-                    return Err(eyre::eyre!(
+                    return Err(jdx_err::err!(
                         "failed to move cloned repo into cache at {}: {e}",
                         display_path(destination)
                     ));

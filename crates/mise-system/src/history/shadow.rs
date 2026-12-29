@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use super::store::{Checkpoint, RootRecord, repo_dir_in};
@@ -288,7 +288,7 @@ fn encryption_cache_key(dir: &Path) -> Result<[u8; 32]> {
     match std::fs::read(&path) {
         Ok(bytes) => bytes
             .try_into()
-            .map_err(|_| eyre::eyre!("invalid encryption cache key: {}", display_path(&path))),
+            .map_err(|_| jdx_err::err!("invalid encryption cache key: {}", display_path(&path))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let key: [u8; 32] = rand::random();
             let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
@@ -514,7 +514,7 @@ impl HistoryRepo {
             Ok(format!(
                 "{label}/{}",
                 rel.to_str()
-                    .ok_or_else(|| eyre::eyre!("non-UTF-8 tracked path"))?
+                    .ok_or_else(|| jdx_err::err!("non-UTF-8 tracked path"))?
                     .replace('\\', "/")
             ))
         };
@@ -602,7 +602,9 @@ impl HistoryRepo {
                                                     interactive,
                                                 )?
                                                 .ok_or_else(|| {
-                                                    eyre::eyre!("invalid encrypted-file recipient")
+                                                    jdx_err::err!(
+                                                        "invalid encrypted-file recipient"
+                                                    )
                                                 })
                                             })
                                             .collect::<Result<Vec<_>>>()?,
@@ -751,7 +753,7 @@ impl HistoryRepo {
                 Ok(Overlay {
                     path: rel
                         .to_str()
-                        .ok_or_else(|| eyre::eyre!("non-UTF-8 tracked path"))?
+                        .ok_or_else(|| jdx_err::err!("non-UTF-8 tracked path"))?
                         .replace('\\', "/"),
                     object: Some((mode.into(), oid)),
                 })
@@ -1267,7 +1269,9 @@ impl HistoryRepo {
                             .is_some_and(|rest| rest.starts_with('/'))
                 });
                 let deleted_here = parent_trees.iter().try_fold(false, |found, parent| {
-                    Ok::<_, eyre::Report>(found || parent.lookup_entry_by_path(&stream)?.is_some())
+                    Ok::<_, jdx_err::Report>(
+                        found || parent.lookup_entry_by_path(&stream)?.is_some(),
+                    )
                 })?;
                 if !held && !deleted_here {
                     coverage.omitted.push(super::store::PathReason {
@@ -1521,7 +1525,7 @@ impl HistoryRepo {
             .trim()
             .parse()?;
         if size > limit {
-            eyre::bail!("object exceeds the encrypted content size limit");
+            jdx_err::bail!("object exceeds the encrypted content size limit");
         }
         self.cat_object(oid)
     }
@@ -2236,7 +2240,7 @@ impl HistoryRepo {
         commit: &str,
         expected: Option<&str>,
     ) -> Result<()> {
-        eyre::ensure!(
+        jdx_err::ensure!(
             matches!(commit.len(), 40 | 64),
             "unsupported Git object id: {commit}"
         );
@@ -2299,7 +2303,7 @@ impl HistoryRepo {
         let tree = fields
             .next()
             .filter(|tree| !tree.is_empty())
-            .ok_or_else(|| eyre::eyre!("Git did not return a merged tree"))?
+            .ok_or_else(|| jdx_err::err!("Git did not return a merged tree"))?
             .to_owned();
         let conflicts = fields
             .filter(|path| !path.is_empty())
@@ -2500,7 +2504,7 @@ impl HistoryRepo {
             return Ok(());
         }
         let url = url::Url::from_file_path(destination)
-            .map_err(|_| eyre::eyre!("cannot address {}", display_path(destination)))?;
+            .map_err(|_| jdx_err::err!("cannot address {}", display_path(destination)))?;
         self.git.run(PlumbingCall::new([
             // the user's configuration is not read, so `GIT_PROTOCOL_FROM_USER=0`
             // would otherwise refuse the file transport of this private copy
@@ -2532,7 +2536,7 @@ impl HistoryRepo {
     ) -> Result<()> {
         let head = self
             .ref_oid(Self::HISTORY_REF)?
-            .ok_or_else(|| eyre::eyre!("no history to annotate"))?;
+            .ok_or_else(|| jdx_err::err!("no history to annotate"))?;
         if !self
             .rev_list(&head, usize::MAX)?
             .iter()
@@ -3383,7 +3387,7 @@ mod tests {
     /// checkpoint's mode, so a rollback does not recreate it private.
     #[cfg(unix)]
     #[test]
-    fn read_meta_takes_a_directory_mode_from_its_governing_stream_only() -> eyre::Result<()> {
+    fn read_meta_takes_a_directory_mode_from_its_governing_stream_only() -> jdx_err::Result<()> {
         use crate::files::{FileMode, FilePolicy};
         use crate::history::checkpoint::test_checkpoint;
         use crate::history::manifest::{Enrollment, Manifest};
@@ -3470,7 +3474,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_meta_preserves_enrollment_after_a_directory_becomes_a_symlink() -> eyre::Result<()> {
+    fn read_meta_preserves_enrollment_after_a_directory_becomes_a_symlink() -> jdx_err::Result<()> {
         use crate::history::checkpoint::test_checkpoint;
         use crate::history::manifest::{Enrollment, Manifest};
         use crate::history::sync::layout::Roots;

@@ -2,8 +2,8 @@ use crate::cache::{CacheManager, CacheManagerBuilder};
 use crate::redactions::strip_url_credentials_in_arg;
 use crate::tokens;
 use crate::{dirs, env};
-use eyre::Result;
 use heck::ToKebabCase;
+use jdx_err::Result;
 use mise_settings::Settings;
 use reqwest::IntoUrl;
 use reqwest::header::HeaderMap;
@@ -197,7 +197,7 @@ fn release_url(api_url: &str, repo: &str, tag: &str) -> String {
 /// this check may be in.
 fn ensure_release_tag(release: ForgejoRelease, repo: &str, tag: &str) -> Result<ForgejoRelease> {
     if tag != "latest" && release.tag_name != tag {
-        eyre::bail!(
+        jdx_err::bail!(
             "refusing Forgejo release {}: the API was asked for {repo}@{tag}; \
              check the host `url_replacements` sends the Forgejo API to",
             release.tag_name

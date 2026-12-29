@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::Serialize;
 
 use super::{
@@ -52,7 +52,7 @@ impl Display for ProjectId {
 }
 
 impl FromStr for ProjectId {
-    type Err = eyre::Report;
+    type Err = jdx_err::Report;
 
     fn from_str(value: &str) -> Result<Self> {
         let Some((provider, local_id)) = value.split_once(':') else {
@@ -776,7 +776,7 @@ impl WorkspaceProjectGraph {
 
             if !self.projects.contains_key(&id) {
                 let root = config.root.clone().ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "workspace project {id:?} is not inferred and requires an explicit root"
                     )
                 })?;
@@ -1366,7 +1366,7 @@ fn parse_dependency_ids(
         .iter()
         .map(|dependency| {
             dependency.parse::<ProjectId>().map_err(|err| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "workspace project {project_id:?} has invalid {field} entry {dependency:?}: {err}"
                 )
             })

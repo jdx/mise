@@ -304,7 +304,7 @@ impl Problem {
 }
 
 /// G18: every problem, with nothing run first.
-pub(crate) fn aggregate_error(problems: &[Problem]) -> eyre::Report {
+pub(crate) fn aggregate_error(problems: &[Problem]) -> jdx_err::Report {
     let mut out = format!("cannot grant secrets ({} problems):", problems.len());
     if problems.len() == 1 {
         out = "cannot grant secrets (1 problem):".to_string();
@@ -314,7 +314,7 @@ pub(crate) fn aggregate_error(problems: &[Problem]) -> eyre::Report {
         out.push_str(&p.render_indented("  "));
     }
     out.push_str("\nRun `mise secrets ls` to see which keys tasks can receive.");
-    eyre::eyre!("{out}")
+    jdx_err::err!("{out}")
 }
 
 /// Why a name cannot be granted: G3, G6 or G12.
@@ -450,7 +450,7 @@ pub struct CliSecretGrant {
 impl CliSecretGrant {
     /// `named` is every task the command line selected (explicit names, globs, `default`,
     /// `--all`), before dependencies are resolved. Fails on a name that cannot be granted.
-    pub fn new(keys: &[String], all: bool, named: &[Task]) -> eyre::Result<Self> {
+    pub fn new(keys: &[String], all: bool, named: &[Task]) -> jdx_err::Result<Self> {
         let mut names = BTreeSet::new();
         let mut errors = vec![];
         for raw in keys {
@@ -462,7 +462,7 @@ impl CliSecretGrant {
             }
         }
         if !errors.is_empty() {
-            eyre::bail!("{}", errors.join("\n"));
+            jdx_err::bail!("{}", errors.join("\n"));
         }
         Ok(Self {
             keys: names,
@@ -520,7 +520,7 @@ pub(crate) fn effective_grant(
 }
 
 /// `--secrets` and `--secrets-all` for `mise x`.
-pub(crate) fn exec_grant(keys: &[String]) -> eyre::Result<SecretGrant> {
+pub(crate) fn exec_grant(keys: &[String]) -> jdx_err::Result<SecretGrant> {
     let mut grant = SecretGrant::default();
     let mut errors = vec![];
     for raw in keys {
@@ -532,7 +532,7 @@ pub(crate) fn exec_grant(keys: &[String]) -> eyre::Result<SecretGrant> {
         }
     }
     if !errors.is_empty() {
-        eyre::bail!("{}", errors.join("\n"));
+        jdx_err::bail!("{}", errors.join("\n"));
     }
     Ok(grant)
 }

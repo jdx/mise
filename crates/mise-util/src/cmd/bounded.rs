@@ -1,6 +1,6 @@
 //! Bounded capture for non-interactive vendor generators and host probes.
 use super::*;
-use eyre::eyre;
+use jdx_err::err;
 use std::sync::atomic::{AtomicUsize, Ordering};
 // `cmd` imports this only for the unix reader, so name it here too.
 use tokio::io::AsyncRead;
@@ -37,7 +37,7 @@ impl CmdLineRunner<'_> {
             // Still busy at the deadline is this deadline's doing, and callers name the
             // setting behind it.
             if is_etxtbsy(&err) && started.elapsed() >= timeout {
-                eyre!(err).wrap_err(format!("timed out after {timeout:?}"))
+                err!(err).wrap_err(format!("timed out after {timeout:?}"))
             } else {
                 err.into()
             }
@@ -153,7 +153,7 @@ struct ChildTree(nix::unistd::Pid);
 impl ChildTree {
     fn new(child: &mut tokio::process::Child) -> Result<Self> {
         Ok(Self(nix::unistd::Pid::from_raw(
-            child.id().ok_or_else(|| eyre!("child has no pid"))? as i32,
+            child.id().ok_or_else(|| err!("child has no pid"))? as i32,
         )))
     }
 }
@@ -199,7 +199,7 @@ impl ChildTree {
             }
             let process = child
                 .raw_handle()
-                .ok_or_else(|| eyre!("child has no handle"))?;
+                .ok_or_else(|| err!("child has no handle"))?;
             if AssignProcessToJobObject(handle, process as _) == 0 {
                 let err = std::io::Error::last_os_error();
                 // A command short enough to have exited already cannot be

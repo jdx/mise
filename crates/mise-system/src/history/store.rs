@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail, eyre};
+use jdx_err::{Result, WrapErr, bail, err};
 use serde::{Deserialize, Serialize};
 
 use super::journal::JournalEntry;
@@ -156,7 +156,7 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut path: Vec<u16> = dir.as_os_str().encode_wide().collect();
         if path.contains(&0) {
-            eyre::bail!("history directory contains a NUL character");
+            jdx_err::bail!("history directory contains a NUL character");
         }
         path.push(0);
         let attributes = SECURITY_ATTRIBUTES {
@@ -270,7 +270,7 @@ pub(crate) fn machine_name_in(state_dir: &Path) -> Result<String> {
     match linked {
         Ok(()) => Ok(name),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            read_machine_name(&path)?.ok_or_else(|| eyre!("{} is empty", display_path(&path)))
+            read_machine_name(&path)?.ok_or_else(|| err!("{} is empty", display_path(&path)))
         }
         Err(err) => Err(err).wrap_err_with(|| format!("writing {}", display_path(&path))),
     }
@@ -686,7 +686,7 @@ impl CommitOperation {
                 .locate(&path)
                 .path()
                 .map(display_path)
-                .ok_or_else(|| eyre!("invalid operation path: {path}"))
+                .ok_or_else(|| err!("invalid operation path: {path}"))
         };
         Ok(Operation {
             id: self.id,
@@ -1303,7 +1303,7 @@ pub(crate) fn resolve_ref(spec: &str, entries: &[Entry]) -> Result<u64> {
             _ => rest
                 .strip_prefix('~')
                 .and_then(|n| n.parse().ok())
-                .ok_or_else(|| eyre!("invalid checkpoint reference {spec:?}"))?,
+                .ok_or_else(|| err!("invalid checkpoint reference {spec:?}"))?,
         };
         return entries
             .iter()
@@ -1311,7 +1311,7 @@ pub(crate) fn resolve_ref(spec: &str, entries: &[Entry]) -> Result<u64> {
             .nth(back)
             .map(|entry| entry.id)
             .ok_or_else(|| {
-                eyre!(
+                err!(
                     "no history checkpoint {spec} (only {} recorded)",
                     entries.len()
                 )
@@ -1321,13 +1321,13 @@ pub(crate) fn resolve_ref(spec: &str, entries: &[Entry]) -> Result<u64> {
         prefix
     } else if !spec.is_empty() && spec.bytes().all(|byte| byte.is_ascii_digit()) {
         let id = spec.parse::<u64>().map_err(|_| {
-            eyre!("invalid checkpoint ID {spec:?}; use commit:<sha> for a numeric commit hash")
+            err!("invalid checkpoint ID {spec:?}; use commit:<sha> for a numeric commit hash")
         })?;
         return entries
             .iter()
             .find(|entry| entry.id == id)
             .map(|entry| entry.id)
-            .ok_or_else(|| eyre!("no history checkpoint matches {spec:?}"));
+            .ok_or_else(|| err!("no history checkpoint matches {spec:?}"));
     } else {
         spec
     };

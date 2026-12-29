@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# With `build = true` mise builds a nix: tool that the cache does not have.
+# shellcheck source=e2e/fixtures/nix_build_tool.sh
+source "$ROOT/e2e/fixtures/nix_build_tool.sh"
+slot="$MISE_DATA_DIR/installs/nix-sample"
+nixpkgs 1.0
+
+# Off by default. The error has the line to add.
+tool sample
+assert_fail_contains "mise install" 'set `"nix:sample" = { version = "1.0", build = true }`'
+assert_fail_contains "mise install" 'can take long and needs several GB'
+[[ ! -e $slot/1.0/bin ]] || fail "it was installed"
+
+# Only a boolean will do, also as the string that `mise use` writes.
+for value in '"yes"' '[]' 1; do
+  tool sample ", build = $value"
+  assert_fail_contains "mise install" 'the `build` option must be true or false, not '
+done
+tool sample ', build = "false"'
+assert_fail_contains "mise install" "no prebuilt package"
+
+# What was locked as signed is not built with --locked, and the lockfile stays.
+touch mise.lock
+assert_succeed "mise lock --platform linux-x64"
+assert_contains "cat mise.lock" 'nix_record = "nixpkgs-v1-sha256:'
+cp mise.lock signed.lock
+tool sample ', build = "yes"'
+assert_contains "mise lock --platform linux-x64 2>&1" 'the `build` option must be true or false, not '
+assert_succeed "cmp mise.lock signed.lock"
+tool sample ", build = true"
+assert_fail_contains "mise install --locked" 'mise.lock expects a prebuilt one. To build it, run `mise lock nix:sample` first'
+[[ ! -e $slot/1.0/bin ]] || fail "it was built with --locked"
+assert_succeed "cmp mise.lock signed.lock"
+# A record that is not from this nixpkgs is an error, and not replaced by a build.
+sed -i 's/nixpkgs-v1-sha256:..../nixpkgs-v1-sha256:0000/' mise.lock
+cp mise.lock wrong.lock
+assert_fail_contains "mise install" "differs from the verified selection"
+assert_succeed "cmp mise.lock wrong.lock"
+cp signed.lock mise.lock
+# Nor does nix.local_builds = false allow it.
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise install" "nix.local_builds = false forbids"
+
+# Without --locked it is, and mise says what it does.
+out=$(mise install 2>&1) || fail "$out"
+assert_contains "echo '$out'" "building"
+assert_contains "echo '$out'" "mise.lock now says to build it"
+assert "mise x -- sample" "sample 1.0
+from the package"
+assert "cat '$slot/1.0/share/data'" "from the package"
+assert_contains "cat mise.lock" 'nix_record = "nixpkgs-build-v1-sha256:'
+assert_not_contains "cat mise.lock" 'nixpkgs-v1-sha256'
+cp mise.lock build.lock
+# Nothing to do, and locking again changes nothing.
+assert_contains "mise install 2>&1" "all tools are installed"
+assert_succeed "mise lock --platform linux-x64"
+assert_succeed "cmp mise.lock build.lock"
+# Nor does safe mode, which keeps the entry without evaluating it.
+assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
+assert_succeed "cmp mise.lock build.lock"
+
+# Uninstall and install again without a network, from the finished build.
+assert_succeed "mise uninstall nix:sample@1.0"
+[[ ! -e $slot/1.0 ]] || fail "it is still there"
+assert_succeed "MISE_OFFLINE=1 mise install --locked"
+assert_contains "mise x -- sample" "sample 1.0"
+# Also without a lockfile.
+assert_succeed "mise uninstall nix:sample@1.0"
+assert_succeed "MISE_LOCKFILE=0 MISE_OFFLINE=1 mise install"
+assert_contains "mise x -- sample" "sample 1.0"
+
+# A second machine builds from the same lockfile, but only if the option is set.
+mkdir second
+chmod 700 second
+second="MISE_DATA_DIR=$PWD/second MISE_NIX_ROOT=$MISE_NIX_ROOT/2"
+mkdir -m 700 "$MISE_NIX_ROOT/2"
+tool sample
+assert_fail_contains "$second mise install --locked" 'mise.lock expects mise to build nix:sample, but its `build` option is not set'
+tool sample ", build = true"
+assert_succeed "$second mise install --locked"
+assert_contains "$second mise x -- sample" "sample 1.0"
+assert_succeed "cmp mise.lock build.lock"
+# The record names the recipe, so another one is refused.
+sed -i 's/build-v1-sha256:..../build-v1-sha256:0000/' mise.lock
+assert_succeed "$second mise uninstall nix:sample@1.0"
+assert_fail_contains "$second mise install --locked" "differs from the verified selection"
+cp build.lock mise.lock
+
+# An upgrade builds the new version. The old one is there until then.
+nixpkgs 2.0
+assert_succeed "mise upgrade"
+assert_contains "mise x -- sample" "sample 2.0"
+
+# A failed build, and a package without a program, leave nothing.
+rm mise.lock
+for name in broken library; do
+  tool $name ", build = true"
+  assert_fail "mise install"
+  [[ ! -e $MISE_DATA_DIR/installs/nix-$name/1/bin ]] || fail "nix:$name was installed"
+done
+assert_fail_contains "mise install nix:library" "the package has no program to run"

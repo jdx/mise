@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde_json::json;
 
 use crate::cli::system::install;

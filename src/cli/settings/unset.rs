@@ -1,4 +1,4 @@
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use toml_edit::DocumentMut;
 
 use crate::config::settings::SettingsFile;
@@ -124,7 +124,7 @@ fn remove_from_file(mut key: &str, path: &std::path::Path) -> Result<Option<Stri
                 };
                 parent
                     .as_table_like_mut()
-                    .ok_or_else(|| eyre!("Setting [{parent_key}] is not a table"))?
+                    .ok_or_else(|| err!("Setting [{parent_key}] is not a table"))?
             } else {
                 settings
             };

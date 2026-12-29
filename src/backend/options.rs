@@ -7,7 +7,7 @@ use crate::backend::static_helpers::{
 };
 use crate::backend::{http, s3};
 use crate::toolset::ToolVersionOptions;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 /// The ordering policy a backend applies to remote versions.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -267,14 +267,19 @@ pub(crate) fn bool_value_or_default(key: &str, value: &toml::Value, default: boo
     bool_value(key, value).unwrap_or(default)
 }
 
-pub(crate) fn bool_value(key: &str, value: &toml::Value) -> Option<bool> {
-    let parsed = match value {
+/// A boolean, or one of the spellings that a tool option accepts for it.
+pub(crate) fn parse_bool_value(value: &toml::Value) -> Option<bool> {
+    match value {
         toml::Value::Boolean(value) => Some(*value),
         toml::Value::String(value) => parse_bool_str(value),
         toml::Value::Integer(0) => Some(false),
         toml::Value::Integer(1) => Some(true),
         _ => None,
-    };
+    }
+}
+
+pub(crate) fn bool_value(key: &str, value: &toml::Value) -> Option<bool> {
+    let parsed = parse_bool_value(value);
     if parsed.is_none() {
         warn_invalid_bool_value(key, value);
     }

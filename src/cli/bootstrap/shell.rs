@@ -1,7 +1,7 @@
 //! `mise bootstrap mise-shell-activate` and `mise bootstrap user`: mise
 //! activation in shell startup files, and the login shell.
 
-use eyre::Result;
+use jdx_err::Result;
 use serde_json::json;
 
 use super::status::{file_state_display, file_state_json};

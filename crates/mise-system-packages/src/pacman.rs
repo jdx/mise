@@ -4,10 +4,10 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 
 use async_trait::async_trait;
-use eyre::bail;
+use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
-use eyre::Result;
+use jdx_err::Result;
 use mise_settings::Settings;
 use mise_ui::sudo;
 
@@ -311,7 +311,7 @@ async fn concrete_remove_names(pkgs: &[PackageRequest]) -> Result<Vec<String>> {
     for pkg in pkgs {
         let providers = matching_provider_names(&packages, &pkg.name);
         if providers.is_empty() {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "pacman -Qi returned no provider for satisfied requirement '{}'",
                 pkg.name
             ));
@@ -332,7 +332,7 @@ fn apply_provider_query<'a>(
 ) -> Result<&'a PacmanPackageMetadata> {
     let provider = find_provider(packages, &status.request, constraint_satisfied, |_| true)
         .ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "pacman -Qi returned no provider for satisfied requirement '{}'",
                 status.request.name
             )

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::dirs;
 use crate::file::{create_dir_all, display_path};
@@ -122,7 +122,7 @@ impl LockFile {
     }
 }
 
-pub fn get(path: &Path, force: bool) -> eyre::Result<Option<fslock::LockFile>> {
+pub fn get(path: &Path, force: bool) -> jdx_err::Result<Option<fslock::LockFile>> {
     let lock = if force {
         None
     } else {

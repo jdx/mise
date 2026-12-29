@@ -8,9 +8,9 @@ use std::sync::LazyLock;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use eyre::{Result, WrapErr, bail, ensure, eyre};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use jiff::Timestamp;
 use reqwest::header::HeaderMap;
 use semver::Version;
@@ -198,7 +198,7 @@ impl Registry {
         let services: BTreeMap<String, serde_json::Value> = json(&discovery).await?;
         let service = format!("{}.v1", kind.path());
         let link = services.get(&service).and_then(|link| link.as_str());
-        let link = link.ok_or_else(|| eyre!("{host} has no {service} service"))?;
+        let link = link.ok_or_else(|| err!("{host} has no {service} service"))?;
         let base = follow(&discovery, &format!("{}/", link.trim_end_matches('/')))?;
         bases.insert(key, base.clone());
         Ok(base)
@@ -335,7 +335,7 @@ impl Registry {
         };
         let available = platforms(new)
             .filter(|platforms| !platforms.is_empty())
-            .ok_or_else(|| eyre!("the registry has no packages for it"))?;
+            .ok_or_else(|| err!("the registry has no packages for it"))?;
         let unpacked: BTreeSet<&str> = of_kind(hashes, "h1:").collect();
         let covered = match platforms(old) {
             _ if unpacked.is_empty() => BTreeSet::new(),
@@ -443,7 +443,7 @@ impl Registry {
     ) -> Result<Download> {
         let (os, arch) = platform
             .split_once('_')
-            .ok_or_else(|| eyre!("unexpected platform {platform}"))?;
+            .ok_or_else(|| err!("unexpected platform {platform}"))?;
         let url = self
             .url(package, &format!("/{version}/download/{os}/{arch}"))
             .await?;
@@ -586,7 +586,7 @@ fn package_hash(path: &Path) -> Result<String> {
         };
         left = left
             .checked_sub(size)
-            .ok_or_else(|| eyre!("the package unpacks to too much"))?;
+            .ok_or_else(|| err!("the package unpacks to too much"))?;
         let name = file.name()?.into_owned();
         files.insert(name, hex::encode(hash.finalize()));
     }

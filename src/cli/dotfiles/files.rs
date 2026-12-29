@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::Serialize;
 
 use crate::file::display_path;
@@ -112,7 +112,7 @@ impl DotfilesFiles {
         // a symlink is listed as itself, as history tracks it, and a
         // dangling one is still something to list
         let meta = std::fs::symlink_metadata(&target)
-            .map_err(|err| eyre::eyre!("{}: {err}", display_path(&target)))?;
+            .map_err(|err| jdx_err::err!("{}: {err}", display_path(&target)))?;
         // a path kept in local-only history is listed from that history
         if super::route_local(std::slice::from_ref(&target)).await? {
             return Ok(());
@@ -228,7 +228,7 @@ impl Lister<'_> {
                 warn!("{}: {err}", display_path(dir));
                 return Ok(());
             }
-            Err(err) => return Err(eyre::eyre!("{}: {err}", display_path(dir))),
+            Err(err) => return Err(jdx_err::err!("{}: {err}", display_path(dir))),
         };
         children.sort_by_key(|entry| entry.file_name());
         for child in children {
