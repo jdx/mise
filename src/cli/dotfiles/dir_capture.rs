@@ -114,7 +114,8 @@ fn moved_link_target(link: &Path, live: &Path, source: &Path, root: &Path) -> Op
         .find_map(|dir| {
             let path = physical_entry(&dir.join(&down));
             let place = live.join(path.strip_prefix(root).ok()?.parent()?);
-            let above = place.ancestors().nth(up)?;
+            // the root directory is its own parent
+            let above = place.ancestors().take(up + 1).last()?;
             (dunce::canonicalize(dir).ok()? == above).then_some(path)
         })
 }
@@ -960,6 +961,30 @@ mod tests {
             let stale = stale_paths(root, &names, &[], |_| false)?;
             assert_eq!(stale, [root.join("gone.conf")]);
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_moved_link_can_go_up_past_the_root_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = dunce::canonicalize(root.path())?;
+        let (live, source) = (root.join("live"), root.join("source"));
+        file::create_dir_all(live.join("one/two/three"))?;
+        file::create_dir_all(&source)?;
+        file::write(source.join("a.conf"), "")?;
+        let depth = live.components().count() - 1;
+        let down = source.join("a.conf").strip_prefix("/")?.to_path_buf();
+        let moved = |up: usize| -> Result<Option<PathBuf>> {
+            let text = PathBuf::from("../".repeat(up)).join(&down);
+            // the text works in the live directory only when it goes up enough
+            let link = live.join("one/two/three/a.conf");
+            file::make_symlink(&text, &link)?;
+            Ok(moved_link_target(&link, &live, &source, &source))
+        };
+        assert_eq!(moved(depth)?, Some(source.join("a.conf")));
+        assert_eq!(moved(depth + 1)?, Some(source.join("a.conf")));
+        assert_eq!(moved(depth - 1)?, None);
         Ok(())
     }
 }
