@@ -435,7 +435,9 @@ impl std::fmt::Display for GithubRefused {
 impl std::error::Error for GithubRefused {}
 
 /// Whether GitHub refused a request for want of a token, or of a permission the
-/// token does not have. Not for a rate limit, nor for what a mirror answered.
+/// token does not have. Not for a rate limit, nor for what a mirror answered,
+/// unless its URL is one of GitHub's API (`/api/v3/`): that passes on what GitHub
+/// says.
 pub fn is_github_refusal(err: &Report) -> bool {
     // GitHub does not always send the headers that tell a secondary limit.
     err.downcast_ref::<GithubRefused>()

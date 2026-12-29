@@ -155,8 +155,8 @@ async fn test_github_forbidden_with_quota_left_is_not_retried() {
     assert!(!is_transient(&err), "{err:?}");
 }
 
-/// A mirror that `url_replacements` names is not known to be GitHub's API, so
-/// its 403 says nothing about a GitHub token, whatever headers it passes on.
+/// A mirror that `url_replacements` names is not known to be GitHub's API, unless
+/// it is under `/api/v3/`, so its 403 says nothing about a GitHub token, whatever headers it passes on.
 #[tokio::test(flavor = "current_thread")]
 async fn test_a_mirrors_403_is_not_a_github_refusal() {
     for response in [github_rate_limited_response(), github_forbidden_response()] {
