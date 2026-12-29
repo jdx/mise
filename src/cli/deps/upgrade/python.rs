@@ -179,8 +179,8 @@ pub(super) fn target<'a>(versions: impl IntoIterator<Item = &'a str>) -> Option<
     }
 }
 
-/// The `target` of those of `versions` that are not older than `floor` allows.
-pub(super) fn target_from(floor: &str, syntax: Syntax, versions: &[&str]) -> Option<Target> {
+/// Those of `versions` that are not older than `floor` allows.
+fn not_older<'a>(floor: &str, syntax: Syntax, versions: &[&'a str]) -> Vec<&'a str> {
     let is_older = |version: &str| {
         let Ok(version) = Version::from_str(version) else {
             return false;
@@ -193,7 +193,12 @@ pub(super) fn target_from(floor: &str, syntax: Syntax, versions: &[&str]) -> Opt
         Target::new(&version.to_string()).is_some_and(|version| !syntax.accepts(floor, &version))
     };
     let versions = versions.iter().copied();
-    target(versions.filter(|version| !is_older(version)))
+    versions.filter(|version| !is_older(version)).collect()
+}
+
+/// The `target` of those of `versions` that are not older than `floor` allows.
+pub(super) fn target_from(floor: &str, syntax: Syntax, versions: &[&str]) -> Option<Target> {
+    target(not_older(floor, syntax, versions))
 }
 
 /// A glob of package names, as a lockfile has the names.
@@ -253,6 +258,32 @@ impl Found {
     /// it takes now is for an environment that it is not for.
     pub(super) fn target(&self, versions: &[&str]) -> Option<Target> {
         target_from(&self.without_ceiling(), self.syntax, versions)
+    }
+
+    /// Each release that `target` chooses from, the oldest first. None when one is
+    /// not a stable release.
+    fn targets(&self, versions: &[&str]) -> Option<Vec<Target>> {
+        let versions = not_older(&self.without_ceiling(), self.syntax, versions);
+        let versions = versions.iter().map(|version| Version::from_str(version));
+        let versions: Vec<_> = versions.try_collect().ok()?;
+        let versions = versions.into_iter().map(Version::without_local).sorted();
+        let targets = versions.map(|version| match version.any_prerelease() {
+            true => None,
+            false => Target::new(&version.to_string()),
+        });
+        targets.collect()
+    }
+
+    /// The versions its clauses in `text` name once it takes `target`, and the
+    /// specifier with those. The specifier need not take it.
+    fn raised(&self, text: &str, target: &Target) -> (Vec<(&Clause, String)>, String) {
+        let raised = clauses::raise(&self.clauses, target);
+        let raised = raised.into_iter().flatten();
+        let changed = self.clauses.iter().zip(raised);
+        let changed = changed.filter(|(clause, version)| clause.version != *version);
+        let changed = changed.collect_vec();
+        let to = bump::edited(text, &self.specifier, &changed);
+        (changed, to)
     }
 }
 
@@ -486,17 +517,21 @@ impl Manifests {
                 if !names.contains(found.name.as_str()) {
                     continue;
                 }
-                let Some(target) = &found.target(&newest(&found.name)) else {
+                let versions = newest(&found.name);
+                // A requirement without a floor can take the newest release and
+                // still the ones for older Python versions.
+                let all = found.targets(&versions).unwrap_or_default();
+                let last = all.last().filter(|last| {
+                    let to = found.raised(text, last).1;
+                    all.iter().all(|target| found.syntax.accepts(&to, target))
+                });
+                let Some(target) = &last.cloned().or_else(|| found.target(&versions)) else {
                     continue;
                 };
                 if found.syntax.accepts(specifier, target) {
                     continue;
                 }
-                let mut raised = clauses::raise(&found.clauses, target)
-                    .map(|versions| found.clauses.iter().zip(versions).collect_vec())
-                    .unwrap_or_default();
-                raised.retain(|(clause, version)| clause.version != *version);
-                let to = bump::edited(text, &found.specifier, &raised);
+                let (raised, to) = found.raised(text, target);
                 if !found.syntax.accepts(&to, target) {
                     info!(
                         "leaving {} {specifier} as it is: mise cannot raise it to {}",
@@ -504,7 +539,11 @@ impl Manifests {
                     );
                     continue;
                 }
-                let locked = found.target(&locked(&found.name));
+                let locked = locked(&found.name);
+                let locked = match last {
+                    Some(_) => found.targets(&locked).and_then(|mut all| all.pop()),
+                    None => found.target(&locked),
+                };
                 plan.changes.push(bump::Change {
                     path: path.strip_prefix(root)?.into(),
                     name: found.name.clone(),

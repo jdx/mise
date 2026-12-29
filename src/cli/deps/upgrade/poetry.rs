@@ -494,6 +494,38 @@ mkdocs = "^1.0"
     }
 
     #[test]
+    fn a_requirement_takes_the_releases_for_every_python() {
+        let locked = ["2.0.2", "2.2.6", "2.6.0"];
+        for (from, to) in [
+            ("<2.1", "<2.7"),
+            ("<=2.0.2", "<=2.6.0"),
+            ("!=2.1,<2.1", "!=2.1,<2.7"),
+            ("<2", "<3"),
+            // The oldest is not for these when they take the newest.
+            (">=1.26,<2", ">=2.0,<3"),
+            (">=1.26,<2.1", ""),
+            ("~=2.0.1", ""),
+            ("<2.7", ""),
+        ] {
+            let manifests = manifests(&format!(
+                "[project]\nname = 'app'\ndependencies = ['numpy {from}']\n"
+            ));
+            let ceilings = manifests.with_ceiling(&[], &Default::default()).unwrap();
+            let plan = manifests.raise(&ceilings, |_| vec!["2.0.1", "2.2.0"], |_| locked.into());
+            let changes = plan.unwrap().changes;
+            let changes = changes
+                .iter()
+                .map(|change| (change.to.as_str(), change.breaking));
+            let expected = Some((to, false)).filter(|_| !to.is_empty());
+            assert_eq!(
+                changes.collect_vec(),
+                expected.into_iter().collect_vec(),
+                "{from}"
+            );
+        }
+    }
+
+    #[test]
     fn a_copy_leads_to_the_project() {
         let manifests = manifests(PROJECT);
         let copy = relaxed(&manifests, &["attrs", "django", "httpx"].into()).unwrap();

@@ -964,7 +964,8 @@ the first one that is not zero.
 - In `pyproject.toml`, `--bump` covers `project.dependencies`,
   `optional-dependencies`, `dependency-groups` and `tool.uv.dev-dependencies`,
   in workspace members too. It takes the newest release that supports every Python version
-  in `requires-python`. It never raises packages from Git, a URL or a path, `===`,
+  in `requires-python`. A requirement without a lower limit, such as `<2.1`, moves to the newest
+  one that is locked for any of them, when it still allows the older ones. It never raises packages from Git, a URL or a path, `===`,
   requirements that name a prerelease or local version, and a package with
   several requirements for different environments.
   A requirement with a marker can stay as it is when uv locks an older release
