@@ -18,7 +18,15 @@ SERVED="$HOME/served"
 make_ruby() {
   local stage="$HOME/stage/ruby-$1"
   mkdir -p "$stage/bin" "$SERVED/$1"
-  printf '#!/bin/sh\necho "ruby %s"\n' "$1" >"$stage/bin/ruby"
+  # For a source with credentials, mise runs `ruby -e <script> -- install <gem>`.
+  cat >"$stage/bin/ruby" <<EOF
+#!/bin/sh
+if [ "\$4" = install ]; then
+  shift 3
+  exec "\$(dirname "\$0")/gem" "\$@"
+fi
+echo "ruby $1"
+EOF
   cat >"$stage/bin/gem" <<EOF
 #!/usr/bin/env bash
 if [[ \$1 != install ]]; then
@@ -151,14 +159,15 @@ write_options_config() {
 [tools]
 ruby = "$1"
 "gem:private" = { version = "1.0.0"$2 }
-"gem:configured" = { version = "1.0.0", source = "https://gems.example.com/" }
+"gem:configured" = { version = "1.0.0", source = "https://token@gems.example.com" }
+"gem:moved" = { version = "1.0.0", source = "https://$3.example.com/" }
 "gem:blank" = { version = "1.0.0", source = " " }
 "gem:hooked" = { version = "1.0.0", postinstall = "test ! -e '$HOME/fail-hook'" }
 EOF
 }
-write_options_config 3.3.9 ', source = "https://gems.example.com/"'
+write_options_config 3.3.9 ', source = "https://gems.example.com/"' gems
 mise install
-write_options_config 3 ""
+write_options_config 3 "" others
 touch "$HOME/fail-hook"
 output="$(mise upgrade --prune ruby 2>&1)"
 echo "$output"
@@ -166,6 +175,8 @@ assert_contains_text "$output" "could not reinstall gem:private@1.0.0 for ruby 3
 assert "shebang_of private" "#!$installs/ruby/3.3/bin/ruby"
 assert_directory_exists "$installs/ruby/3.3.9"
 assert "shebang_of configured" "#!$installs/ruby/3.4/bin/ruby"
+assert_contains_text "$output" "could not reinstall gem:moved@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "shebang_of moved" "#!$installs/ruby/3.3/bin/ruby"
 assert "shebang_of blank" "#!$installs/ruby/3.4/bin/ruby"
 assert_contains_text "$output" "could not reinstall gem:hooked@1.0.0 for ruby 3.4.7, and it does not work until it is reinstalled"
 
@@ -190,7 +201,41 @@ if [[ $(id -u) != 0 ]]; then
   chmod 755 "$aside"
   assert_contains_text "$output" "could not reinstall gem:good@1.0.0 for ruby 3.4.7, so it stays on the ruby"
   assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
+
+  # A gem whose Ruby cannot be read is named as well.
+  mise uninstall ruby@3.4.7
+  chmod 000 "$installs/gem-good/1.0.0/libexec"
+  output="$(mise upgrade ruby 2>&1)"
+  chmod 755 "$installs/gem-good/1.0.0/libexec"
+  assert_contains_text "$output" "cannot tell which ruby gem:good@1.0.0 runs on"
+  assert "'$installs/gem-good/1.0.0/libexec/bin/ruby'" "ruby 3.3.9"
 fi
+
+# Of two installs of one version from different registries, only the configured one moves.
+export MISE_DATA_DIR="$HOME/identity-data"
+installs="$MISE_DATA_DIR/installs"
+write_registry_config() {
+  cat >"$MISE_CONFIG_DIR/config.toml" <<EOF
+[tools]
+ruby = "$1"
+"gem:twice" = { version = "1.0.0", source = "https://$2.example.com/" }
+EOF
+}
+export MISE_EXPERIMENTAL=1 MISE_INSTALL_LAYOUT=identity
+write_registry_config 3.3.9 a
+mise install
+first="$(mise where gem:twice)"
+write_registry_config 3.3.9 b
+mise install
+second="$(mise where gem:twice)"
+assert_not_contains_text "$first" "$second"
+write_registry_config 3 b
+output="$(mise upgrade ruby 2>&1)"
+echo "$output"
+assert_contains_text "$output" "could not reinstall gem:twice@1.0.0 for ruby 3.4.7, so it stays on the ruby"
+assert "'$first/libexec/bin/ruby'" "ruby 3.3.9"
+assert "'$second/libexec/bin/ruby'" "ruby 3.4.7"
+unset MISE_EXPERIMENTAL MISE_INSTALL_LAYOUT
 
 # Pruning the user's versions keeps a Ruby that a system gem runs on.
 export MISE_DATA_DIR="$HOME/system-data"
@@ -260,7 +305,21 @@ EOF
   assert "jq '[.entries[] | select(.remove_after == 0)] | length' '$MISE_STATE_DIR/tool-purgatory.json'" "0"
   rm -r "$installs/locked"
 
-  # The same for a gem whose Ruby cannot be read.
+  # The same when the system installs cannot be reached.
+  cat >"$HOME/late-gem" <<EOF
+#!/bin/sh
+mkdir -p "$MISE_SYSTEM_DATA_DIR/installs/gem-late/1.0.0/libexec/bin"
+ln -sf "$installs/ruby/3.3.9/bin/ruby" "$MISE_SYSTEM_DATA_DIR/installs/gem-late/1.0.0/libexec/bin/ruby"
+chmod 000 "$MISE_SYSTEM_DATA_DIR"
+EOF
+  expire_receipts
+  output="$(mise -C . version 2>&1)"
+  chmod 755 "$MISE_SYSTEM_DATA_DIR"
+  assert_contains_text "$output" "cannot tell whether anything runs on ruby@3.3.9"
+  assert_directory_exists "$installs/ruby/3.3.9"
+  rm -r "$MISE_SYSTEM_DATA_DIR/installs/gem-late"
+
+  # And for a gem whose Ruby cannot be read.
   cat >"$HOME/late-gem" <<EOF
 #!/bin/sh
 mkdir -p "$installs/gem-late/1.0.0/libexec/bin"

@@ -2309,11 +2309,19 @@ pub fn runs_an_installed_env(tv: &ToolVersion) -> Result<bool> {
         .into_iter()
         .map(|installation| installation.dir)
         .collect::<Vec<_>>();
+    // `dir_subdirs` takes a directory that cannot be reached for a missing one.
+    let subdirs = |dir: &Path| -> Result<BTreeSet<String>> {
+        dir.try_exists()
+            .wrap_err_with(|| format!("failed to read {}", display_path(dir)))?;
+        crate::file::dir_subdirs(dir)
+    };
+    let store = &*crate::dirs::INSTALL_STORE;
+    envs.extend(subdirs(store)?.into_iter().map(|name| store.join(name)));
     let system_installs = Settings::get().system_installs_dir().to_path_buf();
     for root in [crate::dirs::INSTALLS.to_path_buf(), system_installs] {
-        for tool in crate::file::dir_subdirs(&root)? {
+        for tool in subdirs(&root)? {
             let tool = root.join(tool);
-            let versions = crate::file::dir_subdirs(&tool)?;
+            let versions = subdirs(&tool)?;
             envs.extend(versions.into_iter().map(|version| tool.join(version)));
         }
     }

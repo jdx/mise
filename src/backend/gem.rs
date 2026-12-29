@@ -461,17 +461,23 @@ impl GemBackend {
 pub(crate) fn bound_ruby(install_path: &Path) -> Result<Option<PathBuf>> {
     let ruby = install_path.join("libexec/bin/ruby");
     // `is_symlink` would take a directory that cannot be read for there being none.
+    let is_missing = |err: &std::io::Error| {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    let unreadable = || format!("failed to read {}", ruby.display());
     match ruby.symlink_metadata() {
-        Ok(metadata) => Ok(metadata.is_symlink().then_some(ruby)),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(err).wrap_err_with(|| format!("failed to read {}", ruby.display())),
+        Ok(metadata) if !metadata.is_symlink() => return Ok(None),
+        Ok(_) => {}
+        Err(err) if is_missing(&err) => return Ok(None),
+        Err(err) => return Err(err).wrap_err_with(unreadable),
+    }
+    // Nor is a Ruby that cannot be reached one that is gone.
+    match ruby.metadata() {
+        Err(err) if !is_missing(&err) => Err(err).wrap_err_with(unreadable),
+        _ => Ok(Some(ruby)),
     }
 }
 
@@ -554,6 +560,20 @@ pub async fn reinstall_after_ruby_upgrade(
         if b.get_type() != BackendType::Gem || replaced.contains(&install_path) {
             continue;
         }
+        if let Err(err) = bound_ruby(&install_path) {
+            if upgraded
+                .iter()
+                .any(|(old, new)| extract_minor_version(old) != extract_minor_version(&new.version))
+            {
+                warn!(
+                    "cannot tell which ruby {} runs on, so it was not reinstalled: {err:#}\nTo reinstall it, run `mise install --force {}@{}`",
+                    tv.style(),
+                    tv.ba().short,
+                    tv.version
+                );
+            }
+            continue;
+        }
         let binding = RubyBinding::of(&install_path);
         let Some(ruby) = binding.replacement(upgraded, |ruby| ruby.version.as_str()) else {
             continue;
@@ -612,30 +632,36 @@ pub async fn reinstall_after_ruby_upgrade(
     Ok(())
 }
 
-/// Whether the gem came from a registry that only its install record names. That record
-/// leaves out credentials, and asking without them could install a public gem of the same
-/// name in its place.
+/// Whether the gem came from another registry than the one the current config sets. The
+/// record of it leaves out credentials, and asking without them, or asking elsewhere, could
+/// install another gem of the same name in its place.
 async fn from_unconfigured_source(config: &Arc<Config>, tv: &ToolVersion) -> Result<bool> {
     let resolved = config
         .resolve_tool_opts_with_overrides(tv.request.ba())
         .await?;
-    let origin = resolved.source_for_key("source");
-    // Installing treats a blank `source` as none.
-    let names_one = |source: &str| !source.trim().is_empty();
-    let effective = resolved.effective().get("source").is_some_and(names_one);
-    let from_record = origin == Some(ToolOptionSource::InstallManifest);
-    let configured = origin.is_some() && !from_record && effective;
-    // A gem the config still names, without its `source`, does not carry the record.
-    let recorded = || {
-        (from_record && effective)
-            || install_state::list_tools()
-                .get(&*install_state::state_short(&tv.ba().short))
-                .and_then(|tool| tool.opts.get("source")?.as_str())
-                .is_some_and(names_one)
-            || crate::install_layout::resolver::recorded_options(&tv.install_path())
-                .is_some_and(|opts| opts.get("source").is_some_and(|source| names_one(source)))
+    // Records hold no credentials, and installing treats a blank `source` as none.
+    let registry = |raw: &str| match parse_source(raw) {
+        Ok(url) => url.map(|mut url| {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.to_string()
+        }),
+        Err(_) => Some(raw.to_string()),
     };
-    Ok(!configured && recorded())
+    let effective = resolved.effective().get("source").and_then(registry);
+    if resolved.source_for_key("source") == Some(ToolOptionSource::InstallManifest) {
+        return Ok(effective.is_some());
+    }
+    // The receipt is of this very install. Without one, the manifest names the source the
+    // tool was last installed from, if mise recorded it.
+    if let Some(opts) = crate::install_layout::resolver::recorded_options(&tv.install_path()) {
+        let recorded = opts.get("source").and_then(|source| registry(source));
+        return Ok(recorded != effective);
+    }
+    let recorded = install_state::list_tools()
+        .get(&*install_state::state_short(&tv.ba().short))
+        .and_then(|tool| registry(tool.opts.get("source")?.as_str()?));
+    Ok(recorded.is_some() && recorded != effective)
 }
 
 /// Parse and validate a configured `source`, returning `None` when it carries
