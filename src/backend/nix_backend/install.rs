@@ -382,7 +382,13 @@ fn install_verified(output: &Output, slot: &Path, pin: Pin<'_>) -> Result<()> {
     let replay = |key: &str| gc::replay(&infos, key);
     let report = match pin {
         Pin::Indexed(pin) => pin.install(&client, &store, &payload, replay)?,
-        Pin::Native(tool) => tool.install(&client, &store, &payload, replay)?,
+        Pin::Native(tool) => {
+            let report = tool.install(&client, &store, &payload, replay)?;
+            if let Some(missing) = tool.missing_program(&report) {
+                warn_missing(output.name(), missing, &report.objects[0].path);
+            }
+            report
+        }
     };
     let pages = output
         .man_output()
@@ -468,8 +474,96 @@ pub(super) fn metadata(root: &Path, output: &Output) -> PathBuf {
     root.join(format!("{}.json", output.metadata_key()))
 }
 
-/// A tool needs its main program. One that the package does not declare is a guess, and then
-/// any other program will do.
+/// nixpkgs says that the package has the program `missing`, and it only has others.
+fn warn_missing(name: &str, missing: &str, package: &Path) {
+    const SHOWN: usize = 5;
+    let mut names: Vec<_> = (package
+        .join("bin")
+        .read_dir()
+        .into_iter()
+        .flatten()
+        .flatten())
+    .filter_map(|entry| entry.file_name().into_string().ok())
+    .filter(|name| !name.starts_with('.'))
+    .collect();
+    names.sort();
+    let more = match names.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    names.truncate(SHOWN);
+    warn!(
+        "nix:{name} has no program {missing}, although nixpkgs says so. It has {}{more}",
+        names.join(", ")
+    );
+}
+
+/// Whether the cache's list of files shows a program in the `bin` of `store_path`. The list is
+/// not signed. It only decides between two outputs of the package that nixpkgs names, and
+/// installing verifies what it downloads. `false` if a working cache has no list. Any other
+/// answer is an error.
+pub(super) fn lists_program(store_path: &str) -> Result<bool> {
+    const MAX_LIST: u64 = 32 << 20;
+    let key = jdix_lib::narinfo_path(store_path).ok_or_else(|| err!("invalid Nix output path"))?;
+    let key = key.replace(".narinfo", ".ls");
+    let response = respond(client()?.get(format!("{CACHE}/{key}")))
+        .wrap_err_with(|| format!("asking the Nix cache for the programs of {store_path}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND && is_cache(transport()) {
+        return Ok(false);
+    }
+    // The cache has it compressed, whatever the request accepts.
+    let encoding = response.headers().get("content-encoding").cloned();
+    let body = read(response)
+        .wrap_err_with(|| format!("asking the Nix cache for the programs of {store_path}"))?;
+    let mut list = Vec::new();
+    match encoding.as_ref().map(|encoding| encoding.as_bytes()) {
+        None => body.take(MAX_LIST).read_to_end(&mut list)?,
+        Some(b"zstd") => (zstd::Decoder::new(body)?.take(MAX_LIST)).read_to_end(&mut list)?,
+        Some(other) => {
+            // As before mise knew such outputs, since this does not go away by itself.
+            warn_once!(
+                "mise cannot read the Nix cache's list of files for {store_path}, which is \
+                 compressed as {}, so it uses the default output",
+                String::from_utf8_lossy(other)
+            );
+            return Ok(false);
+        }
+    };
+    let list = serde_json::from_slice(&list)
+        .wrap_err_with(|| format!("the answer for {key} is not from a Nix cache"))?;
+    Ok(has_listed_program(&list))
+}
+
+/// Whether `list`, as in a `.ls` file of a Nix cache, has a visible program in `bin`.
+fn has_listed_program(list: &serde_json::Value) -> bool {
+    // jre8 has a link there. One that leads to another package is no reason to choose this one.
+    let mut path = "bin".to_owned();
+    for _ in 0..8 {
+        let node = (path.split('/').filter(|name| !matches!(*name, "" | ".")))
+            .try_fold(&list["root"], |node, name| node["entries"].get(name));
+        let Some(node) = node else {
+            return false;
+        };
+        if let Some(target) = node["target"].as_str() {
+            if target.starts_with('/') {
+                return false;
+            }
+            let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+            path = format!("{parent}/{target}");
+            continue;
+        }
+        return node["entries"].as_object().is_some_and(|entries| {
+            entries.iter().any(|(name, entry)| {
+                !name.starts_with('.')
+                    && (entry["executable"] == true || entry["type"] == "symlink")
+            })
+        });
+    }
+    false
+}
+
+/// A tool needs its main program, or any other one. nixpkgs often does not say which program
+/// is the main one, and sometimes names one that the package does not have.
 fn check_program(package: &Path, main: &str) -> Result<()> {
     let bin = package.join("bin");
     let runs = |path: &Path| {
@@ -657,6 +751,41 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_listed_program_is_a_visible_one_in_bin() {
+        let bin = |bin: serde_json::Value| {
+            has_listed_program(&serde_json::json!({ "version": 1, "root": {
+                "type": "directory", "entries": {
+                    "bin": bin,
+                    "lib": { "type": "directory", "entries": { "bin": {
+                        "type": "directory", "entries": { "java": { "type": "regular", "executable": true } },
+                    } } },
+                },
+            } }))
+        };
+        let folder = |entries: serde_json::Value| {
+            bin(serde_json::json!({ "type": "directory", "entries": entries }))
+        };
+        let link = |to: &str| bin(serde_json::json!({ "type": "symlink", "target": to }));
+        let file = |executable| serde_json::json!({ "type": "regular", "executable": executable });
+        assert!(folder(serde_json::json!({ "nc": file(true) })));
+        assert!(folder(
+            serde_json::json!({ "nc": { "type": "symlink", "target": "ncat" } })
+        ));
+        assert!(!folder(
+            serde_json::json!({ "nc": file(false), ".nc-wrapped": file(true) })
+        ));
+        assert!(!folder(serde_json::json!({})));
+        assert!(link("lib/bin"));
+        assert!(link("./lib//bin"));
+        for target in ["bin", "missing", "/nix/store/other/bin", "../bin"] {
+            assert!(!link(target), "{target}");
+        }
+        for other in ["null", "[]", r#"{ "root": { "type": "regular" } }"#] {
+            assert!(!has_listed_program(&serde_json::from_str(other).unwrap()));
+        }
+    }
 
     #[test]
     fn only_a_definite_miss_is_a_reason_to_build() {

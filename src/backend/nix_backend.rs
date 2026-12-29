@@ -381,6 +381,8 @@ impl Backend for NixBackend {
         let output = output.map_err(unreachable);
         let output = output?;
         #[cfg(nix_store)]
+        let output = output.or_named().await.map_err(unreachable)?;
+        #[cfg(nix_store)]
         let output = if !build {
             output.with_build(false)
         } else if own.is_some() && (catalog::is_build(own) || Settings::get().offline()) {
@@ -440,9 +442,12 @@ impl Backend for NixBackend {
                 None => output,
             };
             // Before choose_build may replace the entry with one for a build.
-            if locked.is_some() {
+            let output = if locked.is_some() {
                 output.check_lock(locked)?;
-            }
+                output
+            } else {
+                output.or_named().await?
+            };
             self.choose_build(_ctx, &tv, locked, output).await?
         };
         output.ensure_native()?;

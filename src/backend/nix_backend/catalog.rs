@@ -69,6 +69,10 @@ pub(super) struct Output {
     /// The cache did not have it when it was selected, so mise may build it.
     #[cfg(nix_store)]
     build: bool,
+    /// The output that the name stands for, if this is another one and no lockfile entry
+    /// decided. See [Output::or_named].
+    #[cfg(nix_store)]
+    named: Option<std::sync::Arc<jdix_lib::nix::nixpkgs::Tool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -431,6 +435,8 @@ impl Output {
             man: None,
             #[cfg(nix_store)]
             build: false,
+            #[cfg(nix_store)]
+            named: None,
         })
     }
 
@@ -548,6 +554,66 @@ impl Output {
         let missing =
             tokio::task::spawn_blocking(move || super::install::is_missing(fetch, &path)).await??;
         Ok(self.with_build(missing))
+    }
+
+    /// Select the output that the name stands for, as `nc` of libressl for netcat, if it has
+    /// a program. Only for a new selection: a lockfile entry keeps the output it has.
+    #[cfg(nix_store)]
+    pub(super) async fn or_named(mut self) -> Result<Self> {
+        let Some(tool) = self.named.take() else {
+            return Ok(self);
+        };
+        let named = native::from_tool(tool, self.platform, None, self.url.clone(), None)?;
+        let record = (named.tool()).map(|tool| tool.output().record().clone());
+        let record = record.ok_or_else(|| err!("expected a package from nixpkgs"))?;
+        // It was installed before, so it has one.
+        let was_installed = |output: &Self| {
+            super::roots::installation_root(output, true)
+                .is_ok_and(|root| super::install::metadata(&root, output).is_file())
+        };
+        if was_installed(&named) {
+            return Ok(named);
+        }
+        if super::install::is_offline() {
+            // [Self::warn_ignored_output] says it for a name with an output in it.
+            if self
+                .tool()
+                .is_some_and(|tool| tool.ignored_output().is_none())
+            {
+                warn_once!(
+                    "nix:{} stands for the output `{}` of its package. mise cannot check offline \
+                     whether that has a program, so it uses the default output",
+                    record.attr,
+                    record.output
+                );
+            }
+            return Ok(self);
+        }
+        let path = record.store_path.clone();
+        let lists = tokio::task::spawn_blocking(move || super::install::lists_program(&path));
+        match lists.await? {
+            Ok(true) => Ok(named),
+            Ok(false) => {
+                debug!(
+                    "nix:{}: the output {} has no program",
+                    record.attr, record.output
+                );
+                Ok(self)
+            }
+            // This one may need no download, so it can go on working without the cache.
+            Err(error) if was_installed(&self) => {
+                warn_once!(
+                    "nix:{} stays on the output `{}`, since mise cannot find out whether `{}` \
+                     has a program: {error:#}",
+                    record.attr,
+                    self.tool()
+                        .map_or("", |tool| &tool.output().record().output),
+                    record.output
+                );
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The package, if it was selected by evaluating nixpkgs.

@@ -417,6 +417,57 @@ fn versioned_tool(
         })
 }
 
+/// The selection for `attr`, and the output that this name stands for if that is another one,
+/// as `nc` of libressl for netcat. With a lockfile entry this is what the entry has, so that an
+/// entry from before mise knew such outputs still works. The entry of another platform decides
+/// too, so that a tool has the same programs everywhere. `select` evaluates `attr` for a system.
+fn locked_choice(
+    tool: Arc<Tool>,
+    locked: Option<&PlatformInfo>,
+    select: impl Fn(&str) -> Option<Arc<Tool>>,
+) -> Result<(Arc<Tool>, Option<Arc<Tool>>)> {
+    let Some(named) = tool.named_output().map(Arc::new) else {
+        return Ok((tool, None));
+    };
+    let Some((info, digest)) = locked.and_then(|info| {
+        let (_, digest) = info.nix_record.as_deref()?.rsplit_once(':')?;
+        Some((info, digest))
+    }) else {
+        return Ok((tool, Some(named)));
+    };
+    let is = |tool: &Tool| Ok::<_, jdx_err::Report>(record_digest(&info.url, tool)? == digest);
+    if is(&tool)? {
+        return Ok((tool, None));
+    }
+    if is(&named)? {
+        return Ok((named, None));
+    }
+    let own = &tool.output().record().system;
+    for system in ["x86_64-linux", "aarch64-linux", "aarch64-darwin"] {
+        if system == own {
+            continue;
+        }
+        let Some(other) = select(system) else {
+            continue;
+        };
+        if is(&other)? {
+            return Ok((tool, None));
+        }
+        if let Some(other) = other.named_output()
+            && is(&other)?
+        {
+            return Ok((named, None));
+        }
+    }
+    Ok((tool, Some(named)))
+}
+
+/// What a lockfile entry has of a selection from the nixpkgs at `url`.
+fn record_digest(url: &Option<String>, tool: &Tool) -> Result<String> {
+    let record = serde_json::to_vec(&(url, tool.record()))?;
+    Ok(hex::encode(Sha256::digest(record)))
+}
+
 /// If the package has another version and `suggest` is set, the error names a package that
 /// has `version`. That evaluates more packages.
 pub(super) async fn evaluate(
@@ -429,11 +480,15 @@ pub(super) async fn evaluate(
     let (platform, system) = target(name, platform)?;
     let attr = name.to_owned();
     let source = locked.map(locked_source).transpose()?;
+    let locked = locked.cloned();
     let wanted = version.filter(|_| suggest).map(str::to_owned);
-    let ((tool, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
+    let ((tool, named, instead), url) = resolve_progress::spawn_blocking(move || -> Result<_> {
         let lookup = |source: &LargeSource<'_>| {
             static TOOLS: Tools = Tools::new();
             let tool = TOOLS.select(source, system, &attr)?;
+            let (tool, named) = locked_choice(tool, locked.as_ref(), |system| {
+                TOOLS.select(source, system, &attr).ok()
+            })?;
             // Not kept in TOOLS, which has the tools that were asked for.
             let candidate = |attr: &str| {
                 let _permit = admit();
@@ -443,7 +498,7 @@ pub(super) async fn evaluate(
                 .as_deref()
                 .filter(|version| *version != tool.output().record().version)
                 .and_then(|version| versioned_tool(&tool, version, candidate));
-            Ok((tool, instead))
+            Ok((tool, named, instead))
         };
         if let Some(source) = source {
             Ok((source.with_source(lookup)?, source.url()))
@@ -459,7 +514,9 @@ pub(super) async fn evaluate(
         }
     })
     .await??;
-    from_tool(tool, platform, version, url, instead.as_ref())
+    let mut output = from_tool(tool, platform, version, url, instead.as_ref())?;
+    output.named = named;
+    Ok(output)
 }
 
 /// Why `mise lock` leaves out `platform`, if `error` is that it cannot provide `version` of
@@ -610,7 +667,7 @@ pub(super) fn ignored_output(tool: &Tool) -> Option<String> {
     ))
 }
 
-fn from_tool(
+pub(super) fn from_tool(
     tool: Arc<Tool>,
     platform: &'static str,
     version: Option<&str>,
@@ -640,14 +697,15 @@ fn from_tool(
         ))
         .into());
     }
-    let hash = Sha256::digest(serde_json::to_vec(&(&url, &record))?);
+    let digest = record_digest(&url, &tool)?;
     Ok(Output {
         record: Record::Native(tool),
-        identity: format!("{PREFIX}{}", hex::encode(hash)),
+        identity: format!("{PREFIX}{digest}"),
         url,
         platform,
         man: None,
         build: false,
+        named: None,
     })
 }
 
@@ -1155,6 +1213,63 @@ mod tests {
         let other = error("other");
         assert!(!other.is::<Refused>());
         assert!(format!("{other:#}").contains("some other failure"));
+    }
+
+    #[test]
+    fn a_lockfile_entry_keeps_its_output() -> Result<()> {
+        // As nixpkgs' `libressl.nc`, which is `netcat`.
+        let module = r#"{ system, ... }:
+        let
+          package = derivation {
+            inherit system; name = "tls-4.4"; builder = "/unused"; outputs = [ "bin" "nc" ];
+          } // { version = "4.4"; meta.mainProgram = "nc"; };
+        in {
+          tls = package;
+          netcat = package // {
+            inherit (package.nc) outputName outPath; outputSpecified = true;
+          };
+        }"#;
+        let nar = jdix_store::source::nar_from_files([("default.nix", module.as_bytes(), false)])?;
+        let hash = jdix_store::source::nar_hash(&nar);
+        let source = LargeSource::verify(&nar, &hash)?;
+        let tools = Tools::new();
+        let choose = |system: &'static str, attr: &str, locked: Option<&PlatformInfo>| {
+            let tool = tools.select(&source, system, attr)?;
+            let (tool, named) = locked_choice(tool, locked, |system| {
+                tools.select(&source, system, attr).ok()
+            })?;
+            Ok::<_, jdx_err::Report>((from_tool(tool, "linux-x64", None, None, None)?, named))
+        };
+        let selected = |output: &Output| output.tool().unwrap().output().record().output.clone();
+        let (x64, arm64, macos) = ("x86_64-linux", "aarch64-linux", "aarch64-darwin");
+        assert!(choose(x64, "tls", None)?.1.is_none());
+        // A new selection can have either. Both kinds of entries go on working.
+        let (old, named) = choose(x64, "netcat", None)?;
+        assert_eq!(selected(&old), "bin");
+        let new = from_tool(named.unwrap(), "linux-x64", None, None, None)?;
+        assert_eq!(selected(&new), "nc");
+        for (output, name) in [(old, "bin"), (new, "nc")] {
+            let mut output = output;
+            for build in [false, true] {
+                output = output.with_build(build);
+                let entry = output.lock();
+                let (again, undecided) = choose(x64, "netcat", Some(&entry))?;
+                again.with_build(build).check_lock(Some(&entry))?;
+                assert!(undecided.is_none());
+                // Another platform gets the same output.
+                for system in [arm64, macos] {
+                    let (other, undecided) = choose(system, "netcat", Some(&entry))?;
+                    assert_eq!(selected(&other), name);
+                    assert!(undecided.is_none());
+                }
+            }
+        }
+        // An entry that is neither decides nothing, and an install refuses it.
+        let mut entry = choose(x64, "netcat", None)?.0.lock();
+        entry.nix_record = Some(format!("{PREFIX}{}", "0".repeat(64)));
+        let (output, named) = choose(x64, "netcat", Some(&entry))?;
+        assert!(named.is_some() && output.check_lock(Some(&entry)).is_err());
+        Ok(())
     }
 
     #[tokio::test]
