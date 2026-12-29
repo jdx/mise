@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+
+# A GitLab or Forgejo token that goes to another computer over plain http is
+# still sent, with a deprecation warning. The server is a proxy on loopback, so
+# mise sees the made-up host names while nothing leaves this computer.
+
+unset GITLAB_TOKEN MISE_GITLAB_TOKEN MISE_GITLAB_ENTERPRISE_TOKEN GITLAB_HOST GITLAB_CI CI_SERVER_URL
+unset FORGEJO_TOKEN MISE_FORGEJO_TOKEN MISE_FORGEJO_ENTERPRISE_TOKEN FORGEJO_SERVER_URL
+unset FORGEJO_ACTIONS GITEA_ACTIONS GITHUB_SERVER_URL no_proxy NO_PROXY HTTP_PROXY
+export AUTH_LOG="$PWD/auth.log"
+
+start_http_server --handler - "$AUTH_LOG" <<'PY'
+import http.server
+import json
+import sys
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def assets(self):
+        url = "http://unused.example.com/tool.tar.gz"
+        if "/api/v1/" in self.path:
+            return [{"id": 1, "name": "tool.tar.gz", "uuid": "1", "browser_download_url": url}]
+        link = {"id": 1, "name": "tool.tar.gz", "url": url, "direct_asset_url": url, "link_type": "other"}
+        return {"sources": [], "links": [link]}
+
+    def do_GET(self):
+        with open(sys.argv[1], "a") as f:
+            f.write(f"{self.headers['Host']} {self.headers.get('Authorization')}\n")
+        release = {
+            "id": 1,
+            "tag_name": "v1.2.3",
+            "description": None,
+            "draft": False,
+            "prerelease": False,
+            "created_at": "2020-01-01T00:00:00Z",
+            "released_at": "2020-01-01T00:00:00Z",
+            "assets": self.assets(),
+        }
+        data = json.dumps([release]).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+PY
+export http_proxy="http://127.0.0.1:$HTTP_PORT"
+
+# The command that lists the versions of a tool on server $2 without a cache,
+# with the variables in $3.
+list() {
+  local api=v4
+  if [[ $1 == forgejo ]]; then api=v1; fi
+  echo "env MISE_CACHE_DIR='$(mktemp -d)' ${3:-} mise ls-remote '$1:acme/tool[api_url=$2/api/$api]' 2>&1"
+}
+
+# $1: backend, $2: name in messages, $3: token variable, $4: variable that names
+# the server
+check() {
+  local host="$1.example.com" id="deprecated [$1-token-over-http]" token="secret-$1-token"
+  local out
+
+  : >"$AUTH_LOG"
+  out="$(bash -c "$(list "$1" "http://$host" "$3=$token")")"
+  assert_contains_text "$out" "1.2.3"
+  assert_contains_text "$out" "$id: Use https for http://$host, or set $4=http://$host to keep"
+  assert_contains_text "$out" "The $2 token from $3 goes there without encryption"
+  assert_not_contains_text "$out" "$token"
+  # Only once, and the token is still sent.
+  assert "grep -cF '$id' <<<'$out'" "1"
+  assert_contains "cat $AUTH_LOG" "$host Bearer $token"
+
+  # One stored for the host alone, which another port gets too.
+  printf '[tokens."%s"]\ntoken = "%s"\n' "$host" "$token" >"$MISE_CONFIG_DIR/$1_tokens.toml"
+  : >"$AUTH_LOG"
+  assert_contains "$(list "$1" "http://$host:3000")" "token from $1_tokens.toml goes there without encryption"
+  assert_contains "cat $AUTH_LOG" "$host:3000 Bearer $token"
+
+  # The environment names the server with http.
+  : >"$AUTH_LOG"
+  assert_not_contains "$(list "$1" "http://$host:3000" "$4=http://$host:3000")" "deprecated"
+  assert_contains "cat $AUTH_LOG" "$host:3000 Bearer $token"
+  # Another server than that one.
+  assert_contains "$(list "$1" "http://$host" "$4=https://$host")" "$id"
+
+  # Without a token there is nothing to warn about.
+  rm "$MISE_CONFIG_DIR/$1_tokens.toml"
+  : >"$AUTH_LOG"
+  assert_not_contains "$(list "$1" "http://$host")" "deprecated"
+  assert "cat $AUTH_LOG" "$host None"
+
+  # Nor when the token cannot be sent, as it is no valid header.
+  : >"$AUTH_LOG"
+  assert_not_contains "$(list "$1" "http://$host" "$3=\$'one\ntwo'") || true" "deprecated"
+  assert_empty "cat $AUTH_LOG"
+
+  # On this computer. The server answers without being asked as a proxy, too.
+  : >"$AUTH_LOG"
+  assert_not_contains "$(list "$1" "http://127.0.0.1:$HTTP_PORT" "no_proxy=127.0.0.1 $3=$token")" "deprecated"
+  assert_contains "cat $AUTH_LOG" "127.0.0.1:$HTTP_PORT Bearer $token"
+}
+
+mkdir -p "$MISE_CONFIG_DIR"
+check gitlab GitLab GITLAB_TOKEN GITLAB_HOST
+check forgejo Forgejo FORGEJO_TOKEN FORGEJO_SERVER_URL
+
+# The server that runs an Actions job counts as named.
+assert_not_contains "$(list forgejo http://git.example.com "FORGEJO_TOKEN=t0ken GITEA_ACTIONS=true GITHUB_SERVER_URL=http://git.example.com")" "deprecated"
+assert_contains "$(list gitlab http://git.example.com "GITLAB_TOKEN=t0ken GITLAB_CI=true CI_SERVER_URL=http://git.example.com")" "deprecated"
+
+# Git is asked for a credential for this server with http.
+git config --global credential.helper '!f() { echo username=me; echo password=git-token; }; f'
+: >"$AUTH_LOG"
+assert_not_contains "$(list gitlab http://git.example.com MISE_GITLAB_USE_GIT_CREDENTIALS=1)" "deprecated"
+assert_contains "cat $AUTH_LOG" "git.example.com Bearer git-token"

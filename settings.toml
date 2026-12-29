@@ -5581,10 +5581,17 @@ this setting for them. It takes another server for a GitLab one when
 `gitlab_tokens.toml` or the glab CLI has a token for it. It takes one for a
 Forgejo or Gitea server when `FORGEJO_SERVER_URL` names it, when it runs the
 current Forgejo or Gitea Actions job, or when `forgejo_tokens.toml` or the fj CLI
-has a token for it. Otherwise it is a GitHub Enterprise Server. Set this when
-that is wrong. It does not say which token to use; see update pull requests on
-[GitLab](/dev-tools/upgrade-prs.html#gitlab) and
-[Forgejo and Gitea](/dev-tools/upgrade-prs.html#forgejo).
+has a token for it. Set this for any other server. It does not say which token to
+use; see update pull requests on
+[GitLab](/dev-tools/upgrade-prs.html#gitlab),
+[Forgejo and Gitea](/dev-tools/upgrade-prs.html#forgejo) and
+[GitHub Enterprise Server](/dev-tools/upgrade-prs.html#github-enterprise-server).
+
+::: warning Deprecated
+mise takes a server that nothing identifies for a GitHub Enterprise Server, and
+sends it a GitHub token. That is deprecated: mise warns about it from 2027.6.0,
+and stops in 2028.6.0. Set this to `github` if the server is one.
+:::
 """
 enum = [
   { value = "github", description = "a GitHub Enterprise Server" },

@@ -44,6 +44,7 @@ pub(super) fn from_remote_url(remote: &str) -> Result<Box<dyn Forge>> {
     Ok(match address.as_ref().map(service).transpose()? {
         Some(Service::Forgejo) => Box::new(ForgejoRepo::from_remote_url(remote)?),
         Some(Service::GitLab) => Box::new(GitlabRepo::from_remote_url(remote)?),
+        Some(Service::Unknown) => Box::new(GithubRepo::assumed_from_remote_url(remote)?),
         // It says what is wrong with a URL that names no repository.
         Some(Service::GitHub) | None => Box::new(GithubRepo::from_remote_url(remote)?),
     })
@@ -56,11 +57,14 @@ enum Service {
     GitLab,
     /// Forgejo or Gitea.
     Forgejo,
+    /// Nothing says what it is. It is taken for a GitHub Enterprise Server,
+    /// which is deprecated.
+    Unknown,
 }
 
 /// The service at `address`. The public ones are what they are; any other
-/// server is what `upgrade.pr_forge` says, or a GitLab, Forgejo or Gitea server
-/// mise knows of, or else a GitHub Enterprise Server.
+/// server is what `upgrade.pr_forge` says, or a GitLab, Forgejo, Gitea or GitHub
+/// Enterprise server mise knows of.
 fn service(address: &Address) -> Result<Service> {
     let host = address.host.as_str();
     if host == "github.com" || host.ends_with(".ghe.com") {
@@ -94,8 +98,21 @@ fn service(address: &Address) -> Result<Service> {
         }
         None if crate::gitlab::is_known_server(&server, any_port) => Ok(Service::GitLab),
         None if crate::forgejo::is_known_server(&server, any_port) => Ok(Service::Forgejo),
-        None => Ok(Service::GitHub),
+        None if is_known_github(&server, any_port) => Ok(Service::GitHub),
+        None => Ok(Service::Unknown),
     }
+}
+
+/// Whether `server` is known to be a GitHub Enterprise Server: it runs this
+/// GitHub Actions job, or mise's settings or tokens are for it.
+fn is_known_github(server: &url::Url, any_port: bool) -> bool {
+    let env = |name| std::env::var(name).unwrap_or_default();
+    // Forgejo and Gitea set these variables in their jobs too.
+    let runs_job = env("GITHUB_ACTIONS") == "true"
+        && !crate::forgejo::in_actions()
+        && url::Url::parse(&env("GITHUB_SERVER_URL"))
+            .is_ok_and(|job| mise_util::tokens::is_same_server(&job, server, any_port));
+    runs_job || crate::github::is_known_server(server, any_port)
 }
 
 /// Where a git remote URL leads.
@@ -725,5 +742,24 @@ impl dyn Forge + '_ {
         }
         info!("opening a pull request from {branch} to {base}");
         self.open_new_pull(target, title, body).await.map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_services_are_known() {
+        for (remote, expected) in [
+            ("https://github.com/jdx/mise.git", Service::GitHub),
+            ("git@ssh.github.com:jdx/mise.git", Service::GitHub),
+            ("https://acme.ghe.com/team/app", Service::GitHub),
+            ("https://gitlab.com/team/app", Service::GitLab),
+            ("https://codeberg.org/team/app", Service::Forgejo),
+        ] {
+            let address = Address::parse(remote).unwrap();
+            assert_eq!(service(&address).unwrap(), expected, "{remote}");
+        }
     }
 }
