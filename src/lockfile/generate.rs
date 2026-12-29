@@ -4,6 +4,7 @@ use crate::backend::static_helpers::{is_strong_pin, is_weak_checksum};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::{QuietReport, SingleReport};
 use jdx_err::WrapErr;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static INSTALL_FAILED: AtomicBool = AtomicBool::new(false);
@@ -1227,6 +1228,10 @@ pub struct Retained<'a> {
     /// Output that is not redrawn then has one line in total, not one per target. What
     /// can't be checked without a network is a warning (see [`Unchecked`]).
     pub after_install: bool,
+    /// Lock rolling versions (`nightly`) from what they point at now, as
+    /// `mise lock --bump` does. Their name never changes, so nothing else says
+    /// that their entry is out of date.
+    pub refresh_rolling: bool,
 }
 
 static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
@@ -1241,6 +1246,7 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            refresh_rolling: false,
         }
     }
 
@@ -1253,6 +1259,7 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            refresh_rolling: false,
         }
     }
 }
@@ -1388,6 +1395,78 @@ pub fn os_excluded_platforms(tools: &[Tool], platforms: &[Platform]) -> super::E
         }
     }
     excluded
+}
+
+/// `previous` without the platforms of the rolling versions in `tools` whose pins
+/// are not kept: every one when `retained` asks for that, else those an install in
+/// `installed` moved off, as `mise upgrade` does: one that did not take its
+/// version, and so its artifact, from the lockfile.
+async fn without_moved_rolling_versions<'a>(
+    previous: &'a Lockfile,
+    tools: &[Tool],
+    retained: &Retained<'_>,
+    installed: &[ToolVersion],
+) -> Result<Cow<'a, Lockfile>> {
+    let mut pins = Cow::Borrowed(previous);
+    let mut checked = BTreeSet::new();
+    for (ba, tv) in tools {
+        let stored_backend = ba.stored_full();
+        let is_entry = |entry: &LockfileTool| {
+            entry.version == tv.version && entry.backend.as_deref() == Some(stored_backend.as_str())
+        };
+        if !previous
+            .tools_for(&ba.short)
+            .is_some_and(|entries| entries.iter().any(is_entry))
+        {
+            continue;
+        }
+        let backend = tv.backend()?;
+        let moved = || {
+            installed.iter().any(|actual| {
+                actual.ba().full() == ba.full()
+                    && actual.version == tv.version
+                    && actual.request.options() == tv.request.options()
+                    && !actual.resolved_from_lockfile()
+            })
+        };
+        if !(retained.refresh_rolling || moved())
+            || !checked.insert((ba.short.clone(), stored_backend.clone(), tv.version.clone()))
+        {
+            continue;
+        }
+        let config = match retained.config {
+            Some(config) => config.clone(),
+            None => Config::get().await?,
+        };
+        match backend.is_rolling_version(&config, &tv.version).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(err) => {
+                warn!(
+                    "keeping the locked {}@{}: cannot tell whether it is a rolling version: {err:#}",
+                    ba.short, tv.version
+                );
+                continue;
+            }
+        }
+        debug!(
+            "locking {}@{} again: it is a rolling version",
+            ba.short, tv.version
+        );
+        let short = crate::toolset::install_state::state_short(&ba.short);
+        for entry in pins
+            .to_mut()
+            .tools
+            .get_mut(short.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            if is_entry(entry) {
+                entry.platforms.clear();
+            }
+        }
+    }
+    Ok(pins)
 }
 
 pub async fn generate(
@@ -1546,6 +1625,9 @@ pub async fn generate(
         || MultiProgressReport::get().use_tty_install_output()
         || Settings::get().verbose;
     let semaphore = Arc::new(Semaphore::new(crate::jobs::normalize(jobs)));
+    // The lockfile that entries are reused and pins are carried from.
+    let pins = without_moved_rolling_versions(previous, tools, &retained, installed).await?;
+    let pins = pins.as_ref();
     let mut tasks = JoinSet::new();
     let mut resolved = Vec::new();
     for (ordinal, (ba, mut tv, platform, options)) in targets.into_iter().enumerate() {
@@ -1588,18 +1670,22 @@ pub async fn generate(
                     .collect::<BTreeMap<_, _>>();
                 Some((info, conda))
             });
-        let previous_info = previous.tools_for(&ba.short).and_then(|entries| {
-            entries
+        let info_in = |lockfile: &Lockfile| {
+            lockfile
+                .tools_for(&ba.short)?
                 .iter()
                 .find(|entry| {
                     entry.version == tv.version
                         && entry.options == options
                         && entry.backend.as_deref() == Some(ba.stored_full().as_str())
-                })
-                .and_then(|entry| entry.platforms.get(&platform.to_key()))
+                })?
+                .platforms
+                .get(&platform.to_key())
                 .cloned()
-        });
-        if let Some(info) = &previous_info
+        };
+        let recorded_info = info_in(previous);
+        let previous_info = info_in(pins);
+        if let Some(info) = &recorded_info
             && let Err(error) = validate_provenance_settings(&ba, &tv, &platform.to_key(), info)
         {
             tasks.shutdown().await;
@@ -1692,7 +1778,7 @@ pub async fn generate(
             if after_install
                 && resolution.7 == LockResolutionStatus::Unreachable
                 && let Some(info) =
-                    Unchecked::keep(&tv, &resolution.3.to_key(), previous_info.as_ref())
+                    Unchecked::keep(&tv, &resolution.3.to_key(), recorded_info.as_ref())
             {
                 // Exactly as it was. Nothing confirmed the addresses in it, so none is asked.
                 resolution.4 = Ok(info);
@@ -1761,7 +1847,7 @@ pub async fn generate(
     resolved.sort_by_key(|(ordinal, _, _)| *ordinal);
     let mut unsupported = crate::lockfile::UnsupportedPlatforms::new(platform_selection.named());
     let mut unchecked = Unchecked::default();
-    let mut update = super::write::LockfileUpdate::generating(previous);
+    let mut update = super::write::LockfileUpdate::generating(pins);
     // The targets looked up without finding that they have no build.
     let mut not_unsupported = vec![];
     for (_, request, resolution) in resolved {
@@ -1831,7 +1917,7 @@ pub async fn generate(
         // a login it carries, and their provenance, once their bytes match.
         // The guards below compare that entry with the old ones.
         let recorded = super::write::recorded_entry(
-            previous,
+            pins,
             &short,
             &version,
             &options,
@@ -3724,6 +3810,7 @@ mod tests {
                 lockfile_version: None,
                 config: None,
                 after_install: false,
+                refresh_rolling: false,
             },
             PlatformSelection::Default,
             1,
@@ -5331,6 +5418,7 @@ mod tests {
                     lockfile_version: None,
                     config: None,
                     after_install: false,
+                    refresh_rolling: false,
                 },
                 selection,
                 1,

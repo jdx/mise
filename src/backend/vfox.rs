@@ -823,6 +823,18 @@ impl Backend for VfoxBackend {
             .lock_platforms
             .get(&platform_key)
             .and_then(|pi| pi.checksum.clone());
+        // A rolling channel keeps its version and moves its URL, so the plugin may
+        // name another artifact than the pinned one.
+        vfox.locked_url = tv
+            .lock_platforms
+            .get(&platform_key)
+            .and_then(|pi| pi.url.clone())
+            .map(|url| vfox::LockedUrl {
+                url,
+                same_artifact: |locked, url| {
+                    crate::backend::static_helpers::is_lock_url(Some(locked), url)
+                },
+            });
         // In locked mode a platform the lockfile has no URL for may install only
         // if the plugin downloads nothing for it.
         vfox.locked_without_url = ctx.locked

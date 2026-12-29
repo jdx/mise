@@ -248,6 +248,11 @@ when the publisher has since rebuilt that version, as python-build-standalone
 does for Python. To take the newer build, remove the tool's entry from
 `mise.lock` and run `mise lock`.
 
+A [rolling version](/tool-plugin-development.html#rolling-releases) such as
+`nightly` is the exception, since its name never changes: `mise lock --bump` and
+`mise upgrade` lock what the channel points at now. Until then `mise install`
+keeps installing the locked artifact, as long as the publisher still serves it.
+
 ```sh
 # mise.toml has node = "24", locked at 24.10.0, and 24.11.0 is out
 mise lock --bump             # mise.lock now has 24.11.0; mise.toml still says "24"

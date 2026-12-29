@@ -40,7 +40,7 @@ impl Vfox {
     ) -> Result<InstallResult> {
         self.install_plugin(sdk)?;
         let sdk = self.get_sdk_detached(sdk)?;
-        let pre_install = sdk
+        let mut pre_install = sdk
             .pre_install_with_options(version, options.clone())
             .await?;
         let install_dir = install_dir.as_ref();
@@ -73,15 +73,31 @@ impl Vfox {
             }
         }
         if let Some(url) = pre_install.url.as_ref().map(|s| Url::from_str(s)) {
-            let file = self
-                .download(
-                    &url?,
-                    &sdk,
-                    version,
-                    download_dir,
-                    pre_install.headers.as_ref(),
-                )
+            let url = url?;
+            let locked_file = self
+                .download_locked(&pre_install, &url, &sdk, version, download_dir)
                 .await?;
+            let file = match locked_file {
+                Some(file) => {
+                    // The plugin's checksums are of the artifact it names now.
+                    // This one is checked against the lockfile's.
+                    pre_install.sha256 = Some(xx::hash::file_hash_sha256(&file)?);
+                    pre_install.sha512 = None;
+                    pre_install.sha1 = None;
+                    pre_install.md5 = None;
+                    file
+                }
+                None => {
+                    self.download(
+                        &url,
+                        &sdk,
+                        version,
+                        download_dir,
+                        pre_install.headers.as_ref(),
+                    )
+                    .await?
+                }
+            };
             verified_attestation = self.verify(&pre_install, &file).await?;
             self.extract(&file, install_dir)?;
             // Note: sha1/md5 are verified in `verify`, but intentionally excluded here.
@@ -178,6 +194,51 @@ impl Vfox {
         let path = self.install_dir.join(sdk).join(version);
         file::remove_dir_all(&path)?;
         Ok(())
+    }
+
+    /// Download the artifact the lockfile pins when the plugin names another
+    /// one at `url`. `None` when the plugin's own URL is the one to download:
+    /// it names the pinned artifact, the lockfile pins none, or the recorded
+    /// URL no longer works. The locked checksum applies to that download too,
+    /// so falling back never installs other bytes than the pinned ones.
+    async fn download_locked(
+        &self,
+        pre_install: &PreInstall,
+        url: &Url,
+        sdk: &Plugin,
+        version: &str,
+        download_dir: &Path,
+    ) -> Result<Option<PathBuf>> {
+        let (Some(locked), Some(checksum)) = (&self.locked_url, &self.locked_checksum) else {
+            return Ok(None);
+        };
+        let plugin_names_pinned_bytes = match checksum.split_once(':') {
+            Some(("sha256", hex)) => Some((hex, pre_install.sha256.as_deref())),
+            Some(("sha512", hex)) => Some((hex, pre_install.sha512.as_deref())),
+            _ => None,
+        }
+        .is_some_and(|(pinned, plugin)| plugin.is_some_and(|p| p.eq_ignore_ascii_case(pinned)));
+        if plugin_names_pinned_bytes || (locked.same_artifact)(&locked.url, url.as_str()) {
+            return Ok(None);
+        }
+        let locked_url = Url::from_str(&locked.url)?;
+        // The plugin made its headers for its own URL's server.
+        let headers = pre_install
+            .headers
+            .as_ref()
+            .filter(|_| locked_url.origin() == url.origin());
+        match self
+            .download(&locked_url, sdk, version, download_dir, headers)
+            .await
+        {
+            Ok(file) => Ok(Some(file)),
+            Err(err) => {
+                self.log_emit(format!(
+                    "cannot download {locked_url}, the URL the lockfile records ({err}); trying the plugin's URL"
+                ));
+                Ok(None)
+            }
+        }
     }
 
     pub(super) async fn download(

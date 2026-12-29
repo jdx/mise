@@ -3321,6 +3321,20 @@ pub trait Backend: Debug + Send + Sync {
         versions.into_iter().find(|v| v.version == version)
     }
 
+    /// Whether the remote listing says `version` is a rolling release, whose
+    /// artifact changes while its name stays (`nightly`).
+    async fn is_rolling_version(
+        &self,
+        config: &Arc<Config>,
+        version: &str,
+    ) -> jdx_err::Result<bool> {
+        Ok(self
+            .list_remote_versions_with_info(config)
+            .await?
+            .iter()
+            .any(|v| v.rolling && v.version == version))
+    }
+
     /// Whether the backend's installer updates an already installed rolling
     /// version in place. When it does, a rolling reinstall skips the uninstall
     /// that would otherwise precede it, so a failed install leaves the old

@@ -32,6 +32,7 @@ impl Vfox {
             install_dir: PathBuf::from("test/installs"),
             skip_verification: false,
             locked_checksum: None,
+            locked_url: None,
             locked_without_url: false,
             cmd_env: None,
             hook_dependencies: None,
@@ -1110,4 +1111,90 @@ async fn locked_without_url_refuses_a_plugin_that_returns_a_url() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("No lockfile URL found"), "{err}");
+}
+
+/// Installs a version whose lockfile pins `locked` (path `/old.txt` on `server`),
+/// while the plugin names `/new.txt` on `plugin_server` with an `x-token` header.
+async fn install_moved(
+    server: &wiremock::MockServer,
+    plugin_server: &wiremock::MockServer,
+    locked: &str,
+) -> Result<InstallResult> {
+    let plugins = tempfile::tempdir().unwrap();
+    let installs = tempfile::tempdir().unwrap();
+    let dir = plugins.path().join("moved-probe");
+    std::fs::create_dir_all(dir.join("hooks")).unwrap();
+    std::fs::write(
+        dir.join("metadata.lua"),
+        "PLUGIN = {}\nPLUGIN.name = \"moved-probe\"\nPLUGIN.version = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("hooks/pre_install.lua"),
+        format!(
+            "function PLUGIN:PreInstall(ctx)\n    return {{ version = ctx.version, url = \"{}/new.txt\", headers = {{ [\"x-token\"] = \"secret\" }} }}\nend\n",
+            plugin_server.uri()
+        ),
+    )
+    .unwrap();
+    let pinned = plugins.path().join("pinned");
+    std::fs::write(&pinned, locked).unwrap();
+    let mut vfox = Vfox::test();
+    vfox.plugin_dir = plugins.path().to_path_buf();
+    vfox.locked_checksum = Some(format!(
+        "sha256:{}",
+        xx::hash::file_hash_sha256(&pinned).unwrap()
+    ));
+    vfox.locked_url = Some(LockedUrl {
+        url: format!("{}/old.txt", server.uri()),
+        same_artifact: |locked, url| locked == url,
+    });
+    vfox.install_with_download_dir(
+        "moved-probe",
+        "nightly",
+        installs.path().join("install"),
+        installs.path().join("download"),
+    )
+    .await
+}
+
+async fn serve(server: &wiremock::MockServer, path: &str, body: &str) {
+    wiremock::Mock::given(wiremock::matchers::path(path))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn the_locked_url_gets_the_plugin_headers_only_on_the_plugins_server() {
+    let plugin_server = wiremock::MockServer::start().await;
+    let other = wiremock::MockServer::start().await;
+    for server in [&plugin_server, &other] {
+        serve(server, "/old.txt", "old").await;
+        install_moved(server, &plugin_server, "old").await.unwrap();
+    }
+    let sent = |requests: Vec<wiremock::Request>| {
+        requests
+            .iter()
+            .map(|r| (r.url.path().to_string(), r.headers.contains_key("x-token")))
+            .collect::<Vec<_>>()
+    };
+    let old = |token| vec![("/old.txt".to_string(), token)];
+    assert_eq!(
+        sent(plugin_server.received_requests().await.unwrap()),
+        old(true)
+    );
+    assert_eq!(sent(other.received_requests().await.unwrap()), old(false));
+}
+
+#[tokio::test]
+async fn a_locked_url_that_is_gone_falls_back_to_the_same_bytes_only() {
+    let server = wiremock::MockServer::start().await;
+    serve(&server, "/new.txt", "moved, same bytes").await;
+    install_moved(&server, &server, "moved, same bytes")
+        .await
+        .unwrap();
+    install_moved(&server, &server, "other bytes")
+        .await
+        .unwrap_err();
 }
