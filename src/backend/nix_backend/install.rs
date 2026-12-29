@@ -490,7 +490,7 @@ pub(super) fn installs_of(slot: &Path) -> Result<PathBuf> {
 /// The innermost of the folders `known` that `slot` is in, or else the one that contains it.
 pub(super) fn one_of(known: impl Iterator<Item = PathBuf>, slot: &Path) -> Result<PathBuf> {
     // One whose disk is missing counts too, or a folder around it would seem to be the one.
-    let known = known.map(|dir| target(&dir, 40));
+    let known = known.map(|dir| target(&std::path::absolute(&dir).unwrap_or(dir), 40));
     let known = known.filter(|dir| slot != dir && slot.starts_with(dir));
     let parent = slot.parent().map(Path::to_path_buf);
     (known.max_by_key(|dir| dir.components().count()))
@@ -733,6 +733,11 @@ pub(super) mod tests {
         ] {
             assert_eq!(of(slot)?, base.join(dir), "{slot}");
         }
+        // The settings can be relative. This one is missing here.
+        let here = std::env::current_dir()?.canonicalize()?;
+        let known = [here.clone(), "missing-store".into()];
+        let store = here.join("missing-store");
+        assert_eq!(one_of(known.into_iter(), &store.join("sample"))?, store);
         Ok(())
     }
 
