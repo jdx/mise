@@ -1786,6 +1786,7 @@ mod tests {
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             limits: Default::default(),
             cutoff: None,
             command: DepsCommand {
