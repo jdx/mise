@@ -3852,7 +3852,10 @@ impl AquaBackend {
             .get(&self.get_platform_key())
             .and_then(|platform| platform.pin_checksum().cloned())
             .or_else(|| api_digest.map(str::to_string));
-        let headers = crate::http::host_auth_headers(&reqwest::Url::parse(url)?)?;
+        let url = Url::parse(url)?;
+        let headers = crate::http::host_auth_headers(&url)?;
+        // The host alone: the rest of a private URL can carry a token.
+        let host = url.host_str().unwrap_or_default().to_string();
         HTTP.download_file_linked(
             url,
             &tarball_path,
@@ -3860,7 +3863,8 @@ impl AquaBackend {
             pinned.as_deref(),
             Some(ctx.pr.as_ref()),
         )
-        .await?;
+        .await
+        .wrap_err_with(|| format!("could not download from {host}"))?;
         Ok(())
     }
 

@@ -720,3 +720,90 @@ async fn list_repo_files_lists_files_and_refuses_a_partial_tree() {
         .unwrap_err();
     assert!(err.to_string().contains("more files than GitHub lists"));
 }
+
+#[test]
+fn test_archive_codeload_url() {
+    for (url, expected) in [
+        (
+            "https://github.com/o/r/archive/refs/tags/v1.0.0.tar.gz",
+            Some("https://codeload.github.com/o/r/tar.gz/refs/tags/v1.0.0"),
+        ),
+        (
+            "https://github.com/o/r/archive/refs/tags/cli/v1%2B2.tar.gz",
+            Some("https://codeload.github.com/o/r/tar.gz/refs/tags/cli/v1%2B2"),
+        ),
+        ("https://github.com/o/r/archive/refs/tags/v1.0.0.zip", None),
+        (
+            "https://github.com/o/r/releases/download/v1/archive.tar.gz",
+            None,
+        ),
+        (
+            "https://example.com/o/r/archive/refs/tags/v1.0.0.tar.gz",
+            None,
+        ),
+    ] {
+        assert_eq!(archive_codeload_url(url).as_deref(), expected, "{url}");
+    }
+}
+
+/// The API's tarball never has the checksum of the archive at the browser URL,
+/// so it is used only when GitHub answers that the archive is not public.
+#[tokio::test]
+async fn test_pick_reachable_asset_url_for_an_archive() {
+    const BROWSER: &str = "https://github.com/o/r/archive/refs/tags/v1.0.0.tar.gz";
+    const CODELOAD: &str = "https://codeload.github.com/o/r/tar.gz/refs/tags/v1.0.0";
+    const API: &str = "https://api.github.com/repos/o/r/tarball/refs/tags/v1.0.0";
+
+    struct Restore<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            crate::testing::reset_settings(None);
+        }
+    }
+    let _restore = Restore(crate::testing::lock_ignoring_poison(
+        &crate::testing::SETTINGS_LOCK,
+    ));
+
+    // (github.com status, codeload.github.com status if it is asked, picked)
+    for (github, codeload, expected) in [
+        (200, None, BROWSER),
+        (404, None, API),
+        (503, Some(200), CODELOAD),
+        (503, Some(404), API),
+        (503, Some(503), BROWSER),
+    ] {
+        let mut server = mockito::Server::new_async().await;
+        let mut settings = <mise_settings::SettingsPartial as confique::Layer>::empty();
+        settings.http_retries = Some(0);
+        settings.url_replacements = Some(indexmap::IndexMap::from([
+            (
+                "https://github.com".to_string(),
+                format!("{}/github", server.url()),
+            ),
+            (
+                "https://codeload.github.com".to_string(),
+                format!("{}/codeload", server.url()),
+            ),
+        ]));
+        crate::testing::reset_settings(Some(settings));
+        let github_mock = server
+            .mock("HEAD", "/github/o/r/archive/refs/tags/v1.0.0.tar.gz")
+            .with_status(github)
+            .expect(1)
+            .create_async()
+            .await;
+        let codeload_mock = server
+            .mock("HEAD", "/codeload/o/r/tar.gz/refs/tags/v1.0.0")
+            .with_status(codeload.unwrap_or(200))
+            .expect(usize::from(codeload.is_some()))
+            .create_async()
+            .await;
+        assert_eq!(
+            pick_reachable_asset_url(BROWSER, API).await,
+            expected,
+            "github.com {github}, codeload.github.com {codeload:?}"
+        );
+        github_mock.assert_async().await;
+        codeload_mock.assert_async().await;
+    }
+}

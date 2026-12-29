@@ -2670,13 +2670,76 @@ pub const BROWSER_ASSET_MAX_RETRIES: i64 = 1;
 /// API endpoint instead. `get_headers`/`host_auth_headers` add the bearer token and the media type
 /// required by release assets or repository content. Shared by GitHub-backed installers so they
 /// resolve private downloads consistently.
+///
+/// A source archive is the exception: its API endpoint serves other bytes, so an outage does not
+/// lead there. See [`pick_reachable_archive_url`].
 pub async fn pick_reachable_asset_url(browser_url: &str, api_url: &str) -> String {
+    if let Some(codeload_url) = archive_codeload_url(browser_url) {
+        return pick_reachable_archive_url(browser_url, &codeload_url, api_url).await;
+    }
     pick_reachable_url(browser_url, api_url, async {
         crate::http::HTTP
             .head_without_netrc(browser_url, BROWSER_ASSET_MAX_RETRIES)
             .await
     })
     .await
+}
+
+/// The codeload.github.com URL that the source archive `browser_url`
+/// (`https://github.com/{owner}/{repo}/archive/{ref}.tar.gz`) redirects to.
+/// `None` for any other URL.
+fn archive_codeload_url(browser_url: &str) -> Option<String> {
+    let url = url::Url::parse(browser_url).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("github.com") {
+        return None;
+    }
+    let mut parts = url.path().strip_prefix('/')?.splitn(4, '/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    if parts.next()? != "archive" {
+        return None;
+    }
+    let reference = parts.next()?.strip_suffix(".tar.gz")?;
+    Some(format!(
+        "https://codeload.github.com/{owner}/{repo}/tar.gz/{reference}"
+    ))
+}
+
+/// [`pick_reachable_asset_url`] for a source archive.
+///
+/// The API's tarball holds the same files under another top directory, so it
+/// never has the checksum of the archive at `browser_url`. It is used only once
+/// GitHub has answered that it does not serve the archive publicly, as for a
+/// private repository. While github.com cannot be reached, `codeload_url`
+/// serves the same bytes, and if that is down too `browser_url` is kept: its
+/// download has the full `http_retries` budget, and its error names the outage.
+async fn pick_reachable_archive_url(
+    browser_url: &str,
+    codeload_url: &str,
+    api_url: &str,
+) -> String {
+    if crate::network::offline(&Settings::get()) {
+        return browser_url.to_string();
+    }
+    for url in [browser_url, codeload_url] {
+        match crate::http::HTTP
+            .head_without_netrc(url, BROWSER_ASSET_MAX_RETRIES)
+            .await
+        {
+            Ok(resp) if !is_html(&resp) => return url.to_string(),
+            Ok(_) => {
+                debug!("{url} returned HTML (likely an auth page), using the API tarball");
+                return api_url.to_string();
+            }
+            Err(e) if crate::http::is_unavailable(&e) => {
+                debug!("could not reach {url} ({e})");
+            }
+            Err(e) => {
+                debug!("HEAD on {url} failed ({e}), using the API tarball");
+                return api_url.to_string();
+            }
+        }
+    }
+    browser_url.to_string()
 }
 
 /// [`pick_reachable_asset_url`] for a file a release links to, which a third
@@ -2705,6 +2768,16 @@ pub async fn pick_reachable_release_link_url(
     .await
 }
 
+/// Whether a response is a web page, such as a login page, and not a file.
+fn is_html(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        // HTTP media types are case-insensitive, and the header may carry params
+        // (e.g. `text/html; charset=utf-8`), so lowercase before matching.
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+}
+
 /// Runs `probe`, a HEAD of `browser_url`, unless the two URLs are the same.
 async fn pick_reachable_url(
     browser_url: &str,
@@ -2721,14 +2794,7 @@ async fn pick_reachable_url(
     // the file.
     match probe.await {
         Ok(resp) => {
-            let is_html = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                // HTTP media types are case-insensitive, and the header may carry params
-                // (e.g. `text/html; charset=utf-8`), so lowercase before matching.
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
-            if is_html {
+            if is_html(&resp) {
                 debug!(
                     "browser URL returned HTML (likely an auth page), \
                      using the API asset endpoint"
