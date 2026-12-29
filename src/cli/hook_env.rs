@@ -163,7 +163,7 @@ impl HookEnv {
             cacheable,
         } = ts.env_with_path_and_split(&config).await?;
         caller_env_keys.extend(config.env_results().await?.caller_env_keys.iter().cloned());
-        caller_env_keys.retain(|key| !env_remove.contains(key));
+        drop_unset_names(&mut caller_env_keys, &env_remove);
         let daemon_commands = match crate::daemons::hook_env::emit(
             &config,
             &ts,
@@ -220,7 +220,10 @@ impl HookEnv {
             _ => true,
         });
         let kept = kept_override_patches(&old_patches, &env::PRISTINE_ENV, &diff_patches, |key| {
-            mise_env.contains_key(key) || caller_env_keys.contains(key)
+            mise_env.contains_key(key)
+                || caller_env_keys
+                    .iter()
+                    .any(|name| mise_util::env::env_key_eq(name, key))
         });
         let mut patches = diff_patches;
         patches.extend(kept);
@@ -756,6 +759,16 @@ impl HookEnv {
     }
 }
 
+/// Take the variables `[env]` unsets out of those it leaves to the caller, in any spelling the
+/// platform treats as the same name.
+fn drop_unset_names(caller_env_keys: &mut BTreeSet<String>, env_remove: &BTreeSet<String>) {
+    caller_env_keys.retain(|key| {
+        !env_remove
+            .iter()
+            .any(|removed| mise_util::env::env_key_eq(removed, key))
+    });
+}
+
 /// `old_patches` revert every variable the last run set, including one the user has since
 /// changed, while the new environment is computed from the changed value (`pristine`). A
 /// variable the config still declares then needs no patch of its own when it takes that value
@@ -772,7 +785,10 @@ fn kept_override_patches(
         .iter()
         .filter_map(|old| {
             let key = patch_key(old);
-            if key == PATH_KEY.as_str() || patched.contains(key) || !is_declared(key) {
+            let is_patched = patched
+                .iter()
+                .any(|name| mise_util::env::env_key_eq(name, key));
+            if key == PATH_KEY.as_str() || is_patched || !is_declared(key) {
                 return None;
             }
             let value = pristine.get(key)?;
@@ -821,4 +837,37 @@ fn in_original_path(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let orig: HashSet<PathBuf> = split_paths(orig.as_ref()).collect();
     paths.retain(|path| orig.contains(path));
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A leftover spelling would let the hook put back a value that `[env]` unset.
+    #[test]
+    fn unset_names_are_dropped_in_any_spelling_on_windows() {
+        let names = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        let mut caller = names(&["Foovar", "FOOVAR", "OTHER"]);
+        drop_unset_names(&mut caller, &names(&["FOOVAR"]));
+        let expected: &[&str] = if cfg!(windows) {
+            &["OTHER"]
+        } else {
+            &["Foovar", "OTHER"]
+        };
+        assert_eq!(caller, names(expected));
+    }
+
+    /// An override of the last run must not come after the value this run assigns.
+    #[test]
+    fn an_override_yields_to_a_new_patch_in_any_spelling_on_windows() {
+        let old = [EnvDiffOperation::Remove("ToKeN".into())];
+        let pristine = EnvMap::from([("ToKeN".to_string(), "user".to_string())]);
+        let kept =
+            |new: &[EnvDiffOperation]| kept_override_patches(&old, &pristine, new, |_| true).len();
+        assert_eq!(kept(&[]), 1);
+        let new = [EnvDiffOperation::Add("Token".into(), "fixed".into())];
+        assert_eq!(kept(&new), usize::from(!cfg!(windows)));
+    }
 }

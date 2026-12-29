@@ -221,3 +221,51 @@ fn an_unsafe_parent_folder_says_what_is_wrong_and_how_to_fix_it() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn a_store_of_another_data_directory_names_it() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    let (first, second, root) = (home.join("one"), home.join("two"), home.join(".mpkg"));
+    fs::create_dir(&first)?;
+    fs::create_dir(&second)?;
+    create_root(&root, &first, false)?;
+    let refusal = || {
+        check_existing(&root, &second, false)
+            .unwrap_err()
+            .to_string()
+    };
+    let belongs = format!("belongs to the mise data in {}", first.display());
+    assert!(refusal().contains(&belongs), "{}", refusal());
+    check_existing(&root, &first, false)?;
+    fs::remove_dir(&first)?;
+    assert!(!refusal().contains(&belongs), "{}", refusal());
+    Ok(())
+}
+
+#[test]
+fn only_a_folder_without_a_marker_can_be_a_leftover() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let data = tmp.path().canonicalize()?;
+    let root = data.join("it's");
+    create_root(&root, &data, false)?;
+    assert_eq!(leftover_hint(&root, &data.join("other")), None);
+    fs::remove_file(root.join(".mise-data"))?;
+    let hint = leftover_hint(&root, &data).unwrap();
+    let path = root.display().to_string();
+    let path = shell_words::quote(&path);
+    assert!(hint.contains(&format!("chmod -R u+w {path} && rm -rf {path}")));
+    // Never name a folder that has mise's data in it.
+    assert_eq!(leftover_hint(&root, &root.join("data")), None);
+    fs::create_dir(root.join("data"))?;
+    let alias = data.join("alias");
+    std::os::unix::fs::symlink(root.join("data"), &alias)?;
+    assert_eq!(leftover_hint(&root, &alias), None);
+    // Nor if that can't be checked.
+    assert_eq!(leftover_hint(&root, &data.join("gone")), None);
+    Ok(())
+}

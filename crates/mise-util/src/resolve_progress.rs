@@ -42,6 +42,19 @@ pub fn retrying(url: &url::Url, attempt: usize, delay: Duration) {
     });
 }
 
+/// Say what a lookup is doing now, if that takes longer than a request.
+pub fn status(message: &str) {
+    update(|| format!("resolving · {message}"));
+}
+
+/// Run `f` on the blocking pool. What it reports belongs to the lookup that called this.
+pub fn spawn_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    let reporter = REPORTER.try_with(Clone::clone).unwrap_or_default();
+    tokio::task::spawn_blocking(move || REPORTER.sync_scope(reporter, f))
+}
+
 fn update(message: impl FnOnce() -> String) {
     let _ = REPORTER.try_with(|reporter| {
         if let Some(reporter) = reporter {
@@ -91,6 +104,18 @@ mod tests {
         // An artifact request after resolution cannot alter a completed lookup.
         fetching(&a);
         assert_eq!(first.0.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn work_on_the_blocking_pool_reports_to_its_lookup() {
+        let report = RecordingReport::default();
+        scope(Some(Box::new(report.clone())), async {
+            spawn_blocking(|| status("evaluating")).await.unwrap();
+        })
+        .await;
+        // Without a lookup, nobody hears it.
+        spawn_blocking(|| status("evaluating")).await.unwrap();
+        assert_eq!(*report.0.lock().unwrap(), ["resolving · evaluating"]);
     }
 
     #[tokio::test]

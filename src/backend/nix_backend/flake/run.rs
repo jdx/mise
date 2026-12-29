@@ -63,6 +63,7 @@ pub async fn run(
                 local,
                 runtime::transport(),
             )?;
+            super::super::certificates::update();
             run_app(app.command(args), &mut app.dir, guard).wrap_err("running verified flake app")
         },
     )

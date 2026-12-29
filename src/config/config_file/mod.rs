@@ -2759,6 +2759,30 @@ pub fn symlink_check_before_write(path: &Path) -> Result<()> {
     checked_write_destination(path).map(drop)
 }
 
+/// Refuse a config that can't be saved, as its folder, or the one it would be created in, is not
+/// writable. Saving replaces the file, so its own permissions don't matter.
+pub fn permission_check_before_write(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use nix::unistd::{AccessFlags, access};
+        let destination = checked_write_destination(path)?;
+        let folder = destination.ancestors().skip(1).find(|p| p.is_dir());
+        if let Some(folder) = folder
+            && let Err(err) = access(folder, AccessFlags::W_OK | AccessFlags::X_OK)
+        {
+            bail!(
+                "cannot write {}: no permission to write in {} ({})",
+                display_path(path),
+                display_path(folder),
+                err.desc()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Whether `destination` is in mise's state directory, where trust records live. Neither a config
 /// write nor a task change goes there, whatever links lead to it.
 fn in_state_dir(destination: &Path) -> bool {

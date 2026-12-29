@@ -1058,6 +1058,7 @@ fn get_mise_env_vars_hashed() -> String {
     let certificates = cfg!(target_os = "macos").then(|| {
         (
             certificates::only_system_file(),
+            certificates::has_nixpkgs_list(),
             certificates::CHOSEN_BY.map(|key| env::PRISTINE_ENV.get(key)),
         )
     });

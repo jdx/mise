@@ -2,13 +2,16 @@
 //! take the expected hash, repository or download location from mise.lock.
 use super::flake;
 use crate::config::{Settings, SettingsExt};
+use crate::dirs;
+use crate::file::display_path;
+use crate::ui::resolve_progress;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eyre::{Result, WrapErr, ensure, eyre};
 use jdix_lib::nix::nixpkgs::LargeSource;
 use jdix_nix_build::FetchedSources;
 use jdix_store::source::{PinnedArchive, TarballLimits};
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -23,6 +26,26 @@ const PINS: &[(&str, &str)] = &[(
 #[derive(Debug, thiserror::Error)]
 #[error("nixpkgs evaluation is disabled in safe mode")]
 pub(super) struct SafeMode;
+
+/// The disk is full. The folder says more than the temporary file that was being written.
+#[derive(Debug, thiserror::Error)]
+#[error("no space left in {0}. Free some space and try again")]
+pub(super) struct NoSpace(String);
+
+/// `error`, or only that there is no space left in `folder`.
+pub(super) fn explain_full_disk(error: eyre::Report, folder: &Path) -> eyre::Report {
+    let full = |cause: &std::io::Error| {
+        matches!(
+            cause.kind(),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+        )
+    };
+    if !(error.chain()).any(|cause| cause.downcast_ref().is_some_and(full)) {
+        return error;
+    }
+    debug!("{error:#}");
+    NoSpace(display_path(folder)).into()
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum Origin {
@@ -194,6 +217,7 @@ impl Source {
     fn archive(&self) -> Result<Arc<Archive>> {
         static SHARED: Mutex<Option<(Source, Weak<Archive>)>> = Mutex::new(None);
         // Hold the lock while loading, so that waiting calls share the result.
+        resolve_progress::status("loading nixpkgs");
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((source, archive)) = &*shared
             && source == self
@@ -214,7 +238,8 @@ impl Source {
                 .wrap_err("invalid pinned nixpkgs source"),
             Origin::GitHub(rev) => flake::fetch_pinned(&input_lock(rev, &self.hash))
                 .map(Archive::GitHub)
-                .wrap_err("fetching pinned nixpkgs"),
+                .wrap_err("fetching pinned nixpkgs")
+                .map_err(|error| explain_full_disk(error, &dirs::CACHE)),
         }
     }
 }
@@ -252,6 +277,19 @@ mod tests {
         let local = Source::new(Some("/a".into()), Some(newer.1.into()))?;
         assert!(local.replay(HASH, &pins).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_full_disk_names_the_folder() {
+        let full = || std::io::Error::from(ErrorKind::StorageFull);
+        let error = eyre::Report::new(jdix_nix_build::BuildError::from(full())).wrap_err("step");
+        let error = explain_full_disk(error, Path::new("/cache"));
+        let message = "no space left in /cache. Free some space and try again";
+        assert_eq!(format!("{error:#}"), message);
+        let error = super::super::catalog::fallback_error(error);
+        assert_eq!(format!("{error:#}"), message);
+        let other = eyre::Report::new(std::io::Error::from(ErrorKind::PermissionDenied));
+        assert!(!explain_full_disk(other, Path::new("/cache")).is::<NoSpace>());
     }
 
     #[test]

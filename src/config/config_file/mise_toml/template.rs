@@ -18,6 +18,8 @@ use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, ToolVersionOptions
 use super::super::ensure_tool_request_count;
 use super::deferred::{render_option_for_backend, shield_version_expressions};
 use super::{MiseToml, MiseTomlTool};
+use crate::config::env_directive::{add_caller_spellings, extend_env, remove_unset};
+use mise_util::env::env_key_eq;
 
 impl MiseToml {
     // Merge base OS env vars with env sections from this file,
@@ -27,12 +29,15 @@ impl MiseToml {
         for e in &self.env.0 {
             match e {
                 EnvDirective::Val(key, value, _) => {
-                    base_env.insert(key.clone(), value.clone());
+                    extend_env(&mut base_env, [(key.clone(), value.clone())]);
                 }
-                EnvDirective::Default(key, value, _)
-                    if base_env.get(key).is_none_or(|v| v.is_empty()) =>
-                {
-                    base_env.insert(key.clone(), value.clone());
+                EnvDirective::Default(key, value, _) => {
+                    let value = base_env
+                        .iter()
+                        .find(|(name, v)| env_key_eq(name, key) && !v.is_empty())
+                        .map_or(value, |(_, v)| v)
+                        .clone();
+                    extend_env(&mut base_env, [(key.clone(), value)]);
                 }
                 _ => {}
             }
@@ -89,9 +94,7 @@ impl MiseToml {
                 } else {
                     env::PRISTINE_ENV.clone()
                 };
-            for key in &env_results.env_remove {
-                env_vars.remove(key);
-            }
+            remove_unset(&mut env_vars, &env_results.env_remove);
             if let Some(envs) = self
                 .template_view
                 .get()
@@ -99,12 +102,14 @@ impl MiseToml {
             {
                 envs.insert_child_vars(&mut env_vars);
             }
-            env_vars.extend(
+            extend_env(
+                &mut env_vars,
                 env_results
                     .env
                     .iter()
                     .map(|(k, (v, _))| (k.clone(), v.clone())),
             );
+            add_caller_spellings(&mut env_vars, &env_results.caller_env_keys);
             context.insert("env", &env_vars);
         }
         self.insert_resolved_vars(&mut context);
