@@ -1421,6 +1421,23 @@ pub fn os_excluded_platforms(tools: &[Tool], platforms: &[Platform]) -> super::E
     excluded
 }
 
+/// The tool, version, options and platform of a lookup.
+type Target = (String, String, BTreeMap<String, String>, String);
+
+/// Remove the `unusable` platforms that came back from the old lockfile. What this run
+/// locked stays: an entry has the platforms of every request with its version and options,
+/// so another request can have locked one of them, with another backend.
+fn drop_unusable(lockfile: &mut Lockfile, unusable: &[Target], locked_now: &BTreeSet<Target>) {
+    for target in unusable.iter().filter(|t| !locked_now.contains(t)) {
+        let (short, version, options, platform) = target;
+        for entry in lockfile.tools.get_mut(short).into_iter().flatten() {
+            if entry.version == *version && entry.options == *options {
+                entry.platforms.remove(platform);
+            }
+        }
+    }
+}
+
 pub async fn generate(
     previous: &Lockfile,
     tools: &[Tool],
@@ -1797,6 +1814,7 @@ pub async fn generate(
     let mut not_unsupported = vec![];
     // The targets whose earlier entry the backend can't use.
     let mut unusable = vec![];
+    let mut locked_now = BTreeSet::new();
     for (_, request, resolution) in resolved {
         let specifier = request.version();
         let (short, version, backend, platform, mut info, options, conda, status) = resolution;
@@ -1964,6 +1982,7 @@ pub async fn generate(
             return Err(error);
         }
         candidate.bind_request(&short, &specifier, &version, &options);
+        locked_now.insert((short, version, options, platform.to_key()));
     }
     for (short, entries) in &mut candidate.tools {
         // Back with no specifiers it would read as a legacy entry, which lookups
@@ -1995,13 +2014,7 @@ pub async fn generate(
             }
         }
     }
-    for (short, version, options, platform) in unusable {
-        for entry in candidate.tools.get_mut(&short).into_iter().flatten() {
-            if entry.version == version && entry.options == options {
-                entry.platforms.remove(&platform);
-            }
-        }
-    }
+    drop_unusable(&mut candidate, &unusable, &locked_now);
     if let Err(error) = update.finish(&candidate) {
         report.abandon();
         return Err(error);
@@ -3260,6 +3273,29 @@ mod tests {
         }
         previous.bind_request("fixture", "1", "1.0", &BTreeMap::new());
         previous
+    }
+
+    #[test]
+    fn an_unusable_platform_stays_if_another_request_locked_it() {
+        let target = |platform: &str| -> Target {
+            (
+                "fixture".into(),
+                "1.0".into(),
+                BTreeMap::new(),
+                platform.into(),
+            )
+        };
+        let unusable = [target("linux-x64"), target("macos-arm64")];
+        // Another request locked linux-x64. The entry of macos-arm64 is the old one.
+        let mut lockfile = previous();
+        drop_unusable(&mut lockfile, &unusable, &[target("linux-x64")].into());
+        let platforms = |lockfile: &Lockfile| {
+            let entry = &lockfile.tools_for("fixture").unwrap()[0];
+            entry.platforms.keys().cloned().collect_vec()
+        };
+        assert_eq!(platforms(&lockfile), ["linux-x64"]);
+        drop_unusable(&mut lockfile, &unusable, &BTreeSet::new());
+        assert!(platforms(&lockfile).is_empty());
     }
 
     #[tokio::test]
