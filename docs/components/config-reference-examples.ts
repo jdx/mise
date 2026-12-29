@@ -1239,6 +1239,12 @@ outputs = ["chart/charts/*.tgz"]
 run = "nix develop --command true"
 sources = ["flake.nix", "flake.lock"]
 `,
+  "deps.nuget": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.nuget]
+run = "dotnet restore"
+sources = ["**/*.csproj", "Directory.Packages.props", "nuget.config"]
+`,
   "deps.terraform": toml`
 # Optional installation hook, independent of the built-in upgrade command
 [deps.terraform]

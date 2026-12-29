@@ -699,6 +699,46 @@ git push -q "$REMOTE" HEAD:main
 git submodule --quiet update --recursive here
 assert_contains "mise deps upgrade git-submodule --pr 2>&1" "closing pull request"
 
+# An update that only changes which dependencies a lockfile lists, and no
+# version, opens no pull request.
+cd "$HOME" || exit 1
+git clone -q "$REMOTE" churn
+cd churn || exit 1
+git config user.email test@example.com
+git config user.name Test
+git remote set-url origin "http://127.0.0.1:$HTTP_PORT/acme/app.git"
+crate() {
+  echo 'version = 4'
+  echo
+  echo '[[package]]'
+  echo 'name = "ahash"'
+  echo "version = \"$1\""
+  echo 'source = "registry+https://github.com/rust-lang/crates.io-index"'
+  echo "dependencies = [$2]"
+}
+crate 0.8.17 '"getrandom 0.4.4"' >Cargo.lock
+crate 0.8.17 '"getrandom 0.3.4", "getrandom 0.4.4"' >"$HOME/relisted.lock"
+crate 0.8.18 '"getrandom 0.4.4"' >"$HOME/moved.lock"
+cat >mise.toml <<'TOML'
+[deps.crates.upgrade]
+files = ["Cargo.lock"]
+run = 'cat "$NEXT" >Cargo.lock'
+TOML
+git add Cargo.lock mise.toml
+git commit -qm "add a Cargo.lock"
+git push -q "$REMOTE" HEAD:main
+mise trust -q
+posts=$(grep -c '"POST"' "$API_LOG")
+assert_contains "NEXT=$HOME/relisted.lock mise deps upgrade crates --pr 2>&1" "moved no versions in Cargo.lock"
+assert "grep -c '\"POST\"' $API_LOG" "$posts"
+assert_fail "git -C $REMOTE rev-parse --verify -q refs/heads/mise/deps-crates"
+assert_empty "git status --porcelain"
+assert_contains "NEXT=$HOME/moved.lock mise deps upgrade crates --pr 2>&1" "https://github.example/acme/app/pull/"
+assert_contains "git -C $REMOTE show mise/deps-crates:Cargo.lock" '"0.8.18"'
+# One that is open still follows the update.
+assert_contains "NEXT=$HOME/relisted.lock mise deps upgrade crates --pr 2>&1" "https://github.example/acme/app/pull/"
+assert_contains "git -C $REMOTE show mise/deps-crates:Cargo.lock" "getrandom 0.3.4"
+
 # A Nix flake's inputs go into the pull request as an edit of flake.lock.
 case "$(uname -s)" in
   Linux | Darwin) ;;
