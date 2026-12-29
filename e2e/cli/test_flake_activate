@@ -185,6 +185,11 @@ in_shells
 export MISE_STATE_DIR="$PWD/../separate-state"
 assert_contains "mise env -s bash 2>&1" "a separate pin"
 assert_fail_contains "mise -q env -s bash" "cannot prepare the flake shell"
+# Agents run each command in a new shell. One that needs a warning isn't printed again without it.
+for _ in 1 2; do
+  assert_contains "mise hook-env -s bash --env-only --session-dir ../agent 2>&1" "a separate pin"
+done
+assert_directory_not_exists ../agent
 # A project cannot say that a terminal has shown it, with the variable that a
 # terminal had after showing it. A shell's is left out, and an [env]'s is refused.
 session=$(../terminal bash -c 'eval "$(mise hook-env -s bash 2>/dev/null)"; echo "$__MISE_SESSION"')
