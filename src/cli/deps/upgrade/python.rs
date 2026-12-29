@@ -278,6 +278,8 @@ impl Found {
     /// for some environment. A lockfile does not say which release took the place of
     /// which, so each needs one in the other that is no breaking update away.
     fn is_any_breaking(&self, old: &[&str], new: &[&str]) -> bool {
+        // As in `targets`, an older one is for an environment that this is not for.
+        let old = not_older(&self.without_ceiling(), self.syntax, old);
         // A prerelease counts as the release it is for.
         let old = old.iter().filter_map(|version| {
             let version = Version::from_str(version).ok()?.only_release();
