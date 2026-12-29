@@ -79,17 +79,17 @@ runs:
           if [ -z "$response" ]; then
             return 0
           fi
-          # A broken answer must not fail the job: callers fall back to another token.
-          token=$(echo "$response" | jq -r '.token' 2>/dev/null || true)
-          if [ -z "$token" ]; then
-            echo "Unreadable response from the pool, skipping"
-            return 0
-          fi
-          echo "::add-mask::$token"
-          # Validate token looks like a GitHub token (starts with gh and has reasonable length)
-          if ! [[ "$token" =~ ^gh[a-z]_[A-Za-z0-9_]+$ ]] || [ ${#token} -lt 20 ]; then
+          # Read with Bash alone, because not every runner can use jq. An answer without
+          # a GitHub token must not fail the job: callers fall back to another token.
+          if ! [[ "$response" =~ \"token\"[[:space:]]*:[[:space:]]*\"(gh[a-z]_[A-Za-z0-9_]+)\" ]] || [ ${#BASH_REMATCH[1]} -lt 20 ]; then
             echo "Invalid or missing token in response, skipping"
             return 0
+          fi
+          token=${BASH_REMATCH[1]}
+          echo "::add-mask::$token"
+          token_id=
+          if [[ "$response" =~ \"token_id\"[[:space:]]*:[[:space:]]*\"?([A-Za-z0-9_-]+) ]]; then
+            token_id=${BASH_REMATCH[1]}
           fi
           # Validate both the token and its usable core budget. GitHub returns 200
           # from /rate_limit even when the token is already exhausted.
@@ -99,12 +99,14 @@ runs:
             echo "Token failed GitHub API validation, skipping"
             return 0
           fi
-          remaining=$(echo "$rate_limit" | jq -r '.resources.core.remaining // 0' 2>/dev/null || true)
-          if ! [[ "$remaining" =~ ^[0-9]+$ ]] || [ "$remaining" -le 1 ]; then
+          remaining=0
+          if [[ "$rate_limit" =~ \"core\"[[:space:]]*:[[:space:]]*\{[^}]*\"remaining\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+            remaining=${BASH_REMATCH[1]}
+          fi
+          if [ "$remaining" -le 1 ]; then
             echo "Token has no usable GitHub core rate limit remaining, skipping"
             return 0
           fi
-          token_id=$(echo "$response" | jq -r '.token_id' 2>/dev/null || true)
           echo "token_$i=$token" >> "$GITHUB_OUTPUT"
           if [ "$i" -eq 0 ]; then
             echo "token=$token" >> "$GITHUB_OUTPUT"
