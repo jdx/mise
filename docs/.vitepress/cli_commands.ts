@@ -70,6 +70,9 @@ export const commands: { [key: string]: Command } = {
       "__read-authorized-keys": {
         hide: true,
       },
+      "__run-hook": {
+        hide: true,
+      },
       "__service-exec": {
         hide: true,
       },

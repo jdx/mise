@@ -480,6 +480,7 @@ pub(crate) const UNCLASSIFIED: &[(&str, &str)] = &[
         "runs a container daemon's runtime until it is stopped",
     ),
     ("asdf", "proxies whatever asdf command a plugin invoked"),
+    ("bootstrap __run-hook", "runs a user-defined bootstrap hook"),
     (
         "bootstrap dotfiles capture",
         "runs an arbitrary command while recording file history",
