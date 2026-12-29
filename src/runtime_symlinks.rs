@@ -88,7 +88,7 @@ pub(crate) async fn rebuild_for_backends(
 /// installed. It backs the `global` link, which names the version in use
 /// outside any project, so project config and `MISE_*_VERSION` stay out of it.
 /// `None` when it could not be built, so the links already there are kept.
-async fn global_toolset(config: &Arc<Config>, scope: ConfigScope) -> Option<Toolset> {
+pub(crate) async fn global_toolset(config: &Arc<Config>, scope: ConfigScope) -> Option<Toolset> {
     let built = ToolsetBuilder::new()
         .with_scope(scope)
         .without_runtime_env()
