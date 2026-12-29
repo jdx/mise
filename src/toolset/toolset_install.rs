@@ -1295,6 +1295,15 @@ impl Toolset {
         Self::sort_by_overrides(&mut registry_providers)?;
         plugins.extend(registry_providers.into_iter().map(|(backend, _)| backend));
 
+        // Commands of the flake shell get here on each call of their shim. Reading all
+        // installed versions is only worth it if there is something to install.
+        if plugins.is_empty()
+            && (self.flake.as_ref()).is_some_and(|flake| flake.provides(bin_name))
+            && !(self.list_missing_versions(config).await.iter()).any(&not_hidden)
+        {
+            return Ok(None);
+        }
+
         // Check currently active installed versions.
         for (p, tv) in self.list_current_installed_versions(config) {
             if let Ok(Some(_bin)) = p.which(config, &tv, bin_name).await {
