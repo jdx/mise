@@ -211,8 +211,17 @@ export M2_HOME="$PWD/../maven"
 assert_contains "$upgrade --dry-run 2>&1" "keeping com.acme:log: mise cannot tell where mavenLocal() is"
 echo "<settings><localRepository>$PWD/../built</localRepository></settings>" >~/.m2/settings.xml
 assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
+rm ~/.m2/settings.xml ../maven/conf/settings.xml
+# Gradle looks only in M2_HOME for them, not where Maven is.
+mkdir -p ../other/conf ../built/com/acme/log
+: >../built/com/acme/log/maven-metadata-local.xml
+echo "<settings><localRepository>$PWD/../none</localRepository></settings>" >../other/conf/settings.xml
+echo "<settings><localRepository>$PWD/../built</localRepository></settings>" >../maven/conf/settings.xml
+: >"$REQUESTS"
+assert_contains "MAVEN_HOME=$PWD/../other $upgrade --dry-run 2>&1" "keeping com.acme:log: it was built on this machine"
+assert_empty "cat $REQUESTS"
 unset M2_HOME
-rm ~/.m2/settings.xml
+MAVEN_HOME="$PWD/../maven" assert "$upgrade --dry-run --json | jq -r '.[].to'" "1.10"
 
 # mise's own groups take it, with each new major version on its own.
 cd ../project || exit

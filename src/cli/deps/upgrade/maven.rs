@@ -101,7 +101,7 @@ fn read_pom(
     Ok((text, is_editable, pom))
 }
 
-/// Where Maven's folder on this machine can be.
+/// Where Gradle's `mavenLocal()` can be.
 pub(super) fn local(tools: &Tools) -> Result<Vec<PathBuf>> {
     settings::local(tools)
 }

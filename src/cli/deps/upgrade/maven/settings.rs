@@ -227,16 +227,19 @@ impl Settings {
     }
 }
 
-/// Where Maven's folder on this machine can be. An error when the settings may
-/// name one that mise cannot make out. Those of the installation only count when
-/// those of the user name none.
+/// Where Gradle's `mavenLocal()` can be. An error when the settings may name one that
+/// mise cannot make out. Gradle takes those of an installation from `M2_HOME` alone,
+/// and only when those of the user name none.
 pub(super) fn local(tools: &Tools) -> Result<Vec<PathBuf>> {
     let home = &*crate::dirs::HOME;
     let mut found = vec![home.join(".m2/repository")];
     for is_own in [true, false] {
         let path = match is_own {
             true => own()?,
-            false => installed(tools)?,
+            false => match tools.var("M2_HOME") {
+                Some(home) => existing(Path::new(&home).join("conf/settings.xml"))?,
+                None => None,
+            },
         };
         let Some(path) = path else { continue };
         let what = || format!("reading {}", path.display());
@@ -271,7 +274,10 @@ fn local_in(text: &str, home: &Path, env: &dyn Fn(&str) -> Option<String>) -> Re
 
 /// The settings of the user.
 fn own() -> Result<Option<PathBuf>> {
-    let path = crate::dirs::HOME.join(".m2/settings.xml");
+    existing(crate::dirs::HOME.join(".m2/settings.xml"))
+}
+
+fn existing(path: PathBuf) -> Result<Option<PathBuf>> {
     Ok(is_there(&path)?.then_some(path))
 }
 
