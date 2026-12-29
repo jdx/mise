@@ -104,9 +104,9 @@ applies the account's units in the same run that turns lingering on.
 
 `linger = false` runs `loginctl disable-linger`. If the user has no session,
 systemd then stops the user manager and every unit in it. A full
-`mise bootstrap` does this after it has applied units and services, so one
-commit can remove a user's units and turn lingering off. If a later step fails
-first, lingering stays on and mise names the users. Without `linger`, mise
+`mise bootstrap` does this last, after the `bootstrap` task and the final hooks,
+so one commit can remove a user's units and turn lingering off. If the run fails
+before that, lingering stays on and mise names the users. Without `linger`, mise
 leaves the current setting alone.
 
 `userdel` refuses to remove a user whose manager is running. To remove a user

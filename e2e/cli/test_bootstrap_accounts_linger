@@ -65,3 +65,25 @@ assert_succeed "test -e /var/lib/systemd/linger/$user"
 assert_succeed "mise bootstrap accounts apply --yes"
 assert_fail "test -e /var/lib/systemd/linger/$user"
 assert "$user_action" "noop"
+
+# A full run turns lingering off last: the task and the hooks still have the
+# user manager, and a run that fails leaves lingering on.
+write_config true
+assert_succeed "mise bootstrap accounts apply --yes"
+write_config false
+cat <<EOF >>mise.toml
+
+[bootstrap.hooks]
+final = "systemctl is-active user@\$(id -u $user).service >final-hook; exit 3"
+
+[tasks.bootstrap]
+run = "systemctl is-active user@\$(id -u $user).service >task"
+EOF
+assert_fail "mise bootstrap --yes" "lingering"
+assert "cat task" "active"
+assert "cat final-hook" "active"
+assert_succeed "test -e /var/lib/systemd/linger/$user"
+sed -i 's/; exit 3//' mise.toml
+assert_succeed "mise bootstrap --yes"
+assert "cat final-hook" "active"
+assert_fail "test -e /var/lib/systemd/linger/$user"

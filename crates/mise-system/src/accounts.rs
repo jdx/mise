@@ -163,7 +163,7 @@ fn groups_of(user: &str) -> Option<BTreeSet<String>> {
     })
 }
 
-/// The users whose lingering is turned off once their units are applied.
+/// The users whose lingering is turned off at the end of the run.
 #[derive(Debug, Default)]
 pub struct HeldLinger {
     users: Vec<LingerOff>,
