@@ -8,9 +8,11 @@ fi
 require_cmd python3
 require_cmd openssl
 export MISE_EXPERIMENTAL=1 MISE_NIX_INDEX=nixpkgs MISE_HTTP_RETRIES=0
-# The sandbox name is part of the path, which must be short on macOS.
-MISE_NIX_ROOT=$(dirname "$HOME")/n
+# The directory of this test is too long for a store under macOS /private/tmp.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
 export MISE_NIX_ROOT
+trap 'rm -rf "$MISE_NIX_ROOT"' EXIT
 export MISE_NIXPKGS_NAR="$PWD/source.nar"
 MISE_NIXPKGS_NAR_HASH="$(
   python3 - "$MISE_NIXPKGS_NAR" <<'PY'
@@ -55,7 +57,7 @@ openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreatese
 echo 404 >proxy/status
 python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
 proxy=$!
-trap 'kill $proxy' EXIT
+trap 'kill "$proxy" 2>/dev/null || true; rm -rf "$MISE_NIX_ROOT"' EXIT
 wait_for_file proxy/port "the proxy" 20 "$proxy"
 unset NO_PROXY no_proxy https_proxy ALL_PROXY all_proxy
 MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem"

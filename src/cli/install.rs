@@ -1012,6 +1012,10 @@ impl Install {
             }
             measure!("run_postinstall_hook", {
                 info!("all tools are installed");
+                if !self.is_dry_run() {
+                    // No reshim follows, and this may be the first mise sees of the project.
+                    Box::pin(crate::shims::ensure_static_shims(&install_config)).await;
+                }
                 // Nothing was installed, but postinstall still runs (idempotent
                 // project setup relies on it); MISE_INSTALLED_TOOLS is [] so hooks
                 // can guard on actual installs. (#10574)

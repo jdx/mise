@@ -7,7 +7,7 @@ use crate::schema::refs;
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
 // to users. Notes for Rust readers go in plain comments.
 
-/// SSH trust for this machine: the keys that may log in as each user, and the current user's client Host entries
+/// SSH trust for this machine: the keys that may log in as each user, the hardware-held key each user logs in elsewhere with, and the current user's client Host entries
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct SshTomlConfig {
     /// the public keys that may log in as each user, keyed by user name; written to that user's ~/.ssh/authorized_keys
@@ -17,6 +17,13 @@ pub struct SshTomlConfig {
         "description": "a local user name"
     }))]
     pub authorized_keys: IndexMap<String, AuthorizedKeysTomlConfig>,
+    /// an SSH key each user holds in this machine's hardware, keyed by user name: the Secure Enclave on macOS, the TPM on Linux; created when missing, never replaced or deleted
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$",
+        "description": "a local user name"
+    }))]
+    pub hardware_keys: IndexMap<String, HardwareKeyTomlConfig>,
     /// Host entries mise keeps in a marked region of the current user's ~/.ssh/config, keyed by the Host pattern, such as "*" or "ci-* !ci-old"
     #[serde(default)]
     #[schemars(extend("propertyNames" = {
@@ -24,6 +31,26 @@ pub struct SshTomlConfig {
         "description": "one or more ssh_config Host patterns, separated by spaces"
     }))]
     pub config: IndexMap<String, SshHostTomlConfig>,
+}
+
+/// the file name a hardware key has when the config does not set one
+pub const DEFAULT_HARDWARE_KEY_NAME: &str = "id_hardware";
+
+/// an SSH key one user holds in this machine's hardware
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, JsonSchema)]
+pub struct HardwareKeyTomlConfig {
+    /// file name of the key in the user's ~/.ssh; the public key is this name with .pub
+    #[serde(default = "default_hardware_key_name")]
+    #[schemars(regex(pattern = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"))]
+    pub name: String,
+    /// OS or OS/arch selectors; entries on other platforms are skipped
+    #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
+    #[schemars(schema_with = "refs::os_filter")]
+    pub os: Vec<String>,
+}
+
+fn default_hardware_key_name() -> String {
+    DEFAULT_HARDWARE_KEY_NAME.to_string()
 }
 
 /// the public keys that may log in as one user
@@ -64,7 +91,8 @@ pub enum AuthorizedKeysMode {
     {"required": ["port"]},
     {"required": ["identity_agent"]},
     {"required": ["identity_file"]},
-    {"required": ["identities_only"]}
+    {"required": ["identities_only"]},
+    {"required": ["security_key_provider"]}
 ]))]
 pub struct SshHostTomlConfig {
     /// HostName: the real host name or address to connect to
@@ -80,6 +108,8 @@ pub struct SshHostTomlConfig {
     pub identity_file: Option<String>,
     /// IdentitiesOnly: offer only the configured identity, not every key the agent holds
     pub identities_only: Option<bool>,
+    /// SecurityKeyProvider: the library that reaches a security key; /usr/lib/ssh-keychain.dylib is the Mac's Secure Enclave
+    pub security_key_provider: Option<String>,
     /// OS or OS/arch selectors; entries on other platforms are skipped
     #[serde(default, deserialize_with = "crate::packages::deserialize_package_os")]
     #[schemars(schema_with = "refs::os_filter")]

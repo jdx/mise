@@ -340,7 +340,8 @@ its children in the same way. A command wrapper in an activated shell pays the
 cost once, see
 [wrappers in an activated shell](#wrappers-in-an-activated-shell). See
 [slow shell prompts](/troubleshooting.html#slow-shell-prompts) to diagnose
-activation overhead.
+activation overhead. For a global tool that is called often,
+[static shims](#static-shims) skip mise altogether.
 
 ### Scripts and shell startup files {#using-mise-in-rc-files}
 
@@ -457,6 +458,55 @@ Do not install shells such as `bash` or `zsh` with mise. Nearly every script
 runs them by name, so a shim for one affects everything. Install them with your
 system package manager, which [`mise bootstrap`](/bootstrap.html) can manage.
 :::
+
+## Run global tools without starting mise {#static-shims}
+
+::: warning
+Static shims are [experimental](/configuration/settings.html#experimental) and
+not available on Windows yet.
+:::
+
+A shim loads your config each time it runs. For a global tool you call often, such
+as `rg` or `jq`, set `shim = "static"` in global config:
+
+```toml [~/.config/mise/config.toml]
+[settings]
+experimental = true
+
+[tools]
+ripgrep = { version = "latest", shim = "static" }
+```
+
+After `mise reshim`, the shim is a small `sh` script that starts the global
+version directly. Editors, scripts and cron jobs that find tools through the
+shims directory then skip mise's startup. Installing, upgrading or removing the
+tool with mise updates the script.
+
+A project that declares the tool still gets its own version. The script lists the
+projects mise knows of that declare the tool, declare another tool with the same
+command, or wrap the command, and goes through mise anywhere inside them. A
+project mise has not seen gets the global version until you run a mise command
+there, such as `mise install` or `mise exec`, or enter it in an activated shell.
+The same goes for a project whose `.miserc.toml` selects
+[environments](/configuration/environments.html). What counts is the directory
+the command starts in.
+
+Outside those projects the shim does not load any config, so it:
+
+- does not set `[env]` variables, from global or project config
+- does not check for [automatic updates](/dev-tools/#automatic-tool-updates)
+- works in a project whose config is untrusted or broken, if mise has not seen it
+
+It goes through mise when `MISE_ENV`, `MISE_AUTO_ENV` or the tool's
+`MISE_<TOOL>_VERSION` is set, and when the global version has been removed. After
+you edit global config by hand, it starts the previous version until you run one
+of the mise commands above or `mise reshim`.
+
+A tool keeps its ordinary shims when one of its commands is a script, as with
+`npm`, when mise sets environment variables for it, as with Go and Java, or when
+mise cannot work out what it runs.
+`mise reshim` and `mise doctor` say which tools those are. The option has no
+effect in project config, and [system shims](#mise-reshim) are never static.
 
 ## Run an installed version when none is configured {#fallback-to-installed}
 

@@ -4,6 +4,12 @@
 
 #![allow(unknown_lints)]
 #![deny(unreachable_pub)]
+// rustc proves that a spawned future is `Send` by unfolding the type of every future it
+// awaits, `Box::pin`ned ones included. mise's go deeper than the default limit of 128: an
+// npm install takes about 190 steps, most of them inside aube and reqwest. Going past the
+// limit is the lint `recursion_depth_exceeding_limit`, which is to become an error. The
+// binary has its own attribute, since the limit is per crate.
+#![recursion_limit = "256"]
 
 use crate::config::SettingsExt;
 

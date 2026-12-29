@@ -785,7 +785,7 @@ pub(crate) async fn search_tools(query: &str, limit: usize) -> Result<Vec<vfox::
 
     let url = Url::parse_with_params(
         "https://crates.io/api/v1/crates",
-        &[("q", query), ("per_page", &limit.to_string())],
+        [("q", query), ("per_page", &limit.to_string())],
     )?;
     let res: SearchResponse = HTTP_FETCH.json(url).await?;
     Ok(res

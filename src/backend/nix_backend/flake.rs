@@ -650,7 +650,7 @@ fn explain(
     if can_raise_limits && text.contains("evaluator limits") {
         return error.wrap_err(format!(
             "the flake in {} needs a larger evaluation. Retry with --large-eval, which can use \
-             over 2 GiB of memory",
+             over 4 GiB of memory",
             display_path(&dir)
         ));
     }
