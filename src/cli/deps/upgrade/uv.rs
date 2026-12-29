@@ -1046,6 +1046,9 @@ impl ProjectLock {
             plan.edit(path, text, edits);
         }
         if !plan.changes.is_empty() {
+            // The project itself can have another version in the copy.
+            let limits = self.limits.ignoring(&project.left_out);
+            limits.check(&self.lockfile, &text, &resolved)?;
             plan.raised = self.raised(&plan, &text, &resolved)?;
         }
         Ok(plan)
@@ -1122,7 +1125,22 @@ impl ProjectLock {
             limits: self.limits.ignoring(&project.left_out).into(),
             ..self.clone()
         };
-        copy.update_uv(&cmd, execute).await?;
+        let Err(err) = copy.update_uv(&cmd, &execute).await else {
+            return Ok(std::fs::read_to_string(&copy.lockfile)?);
+        };
+        if self.limits.is_empty() {
+            return Err(err);
+        }
+        // What breaks a limit here does not matter when it raises no requirement, and
+        // `plan_uv` checks that. A fix is no reason to break one.
+        debug!("looking again without the limits: {err:#}");
+        let copy = ProjectLock {
+            limits: Default::default(),
+            fixes: Default::default(),
+            ..copy
+        };
+        std::fs::write(&copy.lockfile, lockfile)?;
+        copy.update_uv(&cmd, &execute).await?;
         Ok(std::fs::read_to_string(&copy.lockfile)?)
     }
 }

@@ -99,6 +99,7 @@ flags="$PWD"
 cd "${UV_PROJECT:-.}"
 lock() {
   printf '[[package]]\nname = "demo"\nversion = "%s"\nsource = { registry = "https://pypi.org/simple" }\nsdist = { url = "x", upload-time = "%s" }\n' "$1" "$2" >uv.lock
+  [ ! -e "$flags/secret-moves" ] || printf '\n[[package]]\nname = "secret"\nversion = "2.0.0"\nsource = { registry = "https://pypi.corp.example/simple" }\n' >>uv.lock
 }
 young=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 case "$*" in
@@ -122,6 +123,7 @@ case "$*" in
   # not told to update that gem.
   *"--cooldown=7 "*"--update demo"*) ! grep -q "demo (1.0.0.1)" "$lock" && ! grep -q 1.0.0.1 Gemfile || exit 1 ;;
   *"--cooldown=7 --update")
+    ! grep -q 1.0.0.1 Gemfile || exit 1
     [ ! -e demo-moves ] || { sed 's/demo (.*/demo (1.0.0.0.1)/' "$lock" >new && cat new >"$lock"; }
     ;;
   *"--cooldown=7"*) ! grep -q 1.0.0.1 Gemfile || grep -q "demo (1.0.0.1)" "$lock" || exit 1 ;;
@@ -177,6 +179,12 @@ assert_contains "cat uv.lock" 'version = "1.0.0"'
 assert_succeed "$upgrade uv --bump"
 assert_contains "cat pyproject.toml" 'dependencies = ["demo==1.0.1"]'
 assert_contains "cat uv.lock" 'version = "1.0.1"'
+# An excluded package that moves in the lookup does not matter when nothing is raised.
+sed 's/demo==1.0.1/demo<2/' pyproject.toml >new && mv new pyproject.toml
+uv_lock
+touch secret-moves
+assert "$upgrade uv --bump --exclude-package secret --dry-run --json" "[]"
+rm secret-moves
 : >pyproject.toml
 
 # When uv fails with the exception, the update runs without it and says why.
@@ -231,6 +239,7 @@ assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
 # The next runs leave it, though it is still young and Bundler has no other.
 assert "$upgrade bundler --bump --dry-run --json" "[]"
 assert_contains "$upgrade bundler --package demo 2>&1" "leaving demo as locked"
+assert_contains "$upgrade bundler 2>&1" "leaving demo as locked"
 assert_contains "cat Gemfile.lock" "demo (1.0.0.1)"
 : >Gemfile
 

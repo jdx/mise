@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use futures::StreamExt;
 use itertools::Itertools;
 use jdx_err::{Result, bail, err};
 use jiff::Timestamp;
@@ -399,36 +400,40 @@ impl ProjectLock {
         let Some(cutoff) = self.cutoff else {
             return Err(err);
         };
+        let locked = all_packages(copy, &before)?;
+        let asked = named_gems(cmd).count();
+        let cmd = &naming_gems(cmd, locked.into_iter().map(|(name, _)| name).collect());
         let public = public_packages(copy, &before)?;
-        let mut gems = Gems {
-            lock: self,
-            cmd,
-            copy,
-            cutoff,
-            checked: &public,
-            dates: Default::default(),
-        };
-        let mut young = BTreeSet::new();
-        for name in named_gems(cmd) {
-            let versions = public
-                .iter()
-                .filter(|(gem, _, source)| gem == name && *source == Source::RubyGems);
-            for (_, version, _) in versions {
-                let release = split_platform(version).0;
-                match gems.published(name, release).await {
-                    Ok(published) if published > cutoff => _ = young.insert(name.to_string()),
-                    Ok(_) => {}
-                    Err(err) => debug!("{err:#}"),
-                }
-            }
-        }
-        if young.is_empty() {
+        let named: BTreeSet<_> = named_gems(cmd).collect();
+        let versions = public
+            .iter()
+            .filter(|(name, _, source)| {
+                named.contains(name.as_str()) && *source == Source::RubyGems
+            })
+            .map(|(name, version, _)| (name.clone(), split_platform(version).0.to_string()))
+            .into_group_map();
+        // It can be every gem of the project.
+        let young: BTreeSet<_> = futures::stream::iter(versions)
+            .map(|(name, versions)| async move {
+                let dates = gem_dates(&name).await;
+                let dates = dates.inspect_err(|err| debug!("{err:#}")).ok()?;
+                let mut dates = versions.iter().filter_map(|version| dates.get(version));
+                dates.any(|date| *date > cutoff).then_some(name)
+            })
+            .buffer_unordered(8)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        // One it was asked for can be gone from the lockfile.
+        if young.is_empty() && named_gems(cmd).count() >= asked {
             return Err(err);
         }
-        info!(
-            "leaving {} as locked: Bundler finds no other release that is old enough",
-            young.iter().join(", ")
-        );
+        if !young.is_empty() {
+            info!(
+                "leaving {} as locked: Bundler finds no other release that is old enough",
+                young.iter().join(", ")
+            );
+        }
         crate::file::write(copy, &before)?;
         execute(&without_gems(cmd, &young))
     }
@@ -706,25 +711,44 @@ impl Gems<'_> {
     }
 
     async fn published(&mut self, name: &str, version: &str) -> Result<Timestamp> {
-        #[derive(Deserialize)]
-        struct Gem {
-            number: String,
-            created_at: Timestamp,
-        }
         if !self.dates.contains_key(name) {
-            let url = format!("https://rubygems.org/api/v1/versions/{name}.json");
-            let gems: Vec<Gem> = HTTP.json(url).await?;
-            let mut dates = BTreeMap::new();
-            for gem in gems {
-                // Each platform has its own date. All have to be old enough.
-                let date = dates.entry(gem.number).or_insert(gem.created_at);
-                *date = gem.created_at.max(*date);
-            }
-            self.dates.insert(name.to_string(), dates);
+            self.dates.insert(name.to_string(), gem_dates(name).await?);
         }
         let date = self.dates[name].get(version).copied();
         date.ok_or_else(|| err!("rubygems.org does not say when {name} {version} was published"))
     }
+}
+
+/// When rubygems.org got each version of a gem.
+async fn gem_dates(name: &str) -> Result<BTreeMap<String, Timestamp>> {
+    #[derive(Deserialize)]
+    struct Gem {
+        number: String,
+        created_at: Timestamp,
+    }
+    let url = format!("https://rubygems.org/api/v1/versions/{name}.json");
+    let gems: Vec<Gem> = HTTP.json(url).await?;
+    let mut dates = BTreeMap::new();
+    for gem in gems {
+        // Each platform has its own date. All have to be old enough.
+        let date = dates.entry(gem.number).or_insert(gem.created_at);
+        *date = gem.created_at.max(*date);
+    }
+    Ok(dates)
+}
+
+/// `cmd`, a Bundler update, with those of the `locked` gems it is for by name. Bundler
+/// fails with one that it has no longer.
+fn naming_gems(cmd: &DepsCommand, locked: BTreeSet<String>) -> DepsCommand {
+    let named: BTreeSet<_> = named_gems(cmd).map(String::from).collect();
+    if !named.is_empty() {
+        return without_gems(cmd, &named.difference(&locked).cloned().collect());
+    }
+    let mut cmd = cmd.clone();
+    if let Some(at) = cmd.args.iter().position(|arg| arg == "--update") {
+        cmd.args.splice(at + 1..at + 1, locked);
+    }
+    cmd
 }
 
 /// The gems that `cmd`, a Bundler update, names. None when it is for all.
@@ -1615,11 +1639,48 @@ mod tests {
             without(&["a"]),
             "lock --cooldown=7 --update b --conservative | bundle lock --update b (release cutoff x)"
         );
+        let naming = |cmd: &DepsCommand, locked: &[&str]| {
+            let locked = locked.iter().map(|name| name.to_string()).collect();
+            naming_gems(cmd, locked).args.join(" ")
+        };
+        assert_eq!(
+            naming(&cmd, &["b", "c"]),
+            "lock --cooldown=7 --update b --conservative"
+        );
+        let mut all = cmd.clone();
+        all.args = ["lock", "--cooldown=7", "--update"]
+            .map(str::to_string)
+            .to_vec();
+        assert_eq!(naming(&all, &["b", "c"]), "lock --cooldown=7 --update b c");
         // Without a name, --update is for every gem.
         assert_eq!(
             without(&["a", "b"]),
             "lock --cooldown=7 --conservative | bundle lock (release cutoff x)"
         );
+    }
+
+    #[test]
+    fn a_bump_to_a_young_gem_goes_before_a_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gems = lock(dir.path(), &[]);
+        gems.provider = "bundler";
+        let bump = |raised| {
+            let plan = bump::Plan {
+                raised,
+                ..Default::default()
+            };
+            super::super::Planned::bump(gems.clone(), plan, vec![])
+        };
+        let raised = Raised {
+            before: String::new(),
+            after: String::new(),
+        };
+        let early = bump(Some(Arc::new(raised)));
+        assert!(early.goes_before(&gems));
+        assert!(!bump(None).goes_before(&gems));
+        let mut other = gems.clone();
+        other.lockfile = dir.path().join("other/Gemfile.lock");
+        assert!(!early.goes_before(&other));
     }
 
     #[test]
