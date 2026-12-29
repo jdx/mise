@@ -56,6 +56,7 @@ skipped; any other exit status runs it. Replaces the `sources` and `outputs` che
 - `deps.cargo` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.nuget` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.maven` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
+- `deps.gradle` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.github-actions` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.docker` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
 - `deps.kubernetes` (`table`): Prepare provider configuration. Same keys as `deps.npm`.
@@ -240,6 +241,15 @@ sources = ["**/*.csproj", "Directory.Packages.props", "nuget.config"]
 [deps.maven]
 run = "mvn --batch-mode dependency:go-offline"
 sources = ["**/pom.xml"]
+```
+
+### `deps.gradle`
+
+```toml
+# Optional installation hook, independent of the built-in upgrade command
+[deps.gradle]
+run = "./gradlew dependencies"
+sources = ["**/*.gradle", "**/*.gradle.kts", "gradle/libs.versions.toml"]
 ```
 
 ### `deps.github-actions`

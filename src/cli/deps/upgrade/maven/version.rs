@@ -243,14 +243,18 @@ fn flavor(text: &str) -> Vec<String> {
     words.map(|(_, word)| word).sorted().collect()
 }
 
-/// Whether `to` is an update of `from`: newer, of the same flavor, and a release
-/// unless `from` is not one either.
+/// Whether `to` is an update of `from`.
 pub(in super::super) fn follows(from: &str, to: &str) -> bool {
+    order(to, from).is_gt() && suits(from, to)
+}
+
+/// Whether `to` can replace `from` if it is newer: it is of the same flavor, and a
+/// release unless `from` is not one either.
+pub(in super::super) fn suits(from: &str, to: &str) -> bool {
     let (old, new) = (numbers(from), numbers(to));
     // Some projects had the date for a version once, which is above any other.
     let dated = |numbers: &[u64]| numbers.first().is_some_and(|n| *n >= 10_000_000);
-    order(to, from).is_gt()
-        && !new.is_empty()
+    !new.is_empty()
         && (!dated(&new) || dated(&old))
         && flavor(from) == flavor(to)
         && (!is_early(to) || is_early(from) && old == new)

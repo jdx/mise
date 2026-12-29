@@ -24,7 +24,7 @@ use crate::file::display_path;
 use crate::remote_source::RemoteSource;
 use crate::shorthands::{Shorthands, get_shorthands};
 use crate::task::Task;
-use crate::tera::{BASE_CONTEXT, take_tera_accessed_files};
+use crate::tera::{BASE_CONTEXT, tera_accessed_files};
 use crate::toolset::{
     ResolveOptions, ResolvedToolOptions, ToolOptions, ToolRequest, ToolRequestSet,
     ToolRequestSetBuilder, ToolSource, ToolVersionOptions, Toolset, install_state,
@@ -81,6 +81,7 @@ pub(crate) use discovery::{
 };
 use env_resolution::load_vars;
 pub(crate) use env_resolution::resolve_vars_from_config_files;
+pub(crate) use filenames::enabled_version_filenames;
 pub use filenames::{
     ALL_CONFIG_FILES, DEFAULT_CONFIG_FILENAMES, IGNORED_CONFIG_FILES, config_paths_in_load_order,
     has_own_config_filename, trust_config_filenames,
@@ -656,10 +657,9 @@ impl Config {
 
         config.vars = vars;
         config.aliases = load_aliases(&config.config_files)?;
-        // Clear any previously tracked files before loading shell aliases
-        let _ = take_tera_accessed_files();
         config.shell_aliases = load_shell_aliases(&config.config_files)?;
-        config.tera_files = take_tera_accessed_files();
+        // With those that `[vars]` read. `EnvResults::watch_files` has those of `[env]`.
+        config.tera_files = tera_accessed_files();
         config.project_root = get_project_root(&config.config_files);
         config.repo_urls = load_plugins(&config.config_files)?;
         measure!("config::load validate", {

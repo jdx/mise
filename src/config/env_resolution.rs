@@ -1,4 +1,5 @@
 use super::settings::{Settings, SettingsExt};
+use crate::config::env_directive::venv::seen_venvs;
 use crate::config::env_directive::{EnvResolveOptions, EnvResults, ToolsFilter};
 use crate::daemons::glue::DaemonSetExt;
 use crate::file::display_path;
@@ -326,6 +327,7 @@ impl Config {
                 ),
                 watch_files,
                 watch_file_mtimes,
+                venvs: seen_venvs(),
                 created_at: now,
                 mise_version: env!("CARGO_PKG_VERSION").to_string(),
                 cache_key_debug: cache_key.clone(),
