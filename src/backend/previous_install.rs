@@ -96,6 +96,12 @@ impl PreviousInstall {
     }
 
     fn restore(&self) -> jdx_err::Result<()> {
+        // The uninstall cleared the marker, and the new install may have failed before it set
+        // one. Files that are back without the rest must not pass for a complete install, but
+        // are worth having back even when that cannot be recorded.
+        if let Err(err) = install_state::mark_incomplete(&self.ba, &self.state_key) {
+            debug!("could not mark {} incomplete: {err:#}", self.name);
+        }
         file::remove_all(&self.install_path)?;
         file::rename(&self.aside, &self.install_path)?;
         // Each on its own: one that fails must not cost the installation the others.
@@ -132,7 +138,7 @@ impl Drop for PreviousInstall {
         match restored {
             Ok(()) => info!("{}: kept the previous installation", self.name),
             Err(err) if self.aside.symlink_metadata().is_err() => warn!(
-                "{}: the previous installation is back in {}, but marked incomplete, so the next install replaces it: {err:#}",
+                "{}: the previous installation is back in {}, but not completely; run `mise install --force` to replace it: {err:#}",
                 self.name,
                 display_path(&self.install_path)
             ),
