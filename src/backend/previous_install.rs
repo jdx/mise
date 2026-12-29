@@ -13,6 +13,7 @@ use super::install::removes_with_sudo;
 use crate::args::BackendArg;
 use crate::config::{Config, Settings};
 use crate::file::{self, display_path, remove_all_with_warning};
+use crate::install_layout::record::IdentityRecord;
 use crate::install_layout::{catalog, resolver};
 use crate::tool_uninstall_hooks;
 use crate::toolset::{ToolVersion, install_state};
@@ -30,6 +31,7 @@ pub(super) struct PreviousInstall {
     aside: PathBuf,
     /// What mise records about the installation outside its directory.
     receipt: Option<String>,
+    record: Option<IdentityRecord>,
     links: Vec<(PathBuf, PathBuf)>,
     uninstall_hooks: (PathBuf, Option<String>),
     kept: bool,
@@ -61,6 +63,7 @@ impl PreviousInstall {
             state_key: tv.state_key(),
             name: tv.style(),
             receipt: catalog::receipt_text(&install_path),
+            record: resolver::record_of(&install_path),
             links: resolver::version_links(&install_path),
             uninstall_hooks: (record.clone(), std::fs::read_to_string(record).ok()),
             install_path,
@@ -95,6 +98,9 @@ impl PreviousInstall {
         file::rename(&self.aside, &self.install_path)?;
         if let Some(receipt) = &self.receipt {
             catalog::restore_receipt(&self.install_path, receipt)?;
+        }
+        if let Some(record) = &self.record {
+            resolver::restore_artifacts(record)?;
         }
         resolver::restore_version_links(&self.links)?;
         if let (record, Some(hooks)) = &self.uninstall_hooks {

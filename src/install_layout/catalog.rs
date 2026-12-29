@@ -18,6 +18,7 @@
 //! identity extends its suffix by two characters at a time. An existing
 //! installation is never renamed to make room.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use jdx_err::{Result, WrapErr};
@@ -261,6 +262,25 @@ impl Catalog {
             }
         }
         merged.generation = merged.generation.max(provenance.generation);
+        write_record(&self.record_path(identity, &record.digest), &record)
+    }
+
+    /// Set the artifacts an identity's record names back to `artifacts`, for an installation
+    /// put back after a failed replacement. Unlike [`Catalog::update_provenance`] this takes
+    /// what the replacement recorded out again. Pins stay: another process can have added one.
+    pub(crate) fn restore_artifacts(
+        &self,
+        identity: &InstallIdentity,
+        artifacts: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let Some(mut record) = self.lookup(identity) else {
+            return Ok(());
+        };
+        if record.provenance.artifacts == *artifacts {
+            return Ok(());
+        }
+        record.provenance.artifacts = artifacts.clone();
         write_record(&self.record_path(identity, &record.digest), &record)
     }
 
@@ -848,6 +868,26 @@ mod tests {
         std::fs::write(&foreign, "not a receipt").unwrap();
         forget_receipt(&dir).unwrap();
         assert!(foreign.exists());
+    }
+
+    #[test]
+    fn restored_artifacts_replace_what_an_update_recorded() {
+        let (_tmp, catalog) = catalog();
+        let id = identity("aqua:jqlang/jq", "1.7.1");
+        catalog.allocate(&id).unwrap();
+        let before = BTreeMap::from([("checksum".to_string(), "sha256:a".to_string())]);
+        catalog.restore_artifacts(&id, &before).unwrap();
+        let replacement = Provenance {
+            artifacts: [("checksum".to_string(), "sha256:b".to_string())].into(),
+            pinned_by: vec!["sha256:a".into()],
+            generation: 0,
+        };
+        catalog.update_provenance(&id, replacement).unwrap();
+        catalog.restore_artifacts(&id, &before).unwrap();
+
+        let provenance = catalog.lookup(&id).unwrap().provenance;
+        assert_eq!(provenance.artifacts, before);
+        assert_eq!(provenance.pinned_by, ["sha256:a"]);
     }
 
     #[test]

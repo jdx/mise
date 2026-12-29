@@ -1101,6 +1101,21 @@ pub(crate) fn version_links(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     links
 }
 
+/// The catalog's record of the installation `dir`, for [`restore_artifacts`].
+pub(crate) fn record_of(dir: &Path) -> Option<IdentityRecord> {
+    if !is_primary_install(dir) {
+        return None;
+    }
+    Catalog::new(dirs::INSTALLS.to_path_buf()).lookup(&read_receipt(dir)?.record.identity)
+}
+
+/// Make the catalog name the artifacts of `record` again: it answers a lockfile's pin with
+/// the installation whose checksum it is.
+pub(crate) fn restore_artifacts(record: &IdentityRecord) -> Result<()> {
+    Catalog::new(dirs::INSTALLS.to_path_buf())
+        .restore_artifacts(&record.identity, &record.provenance.artifacts)
+}
+
 /// Put back `links`, the [`version_links`] of an installation that is in place again. One
 /// that exists by now is left alone: `mise installs select` made it for another
 /// installation, and holds the same lock while it does.
