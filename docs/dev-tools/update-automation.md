@@ -266,6 +266,9 @@ label `security`, which you can use to notify someone or to sort the list.
 - The group's settings apply: `exclude_packages`, `allowed_versions`, `bump`,
   `breaking`, `automerge`, `verify` and the release age, which
   [lets the fix through](/dev-tools/update-groups.html#security-fixes).
+- With `cargo`, `npm`, `composer` and `nuget`, the run does not move a package with an
+  advisory to a later release that has one of its own, also when `bump` raises its
+  requirement. For an npm package that only other packages require, it can only warn.
 - When a setting holds a fix back, the run warns and names the package, the fix
   and the reason:
 

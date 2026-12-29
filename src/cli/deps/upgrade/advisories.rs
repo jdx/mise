@@ -450,8 +450,9 @@ impl ProjectLock {
     /// Whether a bump may raise the requirement `current` of `name` to `version`. An
     /// update for advisories raises only one that a version with an advisory is
     /// locked for, to a fix later than that version or past it, and stays with the
-    /// version's own line when that has one. With several such versions, one that needs another line is enough
-    /// to leave it. What else is locked, for other packages, says nothing about it.
+    /// version's own line when that has one. With several such versions, one that needs
+    /// another line is enough to leave it. What else is locked, for other packages, says
+    /// nothing about it.
     pub(super) fn may_bump_to(&self, name: &str, current: &str, version: &str) -> bool {
         if self.security.is_none() {
             return true;
@@ -489,6 +490,36 @@ impl ProjectLock {
             .filter(|(n, locked)| n == name && is_for(locked))
             .filter_map(|(_, version)| self.release(version));
         affected.any(|locked| has_fix(&locked))
+    }
+
+    /// Has an update for advisories, which Cargo or embedded aube makes, not move
+    /// `names` to a release that has one itself. They would take the newest that the
+    /// requirement lets in, also past the fix.
+    pub(super) async fn refuse_vulnerable(&mut self, names: &[String]) -> Result<()> {
+        let (env, removed) = planning_env().await?;
+        let registry_root = self.dependencies()?.registry_root;
+        let mut releases = vec![];
+        for name in names {
+            let locked = self.fixes.affected.iter().filter(|(n, _)| n == name);
+            let Some(oldest) = locked.filter_map(|(_, v)| self.release(v)).min() else {
+                continue;
+            };
+            let versions = self
+                .eligible_versions(name, &env, &removed, &registry_root)
+                .await?;
+            // A fix was checked: what it has, if anything, the locked version has too.
+            let later = versions.into_iter().filter(|version| {
+                !self.is_fix(name, version) && self.release(version).is_some_and(|v| v > oldest)
+            });
+            let package = OsvPackage::new(self.ecosystem(), name.clone());
+            releases.extend(later.map(|version| (package.clone(), version)));
+        }
+        let ids = audit::advisory_ids(&releases).await?;
+        let vulnerable = releases.into_iter().zip(ids);
+        let vulnerable = vulnerable.filter(|(_, ids)| !ids.is_empty());
+        Arc::make_mut(&mut self.limits)
+            .refuse(vulnerable.map(|((package, version), _)| (package.name, version)));
+        Ok(())
     }
 
     /// Whether every version of `name` in `contents`, a later version of its
