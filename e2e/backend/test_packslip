@@ -139,12 +139,14 @@ packslip = "latest"
 EOF
 export MISE_MINIMUM_RELEASE_AGE=2026-09-04T00:00:00Z
 upgrade="mise upgrade --dry-run"
-assert_contains "$upgrade packslip:github.com/jdx/packslip 2>&1" "release 0.3.1"
+assert_contains "$upgrade packslip:github.com/jdx/packslip 2>&1" "ignored by minimum_release_age"
 assert_contains "$upgrade packslip:github.com/jdx/packslip 2>&1" "latest eligible release is 0.2.0"
 # `0s` hides nothing, as a flag or as the setting, so nothing is skipped for its date.
 for tool in packslip:github.com/jdx/packslip packslip; do
-  assert_not_contains "MISE_DEBUG=1 $upgrade $tool --minimum-release-age 0s 2>&1" "after the allowed cutoff"
-  assert_not_contains "MISE_DEBUG=1 MISE_MINIMUM_RELEASE_AGE=0s $upgrade $tool 2>&1" "after the allowed cutoff"
+  for message in "after the allowed cutoff" "ignored by minimum_release_age"; do
+    assert_not_contains "MISE_DEBUG=1 $upgrade $tool --minimum-release-age 0s 2>&1" "$message"
+    assert_not_contains "MISE_DEBUG=1 MISE_MINIMUM_RELEASE_AGE=0s $upgrade $tool 2>&1" "$message"
+  done
 done
 export MISE_MINIMUM_RELEASE_AGE=0
 cd ..
