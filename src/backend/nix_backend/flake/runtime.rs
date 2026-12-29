@@ -17,10 +17,10 @@ mod lease;
 
 pub(super) use lease::Lease;
 pub(in super::super) use lease::check_no_markers;
-pub(super) use lease::old_markers;
 #[cfg(target_os = "linux")]
 pub(super) use lease::{Running, program_left};
 pub use lease::{close_system_store, reopen_system_store, system_store_closed};
+pub(super) use lease::{old_markers, remove_ended};
 
 pub(super) use super::super::install::transport;
 

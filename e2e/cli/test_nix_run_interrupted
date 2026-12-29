@@ -175,7 +175,10 @@ for sandbox in "" ${linux:+--sandbox}; do
   # After a restart of the computer it stops nothing. mise saves which boot it is where that
   # is certain, which is not so in most containers.
   if [[ $(restart) == yes ]]; then
-    assert_succeed "mise nix store gc"
+    # A dry run only lists it.
+    assert_contains "mise nix store gc --dry-run 2>&1" "[dryrun] $store/.mise-running-"
+    [[ $(markers) == 1 ]] || fail "a dry run removed a marker"
+    assert_contains "mise nix store gc 2>&1" "removing $store/.mise-running-"
     [[ $(markers) == 0 ]] || fail "a marker from before a restart is still there"
   else
     rm "$store"/.mise-running-*

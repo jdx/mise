@@ -31,16 +31,22 @@ pub fn close_system_store() -> Result<()> {
 /// Fail with `refusal` if a workload marks `store`. Whether it still runs is not provable
 /// here, so only a person can clear a marker that a killed mise left behind,
 /// unless the computer has restarted since. `lock` is the exclusive lock on `store`, if the
-/// caller holds it. Only then are markers from before a restart removed. Without it all count.
+/// caller holds it. Without it, markers from before a restart count too. Removes none, as this
+/// is also for dry runs. See [remove_ended] for that.
 pub(in super::super::super) fn check_no_markers(
     store: &Path,
     lock: Option<&File>,
     refusal: &str,
 ) -> Result<()> {
+    let mut markers = markers(store)?;
     if let Some(lock) = lock {
-        remove_ended(store, lock)?;
+        let (held, current) = (lock.metadata()?, store.symlink_metadata()?);
+        ensure!(
+            (held.dev(), held.ino()) == (current.dev(), current.ino()),
+            "Nix runtime store changed while it was locked"
+        );
+        markers.retain(|path| !is_ended(path));
     }
-    let markers = markers(store)?;
     ensure!(
         markers.is_empty(),
         "{refusal}: {}. Then delete what marks it, and try again:\n  rm {}",
@@ -69,45 +75,54 @@ fn markers(store: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(markers)
 }
 
-/// Remove the markers from before a restart of the computer. The caller holds `lock`
-/// exclusively. A command makes its marker under a shared lock, so none can appear meanwhile.
-fn remove_ended(store: &Path, lock: &File) -> Result<()> {
-    let (held, current) = (lock.metadata()?, store.symlink_metadata()?);
-    ensure!(
-        (held.dev(), held.ino()) == (current.dev(), current.ino()),
-        "Nix runtime store changed while it was locked"
-    );
-    let mut removed = false;
-    for path in markers(store)? {
-        match remove_if_ended(&path) {
-            Ok(false) => (),
-            Ok(true) => {
-                debug!("removed {}, as the computer has restarted", path.display());
-                removed = true;
-            }
-            // Then it counts.
-            Err(err) => debug!("can't check {}: {err}", path.display()),
-        }
-    }
-    if removed {
-        gc::sync_dir(store)?;
-    }
-    Ok(())
+/// Whether `path` is a marker from before a restart of the computer. If that isn't certain, it
+/// counts. Only under the exclusive lock of the store: a command makes its marker under a
+/// shared one, so none can appear meanwhile.
+fn is_ended(path: &Path) -> bool {
+    let ended = || -> io::Result<bool> {
+        let marker = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?;
+        let (held, current) = (marker.metadata()?, path.symlink_metadata()?);
+        Ok(held.is_file()
+            && held.nlink() == 1
+            && held.uid() == nix::unistd::geteuid().as_raw()
+            && (held.dev(), held.ino()) == (current.dev(), current.ino())
+            && super::boot::restarted_since(&marker))
+    };
+    ended().unwrap_or_else(|err| {
+        debug!("can't check {}: {err}", path.display());
+        false
+    })
 }
 
-fn remove_if_ended(path: &Path) -> io::Result<bool> {
-    let marker = File::options()
+/// The exclusive lock of `store`. `None` if there is no such store or a command uses it.
+fn try_lock(store: &Path) -> io::Result<Option<File>> {
+    let directory = File::options()
         .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
-    let (held, current) = (marker.metadata()?, path.symlink_metadata()?);
-    let ended = held.is_file()
-        && held.nlink() == 1
-        && held.uid() == nix::unistd::geteuid().as_raw()
-        && (held.dev(), held.ino()) == (current.dev(), current.ino())
-        && super::boot::restarted_since(&marker);
-    if ended {
-        fs::remove_file(path)?;
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+        .open(store);
+    match directory {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(directory) => Ok(directory.try_lock().is_ok().then_some(directory)),
+        Err(err) => Err(err),
+    }
+}
+
+/// Remove the markers in `store` from before a restart of the computer, unless a command uses
+/// it. With `dry_run` only return them.
+pub(in super::super) fn remove_ended(store: &Path, dry_run: bool) -> Result<Vec<PathBuf>> {
+    let Some(_lock) = try_lock(store)? else {
+        return Ok(Vec::new());
+    };
+    let mut ended = markers(store)?;
+    ended.retain(|path| is_ended(path));
+    if !dry_run && !ended.is_empty() {
+        for path in &ended {
+            fs::remove_file(path)?;
+        }
+        gc::sync_dir(store)?;
     }
     Ok(ended)
 }
@@ -143,20 +158,14 @@ pub(in super::super) fn old_markers(
     }
     let mut found = Vec::new();
     for store in stores {
-        let directory = match File::options()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-            .open(store)
-        {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            other => other?,
+        let Some(_lock) = try_lock(store)? else {
+            if store.is_dir() {
+                return Ok(None);
+            }
+            continue;
         };
-        if directory.try_lock().is_err() {
-            return Ok(None);
-        }
-        remove_ended(store, &directory)?;
         for marker in markers(store)? {
-            if old(&marker)? {
+            if old(&marker)? && !is_ended(&marker) {
                 found.push(marker);
             }
         }
@@ -480,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn removes_a_marker_from_before_a_restart_only_under_the_lock() -> Result<()> {
+    fn a_marker_from_before_a_restart_stops_nothing_under_the_lock() -> Result<()> {
         use rustix::fs::{XattrFlags, fgetxattr, fsetxattr};
         const NAME: &str = "user.mise.boot";
         let root = tempfile::tempdir()?;
@@ -526,7 +535,18 @@ mod tests {
         let said = check_no_markers(&store, Some(&lock), "no")
             .unwrap_err()
             .to_string();
-        assert!(!earlier_path.exists() && !said.contains(&*earlier_path.to_string_lossy()));
+        assert!(!said.contains(&*earlier_path.to_string_lossy()));
+        assert!(
+            remove_ended(&store, false)?.is_empty(),
+            "removed without the lock"
+        );
+        drop(lock);
+        assert_eq!(remove_ended(&store, true)?, std::slice::from_ref(&earlier_path));
+        assert!(earlier_path.exists(), "a check or dry run removed it");
+        assert_eq!(remove_ended(&store, false)?, std::slice::from_ref(&earlier_path));
+        assert!(!earlier_path.exists());
+        let lock = File::open(&store)?;
+        lock.try_lock()?;
         for path in [&current_path, &old_mise_path, &link] {
             assert!(path.symlink_metadata().is_ok());
             assert!(said.contains(&*path.to_string_lossy()), "{said}");

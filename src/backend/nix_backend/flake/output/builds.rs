@@ -294,17 +294,37 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
     }
 }
 
-/// Tell the user if something stops the automatic cleanup that only they can remove.
-fn tell_old_markers(root: &Path, now: SystemTime) {
-    let runtime = root.join("runtime");
-    let private = runtime.join("store");
-    let mut stores = vec![private.as_path()];
+/// Where a command that uses `root` leaves its marker.
+fn marked_stores(root: &Path) -> Vec<PathBuf> {
+    let mut stores = vec![root.join("runtime/store")];
     if matches!(
         jdix_store::system::status(),
         jdix_store::system::Status::Healthy
     ) {
-        stores.push(Path::new(jdix_store::system::STORE));
+        stores.push(jdix_store::system::STORE.into());
     }
+    stores
+}
+
+/// Remove the markers from before a restart of the computer, which stop nothing any more.
+fn remove_ended_markers(root: &Path, pass: Pass) -> Result<()> {
+    for store in marked_stores(root) {
+        for path in super::super::runtime::remove_ended(&store, pass.is_dry_run())? {
+            let path = path.display();
+            pass.log(root, format!("{path}, which is from before a restart"));
+        }
+    }
+    Ok(())
+}
+
+/// Tell the user if something stops the automatic cleanup that only they can remove.
+fn tell_old_markers(root: &Path, now: SystemTime) {
+    let runtime = root.join("runtime");
+    if let Err(err) = remove_ended_markers(root, Pass::Automatic) {
+        debug!("Can't remove markers in {}: {err:#}", runtime.display());
+    }
+    let stores = marked_stores(root);
+    let stores: Vec<_> = stores.iter().map(PathBuf::as_path).collect();
     match super::super::runtime::old_markers(&runtime, &stores, now) {
         Ok(Some(message)) => warn!("{message}"),
         Ok(None) => (),
@@ -359,6 +379,9 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<boo
     let done = if dry_run { "[dryrun]" } else { "removed" };
     // First, as this works while other builds run, which stop the rest.
     for root in &roots {
+        if let Err(err) = remove_ended_markers(root, Pass::OnDemand { dry_run }) {
+            errors.push(failed(root, err));
+        }
         match remove_unfinished(root, dry_run) {
             Ok((count, errs)) => {
                 if count > 0 {

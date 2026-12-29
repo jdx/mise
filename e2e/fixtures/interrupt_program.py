@@ -77,7 +77,8 @@ else:
         started = time.monotonic()
         os.kill(mise.pid, number)
     try:
-        status = mise.wait(20)
+        # The slow program needs far longer on a busy computer.
+        status = mise.wait(120)
     except subprocess.TimeoutExpired:
         mise.kill()
         sys.exit("mise did not end")
