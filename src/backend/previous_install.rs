@@ -96,16 +96,20 @@ impl PreviousInstall {
     fn restore(&self) -> jdx_err::Result<()> {
         file::remove_all(&self.install_path)?;
         file::rename(&self.aside, &self.install_path)?;
-        if let Some(receipt) = &self.receipt {
-            catalog::restore_receipt(&self.install_path, receipt)?;
-        }
-        if let Some(record) = &self.record {
-            resolver::restore_artifacts(record)?;
-        }
-        resolver::restore_version_links(&self.links)?;
-        if let (record, Some(hooks)) = &self.uninstall_hooks {
-            file::write_atomic(record, hooks)?;
-        }
+        // Each on its own: one that fails must not cost the installation the others.
+        let receipt = self.receipt.as_ref().map_or(Ok(()), |receipt| {
+            catalog::restore_receipt(&self.install_path, receipt)
+        });
+        let artifacts = self
+            .record
+            .as_ref()
+            .map_or(Ok(()), resolver::restore_artifacts);
+        let links = resolver::restore_version_links(&self.links);
+        let (record, hooks) = &self.uninstall_hooks;
+        let hooks = hooks
+            .as_ref()
+            .map_or(Ok(()), |hooks| file::write_atomic(record, hooks));
+        receipt.and(artifacts).and(links).and(hooks)?;
         // Last: it was complete when it was moved, and is again from here on.
         install_state::clear_incomplete_marker(&self.ba, &self.state_key)
     }
