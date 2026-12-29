@@ -8040,6 +8040,16 @@ pub async fn apply_lock_result(
             &platform_key,
         );
     }
+    // What an earlier run found is no answer for this one, which could not tell.
+    if info.is_err() && status == LockResolutionStatus::NotKnown {
+        let key = lockfile.tool_key(&short).cloned();
+        let tools = key.and_then(|key| lockfile.tools.get_mut(&key));
+        for tool in tools.into_iter().flatten() {
+            if tool.version == version && tool.options == options {
+                tool.unsupported_platforms.remove(&platform_key);
+            }
+        }
+    }
     let info = match info {
         Ok(info) => {
             if let Some(err) = check_single_tool_provenance(

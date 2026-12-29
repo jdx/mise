@@ -97,6 +97,10 @@ awk '{ print } /^version = /{ print "unsupported_platforms = [\"'"$other"'\"]" }
 assert_contains "cat mise.lock" "unsupported_platforms = [\"$other\"]"
 left_out "mise install"
 only_own 1.0
+# In merge mode an install trusts it, and `mise lock` corrects it.
+awk '{ print } /^version = /{ print "unsupported_platforms = [\"'"$other"'\"]" }' own.lock >mise.lock
+left_out "MISE_LOCKFILE_MODE=merge mise lock"
+only_own 1.0
 # There is nothing to install there.
 case $other in
   linux-x64) there="MISE_OS=linux MISE_ARCH=x64" ;;
@@ -120,6 +124,26 @@ assert_contains "cat out" "kept the lockfile entry of nix:sample@1.0 for $other 
 assert_contains "cat mise.lock" "platforms.$other\"]"
 assert "grep '^nix_record' mise.lock | sort" "$(grep '^nix_record' both.lock | sort)"
 
+# One that mise cannot use goes, even if the lockfile keeps what it has since a tool stub is
+# not checked out.
+mkdir bin
+printf '#!/usr/bin/env -S mise tool-stub\ntool = "nix:sample"\nversion = "1.0"\n' >bin/sample
+git init -q .
+git add bin
+git -c user.name=mise -c user.email=mise@example.com commit -qm stub
+git config core.sparseCheckout true
+git update-index --skip-worktree bin/sample
+rm -r bin
+{
+  echo 'tool-stubs = ["bin/sample"]'
+  awk '/^\[/ { there = index($0, "platforms.'"$other"'") } !(there && /^nix_record/)' both.lock
+} >mise.lock
+left_out "mise install"
+assert_contains "cat mise.lock" 'tool-stubs = ["bin/sample"]'
+assert_contains "cat out" "nix:sample@1.0 is not in the lockfile for $other"
+only_own 1.0
+rm -rf .git
+
 # An upgrade to a version that mise cannot evaluate there does not keep the old one for it.
 nixpkgs 1.0 '"1.0"'
 assert_succeed "mise lock"
@@ -127,10 +151,18 @@ assert "grep -c '^nix_record = ' mise.lock" "2"
 cp mise.lock old.lock
 nixpkgs 2.0 "$failing"
 installed 2.0
-for platforms in "$MISE_LOCKFILE_PLATFORMS" ""; do
+for mode in generate merge; do
+  for platforms in "$MISE_LOCKFILE_PLATFORMS" ""; do
+    cp old.lock mise.lock
+    left_out "MISE_LOCKFILE_MODE=$mode MISE_LOCKFILE_PLATFORMS=$platforms mise upgrade nix:sample"
+    only_own 2.0
+  done
+done
+# Nothing is installed by `mise lock`, so it does not drop a platform that was locked.
+for mode in generate merge; do
   cp old.lock mise.lock
-  left_out "MISE_LOCKFILE_PLATFORMS=$platforms mise upgrade nix:sample"
-  only_own 2.0
+  assert_fail_contains "MISE_LOCKFILE_MODE=$mode mise lock --bump" "$other"
+  assert_succeed "cmp old.lock mise.lock"
 done
 
 # If nixpkgs does not have it there, the lockfile says so, as before.

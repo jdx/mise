@@ -1795,6 +1795,8 @@ pub async fn generate(
     let mut update = super::write::LockfileUpdate::generating(previous);
     // The targets looked up without finding that they have no build.
     let mut not_unsupported = vec![];
+    // The targets whose earlier entry the backend can't use.
+    let mut unusable = vec![];
     for (_, request, resolution) in resolved {
         let specifier = request.version();
         let (short, version, backend, platform, mut info, options, conda, status) = resolution;
@@ -1833,6 +1835,7 @@ pub async fn generate(
                     let platform = (short.clone(), version.clone(), key.clone());
                     not_known.lock().unwrap().insert(platform);
                 }
+                unusable.push((short.clone(), version.clone(), options.clone(), key.clone()));
                 not_unsupported.push((short, version, options, key));
                 continue;
             };
@@ -1989,6 +1992,13 @@ pub async fn generate(
         for entry in candidate.tools.get_mut(&short).into_iter().flatten() {
             if entry.version == version && entry.options == options {
                 entry.unsupported_platforms.remove(&platform);
+            }
+        }
+    }
+    for (short, version, options, platform) in unusable {
+        for entry in candidate.tools.get_mut(&short).into_iter().flatten() {
+            if entry.version == version && entry.options == options {
+                entry.platforms.remove(&platform);
             }
         }
     }
