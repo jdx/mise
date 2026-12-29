@@ -116,6 +116,12 @@ example with `MISE_GITLAB_ENTERPRISE_TOKEN`; see
 lists releases through that API and downloads each release link from the URL it
 names.
 
+::: warning Deprecated
+Sending a token to a server with plain `http` is deprecated, and stops in
+2027.12.21. Use https, or
+[name the server in `GITLAB_HOST`](/dev-tools/github-tokens.html#plain-http).
+:::
+
 ### `api_url` {#api-url}
 
 The base URL of the GitLab API. It defaults to `https://gitlab.com/api/v4`.
