@@ -1969,6 +1969,9 @@ impl Run {
         } else {
             Vec::new()
         };
+        if !self.dry_run {
+            Box::pin(crate::shims::ensure_static_shims(&config)).await;
+        }
 
         // Every task gets the flake shell as the top layer of its
         // environment. Its inputs stay in place until the run ends, and

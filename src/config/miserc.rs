@@ -148,6 +148,45 @@ fn expand_with(
     expanded.into_iter().collect()
 }
 
+/// Get the MISE_ENV value from the system and global miserc files only.
+pub(crate) fn get_global_env() -> Option<&'static Vec<String>> {
+    global()?.env.as_ref()
+}
+
+/// `dir` and the directories above it whose project miserc file has a run there select other
+/// environments than the system and global files do.
+pub(crate) fn dirs_selecting_environments(dir: &Path) -> Vec<PathBuf> {
+    if super::Settings::no_config() {
+        return vec![];
+    }
+    let environments = |settings: &MisercSettings| {
+        let names = settings.env.clone().unwrap_or_default();
+        (
+            expand_with(names, settings.env_sets.as_ref()),
+            settings.auto_env,
+        )
+    };
+    let dirs: IndexSet<PathBuf> = find_miserc_files(Some(dir))
+        .iter()
+        .filter_map(|path| {
+            let dir = path.parent().filter(|dir| !is_global_miserc_dir(dir))?;
+            // The other form is `.config/miserc.toml`.
+            if path.file_name()? == "miserc.toml" {
+                dir.parent()
+            } else {
+                Some(dir)
+            }
+        })
+        .map(Path::to_path_buf)
+        .collect();
+    dirs.into_iter()
+        .filter(|dir| {
+            let selected = settings_in(dir).unwrap_or_default();
+            global().is_none_or(|global| environments(&selected) != environments(global))
+        })
+        .collect()
+}
+
 /// Get the auto_env value from the system and global miserc files only.
 pub(crate) fn get_global_auto_env() -> Option<bool> {
     global()?.auto_env

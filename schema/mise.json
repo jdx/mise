@@ -2061,6 +2061,14 @@
               "type": "string",
               "enum": ["symlink", "symlink-each", "copy", "template"]
             },
+            "exclude": {
+              "default": [],
+              "description": "Glob patterns of source paths to skip in every dotfiles directory mise deploys.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "relative_symlinks": {
               "default": false,
               "description": "Create dotfile symlinks with relative targets instead of absolute ones.",
@@ -2506,6 +2514,14 @@
               "default": false,
               "description": "Allow publishing or applying history that holds plaintext copies of files now marked for encryption, or publishing versions that look like they contain secrets.",
               "type": "boolean"
+            },
+            "allow_secret_paths": {
+              "default": [],
+              "description": "Path globs skipped by the secret scan of saved versions.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "allow_secret_values": {
               "default": [],
@@ -6646,6 +6662,10 @@
           "description": "command names of this tool that get no shim; under `mise activate` without `--shims` they stay on PATH",
           "$ref": "#/$defs/tool_command_names"
         },
+        "shim": {
+          "description": "[experimental] \"static\" makes this tool's shims start its global version without running mise first, except in projects that declare the tool; only read from global config",
+          "enum": ["static"]
+        },
         "prerelease": {
           "description": "include pre-release versions when listing versions and resolving latest",
           "$ref": "#/$defs/tool_bool"
@@ -7972,6 +7992,14 @@
             "upgrade": false
           }
         },
+        "maven": {
+          "type": "object",
+          "$ref": "#/$defs/deps_provider",
+          "unevaluatedProperties": false,
+          "properties": {
+            "upgrade": false
+          }
+        },
         "github-actions": {
           "type": "object",
           "$ref": "#/$defs/deps_provider",
@@ -8914,7 +8942,7 @@
           },
           "exclude": {
             "type": "array",
-            "description": "glob patterns of source paths to skip, as for [dotfiles] exclude",
+            "description": "glob patterns of source paths to skip, as for [dotfiles] exclude, in addition to the dotfiles.exclude setting",
             "items": {
               "type": "string"
             }
@@ -12811,6 +12839,31 @@
                 "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"
               }
             },
+            "hardware_keys": {
+              "type": "object",
+              "description": "an SSH key each user holds in this machine's hardware, keyed by user name: the Secure Enclave on macOS, the TPM on Linux; created when missing, never replaced or deleted",
+              "additionalProperties": {
+                "type": "object",
+                "description": "an SSH key one user holds in this machine's hardware",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "file name of the key in the user's ~/.ssh; the public key is this name with .pub",
+                    "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                    "default": "id_hardware"
+                  },
+                  "os": {
+                    "description": "OS or OS/arch selectors; entries on other platforms are skipped",
+                    "$ref": "#/$defs/os_filter"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "propertyNames": {
+                "description": "a local user name",
+                "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*\\$?$"
+              }
+            },
             "config": {
               "type": "object",
               "description": "Host entries mise keeps in a marked region of the current user's ~/.ssh/config, keyed by the Host pattern, such as \"*\" or \"ci-* !ci-old\"",
@@ -12844,6 +12897,10 @@
                     "type": "boolean",
                     "description": "IdentitiesOnly: offer only the configured identity, not every key the agent holds"
                   },
+                  "security_key_provider": {
+                    "type": "string",
+                    "description": "SecurityKeyProvider: the library that reaches a security key; /usr/lib/ssh-keychain.dylib is the Mac's Secure Enclave"
+                  },
                   "os": {
                     "description": "OS or OS/arch selectors; entries on other platforms are skipped",
                     "$ref": "#/$defs/os_filter"
@@ -12867,6 +12924,9 @@
                   },
                   {
                     "required": ["identities_only"]
+                  },
+                  {
+                    "required": ["security_key_provider"]
                   }
                 ],
                 "additionalProperties": false
@@ -13818,7 +13878,7 @@
           "description": "the groups, each opening its own pull request on the branch named after it",
           "additionalProperties": {
             "type": "object",
-            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, composer, nuget, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
+            "description": "one pull request: the tools and the dependency provider packages it takes, and how it upgrades them; any other key names a dependency provider (cargo, npm, bundler, go, uv, composer, nuget, maven, github-actions, docker, kubernetes, helm, git-submodule, nix, terraform, or a [deps.<name>.upgrade] provider) and lists globs of the package names it takes",
             "properties": {
               "enabled": {
                 "type": "boolean",
@@ -13874,21 +13934,21 @@
               },
               "age_exclude": {
                 "type": "array",
-                "description": "packages exempt from minimum_release_age: crates, npm, Composer and NuGet packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
+                "description": "packages exempt from minimum_release_age: crates, npm, Composer, NuGet and Maven packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, git submodules, or Terraform providers and modules",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_paths": {
                 "type": "array",
-                "description": "project-relative files or directories the nuget, docker, kubernetes, helm and terraform providers skip",
+                "description": "project-relative files or directories the nuget, maven, docker, kubernetes, helm and terraform providers skip",
                 "items": {
                   "type": "string"
                 }
               },
               "exclude_packages": {
                 "type": "array",
-                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it",
+                "description": "packages this group leaves as they are: globs of cargo, npm, go, bundler, composer, nuget, maven and `plan` provider packages, or the exact name of an action, reusable workflow, image, image:tag, chart, submodule, flake input, or Terraform provider or module; they do not go to a later group, and an excluded action is left alone by every group in the same directory. An update that would still move one, because another package needs a newer release of it, fails. uv and custom `run` providers update everything, so a group that takes one cannot set it",
                 "items": {
                   "type": "string"
                 }

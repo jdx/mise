@@ -125,7 +125,7 @@ pub(super) fn bootstrap_resource_is_skipped(
     let part = match resource.kind.as_str() {
         "package" => BootstrapPart::Packages,
         "file" | "directory" => BootstrapPart::Files,
-        "ssh-authorized-keys" | "ssh-config" => BootstrapPart::Ssh,
+        "ssh-authorized-keys" | "ssh-config" | "ssh-hardware-key" => BootstrapPart::Ssh,
         "service" | "user-service" => BootstrapPart::Services,
         "compose" => BootstrapPart::Compose,
         "firewall" | "firewall-rule" => BootstrapPart::Firewall,
