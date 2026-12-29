@@ -252,6 +252,9 @@ A [rolling version](/tool-plugin-development.html#rolling-releases) such as
 `nightly` is the exception, since its name never changes: `mise lock --bump` and
 `mise upgrade` lock what the channel points at now. Until then `mise install`
 keeps installing the locked artifact, as long as the publisher still serves it.
+This describes the default `lockfile_mode = "generate"`. With `"merge"`, a channel
+that rebuilds at the same URL and reports no checksum can stay locked to the old
+build.
 
 ```sh
 # mise.toml has node = "24", locked at 24.10.0, and 24.11.0 is out

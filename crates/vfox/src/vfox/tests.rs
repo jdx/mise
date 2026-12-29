@@ -82,18 +82,17 @@ fn pre_install_with(sha1: Option<&str>, md5: Option<&str>) -> PreInstall {
         md5: md5.map(str::to_string),
         sha1: sha1.map(str::to_string),
         sha512: None,
-        // no attestation, so `verify` returns as soon as the checksums are done
         attestation: None,
         headers: None,
     }
 }
 
-async fn verify_abc(pre_install: PreInstall) -> Result<()> {
+fn verify_abc(pre_install: PreInstall) -> Result<()> {
     let tmp = TempDir::new().unwrap();
     let file = tmp.path().join("artifact.bin");
     std::fs::write(&file, ABC).unwrap();
     let vfox = Vfox::test();
-    vfox.verify(&pre_install, &file).await.map(|_| ())
+    vfox.verify_checksums(&pre_install, &file)
 }
 
 #[test]
@@ -114,31 +113,25 @@ fn url_rewriter_defaults_to_noop_and_can_be_set() {
 /// Both of these arms used to be `unimplemented!()`, so a plugin returning either checksum
 /// aborted the process — reported as `task N panicked with message "not implemented: sha1"`
 /// in #5283.
-#[tokio::test]
-async fn verify_accepts_sha1_and_md5_checksums() {
-    verify_abc(pre_install_with(Some(ABC_SHA1), Some(ABC_MD5)))
-        .await
-        .unwrap();
+#[test]
+fn verify_accepts_sha1_and_md5_checksums() {
+    verify_abc(pre_install_with(Some(ABC_SHA1), Some(ABC_MD5))).unwrap();
     // upstream checksum files are not consistent about case
-    verify_abc(pre_install_with(Some(&ABC_SHA1.to_uppercase()), None))
-        .await
-        .unwrap();
+    verify_abc(pre_install_with(Some(&ABC_SHA1.to_uppercase()), None)).unwrap();
 }
 
-#[tokio::test]
-async fn verify_rejects_a_mismatched_sha1() {
+#[test]
+fn verify_rejects_a_mismatched_sha1() {
     let err = verify_abc(pre_install_with(Some(&"0".repeat(40)), None))
-        .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("Checksum mismatch"), "{err}");
     assert!(err.contains(&format!("sha1:{ABC_SHA1}")), "{err}");
 }
 
-#[tokio::test]
-async fn verify_rejects_a_mismatched_md5() {
+#[test]
+fn verify_rejects_a_mismatched_md5() {
     let err = verify_abc(pre_install_with(None, Some(&"0".repeat(32))))
-        .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("Checksum mismatch"), "{err}");
@@ -1114,11 +1107,13 @@ async fn locked_without_url_refuses_a_plugin_that_returns_a_url() {
 }
 
 /// Installs a version whose lockfile pins `locked` (path `/old.txt` on `server`),
-/// while the plugin names `/new.txt` on `plugin_server` with an `x-token` header.
+/// while the plugin names `/new.txt` on `plugin_server` with an `x-token` header
+/// and a login. `attestation` is the Lua table it returns, or `nil`.
 async fn install_moved(
     server: &wiremock::MockServer,
     plugin_server: &wiremock::MockServer,
     locked: &str,
+    attestation: &str,
 ) -> Result<InstallResult> {
     let plugins = tempfile::tempdir().unwrap();
     let installs = tempfile::tempdir().unwrap();
@@ -1132,8 +1127,8 @@ async fn install_moved(
     std::fs::write(
         dir.join("hooks/pre_install.lua"),
         format!(
-            "function PLUGIN:PreInstall(ctx)\n    return {{ version = ctx.version, url = \"{}/new.txt\", headers = {{ [\"x-token\"] = \"secret\" }} }}\nend\n",
-            plugin_server.uri()
+            "function PLUGIN:PreInstall(ctx)\n    return {{ version = ctx.version, url = \"{}/new.txt\", headers = {{ [\"x-token\"] = \"secret\" }}, attestation = {attestation} }}\nend\n",
+            plugin_server.uri().replace("http://", "http://user:pass@")
         ),
     )
     .unwrap();
@@ -1166,20 +1161,29 @@ async fn serve(server: &wiremock::MockServer, path: &str, body: &str) {
 }
 
 #[tokio::test]
-async fn the_locked_url_gets_the_plugin_headers_only_on_the_plugins_server() {
+async fn the_locked_url_gets_the_plugin_credentials_only_on_the_plugins_server() {
     let plugin_server = wiremock::MockServer::start().await;
     let other = wiremock::MockServer::start().await;
     for server in [&plugin_server, &other] {
         serve(server, "/old.txt", "old").await;
-        install_moved(server, &plugin_server, "old").await.unwrap();
+        install_moved(server, &plugin_server, "old", "nil")
+            .await
+            .unwrap();
     }
     let sent = |requests: Vec<wiremock::Request>| {
         requests
             .iter()
-            .map(|r| (r.url.path().to_string(), r.headers.contains_key("x-token")))
+            .map(|r| {
+                let has = |name| r.headers.contains_key(name);
+                (
+                    r.url.path().to_string(),
+                    has("x-token"),
+                    has("authorization"),
+                )
+            })
             .collect::<Vec<_>>()
     };
-    let old = |token| vec![("/old.txt".to_string(), token)];
+    let old = |token| vec![("/old.txt".to_string(), token, token)];
     assert_eq!(
         sent(plugin_server.received_requests().await.unwrap()),
         old(true)
@@ -1191,10 +1195,22 @@ async fn the_locked_url_gets_the_plugin_headers_only_on_the_plugins_server() {
 async fn a_locked_url_that_is_gone_falls_back_to_the_same_bytes_only() {
     let server = wiremock::MockServer::start().await;
     serve(&server, "/new.txt", "moved, same bytes").await;
-    install_moved(&server, &server, "moved, same bytes")
+    install_moved(&server, &server, "moved, same bytes", "nil")
         .await
         .unwrap();
-    install_moved(&server, &server, "other bytes")
+    install_moved(&server, &server, "other bytes", "nil")
         .await
         .unwrap_err();
+}
+
+#[tokio::test]
+async fn a_locked_build_the_plugins_attestation_does_not_cover_is_refused() {
+    let server = wiremock::MockServer::start().await;
+    serve(&server, "/old.txt", "old").await;
+    let attestation = "{ cosign_sig_or_bundle_path = \"/nonexistent/new.sig\", cosign_public_key_path = \"/nonexistent/key.pub\" }";
+    let err = install_moved(&server, &server, "old", attestation)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("mise lock --bump"), "{err}");
 }

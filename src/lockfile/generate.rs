@@ -1404,6 +1404,7 @@ pub fn os_excluded_platforms(tools: &[Tool], platforms: &[Platform]) -> super::E
 async fn without_moved_rolling_versions<'a>(
     previous: &'a Lockfile,
     tools: &[Tool],
+    platforms: &[Platform],
     retained: &Retained<'_>,
     installed: &[ToolVersion],
 ) -> Result<Cow<'a, Lockfile>> {
@@ -1411,8 +1412,19 @@ async fn without_moved_rolling_versions<'a>(
     let mut checked = BTreeSet::new();
     for (ba, tv) in tools {
         let stored_backend = ba.stored_full();
+        let backend = tv.backend()?;
+        // Requests for one version with other options have entries of their own.
+        let mut options = BTreeSet::new();
+        for platform in platforms {
+            for platform in backend.platform_variants_for(tv, platform) {
+                options
+                    .insert(backend.lockfile_options(&tv.request, &PlatformTarget::new(platform))?);
+            }
+        }
         let is_entry = |entry: &LockfileTool| {
-            entry.version == tv.version && entry.backend.as_deref() == Some(stored_backend.as_str())
+            entry.version == tv.version
+                && entry.backend.as_deref() == Some(stored_backend.as_str())
+                && options.contains(&entry.options)
         };
         if !previous
             .tools_for(&ba.short)
@@ -1420,7 +1432,6 @@ async fn without_moved_rolling_versions<'a>(
         {
             continue;
         }
-        let backend = tv.backend()?;
         let moved = || {
             installed.iter().any(|actual| {
                 actual.ba().full() == ba.full()
@@ -1430,7 +1441,12 @@ async fn without_moved_rolling_versions<'a>(
             })
         };
         if !(retained.refresh_rolling || moved())
-            || !checked.insert((ba.short.clone(), stored_backend.clone(), tv.version.clone()))
+            || !checked.insert((
+                ba.short.clone(),
+                stored_backend.clone(),
+                tv.version.clone(),
+                options.clone(),
+            ))
         {
             continue;
         }
@@ -1626,7 +1642,8 @@ pub async fn generate(
         || Settings::get().verbose;
     let semaphore = Arc::new(Semaphore::new(crate::jobs::normalize(jobs)));
     // The lockfile that entries are reused and pins are carried from.
-    let pins = without_moved_rolling_versions(previous, tools, &retained, installed).await?;
+    let pins =
+        without_moved_rolling_versions(previous, tools, platforms, &retained, installed).await?;
     let pins = pins.as_ref();
     let mut tasks = JoinSet::new();
     let mut resolved = Vec::new();
@@ -5372,6 +5389,74 @@ mod tests {
     /// A tool configured with URL credentials is selected under its
     /// credential-free lockfile key, so neither a partial run nor explicit
     /// platforms keep its old entry as untouched next to the new one.
+    #[tokio::test]
+    async fn refreshing_a_rolling_version_keeps_its_other_option_variants() {
+        use confique::Layer;
+        let _settings = crate::test::SettingsGuard::lock();
+        crate::backend::load_tools().await.unwrap();
+        let ba = BackendArg::new("rust".into(), Some("core:rust".into()));
+        let request = ToolRequest::new_with_options(
+            Arc::new(ba.clone()),
+            "nightly",
+            ToolVersionOptions::default(),
+            ToolSource::Argument,
+        )
+        .unwrap();
+        let tv = ToolVersion::new(request, "nightly".into());
+        let backend = tv.backend().unwrap();
+        let config = Config::get().await.unwrap();
+        let cache = backend.remote_version_cache_context(&config).await.unwrap();
+        let cache = backend.get_remote_version_cache_with_context(cache.as_deref());
+        cache
+            .lock()
+            .await
+            .write(&vec![crate::backend::VersionInfo {
+                version: "nightly".into(),
+                rolling: true,
+                ..Default::default()
+            }])
+            .unwrap();
+        let mut partial = crate::config::settings::SettingsPartial::empty();
+        partial.offline = Some(true);
+        Settings::reset(Some(partial));
+
+        let variant = BTreeMap::from([("components".to_string(), "rust-src".to_string())]);
+        let mut previous = Lockfile::default();
+        for options in [&BTreeMap::new(), &variant] {
+            previous.set_platform_info(
+                "rust",
+                "nightly",
+                Some(&ba.stored_full()),
+                options,
+                "linux-x64",
+                PlatformInfo {
+                    url: Some("https://example.invalid/nightly".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let retained = Retained {
+            refresh_rolling: true,
+            config: Some(&config),
+            ..Retained::none()
+        };
+        let pins = without_moved_rolling_versions(
+            &previous,
+            &[(ba, tv)],
+            &[Platform::parse("linux-x64").unwrap()],
+            &retained,
+            &[],
+        )
+        .await;
+        cache.lock().await.clear().unwrap();
+        Settings::reset(None);
+        let pinned = pins.unwrap().tools["rust"]
+            .iter()
+            .map(|entry| (entry.options.clone(), entry.platforms.len()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(pinned, BTreeMap::from([(BTreeMap::new(), 0), (variant, 1)]));
+    }
+
     #[tokio::test]
     async fn a_credentialed_tool_is_selected_by_its_lockfile_key() {
         crate::backend::load_tools().await.unwrap();

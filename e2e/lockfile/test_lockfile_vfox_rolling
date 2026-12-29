@@ -42,7 +42,10 @@ LUA
 cat >"$PLUGIN_DIR/hooks/available.lua" <<LUA
 function PLUGIN:Available(ctx)
 	local build, sha256 = io.open("$CHANNEL"):read("*l"):match("(%S+) (%S+)")
-	return { { version = "nightly", rolling = true, checksum = sha256 } }
+	return {
+		{ version = "nightly", rolling = true, checksum = sha256 },
+		{ version = "master", rolling = true, checksum = sha256 },
+	}
 end
 LUA
 
@@ -135,3 +138,20 @@ assert_succeed "mise lock --bump"
 assert_locked_build same
 assert_succeed "mise install --locked"
 assert "mise x -- rolling-tool" "build-2"
+
+# `master` is listed as a pre-release, and is a rolling version all the same.
+rm mise.lock
+cat >mise.toml <<'TOML'
+[tools]
+rolling-tool = "master"
+TOML
+move_channel 1
+assert_succeed "mise install"
+assert_succeed "mise lock"
+assert_locked_build 1
+move_channel 2
+assert_succeed "mise lock --bump"
+assert_locked_build 2
+move_channel same
+assert_succeed "mise upgrade"
+assert_locked_build same
