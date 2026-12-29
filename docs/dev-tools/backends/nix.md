@@ -276,10 +276,11 @@ any name is sent. [Flakes](#local-builds) still need your approval for modules.
 
 `mise lock` never builds. `nix.local_builds = false` also forbids these builds.
 When the tool works, mise deletes the compilers and other inputs of the build, unless
-`MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. After you uninstall the tool, the
-[cleanup](#cleanup) removes the finished build too. If mise is killed during a build, the
-next build that starts, or `mise nix store gc`, removes the files that the build has in mise's
-store.
+`MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. After you uninstall the tool, the finished
+build stays for at least 7 days. A later build then removes it; `mise nix store gc` does
+not. If mise is killed during a build, the next build that starts, or `mise nix store gc`,
+removes the files that the build has in mise's store. If it is killed later, while it
+deletes the inputs, only the next build that finishes removes the rest.
 
 On macOS the build itself runs on until it is done, also after Ctrl-C, but mise does not
 use its result. Until then, installing the same tool again fails and says that the builder

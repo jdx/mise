@@ -25,6 +25,10 @@ refuses "GONOPROXY=$module" "GONOPROXY says that the Go module $module@"
 printf '[env]\nGOPRIVATE = "github.com/google/*"\n' >>mise.toml
 refuses "" "GOPRIVATE says that the Go module $module@"
 tool gotool ", build = true"
+# Or from the tool itself.
+tool gotool ', build = true, install_env = { GOPRIVATE = "github.com/google/*" }'
+refuses "" "GOPRIVATE says that the Go module $module@"
+tool gotool ", build = true"
 echo "GOPRIVATE=github.com/google/*" >goenv
 refuses "GOENV=$PWD/goenv" "GOPRIVATE says that the Go module $module@"
 

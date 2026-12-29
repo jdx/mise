@@ -2860,8 +2860,8 @@
       "type": "object",
       "properties": {
         "build": {
-          "type": "boolean",
-          "description": "build the tool on this machine if the Nix binary cache doesn't have it (default false)"
+          "description": "build the tool on this machine if the Nix binary cache doesn't have it (default false)",
+          "$ref": "#/$defs/tool_bool_text"
         }
       }
     },

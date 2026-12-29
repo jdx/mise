@@ -12,7 +12,7 @@ assert_fail_contains "mise install" 'can take long and needs several GB'
 [[ ! -e $slot/1.0/bin ]] || fail "it was installed"
 
 # Only a boolean will do, also as the string that `mise use` writes.
-for value in '"yes"' '[]' 2; do
+for value in '"yes"' '[]' 1; do
   tool sample ", build = $value"
   assert_fail_contains "mise install" 'the `build` option must be true or false, not '
 done
@@ -31,6 +31,12 @@ tool sample ", build = true"
 assert_fail_contains "mise install --locked" 'mise.lock expects a prebuilt one. To build it, run `mise lock nix:sample` first'
 [[ ! -e $slot/1.0/bin ]] || fail "it was built with --locked"
 assert_succeed "cmp mise.lock signed.lock"
+# A record that is not from this nixpkgs is an error, and not replaced by a build.
+sed -i 's/nixpkgs-v1-sha256:..../nixpkgs-v1-sha256:0000/' mise.lock
+cp mise.lock wrong.lock
+assert_fail_contains "mise install" "differs from the verified selection"
+assert_succeed "cmp mise.lock wrong.lock"
+cp signed.lock mise.lock
 # Nor does nix.local_builds = false allow it.
 assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise install" "nix.local_builds = false forbids"
 
@@ -47,6 +53,9 @@ cp mise.lock build.lock
 # Nothing to do, and locking again changes nothing.
 assert_contains "mise install 2>&1" "all tools are installed"
 assert_succeed "mise lock --platform linux-x64"
+assert_succeed "cmp mise.lock build.lock"
+# Nor does safe mode, which keeps the entry without evaluating it.
+assert_succeed "MISE_SAFE=1 mise lock --platform linux-x64"
 assert_succeed "cmp mise.lock build.lock"
 
 # Uninstall and install again without a network, from the finished build.

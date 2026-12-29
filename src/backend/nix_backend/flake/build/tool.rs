@@ -1,6 +1,6 @@
 //! Build one package of nixpkgs for a `nix:` tool, with a flake that mise writes. Everything
 //! after that is what `mise nix build` does with a flake of the user.
-use super::super::super::nixpkgs::Source;
+use super::super::super::{admission::admit, nixpkgs::Source};
 use super::super::{Evaluation, cache::Cache, dirs, ensure_enabled, project::Project};
 use super::super::{Target, evaluate_project, generation, runtime};
 use super::{Local, go, realize_held};
@@ -70,12 +70,15 @@ fn build_blocking(package: &Package, go_env: &BTreeMap<String, String>) -> Resul
         prompt_trust: false,
         grants: None,
     };
+    let permit = admit();
     evaluate_project(
         (&project, ""),
         Target::Package,
         options,
         |_| Ok(()),
         |selection, _, project, flake, (fetched, cache), ()| {
+            // The build does not count as an evaluation.
+            drop(permit);
             let resolved = selection.resolved();
             let closure = &resolved.closure;
             // The lockfile has what the first evaluation selected.
