@@ -4,7 +4,7 @@ use jdx_err::{Result, WrapErr, bail, err};
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::limits::{disallowed, excluded_moved};
+use super::limits::excluded_moved;
 use super::{DepsCommand, ProjectLock};
 use crate::backend::{VersionInfo, crates_io_versions};
 
@@ -109,7 +109,7 @@ impl ProjectLock {
                 }
                 let limit = match (excluded, allowed) {
                     (true, _) => Some(excluded_moved(&pkg.name, &pkg.version)),
-                    (_, false) => Some(disallowed(&pkg.name, &pkg.version)),
+                    (_, false) => Some(self.limits.disallowed(&pkg.name, &pkg.version)),
                     _ => None,
                 };
                 if !excluded

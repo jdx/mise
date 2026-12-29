@@ -1002,6 +1002,9 @@ async fn plan_security(
         });
     }
     lock.security = Some(security.taken.clone());
+    if matches!(provider, "cargo" | "npm") {
+        lock.refuse_vulnerable(&names).await?;
+    }
     if provider == "go" && req.bump {
         return plan_go_security(req, lock, names, security).await;
     }

@@ -37,6 +37,7 @@ FIXED = {
     "capped": "2.0.1",
     "odd": None,
     "fresh": "1.1.0",
+    "crab": "2.0.1",
 }
 # What another advisory for demo, which comes later, affects.
 LATER = {"1.0.0", "1.0.1"}
@@ -46,7 +47,8 @@ def show(pull):
     """A pull request as GitHub shows one, with its head and base in full."""
     base = pull["base"]["ref"] if isinstance(pull["base"], dict) else pull["base"]
     head = {"ref": pull["head"], "repo": {"full_name": "acme/app"}}
-    return dict(pull, head=head, base={"ref": base})
+    conflicts = os.path.exists(LOG + ".conflict") and open(LOG + ".conflict").read().split()
+    return dict(pull, head=head, base={"ref": base}, mergeable=pull["head"] not in (conflicts or []))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -111,10 +113,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         query = {key: values[0] for key, values in urllib.parse.parse_qs(query).items()}
         if path.startswith("/acme/app.git/"):
             return self.git()
+        if path == "/index/cr/ab/crab":
+            releases = [
+                json.dumps({"vers": v, "yanked": False, "pubtime": "2020-01-01T00:00:00Z"})
+                for v in ["1.0.0", "2.0.1", "2.1.0", "2.3.0"]
+            ]
+            self.send_response(200)
+            self.end_headers()
+            return self.wfile.write("\n".join(releases).encode())
         if path.startswith("/osv/v1/vulns/"):
             name = path.rsplit("/", 1)[1].removeprefix("GHSA-")
             package = name.removesuffix("-later")
-            ecosystem = {"demo": "PyPI", "capped": "crates.io"}.get(package, "RubyGems")
+            ecosystem = {"demo": "PyPI", "capped": "crates.io", "crab": "crates.io"}.get(package, "RubyGems")
             fixed = "1.0.2" if package != name else FIXED[name]
             events = [{"introduced": "0"}, *([{"fixed": fixed}] if fixed else [])]
             ranges = [{"type": "ECOSYSTEM", "events": events}]
@@ -150,6 +160,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 ids = [f"GHSA-{name}"] if name in FIXED and version == "1.0.0" else []
                 if name == "demo" and version in LATER and os.path.exists(LOG + ".later"):
                     ids.append("GHSA-demo-later")
+                # The newest one has an advisory of its own.
+                if name == "crab" and version == "2.3.0":
+                    ids.append("GHSA-crab-later")
                 found.append({"vulns": [{"id": id} for id in ids]} if ids else {})
             return self.send(200, {"results": found})
         body = self.record()
@@ -169,7 +182,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send(200, PULLS[number - 1])
 PY
 server="http://127.0.0.1:$HTTP_PORT"
-export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$server/osv\"}"
+export MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$server/osv\", \"https://index.crates.io\": \"$server/index\"}"
 
 mkdir bin
 export PATH="$PWD/bin:$PATH"
@@ -191,6 +204,28 @@ cat >bin/uv <<'SH'
 echo "$*" >>"$CALLS"
 sed "s/1\.0\.0/${UV_TAKES:-1.0.1}/" uv.lock >uv.new && mv uv.new uv.lock
 SH
+# Takes the newest crab that the requirement lets in, unless it is told which.
+cat >bin/cargo <<'PY'
+#!/usr/bin/env python3
+import os
+import re
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("cargo 1.97.0")
+    sys.exit()
+if args[0] == "locate-project":
+    print(os.path.join(os.getcwd(), "Cargo.toml"))
+    sys.exit()
+path = os.environ.get("CARGO_RESOLVER_LOCKFILE_PATH", "Cargo.lock")
+version = "2.3.0" if 'crab = "2' in open("Cargo.toml").read() else "1.0.0"
+if "--precise" in args:
+    version = args[args.index("--precise") + 1]
+text = re.sub('(name = "crab"\nversion = ")[^"]*', rf"\g<1>{version}", open(path).read())
+if "--locked" not in args:
+    open(path, "w").write(text)
+PY
 chmod +x bin/*
 export CALLS="$PWD/calls"
 
@@ -374,6 +409,56 @@ git push -q "$REMOTE" HEAD:main
 $security --group python >../out 2>&1 || fail "the security run failed: $(cat ../out)"
 assert_contains "cat ../out" "mise/upgrade-python--security still has updates that are not on main, so its pull request stays open"
 assert "grep -c '\"state\": \"closed\"' $API_LOG" "$closed"
+
+# A raised requirement lets in later releases too. One with an advisory of its own is
+# not taken for a fix.
+cat >mise.toml <<'TOML'
+[upgrade_prs]
+minimum_release_age = "0s"
+
+[upgrade_prs.groups.crates]
+cargo = ["*"]
+bump = true
+
+[upgrade_prs.groups.python]
+uv = ["*"]
+broken = ["one"]
+
+[deps.broken.upgrade]
+files = ["mise.toml"]
+plan = "exit 1"
+apply = "exit 1"
+TOML
+printf '[package]\nname = "app"\nversion = "1.0.0"\n\n[dependencies]\ncrab = "1"\n' >Cargo.toml
+{
+  printf 'version = 4\n\n[[package]]\nname = "app"\nversion = "1.0.0"\ndependencies = ["crab"]\n'
+  printf '\n[[package]]\nname = "crab"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
+} >Cargo.lock
+git add -A
+git commit -qm "add a crate"
+git push -q "$REMOTE" HEAD:main
+assert_succeed "$security --group crates"
+assert "locked mise/upgrade-crates--security Cargo.toml crab" 'crab = "2"'
+assert "git -C $REMOTE show mise/upgrade-crates--security:Cargo.lock | grep -A1 crab | grep version" 'version = "2.1.0"'
+
+# Once the group separates breaking updates, that one closes for the one with the fix.
+sed -i 's/^bump = true/&\nbreaking = "separate"/' mise.toml
+git commit -qam "separate breaking updates"
+git push -q "$REMOTE" HEAD:main
+closed=$(grep -c '"state": "closed"' "$API_LOG")
+assert_succeed "$security --group crates"
+assert "locked mise/upgrade-crates--security--cargo/crab Cargo.toml crab" 'crab = "2"'
+assert "grep -c '\"state\": \"closed\"' $API_LOG" "$((closed + 1))"
+
+# One with conflicts is redone without asking what else its group takes, which can
+# fail.
+assert_fail "mise upgrade --pr --group python"
+echo mise/upgrade-python--security >"$API_LOG.conflict"
+before=$(git -C "$REMOTE" rev-parse mise/upgrade-python--security)
+UV_TAKES=1.0.2 mise upgrade --pr --pr-conflicts >../out 2>&1 || fail "the run for conflicts failed: $(cat ../out)"
+assert_contains "cat ../out" "redoing the pull requests with merge conflicts: mise/upgrade-python--security"
+assert_not_contains "git -C $REMOTE rev-parse mise/upgrade-python--security" "$before"
+rm "$API_LOG.conflict"
 
 # A release that allowed_versions leaves out is not taken, and the run says so.
 mkdir ../capped

@@ -23,6 +23,9 @@ use crate::cli::upgrade_pr::lock_changes::all_packages;
 pub(in crate::cli) struct Limits {
     excluded: Option<GlobSet>,
     allowed: Vec<(GlobMatcher, Range)>,
+    /// The releases of a package that an update for advisories must not take, as
+    /// they have one themselves.
+    refused: BTreeSet<(String, String)>,
 }
 
 /// A version range, as written and as its ecosystem reads it.
@@ -146,24 +149,51 @@ impl Limits {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.excluded.is_none() && self.allowed.is_empty()
+        self.excluded.is_none() && self.allowed.is_empty() && self.refused.is_empty()
     }
 
     pub(super) fn excludes(&self, name: &str) -> bool {
         self.excluded.as_ref().is_some_and(|set| set.is_match(name))
     }
 
-    /// Whether a range is set for `name`.
-    fn caps(&self, name: &str) -> bool {
-        self.allowed.iter().any(|(glob, _)| glob.is_match(name))
+    /// Has an update not take `releases`, by package, as they have an advisory.
+    pub(super) fn refuse(&mut self, releases: impl IntoIterator<Item = (String, String)>) {
+        self.refused.extend(releases);
     }
 
-    /// Whether the ranges set for `name` take `version`.
+    fn refuses(&self, name: &str, version: &str) -> bool {
+        let mut refused = self.refused.iter();
+        refused.any(|(n, v)| n == name && v == version)
+    }
+
+    /// Whether a range is set for `name`, or a release of it is refused.
+    fn caps(&self, name: &str) -> bool {
+        self.allowed.iter().any(|(glob, _)| glob.is_match(name))
+            || self.refused.iter().any(|(n, _)| n == name)
+    }
+
+    /// Whether the ranges set for `name` take `version`, and it is not refused.
     pub(super) fn allows(&self, name: &str, version: &str) -> bool {
+        self.in_ranges(name, version) && !self.refuses(name, version)
+    }
+
+    fn in_ranges(&self, name: &str, version: &str) -> bool {
         self.allowed
             .iter()
             .filter(|(glob, _)| glob.is_match(name))
             .all(|(_, range)| range.takes(version))
+    }
+
+    /// Why an update that takes a release that is not allowed does not go through.
+    pub(super) fn disallowed(&self, name: &str, version: &str) -> String {
+        if self.in_ranges(name, version) {
+            return format!(
+                "{name} {version} has an advisory of its own, but another package's update needs it"
+            );
+        }
+        format!(
+            "{version} is not an allowed version of {name}, but another package's update needs it; exclude that package, or allow the version"
+        )
     }
 
     /// Whether the ranges set for `name` take `fix` or a release after it, which
@@ -197,8 +227,13 @@ impl Limits {
             if self.excludes(name) && had.contains(name) {
                 bail!("{}", excluded_moved(name, version));
             }
-            if !self.allows(name, version) {
-                bail!("{}", disallowed(name, version));
+            if !self.in_ranges(name, version) {
+                bail!("{}", self.disallowed(name, version));
+            }
+            // aube cannot be told which release of a package that another one
+            // requires to take. The other fixes need not wait for that.
+            if self.refuses(name, version) {
+                warn!("the update moves {name} to {version}, which has an advisory of its own");
             }
         }
         Ok(())
@@ -209,13 +244,6 @@ impl Limits {
 pub(super) fn excluded_moved(name: &str, version: &str) -> String {
     format!(
         "{name} is excluded, but another package's update moves it to {version}; exclude that package too, or stop excluding {name}"
-    )
-}
-
-/// Why an update that takes a release that is not allowed does not go through.
-pub(super) fn disallowed(name: &str, version: &str) -> String {
-    format!(
-        "{version} is not an allowed version of {name}, but another package's update needs it; exclude that package, or allow the version"
     )
 }
 
@@ -478,7 +506,8 @@ impl ProjectLock {
         remove: &BTreeSet<String>,
     ) -> Result<BTreeMap<PathBuf, (String, String)>> {
         let mut pinned = BTreeMap::new();
-        if self.limits.allowed.is_empty() && !hold_excluded {
+        let is_unlimited = self.limits.allowed.is_empty() && self.limits.refused.is_empty();
+        if is_unlimited && !hold_excluded {
             return Ok(pinned);
         }
         let locked = all_packages(&self.lockfile, lockfile).unwrap_or_default();
@@ -670,6 +699,23 @@ mod tests {
             assert!(limits(provider, &["a"], &[]).is_ok());
             assert!(limits(provider, &[], &[("a", "<2")]).is_err(), "{provider}");
         }
+    }
+
+    #[test]
+    fn a_release_with_an_advisory_is_refused() {
+        let mut limits = limits("npm", &[], &[("a", "<3")]).unwrap();
+        assert!(limits.allows("a", "2.3.0"));
+        limits.refuse([("a".into(), "2.3.0".into()), ("b".into(), "1.0.0".into())]);
+        assert!(!limits.allows("a", "2.3.0"));
+        assert!(limits.allows("a", "2.0.1") && !limits.allows("a", "3.0.0"));
+        assert!(limits.caps("b") && !limits.caps("c"));
+        assert!(limits.disallowed("a", "2.3.0").contains("an advisory"));
+        assert!(limits.disallowed("a", "3.0.0").contains("not an allowed"));
+        let refused = Limits {
+            refused: limits.refused,
+            ..Default::default()
+        };
+        assert!(!refused.is_empty());
     }
 
     #[test]

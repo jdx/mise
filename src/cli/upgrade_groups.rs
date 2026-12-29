@@ -1301,6 +1301,16 @@ fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
     }
 }
 
+/// Leaves only what can have advisories to look up in `group`. Listing anything else
+/// could fail.
+fn only_advisories(group: &mut UpgradePrGroup) {
+    group.tools.clear();
+    group
+        .providers
+        .retain(|provider, _| deps_upgrade::group::has_advisories(provider));
+    clear_unused(group, &FILTERS.map(String::from));
+}
+
 /// Finishes `request` unless that is already `done`, by this run or one in the
 /// group's dir. A run in a group's dir has a `report` to write, and only says
 /// whether it published: the box is for the run that started it to untick.
@@ -1372,13 +1382,7 @@ async fn run_groups(
         });
     if security {
         // Nothing else has advisories to look up, and listing it could fail.
-        for group in config.groups.values_mut() {
-            group.tools.clear();
-            group
-                .providers
-                .retain(|provider, _| deps_upgrade::group::has_advisories(provider));
-            clear_unused(group, &FILTERS.map(String::from));
-        }
+        config.groups.values_mut().for_each(only_advisories);
     }
     let name_pattern = regex::Regex::new(GROUP_NAME_PATTERN)?;
     for name in config.groups.keys() {
@@ -1432,6 +1436,14 @@ async fn run_groups(
                 "redoing the pull requests with merge conflicts: {}",
                 branches.keys().join(", ")
             );
+        }
+        // As with --pr-security, when no regular one is among them.
+        let is_security = |branch: &String| {
+            owner(branch)
+                .is_some_and(|name| is_security_branch(&group_branch(&config, &name), branch))
+        };
+        if branches.keys().all(is_security) {
+            config.groups.values_mut().for_each(only_advisories);
         }
         conflicting = Some(branches);
     }
@@ -1514,13 +1526,23 @@ async fn run_groups(
         security,
         found: Default::default(),
     };
-    let claims = if here
+    let (claims, security_claims) = if here
         .iter()
         .any(|(name, _)| selected.iter().any(|s| s == name))
     {
         let (universe, all_tools) = universe(&here).await?;
         ctx.all_tools = all_tools;
         let claims = claim(&here, &universe);
+        // A pull request for advisories that is redone next to a regular one does
+        // not depend on what else its group takes.
+        let limited = here.iter().map(|(name, group)| {
+            let mut group = (*group).clone();
+            only_advisories(&mut group);
+            (*name, group)
+        });
+        let limited = limited.collect_vec();
+        let limited = limited.iter().map(|(name, group)| (*name, group));
+        let security_claims = claim(&limited.collect_vec(), &universe);
         let skills = crate::skills::project_skill_names(&*Config::get().await?);
         // Groups in several directories see the skills of a config above them,
         // so those go to the project's root, or else to the first directory
@@ -1556,12 +1578,13 @@ async fn run_groups(
                 .or_else(|| able.iter().find(|((_, group), _)| !group.tools.is_empty()))
                 .map(|((name, _), _)| name.to_string());
         }
-        here.iter()
-            .map(|(name, _)| name.to_string())
-            .zip(claims)
-            .collect::<BTreeMap<_, _>>()
+        let by_name = |claims: Vec<Claims>| {
+            let names = here.iter().map(|(name, _)| name.to_string());
+            names.zip(claims).collect::<BTreeMap<_, _>>()
+        };
+        (by_name(claims), by_name(security_claims))
     } else {
-        BTreeMap::new()
+        Default::default()
     };
 
     let mut reports = vec![];
@@ -1574,29 +1597,29 @@ async fn run_groups(
         let mut asked = vec![];
         let dir = dir_of(group);
         let result = if dir == cwd {
-            let claims = &claims[name.as_str()];
-            match &claims.error {
-                Some(err) => Err(err!("{err}")),
-                None => {
-                    if ctx.watch {
-                        dashboard::collect_held();
-                    }
-                    let mut result = Ok(vec![]);
-                    // The pull requests with conflicts can be of both kinds.
-                    for security in ctx.kinds(name) {
-                        ctx.security = security;
-                        let one =
-                            run_group(&ctx, name, group, claims, &mut status, &mut asked).await;
-                        result = match (result, one) {
-                            (Ok(all), Ok(one)) => Ok(all.into_iter().chain(one).collect()),
-                            (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
-                            (Err(first), Err(err)) => Err(err!("{first:#}; {err:#}")),
-                        };
-                    }
-                    status.wait(dashboard::take_held());
-                    result
-                }
+            if ctx.watch {
+                dashboard::collect_held();
             }
+            let mut result = Ok(vec![]);
+            // The pull requests with conflicts can be of both kinds.
+            for security in ctx.kinds(name) {
+                ctx.security = security;
+                let claims = match security {
+                    true => &security_claims[name.as_str()],
+                    false => &claims[name.as_str()],
+                };
+                let one = match &claims.error {
+                    Some(err) => Err(err!("{err}")),
+                    None => run_group(&ctx, name, group, claims, &mut status, &mut asked).await,
+                };
+                result = match (result, one) {
+                    (Ok(all), Ok(one)) => Ok(all.into_iter().chain(one).collect()),
+                    (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
+                    (Err(first), Err(err)) => Err(err!("{first:#}; {err:#}")),
+                };
+            }
+            status.wait(dashboard::take_held());
+            result
         } else if inherited {
             // The parent started this run in the group's directory.
             Err(err!(
@@ -1996,14 +2019,21 @@ async fn run_group(
     {
         info!("upgrade group {name} has nothing on {rebase} to redo");
     }
-    for job in jobs.into_iter().filter(|job| ctx.wants(&job.branch)) {
+    // Without an update for an advisory, there is only an old one to close, which the
+    // splits can have taken over: they go first.
+    let is_unplanned = |job: &Job| ctx.security && job.packages.is_empty();
+    let jobs = jobs.into_iter().filter(|job| ctx.wants(&job.branch));
+    for job in jobs.sorted_by_key(is_unplanned) {
         let job_branch = job.branch.clone();
-        // Without an update for an advisory, there is only an old one to close.
-        let unplanned = ctx.security && job.packages.is_empty();
+        let unplanned = is_unplanned(&job);
         let kind = Kind {
             unplanned,
+            retire: unplanned && failed.is_empty() && !left_alone && !published.is_empty(),
+            carries: match unplanned {
+                true => published.clone(),
+                false => vec![],
+            },
             resolved,
-            ..Default::default()
         };
         match publish(ctx, name, group, job, kind).await {
             Ok(Outcome::Published(updates)) => published.extend(updates),
