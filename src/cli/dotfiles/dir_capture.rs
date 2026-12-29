@@ -69,13 +69,13 @@ impl SourceLink {
     fn read(link: &Path, live: &Path, root: &Path) -> Option<Self> {
         let text = std::fs::read_link(link).ok()?;
         let dir = dunce::canonicalize(link.parent()?).ok()?;
-        let path = dir.join(text);
+        let path = moved_link_target(link, root).unwrap_or_else(|| dir.join(text));
         let first = without_parents(&path)?;
         // it is captured along with the path it names
         if first.starts_with(live) {
             return None;
         }
-        let dest = dunce::canonicalize(link).ok()?;
+        let dest = dunce::canonicalize(&path).ok()?;
         let through = links_followed(&path)
             .iter()
             .chain([&dest])
@@ -87,6 +87,28 @@ impl SourceLink {
             through,
         })
     }
+}
+
+/// The path in the source `root` that a relative link led to before it was
+/// moved to another directory, which broke it. Its text goes up to a directory
+/// above the source, and down from there.
+fn moved_link_target(link: &Path, root: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_link(link).ok()?;
+    if dunce::canonicalize(link).is_ok() || !text.starts_with("..") {
+        return None;
+    }
+    let down = text
+        .components()
+        .skip_while(|part| *part == Component::ParentDir)
+        .collect::<PathBuf>();
+    root.ancestors()
+        .skip(1)
+        .map(|dir| dir.join(&down))
+        .find(|path| {
+            path.starts_with(root)
+                && path.symlink_metadata().is_ok()
+                && !path.components().any(|part| part == Component::ParentDir)
+        })
 }
 
 /// Where the source keeps the path that a relative link leads to in the same
@@ -279,7 +301,10 @@ impl DirCapture {
                 if existing.is_some() && stored.is_dir() && behind_link.is_none() {
                     behind_link = Some((live_path.clone(), stored.clone()));
                 }
-            } else if system::files::link_points_to(&stored, &live_path) {
+            } else if system::files::link_points_to(&stored, &live_path)
+                || moved_link_target(&live_path, &canonical_root)
+                    .is_some_and(|path| path == physical_entry(&stored))
+            {
                 applies = true;
                 capture.linked.push(live_path);
                 capture.kept.push(stored);

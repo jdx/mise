@@ -982,7 +982,7 @@ pub(super) fn move_target(
                 .map(|dir| dir.path().join("target"));
             moved.push(staged);
             let original = original.expect("a staged target has a recovery directory");
-            if original.is_symlink() {
+            if file::is_symlink_or_junction(&original) {
                 file::SavedLink::read(&original)?.write(source)?;
             } else {
                 system::files::copy_path(&original, source)?;

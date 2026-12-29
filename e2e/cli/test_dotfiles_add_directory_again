@@ -230,6 +230,32 @@ assert "readlink $APP/a.conf" "../../.dotfiles/foo/.config/app/a.conf"
 assert_deployed "$APP/a.conf" "$TREE/a.conf" one
 assert_deployed "$APP/b.conf" "$TREE/b.conf" two
 
+# moving a relative link to another directory breaks it, but it still names its
+# file: with a new file in its place, without one, and when the mode changes
+for args in "--group foo" "--group foo --no-apply" "--mode symlink --force"; do
+  reset_group
+  mkdir -p "$APP/sub"
+  echo one >"$APP/a.conf"
+  echo deep >"$APP/sub/d.conf"
+  export MISE_DOTFILES_RELATIVE_SYMLINKS=1
+  if [[ $args == *--mode* ]]; then
+    echo >mise.toml
+    assert_succeed "mise dot add --yes --mode symlink-each --source $TREE $APP"
+  else
+    assert_succeed "mise dot add --yes --group foo $APP"
+  fi
+  mv "$APP/a.conf" "$APP/sub/moved.conf"
+  mv "$APP/sub/d.conf" "$APP/up.conf"
+  assert_fail "cat $APP/sub/moved.conf"
+  echo new >"$APP/sub/d.conf"
+  assert_succeed "mise dot add --yes $args $APP"
+  unset MISE_DOTFILES_RELATIVE_SYMLINKS
+  assert "cat $TREE/a.conf" "one"
+  assert "cat $TREE/sub/moved.conf" "one"
+  assert "cat $TREE/up.conf" "deep"
+  assert "cat $TREE/sub/d.conf" "new"
+done
+
 # `..` after a link to a directory leaves the directory it leads to
 reset_group
 mkdir -p "$TREE/sub/deep"
@@ -536,7 +562,7 @@ for flags in "--no-apply" ""; do
   assert "cat $BOTH/.sub/local.conf" "local"
   assert "cat $BOTH/.sub/.DS_Store" "store"
   assert "cat $BOTH/node_modules/dep.js" "dep"
-  assert "find $STORED -name node_modules -o -name local.conf -o -name '*DS_Store'" ""
+  assert_empty "find $STORED -name node_modules -o -name local.conf -o -name '*DS_Store'"
 done
 assert "readlink $BOTH/.b" "$STORED/dot-b"
 assert "readlink $BOTH/.sub/new.conf" "$STORED/dot-sub/new.conf"
