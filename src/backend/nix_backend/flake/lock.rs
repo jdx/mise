@@ -387,7 +387,7 @@ pub(super) fn contents(path: &Path) -> Result<Option<Vec<u8>>> {
 
 /// Open the regular file at `path` with `flags`, without waiting for the other
 /// end of a pipe. `None` if there is nothing.
-fn open_regular(path: &Path, flags: rustix::fs::OFlags) -> Result<Option<File>> {
+pub(super) fn open_regular(path: &Path, flags: rustix::fs::OFlags) -> Result<Option<File>> {
     use rustix::{
         fs::{Mode, OFlags, open},
         io::Errno,

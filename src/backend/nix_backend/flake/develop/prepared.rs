@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -208,6 +208,8 @@ impl Stamp {
     }
 }
 
+/// What is at `path`. Of all that is no directory or link, only a regular file
+/// is read: a pipe would keep the prompt waiting.
 fn inspect(path: &Path) -> (State, Option<Stamp>) {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
@@ -225,13 +227,27 @@ fn inspect(path: &Path) -> (State, Option<Stamp>) {
         State::Dir
     } else if meta.is_symlink() {
         path.read_link().map_or(State::Unknown, State::Link)
+    } else if meta.is_file()
+        && let Ok(Some(file)) = flake_lock::open_regular(path, rustix::fs::OFlags::NOFOLLOW)
+    {
+        return read_file(file).unwrap_or((State::Unknown, Some(Stamp::new(&meta))));
     } else {
-        fs::read(path).map_or(State::Unknown, |contents| State::File {
-            sha256: hex::encode(Sha256::digest(contents)),
-            executable: meta.mode() & 0o100 != 0,
-        })
+        State::Unknown
     };
     (state, Some(Stamp::new(&meta)))
+}
+
+/// The state and stamp of an open file, which can have replaced the one that
+/// was at its path a moment ago.
+fn read_file(mut file: fs::File) -> io::Result<(State, Option<Stamp>)> {
+    let meta = file.metadata()?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    let state = State::File {
+        sha256: hex::encode(Sha256::digest(contents)),
+        executable: meta.mode() & 0o100 != 0,
+    };
+    Ok((state, Some(Stamp::new(&meta))))
 }
 
 /// Whether a flake is likely to load a file of this name. The source root
@@ -1054,6 +1070,35 @@ mod tests {
         assert_eq!(first.mark("pin", 1), mark);
         guess.secret.clear();
         assert_ne!(guess.mark("pin", 1), mark);
+    }
+
+    /// The prompt must not wait for a file that became a pipe.
+    #[test]
+    fn a_file_that_became_a_pipe_has_changed() {
+        let (_tmp, dir) = root();
+        for name in ["flake.nix", "flake.lock", "shell.nix"] {
+            write(&dir.join(name), "{ }");
+        }
+        let record = prepared(&dir, reads(&["shell.nix"], &[]));
+        assert_eq!(record.changed(), None);
+        let changed = || {
+            let (record, (send, changed)) = (record.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || send.send(record.changed().map(str::to_string)));
+            changed
+                .recv_timeout(Duration::from_secs(20))
+                .expect("waits for the file")
+        };
+        for name in ["flake.nix", "flake.lock", "shell.nix"] {
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            assert_eq!(changed().as_deref(), Some(name));
+            // One that was there before evaluation is not known either.
+            assert_eq!(inspect(&path).0, State::Unknown);
+            fs::remove_file(&path).unwrap();
+            write(&path, "{ }");
+            assert_eq!(changed(), None);
+        }
     }
 
     /// The prompt must not wait for a lock that is no regular file.
