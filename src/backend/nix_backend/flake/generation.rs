@@ -827,7 +827,7 @@ mod tests {
             fs::create_dir_all(work(key))?;
         }
         let closed = work('b').parent().unwrap().to_path_buf();
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000))?;
         let removed = remove_unfinished(tmp.path(), false);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o700))?;
         assert_eq!(removed?, 2);
