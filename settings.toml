@@ -2574,7 +2574,17 @@ recorded there. It still replaces the platforms in your global lockfile.
 lockfile_platforms = ["macos-arm64", "linux-x64"]
 ```
 
-When unset, mise keeps the platforms already recorded in the lockfile, and
+A new project lockfile has no platforms recorded yet, so a global list decides
+what it starts with. To stop contributors' global lists from affecting a shared
+project, set an empty list in the project config, which acts as if the setting
+were unset:
+
+```toml
+[settings]
+lockfile_platforms = []
+```
+
+When unset or empty, mise keeps the platforms already recorded in the lockfile, and
 automatic locking also adds the current platform. A new lockfile gets
 `linux-x64`, `linux-x64-musl`, `linux-arm64`, `linux-arm64-musl`, `macos-x64`,
 `macos-arm64` and `windows-x64`, plus the current platform. Write platforms as
