@@ -433,7 +433,7 @@ pub(super) static TASK_ENV_SYSTEM_CONFIG_FILES: Lazy<Mutex<IndexSet<PathBuf>>> =
     Lazy::new(Default::default);
 
 /// The override, global and system config files with `environments` active.
-pub(super) fn global_config_files_for_task(
+pub(crate) fn global_config_files_for_task(
     environments: &[String],
 ) -> (IndexSet<PathBuf>, IndexSet<PathBuf>, IndexSet<PathBuf>) {
     let overrides = match &*env::MISE_GLOBAL_CONFIG_FILE {
