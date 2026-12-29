@@ -165,6 +165,16 @@ assert_not_contains "cat $API_LOG" "secret"
 assert_succeed "$upgrade uv"
 assert_contains "cat uv.lock" 'version = "1.0.1"'
 
+# One that the update leaves alone gets no exception, though it has a fix.
+for flag in "--exclude-package demo" "--package secret"; do
+  rm uv.calls
+  uv_lock
+  assert_succeed "$upgrade uv $flag"
+  assert_contains "cat uv.lock" 'version = "1.0.0"'
+  assert_contains "cat uv.calls" "--upgrade-package=secret"
+  assert_not_contains "cat uv.calls" "demo"
+done
+
 # When uv takes another young release, it is told to take the fix.
 rm only-fix uv.calls
 uv_lock

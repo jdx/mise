@@ -454,6 +454,7 @@ bump = true
 [upgrade_prs.groups.python]
 uv = ["*"]
 broken = ["one"]
+bump = true
 
 [deps.broken.upgrade]
 files = ["mise.toml"]

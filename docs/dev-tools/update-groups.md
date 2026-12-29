@@ -251,26 +251,26 @@ anything. It does not fall back to an earlier version or to the built-in groups.
 Each `[upgrade_prs.groups.<name>]` table accepts these keys. A group name may
 contain letters and digits with a single `.`, `_`, or `-` between them.
 
-| Key                   | What it does                                                                                                                                                                                                                                                                       |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`             | `false` leaves the group out, such as one from a [shared file](#extends); what it would take goes to a later group                                                                                                                                                                 |
-| `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                                           |
-| `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                                                  |
-| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `composer`, `nuget`, `maven`, `gradle`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider |
-| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `composer`, `nuget`, `maven`, `gradle`, `go`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
-| `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                                                           |
-| `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                                                           |
-| `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                                             |
-| `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                                                                |
-| `age_exclude`         | Crates, npm, Composer, NuGet, Maven and Gradle packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`                                                                     |
-| `exclude_paths`       | Project-relative files or directories the `nuget`, `maven`, `gradle`, `docker`, `kubernetes`, `helm`, and `terraform` providers skip                                                                                                                                               |
-| `exclude_packages`    | Packages, actions, images, Helm charts, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                                                                            |
-| `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                                                                                       |
-| `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                                                                                   |
-| `verify`              | Task to run after upgrading (as `--pr-verify`, without the GitHub and publishing token variables mise knows; `CI_JOB_TOKEN` and any others stay); the group opens no pull request if it fails                                                                                      |
-| `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                                                                                              |
-| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                                                                                                    |
-| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                                                                                                    |
+| Key                   | What it does                                                                                                                                                                                                                                                                                        |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`             | `false` leaves the group out, such as one from a [shared file](#extends); what it would take goes to a later group                                                                                                                                                                                  |
+| `tools`               | Globs of tools the group upgrades, as named in `[tools]`                                                                                                                                                                                                                                            |
+| `exclude_tools`       | Globs of tools this group leaves to a later group                                                                                                                                                                                                                                                   |
+| `<provider>`          | Globs of that provider's packages, such as `cargo = ["serde*"]`, `npm = ["*"]`, `go`, `bundler`, `uv`, `composer`, `nuget`, `maven`, `gradle`, `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`, `terraform`, or a custom `[deps.<name>.upgrade]` provider                  |
+| `bump`                | Upgrade past configured ranges, as `mise upgrade --bump` does for tools and `mise deps upgrade --bump` does for `cargo`, `npm`, `composer`, `nuget`, `maven`, `gradle`, `go`, `bundler`, `uv`, `docker`, `kubernetes`, `helm`, `github-actions`, `git-submodule`, `terraform`, and `plan` providers |
+| `pin`                 | Write the exact resolved version for each tool; implies `bump` for tools                                                                                                                                                                                                                            |
+| `breaking`            | `"together"` (default) or `"separate"` to open a dedicated pull request for each breaking package update                                                                                                                                                                                            |
+| `dir`                 | Run the group in this directory, relative to the project of the config declaring `[upgrade_prs]`; its tools are those that directory's config declares                                                                                                                                              |
+| `minimum_release_age` | Overrides `upgrade_prs.minimum_release_age` and, for tools, the `minimum_release_age` setting; a tool's own `minimum_release_age` option still wins                                                                                                                                                 |
+| `age_exclude`         | Crates, npm, Composer, NuGet, Maven and Gradle packages, Go modules, GitHub Actions repositories, Docker images, Helm charts, submodules, or Terraform providers and modules exempt from `minimum_release_age`; an error in a group that takes only `uv` and `bundler` packages                     |
+| `exclude_paths`       | Project-relative files or directories the `nuget`, `maven`, `gradle`, `docker`, `kubernetes`, `helm`, and `terraform` providers skip                                                                                                                                                                |
+| `exclude_packages`    | Packages, actions, images, Helm charts, submodules, flake inputs, or Terraform providers and modules [left as they are](#hold-packages-back); they do not fall through to a later group                                                                                                             |
+| `allowed_versions`    | The versions the group may take of `cargo` or `npm` packages, such as `{ typescript = "<7" }`; see [Hold packages back](#hold-packages-back)                                                                                                                                                        |
+| `source_urls`         | Globs of repository URLs that `cargo` packages must come from, such as `["https://github.com/jdx/*"]`, read via `cargo metadata`                                                                                                                                                                    |
+| `verify`              | Task to run after upgrading (as `--pr-verify`, without the GitHub and publishing token variables mise knows; `CI_JOB_TOKEN` and any others stay); the group opens no pull request if it fails                                                                                                       |
+| `commit_message`      | Overrides `upgrade_prs.commit_message` for this group                                                                                                                                                                                                                                               |
+| `automerge`           | Overrides `upgrade_prs.automerge` for this group; split-off breaking updates wait for review unless `automerge_breaking` is set                                                                                                                                                                     |
+| `automerge_breaking`  | Overrides `upgrade_prs.automerge_breaking` for this group; it has no effect without `automerge`                                                                                                                                                                                                     |
 
 ### How groups match tools and packages
 
@@ -314,23 +314,24 @@ and lists globs of package names:
   crates present only in `Cargo.lock`). `go` matches modules required by
   `go.mod`, `bundler` matches gems in `Gemfile.lock`, `composer` matches packages in `composer.lock`, `nuget` matches package ids, `maven` matches
   `groupId:artifactId`, such as `org.junit*`, `gradle` matches
-  `group:name`, plugin ids, and `gradle` for the wrapper, `docker` and
+  `group:name`, plugin ids, and `gradle` for the wrapper, `uv` matches packages in
+  `uv.lock`, by their names in lowercase with `-` for `_` and `.`, `docker` and
   `kubernetes` match image names, `helm` matches chart names, `git-submodule` matches the names in `.gitmodules`, `nix` matches the inputs in `flake.nix`, `terraform` matches providers and modules, such as `hashicorp/*`, and `github-actions` and custom `plan` providers match packages with
   an available update.
-- `uv` and custom providers with a `run` command update their files as a whole,
+- Custom providers with a `run` command update their files as a whole,
   so a group must take them with `["*"]` and cannot combine them with
   `bump = true`.
 - Without `bump`, the first group taking all of a provider's packages refreshes
   the lockfile as `mise deps upgrade` does. A partial subset updates only those
-  packages for `cargo`, `bundler`, `go`, `composer`, `nuget`, `maven`, `gradle`, `github-actions`, `docker`, `kubernetes`,
+  packages for `cargo`, `bundler`, `go`, `composer`, `nuget`, `maven`, `gradle`, `uv`, `github-actions`, `docker`, `kubernetes`,
   `helm`, `git-submodule`, `nix`, `terraform`, and `plan` providers; `npm` refreshes its lockfile whole and requires `bump = true` for
   a subset.
 - A `terraform` group without `bump` takes only the providers in lock files. Modules
   and other providers go to a later group with `bump = true`.
-- A `cargo` or `npm` group with `bump = true` raises requirements where a newer
-  release needs it and also refreshes within existing requirements (`cargo`
-  refreshes each crate the group takes; `npm` refreshes the lockfile when the
-  group takes every npm package).
+- A `cargo`, `npm`, `bundler` or `uv` group with `bump = true` raises requirements
+  where a newer release needs it and also refreshes within existing requirements
+  (`npm` refreshes the lockfile when the group takes every npm package, and the
+  others refresh each package the group takes).
 - A `go` group with `bump = true` moves modules to
   [new major versions](/dev-tools/deps.html#go-major-versions), which changes the
   imports of the project, and updates its other modules within their major version.
@@ -368,6 +369,16 @@ not allow directly in a branch, such as `@types/node`, are sanitized with `-`
 and a short hash (`npm/types-node-<hash>`). Tools are never split because
 determining whether a tool version is breaking belongs to each tool's backend,
 not a version-number rule.
+
+Bundler and uv find releases that work together. A breaking update that only
+works next to another breaking one therefore gets no pull request with
+`"separate"`; a group with `breaking = "together"` takes both. mise warns about it, and
+the package's own pull request has the newest release that fits without the other one,
+if there is one.
+
+Only an update that has to raise a requirement is split off. A release that the
+requirement already allows arrives with the lockfile refresh of the group, even
+when it is a new major version.
 
 Each run also inspects open pull requests on the group's `--` branches that the
 current plan no longer includes (because the update landed, stopped being
@@ -407,13 +418,13 @@ allowed_versions = { typescript = "<7" }
 takes no other version of it into the lockfile. No later group in the same
 directory takes the package either.
 
-- For `cargo`, `npm`, `go`, `bundler`, `composer`, `nuget`, `maven`, `gradle`, and custom `plan` providers, each
+- For `cargo`, `npm`, `go`, `bundler`, `composer`, `nuget`, `maven`, `gradle`, `uv`, and custom `plan` providers, each
   entry is a glob of package names.
 - For `github-actions`, `docker`, `kubernetes`, `helm`, `git-submodule`, `nix`,
   and `terraform`, each entry is the exact name of an action, reusable workflow,
   image (`name` or `name:tag`), chart, submodule, flake input, provider, or module.
-- `uv` and custom `run` providers update everything they lock, so a group that
-  takes one of them cannot set it.
+- Custom `run` providers update everything they lock, so a group that takes one
+  of them cannot set it.
 
 `allowed_versions` maps a glob of package names to a range, written as
 [Cargo](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html)

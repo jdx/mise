@@ -670,6 +670,18 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 deps_upgrade::group::excluding_paths()
             ));
         }
+        if !group.age_exclude.is_empty()
+            && !group.providers.is_empty()
+            && !group
+                .providers
+                .keys()
+                .any(|provider| deps_upgrade::group::exempts_packages(provider))
+        {
+            errors.push(format!(
+                "[upgrade_prs.groups.{name}] age_exclude does not apply to {}, whose packages all have the group's minimum_release_age",
+                group.providers.keys().join(" and ")
+            ));
+        }
         for provider in group.providers.keys() {
             // A planner matches excluded names itself.
             let excluded: &[String] = if deps_upgrade::group::is_planner(provider) {
@@ -681,8 +693,6 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                 errors.push(format!("[upgrade_prs.groups.{name}] {err:#}"));
             }
         }
-        // A mistake in it is an error above.
-        let excluded = globs(name, "exclude_packages", &group.exclude_packages).ok();
         // Packages must also come from one of these repositories.
         let mut sources = None;
         if !group.source_urls.is_empty() {
@@ -808,7 +818,8 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                     earlier.extend(matched.iter().cloned());
                     let whole = untouched && matched.len() == names.len();
                     if !deps_upgrade::group::is_planner(provider)
-                        && let Some(excluded) = &excluded
+                        && let Ok(excluded) =
+                            Limits::new(provider, &group.exclude_packages, &IndexMap::new())
                     {
                         let own = withheld.entry(provider.as_str()).or_default();
                         if !own.is_empty() {
@@ -819,12 +830,12 @@ fn claim(groups: &[(&str, &UpgradePrGroup)], universe: &Universe) -> Vec<Claims>
                         // nothing for, and those only other packages require.
                         let left_out = |name: &String| {
                             set.is_match(name.as_str())
-                                && excluded.is_match(name.as_str())
+                                && excluded.excludes(name)
                                 && from_source(name)
                                 && !reserved(name)
                         };
                         let own_before = own.len();
-                        own.extend(matched.extract_if(.., |name| excluded.is_match(name.as_str())));
+                        own.extend(matched.extract_if(.., |name| excluded.excludes(name)));
                         let all = universe.providers.get(provider).and_then(Option::as_ref);
                         for name in all.into_iter().flatten() {
                             if left_out(name) && earlier.insert(name.clone()) {
@@ -1274,7 +1285,8 @@ pub(super) async fn run(
 
 /// The keys that narrow what a group takes of its providers, each an error in a
 /// group that takes nothing it applies to.
-const FILTERS: [&str; 4] = [
+const FILTERS: [&str; 5] = [
+    "age_exclude",
     "allowed_versions",
     "exclude_packages",
     "exclude_paths",
@@ -1290,8 +1302,10 @@ fn clear_unused(group: &mut UpgradePrGroup, filters: &[String]) {
     let any = takes(|_| true);
     let paths = takes(deps_upgrade::group::excludes_paths);
     let cargo = takes(|provider| provider == "cargo");
+    let exempts = takes(deps_upgrade::group::exempts_packages);
     for key in filters {
         match key.as_str() {
+            "age_exclude" if !exempts => group.age_exclude.clear(),
             "allowed_versions" if !any => group.allowed_versions.clear(),
             "exclude_packages" if !any => group.exclude_packages.clear(),
             "exclude_paths" if !paths => group.exclude_paths.clear(),
@@ -2344,6 +2358,9 @@ async fn plan_group(
 /// their titles.
 fn with_splits(main: Job, mut splits: IndexMap<String, Job>, name: &str) -> Vec<Job> {
     for job in splits.values_mut() {
+        // Next to the others, a package can have a breaking update that it does
+        // not have on its own.
+        job.breaking = job.packages.is_empty() || job.packages.iter().any(|p| p.breaking);
         job.title = match single_package(&job.packages) {
             Some(package) => Some(package_title(package)),
             None => Some(format!("Update {} breaking dependencies", name)),
@@ -2354,12 +2371,14 @@ fn with_splits(main: Job, mut splits: IndexMap<String, Job>, name: &str) -> Vec<
 
 /// What `req` would update to without its release age, next to `planned`, which
 /// it does update. A lockfile that a provider refreshes as a whole does not
-/// say what it moves, so nothing is listed for it.
+/// say what it moves, so nothing is listed for it. Nor for one that could run code
+/// from a release that is still too young.
 async fn waiting(mut req: Request, planned: &[Package]) -> Option<Vec<Waiting>> {
     if req
         .minimum_release_age
         .as_deref()
         .is_none_or(|age| age == "0s")
+        || deps_upgrade::builds_releases(&req.provider)
     {
         return Some(vec![]);
     }
@@ -2873,6 +2892,33 @@ fn canonical(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn releases_that_run_code_are_not_looked_at_early() {
+        for provider in ["uv"] {
+            let req = Request {
+                provider: provider.into(),
+                selection: Selection::All,
+                bump: true,
+                minimum_release_age: Some("7d".into()),
+                age_exclude: vec![],
+                exclude_paths: vec![],
+                exclude_packages: vec![],
+                allowed_versions: Default::default(),
+                keep_tags: false,
+                dry_run: true,
+                breaking: None,
+                held: vec![],
+                security: false,
+            };
+            // There is no such project here, so looking would fail.
+            let waiting = waiting(req, &[]).await;
+            assert!(
+                waiting.is_some_and(|waiting| waiting.is_empty()),
+                "{provider}"
+            );
+        }
+    }
+
     #[test]
     fn a_commit_message_template_words_the_subject() {
         let subject = |template: &str, breaking| Subject {
@@ -3142,6 +3188,14 @@ mod tests {
         let claims = claim(&[("git", &first), ("rest", &rest)], &universe);
         assert_eq!(claims[1].providers["cargo"], Selection::All);
         assert_eq!(claims[1].withheld["cargo"], ["from-git"]);
+        // uv.lock has the names in one way, however a group writes them.
+        let uv = Some(BTreeSet::from(["flask-login".to_string()]));
+        universe.providers.insert("uv".into(), uv);
+        let first = group("uv = [\"flask*\"]\nexclude_packages = [\"Flask_Login\"]");
+        let rest = group("uv = [\"*\"]");
+        let claims = claim(&[("flask", &first), ("rest", &rest)], &universe);
+        assert!(claims[0].providers.is_empty());
+        assert_eq!(claims[1].withheld["uv"], ["flask-login"]);
         // One that leaves out all it matches takes nothing.
         let none = group(
             r#"
@@ -3156,13 +3210,6 @@ mod tests {
     #[test]
     fn a_limit_a_provider_cannot_keep_fails_the_group() {
         for (toml, why) in [
-            (
-                r#"
-                uv = ["*"]
-                exclude_packages = ["requests"]
-                "#,
-                "cannot leave packages out",
-            ),
             (
                 r#"
                 npm = ["*"]
@@ -3185,11 +3232,26 @@ mod tests {
                 "#,
                 "this group takes none",
             ),
+            (
+                r#"
+                uv = ["*"]
+                age_exclude = ["django"]
+                "#,
+                "age_exclude does not apply to uv",
+            ),
         ] {
             let claims = claim(&[("limited", &group(toml))], &universe());
             let err = claims[0].error.as_deref().unwrap_or_default();
             assert!(err.contains(why), "{err}");
         }
+        // It is for the other provider here.
+        let mut both = group("npm = ['*']\nuv = ['*']\nage_exclude = ['react']");
+        let error = claim(&[("both", &both)], &universe())[0].error.clone();
+        assert!(!error.unwrap_or_default().contains("age_exclude"));
+        // A shared group can lose that one.
+        both.providers.shift_remove("npm");
+        clear_unused(&mut both, &["age_exclude".to_string()]);
+        assert!(both.age_exclude.is_empty());
         // Names of actions and images are not globs.
         let docker = group(
             r#"

@@ -268,7 +268,13 @@ label `security`, which you can use to notify someone or to sort the list.
   [lets the fix through](/dev-tools/update-groups.html#security-fixes).
 - With `cargo`, `npm`, `composer` and `nuget`, the run does not move a package with an
   advisory to a later release that has one of its own, also when `bump` raises its
-  requirement. For an npm package that only other packages require, it can only warn.
+  requirement. For an npm package that only other packages require, it can only warn. A
+  crate moves to such a release if `Cargo.lock` has it already for another crate, as
+  Cargo keeps only one compatible version.
+- With `uv` and `bundler`, the run stays within the requirements, also with `bump`:
+  their package managers raise one to the newest release, not to the one with the fix.
+  A fix past a requirement comes with the group's regular run. Until then the
+  security run warns about it.
 - When a setting holds a fix back, the run warns and names the package, the fix
   and the reason:
 
@@ -348,7 +354,8 @@ groups or use the built-in ones:
 - **Waiting** lists newer releases that are too young for the group's
   `minimum_release_age`. A provider that refreshes its lockfile as a whole does
   not say which releases it held back, so only tools, actions, images, `bump`
-  updates and custom providers with a `plan` command are listed.
+  updates and custom providers with a `plan` command are listed. Releases for `uv`
+  are not listed, because looking at one that is too young could run its build code.
 - **Waiting for a build** lists tools whose newer release has no build for a
   platform that `mise.lock` has. The group leaves those tools at their locked
   version and updates the others.

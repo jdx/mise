@@ -17,8 +17,8 @@ use super::limits::Limits;
 use super::pins::Pin;
 use super::planner::Planner;
 use super::{
-    DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, custom, discover,
-    pins, planner, publishing_token_vars,
+    DepsUpgrade, Planned, PlannedChange, PlannedEdit, ProjectLock, Upgrades, bump, custom,
+    discover, pins, planner, publishing_token_vars, uv,
 };
 use crate::config::Config;
 use crate::deps::DepsCommand;
@@ -38,6 +38,12 @@ pub(in crate::cli) fn excludes_paths(provider: &str) -> bool {
 /// The providers `exclude_paths` applies to, as a message lists them.
 pub(in crate::cli) fn excluding_paths() -> String {
     planner::excluding_paths()
+}
+
+/// Whether `age_exclude` can exempt a package of `provider`. These look for
+/// releases themselves, with one age for all.
+pub(in crate::cli) fn exempts_packages(provider: &str) -> bool {
+    !matches!(provider, "bundler" | "uv")
 }
 
 /// Which of a provider's packages a group takes.
@@ -250,7 +256,7 @@ async fn find(root: &Path, named: Option<&BTreeSet<String>>) -> Result<Vec<Found
         }
         found.push(Found {
             provider: provider.to_string(),
-            bump: matches!(*provider, "cargo" | "npm" | "go"),
+            bump: super::bumps(provider),
             release_age: true,
         });
     }
@@ -300,7 +306,7 @@ pub(in crate::cli) async fn cargo_without_age(root: &Path) -> Result<Option<Stri
 
 /// The names `provider`'s packages are matched by: what the manifests
 /// require for cargo and npm, the modules go.mod requires, the gems
-/// Gemfile.lock holds, the images for docker, and the packages with an update
+/// Gemfile.lock and the packages uv.lock hold, the images for docker, and the packages with an update
 /// for github-actions and, without a bump, for a provider with a `plan`
 /// command. None for a provider that updates its files as a whole, which only
 /// needs to exist here. `exclude_packages` are left out of the listing, so a
@@ -352,6 +358,7 @@ pub(in crate::cli) async fn package_names(
         "npm" => Some(lock.dependency_names()?),
         "go" => Some(go_modules(&read(&lock.manifest)?)),
         "bundler" => Some(locked_gems(&read(&lock.lockfile)?)),
+        "uv" => Some(uv::locked_names(&read(&lock.lockfile)?)?),
         _ => None,
     })
 }
@@ -890,20 +897,28 @@ pub(in crate::cli) async fn plan(req: &Request) -> Result<ProviderPlan> {
     if req.security {
         return plan_security(req, lock, only).await;
     }
+    // An excluded name can be written another way than the lockfile has it.
+    let mut only = only;
+    if let Some(names) = &mut only {
+        names.retain(|name| !lock.limits.excludes(name));
+        if names.is_empty() {
+            return Ok(ProviderPlan::default());
+        }
+    }
     if req.bump {
         if provider == "go" {
             return plan_go_bump(lock, only, req).await;
         }
-        if !matches!(provider, "cargo" | "npm") {
-            bail!("bump needs the cargo, npm or go provider, not {provider}");
+        if !super::bumps(provider) {
+            bail!("bump needs the cargo, npm, go, bundler or uv provider, not {provider}");
         }
-        return plan_bump(provider, lock, only, &req.held).await;
+        return plan_bump(provider, lock, only, req).await;
     }
     let packages = match only {
         None if !lock.leave_out_excluded()? => return Ok(ProviderPlan::default()),
         None => vec![whole(provider)],
         Some(names) => {
-            if !matches!(provider, "cargo" | "bundler" | "go") {
+            if !super::refreshes_by_name(provider) {
                 bail!(
                     "the {provider} provider refreshes its lockfile as a whole; give the group bump = true to take some of its packages"
                 );
@@ -1063,7 +1078,8 @@ async fn vulnerable_packages(
 }
 
 /// Updates the packages with an advisory that a release fixes, and nothing they
-/// do not need. A group with `bump` also raises the requirements in the way.
+/// do not need. A group with `bump` also raises the requirements in the way, for
+/// Cargo, npm and Go.
 async fn plan_security(
     req: &Request,
     mut lock: ProjectLock,
@@ -1124,22 +1140,18 @@ async fn plan_security(
         },
         security: Some(security),
     };
-    if req.bump {
-        if !matches!(provider, "cargo" | "npm") {
-            bail!("bump needs the cargo, npm or go provider, not {provider}");
-        }
+    // uv and Bundler look for releases themselves and take the newest, not the one
+    // with the fix. What needs a new requirement waits for the group's regular run.
+    if req.bump && matches!(provider, "cargo" | "npm") {
         let bumpable = lock.requirement_names()?;
         let names = names.into_iter().filter(|name| bumpable.contains(name));
         let names = names.collect_vec();
         if !names.is_empty() {
-            raise(
-                provider,
-                lock,
-                &names,
-                &mut plan.packages,
-                &mut plan.upgrades,
-            )
-            .await?;
+            lock.refresh_for_bump();
+            let (env, remove) = planning_env().await?;
+            lock.workspace_command(&env, &remove)?;
+            let bump = lock.plan(&names, &env, &remove).await?;
+            add_bump(provider, lock, bump, &mut plan.packages, &mut plan.upgrades)?;
         }
     }
     Ok(plan)
@@ -1182,19 +1194,14 @@ fn refreshed(provider: &str, name: &str) -> Package {
     }
 }
 
-/// Plans raising the requirements of `only`, or of all without any, that hold back
-/// a release, next to what `packages` and `upgrades` have already.
-async fn raise(
+/// Adds what `plan` raises, for `lock`, to what `packages` and `upgrades` have already.
+fn add_bump(
     provider: &str,
     mut lock: ProjectLock,
-    only: &[String],
+    plan: bump::Plan,
     packages: &mut Vec<Package>,
     upgrades: &mut Upgrades,
 ) -> Result<()> {
-    lock.refresh_for_bump();
-    let (env, remove) = planning_env().await?;
-    lock.workspace_command(&env, &remove)?;
-    let plan = lock.plan(only, &env, &remove).await?;
     if plan.changes.is_empty() {
         return Ok(());
     }
@@ -1214,6 +1221,7 @@ async fn raise(
         breaking: change.breaking,
         shown: None,
     }));
+    lock.refresh_bumped(&plan)?;
     let planned = plan.planned_changes();
     upgrades.planned.push(Planned::bump(lock, plan, planned));
     Ok(())
@@ -1221,17 +1229,18 @@ async fn raise(
 
 /// A group with `bump` raises the requirements it takes when a release needs
 /// it, and refreshes its packages within them, so a release the requirement
-/// already allows still arrives: each package it names for cargo, or the
-/// lockfile whole when it takes the provider whole. npm refreshes its
-/// lockfile only whole. A group planned again without its breaking updates
-/// gets `*`, the whole lockfile, back in its selection; cargo then refreshes
-/// every locked crate but the `held` ones, whose updates are elsewhere.
+/// already allows still arrives: each package it names, or the lockfile whole
+/// when it takes the provider whole. npm refreshes its lockfile only whole. A
+/// group planned again without its breaking updates gets `*`, the whole
+/// lockfile, back in its selection; the others then refresh every locked
+/// package but the `held` ones, whose updates are elsewhere.
 async fn plan_bump(
     provider: &str,
     lock: ProjectLock,
     only: Option<Vec<String>>,
-    held: &[String],
+    req: &Request,
 ) -> Result<ProviderPlan> {
+    let held = &req.held;
     let (whole_refresh, only) = match only {
         None => (true, None),
         Some(names) => (
@@ -1242,20 +1251,21 @@ async fn plan_bump(
     let mut refresh = lock.clone();
     let mut packages = vec![];
     let mut upgrades = Upgrades::default();
-    let cargo_held = provider == "cargo" && !held.is_empty();
-    if whole_refresh && !cargo_held {
+    let by_name = super::refreshes_by_name(provider);
+    if whole_refresh && !(by_name && !held.is_empty()) {
         if refresh.leave_out_excluded()? {
             packages.push(whole(provider));
         }
-    } else if provider == "cargo"
-        && let Some(names) = only.as_ref()
-    {
-        let locked = if refresh.lockfile.exists() {
-            let text = std::fs::read_to_string(&refresh.lockfile)
-                .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?;
-            locked_names(&text)?
-        } else {
-            BTreeSet::new()
+    } else if by_name && let Some(names) = only.as_ref() {
+        let text = match refresh.lockfile.exists() {
+            true => std::fs::read_to_string(&refresh.lockfile)
+                .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?,
+            false => String::new(),
+        };
+        let locked = match provider {
+            "bundler" => locked_gems(&text),
+            "uv" => uv::locked_names(&text)?,
+            _ => locked_names(&text)?,
         };
         let names = if whole_refresh {
             locked
@@ -1271,9 +1281,10 @@ async fn plan_bump(
                 .collect_vec()
         };
         if !names.is_empty() {
-            let text = std::fs::read_to_string(&refresh.lockfile)
-                .wrap_err_with(|| format!("reading {}", refresh.lockfile.display()))?;
-            refresh.select(cargo_specs(&text, &names)?)?;
+            refresh.select(match provider {
+                "cargo" => cargo_specs(&text, &names)?,
+                _ => names.clone(),
+            })?;
             packages.extend(names.into_iter().map(|name| Package {
                 provider: provider.to_string(),
                 path: None,
@@ -1289,7 +1300,7 @@ async fn plan_bump(
         upgrades.locks.push(refresh);
     }
     // A bump raises only the ranges it knows how to.
-    let only = match only {
+    let mut only = match only {
         Some(names) if !names.is_empty() => {
             let bumpable = lock.requirement_names()?;
             Some(
@@ -1303,9 +1314,44 @@ async fn plan_bump(
         Some(_) => return Ok(ProviderPlan::default()),
         None => None,
     };
-    if only.as_ref().is_none_or(|names| !names.is_empty()) {
-        let only = only.unwrap_or_default();
-        raise(provider, lock, &only, &mut packages, &mut upgrades).await?;
+    let mut lock = lock;
+    lock.refresh_for_bump();
+    while only.as_ref().is_none_or(|names| !names.is_empty()) {
+        let (env, remove) = planning_env().await?;
+        lock.check_pr_env(&env, &remove)?;
+        lock.check_pr_inputs()?;
+        lock.workspace_command(&env, &remove)?;
+        let plan = lock
+            .plan(only.as_deref().unwrap_or_default(), &env, &remove)
+            .await?;
+        // Bundler and uv find releases that fit together, so without the held
+        // packages another one can go further than it did next to them.
+        let further = plan.changes.iter().filter(|change| change.breaking);
+        let further: BTreeSet<_> = further.map(|change| change.name.clone()).collect();
+        if matches!(provider, "bundler" | "uv")
+            && !held.is_empty()
+            && !further.is_empty()
+            && let Some(names) = &mut only
+        {
+            info!(
+                "leaving {} for a later run: without {}, the update is a breaking one",
+                further.iter().join(", "),
+                held.iter().join(", ")
+            );
+            names.retain(|name| !further.contains(name));
+            continue;
+        }
+        add_bump(provider, lock, plan, &mut packages, &mut upgrades)?;
+        break;
+    }
+    // One that moves only together with another package has no breaking update
+    // on its own, but can have another one.
+    if req.breaking == Some(true) && !packages.iter().any(|package| package.breaking) {
+        for name in packages.iter().map(|package| &package.name).unique() {
+            warn!(
+                "no breaking update for {name}: it needs another package to move with it, and breaking = \"separate\" keeps them apart"
+            );
+        }
     }
     Ok(ProviderPlan {
         packages,
