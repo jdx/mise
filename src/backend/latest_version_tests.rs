@@ -1582,6 +1582,32 @@ async fn test_rolling_check_reads_a_rolling_release() {
     assert_eq!(backend.list_calls(), 1);
 }
 
+/// A channel named `master` is listed as a pre-release, which requests leave
+/// out by default. It is still a rolling release.
+#[tokio::test]
+async fn test_a_prerelease_channel_is_a_rolling_version() {
+    let _settings = crate::test::SettingsGuard::lock();
+    let config = Config::get().await.unwrap();
+    let backend =
+        LatestBackend::new("test-rolling-prerelease").with_remote_versions(vec![VersionInfo {
+            version: "master".to_string(),
+            rolling: true,
+            prerelease: Some(true),
+            checksum: Some("sha256:new".to_string()),
+            ..Default::default()
+        }]);
+    backend
+        .get_remote_version_cache()
+        .lock()
+        .await
+        .clear()
+        .unwrap();
+
+    assert!(backend.is_rolling_version(&config, "master").await.unwrap());
+    let tv = tool_version_for(&backend, "master", "master");
+    assert!(backend.is_rolling_version_outdated(&config, &tv).await);
+}
+
 #[tokio::test]
 async fn test_remote_version_cache_contexts_are_isolated() {
     let _settings = crate::test::SettingsGuard::lock();

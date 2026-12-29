@@ -168,6 +168,7 @@ pub async fn prepare_layer(
                 },
             };
             let resolved = selection.into_resolved();
+            super::super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
             let client = Client::default();
             let session = Session {
@@ -188,14 +189,19 @@ pub async fn prepare_layer(
                 },
             };
             let closure = &resolved.closure;
+            let name = selected
+                .reference
+                .split_once('#')
+                .map_or("", |(_, name)| name);
             // An installed shell asks the cache for nothing.
             let fetched = AtomicBool::new(false);
             let signed = signed_transport(closure, build_local);
-            let (plan, lease, _) =
-                session.plan(&client, Settings::get().offline(), |key: &str| {
+            let (plan, lease, _) = session
+                .plan(&client, Settings::get().offline(), |key: &str| {
                     fetched.store(true, Ordering::Relaxed);
                     signed(key)
-                })?;
+                })
+                .map_err(|error| go::explain_layer(error, project, name))?;
             // Now, since a retry after a later failure fetches nothing any more.
             if fetched.into_inner() {
                 certificates::update();
@@ -230,10 +236,6 @@ pub async fn prepare_layer(
             let dir = project.root.join(&project.flake_dir);
             let warnings = separate::warnings(project, snapshot);
             if record {
-                let name = selected
-                    .reference
-                    .split_once('#')
-                    .map_or("", |(_, name)| name);
                 let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
                 let source = snapshot.source()?;
                 let source = prepared::Source {

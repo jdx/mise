@@ -306,23 +306,27 @@ pub(crate) fn try_exec(args: &[String]) {
     }
 }
 
-/// Whether any part of the wrapper `shim` runs is a template, which can render differently
-/// for other arguments or another environment.
-fn is_templated(config: &Config, ts: &Toolset, shim: &str) -> bool {
+/// Why another call of the wrapper `shim` runs can need more than its command: a template can
+/// render differently for other arguments or another environment, and a daemon can have stopped.
+fn differs_per_call(config: &Config, ts: &Toolset, shim: &str) -> Option<&'static str> {
     let Ok(wrappers) = load_command_wrappers(
         &config.config_files,
         ts.versions.values().flat_map(|versions| &versions.requests),
     ) else {
-        return true;
+        return Some("the wrappers could not be read");
     };
     wrappers
         .iter()
         .filter(|(name, _)| same_command_name(name, shim))
-        .any(|(_, wrapper)| {
+        .find_map(|(_, wrapper)| {
+            if wrapper.daemons().is_some() {
+                return Some("the wrapper has daemons");
+            }
             std::iter::once(wrapper.command())
                 .chain(wrapper.args().iter().map(String::as_str))
                 .chain(wrapper.env().values().map(String::as_str))
                 .any(crate::tera::contains_template_syntax)
+                .then_some("the wrapper is a template")
         })
 }
 
@@ -350,8 +354,8 @@ pub(crate) fn arm(
     } else if tool_update::any_opted_in(ts) {
         // The dispatch checks for an update when one is due.
         Some("a tool opted in to auto_update")
-    } else if is_templated(config, ts, shim) {
-        Some("the wrapper is a template")
+    } else if let Some(reason) = differs_per_call(config, ts, shim) {
+        Some(reason)
     } else if Path::new(wrapper.command()).file_name() == Some(OsStr::new("fish")) {
         // `mise x` passes fish its environment in arguments it builds per run.
         Some("the wrapper runs fish")

@@ -14,6 +14,7 @@ mod imports;
 mod inputs;
 mod lock;
 mod output;
+pub(super) use output::builds::{clean as clean_local_builds, collect_local_builds};
 mod project;
 mod revision;
 mod run;
@@ -30,13 +31,13 @@ pub use develop::{
     DevelopOptions, FlakeLayer, GoApprovals, Prepare, develop, last_layer, prepare_layer,
 };
 pub(crate) use develop::{activate, watched_by};
-pub(super) use generation::remove_unfinished;
 pub use lock::{InputChange, LockMode, LockRequest, LockedAt, Relock, lock, relock};
 #[cfg(target_os = "linux")]
 pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
 pub(in crate::backend::nix_backend) use runtime::system_store;
 pub use runtime::{close_system_store, forget_receipt, reopen_system_store, system_store_closed};
+pub(crate) use separate::can_warn;
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {
     let root = dirs::CACHE.join("nix-inputs");
@@ -641,7 +642,7 @@ fn explain(
         } else if !lock_is_used {
             format!(
                 "{lock_name} is not in the Git index, so the flake cannot use it. Run \
-                 `git -C {shell_dir} add flake.lock`"
+                 `git -C {shell_dir} add -f flake.lock`"
             )
         } else {
             format!(
@@ -870,7 +871,7 @@ fn evaluate_project<T, A>(
                 #[cfg(target_os = "linux")]
                 {
                     imports::realize(
-                        &project.root,
+                        (&project.root, project.flake_bytes()),
                         &root,
                         &build_import,
                         producer,
@@ -896,7 +897,7 @@ fn evaluate_project<T, A>(
                 &fetched,
                 |producer| {
                     imports::realize(
-                        &project.root,
+                        (&project.root, project.flake_bytes()),
                         &root,
                         &build_import,
                         producer,

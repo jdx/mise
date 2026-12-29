@@ -4,9 +4,17 @@ use jdx_err::{Result, WrapErr, bail, err};
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::limits::{disallowed, excluded_moved};
+use super::limits::excluded_moved;
 use super::{DepsCommand, ProjectLock};
 use crate::backend::{VersionInfo, crates_io_versions};
+
+/// How many days ago `cutoff` was, for a manager that counts in those.
+pub(super) fn days(cutoff: Timestamp) -> u64 {
+    // Match the clock used to resolve the cutoff. A small delay between
+    // discovery and execution must not turn 7d into 8d.
+    let seconds = crate::duration::elapsed_seconds_ceil(cutoff, crate::duration::process_now());
+    seconds.div_ceil(86_400)
+}
 
 impl ProjectLock {
     pub(super) fn configure_age(&self, cmd: &mut DepsCommand) {
@@ -15,12 +23,13 @@ impl ProjectLock {
         };
         match self.provider {
             "bundler" => {
-                // Match the clock used to resolve the cutoff. A small delay
-                // between discovery and execution must not turn 7d into 8d.
-                let seconds =
-                    crate::duration::elapsed_seconds_ceil(cutoff, crate::duration::process_now());
-                let days = seconds.div_ceil(86_400);
-                cmd.args.insert(1, format!("--cooldown={days}"));
+                cmd.args.insert(1, format!("--cooldown={}", days(cutoff)));
+            }
+            "poetry" => {
+                cmd.env.insert(
+                    "POETRY_SOLVER_MIN_RELEASE_AGE".into(),
+                    days(cutoff).to_string(),
+                );
             }
             "uv" => cmd.args.push(format!("--exclude-newer={cutoff}")),
             "npm" => {
@@ -109,7 +118,7 @@ impl ProjectLock {
                 }
                 let limit = match (excluded, allowed) {
                     (true, _) => Some(excluded_moved(&pkg.name, &pkg.version)),
-                    (_, false) => Some(disallowed(&pkg.name, &pkg.version)),
+                    (_, false) => Some(self.limits.disallowed(&pkg.name, &pkg.version)),
                     _ => None,
                 };
                 if !excluded
@@ -390,10 +399,12 @@ mod tests {
             provider: "cargo",
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
+            security: None,
             limits: Default::default(),
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             cutoff: Some("2026-01-01T00:00:00Z".parse().unwrap()),
             command: DepsCommand {
                 inline: false,
@@ -753,5 +764,101 @@ mod tests {
         );
         assert!(replacements(&filtered, "0.3.0", cutoff, [], |_| false).is_err());
         assert!(replacements(&filtered, "1.0.0", cutoff, [], |_| false).is_err());
+    }
+
+    #[test]
+    fn an_update_for_advisories_stays_in_the_locked_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = test_lock(dir.path());
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        for (name, version) in [("a", "1.2.0"), ("b", "1.2.0")] {
+            fixes.affected.insert((name.into(), version.into()));
+        }
+        for (name, fix) in [("a", "1.2.1"), ("a", "2.0.1"), ("b", "2.0.1")] {
+            let fix = crate::audit::Release::parse("crates.io", fix).unwrap();
+            fixes.releases.entry(name.into()).or_default().insert(fix);
+        }
+        lock.fixes = fixes.into();
+        // A regular update may take anything.
+        assert!(lock.may_bump_to("a", "1", "2.0.1"));
+
+        lock.security = Some(Default::default());
+        assert!(lock.may_bump_to("a", "=1.2.0", "1.2.1"));
+        assert!(!lock.may_bump_to("a", "1", "2.0.1"));
+        // Its own line has no fix.
+        assert!(lock.may_bump_to("b", "^1.2", "2.0.1"));
+        // What another package has locked says nothing about the requirement.
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        for version in ["1.0.0", "2.3.0"] {
+            fixes.affected.insert(("a".into(), version.into()));
+        }
+        for fix in ["1.0.1", "3.0.0"] {
+            let fix = crate::audit::Release::parse("crates.io", fix).unwrap();
+            fixes.releases.entry("a".into()).or_default().insert(fix);
+        }
+        let mut other = lock.clone();
+        other.fixes = fixes.into();
+        assert!(other.may_bump_to("a", "2", "3.0.0"));
+        assert!(!other.may_bump_to("a", "1", "3.0.0"));
+        // No version with an advisory is locked for it.
+        assert!(!other.may_bump_to("a", "2.4", "3.0.0"));
+        // A fix for another locked version of its line is not one for 1.5.0.
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        for version in ["1.0.0", "1.5.0"] {
+            fixes.affected.insert(("a".into(), version.into()));
+        }
+        for fix in ["1.0.1", "2.0.0"] {
+            let fix = crate::audit::Release::parse("npm", fix).unwrap();
+            fixes.releases.entry("a".into()).or_default().insert(fix);
+        }
+        let mut two = lock.clone();
+        two.provider = "npm";
+        two.fixes = fixes.into();
+        assert!(two.may_bump_to("a", "^1.5.0", "2.0.0"));
+        assert!(!two.may_bump_to("a", "~1.0.0", "2.0.0"));
+        assert!(two.may_bump_to("a", "~1.0.0", "1.0.1"));
+        // A requirement for both has to leave the line for 1.5.0.
+        assert!(two.may_bump_to("a", "^1.0.0", "2.0.0"));
+        // Short of the fix there is nothing to gain, nor when there is no later one.
+        assert!(!two.may_bump_to("a", "^1.5.0", "1.6.0"));
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        for version in ["1.0.0", "2.5.0"] {
+            fixes.affected.insert(("a".into(), version.into()));
+        }
+        let fix = crate::audit::Release::parse("npm", "1.0.1").unwrap();
+        fixes.releases.entry("a".into()).or_default().insert(fix);
+        two.fixes = fixes.into();
+        assert!(two.may_bump_to("a", "~1.0.0", "1.0.1"));
+        assert!(!two.may_bump_to("a", "^2.5.0", "3.0.0"));
+        // A bare version is a caret range for Cargo, and only itself for npm.
+        assert!(other.may_bump_to("a", "2.1.0", "3.0.0"));
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        fixes.affected.insert(("a".into(), "2.3.0".into()));
+        let fix = crate::audit::Release::parse("npm", "3.0.0").unwrap();
+        fixes.releases.entry("a".into()).or_default().insert(fix);
+        let mut npm = other.clone();
+        npm.provider = "npm";
+        npm.fixes = fixes.into();
+        assert!(!npm.may_bump_to("a", "2.1.0", "3.0.0"));
+        assert!(npm.may_bump_to("a", "2.3.0", "3.0.0"));
+        assert!(npm.may_bump_to("a", "^2.1.0", "3.0.0"));
+
+        let entry = |version: &str| {
+            format!(
+                "[[package]]\nname='a'\nversion='{version}'\nsource='registry+https://github.com/rust-lang/crates.io-index'\n"
+            )
+        };
+        let others = |contents: &str| lock.others_in("a", contents);
+        assert_eq!(others(&entry("1.2.1")), Some(Default::default()));
+        assert_eq!(others(&(entry("1.2.0") + &entry("1.2.1"))), None);
+        assert_eq!(others("not a lockfile"), None);
+        // Another registry's release is not the fix.
+        let elsewhere =
+            entry("1.2.1").replace("https://github.com/rust-lang", "https://example.com");
+        let asked = BTreeSet::from(["1.2.1".to_string()]);
+        assert_eq!(others(&elsewhere), Some(asked));
+        // OSV is asked about one that is neither.
+        let asked = BTreeSet::from(["1.2.2".to_string()]);
+        assert_eq!(others(&(entry("1.2.1") + &entry("1.2.2"))), Some(asked));
     }
 }

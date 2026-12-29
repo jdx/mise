@@ -65,6 +65,7 @@ mod warnings;
 mod windows_share;
 mod write_target;
 
+pub use bootstrap::DryRunChanges;
 use bootstrap::{BootstrapConfigMap, load_bootstrap_config_maps};
 pub(crate) use config_roots::sparse_checkout_skipped_files;
 pub(crate) use discovery::load_config_hierarchy;
@@ -179,7 +180,9 @@ use crate::hooks::Hook;
 use crate::plugins::PluginType;
 use crate::watch_files::WatchFile;
 use crate::wildcard::wildcard_match;
-pub use command_wrapper::{CommandWrapper, CommandWrapperOptions};
+pub use command_wrapper::{
+    CommandWrapper, CommandWrapperOptions, WrapperDaemonCondition, WrapperDaemons,
+};
 use mise_util::env::env_key_eq;
 
 pub(crate) type AliasMap = IndexMap<String, Alias>;

@@ -35,7 +35,7 @@ pub(crate) struct SystemStatus {
 
     /// Print the `manager:package` names `upgrade` and `apply` accept, for shell completions
     #[usage(long, hide = true)]
-    complete: bool,
+    pub(in crate::cli) complete: bool,
 }
 
 impl SystemStatus {

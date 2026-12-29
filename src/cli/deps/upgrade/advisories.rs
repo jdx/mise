@@ -8,10 +8,11 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
 use itertools::Itertools;
-use jdx_err::Result;
+use jdx_err::{Result, WrapErr, bail};
 use regex::Regex;
+use semver::{Version, VersionReq};
 
-use super::{ProjectLock, group::planning_env};
+use super::{PlannedChange, ProjectLock, group::planning_env, nuget};
 use crate::audit::{self, Advisory, OsvPackage, Release};
 use crate::backend::{go_private_modules, public_npm_names};
 use crate::cli::upgrade_pr::links::Source;
@@ -27,6 +28,9 @@ pub(super) struct Fixes {
     /// For each package, the releases that fix an advisory for a version the
     /// lockfile holds.
     pub releases: BTreeMap<String, BTreeSet<Release>>,
+    /// The same with the locked version that each release fixes an advisory for,
+    /// which comes first.
+    pub(super) by_version: BTreeMap<String, BTreeSet<(Release, Release)>>,
     /// For npm, the locked versions of packages with an advisory that an older one
     /// cannot be better than, such as a fix that an earlier run took.
     pub(super) kept: BTreeMap<String, BTreeSet<Release>>,
@@ -34,6 +38,8 @@ pub(super) struct Fixes {
     pub affected: BTreeSet<(String, String)>,
     /// The ones of those that an older version may be better than.
     pub worse: BTreeSet<(String, String)>,
+    /// Whether every public package was looked up.
+    pub is_complete: bool,
 }
 
 impl Fixes {
@@ -48,6 +54,83 @@ impl Fixes {
         self.worse
             .contains(&(name.to_string(), version.to_string()))
     }
+
+    /// What OSV knows about `locked`, all public packages if it `is_complete`.
+    pub(super) async fn look_up(locked: &[Locked], is_complete: bool) -> Result<Self> {
+        let ids = audit::advisory_ids(locked).await?;
+        let known = details(&ids).await?;
+        let held = |ids: &Vec<String>| -> Vec<Advisory> {
+            ids.iter().filter_map(|id| known.get(id).cloned()).collect()
+        };
+        let mut versions: HashMap<OsvPackage, Vec<Held>> = HashMap::new();
+        for ((package, version), ids) in locked.iter().zip(&ids) {
+            if let Some(version) = Release::parse(&package.ecosystem, version) {
+                let versions = versions.entry(package.clone()).or_default();
+                versions.push((version, held(ids)));
+            }
+        }
+        // A fix can have an advisory that the version before it had too.
+        let is_worse = |package: &OsvPackage, version: &str, ids: &Vec<String>| {
+            !ids.is_empty()
+                && Release::parse(&package.ecosystem, version).is_none_or(|version| {
+                    let advisories = held(ids);
+                    // One whose details are missing says nothing.
+                    advisories.len() < ids.len()
+                        || !advisories
+                            .iter()
+                            .all(|a| a.affects_all_until(package, &version))
+                })
+        };
+        let affected = locked.iter().zip(&ids).filter(|(_, ids)| !ids.is_empty());
+        let affected = affected
+            .map(|((package, version), _)| (package.name.clone(), version.clone()))
+            .collect();
+        let worse = locked.iter().zip(&ids);
+        let worse = worse.filter(|((package, version), ids)| is_worse(package, version, ids));
+        let worse: BTreeSet<_> = worse
+            .map(|((package, version), _)| (package.name.clone(), version.clone()))
+            .collect();
+        let found = locked.iter().cloned().zip(&ids);
+        let candidates = found.filter_map(|((package, version), ids)| {
+            let locked = versions.get(&package).cloned().unwrap_or_default();
+            Candidate::new(package, version, held(ids), locked)
+        });
+        let mut candidates = candidates.collect_vec();
+        let mut fixes = Fixes {
+            affected,
+            worse,
+            is_complete,
+            ..Default::default()
+        };
+        for _ in 0..MAX_ROUNDS {
+            if candidates.is_empty() {
+                break;
+            }
+            let releases = candidates.iter();
+            let releases = releases
+                .map(|c| (c.package.clone(), c.fix.to_string()))
+                .collect_vec();
+            let ids = audit::advisory_ids(&releases).await?;
+            let known = details(&ids).await?;
+            let checked = std::mem::take(&mut candidates).into_iter().zip(&ids);
+            for (candidate, ids) in checked {
+                let name = candidate.package.name.clone();
+                let fix = candidate.fix.clone();
+                let version = candidate.version.clone();
+                match candidate.check(ids.iter().filter_map(|id| known.get(id))) {
+                    Checked::Safe => {
+                        debug!("{name} {fix} fixes an advisory for a locked version");
+                        let by_version = fixes.by_version.entry(name.clone()).or_default();
+                        by_version.insert((version, fix.clone()));
+                        fixes.releases.entry(name).or_default().insert(fix);
+                    }
+                    Checked::Later(candidate) => candidates.push(*candidate),
+                    Checked::Unsafe(id) => debug!("{name} {fix} has {id}, so it waits"),
+                }
+            }
+        }
+        Ok(fixes)
+    }
 }
 
 /// An advisory an update of a lockfile fixes.
@@ -59,16 +142,17 @@ pub(in crate::cli) struct Fixed {
 }
 
 /// A locked version of a package, as OSV names it.
-type Locked = (OsvPackage, String);
+pub(super) type Locked = (OsvPackage, String);
 
 /// The versions the lockfile at `path` holds of packages from public
 /// registries, whose names OSV can be asked about. Only the packages `wanted`
-/// names, if it names any.
+/// names, if it names any. Also whether that is all of them: false when nothing said
+/// whether some are public.
 async fn locked(
     path: &Path,
     contents: &str,
     wanted: Option<&BTreeSet<String>>,
-) -> Result<BTreeSet<(String, String, &'static str)>> {
+) -> Result<(BTreeSet<(String, String, &'static str)>, bool)> {
     let packages = public_packages(path, contents)?
         .into_iter()
         .filter(|(name, ..)| wanted.is_none_or(|wanted| wanted.contains(name)))
@@ -84,12 +168,13 @@ async fn locked(
         false => None,
     };
     let private = private.and_then(|patterns| module_globs(&patterns));
+    let knows_modules = !has(Source::Go) || private.is_some();
     let npm = packages
         .iter()
         .filter(|(.., source)| *source == Source::Npm);
     let npm: BTreeSet<_> = npm.map(|(name, ..)| name.clone()).collect();
-    let npm = match npm.is_empty() {
-        true => npm,
+    let (npm, knows_npm) = match npm.is_empty() {
+        true => (npm, true),
         false => public_npm_names(&env, &removed, path, npm).await?,
     };
     let ecosystem = |name: &str, source| match source {
@@ -104,15 +189,14 @@ async fn locked(
                 .then_some("Go")
         }
         Source::Npm => npm.contains(name).then_some("npm"),
+        Source::Packagist => Some("Packagist"),
         Source::GitHub => None,
     };
-    Ok(packages
-        .into_iter()
-        .filter_map(|(name, version, source)| {
-            let ecosystem = ecosystem(&name, source)?;
-            Some((name, version, ecosystem))
-        })
-        .collect())
+    let packages = packages.into_iter().filter_map(|(name, version, source)| {
+        let ecosystem = ecosystem(&name, source)?;
+        Some((name, version, ecosystem))
+    });
+    Ok((packages.collect(), knows_modules && knows_npm))
 }
 
 /// How many elements of a module's path a pattern is for, and what they match.
@@ -204,7 +288,7 @@ fn osv_version<'a>(ecosystem: &str, version: &'a str) -> &'a str {
     }
 }
 
-fn offline() -> bool {
+pub(super) fn offline() -> bool {
     mise_util::network::offline(&Settings::get())
 }
 
@@ -219,8 +303,8 @@ pub(in crate::cli) async fn fixed(path: &Path, before: &str, after: &str) -> Res
     let new: BTreeSet<_> = public_packages(path, after)?.into_iter().collect();
     let moved = old.symmetric_difference(&new);
     let moved = moved.map(|(name, ..)| name.clone()).collect();
-    let old = locked(path, before, Some(&moved)).await?;
-    let new = locked(path, after, Some(&moved)).await?;
+    let (old, _) = locked(path, before, Some(&moved)).await?;
+    let (new, _) = locked(path, after, Some(&moved)).await?;
     // One that now comes from elsewhere cannot be looked up, so nothing says that
     // it does not have the advisory too.
     let known: BTreeSet<_> = new
@@ -242,7 +326,33 @@ pub(in crate::cli) async fn fixed(path: &Path, before: &str, after: &str) -> Res
     }
     let names: BTreeSet<_> = gone.iter().map(|(name, ..)| name.clone()).collect();
     let still = new.into_iter().filter(|(name, ..)| names.contains(name));
-    let (gone, still) = (osv(gone), osv(still));
+    fixed_between(osv(gone), osv(still)).await
+}
+
+/// The advisories that updates of NuGet packages fix, in the project at `root`
+/// after them.
+pub(in crate::cli) async fn fixed_nuget(
+    root: &Path,
+    changes: &[PlannedChange],
+) -> Result<Vec<Fixed>> {
+    let changes = changes.iter();
+    let changes = changes.filter(|change| change.planner == Some("nuget"));
+    let changes = changes.collect_vec();
+    if changes.is_empty() || offline() {
+        return Ok(vec![]);
+    }
+    let (gone, still) = nuget::moved(root, &changes).await?;
+    let named = |(name, version)| (name, version, "NuGet");
+    fixed_between(
+        osv(gone.into_iter().map(named)),
+        osv(still.into_iter().map(named)),
+    )
+    .await
+}
+
+/// The advisories for the versions in `gone`, but for the ones that also affect a
+/// version in `still` of the same package.
+async fn fixed_between(gone: Vec<Locked>, still: Vec<Locked>) -> Result<Vec<Fixed>> {
     let ids = audit::advisory_ids(&gone).await?;
     if ids.iter().all(Vec::is_empty) {
         return Ok(vec![]);
@@ -312,6 +422,192 @@ impl ProjectLock {
         }
     }
 
+    /// Has the update move only packages with an advisory. Unlike for the release
+    /// age, a failed lookup is an error: nothing says there are none.
+    pub(super) async fn only_vulnerable(&mut self) -> Result<()> {
+        if offline() {
+            bail!("mise is offline, so it cannot look up advisories");
+        }
+        self.fixes = self
+            .look_up_fixes()
+            .await
+            .wrap_err_with(|| format!("looking up advisories for {}", self.lockfile.display()))?;
+        self.security = Some(BTreeSet::new());
+        Ok(())
+    }
+
+    /// The names of the packages with an advisory.
+    pub(super) fn vulnerable(&self) -> BTreeSet<String> {
+        let affected = self.fixes.affected.iter();
+        affected.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// The releases of `name` that fix an advisory.
+    pub(super) fn fixes_of(&self, name: &str) -> impl Iterator<Item = &Release> {
+        self.fixes.releases.get(name).into_iter().flatten()
+    }
+
+    /// Whether a bump may raise the requirement `current` of `name` to `version`. An
+    /// update for advisories raises only one that a version with an advisory is
+    /// locked for, to a fix later than that version or past it, and stays with the
+    /// version's own line when that has one. With several such versions, one that needs
+    /// another line is enough to leave it. What else is locked, for other packages, says
+    /// nothing about it.
+    pub(super) fn may_bump_to(&self, name: &str, current: &str, version: &str) -> bool {
+        if self.security.is_none() {
+            return true;
+        }
+        let is_for = |version: &str| {
+            let Ok(Version {
+                major,
+                minor,
+                patch,
+                ..
+            }) = Version::parse(version)
+            else {
+                return false;
+            };
+            // `1.2.3` is only that version for npm, and `^1.2.3` for Cargo.
+            if self.provider == "npm" {
+                nodejs_semver::Range::parse(current)
+                    .is_ok_and(|range| range.satisfies(&(major, minor, patch).into()))
+            } else {
+                VersionReq::parse(current)
+                    .is_ok_and(|range| range.matches(&Version::new(major, minor, patch)))
+            }
+        };
+        let Some(version) = self.release(version) else {
+            return false;
+        };
+        let has_fix = |locked: &Release| {
+            // An older fix is one for another locked version.
+            let later = || self.fixes_of(name).filter(|fix| *fix > locked);
+            let is_near = later().any(|fix| fix.is_same_line(locked));
+            later().any(|fix| *fix <= version) && (!is_near || version.is_same_line(locked))
+        };
+        let affected = self.fixes.affected.iter();
+        let mut affected = affected
+            .filter(|(n, locked)| n == name && is_for(locked))
+            .filter_map(|(_, version)| self.release(version));
+        affected.any(|locked| has_fix(&locked))
+    }
+
+    /// Has an update for advisories, which Cargo or embedded aube makes, not move
+    /// `names` to a release that has one itself. They would take the newest that the
+    /// requirement lets in, also past the fix.
+    pub(super) async fn refuse_vulnerable(&mut self, names: &[String]) -> Result<()> {
+        let (env, removed) = planning_env().await?;
+        let registry_root = self.dependencies()?.registry_root;
+        let mut releases = vec![];
+        for name in names {
+            let locked = self.fixes.affected.iter().filter(|(n, _)| n == name);
+            let Some(oldest) = locked.filter_map(|(_, v)| self.release(v)).min() else {
+                continue;
+            };
+            let versions = self
+                .eligible_versions(name, &env, &removed, &registry_root)
+                .await?;
+            // A fix was checked: what it has, if anything, the locked version has too.
+            let later = versions.into_iter().filter(|version| {
+                !self.is_fix(name, version) && self.release(version).is_some_and(|v| v > oldest)
+            });
+            let package = OsvPackage::new(self.ecosystem(), name.clone());
+            releases.extend(later.map(|version| (package.clone(), version)));
+        }
+        let ids = audit::advisory_ids(&releases).await?;
+        let vulnerable = releases.into_iter().zip(ids);
+        let vulnerable = vulnerable.filter(|(_, ids)| !ids.is_empty());
+        Arc::make_mut(&mut self.limits)
+            .refuse(vulnerable.map(|((package, version), _)| (package.name, version)));
+        Ok(())
+    }
+
+    /// Whether every version of `name` in `contents`, a later version of its
+    /// lockfile, is a fix or has no advisory.
+    pub(super) async fn is_fixed_in(&self, name: &str, contents: &str) -> Result<bool> {
+        let Some(others) = self.others_in(name, contents) else {
+            return Ok(false);
+        };
+        if others.is_empty() {
+            return Ok(true);
+        }
+        // They can have an advisory that no version in the checkout has.
+        let wanted = BTreeSet::from([name.to_string()]);
+        let (known, _) = locked(self.listing(), contents, Some(&wanted)).await?;
+        let known = osv(known).into_iter().filter(|(_, v)| others.contains(v));
+        let known = known.collect_vec();
+        // One that is not public cannot be looked up.
+        let is_public = |version: &String| known.iter().any(|(_, v)| v == version);
+        if !others.iter().all(is_public) {
+            return Ok(false);
+        }
+        let ids = audit::advisory_ids(&known).await?;
+        Ok(ids.iter().all(Vec::is_empty))
+    }
+
+    /// The versions of `name` in `contents` that are not known to be fixes. None
+    /// when one is known to have an advisory, or it cannot be read.
+    pub(super) fn others_in(&self, name: &str, contents: &str) -> Option<BTreeSet<String>> {
+        let packages = all_packages(self.listing(), contents).ok()?;
+        let versions = packages.iter().filter(|(package, _)| package == name);
+        let versions = versions.map(|(_, version)| version).collect_vec();
+        if versions.iter().any(|v| self.is_vulnerable(name, v)) {
+            return None;
+        }
+        // Another registry can have a version that is not the release with the fix.
+        let public = public_packages(self.listing(), contents).ok()?;
+        let is_public = |version: &str| {
+            let mut public = public.iter();
+            public.any(|(package, v, _)| package == name && v == version)
+        };
+        let others = versions
+            .into_iter()
+            .filter(|v| !(self.is_fix(name, v) && is_public(v)));
+        let others = others.map(|v| osv_version(self.ecosystem(), v).to_string());
+        Some(others.collect())
+    }
+
+    fn is_vulnerable(&self, name: &str, version: &str) -> bool {
+        let version = osv_version(self.ecosystem(), version);
+        self.fixes
+            .affected
+            .contains(&(name.to_string(), version.to_string()))
+    }
+
+    /// Warns about the fixes that an update for advisories could not take.
+    pub(super) fn report_left(&self) -> Result<()> {
+        let Some(names) = &self.security else {
+            return Ok(());
+        };
+        let path = self.listing();
+        for (name, version) in all_packages(path, &std::fs::read_to_string(path)?)? {
+            if !names.contains(&name) || !self.is_vulnerable(&name, &version) {
+                continue;
+            }
+            let locked = self.release(&version);
+            let fix = self
+                .fixes_of(&name)
+                .find(|fix| Some(*fix) > locked.as_ref());
+            if let Some(fix) = fix {
+                warn!(
+                    "{name} {version} has an advisory that {fix} fixes, but a requirement or the release age holds that back"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the limits hold back every fix of `name`, if they do.
+    pub(super) fn limited(&self, name: &str) -> Option<&'static str> {
+        if self.limits.excludes(name) {
+            return Some("exclude_packages leaves it out");
+        }
+        let mut fixes = self.fixes_of(name).peekable();
+        let is_limited =
+            fixes.peek().is_some() && !fixes.any(|fix| self.limits.allows_from(name, fix));
+        is_limited.then_some("allowed_versions does not take that release")
+    }
+
     async fn look_up_fixes(&self) -> Result<Arc<Fixes>> {
         // Planning a group reads the same lockfile for each of its pull requests.
         static FOUND: Lazy<Mutex<HashMap<String, Arc<Fixes>>>> = Lazy::new(Default::default);
@@ -321,43 +617,11 @@ impl ProjectLock {
         if let Some(fixes) = FOUND.lock().unwrap().get(&key) {
             return Ok(fixes.clone());
         }
-        let locked = osv(locked(path, &contents, None).await?);
-        let ids = audit::advisory_ids(&locked).await?;
-        let known = details(&ids).await?;
-        let held = |ids: &Vec<String>| -> Vec<Advisory> {
-            ids.iter().filter_map(|id| known.get(id).cloned()).collect()
-        };
-        let mut versions: HashMap<OsvPackage, Vec<Held>> = HashMap::new();
-        for ((package, version), ids) in locked.iter().zip(&ids) {
-            if let Some(version) = Release::parse(&package.ecosystem, version) {
-                let versions = versions.entry(package.clone()).or_default();
-                versions.push((version, held(ids)));
-            }
-        }
-        // A fix can have an advisory that the version before it had too.
-        let is_worse = |package: &OsvPackage, version: &str, ids: &Vec<String>| {
-            !ids.is_empty()
-                && Release::parse(&package.ecosystem, version).is_none_or(|version| {
-                    let advisories = held(ids);
-                    // One whose details are missing says nothing.
-                    advisories.len() < ids.len()
-                        || !advisories
-                            .iter()
-                            .all(|a| a.affects_all_until(package, &version))
-                })
-        };
-        let affected = locked.iter().zip(&ids).filter(|(_, ids)| !ids.is_empty());
-        let affected = affected
-            .map(|((package, version), _)| (package.name.clone(), version.clone()))
-            .collect();
-        let worse = locked.iter().zip(&ids);
-        let worse = worse.filter(|((package, version), ids)| is_worse(package, version, ids));
-        let worse: BTreeSet<_> = worse
-            .map(|((package, version), _)| (package.name.clone(), version.clone()))
-            .collect();
+        let (locked, is_complete) = locked(path, &contents, None).await?;
+        let locked = osv(locked);
+        let mut fixes = Fixes::look_up(&locked, is_complete).await?;
         // Embedded aube moves a version back that is too young, but for these. The
         // others keep them, or say when one was published.
-        let mut kept: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         if self.provider == "npm" {
             let packages = locked.iter().map(|(package, _)| package.clone());
             let packages = audit::known_packages(packages.unique().collect()).await;
@@ -370,48 +634,14 @@ impl ProjectLock {
                 Default::default()
             });
             for (package, version) in &locked {
-                if !worse.contains(&(package.name.clone(), version.clone()))
+                if !fixes
+                    .worse
+                    .contains(&(package.name.clone(), version.clone()))
                     && packages.contains(package)
                     && let Some(version) = self.release(version)
                 {
-                    let versions = kept.entry(package.name.clone()).or_default();
+                    let versions = fixes.kept.entry(package.name.clone()).or_default();
                     versions.insert(version);
-                }
-            }
-        }
-        let found = locked.into_iter().zip(&ids);
-        let candidates = found.filter_map(|((package, version), ids)| {
-            let locked = versions.get(&package).cloned().unwrap_or_default();
-            Candidate::new(package, version, held(ids), locked)
-        });
-        let mut candidates = candidates.collect_vec();
-        let mut fixes = Fixes {
-            kept,
-            affected,
-            worse,
-            ..Default::default()
-        };
-        for _ in 0..MAX_ROUNDS {
-            if candidates.is_empty() {
-                break;
-            }
-            let releases = candidates.iter();
-            let releases = releases
-                .map(|c| (c.package.clone(), c.fix.to_string()))
-                .collect_vec();
-            let ids = audit::advisory_ids(&releases).await?;
-            let known = details(&ids).await?;
-            let checked = std::mem::take(&mut candidates).into_iter().zip(&ids);
-            for (candidate, ids) in checked {
-                let name = candidate.package.name.clone();
-                let fix = candidate.fix.clone();
-                match candidate.check(ids.iter().filter_map(|id| known.get(id))) {
-                    Checked::Safe => {
-                        debug!("{name} {fix} fixes an advisory for a locked version");
-                        fixes.releases.entry(name).or_default().insert(fix);
-                    }
-                    Checked::Later(candidate) => candidates.push(*candidate),
-                    Checked::Unsafe(id) => debug!("{name} {fix} has {id}, so it waits"),
                 }
             }
         }
@@ -572,7 +802,7 @@ fn first_fix(
 }
 
 /// OSV's name for the ecosystem of actions.
-const ACTIONS: &str = "GitHub Actions";
+pub(super) const ACTIONS: &str = "GitHub Actions";
 
 /// What OSV knows about actions. It does not match their versions itself, so
 /// this holds every advisory there is, which also tells it no action's name.
@@ -630,6 +860,18 @@ impl ActionAdvisories {
             None => advisory.affects(package, &first),
         };
         self.0.iter().filter(affects).cloned().collect()
+    }
+
+    /// Whether it cannot be told if an action at `version`, such as a commit without a
+    /// comment, has one of the advisories there are for it.
+    pub(super) fn is_unknown(&self, name: &str, version: &str) -> bool {
+        let package = action_package(name);
+        Release::parse(ACTIONS, version).is_none() && self.0.iter().any(|a| a.is_about(&package))
+    }
+
+    /// Whether `version` of the action `name` has an advisory.
+    pub(super) fn is_affected(&self, name: &str, version: &str) -> bool {
+        !self.affecting(&action_package(name), version).is_empty()
     }
 
     /// What [`fixed_actions`] tells.
@@ -919,6 +1161,10 @@ mod tests {
         // GitHub ignores the case of a name, and advisories are for repositories.
         assert_eq!(fix("Acme/Scan/init", "v3.27.0"), "Acme/Scan@3.28.3");
         assert_eq!(fix("acme/files", "main"), "");
+        assert!(known.is_unknown("Acme/files", "main"));
+        assert!(!known.is_unknown("acme/files", "v45"));
+        // There is nothing to know about one without advisories.
+        assert!(!known.is_unknown("acme/other", "main"));
         // The fix has an advisory of its own.
         assert_eq!(fix("acme/bad", "v1.0.0"), "");
         // So it has for an older version in use, however that one spells the name.
@@ -965,10 +1211,12 @@ mod tests {
                 ..Default::default()
             }),
             cutoff: None,
+            security: None,
             limits: Default::default(),
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             command: crate::deps::DepsCommand {
                 program: "aube".into(),
                 args: vec![],

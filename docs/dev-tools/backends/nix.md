@@ -278,10 +278,10 @@ any name is sent. [Flakes](#local-builds) still need your approval for modules.
 When the tool works, mise deletes the compilers and other inputs of the build, unless
 `MISE_NIX_AUTO_GC=0` or `MISE_NIX_ROOT` is set. A finished build stays for at least 7 days
 after you last built or installed it, also if you uninstall the tool. After that, once no
-tool uses it, a later build removes it; `mise nix store gc` does not. If mise is killed
-during a build, the next build that starts, or `mise nix store gc`, removes the files that
-the build has in mise's store. If it is killed later, while it deletes the inputs, only the
-next build that finishes removes the rest.
+tool uses it, the automatic [cleanup](#cleanup) removes it; `mise nix store gc` does not. If
+mise is killed during a build, the next cleanup, the next build that starts, or
+`mise nix store gc` removes the files that the build has in mise's store. If it is killed
+later, while it deletes the inputs, only the automatic cleanup removes the rest.
 
 On macOS the build itself runs on until it is done, also after Ctrl-C, but mise does not
 use its result. Until then, installing the same tool again fails and says that the builder
@@ -503,8 +503,9 @@ repeat it. A new terminal, another shell, or a changed `flake.lock` warns again.
 
 Without the warning, mise does not use the pin: with `--quiet` or
 `log_level = "error"`, commands refuse the lock and
-[`mise activate`](#project-flake) leaves the shell out. If your own `flake.nix`
-has the `follows`, a lock that differs from it is always an error.
+[`mise activate`](#project-flake) leaves the shell out until a prompt can warn.
+If your own `flake.nix` has the `follows`, a lock that differs from it is always
+an error.
 
 mise does not save an evaluation with such a pin, so commands evaluate the flake
 again each time, except for a [`[flake]`](#project-flake) shell that has not changed.
@@ -768,7 +769,8 @@ Every downloaded cache object, fixed output, and recorded receipt is verified
 fail-closed against its signature and hash. After one successful online run,
 the same command works offline with `MISE_OFFLINE=1` (repeat any approval flags
 you used online). Offline mode reuses cached evaluations, signed receipts, and
-earlier local builds, but cannot plan new builds that have not run online yet.
+earlier local builds, but cannot plan new builds that have not run online yet, or
+builds of old sources that [cleanup](#cleanup) removed.
 
 Without `MISE_OFFLINE`, mise asks `cache.nixos.org` whether it has a signed copy
 of a package before it uses your own build of it. If the cache can't be reached
@@ -862,22 +864,37 @@ mise cleans up unused store data automatically in the background:
 - After Nix installs and tool removals, mise checks eligible stores it created
   and removes up to 8 unreferenced objects per store per day after a 7-day
   grace period.
-- After `mise nix build`, at most once a day, mise removes up to 8 build
-  outputs that have gone unused for 7 days and have no tracked `--out-link`
-  pointing into them. Use `-o` / `--out-link` to keep a build output; a printed
-  path or a symlink you created or moved yourself is not tracked.
+- After Nix installs, tool removals and `mise nix build`, and before
+  `mise nix dev`, `mise nix run` or a [flake shell](#flake-layer) starts, mise
+  also cleans up after flakes:
+  - At most once a day, it removes up to 8 build outputs that have gone unused
+    for 7 days and have no tracked `--out-link` pointing into them. Use `-o` /
+    `--out-link` to keep a build output; a printed path or a symlink you created
+    or moved yourself is not tracked.
+  - It removes up to 8 old local builds. mise keeps the sources, tools and
+    libraries of each local build, often hundreds of megabytes, and every change
+    to a project makes another set. A set goes after 7 unused days if you have
+    since used a build of the same package or shell from other sources, or if
+    the project's folder is gone. While the project is there, the build you used
+    last stays, and so does one whose output has a tracked `--out-link`.
+
+If you go back to sources whose set is gone, mise downloads and builds them
+again. The same happens after you move or rename a project. If the folder may only be
+missing because its disk isn't connected, mise keeps the build as far as it can tell. Sets that
+mise 2026.12.21 or older made stay until a newer mise uses them again.
 
 So the first cleanup after you remove a tool usually frees nothing. It only notes which
 objects are unused, and a cleanup at least 7 days later removes them.
 
 Cleanup of store objects needs a store on ext4, XFS or APFS. On another file system, such as
 Btrfs, ZFS or the overlay of a container, `mise nix store gc` stops with an error, and the
-automatic cleanup only removes old build outputs. Tools install and run there as usual, but
+automatic cleanup only removes old build outputs and local builds. Tools install and run there as usual, but
 unused packages stay on disk.
 
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
-the same 7-day grace period, removing up to 32 objects per store per run.
-`--dry-run` counts reclaimable objects without deleting anything or advancing
+the same 7-day grace period, removing up to 32 objects per store per run. It also removes and
+lists all old local builds that the automatic cleanup would remove over time.
+`--dry-run` only counts the objects and lists the builds, without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
@@ -929,7 +946,7 @@ In addition to the setting variables listed above (`MISE_NIX_LOCAL_BUILDS`,
 | Variable           | Values / format                         | Effect                                                                                                                                                                                      |
 | ------------------ | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `MISE_NIX_ROOT`    | Absolute directory outside `/nix`       | Moves mise's private Nix store to a shorter path for ELF relocation; disables automatic GC, `mise nix store gc`, and `repair` on it.                                                        |
-| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects and untracked `mise nix build` outputs.                                                                                            |
+| `MISE_NIX_AUTO_GC` | `0` (disable) or `1` / `true`           | Controls automatic cleanup of unreferenced store objects, untracked `mise nix build` outputs and old local builds.                                                                          |
 | `MISE_NIX_INDEX`   | Unset (default), `hosted`, or `nixpkgs` | Unset tries the hosted `nix.jdx.dev` catalog first, then embedded `nixpkgs`. `hosted` uses the catalog, or an entry locked from `nixpkgs`; `nixpkgs` evaluates embedded `nixpkgs` directly. |
 
 ## Troubleshooting {#troubleshooting}

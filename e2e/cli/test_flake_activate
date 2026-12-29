@@ -162,25 +162,83 @@ done
 # Prepared again from another lock.
 cp "$project/flake.lock" ../flake.lock
 echo >>flake.lock
-project="$project" SEPARATE="a separate pin" bash -c prepare
+project="$project" SEPARATE="a separate pin" bash "$project/../prepare.sh"
 says mise x -- printenv FLAKE_ONLY
 prompt; said "a separate pin"
 silent mise x -- printenv FLAKE_ONLY
+# Edited twice without preparing it again: the last shell stays, and each edit counts.
+for _ in 1 2; do
+  echo >>flake.lock
+  prompt; said "a separate pin"
+  is "$FLAKE_ONLY" flake
+  MISE_AUTO_INSTALL=0 silent mise x -- printenv FLAKE_ONLY
+  prompt; quiet
+done
 cp ../flake.lock "$project/flake.lock"
-project="$project" SEPARATE="a separate pin" bash -c prepare
+project="$project" SEPARATE="a separate pin" bash "$project/../prepare.sh"
 prompt; said "a separate pin"
 # Hidden.
 eval "$(mise hook-env --force --quiet -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
 is "${FLAKE_ONLY-none}" none
 eval "$(mise hook-env --force -s "$MISE_TEST_SHELL" 2>"$messages")"; said "a separate pin"
 is "$FLAKE_ONLY" flake
+# After a run that hid them, the next prompt loads the shell. Nothing else has changed.
+for hidden in --quiet --log-level=error; do
+  eval "$(mise hook-env --force $hidden -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+  is "${FLAKE_ONLY-none}" none
+  eval "$(mise hook-env $hidden -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+  is "${FLAKE_ONLY-none}" none
+  prompt; said "a separate pin"
+  is "$FLAKE_ONLY" flake
+  prompt; quiet
+  # It has the warning now, so a quiet prompt keeps it.
+  eval "$(mise hook-env $hidden -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+  is "$FLAKE_ONLY" flake
+done
+# Settings that hide them for good do not cost each prompt a full run, which the log would show.
+settings=$MISE_CONFIG_DIR/conf.d/quiet.toml
+mkdir -p "$MISE_CONFIG_DIR/conf.d"
+unset MISE_LOG_LEVEL
+export MISE_LOG_FILE="$PWD/../prompt.log" MISE_LOG_FILE_LEVEL=trace
+skips() {
+  rm -f "$MISE_LOG_FILE"
+  prompt; quiet
+  is "${FLAKE_ONLY-none}" none
+  is "$(cat "$MISE_LOG_FILE" 2>/dev/null | grep -c "should_exit_early")" 0
+}
+printf '[settings]\nlog_level = "error"\n' >"$settings"
+prompt; quiet
+skips
+# The last run has them hidden by an option too.
+eval "$(mise hook-env --force --quiet -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
+skips
+eval "$(mise hook-env --verbose -s "$MISE_TEST_SHELL" 2>"$messages")"; said "a separate pin"
+is "$FLAKE_ONLY" flake
+mise hook-env --force -s "$MISE_TEST_SHELL" >../hidden 2>"$messages"; quiet
+eval "$(cat ../hidden)"
+skips
+echo >"$settings"
+prompt; said "a separate pin"
+is "$FLAKE_ONLY" flake
+export MISE_QUIET=1
+prompt; quiet
+skips
+unset MISE_QUIET
+prompt; said "a separate pin"
+is "$FLAKE_ONLY" flake
+unset MISE_LOG_FILE MISE_LOG_FILE_LEVEL
+rm "$settings"
 export MISE_QUIET=1
 is "$(MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo ${FLAKE_ONLY-none}' 2>&1)" none
 eval "$(mise hook-env --force -s "$MISE_TEST_SHELL" 2>"$messages")"; quiet
 is "${FLAKE_ONLY-none}" none
 is "$(MISE_AUTO_INSTALL=0 mise x -- sh -c 'echo ${FLAKE_ONLY-none}' 2>&1)" none
 SH
-export -f prepare
+# Not `export -f`: zsh on macOS does not pass exported functions on.
+{
+  declare -f prepare
+  echo prepare
+} >../prepare.sh
 in_shells
 export MISE_STATE_DIR="$PWD/../separate-state"
 assert_contains "mise env -s bash 2>&1" "a separate pin"
@@ -190,6 +248,13 @@ for _ in 1 2; do
   assert_contains "mise hook-env -s bash --env-only --session-dir ../agent 2>&1" "a separate pin"
 done
 assert_directory_not_exists ../agent
+# Nor is one without the shell, from a run that hid the warning, printed where it shows.
+agent="hook-env -s bash --env-only --session-dir ../agent"
+for hidden in "mise $agent --quiet" "mise $agent --log-level=error" "MISE_QUIET=1 mise $agent"; do
+  assert_not_contains "$hidden 2>&1" "FLAKE_ONLY"
+  assert_contains "mise $agent 2>../messages" "FLAKE_ONLY=flake"
+  assert_contains "cat ../messages" "a separate pin"
+done
 # A project cannot say that a terminal has shown it, with the variable that a
 # terminal had after showing it. A shell's is left out, and an [env]'s is refused.
 session=$(../terminal bash -c 'eval "$(mise hook-env -s bash 2>/dev/null)"; echo "$__MISE_SESSION"')

@@ -28,7 +28,7 @@ use crate::toolset::{ToolSource, ToolVersion};
 mod release;
 pub mod sarif;
 
-pub use release::Release;
+pub use release::{Release, composer, nuget};
 
 const OSV_API: &str = "https://api.osv.dev/v1";
 /// Where OSV publishes every advisory of an ecosystem in one archive.
@@ -760,6 +760,11 @@ impl Advisory {
                 })
         };
         events().all(is_known) && has_start && is_affected(last) && events().all(goes_on)
+    }
+
+    /// Whether it affects some version of `package`.
+    pub fn is_about(&self, package: &OsvPackage) -> bool {
+        self.vuln.affected(package).next().is_some()
     }
 
     /// Whether it affects any version of `package` from `first` to `last`.

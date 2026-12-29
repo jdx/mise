@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use jdx_err::{Result, WrapErr, bail};
 use semver::{Version, VersionReq};
 use serde::Serialize;
@@ -13,6 +15,7 @@ use toml_edit::{Document, Item, TableLike};
 
 use super::ProjectLock;
 use super::clauses::Clause;
+use super::exempt::Raised;
 use crate::backend::{crates_io_versions, npm_package_versions};
 use crate::task::workspace::{WorkspaceProvider, cargo::CargoWorkspaceProvider};
 
@@ -227,6 +230,8 @@ impl std::fmt::Display for Change {
 pub(super) struct Plan {
     pub changes: Vec<Change>,
     files: BTreeMap<PathBuf, (String, String)>,
+    /// What `ProjectLock::raised` is for the update.
+    pub raised: Option<Arc<Raised>>,
 }
 
 fn valid_name(name: &str, cargo: bool) -> bool {
@@ -336,6 +341,7 @@ impl ProjectLock {
     pub(super) fn requirement_names(&self) -> Result<BTreeSet<String>> {
         match self.provider {
             "uv" => return self.uv_requirement_names(),
+            "poetry" => return self.poetry_requirement_names(),
             "bundler" => return self.gem_requirement_names(),
             _ => {}
         }
@@ -455,8 +461,9 @@ impl ProjectLock {
         removed: &BTreeSet<String>,
     ) -> Result<Plan> {
         match self.provider {
-            "uv" => return self.plan_uv(selected, env, removed),
-            "bundler" => return self.plan_gems(selected, env, removed),
+            "uv" => return self.plan_uv(selected, env, removed).await,
+            "poetry" => return self.plan_poetry(selected, env, removed),
+            "bundler" => return self.plan_gems(selected, env, removed).await,
             _ => {}
         }
         let cargo = self.provider == "cargo";
@@ -468,15 +475,15 @@ impl ProjectLock {
         } = self.requirements(selected)?;
         names.retain(|name| !self.limits.excludes(name));
         let (root, registry_root) = (root.as_path(), registry_root.as_path());
-        let targets: BTreeMap<_, _> = stream::iter(names)
+        let eligible: BTreeMap<_, _> = stream::iter(names)
             .map(|name| async move {
                 let eligible = self
                     .eligible_versions(&name, env, removed, registry_root)
                     .await?
                     .into_iter()
-                    .filter(|version| self.limits.allows(&name, version));
-                let target = newest(eligible);
-                Ok::<_, jdx_err::Report>((name, target))
+                    .filter(|version| self.limits.allows(&name, version))
+                    .collect_vec();
+                Ok::<_, jdx_err::Report>((name, eligible))
             })
             .buffer_unordered(8)
             .try_collect()
@@ -486,8 +493,11 @@ impl ProjectLock {
             let mut result = text.clone();
             deps.sort_by_key(|dep| std::cmp::Reverse(dep.span.start));
             for dep in deps {
-                if let Some(Some(target)) = targets.get(&dep.name)
-                    && let Some((to, breaking)) = bump(&dep.current, target, cargo)
+                let versions = eligible.get(&dep.name).into_iter().flatten();
+                let versions =
+                    versions.filter(|version| self.may_bump_to(&dep.name, &dep.current, version));
+                if let Some(target) = newest(versions.cloned())
+                    && let Some((to, breaking)) = bump(&dep.current, &target, cargo)
                 {
                     let quote = &text[dep.span.start..dep.span.start + 1];
                     result.replace_range(dep.span, &format!("{quote}{to}{quote}"));
@@ -618,6 +628,11 @@ impl Plan {
         &self.files
     }
 
+    /// The same, for a plan that edits files by itself.
+    pub(super) fn into_files(self) -> BTreeMap<PathBuf, (String, String)> {
+        self.files
+    }
+
     pub(super) fn planned_changes(&self) -> Vec<super::PlannedChange> {
         self.changes
             .iter()
@@ -641,15 +656,20 @@ impl Plan {
         pr: Option<(&Path, &BTreeSet<PathBuf>)>,
     ) -> Result<Option<(PathBuf, String)>> {
         lock.check_files()?;
-        // Bundler's lockfile is written last, and only over the one it read. uv
-        // writes its own only when it is done.
-        let isolated = lock.verifies_cargo() || matches!(lock.provider, "bundler" | "uv");
+        // Bundler's lockfile is written last, and only over the one it read. uv and
+        // Poetry write theirs only when they are done.
+        let isolated =
+            lock.verifies_cargo() || matches!(lock.provider, "bundler" | "uv" | "poetry");
         let original = if isolated {
             None
         } else {
             Some(std::fs::read(&lock.lockfile)?)
         };
         let edited = Edits::apply(&self.files)?;
+        let lock = &ProjectLock {
+            raised: self.raised.clone(),
+            ..lock.clone()
+        };
         let result = super::run_updates(std::slice::from_ref(lock), &[], pr).await;
         let verified = match result {
             Ok(verified) => verified,

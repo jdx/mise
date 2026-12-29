@@ -12,7 +12,7 @@ use super::super::super::roots::{
 };
 use super::super::evaluations::Reads;
 use super::super::project::{self, Location, Project};
-use super::super::{authorize, ensure_enabled, parse_reference, separate};
+use super::super::{authorize, ensure_enabled, lock as flake_lock, parse_reference, separate};
 use super::slots;
 use crate::config::Config;
 use crate::file::display_path;
@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
-use std::io::{self, Write};
+use std::io::{self, Read as _, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -208,6 +208,8 @@ impl Stamp {
     }
 }
 
+/// What is at `path`. Of all that is no directory or link, only a regular file
+/// is read: a pipe would keep the prompt waiting.
 fn inspect(path: &Path) -> (State, Option<Stamp>) {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
@@ -225,13 +227,27 @@ fn inspect(path: &Path) -> (State, Option<Stamp>) {
         State::Dir
     } else if meta.is_symlink() {
         path.read_link().map_or(State::Unknown, State::Link)
+    } else if meta.is_file()
+        && let Ok(Some(file)) = flake_lock::open_regular(path, rustix::fs::OFlags::NOFOLLOW)
+    {
+        return read_file(file).unwrap_or((State::Unknown, Some(Stamp::new(&meta))));
     } else {
-        fs::read(path).map_or(State::Unknown, |contents| State::File {
-            sha256: hex::encode(Sha256::digest(contents)),
-            executable: meta.mode() & 0o100 != 0,
-        })
+        State::Unknown
     };
     (state, Some(Stamp::new(&meta)))
+}
+
+/// The state and stamp of an open file, which can have replaced the one that
+/// was at its path a moment ago.
+fn read_file(mut file: fs::File) -> io::Result<(State, Option<Stamp>)> {
+    let meta = file.metadata()?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)?;
+    let state = State::File {
+        sha256: hex::encode(Sha256::digest(contents)),
+        executable: meta.mode() & 0o100 != 0,
+    };
+    Ok((state, Some(Stamp::new(&meta))))
 }
 
 /// Whether a flake is likely to load a file of this name. The source root
@@ -498,17 +514,21 @@ impl Prepared {
     }
 
     /// Tells the session of an activated terminal that `warning` was shown. It
-    /// is for this shell and this lock in the terminal of the Unix session
-    /// `session`: another terminal can inherit the variable that has the mark,
-    /// and a project can set that variable.
+    /// is for this shell and `flake.lock` as it is now, in the terminal of the
+    /// Unix session `session`: another terminal can inherit the variable that
+    /// has the mark, and a project can set that variable.
     fn mark(&self, warning: &str, session: i32) -> String {
-        let is_current = self
-            .lock_file()
-            .is_some_and(|lock| lock.is_current(&self.root));
+        let lock = match flake_lock::contents(&self.dir.join("flake.lock")) {
+            Ok(Some(contents)) => hex::encode(Sha256::digest(contents)),
+            Ok(None) => String::new(),
+            // It can be any lock, so no mark is like another one.
+            Err(_) => new_secret(),
+        };
         let mut sha = Sha256::new();
         sha.update(self.secret.as_bytes());
         sha.update(session.to_le_bytes());
-        sha.update([u8::from(is_current)]);
+        sha.update(lock.as_bytes());
+        sha.update([0]);
         sha.update(warning.as_bytes());
         hex::encode(&sha.finalize()[..16])
     }
@@ -682,7 +702,7 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     if !prepared.separate.is_empty() && !can_warn {
         return Ok(Activation {
             notices: vec![not_shown(&shell).into()],
-            watch,
+            watch: watch.map(Watch::without_shell),
             ..Default::default()
         });
     }
@@ -1032,7 +1052,15 @@ mod tests {
         assert_eq!(install("a.drv").mark("pin", 1), mark);
 
         lock("{ \"nodes\": { } }");
-        assert_ne!(first.mark("pin", 1), mark);
+        let edited = first.mark("pin", 1);
+        assert_ne!(edited, mark);
+        assert_eq!(first.mark("pin", 1), edited);
+        // Edited again before the shell is prepared again.
+        lock("{ \"nodes\": { }, \"version\": 7 }");
+        assert!(![&mark, &edited].contains(&&first.mark("pin", 1)));
+        fs::remove_file(dir.join("flake.lock")).unwrap();
+        assert!(![&mark, &edited].contains(&&first.mark("pin", 1)));
+        lock("{ \"nodes\": { } }");
         let changed = install("a.drv").mark("pin", 1);
         assert_ne!(changed, mark);
         assert_ne!(install("b.drv").mark("pin", 1), changed);
@@ -1042,6 +1070,77 @@ mod tests {
         assert_eq!(first.mark("pin", 1), mark);
         guess.secret.clear();
         assert_ne!(guess.mark("pin", 1), mark);
+    }
+
+    /// The prompt must not wait for a file that became a pipe.
+    #[test]
+    fn a_file_that_became_a_pipe_has_changed() {
+        let (_tmp, dir) = root();
+        for name in ["flake.nix", "flake.lock", "shell.nix"] {
+            write(&dir.join(name), "{ }");
+        }
+        let record = prepared(&dir, reads(&["shell.nix"], &[]));
+        assert_eq!(record.changed(), None);
+        let changed = || {
+            let (record, (send, changed)) = (record.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || send.send(record.changed().map(str::to_string)));
+            changed
+                .recv_timeout(Duration::from_secs(20))
+                .expect("waits for the file")
+        };
+        for name in ["flake.nix", "flake.lock", "shell.nix"] {
+            let path = dir.join(name);
+            fs::remove_file(&path).unwrap();
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            assert_eq!(changed().as_deref(), Some(name));
+            // One that was there before evaluation is not known either.
+            assert_eq!(inspect(&path).0, State::Unknown);
+            fs::remove_file(&path).unwrap();
+            write(&path, "{ }");
+            assert_eq!(changed(), None);
+        }
+    }
+
+    /// The prompt must not wait for a lock that is no regular file.
+    #[test]
+    fn a_lock_that_cannot_be_read_is_new_each_time() {
+        let (_tmp, root) = root();
+        write(&root.join("flake.nix"), "{ }");
+        let path = root.join("flake.lock");
+        let record = prepared(&root, reads(&[], &[]));
+        let mark = || {
+            let (record, (send, marks)) = (record.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || send.send(record.mark("pin", 1)));
+            marks
+                .recv_timeout(Duration::from_secs(20))
+                .expect("waits for the lock")
+        };
+        let link_to = |target: &Path| {
+            let _ = fs::remove_file(&path);
+            std::os::unix::fs::symlink(target, &path).unwrap();
+        };
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_ne!(mark(), mark());
+        let pipe = root.join("pipe");
+        fs::rename(&path, &pipe).unwrap();
+        for target in [&pipe, Path::new("/dev/zero"), &root, &path] {
+            link_to(target);
+            assert_ne!(mark(), mark(), "{}", target.display());
+        }
+
+        let real = root.join("real.lock");
+        write(&real, "{ }");
+        link_to(&real);
+        let linked = mark();
+        assert_eq!(mark(), linked);
+        let file = fs::File::options().write(true).open(&real).unwrap();
+        file.set_len(4 << 20).unwrap();
+        assert_eq!(mark(), mark());
+        file.set_len((4 << 20) + 1).unwrap();
+        assert_ne!(mark(), mark());
+        fs::remove_file(&path).unwrap();
+        write(&path, "{ }");
+        assert_eq!(mark(), linked);
     }
 
     #[test]

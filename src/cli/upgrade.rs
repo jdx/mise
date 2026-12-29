@@ -288,11 +288,12 @@ pub(crate) struct Upgrade {
     /// force-pushes the same branch and rewrites the open pull request instead
     /// of opening another.
     /// A run that changes nothing closes the pull request mise opened once
-    /// every file its commit changed is the same on the base branch, unless
-    /// the pull request also carries commits the base lacks. A branch
-    /// whose tip is not mise's own commit, such as a fix someone pushed or an
-    /// amended commit with changed files, is left alone until it is deleted.
-    /// An amend that changes only the message is replaced.
+    /// merging it would change nothing on the base branch, unless the pull
+    /// request also carries commits the base lacks. A branch with commits mise
+    /// did not make, such as a fix someone pushed or an amended commit with
+    /// changed files, is left alone until it is deleted. An amend that changes
+    /// only the message is replaced, and so is a clean merge of the base
+    /// branch, as GitHub's "Update branch" button makes.
     /// Only project config is upgraded, as with `--no-global`, and the
     /// versions upgraded from stay installed: the checkout is left as it was,
     /// and the upgrade lives on the branch.
@@ -386,6 +387,20 @@ pub(crate) struct Upgrade {
     /// push to the default branch.
     #[usage(long, requires = "pr", conflicts = ["pr_rebase"])]
     pr_conflicts: bool,
+
+    /// With --pr, only update packages that have a known vulnerability
+    ///
+    /// Each group opens a pull request with the packages that an advisory on
+    /// OSV.dev affects and a release fixes, on a branch of its own that ends in
+    /// `--security`, or in `--security--<provider>/<package>` for a breaking
+    /// update that the group separates. The group's regular pull requests stay as they are, and an
+    /// update one of them has already is left out. The group's settings apply,
+    /// and a fix that one of them holds back is reported. Only cargo, npm, uv,
+    /// bundler, go, composer, nuget and github-actions packages are looked up; for
+    /// tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr
+    /// --daily-security` writes runs this every day.
+    #[usage(long, requires = "pr", conflicts = ["pr_rebase", "pr_conflicts"])]
+    pr_security: bool,
 
     /// Branch the pull request targets [default: the current branch]
     #[usage(long, requires = "pr", value_name = "BRANCH")]
@@ -797,6 +812,7 @@ impl Upgrade {
                     rebase: self.pr_rebase.take(),
                     rebase_report: self.pr_rebase_report.take(),
                     conflicts: self.pr_conflicts,
+                    security: self.pr_security,
                     base: self.pr_base.take(),
                     dry_run: self.dry_run,
                     json: self.json,
@@ -836,8 +852,12 @@ impl Upgrade {
             self.check_group_flags()?;
             return Ok(declared);
         }
-        if !self.group.is_empty() || self.json {
-            let flag = if self.json { "--json" } else { "--group" };
+        if !self.group.is_empty() || self.json || self.pr_security {
+            let flag = match self.json {
+                true => "--json",
+                false if self.pr_security => "--pr-security",
+                false => "--group",
+            };
             jdx_err::bail!(
                 "{flag} works on groups, and {} asks for one pull request instead",
                 self.group_flag().unwrap_or("this run")
@@ -912,6 +932,8 @@ impl Upgrade {
                 tools: true,
                 upgrades,
                 retire: false,
+                resolved: false,
+                label: None,
                 carries: vec![],
                 updates: vec![],
                 unplanned: false,
@@ -2702,7 +2724,12 @@ impl Upgrade {
                 );
                 continue;
             }
-            if opts_with_effective_before_date.before_date.is_none() {
+            // A cutoff that is not in the past hides no release. That is what
+            // `--minimum-release-age 0s` resolves to; the setting gives none.
+            if opts_with_effective_before_date
+                .before_date
+                .is_none_or(|before| before >= crate::duration::process_now())
+            {
                 continue;
             }
             // The raw age value for display: a cutoff already present in

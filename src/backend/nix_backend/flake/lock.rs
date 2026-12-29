@@ -15,6 +15,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// jdix evaluates no flake with a larger `flake.lock`.
+const MAX_LOCK_BYTES: u64 = 4 << 20;
+
 pub struct LockRequest {
     pub reference: String,
     /// `None` keeps every input that still matches its declaration. An empty
@@ -324,10 +327,11 @@ pub(super) fn command(project: &Project, dir: &Path) -> String {
 }
 
 /// A flake in Git sees only files in the index. mise leaves the index alone.
+/// Some projects ignore flake.lock, which `git add` refuses without -f.
 fn warn_untracked(project: &Project, dir: &Path) -> Result<()> {
     if project.is_untracked(&project.flake_dir.join("flake.lock"))? {
         warn!(
-            "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add flake.lock`",
+            "{} is not in the Git index, so the flake cannot use it. Run `git -C {} add -f flake.lock`",
             display_path(dir.join("flake.lock")),
             quoted(&dir.to_string_lossy())
         );
@@ -354,13 +358,44 @@ fn read(path: &Path) -> Result<Option<String>> {
 
 /// [read] with `flags`. Without `NOFOLLOW`, a link to a regular file will do.
 fn read_with(path: &Path, flags: rustix::fs::OFlags) -> Result<Option<String>> {
+    let Some(mut file) = open_regular(path, flags)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .wrap_err_with(|| format!("reading {}", display_path(path)))?;
+    Ok(Some(text))
+}
+
+/// What the lock at `path` holds, for the prompt: a link to one will do, and
+/// anything that could keep the prompt waiting is an error. `None` if it is
+/// missing.
+pub(super) fn contents(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(file) = open_regular(path, rustix::fs::OFlags::empty())? else {
+        return Ok(None);
+    };
+    let mut contents = Vec::new();
+    file.take(MAX_LOCK_BYTES + 1)
+        .read_to_end(&mut contents)
+        .wrap_err_with(|| format!("reading {}", display_path(path)))?;
+    ensure!(
+        contents.len() as u64 <= MAX_LOCK_BYTES,
+        "{} is too large",
+        display_path(path)
+    );
+    Ok(Some(contents))
+}
+
+/// Open the regular file at `path` with `flags`, without waiting for the other
+/// end of a pipe. `None` if there is nothing.
+pub(super) fn open_regular(path: &Path, flags: rustix::fs::OFlags) -> Result<Option<File>> {
     use rustix::{
         fs::{Mode, OFlags, open},
         io::Errno,
     };
     let context = || format!("reading {}", display_path(path));
     let flags = flags | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let mut file = match open(path, flags, Mode::empty()) {
+    let file = match open(path, flags, Mode::empty()) {
         Ok(file) => File::from(file),
         Err(Errno::NOENT) => return Ok(None),
         Err(Errno::LOOP) => bail!("{} is not a regular file", display_path(path)),
@@ -371,9 +406,7 @@ fn read_with(path: &Path, flags: rustix::fs::OFlags) -> Result<Option<String>> {
         "{} is not a regular file",
         display_path(path)
     );
-    let mut text = String::new();
-    file.read_to_string(&mut text).wrap_err_with(context)?;
-    Ok(Some(text))
+    Ok(Some(file))
 }
 
 /// Open `dir` and lock it against other updates until the file is dropped, as

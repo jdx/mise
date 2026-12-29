@@ -4,7 +4,7 @@ mod bump;
 mod cargo_lock;
 mod ci;
 mod clauses;
-mod composer;
+pub(in crate::cli) mod composer;
 mod custom;
 mod exempt;
 mod flakes;
@@ -18,12 +18,15 @@ pub(in crate::cli) use custom::try_upgrade_hook;
 pub(in crate::cli) mod group;
 mod helm;
 mod inputs;
+mod known;
 pub(in crate::cli) mod limits;
 mod maven;
 mod nuget;
 mod pins;
 pub(in crate::cli) mod planner;
+mod poetry;
 mod python;
+mod requirements;
 pub(in crate::cli) mod submodules;
 mod terraform;
 mod tools;
@@ -83,10 +86,13 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 /// Select terraform explicitly to update .terraform.lock.hcl files here and in
 /// subdirectories. Add --bump to raise provider and module constraints in *.tf
 /// files. Neither Terraform nor OpenTofu is run.
+/// Select pip explicitly to update the versions pinned in requirements files.
+/// pip finds the releases for files that you write yourself. pip-compile or uv
+/// write theirs again, and uv does so without pip.
 /// Configure additional providers with [deps.<name>.upgrade] in mise.toml.
 /// Looks for each manifest and lockfile together in the current directory.
 /// Go updates go.mod and go.sum together, with workspace mode disabled.
-/// Bundler, Cargo, Go and uv run in the mise environment. The npm provider uses embedded
+/// Bundler, Cargo, Go, Poetry and uv run in the mise environment. The npm provider uses embedded
 /// aube for npm, pnpm, Bun, Yarn and aube lockfiles. No external JavaScript
 /// package manager is required. This does not install packages or upgrade tools.
 ///
@@ -108,7 +114,7 @@ pub(super) struct DepsUpgrade {
 
     /// Limit updates to releases older than a duration (7d) or published by a date (2026-01-01)
     ///
-    /// Uses uv and embedded aube's age policies. Checks new Cargo.lock entries
+    /// Uses the age policies of uv, Poetry and embedded aube. Checks new Cargo.lock entries
     /// against crates.io and retries young releases with cargo update --precise.
     /// Goes by the dates of Go's module proxy for Go modules, also those that
     /// other modules require, and holds back a release that needs a younger one.
@@ -119,25 +125,25 @@ pub(super) struct DepsUpgrade {
     ///
     /// Requires an explicit provider. Keeps bare Cargo requirements, and any in
     /// pyproject.toml and a Gemfile, that already accept the new release. Skips
-    /// path, git and, except for Bundler, Terraform and uv, complex ranges.
-    /// Bundler runs the Gemfile to find the releases, and uv can run the build
-    /// code of a package that has no wheel, also with --dry-run.
+    /// path, git and, except for Bundler, Poetry, Terraform and uv, complex ranges.
+    /// Bundler runs the Gemfile to find the releases, and Poetry and uv can
+    /// run the build code of a package that has no wheel, also with --dry-run.
     /// Moves Go modules to new major versions, which have paths of their own,
     /// and changes the imports to match.
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, Poetry, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm or terraform (repeatable)
+    /// Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm, terraform or pip (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
     /// Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
     ///
-    /// A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle, uv and planners, such as `aws-*`, and an
+    /// A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle, Poetry, uv and planners, such as `aws-*`, and an
     /// exact name for github-actions, docker, kubernetes, helm, git-submodule, nix
     /// and terraform.
     /// An update that would still move the package, because another one needs a
@@ -158,6 +164,15 @@ pub(super) struct DepsUpgrade {
     /// `[upgrade_prs]` groups do, rather than pin it to a commit or digest.
     #[usage(skip)]
     keep_tags: bool,
+
+    /// Leave a file alone when updating it takes a breaking release of a package
+    /// that the plan does not list, as a group that separates those does.
+    #[usage(skip)]
+    without_breaking: bool,
+
+    /// Take only the releases that fix an advisory, as `--pr-security` does.
+    #[usage(skip)]
+    security: bool,
 
     /// Exempt a crate, npm, Composer, NuGet, Maven or Gradle package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
@@ -190,12 +205,12 @@ pub(super) struct DepsUpgrade {
     /// was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
-    /// that changes nothing closes the pull request mise opened once every
-    /// file its commit changed is the same on the base branch, unless the pull
-    /// request also carries commits the base lacks. A branch whose tip
-    /// is not mise's own commit, such as an amend with changed files, is left
-    /// alone until it is deleted. An amend that changes only the message is
-    /// replaced.
+    /// that changes nothing closes the pull request mise opened once merging it
+    /// would change nothing on the base branch, unless the pull request also
+    /// carries commits the base lacks. A branch with commits mise did not make,
+    /// such as an amend with changed files, is left alone until it is deleted.
+    /// An amend that changes only the message is replaced, and so is a clean
+    /// merge of the base branch, as GitHub's "Update branch" button makes.
     ///
     /// Needs a clean working tree and a token for the service the project is
     /// on, as `mise upgrade --pr` does. Experimental.
@@ -299,6 +314,8 @@ impl DepsUpgrade {
             retire: false,
             carries: vec![],
             updates: vec![],
+            resolved: false,
+            label: None,
             unplanned: false,
             group: None,
             rebase: None,
@@ -343,7 +360,7 @@ impl DepsUpgrade {
                 ..Default::default()
             }));
         }
-        if self.provider.as_deref() == Some("uv") {
+        if self.provider.as_deref().is_some_and(python::names) {
             for name in &mut self.package {
                 *name = python::normalize(name);
             }
@@ -410,7 +427,7 @@ impl DepsUpgrade {
         }
         if self.bump {
             if !self.provider.as_deref().is_some_and(bumps) {
-                bail!("--bump requires the cargo, npm, go, bundler or uv provider")
+                bail!("--bump requires the cargo, npm, go, bundler, uv or poetry provider")
             }
             let lock = &mut locks[0];
             let go = lock.provider == "go";
@@ -466,7 +483,7 @@ impl DepsUpgrade {
         }
         if !self.package.is_empty() {
             if !self.provider.as_deref().is_some_and(refreshes_by_name) {
-                bail!("--package requires cargo, bundler, go, uv or --bump");
+                bail!("--package requires cargo, bundler, go, uv, poetry or --bump");
             }
             locks[0].select(self.package)?;
         } else if !limits.is_empty() && !locks[0].leave_out_excluded()? {
@@ -485,6 +502,8 @@ pub(in crate::cli) struct ProjectLock {
     /// The releases that need not be older than `cutoff`.
     fixes: std::sync::Arc<advisories::Fixes>,
     cutoff: Option<jiff::Timestamp>,
+    /// The packages it updates when it is only for ones with an advisory.
+    security: Option<BTreeSet<String>>,
     /// The packages it leaves alone, and the releases it may take of others.
     limits: std::sync::Arc<Limits>,
     /// The Go modules to update, or none for all of them.
@@ -494,6 +513,9 @@ pub(in crate::cli) struct ProjectLock {
     within_major: bool,
     /// The major versions Go modules move to, in place of the usual update.
     majors: Option<std::sync::Arc<go_majors::MajorPlan>>,
+    /// The lockfile of the lookup that raised requirements to a release that need not
+    /// be older than `cutoff`, which the update that follows has to take too.
+    raised: Option<std::sync::Arc<exempt::Raised>>,
     command: DepsCommand,
 }
 
@@ -501,7 +523,12 @@ pub(in crate::cli) struct ProjectLock {
 /// than refresh every package.
 fn install_instead_of_update(cmd: &mut DepsCommand) {
     cmd.args[1] = "install".into();
-    cmd.args.retain(|arg| arg != "--no-save");
+    // Without the packages an update names, which an install would add.
+    let mut at = 0;
+    cmd.args.retain(|arg| {
+        at += 1;
+        arg != "--no-save" && (at <= 2 || arg.starts_with('-'))
+    });
     cmd.description = cmd
         .description
         .replace("aube update", "aube install")
@@ -548,7 +575,7 @@ impl ProjectLock {
     /// package manager that can run code from them does.
     fn check_pr_inputs(&self) -> Result<()> {
         match self.provider {
-            "bundler" | "uv" => self.check_committed(),
+            "bundler" | "uv" | "poetry" => self.check_committed(),
             _ => Ok(()),
         }
     }
@@ -571,7 +598,7 @@ impl ProjectLock {
     /// Has a manager that keeps a locked version while it can take the packages
     /// `plan` raised to their new releases, and leave the others.
     fn refresh_bumped(&mut self, plan: &bump::Plan) -> Result<()> {
-        if !matches!(self.provider, "bundler" | "uv") {
+        if !matches!(self.provider, "bundler" | "uv" | "poetry") {
             return Ok(());
         }
         let names: BTreeSet<_> = plan.changes.iter().map(|c| c.name.clone()).collect();
@@ -585,14 +612,15 @@ impl ProjectLock {
         Ok(())
     }
 
-    /// Updates only `packages`, for a provider that `refreshes_by_name`.
+    /// Updates only `packages`, for a provider that `refreshes_by_name`, or for npm
+    /// the ones with an advisory.
     fn select(&mut self, packages: Vec<String>) -> Result<()> {
         let cmd = &mut self.command;
         if self.provider == "go" {
             cmd.args.truncate(1);
             cmd.description = "go get".to_owned();
         }
-        if self.provider == "uv" {
+        if python::names(self.provider) {
             let mut flags = vec![];
             for package in packages {
                 if package.is_empty()
@@ -603,7 +631,15 @@ impl ProjectLock {
                 {
                     bail!("invalid Python package name {package:?}");
                 }
-                flags.push(format!("--upgrade-package={package}"));
+                flags.push(match self.provider {
+                    "uv" => format!("--upgrade-package={package}"),
+                    _ => package,
+                });
+            }
+            if self.provider == "poetry" {
+                describe(&mut cmd.description, &format!(" {}", flags.join(" ")));
+                cmd.args.extend(flags);
+                return Ok(());
             }
             cmd.description = cmd.description.replace("--upgrade", &flags.join(" "));
             cmd.args.truncate(1);
@@ -611,8 +647,20 @@ impl ProjectLock {
             return Ok(());
         }
         // Bundler also updates what the named gems share with others.
-        let conservative = self.provider == "bundler" && !self.limits.is_empty();
+        let conservative =
+            self.provider == "bundler" && (self.security.is_some() || !self.limits.is_empty());
         for package in packages {
+            if self.provider == "npm" {
+                if package.is_empty()
+                    || package.starts_with(['-', '.'])
+                    || package.contains(|c: char| c.is_whitespace() || c == '=')
+                {
+                    bail!("invalid package name {package:?}");
+                }
+                describe(&mut cmd.description, &format!(" {package}"));
+                cmd.args.push(package);
+                continue;
+            }
             if self.provider == "go" {
                 if package.starts_with('-')
                     || matches!(package.as_str(), "all" | "std" | "cmd" | "go" | "toolchain")
@@ -738,6 +786,19 @@ impl ProjectLock {
         }
         let owner = match self.provider {
             "bundler" | "go" => return Ok(cmd),
+            "poetry" => {
+                // An older Poetry ignores the variable that asks for this.
+                if self.cutoff.is_some_and(|cutoff| age::days(cutoff) > 0) {
+                    let asked = query(root, &["config", "solver.min-release-age"]);
+                    asked.map_err(|err| match format!("{err:#}").contains("There is no") {
+                        true => jdx_err::err!(
+                            "--minimum-release-age requires Poetry 2.4 or newer; upgrade it or use --minimum-release-age 0s"
+                        ),
+                        false => err,
+                    })?;
+                }
+                return Ok(cmd);
+            }
             "cargo" => {
                 if self.verifies_cargo() && !resolves_elsewhere(&query(root, &["--version"])?) {
                     let limit = match self.cutoff {
@@ -821,6 +882,11 @@ impl ProjectLock {
         project: &Path,
         members: &[PathBuf],
     ) -> Result<DepsCommand> {
+        if self.security.is_some() {
+            bail!(
+                "a workspace whose projects have a lockfile each cannot update only the packages with an advisory"
+            );
+        }
         let base = workspace.canonicalize()?;
         let mut args = vec![
             "install".to_string(),
@@ -903,10 +969,11 @@ impl ProjectLock {
             cmd.args
                 .insert(1, format!("--lockfile={}", output.display()));
         }
-        execute(&cmd)?;
         if self.provider == "bundler" {
             let copy = dir.join("Gemfile.lock");
-            self.take_gem_fixes(&cmd, &copy, &execute).await?;
+            self.update_gems(&cmd, &copy, &execute).await?;
+        } else {
+            execute(&cmd)?;
         }
         if tidy {
             // go get leaves checksums in go.sum that nothing uses any more.
@@ -1217,6 +1284,20 @@ impl Planned {
         }
     }
 
+    /// Whether this update has to run before `lock` refreshes the same lockfile. A
+    /// bump of a gem to a release that is too young works only from the lockfile it
+    /// was planned with.
+    fn goes_before(&self, lock: &ProjectLock) -> bool {
+        match &self.edit {
+            PlannedEdit::Bump(bump) => {
+                lock.provider == "bundler"
+                    && bump.0.lockfile == lock.lockfile
+                    && bump.1.raised.is_some()
+            }
+            PlannedEdit::Majors(_) | PlannedEdit::Files(..) => false,
+        }
+    }
+
     async fn apply(
         &self,
         pr: Option<(&Path, &BTreeSet<PathBuf>)>,
@@ -1248,19 +1329,22 @@ const NPM_LOCKS: &[&str] = &[
 
 /// Whether `provider`, a built-in package manager, can raise requirements.
 fn bumps(provider: &str) -> bool {
-    matches!(provider, "cargo" | "npm" | "go" | "bundler" | "uv")
+    matches!(
+        provider,
+        "cargo" | "npm" | "go" | "bundler" | "uv" | "poetry"
+    )
 }
 
 /// Whether finding releases for `provider` can run code from them: its package
 /// manager builds one without a wheel to read what that requires.
 pub(in crate::cli) fn builds_releases(provider: &str) -> bool {
-    matches!(provider, "uv")
+    matches!(provider, "uv" | "poetry" | "pip")
 }
 
 /// Whether `provider`, a built-in package manager, can refresh its lockfile for
 /// some packages only.
 fn refreshes_by_name(provider: &str) -> bool {
-    matches!(provider, "cargo" | "bundler" | "go" | "uv")
+    matches!(provider, "cargo" | "bundler" | "go" | "uv" | "poetry")
 }
 
 /// The built-in package managers: each one's manifest and lockfiles.
@@ -1270,6 +1354,7 @@ const BUILT_IN: &[(&str, &str, &[&str])] = &[
     ("go", "go.mod", &["go.sum"]),
     ("bundler", "Gemfile", &["Gemfile.lock"]),
     ("uv", "pyproject.toml", &["uv.lock"]),
+    ("poetry", "pyproject.toml", &["poetry.lock"]),
 ];
 
 /// Discover once, before the tool upgrade, so the PR's file list and the
@@ -1322,6 +1407,12 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             npm_lock.unwrap_or("package-lock.json"),
         ),
         ("uv", &["lock", "--upgrade"], "pyproject.toml", "uv.lock"),
+        (
+            "poetry",
+            &["update", "--lock"],
+            "pyproject.toml",
+            "poetry.lock",
+        ),
     ] {
         if only.is_some_and(|name| name != provider) {
             continue;
@@ -1392,9 +1483,11 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
             limits: Default::default(),
+            security: None,
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             cutoff,
             provider,
             manifest,
@@ -1441,9 +1534,11 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
         }
     }
     let mut owned = BTreeSet::new();
-    for path in locks
-        .iter()
-        .flat_map(|lock| [&lock.manifest, &lock.lockfile])
+    // uv and Poetry have the same manifest, which neither writes here.
+    let manifests: BTreeSet<_> = locks.iter().map(|lock| &lock.manifest).collect();
+    for path in manifests
+        .into_iter()
+        .chain(locks.iter().map(|lock| &lock.lockfile))
         .chain(custom.iter().flat_map(|provider| provider.files.iter()))
     {
         if !owned.insert(dunce::canonicalize(path)?) {
@@ -1484,19 +1579,29 @@ pub(in crate::cli) async fn update(upgrades: &Upgrades, dry_run: bool) -> Result
 }
 
 /// Runs every update: lockfile refreshes and custom providers first, then
-/// the planned edits. Returns the Cargo.lock a release age check verified.
+/// the planned edits. A refresh that would keep one of those from working goes last. Returns the Cargo.lock a release age check verified.
 pub(in crate::cli) async fn run_all(
     upgrades: &Upgrades,
     pr: Option<(&Path, &BTreeSet<PathBuf>)>,
 ) -> Result<Option<(PathBuf, String)>> {
     let mut verified = None;
-    if !upgrades.locks.is_empty() || !upgrades.custom.is_empty() {
-        verified = run_updates(&upgrades.locks, &upgrades.custom, pr).await?;
+    let (after_bump, locks): (Vec<_>, Vec<_>) = (upgrades.locks.iter().cloned())
+        .partition(|lock| upgrades.planned.iter().any(|p| p.goes_before(lock)));
+    if !locks.is_empty() || !upgrades.custom.is_empty() {
+        verified = run_updates(&locks, &upgrades.custom, pr).await?;
     }
     for planned in &upgrades.planned {
         if let Some(lock) = planned.apply(pr).await? {
             verified = Some(lock);
         }
+    }
+    for lock in after_bump {
+        if let Some(lock) = lock.without_gone_gems()? {
+            run_updates(&[lock], &[], pr).await?;
+        }
+    }
+    for lock in &upgrades.locks {
+        lock.report_left()?;
     }
     Ok(verified)
 }
@@ -1640,10 +1745,12 @@ pub(in crate::cli) async fn run_updates(
             if kept != updated && std::fs::read_to_string(&lock.lockfile)? == updated {
                 crate::file::write_atomic(&lock.lockfile, &kept)?;
             }
-        } else if lock.provider == "npm" && !lock.limits.is_empty() {
+        } else if lock.provider == "npm" && (lock.security.is_some() || !lock.limits.is_empty()) {
             lock.update_npm(cmd, &env, &remove, execute).await?;
         } else if lock.provider == "uv" {
             lock.update_uv(&cmd, execute).await?;
+        } else if lock.provider == "poetry" && !lock.limits.is_empty() {
+            lock.update_within_limits(|| execute(&cmd))?;
         } else {
             execute(&cmd)?;
         }
@@ -1711,5 +1818,55 @@ mod tests {
         );
         // An empty one means no exceptions, also to aube.
         assert_eq!(own(&[(AGE_EXCEPTIONS, ""), lower]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn an_update_for_advisories_names_its_packages() {
+        let lock = |provider, args: &[&str]| ProjectLock {
+            manifest: "manifest".into(),
+            lockfile: "lockfile".into(),
+            provider,
+            age_exclude: Default::default(),
+            fixes: Default::default(),
+            security: Some(Default::default()),
+            selected: vec![],
+            within_major: false,
+            majors: None,
+            raised: None,
+            limits: Default::default(),
+            cutoff: None,
+            command: DepsCommand {
+                inline: false,
+                program: provider.into(),
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                env: Default::default(),
+                cwd: None,
+                description: args.join(" "),
+            },
+        };
+        let select = |mut lock: ProjectLock, packages: &[&str]| {
+            let packages = packages.iter().map(|p| p.to_string()).collect();
+            lock.select(packages).map(|()| lock.command)
+        };
+        let uv = select(lock("uv", &["lock", "--upgrade"]), &["a", "b"]).unwrap();
+        assert_eq!(
+            uv.args,
+            ["lock", "--upgrade-package=a", "--upgrade-package=b"]
+        );
+        assert_eq!(uv.description, uv.args.join(" "));
+
+        let update = ["aube", "update", "--no-save", "--lockfile-only"];
+        let mut npm = select(lock("npm", &update), &["@acme/a", "b"]).unwrap();
+        assert_eq!(
+            npm.args[2..],
+            ["--no-save", "--lockfile-only", "@acme/a", "b"]
+        );
+        // An install would add the packages it names.
+        install_instead_of_update(&mut npm);
+        assert_eq!(npm.args, ["aube", "install", "--lockfile-only"]);
+
+        for name in ["", "-g", "./a", "a b", "a=1"] {
+            assert!(select(lock("npm", &update), &[name]).is_err(), "{name:?}");
+        }
     }
 }

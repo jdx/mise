@@ -6,13 +6,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
+use futures_util::{StreamExt, stream};
 use itertools::Itertools;
 use jdx_err::{Result, bail, err};
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use super::{DepsCommand, ProjectLock};
+use super::{DepsCommand, ProjectLock, bump};
 use crate::audit::Release;
 use crate::cli::upgrade_pr::links::Source;
 use crate::cli::upgrade_pr::lock_changes::{all_packages, public_packages};
@@ -39,6 +41,13 @@ struct Exemption {
 /// same one from another index, is another release.
 type LockedRelease = (String, String, Option<String>);
 
+/// A lockfile before and after a lookup of newer releases for `--bump`.
+#[derive(Debug)]
+pub(super) struct Raised {
+    pub before: String,
+    pub after: String,
+}
+
 /// What uv may take of each package.
 type Exemptions = BTreeMap<String, Exemption>;
 
@@ -62,16 +71,37 @@ impl ProjectLock {
             return self.update_within_limits(|| execute(cmd));
         };
         let before = std::fs::read_to_string(&self.lockfile)?;
-        let held = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
+        let mut held = self.locked_after(&before, cutoff).unwrap_or_else(|err| {
             // uv says itself what is wrong with it.
             debug!("could not read {}: {err:#}", self.lockfile.display());
             Default::default()
         });
         let locked = all_packages(&self.lockfile, &before).unwrap_or_default();
         let public = public_packages(&self.lockfile, &before).unwrap_or_default();
+        let mut raised = BTreeSet::new();
+        if let Some(lookup) = &self.raised {
+            // uv cannot do without these, as the project now requires them.
+            for (name, mut fix) in self.locked_after(&lookup.after, cutoff)? {
+                let package = (name, fix.version.clone());
+                let Some(release) = self.release(&fix.version) else {
+                    continue;
+                };
+                if !self.is_fix(&package.0, &package.1) || locked.contains(&package) {
+                    continue;
+                }
+                let name = package.0;
+                fix.is_locked = false;
+                fix.can_pin = self.can_pin(&locked, &name, &release);
+                if let Some(kept) = held.get(&name) {
+                    fix.published = fix.published.max(kept.published);
+                }
+                raised.insert(name.clone());
+                held.insert(name, fix);
+            }
+        }
         let mut fixes = BTreeMap::<String, Vec<Exemption>>::new();
         for (name, releases) in &self.fixes.releases {
-            if !upgrades(cmd, name) || !self.is_affected(&public, name) {
+            if raised.contains(name) || !upgrades(cmd, name) || !self.is_affected(&public, name) {
                 continue;
             }
             for fix in releases {
@@ -97,6 +127,27 @@ impl ProjectLock {
             }
         }
         self.run_uv(cmd, &before, cutoff, held, fixes, execute)
+    }
+
+    /// What the update after `plan` needs of the lookup that went from `before` to
+    /// `after`: something when that raises a requirement to a fix.
+    pub(super) fn raised(
+        &self,
+        plan: &bump::Plan,
+        before: &str,
+        after: &str,
+    ) -> Result<Option<Arc<Raised>>> {
+        let old = all_packages(&self.lockfile, before)?;
+        let new = all_packages(&self.lockfile, after)?;
+        let has_fix = new.difference(&old).any(|(name, version)| {
+            let mut changes = plan.changes.iter();
+            self.is_fix(name, version) && changes.any(|change| change.name == *name)
+        });
+        let raised = || Raised {
+            before: before.to_string(),
+            after: after.to_string(),
+        };
+        Ok(has_fix.then(|| Arc::new(raised())))
     }
 
     /// Whether the `public` packages of the lockfile still have a version of `name`
@@ -310,6 +361,130 @@ impl ProjectLock {
         Ok(young.map(|p| (p.name, p.version, p.registry)).collect())
     }
 
+    /// This update, without the gems it names that Gemfile.lock has no longer since a
+    /// bump ran. None when it was only for those.
+    pub(super) fn without_gone_gems(mut self) -> Result<Option<Self>> {
+        let locked = std::fs::read_to_string(&self.lockfile)?;
+        let locked = all_packages(&self.lockfile, &locked)?;
+        let is_gone = |gem: &&str| !locked.iter().any(|(name, _)| name == gem);
+        let gone = named_gems(&self.command).filter(is_gone);
+        let gone: BTreeSet<_> = gone.map(String::from).collect();
+        if gone.is_empty() {
+            return Ok(Some(self));
+        }
+        if named_gems(&self.command).count() == gone.len() {
+            return Ok(None);
+        }
+        self.command = without_gems(&self.command, &gone);
+        Ok(Some(self))
+    }
+
+    /// Runs `cmd`, a Bundler update, for the lockfile at `copy`, and takes the gems
+    /// with a fix.
+    pub(super) async fn update_gems(
+        &self,
+        cmd: &DepsCommand,
+        copy: &Path,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<()> {
+        match &self.raised {
+            // Bundler takes a release that is too young when the lockfile has it, but
+            // not when only the Gemfile requires it, or when it is to update the gem.
+            // The lookup has updated these.
+            Some(raised) if std::fs::read_to_string(copy)? == raised.before => {
+                crate::file::write(copy, &raised.after)?;
+                let named = named_gems(cmd).map(String::from).collect();
+                execute(&without_gems(cmd, &named))?;
+            }
+            _ => self.update_locked_gems(cmd, copy, &execute).await?,
+        }
+        self.take_gem_fixes(cmd, copy, execute).await
+    }
+
+    /// Runs `cmd`, a Bundler update, for the lockfile at `copy`. When that fails, a
+    /// gem that is locked at a release that is too young can be why: Bundler leaves
+    /// that release out when it is told to update the gem, and a requirement can rule
+    /// the older ones out. Then the other gems are updated, and such a gem stays.
+    pub(super) async fn update_locked_gems(
+        &self,
+        cmd: &DepsCommand,
+        copy: &Path,
+        execute: impl Fn(&DepsCommand) -> Result<()>,
+    ) -> Result<()> {
+        let before = std::fs::read_to_string(copy)?;
+        let Err(err) = execute(cmd) else {
+            return Ok(());
+        };
+        let Some(cutoff) = self.cutoff else {
+            return Err(err);
+        };
+        let locked = all_packages(copy, &before)?;
+        let cmd = &naming_gems(cmd, locked.into_iter().map(|(name, _)| name).collect());
+        let public = public_packages(copy, &before)?;
+        let named: BTreeSet<_> = named_gems(cmd).collect();
+        let versions = public
+            .iter()
+            .filter(|(name, _, source)| {
+                named.contains(name.as_str()) && *source == Source::RubyGems
+            })
+            .map(|(name, version, _)| (name.clone(), split_platform(version).0.to_string()))
+            .into_group_map();
+        // It can be every gem of the project.
+        let young: BTreeMap<String, Timestamp> = stream::iter(versions)
+            .map(|(name, versions): (String, Vec<String>)| async move {
+                let dates = gem_dates(&name).await;
+                let dates = dates.inspect_err(|err| debug!("{err:#}")).ok()?;
+                let dates = versions.iter().filter_map(|version| dates.get(version));
+                let last = dates.max().filter(|date| **date > cutoff)?;
+                Some((name, *last))
+            })
+            .buffer_unordered(8)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+        if young.is_empty() {
+            return Err(err);
+        }
+        crate::file::write(copy, &before)?;
+        execute(&without_gems(cmd, &young.keys().cloned().collect()))?;
+        // Any of them can have another release, so each gets its own try.
+        let mut stay = vec![];
+        for (name, published) in &young {
+            let before = std::fs::read_to_string(copy)?;
+            // Bundler fails for a gem that an update before this one removed.
+            let locked = all_packages(copy, &before)?;
+            if !locked.iter().any(|(gem, _)| gem == name) {
+                continue;
+            }
+            let others = named_gems(cmd).filter(|other| other != name);
+            let update = without_gems(cmd, &others.map(String::from).collect());
+            let Err(err) = execute(&update) else {
+                continue;
+            };
+            // Age was the reason when it works at the age of the locked release, and
+            // still not without that. It can also have failed only once.
+            crate::file::write(copy, &before)?;
+            let days = Timestamp::now().duration_since(*published).as_hours() / 24;
+            if execute(&with_cooldown(&update, name, days)).is_err() {
+                return Err(err);
+            }
+            crate::file::write(copy, &before)?;
+            let Err(err) = execute(&update) else {
+                continue;
+            };
+            debug!("{name} stays as locked: {err:#}");
+            crate::file::write(copy, &before)?;
+            stay.push(name);
+        }
+        if !stay.is_empty() {
+            info!(
+                "leaving {} as locked: Bundler finds no other release that is old enough",
+                stay.iter().join(", ")
+            );
+        }
+        Ok(())
+    }
+
     /// Moves the gems with a fix that `cmd`, an ordinary Bundler update, left at
     /// an older version in the lockfile at `copy`. Each goes on its own, with a
     /// cooldown that ends when the fix was published.
@@ -322,8 +497,7 @@ impl ProjectLock {
         let Some(cutoff) = self.cutoff else {
             return Ok(());
         };
-        let named = cmd.args.iter().skip_while(|arg| *arg != "--update").skip(1);
-        let only: BTreeSet<_> = named.filter(|arg| !arg.starts_with('-')).collect();
+        let only: BTreeSet<_> = named_gems(cmd).collect();
         // Not the copy, which the update has moved already.
         let locked = std::fs::read_to_string(&self.lockfile)?;
         let public = public_packages(&self.lockfile, &locked)?;
@@ -337,7 +511,7 @@ impl ProjectLock {
         };
         for (name, fixes) in &self.fixes.releases {
             if self.limits.excludes(name)
-                || !(only.is_empty() || only.contains(name))
+                || !(only.is_empty() || only.contains(name.as_str()))
                 || !self.is_affected(&public, name)
             {
                 continue;
@@ -584,25 +758,85 @@ impl Gems<'_> {
     }
 
     async fn published(&mut self, name: &str, version: &str) -> Result<Timestamp> {
-        #[derive(Deserialize)]
-        struct Gem {
-            number: String,
-            created_at: Timestamp,
-        }
         if !self.dates.contains_key(name) {
-            let url = format!("https://rubygems.org/api/v1/versions/{name}.json");
-            let gems: Vec<Gem> = HTTP.json(url).await?;
-            let mut dates = BTreeMap::new();
-            for gem in gems {
-                // Each platform has its own date. All have to be old enough.
-                let date = dates.entry(gem.number).or_insert(gem.created_at);
-                *date = gem.created_at.max(*date);
-            }
-            self.dates.insert(name.to_string(), dates);
+            self.dates.insert(name.to_string(), gem_dates(name).await?);
         }
         let date = self.dates[name].get(version).copied();
         date.ok_or_else(|| err!("rubygems.org does not say when {name} {version} was published"))
     }
+}
+
+/// When rubygems.org got each version of a gem.
+async fn gem_dates(name: &str) -> Result<BTreeMap<String, Timestamp>> {
+    #[derive(Deserialize)]
+    struct Gem {
+        number: String,
+        created_at: Timestamp,
+    }
+    let url = format!("https://rubygems.org/api/v1/versions/{name}.json");
+    let gems: Vec<Gem> = HTTP.json(url).await?;
+    let mut dates = BTreeMap::new();
+    for gem in gems {
+        // Each platform has its own date. All have to be old enough.
+        let date = dates.entry(gem.number).or_insert(gem.created_at);
+        *date = gem.created_at.max(*date);
+    }
+    Ok(dates)
+}
+
+/// `cmd`, a Bundler update, with the names of all `locked` gems when it has none.
+fn naming_gems(cmd: &DepsCommand, locked: BTreeSet<String>) -> DepsCommand {
+    let mut cmd = cmd.clone();
+    if named_gems(&cmd).next().is_none()
+        && let Some(at) = cmd.args.iter().position(|arg| arg == "--update")
+    {
+        cmd.args.splice(at + 1..at + 1, locked);
+    }
+    cmd
+}
+
+/// The gems that `cmd`, a Bundler update, names. None when it is for all.
+fn named_gems(cmd: &DepsCommand) -> impl Iterator<Item = &str> {
+    let args = cmd.args.iter().map(String::as_str);
+    let named = args.skip_while(|arg| *arg != "--update").skip(1);
+    named.filter(|arg| !arg.starts_with('-'))
+}
+
+/// `cmd`, a Bundler update of some gems, without those in `names`. With none left it
+/// only makes the lockfile match the Gemfile.
+fn without_gems(cmd: &DepsCommand, names: &BTreeSet<String>) -> DepsCommand {
+    let left = named_gems(cmd).filter(|name| !names.contains(*name));
+    let left = left.map(String::from).collect_vec();
+    let mut without = cmd.clone();
+    let at = cmd.args.iter().position(|arg| arg == "--update");
+    let mut options = without.args.split_off(at.unwrap_or(cmd.args.len()));
+    options.retain(|arg| arg.starts_with('-') && arg != "--update");
+    if !left.is_empty() {
+        without.args.push("--update".into());
+        without.args.extend(left.iter().cloned());
+    }
+    without.args.extend(options);
+    let cutoff = cmd.description.find(" (release cutoff");
+    let cutoff = cutoff.map_or("", |at| &cmd.description[at..]);
+    let update = match left.is_empty() {
+        true => String::new(),
+        false => format!(" --update {}", left.join(" ")),
+    };
+    without.description = format!("bundle lock{update}{cutoff}");
+    without
+}
+
+/// `cmd`, a Bundler update of `name` that failed, with a cooldown of `days` and no
+/// other change.
+fn with_cooldown(cmd: &DepsCommand, name: &str, days: i64) -> DepsCommand {
+    let mut cmd = cmd.clone();
+    for arg in &mut cmd.args {
+        if arg.starts_with("--cooldown=") {
+            *arg = format!("--cooldown={days}");
+        }
+    }
+    cmd.description = format!("bundle lock --update {name} (to see why that failed)");
+    cmd
 }
 
 /// `cmd`, a Bundler update, for `name` alone, with a cooldown of `days`.
@@ -772,10 +1006,12 @@ mod tests {
             age_exclude: Default::default(),
             fixes: found.into(),
             cutoff: Some(CUTOFF.parse().unwrap()),
+            security: None,
             limits: Default::default(),
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             command: DepsCommand {
                 program: "uv".into(),
                 args: vec!["lock".into(), "--upgrade".into()],
@@ -930,6 +1166,32 @@ mod tests {
         });
         assert_eq!(runs, [until, ""]);
         assert_eq!(read(&lock), before);
+    }
+
+    #[tokio::test]
+    async fn uv_takes_the_fixes_that_the_project_now_requires() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = lock(dir.path(), &[("a", "1.0.1"), ("b", "1.0.1")]);
+        let before = uv_lock(&[("a", "1.0.0", "2025-01-01"), ("b", "1.0.0", "2025-01-01")]);
+        let after = uv_lock(&[("a", "1.0.1", "2026-01-12"), ("b", "1.0.0", "2025-01-01")]);
+        std::fs::write(&lock.manifest, "").unwrap();
+        std::fs::write(&lock.lockfile, &before).unwrap();
+        lock.raised = Some(Arc::new(Raised {
+            before: before.clone(),
+            after: after.clone(),
+        }));
+        let runs = RefCell::new(vec![]);
+        let execute = |cmd: &DepsCommand| {
+            runs.borrow_mut().push(cmd.args[2..].join(" "));
+            Ok(std::fs::write(&lock.lockfile, &after)?)
+        };
+        lock.update_uv(&lock.command, execute).await.unwrap();
+        // Only the one that the lookup moved, in every run.
+        assert_eq!(
+            runs.into_inner(),
+            ["--exclude-newer-package=a=2026-01-12T00:00:01Z"]
+        );
+        assert_eq!(read(&lock), after);
     }
 
     #[test]
@@ -1410,6 +1672,89 @@ mod tests {
             runs,
             [until, until, &format!("--upgrade-package=b {until}")]
         );
+    }
+
+    #[test]
+    fn bundler_updates_the_gems_that_are_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = lock(dir.path(), &[]).command;
+        let args = [
+            "lock",
+            "--cooldown=7",
+            "--update",
+            "a",
+            "b",
+            "--conservative",
+        ];
+        cmd.args = args.map(str::to_string).to_vec();
+        cmd.description = "bundle lock --update a b (release cutoff x)".into();
+        let without = |names: &[&str]| {
+            let names = names.iter().map(|name| name.to_string()).collect();
+            let cmd = without_gems(&cmd, &names);
+            format!("{} | {}", cmd.args.join(" "), cmd.description)
+        };
+        assert_eq!(
+            without(&["a"]),
+            "lock --cooldown=7 --update b --conservative | bundle lock --update b (release cutoff x)"
+        );
+        let naming = |cmd: &DepsCommand, locked: &[&str]| {
+            let locked = locked.iter().map(|name| name.to_string()).collect();
+            naming_gems(cmd, locked).args.join(" ")
+        };
+        // Bundler says that it does not know a.
+        assert_eq!(naming(&cmd, &["b", "c"]), cmd.args.join(" "));
+        let mut all = cmd.clone();
+        all.args = ["lock", "--cooldown=7", "--update"]
+            .map(str::to_string)
+            .to_vec();
+        assert_eq!(naming(&all, &["b", "c"]), "lock --cooldown=7 --update b c");
+        // Without a name, --update is for every gem.
+        assert_eq!(
+            without(&["a", "b"]),
+            "lock --cooldown=7 --conservative | bundle lock (release cutoff x)"
+        );
+    }
+
+    #[test]
+    fn a_refresh_after_a_bump_leaves_out_the_gems_that_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gems = lock(dir.path(), &[]);
+        gems.provider = "bundler";
+        gems.lockfile = dir.path().join("Gemfile.lock");
+        let text = "GEM\n  remote: https://rubygems.org/\n  specs:\n    a (1.0)\n    b (1.0)\n";
+        std::fs::write(&gems.lockfile, text).unwrap();
+        let left = |names: &[&str]| {
+            let mut gems = gems.clone();
+            let args = ["lock", "--update"].iter().chain(names);
+            gems.command.args = args.map(|arg| arg.to_string()).collect();
+            let left = gems.without_gone_gems().unwrap();
+            left.map(|gems| gems.command.args.join(" "))
+        };
+        assert_eq!(left(&["a", "c"]).as_deref(), Some("lock --update a"));
+        assert_eq!(left(&["c"]), None);
+        assert_eq!(left(&[]).as_deref(), Some("lock --update"));
+    }
+
+    #[test]
+    fn a_bump_to_a_young_gem_goes_before_a_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gems = lock(dir.path(), &[]);
+        gems.provider = "bundler";
+        let bump = |raised| {
+            let mut plan = bump::Plan::default();
+            plan.raised = raised;
+            super::super::Planned::bump(gems.clone(), plan, vec![])
+        };
+        let raised = Raised {
+            before: String::new(),
+            after: String::new(),
+        };
+        let early = bump(Some(Arc::new(raised)));
+        assert!(early.goes_before(&gems));
+        assert!(!bump(None).goes_before(&gems));
+        let mut other = gems.clone();
+        other.lockfile = dir.path().join("other/Gemfile.lock");
+        assert!(!early.goes_before(&other));
     }
 
     #[test]

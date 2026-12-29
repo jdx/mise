@@ -153,9 +153,11 @@ const BODY_MARKER: &str = "<!-- mise upgrade --pr -->";
 pub(super) const REBASE_MARKER: &str = "<!-- mise rebase -->";
 /// What mise says when it closes a pull request nothing is left in.
 /// Posted on a pull request mise closes; `{commit}` is the commit it checked.
-const CLOSE_COMMENT: &str = "Every file this pull request changes is already the same on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
+const CLOSE_COMMENT: &str = "Merging this would change nothing on {base} at {commit}, so mise closed it. A later run opens a new pull request when there is something to update.";
 /// Posted on a pull request that a run of its group no longer plans.
 const RETIRE_COMMENT: &str = "mise no longer plans this update on a branch of its own: it is no longer a breaking update, another pull request of the group or another group now takes it, or there is nothing left to update. A later run opens a new pull request when there is something to update.";
+/// Posted on a pull request for advisories once the base has none of them.
+const RESOLVED_COMMENT: &str = "None of the packages this group may update has a known vulnerability with a fix any more on {base}, so mise closed this. A later run opens a new pull request when there is one.";
 /// The commit trailer that marks a commit as mise's, naming its branch. A
 /// branch whose tip lacks it has someone else's work on it.
 const TRAILER: &str = "Mise-Upgrade-Branch";
@@ -208,6 +210,11 @@ pub(super) struct PrOptions {
     /// when it has nothing to update even if the update has not landed, as
     /// long as mise's commit for `group` is still all it has.
     pub retire: bool,
+    /// Close the branch's pull request, as what it is for has gone from the base:
+    /// nothing in the group has an advisory any more.
+    pub resolved: bool,
+    /// The label a new pull request gets.
+    pub label: Option<&'static str>,
     /// With `retire`, the updates (see `update_id`) the group's other pull
     /// requests published in this run: one closes before it lands only if
     /// they hold every breaking update its commit names (or every update, if
@@ -897,6 +904,108 @@ pub(super) async fn conflicting(
     Ok(branches)
 }
 
+/// Open pull requests of mise, to read files as they have them.
+pub(super) struct OpenPulls {
+    git: GitRepo,
+    pulls: Vec<PullTip>,
+}
+
+struct PullTip {
+    /// What messages call it.
+    label: String,
+    branch: String,
+    commit: String,
+    /// The tree that merging it leaves. None when it has conflicts, or when it cannot
+    /// be told where its changes started.
+    merged: Option<String>,
+}
+
+/// One of [`OpenPulls`].
+pub(super) struct OpenPull<'a> {
+    git: &'a GitRepo,
+    pull: &'a PullTip,
+}
+
+impl OpenPulls {
+    /// The ones on the branches that `wanted` accepts, to `base`, or without one to
+    /// the current branch. `authors` are whose commits can be fixups.
+    pub(super) async fn read(
+        base: Option<&str>,
+        authors: &[String],
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        let (git, repo, base) = remote_repo(base, "--pr-security")?;
+        git.check_push_urls(&*repo)?;
+        let mut pulls = vec![];
+        let open = repo.open_mise_pulls(&base).await?;
+        // The checkout can differ from the branch they go to.
+        let base = match git.remote_tip(&*repo, &base)? {
+            Some(tip) => git.fetch_tip(&*repo, &base, &tip)?,
+            None => bail!("the remote has no branch {base}"),
+        };
+        for (number, branch) in open {
+            if !wanted(&branch) {
+                continue;
+            }
+            if let Some(tip) = git.remote_tip(&*repo, &branch)? {
+                let commit = git.fetch_tip(&*repo, &branch, &tip)?;
+                let start = match git.git(&["merge-base", &base, &commit]) {
+                    Ok(start) => Some(start),
+                    // A shallow checkout can lack it, but not mise's commit.
+                    // Whether a merge on it is of the base is not known here.
+                    Err(_) => git
+                        .own_commit(&*repo, &branch, &commit, authors)?
+                        .filter(|own| own.merges.is_empty())
+                        .map(|own| own.start),
+                };
+                let merged = start.and_then(|start| git.merge(&start, &base, &commit));
+                pulls.push(PullTip {
+                    label: repo.label(number),
+                    branch,
+                    commit,
+                    merged,
+                });
+            }
+        }
+        Ok(Self { git, pulls })
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = OpenPull<'_>> {
+        let git = &self.git;
+        self.pulls.iter().map(move |pull| OpenPull { git, pull })
+    }
+}
+
+impl OpenPull<'_> {
+    /// What messages call it.
+    pub(super) fn label(&self) -> &str {
+        &self.pull.label
+    }
+
+    pub(super) fn branch(&self) -> &str {
+        &self.pull.branch
+    }
+
+    /// The file at `path` in the checkout, as the pull request has it.
+    pub(super) fn file(&self, path: &Path) -> Option<String> {
+        self.file_at(&self.pull.commit, path)
+    }
+
+    /// The file at `path` in the checkout, as merging the pull request would leave it on
+    /// the branch it goes to. None when it cannot be merged, for whatever file.
+    pub(super) fn merged(&self, path: &Path) -> Option<String> {
+        self.file_at(self.pull.merged.as_ref()?, path)
+    }
+
+    fn file_at(&self, commit: &str, path: &Path) -> Option<String> {
+        let path = canonical(path);
+        let path = path.strip_prefix(canonical(&self.git.root)).ok()?;
+        let path = path.to_str()?.replace('\\', "/");
+        let object = format!("{commit}:{path}");
+        self.git.git(&["cat-file", "blob", &object]).ok()
+    }
+}
+
 /// The branches on the remote whose names start with `prefix`.
 pub(super) fn remote_branches(prefix: &str) -> Result<Vec<String>> {
     let root = crate::git::Git::get_root()?;
@@ -1136,6 +1245,22 @@ where
         Some(tip) => git.own_commit(repo, &target.branch, tip, &opts.fixup_authors)?,
         None => None,
     };
+    // A merge that "Update branch" makes adds nothing of its own, but one of
+    // another branch brings that branch's commits. The service says which it
+    // is, as a shallow checkout cannot, and also once the pull request closed.
+    let own = match own {
+        Some(own) if !own.merged.is_empty() => match git.remote_tip(repo, &target.base)? {
+            Some(base) => {
+                let mut on_base = true;
+                for merged in &own.merged {
+                    on_base = on_base && repo.contains(&base, merged).await.unwrap_or(false);
+                }
+                on_base.then_some(own)
+            }
+            None => None,
+        },
+        own => own,
+    };
     let foreign = tip.is_some() && own.is_none();
     let fixups = own.as_ref().map_or(0, |own| own.fixups.len());
     if foreign && opts.rebase.is_none() {
@@ -1356,19 +1481,32 @@ where
         return Ok(None);
     }
     if files.is_empty() {
-        // The pull request is stale only when everything mise's commit
-        // changed is already on the base it targets: a narrower run, or one
-        // with a later release-age cutoff, changes nothing either, and the
-        // checkout may be ahead of the base.
+        // The pull request is stale only when merging it would change nothing
+        // on the base it targets: a narrower run, or one with a later
+        // release-age cutoff, changes nothing either, and the checkout may be
+        // ahead of the base.
         if let Some(tip) = &tip {
             let base = match git.remote_tip(repo, &target.base)? {
                 Some(sha) => git.fetch_tip(repo, &target.base, &sha)?,
                 None => String::new(),
             };
             // With fixups, their files have to be on the base too.
-            let landed = !base.is_empty() && git.same_files(&tip_files, tip, &base)?;
+            // The base can have changed the same files since, as other
+            // updates do to a lockfile, so a merge that changes nothing on it
+            // counts too.
+            // After a merge only that counts: the base can have moved a file
+            // mise's commit changed, which both then lack under its old name.
+            let merges = own.as_ref().is_some_and(|own| !own.merges.is_empty());
+            let landed = !base.is_empty()
+                && ((!merges && git.same_files(&tip_files, tip, &base)?)
+                    || match &own {
+                        Some(own) => git.merges_to_nothing(&own.start, &base, tip)?,
+                        None => false,
+                    });
             // Fixups another pull request does not carry stay until they land.
-            let close = landed || (retire && fixups == 0);
+            // The checkout can have fixes that the base lacks.
+            let resolved = opts.resolved && start.head.commit == base;
+            let close = landed || ((retire || resolved) && fixups == 0);
             if retire && !landed && fixups > 0 {
                 info!(
                     "{} has fixup commits that are not on {}, so its pull request stays open",
@@ -1400,22 +1538,12 @@ where
             // also carries commits from the checkout it was made in that the
             // base lacks. GitHub lists the ones the base lacks, which a
             // shallow checkout cannot tell.
-            let ours: HashSet<&str> = match &own {
-                Some(own) => std::iter::once(&own.commit)
-                    .chain(&own.fixups)
-                    .map(String::as_str)
-                    .collect(),
-                None => HashSet::from([tip.as_str()]),
+            let only_ours = match (pull, &own) {
+                (Some(pull), Some(own)) => carries_only(repo, pull, own).await?,
+                _ => false,
             };
             let pull = match pull {
-                Some(pull)
-                    if !repo
-                        .pull_commits(pull.number)
-                        .await?
-                        .is_some_and(|commits| {
-                            commits.iter().all(|c| ours.contains(c.sha.as_str()))
-                        }) =>
-                {
+                Some(pull) if !only_ours => {
                     info!(
                         "{} has commits besides mise's and its fixups that are not on {}, so it stays open",
                         repo.label(pull.number),
@@ -1437,8 +1565,11 @@ where
                     "closing {}, which has nothing left to update",
                     repo.label(pull.number)
                 );
-                let Some(bodies) = repo.close(pull.number).await? else {
-                    info!("{} was closed already", repo.label(pull.number));
+                let Some(bodies) = repo.close(pull.number, &target.base).await? else {
+                    info!(
+                        "{} was closed already, or goes to another branch now",
+                        repo.label(pull.number)
+                    );
                     return Ok(None);
                 };
                 // GitHub cannot make the close depend on the branch tips, so
@@ -1451,6 +1582,7 @@ where
                             true => CLOSE_COMMENT
                                 .replace("{base}", &target.base)
                                 .replace("{commit}", &base),
+                            false if resolved => RESOLVED_COMMENT.replace("{base}", &target.base),
                             false => RETIRE_COMMENT.to_string(),
                         };
                         repo.comment(pull.number, &body).await?;
@@ -1528,6 +1660,7 @@ where
         .flat_map(|planned| planned.changes.iter().cloned())
         .collect_vec();
     advisories.extend(fixed_action_advisories(&root, &changes).await);
+    advisories.extend(fixed_nuget_advisories(&changes).await);
     let lock_changes = lockfile_changes(git, &start.head.commit, &files, &start.project.locks);
     // A planned change names its file relative to the project.
     let project = canonical(&std::env::current_dir()?);
@@ -1913,6 +2046,9 @@ where
     else {
         return Ok(None);
     };
+    if let Some(label) = opts.label.filter(|_| known.is_none() && pull.is_mise()) {
+        repo.add_label(pull.number, label).await;
+    }
     if opts.rebasable() {
         repo.offer_rebase(&pull, &target.base, &boxes).await;
     }
@@ -2693,7 +2829,7 @@ fn lockfile_changes(
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
 ) -> Vec<lock_changes::LockChange> {
-    changed_lockfiles(git, base, files, locks)
+    changed_lockfiles(git, base, files, locks, lock_changes::is_supported)
         .into_iter()
         .flat_map(|(file, before, after)| {
             lock_changes::changes(&file, &before, &after).unwrap_or_else(|err| {
@@ -2715,24 +2851,25 @@ fn only_relists_dependencies(
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
 ) -> bool {
-    let changed = changed_lockfiles(git, base, files, locks);
+    let changed = changed_lockfiles(git, base, files, locks, lock_changes::is_supported);
     changed.len() == files.len()
         && changed.iter().all(|(file, before, after)| {
             lock_changes::only_relists_dependencies(file, before, after)
         })
 }
 
-/// Each lockfile mise can read that changed since `base`, as it was and as it
+/// Each lockfile that `is_wanted` and changed since `base`, as it was and as it
 /// is. One the update created has nothing to compare with.
 fn changed_lockfiles(
     git: &GitRepo,
     base: &str,
     files: &[PathBuf],
     locks: &BTreeSet<PathBuf>,
+    is_wanted: fn(&Path) -> bool,
 ) -> Vec<(PathBuf, String, String)> {
     files
         .iter()
-        .filter(|file| locks.contains(*file) && lock_changes::is_supported(file))
+        .filter(|file| locks.contains(*file) && is_wanted(file))
         .filter_map(|file| {
             let read = || -> Result<Option<(String, String)>> {
                 // A path in a tree is written with `/` on every platform.
@@ -2765,7 +2902,8 @@ async fn fixed_package_advisories(
     locks: &BTreeSet<PathBuf>,
 ) -> Vec<FixedAdvisory> {
     let mut fixed = vec![];
-    for (file, before, after) in changed_lockfiles(git, base, files, locks) {
+    let changed = changed_lockfiles(git, base, files, locks, lock_changes::has_packages);
+    for (file, before, after) in changed {
         match deps_upgrade::advisories::fixed(&git.root.join(&file), &before, &after).await {
             Ok(found) => fixed.extend(found.into_iter().map(|found| FixedAdvisory {
                 id: found.advisory.id,
@@ -2805,23 +2943,34 @@ async fn fixed_action_advisories(
         let used = deps_upgrade::action_references(root)?;
         deps_upgrade::advisories::fixed_actions(actions, &used).await
     };
-    match fixed.await {
-        Ok(found) => found
-            .into_iter()
-            .map(|found| FixedAdvisory {
-                id: found.advisory.id,
-                tool: found.package,
-                version: found.version,
-                lockfile: None,
-                summary: found.advisory.summary,
-                url: found.advisory.url,
-            })
-            .collect(),
-        Err(err) => {
-            warn!("could not look up advisories for GitHub Actions: {err:#}");
-            vec![]
-        }
-    }
+    unlocked("GitHub Actions", fixed.await)
+}
+
+/// The same for the NuGet packages in project files.
+async fn fixed_nuget_advisories(changes: &[deps_upgrade::PlannedChange]) -> Vec<FixedAdvisory> {
+    let fixed = async {
+        let project = std::env::current_dir()?;
+        deps_upgrade::advisories::fixed_nuget(&project, changes).await
+    };
+    unlocked("NuGet packages", fixed.await)
+}
+
+/// `fixed`, for versions that are in no lockfile. A failed lookup leaves them out
+/// rather than the pull request.
+fn unlocked(what: &str, fixed: Result<Vec<deps_upgrade::advisories::Fixed>>) -> Vec<FixedAdvisory> {
+    let fixed = fixed.unwrap_or_else(|err| {
+        warn!("could not look up advisories for {what}: {err:#}");
+        vec![]
+    });
+    let fixed = fixed.into_iter().map(|found| FixedAdvisory {
+        id: found.advisory.id,
+        tool: found.package,
+        version: found.version,
+        lockfile: None,
+        summary: found.advisory.summary,
+        url: found.advisory.url,
+    });
+    fixed.collect()
 }
 
 /// Whether `body` has its rebase box ticked.
@@ -2847,11 +2996,31 @@ fn untick_rebase(body: &str) -> String {
         .collect()
 }
 
-/// mise's own commit on a branch, and the fixup commits on top of it, the
-/// branch tip first.
+/// mise's own commit on a branch, and the fixup commits and merges on top of
+/// it, the branch tip first.
 struct OwnCommit {
     commit: String,
     fixups: Vec<String>,
+    /// Clean merges into the branch, as GitHub's "Update branch" button makes.
+    merges: Vec<String>,
+    /// What each of them merged. That it is on the base is for the caller to
+    /// check.
+    merged: Vec<String>,
+    /// The commit the branch's own changes start from: the last one merged
+    /// into it, or the parent of mise's commit.
+    start: String,
+}
+
+/// Whether `pull` has no commits besides `own`. The service lists the ones the
+/// base lacks, so a merge of anything but the base brings others.
+async fn carries_only(repo: &dyn Forge, pull: &PullRequest, own: &OwnCommit) -> Result<bool> {
+    let ours: HashSet<&str> = std::iter::once(&own.commit)
+        .chain(&own.fixups)
+        .chain(&own.merges)
+        .map(String::as_str)
+        .collect();
+    let commits = repo.pull_commits(pull.number).await?;
+    Ok(commits.is_some_and(|commits| commits.iter().all(|c| ours.contains(c.sha.as_str()))))
 }
 
 /// Whether the token mise would push with is the one GitHub Actions gives a
@@ -3067,7 +3236,10 @@ impl GitRepo {
     fn cmd(&self) -> Command {
         let mut cmd = Command::new("git");
         crate::git::sanitize_git_command(&mut cmd);
+        // GIT_CONFIG changes what `git config` reads and no other command, so
+        // it would hide config the others use.
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env_remove("GIT_CONFIG")
             .arg("-C")
             .arg(&self.root);
         // Never let the publisher run a hook installed by a resolver.
@@ -3449,8 +3621,9 @@ impl GitRepo {
     /// `tip`, or under fixup commits on top of it. mise's commit has one
     /// parent and the trailers naming the branch and the commit's own tree,
     /// which an amended commit no longer matches. A fixup has one parent, and
-    /// a trailer naming the branch or an author `authors` lists. None when
-    /// anything else is on the branch.
+    /// a trailer naming the branch or an author `authors` lists. A merge has to
+    /// be what Git makes of its two parents, without conflicts or other
+    /// changes. None when anything else is on the branch.
     fn own_commit(
         &self,
         repo: &dyn Forge,
@@ -3461,30 +3634,125 @@ impl GitRepo {
         let shallow = self.git(&["rev-parse", "--is-shallow-repository"])? == "true";
         let mut commit = tip.to_string();
         let mut fixups = vec![];
-        while fixups.len() <= MAX_FIXUPS {
+        // Each merge with its tree and parents.
+        let mut merges: Vec<(String, String, [String; 2])> = vec![];
+        while fixups.len() + merges.len() <= MAX_FIXUPS {
             let shown = self.git(&["show", "-s", "--format=%T %P%n%ae%n%B", &commit])?;
             let (ids, rest) = shown.split_once('\n').unwrap_or((&shown, ""));
             let (author, message) = rest.split_once('\n').unwrap_or((rest, ""));
             let mut ids = ids.split_whitespace();
             let tree = ids.next().unwrap_or_default();
-            // A root commit has no parent to count, and a merge is not mise's.
-            let (Some(parent), None) = (ids.next(), ids.next()) else {
+            // A root commit has no parent to count.
+            let (Some(parent), merged, None) = (ids.next(), ids.next(), ids.next()) else {
                 return Ok(None);
             };
-            if has_trailers(message, branch, tree) {
-                return Ok(Some(OwnCommit { commit, fixups }));
+            if merged.is_none() && has_trailers(message, branch, tree) {
+                let mut start = parent.to_string();
+                for (_, tree, [ours, theirs]) in merges.iter().rev() {
+                    if !self.merges_to(&start, ours, theirs, tree)? {
+                        return Ok(None);
+                    }
+                    start.clone_from(theirs);
+                }
+                let (merges, merged) = merges
+                    .into_iter()
+                    .map(|(merge, _, [_, theirs])| (merge, theirs))
+                    .unzip();
+                return Ok(Some(OwnCommit {
+                    commit,
+                    fixups,
+                    merges,
+                    merged,
+                    start,
+                }));
             }
-            if !is_fixup(message, author, branch, authors) {
+            if merged.is_none() && !is_fixup(message, author, branch, authors) {
                 return Ok(None);
             }
             // A shallow checkout needs the next commit's parent too.
             if shallow {
-                self.fetch_tip_with(repo, branch, tip, fixups.len() + 3)?;
+                let depth = fixups.len() + merges.len() + 3;
+                self.fetch_tip_with(repo, branch, tip, depth)?;
             }
             let parent = parent.to_string();
-            fixups.push(std::mem::replace(&mut commit, parent));
+            let child = std::mem::replace(&mut commit, parent.clone());
+            match merged {
+                Some(merged) => {
+                    merges.push((child, tree.to_string(), [parent, merged.to_string()]));
+                }
+                None => fixups.push(child),
+            }
         }
         Ok(None)
+    }
+
+    /// The tree that merging `theirs`, which started from `start`, into `ours` leaves.
+    /// None when there are conflicts, or when Git cannot say.
+    fn merge(&self, start: &str, ours: &str, theirs: &str) -> Option<String> {
+        self.merge_with(self.cmd(), start, ours, theirs)
+    }
+
+    /// What [`Self::merge`] does, with the options `cmd` already has.
+    fn merge_with(
+        &self,
+        mut cmd: Command,
+        start: &str,
+        ours: &str,
+        theirs: &str,
+    ) -> Option<String> {
+        let start = format!("--merge-base={start}");
+        cmd.args(["merge-tree", "--write-tree", &start, ours, theirs]);
+        let (code, output) = match cmd.output() {
+            Ok(output) => (output.status.code(), output),
+            Err(err) => {
+                warn!("could not run git merge-tree: {err}");
+                return None;
+            }
+        };
+        match code {
+            Some(0) => Some(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+            Some(1) => {
+                debug!("{theirs} does not merge into {ours}");
+                None
+            }
+            _ => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                debug!("git merge-tree: {}", error.trim());
+                warn_once!(
+                    "could not tell what merging an open pull request changes, so one that a merge updated or that has nothing left can stay open, and a security fix that one has can get another pull request. This needs Git 2.40 or newer"
+                );
+                None
+            }
+        }
+    }
+
+    /// Whether merging `a` and `b`, whose changes started from `start`, leaves
+    /// `tree` without conflicts. A merge driver can settle a conflict on its
+    /// own, so each one fails here, which leaves a conflict in a file both
+    /// changed: the ones in the checkout's config, and Git's own `union`.
+    fn merges_to(&self, start: &str, a: &str, b: &str, tree: &str) -> Result<bool> {
+        let config = self.git(&["config", "--list", "--name-only", "-z"])?;
+        let drivers = config
+            .split_terminator('\0')
+            .filter(|key| key.starts_with("merge.") && key.ends_with(".driver"))
+            .chain(["merge.union.driver"])
+            .unique();
+        let mut cmd = self.cmd();
+        for key in drivers {
+            // `-c` ends the name at the first `=`, so this one can't be turned off.
+            if key.contains('=') {
+                return Ok(false);
+            }
+            cmd.args(["-c", &format!("{key}=false")]);
+        }
+        Ok(self.merge_with(cmd, start, a, b).as_deref() == Some(tree))
+    }
+
+    /// Whether merging `tip`, whose changes started from `start`, leaves `base`
+    /// as it is.
+    fn merges_to_nothing(&self, start: &str, base: &str, tip: &str) -> Result<bool> {
+        let tree = self.git(&["rev-parse", "--verify", &format!("{base}:")])?;
+        self.merges_to(start, base, tip, &tree)
     }
 
     /// Whether `files` are the same in commits `a` and `b`.
