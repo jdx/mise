@@ -155,6 +155,24 @@ async fn test_github_forbidden_with_quota_left_is_not_retried() {
     assert!(!is_transient(&err), "{err:?}");
 }
 
+/// A mirror that `url_replacements` names is not known to be GitHub's API, so
+/// its 403 says nothing about a GitHub token, whatever headers it passes on.
+#[tokio::test(flavor = "current_thread")]
+async fn test_a_mirrors_403_is_not_a_github_refusal() {
+    for response in [github_rate_limited_response(), github_forbidden_response()] {
+        let (port, _count) = spawn_canned_server(vec![response]).await;
+        let _guard = set_test_http_retries(0);
+        let client = Client::new(Duration::from_secs(3), ClientKind::Http).unwrap();
+        let err = client
+            .get_text_request(format!("http://127.0.0.1:{port}/github/users/org/packages"))
+            .send()
+            .await
+            .expect_err("403 should be an error");
+        assert_eq!(error_code(&err), Some(403), "{err:?}");
+        assert!(!is_github_refusal(&err), "{err:?}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn test_github_forbidden_report_includes_body_and_auth_state() {
     let (port, _count) = spawn_canned_server(vec![github_forbidden_response()]).await;
