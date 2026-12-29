@@ -18,8 +18,8 @@ use crate::install_context::InstallContext;
 use crate::path_env::PathEnv;
 use crate::tera::{contains_template_syntax, render_str};
 use crate::toolset::{ResolveOptions, ToolVersion, ToolsetBuilder, install_state};
-use eyre::{Result, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, err};
 
 /// Whether this mise was started by a postinstall hook, which is told the
 /// installation it belongs to. Read once: mise sets the variable on the hook's
@@ -170,7 +170,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
     ctx: &InstallContext,
     tv: &ToolVersion,
     script: &str,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     // Resolve the hook against the exact version just installed (locked) rather
     // than the request's runtime symlink: for a fuzzy request (e.g. `version = "3"`)
     // the runtime symlink (installs/python/3) still points at the previous version
@@ -306,7 +306,7 @@ pub(super) async fn run_postinstall_hook<B: Backend + ?Sized>(
 
     let shell = Settings::get().default_inline_shell()?;
     let (program, shell_args) = shell.split_first().ok_or_else(|| {
-        eyre!(
+        err!(
             "default inline shell is empty; check unix_default_inline_shell_args / windows_default_inline_shell_args"
         )
     })?;

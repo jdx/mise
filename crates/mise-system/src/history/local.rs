@@ -15,7 +15,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Command;
 
-use eyre::{Result, WrapErr, ensure};
+use jdx_err::{Result, WrapErr, ensure};
 
 /// Set in the local scope.
 pub const ENV: &str = "__MISE_HISTORY_LOCAL";

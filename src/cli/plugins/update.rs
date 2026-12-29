@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use console::style;
-use eyre::Result;
+use jdx_err::Result;
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::config::Settings;

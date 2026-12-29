@@ -1,7 +1,7 @@
 use crate::cmd::{RunningPidGuard, prepare_noninteractive_child};
 use crate::env;
 use crate::yaml::{self, Value};
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 use mise_settings::Settings;
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
@@ -576,7 +576,7 @@ fn run_git_credential_fill(
 /// token never appears in the message.
 pub fn bearer_header(provider: &str, token: &str) -> Result<HeaderValue> {
     let mut value = HeaderValue::from_str(format!("Bearer {token}").as_str()).map_err(|_| {
-        eyre!(
+        err!(
             "invalid {provider} token: it contains characters that cannot be sent in an HTTP header (token redacted)"
         )
     })?;

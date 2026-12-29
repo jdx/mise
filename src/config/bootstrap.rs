@@ -3,9 +3,9 @@ use crate::config::env_directive::{EnvDirective, EnvResults};
 use crate::file::display_path;
 use crate::tera::{BASE_CONTEXT, DryRunRender, contains_template_syntax};
 use crate::{dirs, env};
-use eyre::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
 use itertools::{Either, Itertools};
+use jdx_err::{Result, bail};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,12 +69,7 @@ impl Config {
         }
         for map in &mut config_mut.bootstrap_config_maps {
             let original_config_files = map.config_files.clone();
-            // roots are found by their real path, and a dotfile target keeps its links
-            map.config_files.retain(|path, _| {
-                !removed
-                    .iter()
-                    .any(|removed| crate::lockfile::same_file_path(removed, path))
-            });
+            map.config_files.retain(|path, _| !removed.contains(path));
             for (path, simulated) in &config_mut.config_files {
                 let belongs_to_map = match &map.config_root {
                     Some(root) => path.starts_with(root),
@@ -107,6 +102,46 @@ impl Config {
             }
         }
         Ok(config)
+    }
+
+    /// The path mise has for the config file that a dotfile entry calls `target`.
+    ///
+    /// An entry keeps the symlinked folders it is written with, while a bootstrap root is found
+    /// by its real path. `earlier` holds the targets that a simulation has already changed.
+    pub fn bootstrap_config_path<'a>(
+        &'a self,
+        target: &Path,
+        earlier: impl Iterator<Item = &'a PathBuf>,
+    ) -> PathBuf {
+        let known = self
+            .config_files
+            .keys()
+            .chain(
+                self.bootstrap_config_maps
+                    .iter()
+                    .flat_map(|map| map.config_files.keys()),
+            )
+            .chain(earlier)
+            .collect_vec();
+        if known.iter().any(|path| *path == target) {
+            return target.to_path_buf();
+        }
+        if let Some(path) = known
+            .into_iter()
+            .find(|path| crate::lockfile::same_file_path(path, target))
+        {
+            return path.clone();
+        }
+        // a file that a root does not have yet
+        if let (Some(parent), Some(name)) = (target.parent(), target.file_name())
+            && let Ok(parent) = parent.canonicalize()
+            && self
+                .selected_bootstrap_config_maps()
+                .any(|(root, _)| parent.starts_with(root))
+        {
+            return parent.join(name);
+        }
+        target.to_path_buf()
     }
 
     /// Returns the independent config hierarchies that contribute bootstrap resources.
@@ -548,8 +583,7 @@ mod tests {
     }
 
     /// A config of a bootstrap root that the simulation removes no longer sets
-    /// the vars of that root, whether or not the main config held it, and
-    /// also when the entry names it through a symlinked directory.
+    /// the vars of that root, whether or not the main config held it.
     #[tokio::test]
     async fn test_dry_run_removes_a_config_from_its_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -557,14 +591,7 @@ mod tests {
         let shared = layer(&root, "mise.local.toml", "[vars]\nshared = \"1\"\n");
         let gone = layer(&root, ".mise.toml", "[vars]\ngone = \"1\"\n");
         let kept = layer(&root, "mise.toml", "[vars]\nkept = \"1\"\n");
-        std::fs::create_dir(&root).unwrap();
-        #[cfg(unix)]
-        let spelled = dir.path().join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&root, &spelled).unwrap();
-        #[cfg(not(unix))]
-        let spelled = root.clone();
-        let removed = HashSet::from_iter([shared.0.clone(), spelled.join(".mise.toml")]);
+        let removed = HashSet::from_iter([shared.0.clone(), gone.0.clone()]);
         let mut config = Config::get()
             .await
             .unwrap()
@@ -583,6 +610,43 @@ mod tests {
         assert_eq!(map.config_files.keys().collect_vec(), [&kept.0]);
         let vars = map.vars_results.vars.keys().collect_vec();
         assert_eq!(vars, ["kept"]);
+    }
+
+    /// However an entry spells a config of a root, it is the one the root has.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_bootstrap_config_path_through_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let root = dir.join("root");
+        std::fs::create_dir(&root).unwrap();
+        for link in ["one", "two"] {
+            std::os::unix::fs::symlink(&root, dir.join(link)).unwrap();
+        }
+        let own = layer(&root, "mise.toml", "[vars]\n");
+        let mut config = Config::get()
+            .await
+            .unwrap()
+            .with_config_files(ConfigMap::new());
+        Arc::get_mut(&mut config).unwrap().bootstrap_config_maps = vec![BootstrapConfigMap {
+            config_files: ConfigMap::from_iter([own.clone()]),
+            tera_ctx: BASE_CONTEXT.clone(),
+            config_root: Some(root.clone()),
+            vars_results: Default::default(),
+            dry_run_unresolved_vars: Default::default(),
+        }];
+        let path = |target: &Path| config.bootstrap_config_path(target, std::iter::empty());
+        assert_eq!(path(&dir.join("one/mise.toml")), own.0);
+        assert_eq!(path(&dir.join("two/mise.toml")), own.0);
+        let new = root.join("mise.local.toml");
+        assert_eq!(path(&dir.join("one/mise.local.toml")), new);
+        // outside a root, the spelling stays unless an earlier entry used another
+        std::fs::create_dir(dir.join("other")).unwrap();
+        std::os::unix::fs::symlink(dir.join("other"), dir.join("alias")).unwrap();
+        let (first, second) = (dir.join("alias/mise.toml"), dir.join("other/mise.toml"));
+        assert_eq!(path(&first), first);
+        let again = config.bootstrap_config_path(&second, std::iter::once(&first));
+        assert_eq!(again, first);
     }
 
     /// A root var that reads the main vars is computed again when one of them

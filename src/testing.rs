@@ -41,7 +41,7 @@ fn home_dir() -> PathBuf {
 /// Make `to` match `from`: copy the files whose content differs, restore the
 /// permissions of the others, and remove what an earlier test left there that
 /// `from` does not have.
-fn sync_fixtures(from: &Path, to: &Path) -> eyre::Result<()> {
+fn sync_fixtures(from: &Path, to: &Path) -> jdx_err::Result<()> {
     let from_is_dir = from.is_dir();
     // An earlier test may have put a link, or a file where the fixture is a
     // directory (or the reverse). The fixtures themselves contain no links.

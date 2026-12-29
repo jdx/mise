@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::task::workspace::{WorkspaceProject, WorkspaceProjectGraph};
 use crate::ui::table::MiseTable;
 use comfy_table::{Cell, Row};
-use eyre::Result;
+use jdx_err::Result;
 use serde::Serialize;
 
 /// Show the monorepo project graph

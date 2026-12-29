@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 use crate::config::{Config, Settings};
 use crate::system;
@@ -56,7 +56,7 @@ fn render<'a>(packages: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<
     for (spec, version) in packages {
         let name = spec
             .strip_prefix("nix:")
-            .ok_or_else(|| eyre::eyre!("expected a nix: package: {spec}"))?;
+            .ok_or_else(|| jdx_err::err!("expected a nix: package: {spec}"))?;
         let request = Installable::parse(name)?;
         if request.explicit {
             bail!(

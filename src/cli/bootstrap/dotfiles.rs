@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use super::{BootstrapPart, bootstrap_hooks_enabled, hook_part, run_bootstrap_hooks};
 
@@ -44,15 +44,19 @@ pub(super) fn simulate_dotfiles_dry_run(
         removed,
     } = texts;
     for file in files {
-        if !is_simulated_config_target(config, &file.target) {
+        let target =
+            config.bootstrap_config_path(&file.target, bodies.keys().chain(&*unavailable_bodies));
+        if !is_simulated_config_target(config, &file.target)
+            && !is_simulated_config_target(config, &target)
+        {
             continue;
         }
         if file.mode == FileMode::Absent {
             // removed by the apply; a later edit starts from an empty file
-            config_files.shift_remove(&file.target);
-            removed.insert(file.target.clone());
-            unavailable_bodies.remove(&file.target);
-            bodies.insert(file.target.clone(), String::new());
+            config_files.shift_remove(&target);
+            removed.insert(target.clone());
+            unavailable_bodies.remove(&target);
+            bodies.insert(target, String::new());
             continue;
         }
         if file.mode != FileMode::Content && !file.source.is_file() {
@@ -67,9 +71,9 @@ pub(super) fn simulate_dotfiles_dry_run(
             match system::files::render_template_for_oci(config, file) {
                 Ok(body) => Some(body),
                 Err(err) => {
-                    config_files.shift_remove(&file.target);
-                    removed.insert(file.target.clone());
-                    unavailable_bodies.insert(file.target.clone());
+                    config_files.shift_remove(&target);
+                    removed.insert(target.clone());
+                    unavailable_bodies.insert(target);
                     debug!(
                         "bootstrap: template config target {} not rendered in dry-run config \
                          simulation: {err}",
@@ -89,12 +93,12 @@ pub(super) fn simulate_dotfiles_dry_run(
             crate::file::read_to_string(&file.source)
         };
         match contents {
-            Ok(body) => match parse_mise_config_body(&file.target, &body) {
+            Ok(body) => match parse_mise_config_body(&target, &body) {
                 Ok(cf) => {
-                    unavailable_bodies.remove(&file.target);
-                    bodies.insert(file.target.clone(), body);
-                    removed.remove(&file.target);
-                    config_files.insert(file.target.clone(), cf);
+                    unavailable_bodies.remove(&target);
+                    bodies.insert(target.clone(), body);
+                    removed.remove(&target);
+                    config_files.insert(target, cf);
                 }
                 Err(err) => {
                     warn!(
@@ -114,10 +118,14 @@ pub(super) fn simulate_dotfiles_dry_run(
         }
     }
     for edit in edits {
-        if !is_simulated_config_target(config, &edit.path) {
+        let target =
+            config.bootstrap_config_path(&edit.path, bodies.keys().chain(&*unavailable_bodies));
+        if !is_simulated_config_target(config, &edit.path)
+            && !is_simulated_config_target(config, &target)
+        {
             continue;
         }
-        if unavailable_bodies.contains(&edit.path) {
+        if unavailable_bodies.contains(&target) {
             debug!(
                 "bootstrap: edit for config target {} skipped in dry-run config simulation \
                  because the preceding file template was not rendered",
@@ -125,7 +133,7 @@ pub(super) fn simulate_dotfiles_dry_run(
             );
             continue;
         }
-        let body = match bodies.get(&edit.path) {
+        let body = match bodies.get(&target) {
             Some(body) => body.clone(),
             None if edit.path.exists() => match crate::file::read_to_string(&edit.path) {
                 Ok(body) => body,
@@ -141,11 +149,11 @@ pub(super) fn simulate_dotfiles_dry_run(
             None => String::new(),
         };
         match system::edits::apply_dry_run_to_string(config, edit, &body) {
-            Ok(Some(body)) => match parse_mise_config_body(&edit.path, &body) {
+            Ok(Some(body)) => match parse_mise_config_body(&target, &body) {
                 Ok(cf) => {
-                    bodies.insert(edit.path.clone(), body);
-                    removed.remove(&edit.path);
-                    config_files.insert(edit.path.clone(), cf);
+                    bodies.insert(target.clone(), body);
+                    removed.remove(&target);
+                    config_files.insert(target, cf);
                 }
                 Err(err) => {
                     warn!(

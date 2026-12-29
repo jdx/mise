@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::backend::backend_type::BackendType;
 use crate::config::config_file::is_project_dir_trusted;
+use crate::config::env_directive::venv::seen_venvs;
 use crate::config::env_directive::{
     EnvResolveOptions, EnvResults, ToolsFilter, add_caller_spellings, extend_env, remove_name,
     remove_unset,
@@ -21,6 +23,14 @@ use crate::toolset::tool_request::ToolRequest;
 use crate::toolset::{Toolset, certificates};
 use crate::{dirs, env, file, github, parallel, uv};
 use mise_util::env::env_key_eq;
+
+/// Whether a tool could not say what it adds to the environment. The command goes on without it,
+/// but the next one has to ask that tool again, so nothing is kept of this process's result.
+static TOOL_ENV_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn tool_env_failed() {
+    TOOL_ENV_FAILED.store(true, Ordering::Relaxed);
+}
 
 /// PATH without the mise-managed install dirs that would sit ahead of the ones mise adds.
 /// mise re-adds the current toolset's bin dirs below, so a stale `installs/<tool>/<ver>/bin`
@@ -226,13 +236,13 @@ impl Toolset {
     /// Like `full_env_with_removals`, for a task, whose own env goes on top. So it is without
     /// `Self::certificates`, and says which keys mise set and which it must not redact.
     pub(crate) async fn full_env_for_task(&self, config: &Arc<Config>) -> Result<FullEnv> {
-        let MiseEnv {
+        let SplitEnv {
             env: mise_env,
             env_remove,
             redaction_exclusions,
             caller_env_keys,
             ..
-        } = self.mise_env_before_certificates(config).await?;
+        } = self.child_split_before_certificates(config).await?;
         let keys = mise_env.keys().cloned().collect();
         let mut env = config.base_env();
         remove_unset(&mut env, &env_remove);
@@ -407,17 +417,6 @@ pub(crate) struct FullEnv {
     pub(crate) redaction_exclusions: BTreeSet<String>,
 }
 
-/// The mise env, with PATH, before `Toolset::certificates`
-struct MiseEnv {
-    env: EnvMap,
-    env_remove: BTreeSet<String>,
-    /// every directory mise put ahead of the inherited PATH
-    paths: Vec<PathBuf>,
-    redaction_exclusions: BTreeSet<String>,
-    /// The names the `tools = true` directives leave to the caller.
-    caller_env_keys: BTreeSet<String>,
-}
-
 /// What `Toolset::env_with_path_and_split` builds
 pub struct SplitEnv {
     /// the mise env, with PATH
@@ -426,6 +425,8 @@ pub struct SplitEnv {
     pub env_remove: BTreeSet<String>,
     /// keys a `tools = true` directive leaves to the caller's value
     pub caller_env_keys: BTreeSet<String>,
+    /// the keys the config says not to redact
+    pub redaction_exclusions: BTreeSet<String>,
     /// `_.path` and other config-provided directories
     pub user_paths: Vec<PathBuf>,
     /// tool bin directories
@@ -560,73 +561,28 @@ impl Toolset {
         &self,
         config: &Arc<Config>,
     ) -> Result<(EnvMap, BTreeSet<String>, Vec<PathBuf>)> {
-        let mise = self.mise_env_before_certificates(config).await?;
-        Ok((mise.env, mise.env_remove, mise.paths))
+        let split = self.child_split_before_certificates(config).await?;
+        let paths = split.user_paths.into_iter().chain(split.tool_paths);
+        Ok((split.env, split.env_remove, paths.collect()))
     }
 
-    async fn mise_env_before_certificates(&self, config: &Arc<Config>) -> Result<MiseEnv> {
-        // Try to load from cache if enabled
-        if self.env_cache_enabled_for(config)
-            && let Some(cached) = self.try_load_env_cache_full(config).await?
-        {
-            trace!("env_cache: using cached environment");
-            let mut env = cached.env;
-            let added = cached
-                .user_paths
-                .into_iter()
-                .chain(cached.tool_paths)
-                .collect::<Vec<_>>();
-            env.insert(PATH_KEY.to_string(), self.child_path(added.iter().cloned()));
-            github::oauth::inject_token_env(&mut env);
-            let mut env_remove = cached.env_remove;
-            leave_activated_flake(&mut env, &mut env_remove);
-            return Ok(MiseEnv {
-                env,
-                env_remove,
-                paths: added,
-                redaction_exclusions: cached.redaction_exclusions,
-                caller_env_keys: cached.caller_env_keys,
-            });
-        }
+    /// The environment of `env_with_path`, with what `env_with_path_and_split` says about it.
+    pub async fn child_env_split(&self, config: &Arc<Config>) -> Result<SplitEnv> {
+        let mut split = self.child_split_before_certificates(config).await?;
+        self.certificates(config)
+            .decide(&mut split.env, &mut split.env_remove);
+        Ok(split)
+    }
 
-        let (mut env, mut env_results) = self.final_env_before_certificates(config).await?;
-        // Use split paths so we save a cache compatible with env_with_path_and_split
-        let (user_paths, tool_paths) = self
-            .list_final_paths_split(config, env_results.clone())
-            .await?;
-        env.insert(
-            PATH_KEY.to_string(),
-            self.child_path(user_paths.iter().chain(tool_paths.iter()).cloned()),
-        );
-
-        // Save to cache if enabled and no uncacheable directives
-        // Use save_env_cache_split to ensure cache is compatible with env_with_path_and_split
-        if self.env_cache_enabled_for(config) {
-            if env_results.has_uncacheable {
-                debug!(
-                    "env_cache: not caching the environment: it has decrypted or redacted values \
-                     (see env_cache_redacted) or a directive that is not cacheable"
-                );
-            } else if let Err(e) = self
-                .save_env_cache_split(config, &env, &user_paths, &tool_paths, &env_results)
-                .await
-            {
-                debug!("env_cache: failed to save: {}", e);
-            }
-        }
-
-        // Inject GitHub OAuth token (if configured) after cache save so the
-        // ephemeral token is never persisted to disk.
-        github::oauth::inject_token_env(&mut env);
-        leave_activated_flake(&mut env, &mut env_results.env_remove);
-
-        Ok(MiseEnv {
-            env,
-            env_remove: env_results.env_remove,
-            paths: user_paths.into_iter().chain(tool_paths).collect(),
-            redaction_exclusions: env_results.redaction_exclusions,
-            caller_env_keys: env_results.caller_env_keys,
-        })
+    /// `split_before_certificates` for a child process: with the PATH of one, and without what
+    /// an activated shell set for its flake shell.
+    async fn child_split_before_certificates(&self, config: &Arc<Config>) -> Result<SplitEnv> {
+        let mut split = self.split_before_certificates(config).await?;
+        let paths = split.user_paths.iter().chain(&split.tool_paths).cloned();
+        let path = self.child_path(paths);
+        split.env.insert(PATH_KEY.to_string(), path);
+        leave_activated_flake(&mut split.env, &mut split.env_remove);
+        Ok(split)
     }
 
     /// Get environment with split paths (user_paths and tool_paths separate)
@@ -662,6 +618,7 @@ impl Toolset {
                 env,
                 env_remove: cached.env_remove,
                 caller_env_keys: cached.caller_env_keys,
+                redaction_exclusions: cached.redaction_exclusions,
                 user_paths: cached.user_paths,
                 tool_paths: cached.tool_paths,
                 watch_files: cached.watch_files,
@@ -692,9 +649,12 @@ impl Toolset {
         }
         env.insert(PATH_KEY.to_string(), path_env.to_string());
 
+        let tool_failed = TOOL_ENV_FAILED.load(Ordering::Relaxed);
         // Save to cache if enabled and no uncacheable directives
         if self.env_cache_enabled_for(config) {
-            if env_results.has_uncacheable {
+            if tool_failed {
+                debug!("env_cache: not caching the environment: it lacks a tool that failed");
+            } else if env_results.has_uncacheable {
                 debug!(
                     "env_cache: not caching the environment: it has decrypted or redacted values \
                      (see env_cache_redacted) or a directive that is not cacheable"
@@ -716,6 +676,7 @@ impl Toolset {
             env,
             env_remove: env_results.env_remove,
             caller_env_keys: env_results.caller_env_keys,
+            redaction_exclusions: env_results.redaction_exclusions,
             user_paths,
             tool_paths,
             // The files a `tools = true` directive loaded are listed nowhere else.
@@ -725,7 +686,7 @@ impl Toolset {
                 .chain(env_results.env_files)
                 .chain(env_results.env_scripts)
                 .collect(),
-            cacheable: !env_results.has_uncacheable,
+            cacheable: !env_results.has_uncacheable && !tool_failed,
         };
         Ok((split, assigned))
     }
@@ -829,6 +790,7 @@ impl Toolset {
             created_at: now,
             watch_files,
             watch_file_mtimes,
+            venvs: seen_venvs(),
             mise_version: env!("CARGO_PKG_VERSION").to_string(),
             cache_key_debug: cache_key.clone(),
         };
@@ -962,12 +924,16 @@ impl Toolset {
                     .collect::<Vec<_>>()),
                 Err(e) => {
                     warn!("Error running exec-env: {:#}", e);
+                    tool_env_failed();
                     Ok(Vec::new())
                 }
             }
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            tool_env_failed();
+            Vec::new()
+        });
 
         envs.into_iter()
             .flatten()

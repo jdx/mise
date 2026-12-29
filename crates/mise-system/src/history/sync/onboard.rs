@@ -12,7 +12,7 @@
 
 use std::process::Stdio;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 use super::SyncMode;
 use super::apply::{self, ApplyRequest};
@@ -91,12 +91,12 @@ fn preview_store(store: &Store) -> Result<(tempfile::TempDir, Store)> {
     let preview = Store::open_scratch_in(temp.path())?;
     let source = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("preview requires git"))?;
+        .ok_or_else(|| jdx_err::err!("preview requires git"))?;
     let destination = preview
         .repo()
-        .ok_or_else(|| eyre::eyre!("preview requires git"))?;
+        .ok_or_else(|| jdx_err::err!("preview requires git"))?;
     let url = url::Url::from_file_path(source.dir())
-        .map_err(|_| eyre::eyre!("cannot address the local history repository"))?;
+        .map_err(|_| jdx_err::err!("cannot address the local history repository"))?;
     // an empty store takes the local history's format, to copy it
     preview.convert_object_format(&source.object_format()?, url.as_str())?;
     source
@@ -127,13 +127,13 @@ fn preview_configuration(store: &Store) -> Result<tempfile::TempDir> {
     let temp = private_tempdir()?;
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("preview requires git"))?;
+        .ok_or_else(|| jdx_err::err!("preview requires git"))?;
     let head = repo
         .ref_oid(UPSTREAM_REF)?
-        .ok_or_else(|| eyre::eyre!("setup preview has no fetched branch"))?;
+        .ok_or_else(|| jdx_err::err!("setup preview has no fetched branch"))?;
     let encrypted = super::files::encrypted_paths(repo, Some(&head))?;
     let tracked = crate::history::manifest::Manifest::read(repo, &head)?
-        .ok_or_else(|| eyre::eyre!("setup repository has no enrollment metadata"))?
+        .ok_or_else(|| jdx_err::err!("setup repository has no enrollment metadata"))?
         .tracking()?;
     for entry in repo.ls_tree(&head)? {
         if let Some(relative) = preview_config_path(&tracked, &entry.path)? {
@@ -222,7 +222,7 @@ pub async fn from_git(adopt: Adopt<'_>) -> Result<Option<Outcome>> {
     }
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("probing a setup repository requires git"))?;
+        .ok_or_else(|| jdx_err::err!("probing a setup repository requires git"))?;
     let branch = match branch {
         Some(branch) => branch.to_string(),
         None => match default_branch(&Remote::new(repo, url))? {
@@ -311,7 +311,7 @@ fn is_connected_to(store: &Store, stored: &str, origin: &str, branch: &str) -> R
     let (_preview_dir, preview) = preview_store(store)?;
     let repo = preview
         .repo()
-        .ok_or_else(|| eyre::eyre!("preview requires git"))?;
+        .ok_or_else(|| jdx_err::err!("preview requires git"))?;
     let found =
         crate::history::convert::fetch(&preview, &Remote::new(repo, origin), branch, false)?;
     Ok(found && super::origin::holds_synced_history(&preview)?)
@@ -323,7 +323,7 @@ fn is_connected_to(store: &Store, stored: &str, origin: &str, branch: &str) -> R
 fn probe(store: &Store, fetch_from: &str, branch: &str) -> Result<RepoState> {
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("probing a setup repository requires git"))?;
+        .ok_or_else(|| jdx_err::err!("probing a setup repository requires git"))?;
     crate::history::convert::fetch(store, &Remote::new(repo, fetch_from), branch, true)?;
     let upstream = repo.ref_oid(UPSTREAM_REF)?;
     let state = format::detect(repo, upstream.as_deref())?;
@@ -339,7 +339,7 @@ fn probe(store: &Store, fetch_from: &str, branch: &str) -> Result<RepoState> {
 fn fetch_complete(store: &Store, fetch_from: &str, branch: &str) -> Result<()> {
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("fetching a setup repository requires git"))?;
+        .ok_or_else(|| jdx_err::err!("fetching a setup repository requires git"))?;
     crate::history::convert::fetch(store, &Remote::new(repo, fetch_from), branch, false)?;
     format::detect(repo, repo.ref_oid(UPSTREAM_REF)?.as_deref())?.check()
 }
@@ -478,7 +478,7 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
         let _sync = run::lock(store)?;
         let format = planning_store
             .repo()
-            .ok_or_else(|| eyre::eyre!("preview requires git"))?
+            .ok_or_else(|| jdx_err::err!("preview requires git"))?
             .object_format()?;
         store.convert_object_format(&format, &onboarding.origin)?;
     }
@@ -488,7 +488,7 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
         let previous_status = run::read_status(state_dir)?;
         let repo = store
             .repo()
-            .ok_or_else(|| eyre::eyre!("setup requires git"))?;
+            .ok_or_else(|| jdx_err::err!("setup requires git"))?;
         let previous_upstream = repo.ref_oid(UPSTREAM_REF)?;
         let previous_sync_state = super::state::load(repo)?;
         seed_confirmed_fetch_locked(store, &planning_store)?;
@@ -545,7 +545,7 @@ pub async fn run(store: &Store, onboarding: &Onboarding) -> Result<Outcome> {
         // manufacture an unrelated root before that comparison can happen.
         let repo = store
             .repo()
-            .ok_or_else(|| eyre::eyre!("setup requires git"))?;
+            .ok_or_else(|| jdx_err::err!("setup requires git"))?;
         request.capture = repo
             .ref_oid(crate::history::shadow::HistoryRepo::HISTORY_REF)?
             .is_some();
@@ -606,12 +606,12 @@ fn seed_confirmed_fetch(store: &Store, preview: &Store) -> Result<()> {
 fn seed_confirmed_fetch_locked(store: &Store, preview: &Store) -> Result<()> {
     let source = preview
         .repo()
-        .ok_or_else(|| eyre::eyre!("preview requires git"))?;
+        .ok_or_else(|| jdx_err::err!("preview requires git"))?;
     let destination = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("setup requires git"))?;
+        .ok_or_else(|| jdx_err::err!("setup requires git"))?;
     let url = url::Url::from_file_path(source.dir())
-        .map_err(|_| eyre::eyre!("cannot address the preview repository"))?;
+        .map_err(|_| jdx_err::err!("cannot address the preview repository"))?;
     let refspec = format!("+{UPSTREAM_REF}:{UPSTREAM_REF}");
     let copied = destination.network(["fetch", "--no-tags", "--", url.as_str(), &refspec])?;
     // git reports success while refusing some updates (from a shallow
@@ -632,13 +632,13 @@ fn detach_local_history(store: &Store) -> Result<Option<HistoryReplacement>> {
 
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("setup requires git"))?;
+        .ok_or_else(|| jdx_err::err!("setup requires git"))?;
     let Some(local) = repo.ref_oid(HistoryRepo::HISTORY_REF)? else {
         return Ok(None);
     };
     let remote = repo
         .ref_oid(UPSTREAM_REF)?
-        .ok_or_else(|| eyre::eyre!("setup repository has no fetched branch"))?;
+        .ok_or_else(|| jdx_err::err!("setup repository has no fetched branch"))?;
     repo.delete_history_head(&local)?;
     Ok(Some(HistoryReplacement { local, remote }))
 }
@@ -654,7 +654,7 @@ fn restore_after_failed_replacement(
 
     let repo = store
         .repo()
-        .ok_or_else(|| eyre::eyre!("setup requires git"))?;
+        .ok_or_else(|| jdx_err::err!("setup requires git"))?;
     if let Some(replacement) = replacement {
         let current = repo.ref_oid(HistoryRepo::HISTORY_REF)?;
         repo.update_history_head(&replacement.local, current.as_deref())?;

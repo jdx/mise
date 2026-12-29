@@ -2,22 +2,24 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::DefaultsValue;
-use eyre::Result;
+use jdx_err::Result;
 
 pub(super) fn paths(value: &DefaultsValue) -> Result<Vec<PathBuf>> {
     let DefaultsValue::Array(values) = value else {
-        eyre::bail!("[bootstrap.settings.macos.dock].apps: expected an array of application paths");
+        jdx_err::bail!(
+            "[bootstrap.settings.macos.dock].apps: expected an array of application paths"
+        );
     };
     let mut paths = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for value in values {
         let DefaultsValue::Str(value) = value else {
-            eyre::bail!(
+            jdx_err::bail!(
                 "[bootstrap.settings.macos.dock].apps: expected an array of application paths"
             );
         };
         let path = if let Some(rest) = value.strip_prefix("~/") {
-            eyre::ensure!(
+            jdx_err::ensure!(
                 !Path::new(rest).has_root(),
                 "[bootstrap.settings.macos.dock].apps: expected a path relative to home: {value}"
             );
@@ -25,7 +27,7 @@ pub(super) fn paths(value: &DefaultsValue) -> Result<Vec<PathBuf>> {
         } else {
             PathBuf::from(value)
         };
-        eyre::ensure!(
+        jdx_err::ensure!(
             path.is_absolute()
                 && path
                     .extension()
@@ -35,7 +37,7 @@ pub(super) fn paths(value: &DefaultsValue) -> Result<Vec<PathBuf>> {
             "[bootstrap.settings.macos.dock].apps: expected an absolute or ~/ application path: {value}"
         );
         let path: PathBuf = path.components().collect();
-        eyre::ensure!(
+        jdx_err::ensure!(
             seen.insert(mise_util::file::canonicalize_or_self(&path)),
             "duplicate Dock application: {}",
             path.display()
@@ -72,7 +74,7 @@ fn tiles(value: Option<&plist::Value>) -> Result<&[plist::Value]> {
     match value {
         None => Ok(&[]),
         Some(plist::Value::Array(tiles)) => Ok(tiles),
-        Some(_) => eyre::bail!("com.apple.dock persistent-apps is not an array; left unchanged"),
+        Some(_) => jdx_err::bail!("com.apple.dock persistent-apps is not an array; left unchanged"),
     }
 }
 
@@ -92,7 +94,7 @@ pub(super) fn reconcile(
 ) -> Result<plist::Value> {
     let desired = paths(value)?;
     for path in &desired {
-        eyre::ensure!(
+        jdx_err::ensure!(
             path.is_dir(),
             "Dock application is unavailable: {}",
             path.display()
@@ -103,7 +105,7 @@ pub(super) fn reconcile(
 
 fn new_tile(path: &Path, guid: u64) -> Result<plist::Value> {
     let url = url::Url::from_directory_path(path)
-        .map_err(|_| eyre::eyre!("invalid Dock application path: {}", path.display()))?;
+        .map_err(|_| jdx_err::err!("invalid Dock application path: {}", path.display()))?;
     let mut file = plist::Dictionary::new();
     file.insert("_CFURLString".into(), url.to_string().into());
     file.insert("_CFURLStringType".into(), 15u64.into());

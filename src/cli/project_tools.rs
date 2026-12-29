@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use eyre::{Result, ensure};
 use indexmap::IndexSet;
+use jdx_err::{Result, ensure};
 
 use crate::args::{BackendArg, ToolArg};
 use crate::backend::ABackend;
@@ -184,7 +184,7 @@ impl ProjectTools {
 async fn resolve(config: &Arc<Config>, request: &ToolRequest) -> Option<(ABackend, ToolVersion)> {
     let resolved = async {
         let tv = request.resolve(config, &Default::default()).await?;
-        Ok::<_, eyre::Report>((tv.backend()?, tv))
+        Ok::<_, jdx_err::Report>((tv.backend()?, tv))
     };
     match resolved.await {
         // `latest` left as it is names no version.

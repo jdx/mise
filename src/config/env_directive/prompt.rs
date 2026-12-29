@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use demand::Input;
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 use crate::dirs;
 

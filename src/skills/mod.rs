@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use path_absolutize::Absolutize;
 
 use crate::config::settings::{self, ActingSettings};
@@ -411,7 +411,7 @@ impl SkillsTarget {
         }
         if !self.dir.is_dir() {
             if self.create_alias == AliasCreation::BeforeSync {
-                eyre::bail!(
+                jdx_err::bail!(
                     "{} disappeared during sync; retry global sync",
                     file::display_path(&self.dir)
                 );

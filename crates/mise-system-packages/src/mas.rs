@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::{Result as EyreResult, bail, eyre};
+use jdx_err::{Result as EyreResult, bail, err};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use super::host;
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
-use eyre::Result;
+use jdx_err::Result;
 
 /// Mac App Store apps via the `mas` CLI.
 pub(crate) struct MasManager {
@@ -31,7 +31,7 @@ impl MasManager {
             .get_or_try_init(|| async {
                 host::tool_bin("mas")
                     .await?
-                    .ok_or_else(|| eyre!("mas not found"))
+                    .ok_or_else(|| err!("mas not found"))
             })
             .await
     }
@@ -110,7 +110,7 @@ fn parse_mas_json(output: &str) -> EyreResult<Vec<InstalledApp>> {
         .filter(|line| !line.is_empty())
     {
         let value = serde_json::from_str::<Value>(line)
-            .map_err(|err| eyre!("mas list --json returned invalid JSON: {err}"))?;
+            .map_err(|err| err!("mas list --json returned invalid JSON: {err}"))?;
         match parse_mas_json_value(&value) {
             Some(app) => apps.push(app),
             None => bail!("mas list --json returned an app object without an ID and version"),

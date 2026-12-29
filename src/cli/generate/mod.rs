@@ -35,7 +35,7 @@ enum Commands {
 }
 
 impl Commands {
-    pub(crate) async fn run(self) -> eyre::Result<()> {
+    pub(crate) async fn run(self) -> jdx_err::Result<()> {
         match self {
             Self::Bootstrap(cmd) => {
                 deprecated_at!(
@@ -59,7 +59,7 @@ impl Commands {
 }
 
 impl Generate {
-    pub(crate) async fn run(self) -> eyre::Result<()> {
+    pub(crate) async fn run(self) -> jdx_err::Result<()> {
         self.command.run().await
     }
 }

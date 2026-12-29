@@ -7,7 +7,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 use strum::{EnumIter, IntoEnumIterator};
 
@@ -341,7 +341,7 @@ pub(crate) fn render_command(
         crate::host::render_config_str(&mut tera, command, &context, config_path)
     };
     rendered.map_err(|err| {
-        eyre::eyre!(
+        jdx_err::err!(
             "{what} in {}: failed to render template: {err}",
             config_path.display()
         )

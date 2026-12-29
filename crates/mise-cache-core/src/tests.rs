@@ -22,7 +22,7 @@ fn dns_errors_are_not_transient() {
 
     impl std::error::Error for DnsError {}
 
-    let error = eyre::Report::new(DnsError);
+    let error = jdx_err::Report::new(DnsError);
     assert!(is_dns_error(error.as_ref()));
     assert!(!is_transient(&error));
 }
@@ -35,7 +35,7 @@ async fn retries_reqwest_errors_wrapped_by_blob_stream_io() {
 
     let request_error = reqwest::Client::new().get(url).send().await.unwrap_err();
     assert!(request_error.is_connect());
-    let wrapped = eyre::Report::new(std::io::Error::other(request_error));
+    let wrapped = jdx_err::Report::new(std::io::Error::other(request_error));
     assert!(is_transient(&wrapped));
 }
 

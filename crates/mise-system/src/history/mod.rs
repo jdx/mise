@@ -34,7 +34,7 @@ pub mod watch;
 
 pub use scope::OperationScope;
 
-use eyre::Result;
+use jdx_err::Result;
 
 use checkpoint::Store;
 use store::Entry;
@@ -70,7 +70,7 @@ pub fn resolve(spec: &str, entries: &[Entry], path: Option<&str>) -> Result<Entr
         .iter()
         .find(|entry| entry.id == id)
         .cloned()
-        .ok_or_else(|| eyre::eyre!("no history checkpoint {id}"))
+        .ok_or_else(|| jdx_err::err!("no history checkpoint {id}"))
 }
 
 pub fn short(oid: &str) -> String {

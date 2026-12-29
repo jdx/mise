@@ -382,7 +382,7 @@ fn changed_fields(old: &PlatformInfo, new: &PlatformInfo) -> Vec<String> {
     fields
 }
 
-pub(super) fn show(lines: &[EntryLine]) -> eyre::Result<()> {
+pub(super) fn show(lines: &[EntryLine]) -> jdx_err::Result<()> {
     let changed = lines.iter().filter(|line| line.change.changes()).count();
     if changed == 0 {
         miseprintln!("{} Dry run - already up to date:", style("→").yellow());

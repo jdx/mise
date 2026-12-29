@@ -2,7 +2,7 @@
 
 use super::providers::*;
 use crate::config::Config;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use std::path::PathBuf;
 
 #[derive(Debug, usage_rs::Args)]
@@ -17,7 +17,7 @@ impl Exec {
         let command = manifest
             .commands
             .get(&self.command)
-            .ok_or_else(|| eyre::eyre!("unknown provider command"))?;
+            .ok_or_else(|| jdx_err::err!("unknown provider command"))?;
         let mut process = std::process::Command::new("/bin/sh");
         process
             .arg("-c")
@@ -27,7 +27,7 @@ impl Exec {
             .current_dir(&manifest.root);
         #[cfg(unix)]
         {
-            use eyre::Context;
+            use jdx_err::Context;
             use std::os::unix::process::CommandExt;
             Err(process.exec()).wrap_err("executing provider command")
         }
@@ -173,7 +173,7 @@ impl Providers {
                 rows.push(serde_json::json!({"name": provider.name, "id": provider.id(), "source": provider.source, "preset": daemon.as_ref().and_then(|d| d.preset.as_ref()), "port": daemon.as_ref().and_then(|d| d.port.as_ref()).map(|p| p.port), "data_dir": daemon.as_ref().and_then(|d| d.data_dir.as_ref()), "ownership": "provider", "status": status.and_then(|v| v.get("status").cloned()).unwrap_or("available".into())}));
                 continue;
             }
-            let rt = rt.as_ref().map_err(|e| eyre::eyre!("{e:#}"))?;
+            let rt = rt.as_ref().map_err(|e| jdx_err::err!("{e:#}"))?;
             if matches!(action, "stop" | "restart") && root.is_dir() {
                 rt.exec(&root, vec!["stop".into(), provider.id()]).await?;
             }

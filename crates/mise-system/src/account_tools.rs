@@ -9,10 +9,10 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(unix)]
-use eyre::WrapErr;
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+#[cfg(unix)]
+use jdx_err::WrapErr;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::host::Config;
@@ -560,19 +560,19 @@ impl AccountCredentials {
             // the executable the command ran, not the configured path resolved again
             let exe = std::path::Path::new(program).display().to_string();
             if err.kind() == std::io::ErrorKind::PermissionDenied && request.mise.is_none() {
-                eyre::eyre!(
+                jdx_err::err!(
                     "account '{}' cannot run {exe}; install mise where every account can run it, such as /usr/local/bin/mise, or set [bootstrap.tools.{}].mise to one",
                     self.name,
                     self.name
                 )
             } else if err.kind() == std::io::ErrorKind::PermissionDenied {
-                eyre::eyre!(
+                jdx_err::err!(
                     "account '{}' cannot run {exe}, which [bootstrap.tools.{}].mise names",
                     self.name,
                     self.name
                 )
             } else {
-                eyre::eyre!("failed to run {exe} as '{}': {err}", self.name)
+                jdx_err::err!("failed to run {exe} as '{}': {err}", self.name)
             }
         })
     }

@@ -1,10 +1,10 @@
 use std::process::Stdio;
 
 use async_trait::async_trait;
-use eyre::bail;
+use jdx_err::bail;
 
 use super::{InstallOpts, PackageRequest, PackageState, PackageStatus, SystemPackageManager};
-use eyre::Result;
+use jdx_err::Result;
 
 // APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND. WinGet returns the HRESULT as
 // a signed process exit code on Windows.
@@ -130,7 +130,7 @@ fn query_state(
         Some(0) => {
             let installed = parse_list_rows(stdout, &request.name);
             if installed.is_empty() {
-                return Err(eyre::eyre!(
+                return Err(jdx_err::err!(
                     "winget list succeeded but returned no parseable row for '{}'",
                     request.name
                 ));

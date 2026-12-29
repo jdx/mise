@@ -239,6 +239,19 @@ locked = true
 version = "latest"
 features = ["vendored-libgit2"]
 `,
+  "tools.<nix:…>": toml`
+[tools]
+"nix:ripgrep" = "latest"
+
+[tools."nix:pulumi-bin"]
+version = "latest"
+build = true
+`,
+  "tools.<nix:…>.build": toml`
+[tools."nix:pulumi-bin"]
+version = "latest"
+build = true
+`,
   "tools.<npm:…>": toml`
 [tools]
 "npm:prettier" = "3"
@@ -1232,6 +1245,12 @@ sources = ["k8s/**/*.yaml", "k8s/**/*.yml"]
 run = "helm dependency build chart"
 sources = ["chart/Chart.lock"]
 outputs = ["chart/charts/*.tgz"]
+`,
+  "deps.gradle": toml`
+# Optional installation hook, independent of the built-in upgrade command
+[deps.gradle]
+run = "./gradlew dependencies"
+sources = ["**/*.gradle", "**/*.gradle.kts", "gradle/libs.versions.toml"]
 `,
   "deps.maven": toml`
 # Optional installation hook, independent of the built-in upgrade command

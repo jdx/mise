@@ -14,8 +14,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::resources::{ResourceAction, ResourceId, ResourcePlan};

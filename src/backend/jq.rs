@@ -12,7 +12,7 @@
 /// - `.releases[?channel=stable].version` - filter then extract
 ///
 /// Values are extracted as strings, with 'v' prefix stripped from version-like values.
-use eyre::Result;
+use jdx_err::Result;
 
 /// Extract string values from JSON using a jq-like path expression
 ///

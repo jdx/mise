@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use std::sync::LazyLock as Lazy;
 
 use crate::backend::retain_path_entries;
@@ -107,6 +107,7 @@ impl Toolset {
             let mut new_paths = p.list_bin_paths(config, &tv).await.unwrap_or_else(|e| {
                 warn!("Error listing bin paths for {tv}: {e:#}");
                 had_error = true;
+                super::toolset_env::tool_env_failed();
                 Vec::new()
             });
             retain_path_entries(&tv, &mut new_paths);

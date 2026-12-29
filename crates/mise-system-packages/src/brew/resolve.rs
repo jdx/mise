@@ -4,13 +4,13 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use eyre::{Report, WrapErr, bail};
 use futures_util::stream::{self, StreamExt};
+use jdx_err::{Report, WrapErr, bail};
 
 use super::api::{self, Formula};
 use super::tag;
 use crate::PackageRequest;
-use eyre::Result;
+use jdx_err::Result;
 use mise_settings::Settings;
 
 #[derive(Debug, Clone)]
@@ -1501,7 +1501,7 @@ mod tests {
         let mut on_request = HashSet::new();
 
         accept_resolved_alias_failures(
-            vec![(alias_key, true, eyre::eyre!("redundant alias failed"))],
+            vec![(alias_key, true, jdx_err::err!("redundant alias failed"))],
             &canonical,
             &mut on_request,
         )
@@ -1514,7 +1514,7 @@ mod tests {
     fn failed_unresolved_formula_is_preserved() {
         let key = FormulaKey::new("missing".into(), None, None);
         let err = accept_resolved_alias_failures(
-            vec![(key, false, eyre::eyre!("metadata failed"))],
+            vec![(key, false, jdx_err::err!("metadata failed"))],
             &HashMap::new(),
             &mut HashSet::new(),
         )
@@ -1660,7 +1660,7 @@ mod tests {
         let canonical = HashMap::from([(tapped("w"), tapped("widget-cli"))]);
         let failed = vec![
             (tapped("widget"), true, needs_ruby("widget")),
-            (tapped("gadget"), true, eyre::eyre!("tap is down")),
+            (tapped("gadget"), true, jdx_err::err!("tap is down")),
             (tapped("w"), true, needs_ruby("w")),
         ];
         let mut unplanned_keys = HashSet::new();
@@ -1693,12 +1693,12 @@ mod tests {
                 provisioned_refused: false,
             })
         };
-        let core = || eyre::eyre!("no core formula 'helper'");
+        let core = || jdx_err::err!("no core formula 'helper'");
         assert!(RubyRequired::caused(&core_fallback_error(
             needs_ruby(),
             core()
         )));
-        let err = core_fallback_error(eyre::eyre!("tap is down"), core());
+        let err = core_fallback_error(jdx_err::err!("tap is down"), core());
         assert_eq!(err.to_string(), "no core formula 'helper'");
     }
 

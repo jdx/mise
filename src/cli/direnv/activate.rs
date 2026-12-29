@@ -1,5 +1,5 @@
-use eyre::Result;
 use indoc::indoc;
+use jdx_err::Result;
 
 /// Print `use_mise`, a direnv function that loads mise inside direnv
 ///

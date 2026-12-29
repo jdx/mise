@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 const HELPER: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),

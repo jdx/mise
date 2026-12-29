@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use bytesize::ByteSize;
 use comfy_table::Row;
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use serde::Serialize;
 
 use crate::config::Config;

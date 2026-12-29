@@ -2,7 +2,7 @@ use crate::config::config_file::mise_toml::MiseToml;
 use crate::config::settings::{SETTINGS_META, SettingsType};
 use crate::file::display_path;
 use crate::toml::dedup_toml_array;
-use eyre::bail;
+use jdx_err::bail;
 use std::path::PathBuf;
 
 /// Set a value in one mise TOML file
@@ -128,12 +128,12 @@ fn complete_key(
 }
 
 impl ConfigSet {
-    pub(super) fn run(self) -> eyre::Result<()> {
+    pub(super) fn run(self) -> jdx_err::Result<()> {
         let (full_key, value) = match self.value {
             Some(v) => (self.key, v),
             None => {
                 let (k, v) = self.key.split_once('=').ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "Usage: mise config set <KEY>=<VALUE> or mise config set <KEY> <VALUE>"
                     )
                 })?;
@@ -184,7 +184,7 @@ impl ConfigSet {
             container = container
                 .as_table_like_mut()
                 .ok_or_else(|| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "cannot set '{full_key}': '{}' is already set to a non-table value",
                         parts[..idx].join(".")
                     )
@@ -244,7 +244,7 @@ impl ConfigSet {
             value
                 .replace("[]", "")
                 .parse::<mise_settings::Paranoid>()
-                .map_err(|err| eyre::eyre!(err))?;
+                .map_err(|err| jdx_err::err!(err))?;
         }
         let value = match type_to_use {
             TomlValueTypes::String => toml_edit::value(value),
@@ -278,7 +278,7 @@ impl ConfigSet {
         };
 
         let table = container.as_table_like_mut().ok_or_else(|| {
-            eyre::eyre!(
+            jdx_err::err!(
                 "cannot set '{full_key}': '{}' is already set to a non-table value",
                 parts[..parts.len() - 1].join(".")
             )
@@ -305,7 +305,7 @@ impl ConfigSet {
 
 /// Refuse an edit that would leave `file` larger than mise reads from a config file, which
 /// would fail every later command that loads it, `mise config set` included.
-fn ensure_within_limit(file: &std::path::Path, raw: &str) -> eyre::Result<()> {
+fn ensure_within_limit(file: &std::path::Path, raw: &str) -> jdx_err::Result<()> {
     if raw.len() as u64 > crate::file::CONFIG_FILE_LIMIT {
         bail!(
             "not writing {}: it would be larger than {} MiB, the most mise reads from a config file",
@@ -330,7 +330,7 @@ fn infer_unknown_key(value: &str) -> TomlValueTypes {
 
 /// Parse a boolean the way settings read one from the environment: `true`/`yes`/`1` and
 /// `false`/`no`/`0`, ignoring case and surrounding whitespace.
-fn parse_bool(value: &str) -> eyre::Result<bool> {
+fn parse_bool(value: &str) -> jdx_err::Result<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "1" => Ok(true),
         "false" | "no" | "0" => Ok(false),
@@ -338,7 +338,7 @@ fn parse_bool(value: &str) -> eyre::Result<bool> {
     }
 }
 
-fn values(item: toml_edit::Item) -> eyre::Result<Vec<toml_edit::Value>> {
+fn values(item: toml_edit::Item) -> jdx_err::Result<Vec<toml_edit::Value>> {
     match item {
         toml_edit::Item::Value(toml_edit::Value::Array(array)) => Ok(array.into_iter().collect()),
         toml_edit::Item::Value(value) => Ok(vec![value]),
@@ -369,7 +369,7 @@ fn append_value(
     table: &mut dyn toml_edit::TableLike,
     key: &str,
     value: toml_edit::Item,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     let additions = values(value)?;
     let Some(existing) = table.get_mut(key) else {
         let mut array = toml_edit::Array::new();
@@ -380,10 +380,9 @@ fn append_value(
         return Ok(());
     };
     if !existing.is_array() {
-        let original = existing
-            .as_value()
-            .cloned()
-            .ok_or_else(|| eyre::eyre!("cannot append to '{key}': value is not scalar or array"))?;
+        let original = existing.as_value().cloned().ok_or_else(|| {
+            jdx_err::err!("cannot append to '{key}': value is not scalar or array")
+        })?;
         let mut array = toml_edit::Array::new();
         array.push(original);
         *existing = toml_edit::value(array);
@@ -403,7 +402,7 @@ fn remove_value(
     table: &mut dyn toml_edit::TableLike,
     key: &str,
     value: &toml_edit::Item,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     let removals = values(value.clone())?;
     let Some(existing) = table.get_mut(key) else {
         return Ok(());

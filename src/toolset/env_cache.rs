@@ -9,10 +9,11 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Key, KeyInit, Nonce,
     aead::{Aead, Generate},
 };
-use eyre::{Result, bail};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::config::env_directive::venv::{SeenVenvs, reuse_venvs};
 use crate::config::{Settings, SettingsExt};
 use crate::dirs;
 use crate::env;
@@ -55,11 +56,11 @@ fn get_encryption_key() -> Option<[u8; 32]> {
 
 fn encrypt_data(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
     let cipher = ChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| eyre::eyre!("failed to create cipher: {}", e))?;
+        .map_err(|e| jdx_err::err!("failed to create cipher: {}", e))?;
     let nonce = Nonce::generate();
     let ciphertext = cipher
         .encrypt(&nonce, data)
-        .map_err(|e| eyre::eyre!("encryption failed: {}", e))?;
+        .map_err(|e| jdx_err::err!("encryption failed: {}", e))?;
 
     // Format: nonce || ciphertext
     let mut result = nonce.to_vec();
@@ -73,15 +74,15 @@ fn decrypt_data(data: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
     }
 
     let nonce =
-        Nonce::try_from(&data[..12]).map_err(|e| eyre::eyre!("failed to read nonce: {}", e))?;
+        Nonce::try_from(&data[..12]).map_err(|e| jdx_err::err!("failed to read nonce: {}", e))?;
     let ciphertext = &data[12..];
 
     let cipher = ChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| eyre::eyre!("failed to create cipher: {}", e))?;
+        .map_err(|e| jdx_err::err!("failed to create cipher: {}", e))?;
 
     let plaintext = cipher
         .decrypt(&nonce, ciphertext)
-        .map_err(|e| eyre::eyre!("decryption failed: {}", e))?;
+        .map_err(|e| jdx_err::err!("decryption failed: {}", e))?;
     Ok(plaintext)
 }
 
@@ -142,6 +143,8 @@ pub struct CachedEnv {
     pub watch_files: Vec<PathBuf>,
     /// mtimes of watch files at cache creation time
     pub watch_file_mtimes: Vec<u64>,
+    /// The virtualenvs looked for, any of which can appear or go away
+    pub(crate) venvs: SeenVenvs,
     /// mise version when cache was created
     pub mise_version: String,
     /// SHA256 of the original cache key inputs (for debugging)
@@ -179,6 +182,8 @@ pub(crate) struct CachedNonToolEnv {
     pub watch_files: Vec<PathBuf>,
     /// mtimes of watch files at cache creation time
     pub watch_file_mtimes: Vec<u64>,
+    /// The virtualenvs looked for, any of which can appear or go away
+    pub(crate) venvs: SeenVenvs,
     /// Time when the cache was created
     pub created_at: u64,
     /// mise version when cache was created
@@ -317,6 +322,11 @@ impl CachedEnv {
         if let Err(e) = validate_watch_files(&cached.watch_files, &cached.watch_file_mtimes) {
             debug!("env_cache: watch file validation failed: {}", e);
             let _ = file::remove_file(&cache_file);
+            return Ok(None);
+        }
+
+        if !reuse_venvs(&cached.venvs) {
+            debug!("env_cache: a virtualenv was created or removed");
             return Ok(None);
         }
 
@@ -476,6 +486,11 @@ impl CachedNonToolEnv {
         if let Err(e) = validate_watch_files(&cached.watch_files, &cached.watch_file_mtimes) {
             debug!("env_cache: watch file validation failed: {}", e);
             let _ = file::remove_file(&cache_file);
+            return Ok(None);
+        }
+
+        if !reuse_venvs(&cached.venvs) {
+            debug!("env_cache: a virtualenv was created or removed");
             return Ok(None);
         }
 

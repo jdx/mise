@@ -13,7 +13,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::Mutex;
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use walkdir::WalkDir;
 
 use mise_util::file::{self, display_path};

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
-use eyre::Result;
 use indexmap::IndexSet;
+use jdx_err::Result;
 use mise_config::bootstrap::BootstrapTomlConfig;
 use mise_config::dotfiles::{DotfileGroupsTomlConfig, DotfilesTomlConfig};
 use mise_config::history::HistoryTomlConfig;

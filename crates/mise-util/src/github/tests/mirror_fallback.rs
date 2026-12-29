@@ -1,6 +1,6 @@
 use super::*;
 
-fn unavailable(status: Option<u16>) -> eyre::Report {
+fn unavailable(status: Option<u16>) -> jdx_err::Report {
     crate::versions_host::VersionsHostUnavailable {
         status,
         message: format!("mise-versions failed with {status:?}"),
@@ -12,9 +12,9 @@ fn unavailable(status: Option<u16>) -> eyre::Report {
 /// Runs [`mirror_or_github`] over `mirrored`, recording whether GitHub was
 /// asked; GitHub answers `github`.
 async fn fallback(
-    mirrored: eyre::Result<Option<&'static str>>,
-    github: eyre::Result<Option<&'static str>>,
-) -> (eyre::Result<Option<&'static str>>, bool) {
+    mirrored: jdx_err::Result<Option<&'static str>>,
+    github: jdx_err::Result<Option<&'static str>>,
+) -> (jdx_err::Result<Option<&'static str>>, bool) {
     let asked = std::cell::Cell::new(false);
     let got = mirror_or_github("GitHub release o/r@v1", mirrored, async || {
         asked.set(true);
@@ -51,7 +51,7 @@ async fn test_mirror_failures_github_cant_fix_are_not_retried() {
     for err in [
         unavailable(Some(403)),
         unavailable(Some(400)),
-        eyre::eyre!("mise-versions answered for o/r@v1 with release v2"),
+        jdx_err::err!("mise-versions answered for o/r@v1 with release v2"),
     ] {
         let (got, asked) = fallback(Err(err), Ok(Some("github"))).await;
         assert!(!asked);
@@ -64,7 +64,7 @@ async fn test_mirror_failures_github_cant_fix_are_not_retried() {
 async fn test_a_failed_retry_names_both_failures() {
     let (got, asked) = fallback(
         Err(unavailable(Some(503))),
-        Err(eyre::eyre!(
+        Err(jdx_err::err!(
             "HTTP status client error (403 Forbidden) for url (https://api.github.com/repos/o/r/releases/tags/v1)"
         )),
     )
@@ -92,21 +92,21 @@ async fn test_a_failed_retry_names_both_failures() {
 #[test]
 fn a_file_is_told_apart_after_the_mirror_failed_too() {
     let file = || {
-        eyre::Report::from(NotADirectory {
+        jdx_err::Report::from(NotADirectory {
             path: "a".into(),
             repo: "o/r".into(),
         })
     };
-    let mirror = eyre::eyre!("timed out");
+    let mirror = jdx_err::err!("timed out");
     let retried = |github| {
-        eyre::Report::from(crate::versions_host::GithubRetryFailed::new(
+        jdx_err::Report::from(crate::versions_host::GithubRetryFailed::new(
             "a", &mirror, github,
         ))
         .wrap_err("could not list a")
     };
     assert!(is_not_a_directory(&file().wrap_err("could not list a")));
     assert!(is_not_a_directory(&retried(file())));
-    assert!(!is_not_a_directory(&retried(eyre::eyre!("401"))));
+    assert!(!is_not_a_directory(&retried(jdx_err::err!("401"))));
 }
 
 #[test]

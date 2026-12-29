@@ -21,8 +21,8 @@
 use crate::ini_merge;
 use crate::yaml;
 use crate::yaml_merge::{mapping_subset, merge_yaml, root_mapping};
-use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail, err};
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstObjectProp, CstRootNode};
 use serde_json::value::RawValue;
@@ -331,9 +331,9 @@ fn parse(format: Format, text: &str, what: &str, yaml_values: bool) -> Result<Do
     let blank = text.trim().is_empty()
         || (matches!(format, Format::Toml | Format::Yaml) && is_comments_only(text));
     let fail =
-        |e: &dyn std::fmt::Display| eyre!("failed to parse the {} {what}: {e}", format.name());
+        |e: &dyn std::fmt::Display| err!("failed to parse the {} {what}: {e}", format.name());
     let not_a_table = || {
-        eyre!(
+        err!(
             "the {} {what} must hold a table at the top level",
             format.name()
         )
@@ -510,7 +510,7 @@ fn merge_json(target: &str, source: &str) -> Result<String> {
     let existing: IndexMap<String, Box<RawValue>> = if target.trim().is_empty() {
         IndexMap::new()
     } else {
-        serde_json::from_str(target).map_err(|e| eyre!("failed to parse the JSON target: {e}"))?
+        serde_json::from_str(target).map_err(|e| err!("failed to parse the JSON target: {e}"))?
     };
     let merged = merge_json_objects(existing, source);
     let indent = json_indent(target);
@@ -611,7 +611,7 @@ fn merge_jsonc(target: &str, source: &str) -> Result<String> {
     };
     let blank = target.trim().is_empty();
     let root = parse_jsonc(if blank { "{}" } else { target })
-        .map_err(|e| eyre!("failed to parse the JSONC target: {e}"))?;
+        .map_err(|e| err!("failed to parse the JSONC target: {e}"))?;
     merge_jsonc_object(&root.object_value_or_set(), source);
     let mut out = root.to_string();
     if blank {
@@ -755,10 +755,10 @@ fn json_indent(text: &str) -> String {
 fn merge_toml(target: &str, source: &str) -> Result<String> {
     let mut doc = target
         .parse::<DocumentMut>()
-        .map_err(|e| eyre!("failed to parse the TOML target: {e}"))?;
+        .map_err(|e| err!("failed to parse the TOML target: {e}"))?;
     let source = source
         .parse::<DocumentMut>()
-        .map_err(|e| eyre!("failed to parse the TOML source: {e}"))?;
+        .map_err(|e| err!("failed to parse the TOML source: {e}"))?;
     merge_toml_tables(doc.as_table_mut(), source.as_table());
     Ok(doc.to_string())
 }

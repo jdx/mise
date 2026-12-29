@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, bail, ensure};
 use itertools::Itertools;
+use jdx_err::{Result, bail, ensure};
 use jiff::Timestamp;
 use mise_config::skills::{ROOT_PATH, SkillDecl, group_dir};
 
@@ -421,7 +421,7 @@ pub(super) async fn settle(
                 declaration.decl.repo()
             );
             declaration.keep_members(&pin.commit, &names)?;
-            Ok::<_, eyre::Report>(Listed { pin, names })
+            Ok::<_, jdx_err::Report>(Listed { pin, names })
         }
         .await;
         match listed {
@@ -535,13 +535,13 @@ mod tests {
 
     #[test]
     fn a_child_listing_that_fails_is_not_a_missing_directory() {
-        let err = eyre::Report::new(ChildListing {
+        let err = jdx_err::Report::new(ChildListing {
             path: "skills/web".into(),
             repo: "o/r".into(),
             cause: "404 Not Found".into(),
         });
         assert!(!is_not_found(&err));
-        let err = eyre::Report::new(Truncated {
+        let err = jdx_err::Report::new(Truncated {
             dir: "skills/404".into(),
             repo: "o/r".into(),
             count: 1000,

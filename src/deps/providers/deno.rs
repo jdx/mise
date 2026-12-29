@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::deps::rule::DepsProviderConfig;
 use crate::deps::{DepsCommand, DepsProvider, DepsProviderApplicability};

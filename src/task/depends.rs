@@ -11,8 +11,8 @@ use super::upstream_sources::upstream_project_roots;
 use super::{Task, task_matrix, workspace};
 use crate::config::Config;
 use crate::file;
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter::once;
 use std::path::{Path, PathBuf};
@@ -306,7 +306,7 @@ impl Task {
         project_ids
     }
 
-    pub(crate) fn set_workspace_task_dependency_error(&mut self, error: &eyre::Report) {
+    pub(crate) fn set_workspace_task_dependency_error(&mut self, error: &jdx_err::Report) {
         if self
             .depends_post
             .iter()
@@ -352,8 +352,8 @@ mod tests {
         fn discover(
             &self,
             _workspace_root: &Path,
-        ) -> eyre::Result<Vec<workspace::WorkspaceProject>> {
-            eyre::bail!("broken workspace metadata")
+        ) -> jdx_err::Result<Vec<workspace::WorkspaceProject>> {
+            jdx_err::bail!("broken workspace metadata")
         }
     }
 
@@ -368,7 +368,7 @@ mod tests {
         fn discover(
             &self,
             _workspace_root: &Path,
-        ) -> eyre::Result<Vec<workspace::WorkspaceProject>> {
+        ) -> jdx_err::Result<Vec<workspace::WorkspaceProject>> {
             Ok(vec![workspace::WorkspaceProject::new(
                 workspace::ProjectId::new("node", "app")?,
                 "packages/app",
@@ -404,7 +404,7 @@ mod tests {
             wait_for: vec!["^build".to_string().into()],
             ..Default::default()
         };
-        task.set_workspace_task_dependency_error(&eyre::eyre!("invalid graph"));
+        task.set_workspace_task_dependency_error(&jdx_err::err!("invalid graph"));
         let err = task.all_depends(&BTreeMap::new()).unwrap_err();
         assert_eq!(
             err.to_string(),

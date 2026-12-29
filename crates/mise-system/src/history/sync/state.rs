@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
 use crate::history::shadow::HistoryRepo;

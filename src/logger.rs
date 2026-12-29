@@ -1,5 +1,5 @@
 use crate::config::{Settings, SettingsExt};
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions, create_dir_all};
 use std::path::Path;

@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use crate::system::history::notify;
 
@@ -21,12 +21,12 @@ pub(crate) struct DotfilesNotify {}
 impl DotfilesNotify {
     pub(crate) async fn run(self) -> Result<()> {
         if !crate::config::Settings::get().history.notify {
-            eyre::bail!(
+            jdx_err::bail!(
                 "desktop notifications are disabled (history.notify = false); enable the setting to test them"
             );
         }
         if let Some(reason) = notify::unavailable_reason() {
-            eyre::bail!("desktop notifications are unavailable: {reason}");
+            jdx_err::bail!("desktop notifications are unavailable: {reason}");
         }
         notify::send_test()?;
         miseprintln!("sent a test notification");

@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+
+# The plugins for OpenCode and Pi run `mise env --json --require-trust` before each command. mise
+# prints its last result again while nothing that result depends on changed. The template in PROBE
+# leaves a line in a log each time mise resolves [env], which tells a full run from a reuse.
+log="$PWD/log"
+kept="$MISE_STATE_DIR/env-cache/agent"
+unset MISE_TRUSTED_CONFIG_PATHS
+export MISE_YES=0
+mkdir -p project/sub
+write() {
+  cat >project/mise.toml <<EOT
+[env]
+PROBE = "{{ exec(command='echo run >>$log; echo $1') }}"
+EOT
+}
+# expect <what this checks> full|reused <value of PROBE> [VAR=value...]
+expect() {
+  local why="$1" how="$2" value="$3" actual ran=reused
+  shift 3
+  : >"$log"
+  actual="$(cd project && env "$@" mise env --json --require-trust 2>/dev/null | jq -r .PROBE)"
+  if [[ -s $log ]]; then ran=full; fi
+  if [[ "$ran $actual" != "$how $value" ]]; then
+    fail "$why: expected $how $value, got $ran $actual"
+  fi
+  ok "$why: $ran"
+}
+refused() {
+  assert_fail "cd project && $1 mise env --json --require-trust" "not trusted"
+}
+settle() {
+  # A file changed in the same moment as the last run could look unchanged.
+  sleep 0.1
+}
+
+# Without trust there is nothing to print or keep, also in CI.
+write one
+refused ""
+refused "CI=true MISE_YES=1"
+assert "test -e '$kept' || echo none" "none"
+assert_succeed "mise trust -q project/mise.toml"
+# The first mise on a machine fills in its data directory, which counts as a change.
+(cd project && mise env >/dev/null)
+settle
+expect "the first lookup" full one
+full="$(cd project && mise env --json)"
+expect "the second lookup" reused one
+assert "cd project && mise env --json --require-trust" "$full"
+assert "set -o pipefail; ls -ld '$kept' '$kept'/* | cut -c5-10 | sort -u" "------"
+
+# Only the plugins' own lookup is reused.
+: >"$log"
+assert "cd project && mise env --json" "$full"
+assert "wc -l <'$log' | tr -d ' '" "1"
+
+# Another variable, directory or config needs a full run.
+expect "another variable" full one OTHER=1
+expect "back again" full one
+expect "kept again" reused one
+assert "cd project/sub && mise env --json --require-trust | jq -r .PROBE" "one"
+expect "the parent directory keeps its own" reused one
+expect "another directory by variable" full one MISE_CD=sub
+settle
+write two
+expect "an edited config" full two
+expect "that config unchanged" reused two
+settle
+echo 'PROBE_TOOL_ONLY=1' >project/late.env
+cat >>project/mise.toml <<'EOT'
+_.file = { path = "late.env", tools = true }
+EOT
+expect "a file loaded with the tools" full two
+expect "that file unchanged" reused two
+settle
+echo 'PROBE_TOOL_ONLY=2' >project/late.env
+assert "cd project && mise env --json --require-trust | jq -r .PROBE_TOOL_ONLY" "2"
+
+# A tool installed since is on PATH.
+mkdir -p tool/bin
+printf '#!/bin/sh\n' >tool/bin/probe
+chmod +x tool/bin/probe
+settle
+printf '[tools]\n"http:probe" = "1.0.0"\n' >>project/mise.toml
+expect "a missing tool" full two
+expect "it is still missing" reused two
+settle
+mise link "http:probe@1.0.0" "$PWD/tool"
+assert_contains "cd project && mise env --json --require-trust | jq -r .PATH" "http-probe"
+
+# A virtualenv is active as soon as it exists, and no longer once it is gone.
+venv() {
+  assert "cd project && ${2:-} mise env --json --require-trust 2>/dev/null | jq -r '.VIRTUAL_ENV // \"none\"'" "$1"
+}
+cat >>project/mise.toml <<'EOT'
+[settings]
+python.uv_venv_auto = "source"
+EOT
+venv none
+expect "no uv project" reused two
+mkdir -p project/.venv/bin
+touch project/uv.lock
+venv "$PWD/project/.venv"
+expect "that uv project" reused two
+rm -r project/.venv
+venv none
+expect "its virtualenv missing" reused two
+mkdir -p project/.venv/bin
+venv "$PWD/project/.venv"
+rm -r project/.venv project/uv.lock
+echo 'env._.python.venv = "declared"' >project/mise.local.toml
+assert_succeed "mise trust -q project/mise.local.toml"
+venv none
+expect "a declared virtualenv missing" reused two
+mkdir -p project/declared/bin
+venv "$PWD/project/declared"
+rm -r project/declared
+venv none
+# One outside a uv project that is not trusted is activated too, but only once it exists.
+mkdir -p uvproject outside
+touch uvproject/uv.lock
+echo 'settings.python.uv_venv_auto = "source"' >"$MISE_CONFIG_DIR/config.toml"
+untrusted_uv() {
+  assert "cd uvproject && UV_PROJECT_ENVIRONMENT=$PWD/outside/uv mise env --json --require-trust 2>/dev/null | jq -r '.VIRTUAL_ENV // \"none\"'" "$1"
+}
+untrusted_uv none
+mkdir -p outside/uv/bin
+untrusted_uv "$PWD/outside/uv"
+rm -r outside/uv
+untrusted_uv none
+rm "$MISE_CONFIG_DIR/config.toml"
+settle
+# One of the Python tool's own option counts too, and so does one from the encrypted cache of
+# `mise activate`, which looks for no virtualenv itself.
+cache="MISE_ENV_CACHE=1 __MISE_ENV_CACHE_KEY=dGVzdGtleXRlc3RrZXl0ZXN0a2V5dGVzdGtleXRlc3Q="
+mkdir -p python/bin
+assert_succeed "mise link python@3.0.0 '$PWD/python'"
+for config in "env._.python.venv = '$PWD/outside/venv'" \
+  "tools.python = { version = '3.0.0', virtualenv = '$PWD/outside/venv' }"; do
+  # The encrypted cache compares whole seconds.
+  sleep 1.1
+  echo "$config" >project/mise.local.toml
+  for with in "" "$cache"; do
+    venv none "$with"
+    # Another variable needs a new lookup. The encrypted cache answers that one without looking
+    # for the virtualenv, which would warn that it is missing.
+    lookup="cd project && OTHER=1 $with mise env --json --require-trust 2>&1"
+    if [[ -n $with ]]; then
+      assert_not_contains "$lookup" "no venv found"
+    else
+      assert_contains "$lookup" "no venv found"
+    fi
+    mkdir -p outside/venv/bin
+    venv "$PWD/outside/venv" "OTHER=1 $with"
+    venv "$PWD/outside/venv" "OTHER=2 $with"
+    rm -r outside/venv
+    venv none "OTHER=2 $with"
+  done
+done
+rm project/mise.local.toml
+settle
+
+# So is a file that a template reads, also with the encrypted cache of `mise activate`.
+value() {
+  assert "cd project && ${3:-} mise env --json --require-trust | jq -r .$1" "$2"
+}
+echo env-1 >env-value
+echo var-1 >var-value
+echo tool-1 >tool-value
+cat >>project/mise.toml <<EOT
+[vars]
+read = "{{ read_file(path='$PWD/var-value') | trim }}"
+EOT
+cat >project/mise.local.toml <<EOT
+[env]
+READ_ENV = "{{ read_file(path='$PWD/env-value') | trim }}"
+READ_VAR = "{{ vars.read }}"
+READ_TOOL = { value = "{{ read_file(path='$PWD/tool-value') | trim }}", tools = true }
+EOT
+assert_succeed "mise trust -q project/mise.local.toml"
+settle
+expect "values from files" full two
+expect "those files unchanged" reused two
+for with in "" "$cache"; do
+  value READ_ENV env-1 "$with"
+  # The encrypted cache compares whole seconds.
+  sleep 1.1
+  echo env-2 >env-value
+  value READ_ENV env-2 "$with"
+  value READ_VAR var-1 "$with"
+  value READ_TOOL tool-1 "$with"
+  sleep 1.1
+  echo var-2 >var-value
+  value READ_VAR var-2 "$with"
+  sleep 1.1
+  echo tool-2 >tool-value
+  value READ_TOOL tool-2 "$with"
+  sleep 1.1
+  echo env-1 >env-value
+  echo var-1 >var-value
+  echo tool-1 >tool-value
+done
+rm project/mise.local.toml
+write two
+settle
+
+# What an earlier command left is not used past its time.
+expect "a short ttl" full two MISE_ENV_CACHE_TTL=1s
+sleep 1.1
+expect "an expired result" full two MISE_ENV_CACHE_TTL=1s
+expect "no reuse" full two MISE_ENV_CACHE_TTL=0s
+expect "still none" full two MISE_ENV_CACHE_TTL=0s
+
+# Taking trust back ends the reuse, also when a config is dated in the future.
+write three
+touch -t 209901010000 project/mise.toml
+expect "a config from the future" full three
+expect "it again" reused three
+settle
+assert_succeed "mise untrust -q project/mise.toml"
+refused ""
+refused "CI=true MISE_YES=1"
+assert_succeed "mise trust -q project/mise.toml"
+write three
+settle
+expect "trusted again" full three
+expect "and kept" reused three
+assert_succeed "mise trust -q --ignore project/mise.toml"
+assert_not_contains "cd project && mise env --json --require-trust 2>/dev/null || true" "three"
+assert_succeed "mise trust -q project/mise.toml"
+settle
+
+# A value the caller already had is not written.
+decode='import base64,glob,sys,zlib
+for f in glob.glob(sys.argv[1] + "/*"):
+    raw = open(f).read()
+    sys.stdout.write(zlib.decompress(base64.b64decode(raw + "=" * (-len(raw) % 4))).decode("latin-1"))'
+echo 'CALLER = "{{ env.CALLER }}"' >>project/mise.toml
+expect "a value from the caller" full three CALLER=caller-value
+expect "that value" reused three CALLER=caller-value
+assert_contains "python3 -c '$decode' '$kept'" "three"
+assert_not_contains "python3 -c '$decode' '$kept'" "caller-value"
+
+# A config edited while mise loads the old one is loaded by the next command.
+cat >probe.sh <<EOT
+echo run >>$log
+if [ "\$(cat $PWD/edit)" = now ]; then
+  echo done >$PWD/edit
+  echo 'LATE = "1"' >>$PWD/project/mise.toml
+fi
+echo five
+EOT
+echo now >edit
+cat >project/mise.toml <<EOT
+[env]
+PROBE = "{{ exec(command='sh $PWD/probe.sh') }}"
+EOT
+settle
+expect "an edit during the lookup" full five
+expect "the lookup after it" full five
+value LATE 1
+expect "nothing edited since" reused five
+
+# A tool that could not say what it sets is asked again.
+plugin="$MISE_DATA_DIR/plugins/flaky/bin"
+mkdir -p "$plugin" flaky/bin
+printf '#!/bin/sh\necho 1.0.0\n' >"$plugin/list-all"
+printf '#!/bin/sh\n' >"$plugin/install"
+printf '#!/bin/sh\n[ "$(cat %s)" = up ] || exit 1\nexport FLAKY=up\n' "$PWD/state" >"$plugin/exec-env"
+chmod +x "$plugin"/*
+echo down >state
+assert_succeed "mise link flaky@1.0.0 '$PWD/flaky'"
+write six
+echo 'tools.flaky = "1.0.0"' >project/mise.local.toml
+settle
+expect "a tool that fails" full six
+expect "that tool again" full six
+echo up >state
+expect "that tool working" full six
+value FLAKY up
+expect "nothing failed" reused six
+rm project/mise.local.toml
+write three
+settle
+
+# `mise cache clear` deletes what is kept.
+assert_succeed "mise cache clear"
+assert "test -e '$kept' || echo none" "none"
+
+# A value marked as a secret is not written, and what was kept before that is removed.
+write secret
+settle
+expect "before it is marked" full secret
+assert "ls '$kept' | wc -l | tr -d ' '" "1"
+settle
+cat >project/mise.toml <<EOT
+[env]
+PROBE = { value = "{{ exec(command='echo run >>$log; echo secret') }}", redact = true }
+EOT
+expect "a redacted value" full secret
+expect "a redacted value again" full secret
+# Agreeing to an encrypted cache of redacted values does not cover these plain files.
+expect "a redacted value the env cache may hold" full secret MISE_ENV_CACHE_REDACTED=1
+assert "ls '$kept' | wc -l | tr -d ' '" "0"
+
+# A directory mise cannot write to costs only the reuse.
+rm -r "$kept"
+touch "$kept"
+settle
+write four
+expect "nowhere to keep it" full four
+expect "still nowhere" full four

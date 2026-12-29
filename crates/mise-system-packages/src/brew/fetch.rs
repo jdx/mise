@@ -7,7 +7,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 
 use super::api::BottleFile;
-use eyre::Result;
+use jdx_err::Result;
 use mise_ui::progress_report::SingleReport;
 use mise_util::http::HTTP;
 

@@ -11,8 +11,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use eyre::{Report, Result};
 use futures_util::StreamExt as _;
+use jdx_err::{Report, Result};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,7 +313,7 @@ mod tests {
                 async move {
                     started.lock().unwrap().push(index);
                     if index == 1 {
-                        eyre::bail!("boom");
+                        jdx_err::bail!("boom");
                     }
                     Ok(index)
                 }
@@ -340,7 +340,7 @@ mod tests {
             |_| false,
             |index| async move {
                 if index == 0 || index == 2 {
-                    eyre::bail!("boom");
+                    jdx_err::bail!("boom");
                 }
                 Ok(())
             },
@@ -364,7 +364,7 @@ mod tests {
             &names(3),
             schedule,
             |_| false,
-            |_| async { eyre::bail!("boom") },
+            |_| async { jdx_err::bail!("boom") },
         )
         .await
         .unwrap();
@@ -421,7 +421,7 @@ mod tests {
                 if index == 0 {
                     // both have started by the time it fails
                     tokio::time::sleep(Duration::from_millis(5)).await;
-                    eyre::bail!("boom");
+                    jdx_err::bail!("boom");
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Ok(())
@@ -444,7 +444,7 @@ mod tests {
                 async move {
                     started.fetch_add(1, Ordering::SeqCst);
                     if index == 1 {
-                        eyre::bail!("interrupted");
+                        jdx_err::bail!("interrupted");
                     }
                     Ok(())
                 }
@@ -466,7 +466,7 @@ mod tests {
             &names(2),
             schedule,
             |_| true,
-            |_| async { eyre::bail!("x") },
+            |_| async { jdx_err::bail!("x") },
         )
         .await;
         assert!(result.is_err());

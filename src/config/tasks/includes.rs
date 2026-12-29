@@ -11,9 +11,9 @@ use crate::task::task_file_providers::{
 use crate::tera::{contains_template_syntax, render_str};
 use crate::{dirs, env, file};
 use dashmap::DashMap;
-use eyre::{Result, WrapErr, bail, eyre};
 use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, err};
 use path_absolutize::Absolutize;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -918,7 +918,7 @@ pub(super) async fn resolve_oci_url_to_path(oci_url: &str) -> Result<TaskFileArt
         .build();
     let provider = providers
         .get_provider(oci_url)
-        .ok_or_else(|| eyre!("No provider found for OCI URL: {}", oci_url))?;
+        .ok_or_else(|| err!("No provider found for OCI URL: {}", oci_url))?;
     if !no_cache {
         return provider.get_local_artifact(oci_url).await;
     }
@@ -944,7 +944,7 @@ pub(super) async fn resolve_git_url_to_path(git_url: &str) -> Result<TaskFileArt
     }
 
     let source = RemoteSource::parse_git(git_url)
-        .ok_or_else(|| eyre!("No provider found for git URL: {}", git_url))?;
+        .ok_or_else(|| err!("No provider found for git URL: {}", git_url))?;
     let cache_key = (source.url.clone(), source.git_ref.clone());
     let checkout = REMOTE_TASK_INCLUDE_ARTIFACTS
         .entry(cache_key)
@@ -955,13 +955,13 @@ pub(super) async fn resolve_git_url_to_path(git_url: &str) -> Result<TaskFileArt
             let task_file_providers = TaskFileProvidersBuilder::new().with_cache(false).build();
             let provider = task_file_providers
                 .get_provider(git_url)
-                .ok_or_else(|| eyre!("No provider found for git URL: {}", git_url))?;
+                .ok_or_else(|| err!("No provider found for git URL: {}", git_url))?;
             let artifact = provider.get_local_artifact(git_url).await?;
             let checkout_path = artifact
                 .cleanup_path()
-                .ok_or_else(|| eyre!("no cleanup path for no-cache Git task include"))?
+                .ok_or_else(|| err!("no cleanup path for no-cache Git task include"))?
                 .to_path_buf();
-            Ok::<TaskFileArtifact, eyre::Report>(artifact.with_path(checkout_path))
+            Ok::<TaskFileArtifact, jdx_err::Report>(artifact.with_path(checkout_path))
         })
         .await?;
 

@@ -223,7 +223,7 @@ fn git_ls_remote_args(remote: &str) -> Vec<&str> {
 }
 
 /// Resolve a git remote's default-branch HEAD to a concrete commit.
-async fn git_head(ba: &BackendArg, remote: &str) -> eyre::Result<String> {
+async fn git_head(ba: &BackendArg, remote: &str) -> jdx_err::Result<String> {
     super::url_logins::ensure_safe_mode_git_remote(ba, remote)?;
     let display_remote = display_git_remote(remote);
     timeout::run_with_timeout_async(
@@ -242,7 +242,7 @@ async fn git_head(ba: &BackendArg, remote: &str) -> eyre::Result<String> {
                 .output()
                 .await
                 .map_err(|err| {
-                    eyre::eyre!(
+                    jdx_err::err!(
                         "failed to execute command: git ls-remote {display_remote} HEAD: {err}"
                     )
                 })?;
@@ -252,20 +252,20 @@ async fn git_head(ba: &BackendArg, remote: &str) -> eyre::Result<String> {
                     remote,
                     &display_remote,
                 );
-                eyre::bail!(
+                jdx_err::bail!(
                     "git ls-remote {display_remote} HEAD failed: exit code {}\n{}",
                     output.status.code().unwrap_or(-1),
                     stderr.trim()
                 );
             }
             String::from_utf8(output.stdout)
-                .map_err(|err| eyre::eyre!("git produced invalid UTF-8 output: {err}"))?
+                .map_err(|err| jdx_err::err!("git produced invalid UTF-8 output: {err}"))?
                 .lines()
                 .find_map(|line| {
                     let (sha, git_ref) = line.split_once('\t')?;
                     (git_ref == "HEAD").then(|| sha.to_string())
                 })
-                .ok_or_else(|| eyre::eyre!("no HEAD found for {display_remote}"))
+                .ok_or_else(|| jdx_err::err!("no HEAD found for {display_remote}"))
         },
         Settings::get().fetch_remote_versions_timeout(),
     )
@@ -283,7 +283,7 @@ fn git_alias(name: &str) -> String {
 fn validate_git_alias(name: &str) -> Result<()> {
     let alias = git_alias(name);
     if alias.is_empty() || alias == "." || alias == ".." {
-        eyre::bail!(
+        jdx_err::bail!(
             "cannot determine a package name from git source: npm:{}",
             redact_credentials(name)
         );
@@ -335,7 +335,7 @@ fn tarball_alias(name: &str) -> String {
 /// Reject a tarball URL that is not `https://` or has no usable alias.
 fn validate_tarball_spec(name: &str) -> Result<()> {
     if !name.starts_with("https://") {
-        eyre::bail!(
+        jdx_err::bail!(
             "npm tarball sources must use https://: npm:{}",
             redact_credentials(name)
         );
@@ -348,7 +348,7 @@ fn validate_tarball_spec(name: &str) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
     if !valid {
-        eyre::bail!(
+        jdx_err::bail!(
             "cannot determine a package name from tarball source: npm:{}",
             redact_credentials(name)
         );
@@ -360,14 +360,14 @@ fn validate_tarball_spec(name: &str) -> Result<()> {
 /// The version is the only thing `mise.lock` holds for a tarball, so it is a
 /// full digest; a prefix would let whoever makes the tarball craft a second
 /// one with the same version.
-fn tarball_version(archive: &Path) -> eyre::Result<String> {
+fn tarball_version(archive: &Path) -> jdx_err::Result<String> {
     crate::hash::file_hash_sha256(archive, None)
 }
 
 /// Download a tarball source to `dest` and return its version, the SHA-256 of
 /// what the URL serves now. The URL is mutable (`…@343` follows the newest
 /// push), so the content is its only stable identity.
-async fn fetch_tarball(url: &str, dest: &Path) -> eyre::Result<String> {
+async fn fetch_tarball(url: &str, dest: &Path) -> jdx_err::Result<String> {
     validate_tarball_spec(url)?;
     let display = redact_credentials(url);
     debug!("GET {display}");
@@ -378,7 +378,7 @@ async fn fetch_tarball(url: &str, dest: &Path) -> eyre::Result<String> {
         .await
         .map_err(|err| {
             // The error text can quote the URL, which may carry a token.
-            eyre::eyre!(
+            jdx_err::err!(
                 "failed to fetch {display}: {}",
                 redact_credentials(&format!("{err:#}"))
             )
@@ -390,7 +390,7 @@ async fn fetch_tarball(url: &str, dest: &Path) -> eyre::Result<String> {
 /// times (the latest version, then whether the installed one is outdated), so
 /// the digest is fetched once per URL per process. An install never uses it: it
 /// downloads again.
-async fn tarball_digest(ba: &BackendArg, url: &str) -> eyre::Result<String> {
+async fn tarball_digest(ba: &BackendArg, url: &str) -> jdx_err::Result<String> {
     // A long-lived process (a watcher, an MCP server) must still see a new push,
     // so an entry lasts as long as a cached version list does.
     static SEEN: LazyLock<Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>> =
@@ -422,7 +422,7 @@ async fn tarball_package_install_spec(
 ) -> Result<String> {
     validate_tarball_spec(name)?;
     if has_checksum {
-        eyre::bail!(
+        jdx_err::bail!(
             "the checksum option is not supported for tarball sources: npm:{}",
             redact_credentials(name)
         );
@@ -439,7 +439,7 @@ async fn tarball_package_install_spec(
     }
     let current = fetch_tarball(name, archive).await?;
     if version != "latest" && current != version {
-        eyre::bail!(
+        jdx_err::bail!(
             "npm:{} now serves {current}, not {version}; run `mise up` to update it",
             redact_credentials(name)
         );
@@ -466,7 +466,7 @@ fn validate_registry_version(name: &str, version: &str) -> Result<()> {
             .iter()
             .any(|ext| lower.ends_with(ext));
     if !valid {
-        eyre::bail!("npm:{name}: {version:?} is not a version, range or dist-tag");
+        jdx_err::bail!("npm:{name}: {version:?} is not a version, range or dist-tag");
     }
     Ok(())
 }
@@ -474,7 +474,7 @@ fn validate_registry_version(name: &str, version: &str) -> Result<()> {
 fn git_package_install_spec(name: &str, version: &str, has_checksum: bool) -> Result<String> {
     validate_git_alias(name)?;
     if has_checksum {
-        eyre::bail!(
+        jdx_err::bail!(
             "the checksum option is not supported for git sources: npm:{}",
             redact_credentials(name)
         );
@@ -523,7 +523,7 @@ pub(crate) fn ensure_node_option_unlocked(
         .invocation_locked_for_request(request, invocation_locked || Settings::get().locked)
         || request.tool_config_locked(config, true);
     if locked {
-        eyre::bail!(
+        jdx_err::bail!(
             "{} sets the node option, which locked mode does not support yet: mise.lock does not record the selected Node\n\
              hint: install without --locked, or remove the node option",
             request.ba().short
@@ -561,12 +561,13 @@ impl BoundNode {
             Ok(contents) => contents,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
-                return Err(eyre::Report::new(err)
+                return Err(jdx_err::Report::new(err)
                     .wrap_err(format!("failed to read {}", receipt.display())));
             }
         };
         let value: Value = serde_json::from_str(&contents).map_err(|err| {
-            eyre::Report::new(err).wrap_err(format!("invalid Node binding {}", receipt.display()))
+            jdx_err::Report::new(err)
+                .wrap_err(format!("invalid Node binding {}", receipt.display()))
         })?;
         let field = |name: &str| {
             value
@@ -574,7 +575,7 @@ impl BoundNode {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .ok_or_else(|| {
-                    eyre::eyre!("invalid Node binding {}: missing {name}", receipt.display())
+                    jdx_err::err!("invalid Node binding {}: missing {name}", receipt.display())
                 })
         };
         Ok(Some(Self {
@@ -662,12 +663,12 @@ fn write_bun_global_manifest(install_path: &Path, allow_builds: &AllowBuilds) ->
     let manifest_path = install_path.join("package.json");
     let mut manifest = match std::fs::read_to_string(&manifest_path) {
         Ok(contents) => serde_json::from_str::<Value>(&contents)
-            .map_err(|err| eyre::eyre!("failed to parse {}: {err}", manifest_path.display()))?,
+            .map_err(|err| jdx_err::err!("failed to parse {}: {err}", manifest_path.display()))?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(err) => return Err(err.into()),
     };
     let Some(fields) = manifest.as_object_mut() else {
-        eyre::bail!("{} is not a JSON object", manifest_path.display());
+        jdx_err::bail!("{} is not a JSON object", manifest_path.display());
     };
     fields.insert(
         "trustedDependencies".to_string(),
@@ -721,15 +722,15 @@ impl<'a> NpmOptions<'a> {
     }
 
     /// The version request of the mise-managed Node this tool's executables are bound to.
-    fn selected_node(&self) -> eyre::Result<Option<&'a str>> {
+    fn selected_node(&self) -> jdx_err::Result<Option<&'a str>> {
         match self.values.raw().opts.get("node") {
             None => Ok(None),
             Some(toml::Value::String(value)) if !value.trim().is_empty() => Ok(Some(value)),
-            Some(_) => eyre::bail!("node must be a Node version request, such as \"24\""),
+            Some(_) => jdx_err::bail!("node must be a Node version request, such as \"24\""),
         }
     }
 
-    fn trust_policy_excludes(&self) -> eyre::Result<Vec<String>> {
+    fn trust_policy_excludes(&self) -> jdx_err::Result<Vec<String>> {
         Self::string_list_option(
             self.values.raw().opts.get("trust_policy_excludes"),
             "trust_policy_excludes",
@@ -739,7 +740,7 @@ impl<'a> NpmOptions<'a> {
     /// Whether this tool's own package may bypass aube's reputation gates.
     /// Scoped to the requested package only — transitive dependencies stay
     /// gated, and the malicious-package advisory check still runs.
-    fn allow_low_downloads(&self) -> eyre::Result<bool> {
+    fn allow_low_downloads(&self) -> jdx_err::Result<bool> {
         self.bool_option("allow_low_downloads")
     }
 
@@ -751,7 +752,7 @@ impl<'a> NpmOptions<'a> {
     ///
     /// A list names the exempt packages and is what the docs steer people
     /// to; `true` is the blunt form that exempts the whole graph.
-    fn allow_exotic_deps(&self) -> eyre::Result<AllowExoticDeps> {
+    fn allow_exotic_deps(&self) -> jdx_err::Result<AllowExoticDeps> {
         let Some(value) = self.values.raw().opts.get("allow_exotic_deps") else {
             return Ok(AllowExoticDeps::None);
         };
@@ -770,13 +771,13 @@ impl<'a> NpmOptions<'a> {
                     .iter()
                     .map(|value| {
                         value.as_str().map(str::to_string).ok_or_else(|| {
-                            eyre::eyre!("allow_exotic_deps array must contain only strings")
+                            jdx_err::err!("allow_exotic_deps array must contain only strings")
                         })
                     })
-                    .collect::<eyre::Result<Vec<_>>>()?;
+                    .collect::<jdx_err::Result<Vec<_>>>()?;
                 Ok(Self::canonical_exotic_packages(packages))
             }
-            value => Err(eyre::eyre!(
+            value => Err(jdx_err::err!(
                 "allow_exotic_deps must be true, false, a string, or array, got {value}"
             )),
         }
@@ -791,7 +792,7 @@ impl<'a> NpmOptions<'a> {
         }
     }
 
-    fn canonical_allow_exotic_deps_lockfile_value(&self) -> eyre::Result<Option<String>> {
+    fn canonical_allow_exotic_deps_lockfile_value(&self) -> jdx_err::Result<Option<String>> {
         Ok(match self.allow_exotic_deps()? {
             AllowExoticDeps::None => None,
             AllowExoticDeps::All => Some("true".into()),
@@ -801,7 +802,7 @@ impl<'a> NpmOptions<'a> {
 
     /// Parse a boolean tool option, accepting the TOML boolean and the string
     /// spellings `mise use npm:x[key=true]` produces. Absent reads as `false`.
-    fn bool_option(&self, key: &str) -> eyre::Result<bool> {
+    fn bool_option(&self, key: &str) -> jdx_err::Result<bool> {
         let Some(value) = self.values.raw().opts.get(key) else {
             return Ok(false);
         };
@@ -809,11 +810,11 @@ impl<'a> NpmOptions<'a> {
             toml::Value::Boolean(value) => Ok(*value),
             toml::Value::String(value) if value.eq_ignore_ascii_case("true") => Ok(true),
             toml::Value::String(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-            value => Err(eyre::eyre!("{key} must be a boolean, got {value}")),
+            value => Err(jdx_err::err!("{key} must be a boolean, got {value}")),
         }
     }
 
-    fn allow_builds(&self) -> eyre::Result<AllowBuilds> {
+    fn allow_builds(&self) -> jdx_err::Result<AllowBuilds> {
         let Some(value) = self.values.raw().opts.get("allow_builds") else {
             return Ok(AllowBuilds::None);
         };
@@ -834,19 +835,19 @@ impl<'a> NpmOptions<'a> {
                     .iter()
                     .map(|value| {
                         value.as_str().map(str::to_string).ok_or_else(|| {
-                            eyre::eyre!("allow_builds array must contain only strings")
+                            jdx_err::err!("allow_builds array must contain only strings")
                         })
                     })
-                    .collect::<eyre::Result<Vec<_>>>()?;
+                    .collect::<jdx_err::Result<Vec<_>>>()?;
                 Ok(Self::canonical_allow_build_packages(packages))
             }
-            _ => Err(eyre::eyre!(
+            _ => Err(jdx_err::err!(
                 "allow_builds must be true, false, a string, or array"
             )),
         }
     }
 
-    fn allow_build_args(&self) -> eyre::Result<Vec<OsString>> {
+    fn allow_build_args(&self) -> jdx_err::Result<Vec<OsString>> {
         Ok(match self.allow_builds()? {
             AllowBuilds::None => vec![],
             AllowBuilds::All => vec![OsString::from("--dangerously-allow-all-builds")],
@@ -857,7 +858,7 @@ impl<'a> NpmOptions<'a> {
         })
     }
 
-    fn aube_cli_lifecycle_script_args(&self) -> eyre::Result<Vec<OsString>> {
+    fn aube_cli_lifecycle_script_args(&self) -> jdx_err::Result<Vec<OsString>> {
         let args = self.allow_build_args()?;
         Ok(if args.is_empty() {
             vec![OsString::from("--ignore-scripts")]
@@ -904,7 +905,7 @@ impl<'a> NpmOptions<'a> {
         values.dedup();
     }
 
-    fn string_list_option(value: Option<&toml::Value>, key: &str) -> eyre::Result<Vec<String>> {
+    fn string_list_option(value: Option<&toml::Value>, key: &str) -> jdx_err::Result<Vec<String>> {
         let Some(value) = value else {
             return Ok(Vec::new());
         };
@@ -916,21 +917,21 @@ impl<'a> NpmOptions<'a> {
                     value
                         .as_str()
                         .map(str::to_string)
-                        .ok_or_else(|| eyre::eyre!("{key} array must contain only strings"))
+                        .ok_or_else(|| jdx_err::err!("{key} array must contain only strings"))
                 })
-                .collect::<eyre::Result<Vec<_>>>()?,
-            _ => return Err(eyre::eyre!("{key} must be a string or array")),
+                .collect::<jdx_err::Result<Vec<_>>>()?,
+            _ => return Err(jdx_err::err!("{key} must be a string or array")),
         };
         Self::canonicalize_string_list(&mut values);
         Ok(values)
     }
 
-    fn canonical_trust_policy_excludes_lockfile_value(&self) -> eyre::Result<Option<String>> {
+    fn canonical_trust_policy_excludes_lockfile_value(&self) -> jdx_err::Result<Option<String>> {
         let excludes = self.trust_policy_excludes()?;
         Ok((!excludes.is_empty()).then(|| format!("{excludes:?}")))
     }
 
-    fn canonical_allow_builds_lockfile_value(&self) -> eyre::Result<Option<String>> {
+    fn canonical_allow_builds_lockfile_value(&self) -> jdx_err::Result<Option<String>> {
         Ok(match self.allow_builds()? {
             AllowBuilds::None => None,
             AllowBuilds::All => Some("true".into()),
@@ -1108,13 +1109,16 @@ fn virtual_store_entry_links_dependencies(entry: &Path) -> bool {
 /// `node` is this mise binary. A directory whose only mise entry is `npm` stays: a real
 /// `node` beside it may be the one npm needs, and we never run npm by bare name.
 #[cfg(unix)]
-fn npm_view_program(env: &mut BTreeMap<String, String>) -> eyre::Result<OsString> {
+fn npm_view_program(env: &mut BTreeMap<String, String>) -> jdx_err::Result<OsString> {
     npm_view_program_in(env, &std::env::current_dir()?)
 }
 
 /// `npm_view_program` with an explicit directory for relative and empty PATH entries.
 #[cfg(unix)]
-fn npm_view_program_in(env: &mut BTreeMap<String, String>, cwd: &Path) -> eyre::Result<OsString> {
+fn npm_view_program_in(
+    env: &mut BTreeMap<String, String>,
+    cwd: &Path,
+) -> jdx_err::Result<OsString> {
     let Some(path) = env.get(&*crate::env::PATH_KEY) else {
         return Ok(OsString::from("npm"));
     };
@@ -1160,7 +1164,7 @@ fn npm_view_program_in(env: &mut BTreeMap<String, String>, cwd: &Path) -> eyre::
     }
     match (program, skipped_mise_shim) {
         (Some(npm), _) => Ok(npm.into_os_string()),
-        (None, Some(shim)) => Err(eyre::eyre!(
+        (None, Some(shim)) => Err(jdx_err::err!(
             "npm.shell_out needs npm, but the only npm on PATH is a mise shim ({}); running it would re-enter mise. Install node first (`mise install node`) or disable npm.shell_out.",
             shim.display()
         )),
@@ -1330,7 +1334,7 @@ impl Backend for NPMBackend {
         Ok(())
     }
 
-    fn get_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         // Version queries hit the npm registry over HTTP and installs use the
         // embedded aube package manager, so by default neither needs a
         // package-manager binary. `node` is listed so an already-configured node
@@ -1392,7 +1396,7 @@ impl Backend for NPMBackend {
         }
     }
 
-    fn get_optional_dependencies(&self) -> eyre::Result<Vec<&str>> {
+    fn get_optional_dependencies(&self) -> jdx_err::Result<Vec<&str>> {
         Ok(vec!["aube"])
     }
 
@@ -1518,7 +1522,10 @@ impl Backend for NPMBackend {
         Ok((!npm_registry::is_public_registry(&registry)).then_some(registry))
     }
 
-    async fn _list_remote_versions(&self, config: &Arc<Config>) -> eyre::Result<Vec<VersionInfo>> {
+    async fn _list_remote_versions(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         let name = self.tool_name();
         if is_git_spec(&name) {
             // A git source has no registry history; the only version is the
@@ -1641,7 +1648,7 @@ impl Backend for NPMBackend {
         self.is_rolling_channel(version)
     }
 
-    async fn latest_stable_version(&self, config: &Arc<Config>) -> eyre::Result<Option<String>> {
+    async fn latest_stable_version(&self, config: &Arc<Config>) -> jdx_err::Result<Option<String>> {
         let name = self.tool_name();
         if is_tarball_spec(&name) {
             return tarball_digest(self.ba(), &name).await.map(Some);
@@ -1700,7 +1707,7 @@ impl Backend for NPMBackend {
         &self,
         _config: &Arc<Config>,
         version: &str,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         // npm registry versions are strict semver and dist-tags may not be
         // valid semver, so a full semver request is exact. Installation
         // passes `pkg@version` through to the package manager, which fails
@@ -1837,7 +1844,7 @@ impl Backend for NPMBackend {
             && options.checksum().is_some()
             && tv.aube_lock.is_none()
         {
-            eyre::bail!(
+            jdx_err::bail!(
                 "npm:{} has a checksum and no aube lock, so it installs a local archive that provenance cannot be verified for; \
                  lock the tool, or turn off npm.provenance and the paranoid provenance category",
                 self.display_tool_name()
@@ -1863,7 +1870,7 @@ impl Backend for NPMBackend {
         if !matches!(package_manager, NpmPackageManager::Aube) {
             let pinned = Self::provenance_enabled() && tv.npm_provenance.is_some();
             if Self::provenance_required() || pinned {
-                eyre::bail!(
+                jdx_err::bail!(
                     "npm:{} installs with {package_manager}, which cannot verify provenance{}; \
                      set npm.package_manager to aube, or turn off npm.provenance and the paranoid provenance category",
                     self.display_tool_name(),
@@ -1907,7 +1914,7 @@ impl Backend for NPMBackend {
                         }
                         // A source the verifier is never shown, such as a git
                         // spec, cannot satisfy a pin.
-                        None if tv.npm_provenance.is_some() => eyre::bail!(
+                        None if tv.npm_provenance.is_some() => jdx_err::bail!(
                             "npm:{} is pinned to a provenance repository in mise.lock, but its install has no provenance to verify; \
                              remove the pin or turn off npm.provenance",
                             self.display_tool_name()
@@ -2041,7 +2048,7 @@ impl Backend for NPMBackend {
                 // With no copy to run, bare `npm` could only be mise's shim, which would wait
                 // on the lock this install holds.
                 if self_install && installer.outside_mise.is_none() {
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "npm:{} needs an npm outside mise's shims to install it: \
                          install node, or set npm.package_manager to aube",
                         self.display_tool_name()
@@ -2129,7 +2136,7 @@ impl Backend for NPMBackend {
         &self,
         _config: &Arc<Config>,
         tv: &crate::toolset::ToolVersion,
-    ) -> eyre::Result<Vec<std::path::PathBuf>> {
+    ) -> jdx_err::Result<Vec<std::path::PathBuf>> {
         Ok(Self::bin_paths_for_install_path(&tv.install_path())
             .into_iter()
             .map(|path| runtime_path_for_install_path(tv, path))
@@ -2141,7 +2148,7 @@ impl Backend for NPMBackend {
         &self,
         _config: &Arc<Config>,
         tv: &crate::toolset::ToolVersion,
-    ) -> eyre::Result<Vec<std::path::PathBuf>> {
+    ) -> jdx_err::Result<Vec<std::path::PathBuf>> {
         if matches!(tv.request, ToolRequest::System { .. }) {
             return Ok(vec![]);
         }
@@ -2189,7 +2196,7 @@ impl NPMBackend {
         locked: bool,
     ) -> Result<()> {
         if tv.aube_lock.is_some() && package_manager != NpmPackageManager::Aube {
-            eyre::bail!(
+            jdx_err::bail!(
                 "npm:{} is locked with an embedded-aube dependency graph, but npm.package_manager is set to {}; use the embedded aube package manager or refresh the lockfile",
                 self.display_tool_name(),
                 package_manager
@@ -2216,12 +2223,12 @@ impl NPMBackend {
                     )
                 })
             {
-                eyre::bail!(
+                jdx_err::bail!(
                     "npm:{} has no embedded-aube dependency graph mise can use: {reason}",
                     self.display_tool_name()
                 );
             }
-            eyre::bail!(
+            jdx_err::bail!(
                 "npm:{} has no embedded-aube dependency graph in the revision 2 lockfile; run `mise lock` to repair it or disable locked mode",
                 self.display_tool_name()
             );
@@ -2365,7 +2372,7 @@ impl NPMBackend {
         };
         let (algorithm, digest) = checksum
             .split_once(':')
-            .ok_or_else(|| eyre::eyre!("invalid packageManager checksum {checksum:?}"))?;
+            .ok_or_else(|| jdx_err::err!("invalid packageManager checksum {checksum:?}"))?;
         let download_dir = tv.download_path();
         crate::file::create_dir_all(&download_dir)?;
         let archive = download_dir.join("package.tgz");
@@ -2478,7 +2485,7 @@ impl NPMBackend {
                 })
         });
         if !verified {
-            eyre::bail!(
+            jdx_err::bail!(
                 "npm:{} dependency graph does not install the archive its checksum was verified against; run `mise lock --bump`",
                 self.display_tool_name()
             );
@@ -2629,7 +2636,7 @@ impl NPMBackend {
     async fn list_remote_versions_npm_view(
         &self,
         config: &Arc<Config>,
-    ) -> eyre::Result<Vec<VersionInfo>> {
+    ) -> jdx_err::Result<Vec<VersionInfo>> {
         self.ensure_npm_for_version_check(config).await;
         timeout::run_with_timeout_async(
             async || {
@@ -2653,7 +2660,10 @@ impl NPMBackend {
     }
 
     /// Legacy `npm view` dist-tags lookup, see [`Self::list_remote_versions_npm_view`].
-    async fn latest_dist_tag_npm_view(&self, config: &Arc<Config>) -> eyre::Result<Option<String>> {
+    async fn latest_dist_tag_npm_view(
+        &self,
+        config: &Arc<Config>,
+    ) -> jdx_err::Result<Option<String>> {
         let raw = self
             .npm_view(config, self.tool_name(), &["versions", "dist-tags"], true)
             .await?;
@@ -2892,7 +2902,7 @@ impl NPMBackend {
 
     /// Empty prefix used for `npm view` so project `package.json` / `devEngines`
     /// cannot block mise-owned metadata queries. User and global npm config still apply.
-    fn npm_meta_prefix() -> eyre::Result<PathBuf> {
+    fn npm_meta_prefix() -> jdx_err::Result<PathBuf> {
         let dir = crate::dirs::CACHE.join("npm-meta");
         crate::file::create_dir_all(&dir)?;
         Ok(dir)
@@ -2915,7 +2925,7 @@ impl NPMBackend {
         package: impl AsRef<std::ffi::OsStr>,
         fields: &[&str],
         json: bool,
-    ) -> eyre::Result<String> {
+    ) -> jdx_err::Result<String> {
         let prefix = Self::npm_meta_prefix()?;
         let env = self.dependency_env(config).await?;
         #[cfg(windows)]
@@ -2951,7 +2961,7 @@ impl NPMBackend {
         &self,
         config: &Arc<Config>,
         versions: &[VersionInfo],
-    ) -> eyre::Result<HashSet<String>> {
+    ) -> jdx_err::Result<HashSet<String>> {
         let package = self.tool_name();
         let Some(query) = npm_deprecated_query(&package, versions) else {
             return Ok(HashSet::new());
@@ -3488,8 +3498,8 @@ impl NPMBackend {
     /// mise-native `trust_policy_excludes` / `npm.shell_out`
     /// remedies, since mise owns the synthetic config aube's help tells the
     /// user to edit.
-    fn format_aube_install_error(&self, err: miette::Report) -> eyre::Report {
-        eyre::eyre!(redact_credentials(&build_aube_install_error_message(
+    fn format_aube_install_error(&self, err: miette::Report) -> jdx_err::Report {
+        jdx_err::err!(redact_credentials(&build_aube_install_error_message(
             &err,
             &self.ba().full()
         )))
@@ -3536,7 +3546,7 @@ impl NPMBackend {
             return Ok(None);
         };
         if package_manager != NpmPackageManager::Aube {
-            eyre::bail!(
+            jdx_err::bail!(
                 "npm:{} sets node = {request:?}, which needs the embedded aube installer, but it installs with {package_manager}; \
                  remove the node option or set npm.package_manager to aube",
                 self.display_tool_name()
@@ -3549,7 +3559,7 @@ impl NPMBackend {
             .into_iter()
             .find(|(_, candidate)| candidate.ba().short == "node")
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "missing selected node dependency for npm:{}",
                     self.display_tool_name()
                 )
@@ -3559,7 +3569,7 @@ impl NPMBackend {
             .which_bin_spawnable(&ctx.config, "node")
             .await
             .ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "node@{} selected for npm:{} has no node executable",
                     selected.version,
                     self.display_tool_name()
@@ -3713,7 +3723,7 @@ impl NPMBackend {
         let expected = self.aube_lock_stored_form(&self.package_requirement(tv)?);
         let requirement = requirement.map(|r| self.aube_lock_stored_form(r));
         if requirement.as_deref() != Some(expected.as_str()) || !resolves_locked_version {
-            eyre::bail!(
+            jdx_err::bail!(
                 "npm:{} dependency graph does not match root version {}; run `mise lock`",
                 self.display_tool_name(),
                 tv.version
@@ -3732,7 +3742,7 @@ impl NPMBackend {
             // `optionalDependencies`, so a graph for it would silently lack
             // packages such as the per-platform binary. An install resolves
             // the downloaded archive instead, which does read them.
-            eyre::bail!(
+            jdx_err::bail!(
                 "npm:{} is a tarball URL, which has no dependency graph in the lockfile",
                 self.display_tool_name()
             );
@@ -3786,7 +3796,7 @@ impl NPMBackend {
         )?);
         if self.aube_lock_holds_credentials(&graph) {
             // The YAML spells the URL in a way the text above did not match.
-            eyre::bail!(
+            jdx_err::bail!(
                 "npm:{} dependency graph cannot be stored without the credentials of its URL; \
                  pass them to git another way, such as a credential helper",
                 self.display_tool_name()
@@ -4398,12 +4408,12 @@ pub(crate) fn is_semver_prerelease(version: &str) -> bool {
     core_and_pre.contains('-')
 }
 
-fn npm_view_json(data: &Value) -> eyre::Result<&Value> {
+fn npm_view_json(data: &Value) -> jdx_err::Result<&Value> {
     match data {
         // npm 12 changed `npm view --json` to always return an array. mise only
         // queries one package at a time here, so unwrap that compatibility shell.
         Value::Array(values) if values.len() == 1 => Ok(&values[0]),
-        Value::Array(values) => Err(eyre::eyre!(
+        Value::Array(values) => Err(jdx_err::err!(
             "expected npm view --json to return one result, got {}",
             values.len()
         )),
@@ -4411,11 +4421,11 @@ fn npm_view_json(data: &Value) -> eyre::Result<&Value> {
     }
 }
 
-fn npm_view_versions_time(data: &Value) -> eyre::Result<Vec<VersionInfo>> {
+fn npm_view_versions_time(data: &Value) -> jdx_err::Result<Vec<VersionInfo>> {
     let data = npm_view_json(data)?;
     let versions = data["versions"]
         .as_array()
-        .ok_or_else(|| eyre::eyre!("invalid versions"))?;
+        .ok_or_else(|| jdx_err::err!("invalid versions"))?;
     let time = data.get("time").and_then(|time| time.as_object());
 
     Ok(versions
@@ -4516,7 +4526,7 @@ fn filter_deprecated_latest_dist_tag(
     })
 }
 
-fn npm_view_latest_dist_tag(data: &Value) -> eyre::Result<Option<String>> {
+fn npm_view_latest_dist_tag(data: &Value) -> jdx_err::Result<Option<String>> {
     let data = npm_view_json(data)?;
     let dist_tags = data.get("dist-tags").unwrap_or(data);
     Ok(match dist_tags["latest"] {
@@ -7183,7 +7193,7 @@ pkg@1.2.0 '1.2.0'
 
     #[test]
     fn test_allow_exotic_deps_parses_every_form() {
-        fn parse(value: toml::Value) -> eyre::Result<AllowExoticDeps> {
+        fn parse(value: toml::Value) -> jdx_err::Result<AllowExoticDeps> {
             let mut opts = ToolVersionOptions::default();
             opts.opts.insert("allow_exotic_deps".to_string(), value);
             NpmOptions::new(&opts).allow_exotic_deps()

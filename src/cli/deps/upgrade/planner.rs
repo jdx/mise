@@ -10,15 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 use jiff::Timestamp;
 use serde::Serialize;
 
 use super::submodules::{self, Gitlinks};
 use super::{
-    DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, helm, maven,
-    nuget, terraform,
+    DepsUpgrade, PlannedChange, Settings, SettingsExt, bump, ci, composer, flakes, gradle, helm,
+    maven, nuget, terraform,
 };
 
 /// Every planner, in the order mise's own groups run them.
@@ -26,6 +26,7 @@ const PLANNERS: &[&dyn Planner] = &[
     &composer::Composer,
     &nuget::NuGet,
     &maven::Maven,
+    &gradle::Gradle,
     &ci::actions::Actions,
     &ci::docker::Docker,
     &ci::docker::Kubernetes,

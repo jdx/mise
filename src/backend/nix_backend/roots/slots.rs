@@ -13,7 +13,7 @@ pub(crate) const SLOTS: &str = "runtime/l";
 /// root, and keep them locked until the returned locks are dropped. A slot
 /// that a command, or a command it started, still holds is an error: its
 /// inputs must stay in place for as long as that command runs.
-pub(crate) fn lock_all(root: &Path) -> eyre::Result<Vec<File>> {
+pub(crate) fn lock_all(root: &Path) -> jdx_err::Result<Vec<File>> {
     let dir = root.join(SLOTS);
     let numbers = match slots(&dir) {
         Ok(numbers) => numbers,
@@ -26,7 +26,7 @@ pub(crate) fn lock_all(root: &Path) -> eyre::Result<Vec<File>> {
         let inputs = dir.join(&name);
         let lock_path = dir.join(format!("{name}.lock"));
         let lock = open_lock(&lock_path)?;
-        eyre::ensure!(
+        jdx_err::ensure!(
             lock.try_lock().is_ok(),
             "a command started with a flake shell still uses {}. Stop it, then retry",
             inputs.display()

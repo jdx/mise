@@ -2,7 +2,7 @@ use crate::file::display_path;
 use crate::http::HTTP;
 use crate::ui::info;
 use crate::{Result, file, minisign};
-use eyre::{bail, eyre};
+use jdx_err::{bail, err};
 use std::path::{Path, PathBuf};
 
 /// Generate a script that downloads and runs a pinned mise
@@ -91,7 +91,7 @@ fi
 }
 
 impl InstallScript {
-    pub(super) async fn run(self) -> eyre::Result<()> {
+    pub(super) async fn run(self) -> jdx_err::Result<()> {
         let (output, version) = self.generate().await?;
         if let Some(bin) = &self.write {
             if let Some(parent) = bin.parent() {
@@ -219,7 +219,7 @@ exec -a "$0" "$MISE_INSTALL_PATH" "$@"
 
         let checksum = |arch| {
             windows_checksum(&sums, version, arch).ok_or_else(|| {
-                eyre!("SHASUMS256.txt for v{version} has no entry for windows-{arch}")
+                err!("SHASUMS256.txt for v{version} has no entry for windows-{arch}")
             })
         };
         let vars = if self.localize {

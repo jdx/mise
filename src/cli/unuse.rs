@@ -7,8 +7,8 @@ use crate::config::{Config, config_file};
 use crate::file::display_path;
 use crate::toolset::{ToolRequest, ToolSource, ToolVersion};
 use crate::{config, env, shims};
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use path_absolutize::Absolutize;
 
 /// Remove tool requests from config files and prune unused installations

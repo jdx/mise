@@ -24,9 +24,9 @@ use crate::ui::progress_report::SingleReport;
 use crate::versions_host::VERSIONS_HOST_HEADERS;
 use crate::{file, plugins};
 use async_trait::async_trait;
-use color_eyre::eyre::{Result, eyre};
 use indoc::formatdoc;
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
@@ -544,7 +544,7 @@ impl Backend for JavaPlugin {
         _config: &Arc<Config>,
         query: &str,
         selection_opts: &ToolVersionOptions,
-    ) -> eyre::Result<Option<HashSet<String>>> {
+    ) -> jdx_err::Result<Option<HashSet<String>>> {
         let query = without_musl_feature(query);
         let Some(query) = SdkmanQuery::parse(&query) else {
             return Ok(None);
@@ -554,7 +554,7 @@ impl Backend for JavaPlugin {
         let platform = current_java_platform();
         let matches = sdkman_catalog_match(metadata, &query, &platform);
         if matches.is_empty() {
-            return Err(eyre::eyre!(
+            return Err(jdx_err::err!(
                 "no {} build of Java {} found for {}",
                 query.prefix,
                 query.version,
@@ -591,7 +591,7 @@ impl Backend for JavaPlugin {
         &self,
         config: &Arc<Config>,
         query: &str,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         let versions = self.list_remote_versions(config).await?;
         Ok(self.fuzzy_match_filter(versions, query, true))
     }
@@ -669,7 +669,7 @@ impl Backend for JavaPlugin {
         &self,
         ctx: &InstallContext,
         mut tv: ToolVersion,
-    ) -> eyre::Result<ToolVersion> {
+    ) -> jdx_err::Result<ToolVersion> {
         // Check if URL already exists in lockfile platforms first
         let platform_key = self.get_platform_key();
         let (metadata, tarball_path) =
@@ -740,7 +740,7 @@ impl Backend for JavaPlugin {
         _config: &Arc<Config>,
         _ts: &Toolset,
         tv: &ToolVersion,
-    ) -> eyre::Result<BTreeMap<String, String>> {
+    ) -> jdx_err::Result<BTreeMap<String, String>> {
         let map = BTreeMap::from([(
             "JAVA_HOME".into(),
             tv.install_path().to_string_lossy().into(),
@@ -808,7 +808,7 @@ fn is_unfollowed_dir(path: &Path) -> bool {
 
 fn refuse_symlink(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(eyre!(
+        Ok(meta) if meta.file_type().is_symlink() => Err(err!(
             "{} is a symlink; refusing to follow it while installing Java",
             file::display_path(path)
         )),

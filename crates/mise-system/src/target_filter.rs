@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::Result;
+use jdx_err::Result;
 use mise_util::file;
 use mise_util::path::PathExt;
 
@@ -198,11 +198,11 @@ fn missing_source_above<'a>(files: &'a [FileRequest], path: &Path) -> Option<&'a
 /// The error for the first of the unmatched `filters` that names a path in a
 /// tree whose source does not exist. Apply may leave out an argument that a
 /// config it wrote no longer declares, but not one of these.
-pub fn missing_source(all_files: &[FileRequest], filters: &[String]) -> Option<eyre::Report> {
+pub fn missing_source(all_files: &[FileRequest], filters: &[String]) -> Option<jdx_err::Report> {
     filters.iter().find_map(|filter| {
         let req = missing_source_above(all_files, &named_path(filter)?)?;
         let target = req.target.display_user();
-        Some(eyre::eyre!(
+        Some(jdx_err::err!(
             "{filter} is inside {target}, whose source {} does not exist; apply {target} or the whole config first",
             req.source.display_user(),
         ))
@@ -210,7 +210,7 @@ pub fn missing_source(all_files: &[FileRequest], filters: &[String]) -> Option<e
 }
 
 /// The error for `filters` that name nothing.
-pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
+pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> jdx_err::Report {
     for filter in filters {
         let Some(path) = named_path(filter) else {
             continue;
@@ -220,7 +220,7 @@ pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
             req.mode == FileMode::Symlink && beneath(&path, &req.target) && req.source.is_dir()
         }) {
             let target = req.target.display_user();
-            return eyre::eyre!(
+            return jdx_err::err!(
                 "{filter} is inside {target}, which mode = \"symlink\" deploys as one link to {}; use {target} instead",
                 req.source.display_user(),
             );
@@ -229,7 +229,7 @@ pub fn no_match(all_files: &[FileRequest], filters: &[String]) -> eyre::Report {
     if let Some(err) = missing_source(all_files, filters) {
         return err;
     }
-    eyre::eyre!("no dotfiles matched target filter: {}", filters.join(", "))
+    jdx_err::err!("no dotfiles matched target filter: {}", filters.join(", "))
 }
 
 fn beneath(path: &Path, dir: &Path) -> bool {
