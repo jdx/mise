@@ -935,8 +935,8 @@ fn test_concurrent_pinned_keeps_record_every_url() {
 }
 
 /// A source archive is found again under whichever of its URLs served it.
-#[test]
-fn test_kept_archive_url_is_the_one_that_served_it() {
+#[tokio::test]
+async fn test_kept_archive_url_is_the_one_that_served_it() {
     const BROWSER: &str = "https://github.com/o/r/archive/refs/tags/v1.0.0.tar.gz";
     const CODELOAD: &str = "https://codeload.github.com/o/r/tar.gz/refs/tags/v1.0.0";
     const API: &str = "https://api.github.com/repos/o/r/tarball/refs/tags/v1.0.0";
@@ -951,8 +951,8 @@ fn test_kept_archive_url_is_the_one_that_served_it() {
             crate::hash::file_hash_prog::<sha2::Sha256>(&path, None).unwrap()
         );
         let kept = || crate::github::kept_archive_url(BROWSER, API, &pin);
-        assert_eq!(kept(), None);
-        cas::store(
+        assert_eq!(kept().await, None);
+        let blob = cas::store(
             &path,
             cas::Keep {
                 request_hash: "archive",
@@ -962,13 +962,18 @@ fn test_kept_archive_url_is_the_one_that_served_it() {
                 effective_filename: None,
             },
         )
+        .unwrap()
         .unwrap();
-        assert_eq!(kept().as_deref(), Some(served_by));
+        assert_eq!(kept().await.as_deref(), Some(served_by));
         let other_pin = format!("sha256:{}", "0".repeat(64));
         assert_eq!(
-            crate::github::kept_archive_url(BROWSER, API, &other_pin),
+            crate::github::kept_archive_url(BROWSER, API, &other_pin).await,
             None
         );
+        // A damaged file does not hold the install to the URL it came from.
+        std::fs::remove_file(&blob).unwrap();
+        std::fs::write(&blob, b"damaged").unwrap();
+        assert_eq!(kept().await, None);
     }
     *cas::TEST_ROOT.lock().unwrap() = None;
 }

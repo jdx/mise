@@ -2708,12 +2708,18 @@ fn archive_codeload_url(browser_url: &str) -> Option<String> {
 /// from and kept under, if it was. [`pick_reachable_asset_url`] can have picked
 /// any of the three, and picking the same one again takes no request, so it
 /// also works offline. `None` for a `browser_url` that is no source archive.
-pub fn kept_archive_url(browser_url: &str, api_url: &str, pin: &str) -> Option<String> {
+pub async fn kept_archive_url(browser_url: &str, api_url: &str, pin: &str) -> Option<String> {
     let codeload_url = archive_codeload_url(browser_url)?;
-    [browser_url, &codeload_url, api_url]
-        .into_iter()
-        .find(|url| crate::http::is_download_kept(url, pin))
-        .map(str::to_string)
+    let urls = [browser_url.to_string(), codeload_url, api_url.to_string()];
+    let pin = pin.to_string();
+    // Hashes the kept file.
+    tokio::task::spawn_blocking(move || {
+        urls.into_iter()
+            .find(|url| crate::http::is_download_kept(url, &pin))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// [`pick_reachable_asset_url`] for a source archive.

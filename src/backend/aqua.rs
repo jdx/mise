@@ -794,12 +794,14 @@ impl Backend for AquaBackend {
 
         // Public repos download from the browser URL; private repos return 404/HTML there
         // and must be fetched from the API asset endpoint instead.
-        let kept_url = tv
+        let locked_pin = tv
             .lock_platforms
             .get(&platform_key)
-            .and_then(PlatformInfo::pin_checksum)
-            .zip(url_api.as_deref())
-            .and_then(|(pin, url_api)| github::kept_archive_url(&url, url_api, pin));
+            .and_then(PlatformInfo::pin_checksum);
+        let kept_url = match (locked_pin, url_api.as_deref()) {
+            (Some(pin), Some(url_api)) => github::kept_archive_url(&url, url_api, pin).await,
+            _ => None,
+        };
         let download_url = match kept_url {
             Some(kept_url) => kept_url,
             None => select_github_download_url(pkg.private, &url, url_api.as_deref()).await,
