@@ -72,6 +72,17 @@ assert_deployed "$APP/pulled.conf" "$TREE/pulled.conf" pulled
 assert "cat $TREE/README.md" "readme"
 assert "cat $APP/README.md" "mine"
 
+# --- the same when the live files are copies, as without symlinks on Windows ---
+reset_group
+mkdir -p "$TREE"
+echo one | tee "$APP/a.conf" >"$TREE/a.conf"
+echo pulled >"$TREE/pulled.conf"
+echo two >"$APP/b.conf"
+assert_succeed "mise dot add --yes --group foo $APP"
+assert_deployed "$APP/a.conf" "$TREE/a.conf" one
+assert_deployed "$APP/b.conf" "$TREE/b.conf" two
+assert_deployed "$APP/pulled.conf" "$TREE/pulled.conf" pulled
+
 # --- a link moved aside keeps the content it led to ---
 reset_group
 echo one >"$APP/a.conf"
@@ -482,3 +493,53 @@ if [ "$(id -u)" != 0 ]; then
   assert_fail "test -e $TREE/a.conf"
   assert_fail "test -e $TREE/b.conf"
 fi
+
+# --- excluded files and entries of their own, in a directory with links ---
+rm -rf "$HOME/.dotfiles" "$HOME/.config/both"
+BOTH="$HOME/.config/both"
+STORED="$HOME/.dotfiles/both/dot-config/both"
+mkdir -p "$HOME/.dotfiles/both" "$BOTH/.sub" "$BOTH/node_modules"
+cat >mise.toml <<'TOML'
+[settings.dotfiles]
+exclude = [".DS_Store", "node_modules", "README.md"]
+
+[dotfile_groups.both]
+dot_prefix = true
+
+[dotfile_groups.both.entries]
+"~/.config/both/.own" = { mode = "copy" }
+"~/.config/both/.sub" = { exclude = ["local.conf"] }
+TOML
+echo one >"$BOTH/.a"
+echo own >"$BOTH/.own"
+echo sub >"$BOTH/.sub/sub.conf"
+echo dep >"$BOTH/node_modules/dep.js"
+assert_succeed "mise dot add --yes --group both $BOTH"
+# the first add moves the directory as it is, and later ones keep that name
+assert "readlink $BOTH/.a" "$STORED/.a"
+echo doc >"$STORED/README.md"
+echo two >"$BOTH/.b"
+echo own2 >"$BOTH/.own"
+echo new >"$BOTH/.sub/new.conf"
+echo local >"$BOTH/.sub/local.conf"
+echo store >"$BOTH/.sub/.DS_Store"
+for flags in "--no-apply" ""; do
+  assert_succeed "mise dot add --yes $flags --group both $BOTH"
+  assert "cat $STORED/.a" "one"
+  assert_fail "test -L $STORED/.a"
+  assert_fail "test -e $STORED/dot-a"
+  assert "cat $STORED/dot-b" "two"
+  assert "cat $STORED/dot-own" "own2"
+  assert "cat $STORED/dot-sub/sub.conf" "sub"
+  assert "cat $STORED/dot-sub/new.conf" "new"
+  assert "cat $STORED/README.md" "doc"
+  assert "cat $BOTH/.sub/local.conf" "local"
+  assert "cat $BOTH/.sub/.DS_Store" "store"
+  assert "cat $BOTH/node_modules/dep.js" "dep"
+  assert "find $STORED -name node_modules -o -name local.conf -o -name '*DS_Store'" ""
+done
+assert "readlink $BOTH/.b" "$STORED/dot-b"
+assert "readlink $BOTH/.sub/new.conf" "$STORED/dot-sub/new.conf"
+assert "cat $BOTH/.own" "own2"
+assert_fail "test -L $BOTH/.own"
+assert_succeed "mise dot status --missing $BOTH"

@@ -148,7 +148,7 @@ or `--no-prune` to keep it; set
 [`upgrade.auto_prune`](/configuration/settings.html#upgrade.auto_prune) to
 `false` to keep replaced versions by default.
 
-For scheduled updates on GitHub, [preview automated pull requests](/dev-tools/upgrade-prs.html)
+For scheduled updates on GitHub, GitLab or Forgejo, [preview automated pull requests](/dev-tools/upgrade-prs.html)
 with `mise upgrade --pr --dry-run` (experimental). Already using Renovate
 or Dependabot? [Compare one update group](/dev-tools/update-migration.html#pilot)
 before switching.
@@ -377,7 +377,7 @@ feels slow.
 - [Lockfile](/dev-tools/mise-lock.html) records resolved versions and checksums
   so everyone gets the same builds.
 - [Update pull requests](/dev-tools/upgrade-prs.html) keep tools, lockfiles,
-  and project dependencies current with scheduled GitHub pull requests.
+  and project dependencies current with scheduled pull requests.
 - [Shims](/dev-tools/shims.html) covers editors and other programs that never
   see an activated shell, lazy tools, and command wrappers.
 - [Git provider tokens](/dev-tools/github-tokens.html) covers GitHub rate

@@ -813,12 +813,14 @@ fn group_entry(defaults: &EntryDefaults, key: &str, value: toml::Value) -> Resul
         "source".into(),
         toml::Value::String(source.to_string_lossy().to_string()),
     );
+    // before `mise dot add` captures a directory there is only the live one
+    let is_dir = source.is_dir() || !source.exists() && target.is_dir();
     let mode = match mode {
         Some(mode) => mode,
         // deploy like the group: a directory the same way, a file as one
         // link (or one copy)
         None => {
-            let mode = if source.is_dir() {
+            let mode = if is_dir {
                 group_mode
             } else if group_mode == FileMode::Copy {
                 FileMode::Copy
@@ -829,7 +831,7 @@ fn group_entry(defaults: &EntryDefaults, key: &str, value: toml::Value) -> Resul
             mode.name().to_string()
         }
     };
-    let walks = matches!(mode.as_str(), "symlink-each" | "copy") && source.is_dir();
+    let walks = matches!(mode.as_str(), "symlink-each" | "copy") && is_dir;
     // a tree inferred from the group's root reads like the group's tree
     let entry_dot_prefix = if walks && !table.contains_key("dot_prefix") && dot_prefix {
         table.insert("dot_prefix".into(), toml::Value::Boolean(true));
@@ -1631,6 +1633,216 @@ mod tests {
         assert_eq!(tree.group.as_deref(), Some("pkg"));
         assert_eq!(tree.source, group_root("pkg"));
         assert!(tree.exclude.iter().any(|p| p.as_str() == "*.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_judges_each_path_by_the_entry_that_deploys_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("home/app");
+        for file in [
+            "a.conf",
+            "b.bak",
+            "edit.toml",
+            "edited.toml",
+            "notes",
+            "own.bak",
+            "rc",
+            "sub/c",
+            "sub/local",
+        ] {
+            file::create_dir_all(live.join(file).parent().unwrap())?;
+            file::write(live.join(file), file)?;
+        }
+        // `own.bak` matches an exclusion, but has an entry that deploys it.
+        // Nothing would bring these back from the source: `notes`, which an
+        // entry deploys somewhere else, `rc`, which one deploys from another
+        // file, `edited.toml`, which an edit changes in place, and `edit.toml`,
+        // the source of that edit.
+        file::create_dir_all(dir.path().join("root/templates"))?;
+        file::write(dir.path().join("root/templates/rc"), "old")?;
+        let group: GroupToml = toml::from_str(&format!(
+            "root = {root:?}\ntarget = {target:?}\nexclude = [\"*.bak\"]\n[entries]\n{notes:?} = {{ source = \"app/notes\", mode = \"copy\" }}\n{own:?} = {{ source = \"app/../app/own.bak\", mode = \"copy\" }}\n{sub:?} = {{ exclude = [\"local\"] }}\n{rc:?} = {{ source = \"templates/rc\", mode = \"copy\" }}\n{edited:?} = {{ source = \"app/edit.toml\", merge = true }}",
+            root = dir.path().join("root"),
+            target = dir.path().join("home"),
+            notes = dir.path().join("elsewhere/notes"),
+            own = live.join("own.bak"),
+            sub = live.join("sub"),
+            rc = live.join("rc"),
+            edited = live.join("edited.toml/defaults"),
+        ))?;
+        let origin = ResourceOrigin {
+            config: dir.path().join("mise.toml"),
+            config_root: dir.path().to_path_buf(),
+            environment: vec![],
+            source: None,
+        };
+        let (files, _) = expand_group("common", group, dir.path(), &origin, &None)?;
+        let stored = dir.path().join("root/app");
+        let capture = files::DirectoryCapture::new(&files[0], &files, &live, &stored);
+        assert!(!capture.holds_only_excluded()?);
+        let deployed = capture.deployed_entries();
+        let mut deployed: Vec<_> = deployed.iter().map(|entry| &entry.target).collect();
+        deployed.sort();
+        assert_eq!(deployed, [&live.join("own.bak"), &live.join("sub")]);
+        assert!(capture.respelled().is_empty());
+        file::rename(&live, &stored)?;
+        let excluded = capture.excluded_from_capture()?;
+        let expected = [
+            "b.bak",
+            "edit.toml",
+            "edited.toml",
+            "notes",
+            "rc",
+            "sub/local",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(excluded, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_names_paths_as_the_entry_around_them_does() -> Result<()> {
+        // an entry's own `dot_prefix` applies beneath it, not the group's
+        for (group_dotted, name) in [(true, "dot-nvim"), (false, ".nvim")] {
+            let dir = tempfile::tempdir()?;
+            let live = dir.path().join("home/app");
+            let init = live.join("sub").join(name).join("init.lua");
+            // an entry may deploy from and to a literal `dot-` name
+            let literal = live.join("dot-literal/rc");
+            let plain = live.join("dot-plain/new.conf");
+            for file in [&init, &literal, &plain] {
+                file::create_dir_all(file.parent().unwrap())?;
+                file::write(file, "live")?;
+            }
+            let group: GroupToml = toml::from_str(&format!(
+                "root = {root:?}\ntarget = {target:?}\ndot_prefix = {group_dotted}\nexclude = [\"dot-literal\"]\n[entries]\n{sub:?} = {{ dot_prefix = {sub_dotted}, exclude = [\"local\"] }}\n{init:?} = {{ source = \"app/sub/dot-nvim/init.lua\", mode = \"copy\" }}\n{literal:?} = {{ source = \"app/dot-literal/rc\", mode = \"copy\" }}\n{plain:?} = {{ source = \"app/dot-plain\", dot_prefix = false, exclude = [\"README.md\"] }}",
+                plain = live.join("dot-plain"),
+                root = dir.path().join("root"),
+                target = dir.path().join("home"),
+                sub = live.join("sub"),
+                sub_dotted = !group_dotted,
+            ))?;
+            let origin = ResourceOrigin {
+                config: dir.path().join("mise.toml"),
+                config_root: dir.path().to_path_buf(),
+                environment: vec![],
+                source: None,
+            };
+            let stored = dir.path().join("root/app");
+            file::create_dir_all(stored.join("sub/dot-nvim"))?;
+            file::write(stored.join("sub/dot-nvim/init.lua"), "old")?;
+            file::write(stored.join("sub/dot-nvim/local"), "local")?;
+            for file in ["dot-literal/other", "dot-literal/rc", "dot-plain/README.md"] {
+                file::create_dir_all(stored.join(file).parent().unwrap())?;
+                file::write(stored.join(file), "old")?;
+            }
+            let (files, _) = expand_group("common", group, dir.path(), &origin, &None)?;
+            let capture = files::DirectoryCapture::new(&files[0], &files, &live, &stored);
+            assert_eq!(capture.deployed_entries().len(), 4, "{name}");
+            assert_eq!(
+                capture.excluded_in_source()?,
+                [
+                    "dot-literal/other",
+                    "dot-plain/README.md",
+                    "sub/dot-nvim/local"
+                ]
+                .map(PathBuf::from),
+                "{name}"
+            );
+            assert_eq!(
+                capture.live_path(Path::new("sub/dot-nvim/local")),
+                init.with_file_name("local")
+            );
+            let renames = (!group_dotted).then(|| {
+                let sub = stored.join("sub");
+                (sub.join(".nvim"), sub.join("dot-nvim"))
+            });
+            assert_eq!(capture.respelled(), renames.as_slice(), "{name}");
+            file::remove_all(&stored)?;
+            file::rename(&live, &stored)?;
+            assert_eq!(
+                capture.excluded_from_capture()?,
+                Vec::<PathBuf>::new(),
+                "{name}"
+            );
+            for kept in ["dot-literal/other", "dot-plain/README.md"] {
+                assert_eq!(capture.restored_path(Path::new(kept))?, Path::new(kept));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_renames_what_an_entry_deploys_from_a_dot_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let live = dir.path().join("home/app");
+        file::create_dir_all(live.join(".sub"))?;
+        file::write(live.join(".rc"), "rc")?;
+        file::write(live.join(".sub/.inner"), "inner")?;
+        file::create_dir_all(live.join(".foo"))?;
+        file::write(live.join(".foo/foo"), "foo")?;
+        // `.mid` has no entry, but what is in it does
+        file::create_dir_all(live.join(".mid"))?;
+        for name in ["a", "b", "c", "skipped"] {
+            file::write(live.join(".mid").join(name), name)?;
+        }
+        let group: GroupToml = toml::from_str(&format!(
+            "root = {root:?}\ntarget = {target:?}\ndot_prefix = true\nexclude = [\"*.bak\", \"/app/dot-foo/anchored\", \"/app/dot-mid/skipped\"]\n[entries]\n{rc:?} = {{ mode = \"copy\" }}\n{sub:?} = {{ exclude = [\"local\"] }}\n{inner:?} = {{ mode = \"copy\" }}\n{a:?} = {{ source = \"app/.mid/a\", mode = \"copy\" }}\n{b:?} = {{ mode = \"copy\" }}",
+            a = live.join(".mid/a"),
+            b = live.join(".mid/b"),
+            root = dir.path().join("root"),
+            target = dir.path().join("home"),
+            rc = live.join(".rc"),
+            sub = live.join(".sub"),
+            inner = live.join(".sub/.inner"),
+        ))?;
+        let origin = ResourceOrigin {
+            config: dir.path().join("mise.toml"),
+            config_root: dir.path().to_path_buf(),
+            environment: vec![],
+            source: None,
+        };
+        let (files, _) = expand_group("common", group, dir.path(), &origin, &None)?;
+        let stored = dir.path().join("root/app");
+        let capture = files::DirectoryCapture::new(&files[0], &files, &live, &stored);
+        assert_eq!(capture.deployed_entries().len(), 5);
+        let mut respelled = capture.respelled().to_vec();
+        respelled.sort();
+        let mut expected = vec![
+            (stored.join(".mid"), stored.join("dot-mid")),
+            // its entry, the first in there, keeps the directory's live name
+            (stored.join("dot-mid/a"), stored.join(".mid/a")),
+            (stored.join(".rc"), stored.join("dot-rc")),
+            (stored.join(".sub"), stored.join("dot-sub")),
+            (
+                stored.join("dot-sub/.inner"),
+                stored.join("dot-sub/dot-inner"),
+            ),
+        ];
+        expected.sort();
+        assert_eq!(respelled, expected);
+        // what an earlier capture stored is judged by the same entries
+        file::create_dir_all(stored.join("dot-sub"))?;
+        file::write(stored.join("dot-sub/local"), "local")?;
+        file::write(stored.join("dot-sub/old"), "old")?;
+        file::write(stored.join("dot-rc"), "old")?;
+        assert_eq!(
+            capture.excluded_in_source()?,
+            [PathBuf::from("dot-sub/local")]
+        );
+        file::remove_all(&stored)?;
+        file::rename(&live, &stored)?;
+        assert_eq!(
+            capture.excluded_from_capture()?,
+            [PathBuf::from(".mid/skipped")]
+        );
+        // an excluded file goes where its directory is now, unless only the
+        // old spelling is excluded
+        let restored = |rel: &str| capture.restored_path(Path::new(rel));
+        assert_eq!(restored("dot-foo/a.bak")?, Path::new(".foo/a.bak"));
+        assert_eq!(restored("dot-foo/anchored")?, Path::new("dot-foo/anchored"));
+        assert_eq!(restored("dot-gone/a.bak")?, Path::new("dot-gone/a.bak"));
         Ok(())
     }
 

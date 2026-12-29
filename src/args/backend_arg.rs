@@ -576,8 +576,11 @@ impl BackendArg {
         } else if let Some(msg) = self.removed_backend_error() {
             bail!("{msg}");
         } else if self.tool_name.trim().is_empty() {
+            // `core:` has an empty short name.
+            let backend = self.short.split(':').next().map(str::trim);
+            let backend = backend.filter(|name| !name.is_empty()).unwrap_or("asdf");
             bail!(
-                "'{self}' does not name a tool: write the tool after the backend, as in 'asdf:<tool>'"
+                "'{self}' does not name a tool: write the tool after the backend, as in '{backend}:<tool>'"
             );
         } else if let Some(full) = self.unresolved_explicit_full() {
             // A lockfile entry or install manifest named this backend for a

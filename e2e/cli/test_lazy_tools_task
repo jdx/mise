@@ -143,3 +143,53 @@ dummy --version
 EOF2
 mise uninstall --all tiny
 assert_contains "MISE_NOT_FOUND_AUTO_INSTALL=0 mise run nested-install" "This is Dummy 1.0.0"
+
+# A lazy tool in one task's `mise_env` must keep its bootstrap shim when another
+# task in the same `mise run` installs a tool in a different `mise_env` (#17771).
+mise uninstall --all dummy
+mise uninstall --all tiny
+rm -rf "$MISE_SHIMS_DIR"
+mkdir -p env-parallel/mise-tasks
+cat >env-parallel/mise.toml <<'EOF'
+[tools]
+EOF
+cat >env-parallel/mise.one.toml <<'EOF'
+[tools]
+dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] }
+EOF
+cat >env-parallel/mise.two.toml <<'EOF'
+[tools]
+tiny = "1.0.0"
+EOF
+cat >env-parallel/mise-tasks/lazy <<'EOF'
+#!/usr/bin/env bash
+#MISE mise_env="one"
+dummy --version
+EOF
+cat >env-parallel/mise-tasks/other <<'EOF'
+#!/usr/bin/env bash
+#MISE mise_env="two"
+rtx-tiny
+EOF
+chmod +x env-parallel/mise-tasks/lazy env-parallel/mise-tasks/other
+output="$(cd env-parallel && MISE_NOT_FOUND_AUTO_INSTALL=0 mise run lazy ::: other 2>&1)"
+assert_contains_text "$output" "This is Dummy 1.0.0"
+assert_contains_text "$output" "rtx-tiny: v1.0.0"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.0.0"
+assert_directory_exists "$MISE_DATA_DIR/installs/tiny/1.0.0"
+
+# A task-local lazy tool must also keep its bootstrap shim when another task in
+# a `mise_env` installs a tool and reshims in the same `mise run`.
+mise uninstall --all dummy
+mise uninstall --all tiny
+rm -rf "$MISE_SHIMS_DIR"
+cat >env-parallel/mise.toml <<'EOF'
+[tasks.task-lazy]
+tools = { dummy = { version = "1.0.0", lazy = true, lazy_bins = ["dummy"] } }
+run = "dummy --version"
+EOF
+output="$(cd env-parallel && MISE_NOT_FOUND_AUTO_INSTALL=0 mise run task-lazy ::: other 2>&1)"
+assert_contains_text "$output" "This is Dummy 1.0.0"
+assert_contains_text "$output" "rtx-tiny: v1.0.0"
+assert_directory_exists "$MISE_DATA_DIR/installs/dummy/1.0.0"
+assert_directory_exists "$MISE_DATA_DIR/installs/tiny/1.0.0"

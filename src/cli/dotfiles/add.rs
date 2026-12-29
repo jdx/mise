@@ -551,6 +551,7 @@ impl DotfilesAdd {
         let mut target_backups = vec![];
         let mut moved_targets = vec![];
         let mut captured = Captured::default();
+        let mut restored_sources = vec![];
         let mut apply_started = false;
         let result = (|| -> Result<()> {
             let mut accepted = vec![];
@@ -558,21 +559,53 @@ impl DotfilesAdd {
             let mut apply_requests = vec![];
             for (index, item) in planned.iter().enumerate() {
                 if item.target.exists() && !same_file(&item.target, &item.source) {
+                    let request = item.managed_request(&config_path);
+                    let capture = item.selects_files(&request).then(|| {
+                        system::files::DirectoryCapture::new(
+                            &request,
+                            &managed,
+                            &item.target,
+                            &item.source,
+                        )
+                    });
+                    // an interrupted move leaves only excluded files in the
+                    // live directory, and maybe a new entry in the config; the
+                    // source it filled must not be emptied for them. In copy
+                    // mode nothing is moved, so there the others were removed
+                    // on purpose. With links that looks the same as an
+                    // interruption, and losing the files would be worse than
+                    // linking them again.
+                    let resumes = item.mode == FileMode::SymlinkEach && item.source.exists();
+                    let keep_source = match &capture {
+                        Some(capture) if resumes => capture.holds_only_excluded()?,
+                        _ => false,
+                    };
                     // `capture_git_manifest` compares each file itself
                     let git_manifest = item.already_managed.as_ref().filter(|request| {
                         request.manifest == Some(FileManifest::Git) && !item.group_capture
                     });
-                    let dir_capture = if git_manifest.is_some() {
+                    let dir_capture = if git_manifest.is_some() || keep_source {
                         None
                     } else {
                         DirCapture::plan(
-                            item.already_managed.as_ref(),
+                            &request,
+                            capture.as_ref(),
                             item.mode,
+                            // it was deployed from there, or a path before it
+                            // in this command is stored there
+                            item.already_managed.is_some() && !item.group_capture
+                                || captured.is_in(&item.source),
                             &item.target,
                             &item.source,
                         )?
                     };
+                    let move_before_apply = item.mode == FileMode::Symlink
+                        || (item.mode == FileMode::SymlinkEach
+                            && (item.already_managed.is_none()
+                                || item.group_capture
+                                || dir_capture.is_some()));
                     if item.source.exists()
+                        && !keep_source
                         && !dir_capture.as_ref().is_some_and(DirCapture::is_empty)
                         && !self.force
                         && prompt::should_ask(self.yes)
@@ -593,13 +626,10 @@ impl DotfilesAdd {
                         .map_or(&item.source, |capture| &capture.root);
                     let source_backup = backup_dir.path().join("sources").join(index.to_string());
                     source_backups.push((source.clone(), backup_path(source, &source_backup)?));
-                    let move_before_apply = item.mode == FileMode::Symlink
-                        || (item.mode == FileMode::SymlinkEach
-                            && (item.already_managed.is_none()
-                                || item.group_capture
-                                || dir_capture.is_some()));
                     let moves = !self.no_apply && move_before_apply && !item.target.is_symlink();
-                    captured.check(&item.target, &item.source, dir_capture.as_ref(), moves)?;
+                    if !keep_source {
+                        captured.check(&item.target, &item.source, dir_capture.as_ref(), moves)?;
+                    }
                     // a link in the source can lead to a secret outside it
                     if let Some(capture) = &dir_capture
                         && let Some(req) = managed.iter().find(|req| {
@@ -613,12 +643,44 @@ impl DotfilesAdd {
                             req.origin.config.display_user()
                         );
                     }
-                    if moves {
+                    // the source's own excluded files, which replacing it
+                    // would lose
+                    let own_excluded = match &capture {
+                        Some(capture)
+                            if dir_capture.is_none()
+                                && item.source.is_dir()
+                                && !file::is_symlink_or_junction(&item.source) =>
+                        {
+                            capture.excluded_in_source()?
+                        }
+                        _ => vec![],
+                    };
+                    if let Some(capture) = &capture
+                        && keep_source
+                    {
+                        target_backups.push((
+                            item.target.clone(),
+                            backup_path(
+                                &item.target,
+                                &backup_dir.path().join("targets").join(index.to_string()),
+                            )?,
+                        ));
+                        info!(
+                            "dotfiles: {} holds only excluded files, keeping {}",
+                            item.target.display_user(),
+                            item.source.display_user()
+                        );
+                        warn_left_excluded(item, capture, own_excluded);
+                    } else if moves {
                         let pending = journal::begin_changes(
                             "dotfiles",
                             &item.target_raw,
                             [item.target.clone(), source.clone()],
                         )?;
+                        let entries = capture
+                            .as_ref()
+                            .map(|capture| capture.deployed_entries())
+                            .unwrap_or_default();
                         if item.mode == FileMode::SymlinkEach {
                             // apply links the rest of the source too, and
                             // keeps what it wrote when it fails
@@ -628,6 +690,15 @@ impl DotfilesAdd {
                         }
                         if let Some(capture) = &dir_capture {
                             capture.move_live(&source_backup, &mut moved_targets)?;
+                            // a directory that an entry in this one links whole
+                            for entry in &entries {
+                                if entry.mode == FileMode::Symlink
+                                    && entry.target.is_dir()
+                                    && !file::is_symlink_or_junction(&entry.target)
+                                {
+                                    moved_targets.push(stage_target(&entry.target, &entry.source)?);
+                                }
+                            }
                             if item.mode == FileMode::Symlink {
                                 // only links into the source are left, and the
                                 // whole directory becomes a link
@@ -645,6 +716,36 @@ impl DotfilesAdd {
                             remove_path(&item.source)?;
                             move_target(&item.target, &item.source, &mut moved_targets)?;
                         }
+                        if let Some(capture) = &capture
+                            && dir_capture.is_none()
+                        {
+                            put_back_excluded(
+                                capture.excluded_from_capture()?,
+                                item,
+                                &mut moved_targets,
+                            )?;
+                            for (from, to) in capture.respelled() {
+                                if respell(&item.source, from, to)? {
+                                    moved_targets.push(MovedTarget {
+                                        target: from.clone(),
+                                        source: to.clone(),
+                                        recovery: None,
+                                    });
+                                }
+                            }
+                            restore_own_excluded(
+                                capture,
+                                own_excluded,
+                                source_backups.last(),
+                                &mut restored_sources,
+                            )?;
+                        }
+                        // these moved with the directory they are in
+                        apply_requests.extend(
+                            entries
+                                .into_iter()
+                                .filter(|req| req.content.is_some() || req.source.exists()),
+                        );
                         journal::commit_changes(pending);
                         if dir_capture.as_ref().is_some_and(DirCapture::is_empty) {
                             info!(
@@ -673,6 +774,21 @@ impl DotfilesAdd {
                             capture.copy_live(&source_backup)?;
                         } else {
                             system::files::copy_path(&item.target, &item.source)?;
+                            if let Some(capture) = &capture {
+                                for rel in capture.excluded_from_capture()? {
+                                    let copied = item.source.join(rel);
+                                    with_owner_access(copied.parent(), || remove_path(&copied))?;
+                                }
+                                for (from, to) in capture.respelled() {
+                                    respell(&item.source, from, to)?;
+                                }
+                                restore_own_excluded(
+                                    capture,
+                                    own_excluded,
+                                    source_backups.last(),
+                                    &mut restored_sources,
+                                )?;
+                            }
                         }
                         for (link, saved) in &item.kept_links {
                             remove_path(link)?;
@@ -684,7 +800,7 @@ impl DotfilesAdd {
                             item.source.display_user()
                         );
                     }
-                    if git_manifest.is_none() {
+                    if git_manifest.is_none() && !keep_source {
                         captured.record(&item.target, &item.source, dir_capture.as_ref());
                     }
                 } else if !item.source.exists() {
@@ -702,6 +818,20 @@ impl DotfilesAdd {
                     file::write(&item.source, "")?;
                     info!("dotfiles: created {}", item.source.display_user());
                 } else if !self.no_apply {
+                    if item.mode == FileMode::SymlinkEach && item.source.is_dir() {
+                        // an add interrupted right after its move left no live
+                        // directory at all
+                        let request = item.managed_request(&config_path);
+                        if request.manifest.is_none() {
+                            let capture = system::files::DirectoryCapture::new(
+                                &request,
+                                &managed,
+                                &item.target,
+                                &item.source,
+                            );
+                            warn_left_excluded(item, &capture, capture.excluded_in_source()?);
+                        }
+                    }
                     target_backups.push((
                         item.target.clone(),
                         backup_path(
@@ -812,11 +942,15 @@ impl DotfilesAdd {
                 &source_backups,
                 &target_backups,
                 &mut moved_targets,
+                &restored_sources,
                 apply_started,
                 &config_path,
                 original_config.as_deref(),
             ) {
-                bail!("{err}\ndotfiles: rollback failed: {rollback_err}");
+                bail!(
+                    "{err}\ndotfiles: rollback failed: {rollback_err}\ndotfiles: backups kept in {}",
+                    backup_dir.keep().display_user()
+                );
             }
             return Err(err);
         }
@@ -902,6 +1036,215 @@ fn missing_targets(req: &FileRequest) -> Result<HashSet<PathBuf>> {
                 .map(|path| path.to_path_buf())
         })
         .collect())
+}
+
+/// Move the `excluded` paths from the source, where they went with their
+/// directory, back to the live directory. Apply does not deploy them, so they
+/// would otherwise be gone from it. Each is recorded in `moved`, and a rollback
+/// returns them to the source before it moves the directory back.
+fn put_back_excluded(
+    excluded: Vec<PathBuf>,
+    item: &PlannedAdd,
+    moved: &mut Vec<MovedTarget>,
+) -> Result<()> {
+    for rel in excluded {
+        let stored = item.source.join(&rel);
+        let live = item.target.join(&rel);
+        // a private directory stays private; apply writes in it next
+        create_parents_like(&stored, &live, owner_writable)?;
+        move_path(&stored, &live)?;
+        moved.push(MovedTarget {
+            target: stored,
+            source: live,
+            recovery: None,
+        });
+    }
+    Ok(())
+}
+
+/// Refuse to write `path` in `source` where the capture put a link, which leads
+/// out of the source, or a file on the way to it.
+fn check_parents_are_directories(source: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    let source = system::files::lexical_normalize(source);
+    let path = system::files::lexical_normalize(path);
+    for dir in path.ancestors().skip(1).take_while(|dir| *dir != source) {
+        let Ok(metadata) = dir.symlink_metadata() else {
+            continue;
+        };
+        if !metadata.is_dir() || file::is_symlink_or_junction(dir) {
+            bail!(
+                "{} is not a directory in the directory you are adding, but {} belongs in it; move one of them first",
+                dir.display_user(),
+                path.display_user()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Create the missing directories `to` is in, each with the permissions of the
+/// one `from` is in at the same depth, passed through `adjust`. A private file
+/// must not end up in a directory others can read.
+fn create_parents_like(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    adjust: impl Fn(std::fs::Permissions) -> std::fs::Permissions,
+) -> Result<()> {
+    let missing = to
+        .ancestors()
+        .zip(from.ancestors())
+        .skip(1)
+        .take_while(|(to, _)| !to.is_dir())
+        .collect::<Vec<_>>();
+    for (dir, like) in missing.into_iter().rev() {
+        with_owner_access(dir.parent(), || file::create_dir_all(dir))?;
+        std::fs::set_permissions(dir, adjust(std::fs::metadata(like)?.permissions()))?;
+    }
+    Ok(())
+}
+
+/// Name the `excluded` paths in a source that is kept, when the live directory
+/// lacks them: an interrupted add may have moved them there. A source may also
+/// hold them on purpose, such as a README, so they are not moved back.
+fn warn_left_excluded(
+    item: &PlannedAdd,
+    capture: &system::files::DirectoryCapture,
+    excluded: Vec<PathBuf>,
+) {
+    let left = excluded
+        .into_iter()
+        .filter(|rel| capture.live_path(rel).symlink_metadata().is_err())
+        .map(|rel| rel.display().to_string())
+        .collect::<Vec<_>>();
+    if !left.is_empty() {
+        warn!(
+            "dotfiles: {} also holds excluded files: {}. If an interrupted `mise dot add` left them there, move them back to {}",
+            item.source.display_user(),
+            left.join(", "),
+            item.target.display_user()
+        );
+    }
+}
+
+/// Rename a path captured in `source` to the spelling its entry deploys from. Returns
+/// whether there was one.
+fn respell(source: &std::path::Path, from: &std::path::Path, to: &std::path::Path) -> Result<bool> {
+    if from.symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    if to.symlink_metadata().is_ok() {
+        bail!(
+            "{} and {} deploy to the same path; rename one of them",
+            from.display_user(),
+            to.display_user()
+        );
+    }
+    check_parents_are_directories(source, to)?;
+    create_parents_like(from, to, |permissions| permissions)?;
+    move_path(from, to)?;
+    Ok(true)
+}
+
+/// Copy the `excluded` paths a source held back into it from its `backup`,
+/// unless the capture wrote them. Each is recorded in `restored`, for a
+/// rollback to remove before it moves the source back to the live directory.
+fn restore_own_excluded(
+    capture: &system::files::DirectoryCapture,
+    excluded: Vec<PathBuf>,
+    backup: Option<&(PathBuf, PathBackup)>,
+    restored: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let Some((source, PathBackup::Copied(backup))) = backup else {
+        return Ok(());
+    };
+    for rel in excluded {
+        let from = backup.join(&rel);
+        let to = source.join(capture.restored_path(&rel)?);
+        // looking for the file first would follow a link on the way to it
+        check_parents_are_directories(source, &to)?;
+        if to.symlink_metadata().is_ok() {
+            continue;
+        }
+        restored.push(to.clone());
+        create_parents_like(&from, &to, |permissions| permissions)?;
+        with_owner_access(to.parent(), || {
+            if file::is_symlink_or_junction(&from) {
+                file::SavedLink::read(&from)?.write(&to)
+            } else {
+                system::files::copy_path(&from, &to)
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Move `from` to `to`, also when `from` is a directory its owner cannot write
+/// to, or is in one. Every directory keeps its permissions.
+fn move_path(from: &std::path::Path, to: &std::path::Path) -> Result<()> {
+    with_owner_access(from.parent(), || {
+        with_owner_access(to.parent(), || {
+            let metadata = std::fs::symlink_metadata(from)?;
+            if file::is_symlink_or_junction(from) {
+                file::SavedLink::read(from)?.write(to)?;
+                return remove_path(from);
+            }
+            if !metadata.is_dir() {
+                return file::move_file(from, to);
+            }
+            // giving a directory another parent changes the directory too
+            let changed = grant_owner_access(from);
+            let result = file::move_file(from, to);
+            if let Some(permissions) = changed {
+                restore_permissions(if result.is_ok() { to } else { from }, permissions);
+            }
+            result
+        })
+    })
+}
+
+/// Run `op` while the owner of `dir` can change what it holds.
+fn with_owner_access(dir: Option<&std::path::Path>, op: impl FnOnce() -> Result<()>) -> Result<()> {
+    let changed = dir.and_then(|dir| Some((dir, grant_owner_access(dir)?)));
+    let result = op();
+    if let Some((dir, permissions)) = changed {
+        restore_permissions(dir, permissions);
+    }
+    result
+}
+
+/// Let the owner of `dir` change what it holds, and return the permissions it
+/// had if that changed them. Someone else's directory may be writable through
+/// its group, so a refusal is left to the operation that follows.
+fn grant_owner_access(dir: &std::path::Path) -> Option<std::fs::Permissions> {
+    let permissions = std::fs::metadata(dir).ok()?.permissions();
+    let writable = owner_writable(permissions.clone());
+    (writable != permissions && std::fs::set_permissions(dir, writable).is_ok())
+        .then_some(permissions)
+}
+
+/// Only warns: the files are already where they belong, and an error would have
+/// the caller act as if they were not.
+fn restore_permissions(dir: &std::path::Path, permissions: std::fs::Permissions) {
+    if let Err(err) = std::fs::set_permissions(dir, permissions) {
+        warn!(
+            "dotfiles: could not restore the permissions of {}: {err}",
+            dir.display_user()
+        );
+    }
+}
+
+/// A directory's permissions with its owner able to change what it holds.
+#[cfg(unix)]
+fn owner_writable(mut permissions: std::fs::Permissions) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    permissions.set_mode(permissions.mode() | 0o700);
+    permissions
+}
+
+/// The read-only attribute does not protect what a directory holds on Windows.
+#[cfg(not(unix))]
+fn owner_writable(permissions: std::fs::Permissions) -> std::fs::Permissions {
+    permissions
 }
 
 /// Whether a live copy-mode file no longer matches its source.
@@ -1040,6 +1383,15 @@ impl PlannedAdd {
             .unwrap_or_else(|| self.as_request(config_path))
     }
 
+    /// Whether capturing this directory leaves out what `request` excludes. A
+    /// Git manifest's capture selects files itself.
+    fn selects_files(&self, request: &FileRequest) -> bool {
+        matches!(self.mode, FileMode::SymlinkEach | FileMode::Copy)
+            && request.manifest.is_none()
+            && self.target.is_dir()
+            && !self.target.is_symlink()
+    }
+
     /// Convert a newly added target into its configured file request.
     fn as_request(&self, config_path: &std::path::Path) -> FileRequest {
         FileRequest {
@@ -1048,7 +1400,7 @@ impl PlannedAdd {
             source: self.source.clone(),
             content: None,
             mode: self.mode,
-            exclude: vec![],
+            exclude: system::files::with_global_exclude(self.mode, vec![]),
             include: None,
             manifest: None,
             permissions: None,
@@ -1195,9 +1547,21 @@ fn backup_path(path: &std::path::Path, backup: &std::path::Path) -> Result<PathB
     }
 }
 
-fn restore_paths(backups: &[(PathBuf, PathBackup)]) -> Result<()> {
+/// Restore each path from its backup, except one that holds a path in `keep`.
+fn restore_paths<'a>(
+    backups: impl IntoIterator<Item = &'a (PathBuf, PathBackup), IntoIter: DoubleEndedIterator>,
+    keep: &[PathBuf],
+) -> Result<()> {
     let mut errors = vec![];
-    for (path, backup) in backups.iter().rev() {
+    for (path, backup) in backups.into_iter().rev() {
+        if let Some(kept) = keep.iter().find(|kept| kept.starts_with(path)) {
+            errors.push(format!(
+                "{}: not restored, to keep {}",
+                path.display_user(),
+                kept.display_user()
+            ));
+            continue;
+        }
         let result = (|| -> Result<()> {
             remove_path(path)?;
             match backup {
@@ -1253,18 +1617,35 @@ fn rollback_add(
     source_backups: &[(PathBuf, PathBackup)],
     target_backups: &[(PathBuf, PathBackup)],
     moved_targets: &mut [MovedTarget],
+    restored_sources: &[PathBuf],
     restore_targets: bool,
     config_path: &std::path::Path,
     original_config: Option<&[u8]>,
 ) -> Result<()> {
     let mut errors = vec![];
+    let (missing, saved): (Vec<_>, Vec<_>) = target_backups
+        .iter()
+        .partition(|(_, backup)| matches!(backup, PathBackup::Missing));
     // what apply wrote goes first: one capture can have recorded a path as
     // missing because an earlier one had moved it
-    if restore_targets && let Err(err) = restore_paths(target_backups) {
+    if restore_targets && let Err(err) = restore_paths(missing, &[]) {
         errors.push(format!("targets: {err}"));
     }
+    for path in restored_sources {
+        if let Err(err) = with_owner_access(path.parent(), || remove_path(path)) {
+            errors.push(format!("{}: {err}", path.display_user()));
+        }
+    }
+    // what could not be moved back exists only where it is now, so nothing that
+    // holds it may be replaced
+    let mut keep: Vec<PathBuf> = vec![];
     for moved in moved_targets.iter_mut().rev() {
         let result = (|| -> Result<()> {
+            if moved.recovery.is_none()
+                && let Some(kept) = keep.iter().find(|kept| kept.starts_with(&moved.target))
+            {
+                bail!("not moved, to keep {}", kept.display_user());
+            }
             remove_path(&moved.target)?;
             if let Some(parent) = moved.target.parent() {
                 file::create_dir_all(parent)?;
@@ -1272,10 +1653,13 @@ fn rollback_add(
             if let Some(recovery) = &moved.recovery {
                 file::rename(recovery.path().join("target"), &moved.target)
             } else {
-                file::move_file(&moved.source, &moved.target)
+                move_path(&moved.source, &moved.target)
             }
         })();
         if let Err(err) = result {
+            if moved.recovery.is_none() {
+                keep.push(moved.source.clone());
+            }
             let mut message = format!(
                 "moved target {} from {}: {err}",
                 moved.target.display_user(),
@@ -1290,7 +1674,10 @@ fn rollback_add(
             errors.push(message);
         }
     }
-    if let Err(err) = restore_paths(source_backups) {
+    if restore_targets && let Err(err) = restore_paths(saved, &keep) {
+        errors.push(format!("targets: {err}"));
+    }
+    if let Err(err) = restore_paths(source_backups, &keep) {
         errors.push(format!("sources: {err}"));
     }
     let config_result = match original_config {
@@ -1324,7 +1711,7 @@ mod tests {
         let backup = backup_path(&link, &root.path().join("backup"))?;
         remove_path(&link)?;
         file::write(&link, "captured")?;
-        restore_paths(&[(link.clone(), backup)])?;
+        restore_paths(&[(link.clone(), backup)], &[])?;
         assert_eq!(std::fs::read_link(&link)?, PathBuf::from("missing"));
         assert!(
             std::fs::symlink_metadata(&link)?
@@ -1359,6 +1746,7 @@ mod tests {
             &[(source.clone(), PathBackup::Copied(source_backup))],
             &[],
             &mut moved_targets,
+            &[],
             false,
             &root.path().join("config.toml"),
             None,
@@ -1373,6 +1761,86 @@ mod tests {
             file::read_to_string(source.join("file")).unwrap(),
             "old source"
         );
+    }
+
+    /// `live` was moved to `stored`, and `ro/cache` returned from there.
+    fn moved_with_put_back(root: &std::path::Path) -> (PathBuf, PathBuf, Vec<MovedTarget>) {
+        let (live, stored) = (root.join("live"), root.join("stored"));
+        file::create_dir_all(live.join("ro")).unwrap();
+        file::write(live.join("ro/cache"), "cache").unwrap();
+        file::create_dir_all(stored.join("ro")).unwrap();
+        file::write(stored.join("ro/conf"), "conf").unwrap();
+        let moved = |target: PathBuf, source: PathBuf| MovedTarget {
+            target,
+            source,
+            recovery: None,
+        };
+        let moves = vec![
+            moved(live.clone(), stored.clone()),
+            moved(stored.join("ro/cache"), live.join("ro/cache")),
+        ];
+        (live, stored, moves)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_returns_excluded_files_through_a_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (live, stored, mut moves) = moved_with_put_back(root.path());
+        // the source had this one before the capture
+        file::write(stored.join("ro/README.md"), "doc").unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(stored.join("ro"), mode(0o555)).unwrap();
+        rollback_add(
+            &[(stored.clone(), PathBackup::Missing)],
+            &[],
+            &mut moves,
+            &[stored.join("ro/README.md")],
+            true,
+            &root.path().join("config.toml"),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            file::read_to_string(live.join("ro/cache")).unwrap(),
+            "cache"
+        );
+        assert_eq!(file::read_to_string(live.join("ro/conf")).unwrap(), "conf");
+        let restored = std::fs::metadata(live.join("ro")).unwrap().permissions();
+        assert_eq!(restored.mode() & 0o777, 0o555);
+        assert!(!live.join("ro/README.md").exists());
+        assert!(!stored.exists());
+        std::fs::set_permissions(live.join("ro"), mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn rollback_keeps_what_it_cannot_move_back() {
+        let root = tempfile::tempdir().unwrap();
+        let (live, stored, mut moves) = moved_with_put_back(root.path());
+        // a file where the directory was, so `cache` cannot return to it
+        file::remove_all(stored.join("ro")).unwrap();
+        file::write(stored.join("ro"), "in the way").unwrap();
+        file::write(stored.join("conf"), "conf").unwrap();
+        let err = rollback_add(
+            &[(stored.clone(), PathBackup::Missing)],
+            &[],
+            &mut moves,
+            &[],
+            true,
+            &root.path().join("config.toml"),
+            None,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("not moved, to keep"), "{err}");
+        assert_eq!(
+            file::read_to_string(live.join("ro/cache")).unwrap(),
+            "cache"
+        );
+        assert_eq!(file::read_to_string(stored.join("conf")).unwrap(), "conf");
     }
 
     #[test]

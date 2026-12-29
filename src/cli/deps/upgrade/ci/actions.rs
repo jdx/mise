@@ -154,7 +154,7 @@ fn is_action(path: &Path) -> bool {
 /// Where to look for arbitre and gh-actions-lock. A shim would rediscover
 /// tools from the temporary repository. Resolve the project's binaries first,
 /// then tools supplied by an outer mise x.
-fn tool_paths(mut project: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(in super::super) fn tool_paths(mut project: Vec<PathBuf>) -> Vec<PathBuf> {
     project.extend(crate::env::PATH_NON_PRISTINE.iter().cloned());
     project.retain(|dir| {
         !crate::file::is_mise_shims_dir(dir) && !crate::file::is_command_wrapper_dir(dir)
@@ -256,7 +256,7 @@ fn install<'a>(config: &Config, tools: impl Iterator<Item = &'a str>) -> Result<
         .envs(crate::env::mise_env_for_child())
         .env("MISE_SKILLS_AUTO_SYNC", "0")
         .stdout(Stdio::null());
-    for key in super::super::github_token_vars() {
+    for key in super::super::publishing_token_vars() {
         cmd.env_remove(key);
     }
     // One that fails is reported there, and is missing afterwards.
@@ -285,7 +285,7 @@ async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
     // A pull request run keeps the token that publishes it away from the
     // tools the project picks, as the lockfile providers do.
     let tokens = if opts.pr {
-        super::super::github_token_vars()
+        super::super::publishing_token_vars()
     } else {
         Default::default()
     };

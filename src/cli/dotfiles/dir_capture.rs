@@ -16,7 +16,7 @@ use super::add::{MovedTarget, move_target, remove_path, stage_target};
 use crate::file;
 use crate::path::PathExt;
 use crate::system;
-use crate::system::files::{FileMode, FileRequest};
+use crate::system::files::{DirectoryCapture, FileMode, FileRequest};
 
 /// What to capture from a live directory into its existing source directory.
 pub(super) struct DirCapture {
@@ -97,7 +97,7 @@ fn stored_neighbor(
     live: &Path,
     stored: &Path,
     root: &Path,
-    dot_prefix: bool,
+    stored_rel: impl Fn(&Path) -> PathBuf,
 ) -> Option<PathBuf> {
     let text = std::fs::read_link(link).ok()?;
     if !text.is_relative() {
@@ -127,9 +127,7 @@ fn stored_neighbor(
     }
     let rel = first.strip_prefix(live).ok()?;
     let path = root
-        .join(system::dotfile_groups::source_rel_for(
-            root, rel, dot_prefix,
-        ))
+        .join(stored_rel(rel))
         .join(beyond)
         .components()
         .collect::<PathBuf>();
@@ -185,15 +183,18 @@ impl DirCapture {
     /// The capture of the live directory `live` into `source`, which is the
     /// source of `req` or a directory in it. `None` when `live` can take the
     /// place of `source` as a whole: `source` is not a directory yet, or
-    /// nothing in `live` leads into it and `mode` keeps the two identical.
+    /// nothing in `live` shows that it was deployed from there and what else it
+    /// holds is not `kept`.
     ///
     /// `symlink-each` links the files the source holds and leaves the rest of
     /// the directory alone, so a live directory without a source file (an
     /// excluded one, say) does not mean the file was deleted. In other modes
-    /// it does.
+    /// it does. `selected` says which files the entries leave out.
     pub(super) fn plan(
-        req: Option<&FileRequest>,
+        req: &FileRequest,
+        selected: Option<&DirectoryCapture>,
         mode: FileMode,
+        kept: bool,
         live: &Path,
         source: &Path,
     ) -> Result<Option<Self>> {
@@ -206,21 +207,22 @@ impl DirCapture {
         } else {
             source.to_path_buf()
         };
-        // where `source` is in the entry's tree, which `exclude` is read from
-        let beneath = match req {
-            Some(req) => source.strip_prefix(&req.source)?,
-            None => Path::new(""),
-        };
         let canonical_live = dunce::canonicalize(live)?;
+        if canonical_root.starts_with(&canonical_live) {
+            bail!(
+                "{} contains its own source {}; add the files in it one at a time",
+                live.display_user(),
+                source.display_user()
+            );
+        }
         // a directory that becomes one link takes every file with it
-        let excluded = |rel: &Path| {
-            mode != FileMode::Symlink
-                && req
-                    .is_some_and(|req| system::files::is_excluded(&beneath.join(rel), &req.exclude))
+        let stored_rel = |rel: &Path| match selected {
+            Some(selected) => selected.stored_path(rel),
+            None => system::dotfile_groups::source_rel_for(&root, rel, req.dot_prefix),
         };
-        let mut applies = mode == FileMode::SymlinkEach;
+        let mut applies = kept && mode == FileMode::SymlinkEach;
         let mut capture = Self {
-            root,
+            root: root.clone(),
             canonical_root: canonical_root.clone(),
             linked: vec![],
             kept: vec![],
@@ -241,13 +243,12 @@ impl DirCapture {
         while let Some(entry) = walk.next() {
             let entry = entry?;
             let live_path = entry.path().to_path_buf();
-            let rel = system::dotfile_groups::source_rel_for(
-                &capture.root,
-                live_path.strip_prefix(live)?,
-                req.is_some_and(|req| req.dot_prefix),
-            );
+            let live_rel = live_path.strip_prefix(live)?;
+            let rel = stored_rel(live_rel);
             let is_dir = entry.file_type().is_dir();
-            if excluded(&rel) {
+            if let Some(selected) = selected
+                && selected.leaves_out(live_rel, &rel, is_dir)?
+            {
                 if is_dir {
                     walk.skip_current_dir();
                 }
@@ -265,10 +266,12 @@ impl DirCapture {
             // when the whole directory moves
             let holds_content =
                 is_dir || entry.file_type().is_file() || file::is_symlink_or_junction(&live_path);
+            let existing = std::fs::symlink_metadata(&stored).ok();
             if !holds_content && mode != FileMode::Symlink {
+                // replacing the source would lose what it has there
+                applies |= existing.is_some();
                 continue;
             }
-            let existing = std::fs::symlink_metadata(&stored).ok();
             if is_dir {
                 if existing.as_ref().is_some_and(|meta| meta.is_dir()) {
                     continue;
@@ -289,6 +292,10 @@ impl DirCapture {
                 reached.extend(link.through.iter().cloned());
                 source_links.push((capture.files.len(), link));
             }
+            // it was deployed as a copy, as without symlinks on Windows
+            if !applies && mode == FileMode::SymlinkEach {
+                applies = identical_files(&live_path, &stored);
+            }
             if existing.is_some() {
                 replaced.insert(rel);
             }
@@ -300,7 +307,7 @@ impl DirCapture {
                     &canonical_live,
                     &stored,
                     &capture.root,
-                    req.is_some_and(|req| req.dot_prefix),
+                    stored_rel,
                 );
                 let form = match neighbor {
                     Some(path) => StoredForm::Link(path, file::SavedLink::read(&live_path)?),
@@ -323,13 +330,6 @@ impl DirCapture {
                 stored.display_user()
             );
         }
-        if canonical_root.starts_with(&canonical_live) {
-            bail!(
-                "{} contains its own source {}; add the files in it one at a time",
-                live.display_user(),
-                source.display_user()
-            );
-        }
         for (index, link) in source_links {
             let file = &mut capture.files[index];
             if link
@@ -346,7 +346,13 @@ impl DirCapture {
             }
         }
         if mode != FileMode::SymlinkEach {
-            capture.stale = stale_paths(&capture.root, &names, &reached, excluded)?;
+            let excluded = match selected {
+                Some(selected) => selected.excluded_in_source()?,
+                None => vec![],
+            };
+            capture.stale = stale_paths(&capture.root, &names, &reached, |rel| {
+                excluded.iter().any(|path| rel.starts_with(path))
+            })?;
         }
         Ok(Some(capture))
     }
@@ -578,6 +584,12 @@ impl Captured {
             }
         }
         Ok(())
+    }
+
+    /// Whether an earlier capture is in the directory `source`.
+    pub(super) fn is_in(&self, source: &Path) -> bool {
+        dunce::canonicalize(source)
+            .is_ok_and(|dir| self.live.keys().any(|path| path.starts_with(&dir)))
     }
 
     /// The live path other than `live` whose capture is at, in or above `stored`.

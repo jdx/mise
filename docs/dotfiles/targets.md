@@ -45,9 +45,19 @@ additive: exclusions prevent future copies but leave existing target files in
 place. To leave files out of a [tracked directory](/dotfiles/history.html#exclude-files-from-one-directory),
 use the tracked entry's own `exclude` list.
 
+To skip the same names in every entry and
+[group](/dotfiles/groups.html), set
+[`dotfiles.exclude`](/configuration/settings.html#dotfiles.exclude) instead.
+An entry's own `exclude` adds to that list:
+
+```toml
+[settings.dotfiles]
+exclude = [".DS_Store", "node_modules"]
+```
+
 `exclude` is a field of the entry, so set it by editing the entry in your
-config. [`mise dot exclude`](/cli/dotfiles/exclude.html) is a different,
-global rule: it adds a glob to `[history] exclude` and applies to every
+config. [`mise dot exclude`](/cli/dotfiles/exclude.html) is a different
+rule, for history: it adds a glob to `[history] exclude` and applies to every
 tracked path.
 
 ### Deploy only files committed to Git {#git-tracked-directories}

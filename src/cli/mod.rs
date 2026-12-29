@@ -1295,11 +1295,11 @@ impl Cli {
         if init_miserc(args).is_err() {
             return false;
         }
-        if !hook_env_module::should_exit_early_fast() {
-            return false;
+        if hook_env_module::should_exit_early_fast() {
+            finish_hook_env_fast_exit();
+            return true;
         }
-        finish_hook_env_fast_exit();
-        true
+        hook_env_module::replay::try_replay(args)
     }
 
     /// Runs the command a wrapper shim ran last time, before `main` starts the
@@ -1795,6 +1795,9 @@ fn usage_error(argv: &[&std::ffi::OsStr], err: usage_rs::Error<'_, '_>) -> Repor
         }
         err => {
             let _ = calm_io::stderr!("{}", usage_rs::render_failure(spec, argv, &err));
+            if let Some(hint) = nix::usage_hint(argv, &err) {
+                let _ = calm_io::stderrln!("\n{hint}");
+            }
             request_exit(2)
         }
     }

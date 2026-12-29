@@ -438,6 +438,24 @@ fn credential_host(host: &str, port: Option<u16>) -> String {
     }
 }
 
+/// The name `server` has in a file of tokens: its host, with the port unless it
+/// is the usual one, as another port can be another service.
+pub fn server_key(server: &url::Url) -> Option<String> {
+    Some(credential_host(server.host_str()?, server.port()))
+}
+
+/// Whether `name`, a key of a file of tokens, is `server`, or with `any_port` a
+/// server on the same host.
+pub fn names_server(name: &str, server: &url::Url, any_port: bool) -> bool {
+    url::Url::parse(&format!("{}://{name}", server.scheme()))
+        .is_ok_and(|named| is_same_server(&named, server, any_port))
+}
+
+/// Whether both are one server, or with `any_port` on the same host.
+pub fn is_same_server(one: &url::Url, other: &url::Url, any_port: bool) -> bool {
+    one.host_str() == other.host_str() && (any_port || one.port() == other.port())
+}
+
 /// Get a token by running `git credential fill`.
 ///
 /// Git identifies a credential by protocol and by host including any port, so
@@ -663,8 +681,99 @@ pub fn first_existing_file(candidates: Vec<PathBuf>, fallback: PathBuf) -> PathB
         .unwrap_or(fallback)
 }
 
+/// `server`, a URL or a host with or without a port, which https is for.
+pub fn server_url(server: &str) -> Option<url::Url> {
+    let url = match server.contains("://") {
+        true => server.to_string(),
+        false => format!("https://{server}"),
+    };
+    url::Url::parse(&url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
+/// Whether token environment variables, which name no server, are for `server`:
+/// it is the one `named` in the environment, or the `public` one when that
+/// names none.
+pub fn env_tokens_are_for(named: Option<&url::Url>, public: &str, server: &url::Url) -> bool {
+    match named {
+        Some(named) => named.origin() == server.origin(),
+        None => server.origin().ascii_serialization() == format!("https://{public}"),
+    }
+}
+
+/// Whether anyone on the way to `server` could read a token: it has plain http,
+/// is not on this computer, and is not `named` as such in the environment.
+pub fn sent_in_the_clear(named: Option<&url::Url>, server: &url::Url) -> bool {
+    let local = match server.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    server.scheme() != "https"
+        && !local
+        && named.is_none_or(|named| named.origin() != server.origin())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn env_tokens_go_only_to_the_server_they_are_for() {
+        let url = |url: &str| url::Url::parse(url).unwrap();
+        let named = |server: &str| super::server_url(server).unwrap();
+        for (env, server, expected) in [
+            (None, "https://gitlab.com", true),
+            (None, "http://gitlab.com", false),
+            (None, "https://gitlab.com:443", true),
+            (None, "https://gitlab.com:8443", false),
+            (None, "https://git.example.com", false),
+            (Some("git.example.com"), "https://git.example.com", true),
+            (Some("git.example.com"), "https://gitlab.com", false),
+            // Neither in the clear nor to another port of the host.
+            (Some("git.example.com"), "http://git.example.com", false),
+            (
+                Some("git.example.com"),
+                "https://git.example.com:8443",
+                false,
+            ),
+            (
+                Some("git.example.com:8443"),
+                "https://git.example.com:8443",
+                true,
+            ),
+            (Some("http://127.0.0.1:80"), "http://127.0.0.1", true),
+        ] {
+            let env = env.map(named);
+            assert_eq!(
+                super::env_tokens_are_for(env.as_ref(), "gitlab.com", &url(server)),
+                expected,
+                "{env:?} {server}"
+            );
+        }
+        assert!(super::server_url("ssh://git.example.com").is_none());
+        for (env, server, expected) in [
+            (None, "https://git.example.com", false),
+            (None, "http://git.example.com", true),
+            (Some("git.example.com"), "http://git.example.com", true),
+            (
+                Some("http://git.example.com"),
+                "http://git.example.com",
+                false,
+            ),
+            (None, "http://127.0.0.1:8080", false),
+            (None, "http://[::1]", false),
+            (None, "http://localhost:3000", false),
+        ] {
+            let env = env.map(named);
+            assert_eq!(
+                super::sent_in_the_clear(env.as_ref(), &url(server)),
+                expected,
+                "{env:?} {server}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_helper_that_outlives_its_deadline_is_stopped() {
@@ -1095,6 +1204,31 @@ logins:
                 "{cmd} inherited it in {inherited_in:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_server_is_named_with_a_port_of_its_own() {
+        for (server, key) in [
+            ("https://git.example.com", "git.example.com"),
+            ("https://git.example.com:443", "git.example.com"),
+            ("https://git.example.com:8443", "git.example.com:8443"),
+            ("https://[2001:db8::1]:8443", "[2001:db8::1]:8443"),
+        ] {
+            let server = url::Url::parse(server).unwrap();
+            assert_eq!(super::server_key(&server).as_deref(), Some(key));
+        }
+        let server = url::Url::parse("https://git.example.com").unwrap();
+        for (name, same, on_host) in [
+            ("git.example.com", true, true),
+            ("git.example.com:443", true, true),
+            ("git.example.com:8443", false, true),
+            ("git.example.com.evil.example", false, false),
+        ] {
+            assert_eq!(super::names_server(name, &server, false), same, "{name}");
+            assert_eq!(super::names_server(name, &server, true), on_host, "{name}");
+        }
+        let server = url::Url::parse("http://git.example.com:443").unwrap();
+        assert!(super::names_server("git.example.com:443", &server, false));
     }
 
     #[test]

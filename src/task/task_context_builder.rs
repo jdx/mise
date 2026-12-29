@@ -5,8 +5,9 @@ use crate::config::{Config, Settings, SettingsExt};
 use crate::env;
 use crate::task::Task;
 use crate::task::task_helpers::canonicalize_path;
-use crate::toolset::{ProjectToolsOnly, Toolset, ToolsetBuilder};
-use eyre::Result;
+use crate::task::task_tool_scope;
+use crate::toolset::{ProjectToolsOnly, ResolveOptions, Toolset, ToolsetBuilder};
+use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -191,6 +192,40 @@ impl TaskContextBuilder {
             .cloned()
     }
 
+    /// The tools `task` runs with. `tools` holds its own and those of `mise run --tool`.
+    /// Fails when one of them has to come from a lockfile that has no entry for it.
+    pub async fn toolset_to_run_task(
+        &self,
+        config: &Arc<Config>,
+        task: &Task,
+        tools: &[ToolArg],
+    ) -> Result<Toolset> {
+        // Remote tasks need tools from the full config hierarchy rather than a
+        // config file rooted at their downloaded source.
+        let task_cf = if task.is_remote() {
+            None
+        } else {
+            task.cf(config)
+        };
+        let project_tools_only = if task.global {
+            ProjectToolsOnly::Off
+        } else {
+            ProjectToolsOnly::FromConfig
+        };
+        let mut toolset =
+            Box::pin(self.build_toolset_for_task(config, task, task_cf, tools, project_tools_only))
+                .await?;
+        if task.enable_tools.is_some() {
+            let task_aliases =
+                Box::pin(self.toolset_backend_aliases(config, task, task_cf)).await?;
+            task_tool_scope::apply(config, task, &task_aliases, tools, &mut toolset);
+        }
+        toolset
+            .require_lock_entries(config, |_| true)
+            .wrap_err_with(|| format!("cannot run task {}", task.name))?;
+        Ok(toolset)
+    }
+
     /// Build toolset for a task, with caching for monorepo tasks
     pub(crate) async fn build_toolset_for_task(
         &self,
@@ -250,6 +285,7 @@ impl TaskContextBuilder {
                 .with_config_files(task_config_files)
                 .with_project_tools_only(project_tools_only)
                 .with_args(tools)
+                .with_resolve_options(ResolveOptions::without_lockfile_warnings())
                 .with_task_tool_args();
             if let Some(task_cf) = task_cf {
                 builder =
@@ -286,6 +322,7 @@ impl TaskContextBuilder {
             let mut builder = ToolsetBuilder::new()
                 .with_project_tools_only(project_tools_only)
                 .with_args(tools)
+                .with_resolve_options(ResolveOptions::without_lockfile_warnings())
                 .with_task_tool_args();
             if let Some(view) = Box::pin(Self::left_out_view(config, task)).await? {
                 builder = builder.with_daemons_from(view);
@@ -1124,7 +1161,7 @@ impl TaskContextBuilder {
             .chain(task_env_results.redactions.iter().cloned());
         let mut redaction_exclusions = config_env_results.redaction_exclusions.clone();
         for key in task_env_results.env.keys() {
-            redaction_exclusions.remove(key);
+            crate::config::env_directive::remove_name(&mut redaction_exclusions, key);
         }
         redaction_exclusions.extend(task_env_results.redaction_exclusions.iter().cloned());
         config.add_redactions_excluding(task_redact_keys, &env, &redaction_exclusions);
@@ -1260,7 +1297,7 @@ impl TaskContextBuilder {
                 for (k, (v, _)) in &vars_results.vars {
                     vars.insert(k.clone(), v.clone());
                 }
-                config.add_redactions_excluding(
+                config.add_var_redactions_excluding(
                     vars_results.redactions.iter().cloned(),
                     &vars.clone().into_iter().collect(),
                     &vars_results.redaction_exclusions,
@@ -1332,15 +1369,14 @@ impl TaskContextBuilder {
     ) {
         // Apply environment variables
         for (k, (v, _)) in &results.env {
-            env.insert(k.clone(), v.clone());
-            env_remove.remove(k);
+            crate::config::env_directive::extend_env(env, [(k.clone(), v.clone())]);
+            crate::config::env_directive::remove_name(env_remove, k);
         }
 
         // Remove explicitly unset variables
-        for key in &results.env_remove {
-            env.remove(key);
-        }
+        crate::config::env_directive::remove_unset(env, &results.env_remove);
         env_remove.extend(results.env_remove.iter().cloned());
+        crate::config::env_directive::add_caller_spellings(env, &results.caller_env_keys);
 
         // Apply path additions. `env` holds the PATH the toolset built, whose leading layer
         // and command wrappers stay ahead of the directories added here.

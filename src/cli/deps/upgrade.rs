@@ -3,6 +3,7 @@ mod age;
 mod bump;
 mod cargo_lock;
 mod ci;
+mod composer;
 mod custom;
 mod flakes;
 mod go;
@@ -13,9 +14,13 @@ pub(in crate::cli) mod group;
 mod helm;
 mod inputs;
 pub(in crate::cli) mod limits;
+mod nuget;
+mod pins;
 pub(in crate::cli) mod planner;
 pub(in crate::cli) mod submodules;
 mod terraform;
+mod tools;
+mod xml;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -45,6 +50,13 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 
 /// Refresh project dependencies using built-in or configured upgrade providers
 ///
+/// Select composer explicitly to update composer.lock with the project's
+/// Composer 2.7 or newer, without scripts or plugins. Add --bump to raise
+/// requirements in composer.json.
+/// Select nuget explicitly to update the NuGet packages in project files,
+/// Directory.Packages.props, global.json and .NET tool manifests. A
+/// packages.lock.json is refreshed with `dotnet restore`. Add --bump for new
+/// major versions.
 /// Select docker explicitly to pin the container images in Dockerfiles,
 /// Compose files and GitHub workflows. Add --bump for numeric tags.
 /// Select kubernetes explicitly to do the same in Kubernetes manifests, which
@@ -99,17 +111,17 @@ pub(super) struct DepsUpgrade {
     #[usage(long)]
     bump: bool,
 
-    /// Select packages for Bundler, Cargo, Go, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
+    /// Select packages for Bundler, Cargo, Go, Composer, NuGet, submodules, Nix inputs, Terraform, planners or --bump (repeatable)
     #[usage(long, value_name = "NAME")]
     package: Vec<String>,
 
-    /// Skip this project-relative file or directory with docker, kubernetes, helm or terraform (repeatable)
+    /// Skip this project-relative file or directory with nuget, docker, kubernetes, helm or terraform (repeatable)
     #[usage(long, value_name = "PATH")]
     exclude_path: Vec<PathBuf>,
 
     /// Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
     ///
-    /// A glob for Cargo, npm, Go, Bundler and planners, such as `aws-*`, and an
+    /// A glob for Cargo, npm, Go, Bundler, Composer, NuGet and planners, such as `aws-*`, and an
     /// exact name for github-actions, docker, kubernetes, helm, git-submodule, nix
     /// and terraform.
     /// An update that would still move the package, because another one needs a
@@ -131,7 +143,7 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
-    /// Exempt a crate, npm package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
+    /// Exempt a crate, npm, Composer or NuGet package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
 
@@ -143,20 +155,23 @@ pub(super) struct DepsUpgrade {
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
 
-    /// Commit the update to a branch and open a GitHub pull request for it
+    /// Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
     ///
     /// Works with every provider, and with --bump and --package where the
     /// provider accepts them (a custom provider with a `run` command takes
     /// neither). Commits only the files the update is allowed to change
     /// (lockfiles and the files a custom provider declares, plus the manifests
-    /// --bump edits, the files docker, kubernetes, helm, github-actions and
+    /// --bump edits, composer.lock, the files nuget, docker, kubernetes, helm, github-actions and
     /// terraform edit, flake.lock, or the commits git-submodule records) to
     /// the `mise/deps-<provider>` branch, or `mise/deps` without a provider
     /// (`--pr-branch`), pushes it to the `origin` remote, and opens or updates
     /// a pull request against the current branch (`--pr-base`). A change to any
     /// other tracked file stops the pull request, and new files it does not own
-    /// are left out. The tools it runs do not see GitHub token variables. The
-    /// checkout is left as it was.
+    /// are left out. The package managers and commands it runs do not see the
+    /// token variables of GitHub or of the service the project is on, except
+    /// for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN`
+    /// stays, as its package registries need it. The checkout is left as it
+    /// was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
     /// that changes nothing closes the pull request mise opened once every
@@ -166,8 +181,8 @@ pub(super) struct DepsUpgrade {
     /// alone until it is deleted. An amend that changes only the message is
     /// replaced.
     ///
-    /// Needs a clean working tree and a GitHub token, as `mise upgrade --pr`
-    /// does. Experimental.
+    /// Needs a clean working tree and a token for the service the project is
+    /// on, as `mise upgrade --pr` does. Experimental.
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
@@ -224,6 +239,9 @@ impl DepsUpgrade {
         // the flag conflict, so check again before anything runs.
         if pr.is_some() && dry_run {
             bail!("--pr cannot be combined with --dry-run");
+        }
+        if pr.is_some() {
+            crate::cli::upgrade_pr::check_job_token()?;
         }
         // Planning runs tools the project picks, such as arbitre. Keep
         // them from reading the token from this process's environment.
@@ -386,7 +404,7 @@ impl DepsUpgrade {
             // A project .npmrc can send a token to its registry. Keep the
             // token that pushes the pull request out of those lookups.
             if self.pr {
-                for key in github_token_vars() {
+                for key in publishing_token_vars() {
                     env.remove(&key);
                     remove.insert(key);
                 }
@@ -1381,8 +1399,13 @@ const GITHUB_TOKEN_VARS: &[&str] = &[
     "__MISE_SESSION",
 ];
 
-pub(in crate::cli) fn github_token_vars() -> BTreeSet<String> {
-    let mut keys: BTreeSet<_> = GITHUB_TOKEN_VARS.iter().map(|s| s.to_string()).collect();
+pub(in crate::cli) fn publishing_token_vars() -> BTreeSet<String> {
+    let own = crate::cli::upgrade_pr::token_vars();
+    let mut keys: BTreeSet<_> = GITHUB_TOKEN_VARS
+        .iter()
+        .chain(own)
+        .map(|s| s.to_string())
+        .collect();
     let settings = Settings::get();
     let export = settings.github.oauth_export_env.trim();
     if !export.is_empty() {
@@ -1413,7 +1436,7 @@ pub(in crate::cli) async fn run_updates(
     let (mut env, mut remove) = ts.env_with_path_and_removals(&config).await?;
     // Exclude both the inherited values and overrides from the mise environment.
     if let Some((repo, tracked)) = pr {
-        for key in github_token_vars() {
+        for key in publishing_token_vars() {
             env.remove(&key);
             remove.insert(key);
         }

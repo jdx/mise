@@ -163,7 +163,10 @@ path; see [Different contents on different machines](/dotfiles/history.html#vari
 Patterns in a whole-file entry's `exclude`, a group's `exclude`, and a tracked
 entry's `exclude` and `include` are relative to the entry's directory: the
 source directory for deployed entries and groups, and the tracked directory
-for tracked entries.
+for tracked entries. Patterns in the
+[`dotfiles.exclude`](/configuration/settings.html#dotfiles.exclude) setting
+use the same syntax, relative to each deployed entry's or group's source
+directory.
 
 | Pattern             | Matches                                                                             |
 | ------------------- | ----------------------------------------------------------------------------------- |

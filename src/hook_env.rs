@@ -30,6 +30,8 @@ use crate::shell::Shell;
 use crate::toolset::certificates;
 use crate::{dirs, duration, env, file, hooks, watch_files};
 
+pub mod replay;
+
 /// Why the shell hook ran: before a prompt, or after a directory change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, usage_rs::ValueEnum)]
 #[usage(rename_all = "lowercase")]
@@ -182,6 +184,8 @@ pub static PREV_SESSION: Lazy<HookEnvSession> = Lazy::new(|| {
                 })
                 .ok()
         })
+        // What `--env-only` left out is still to be set up, so a normal run starts afresh.
+        .filter(|session: &HookEnvSession| !session.env_only || !replay::sets_up_whole_shell())
         .unwrap_or_default()
 });
 
@@ -312,10 +316,10 @@ fn check_exit_early_fast() -> bool {
     // run must reach build_session and refresh the session. A file moved in
     // keeps its old mtime, so the slow path would not see it as modified;
     // record it so its watch_files hook still runs.
-    if session_files_changed(watch_files::add_modified_file)
-        || deps_sources_changed()
-        || flake_changed()
-        || deps_reminder_due()
+    if session_files_changed(&PREV_SESSION, watch_files::add_modified_file)
+        || deps_sources_changed(&PREV_SESSION)
+        || flake_changed(&PREV_SESSION)
+        || deps_reminder_due(&PREV_SESSION)
     {
         return force_full_run();
     }
@@ -329,12 +333,12 @@ fn check_exit_early_fast() -> bool {
 
 /// The files the session was built from: the loaded configs, the files a template read and
 /// the `[[watch_files]]` matches.
-pub fn session_files() -> impl Iterator<Item = &'static PathBuf> {
-    PREV_SESSION
+pub fn session_files(session: &HookEnvSession) -> impl Iterator<Item = &PathBuf> {
+    session
         .loaded_configs
         .iter()
-        .chain(&PREV_SESSION.tera_files)
-        .chain(&PREV_SESSION.watch_files)
+        .chain(&session.tera_files)
+        .chain(&session.watch_files)
 }
 
 /// Whether the files the session was built from have changed since: a loaded
@@ -342,13 +346,16 @@ pub fn session_files() -> impl Iterator<Item = &'static PathBuf> {
 /// the data directory, or a place a config file could appear. `new_watch_match`
 /// gets each file that now matches a `[[watch_files]]` pattern and did not
 /// when the session was written.
-fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
+fn session_files_changed(
+    session: &HookEnvSession,
+    mut new_watch_match: impl FnMut(PathBuf),
+) -> bool {
     // A stale file must not skip the new-match check below, or a file moved in
     // at the same time would never be recorded for its hook.
-    let stale = session_files().any(|path| PREV_SESSION.file_changed(path));
-    if !PREV_SESSION.watch_patterns.is_empty() {
-        let known: HashSet<&PathBuf> = PREV_SESSION.watch_files.iter().collect();
-        let new_matches: Vec<PathBuf> = PREV_SESSION
+    let stale = session_files(session).any(|path| session.file_changed(path));
+    if !session.watch_patterns.is_empty() {
+        let known: HashSet<&PathBuf> = session.watch_files.iter().collect();
+        let new_matches: Vec<PathBuf> = session
             .watch_patterns
             .iter()
             .flat_map(|p| p.new_matches(&known))
@@ -358,7 +365,7 @@ fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
             return true;
         }
     }
-    if stale || skipped_include_readable() || have_trust_state_dirs_been_modified() {
+    if stale || skipped_include_readable(session) || have_trust_state_dirs_been_modified(session) {
         return true;
     }
     // Check if data dir has been modified (new tools installed, etc.)
@@ -368,7 +375,7 @@ fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
     }
     if let Ok(metadata) = dirs::DATA.metadata()
         && let Ok(modified) = metadata.modified()
-        && mtime_to_millis(modified) > PREV_SESSION.latest_update
+        && mtime_to_millis(modified) > session.latest_update
     {
         return true;
     }
@@ -378,7 +385,7 @@ fn session_files_changed(mut new_watch_match: impl FnMut(PathBuf)) -> bool {
     // FAST_PATH_FORCED_FULL_RUN handshake exists.
     config_search_dir_mtimes()
         .into_iter()
-        .any(|modified| mtime_to_millis(modified) > PREV_SESSION.latest_update)
+        .any(|modified| mtime_to_millis(modified) > session.latest_update)
 }
 
 /// Whether the session the shell exported still describes this process: the
@@ -393,8 +400,8 @@ pub fn session_is_current() -> bool {
         && PREV_SESSION.dir == *dirs::CWD
         && !have_mise_env_vars_been_modified()
         && !has_untrusted_config_warning_marker()
-        && !session_files_changed(drop)
-        && !flake_changed()
+        && !session_files_changed(&PREV_SESSION, drop)
+        && !flake_changed(&PREV_SESSION)
 }
 
 /// Check if hook-env can exit early after config is loaded.
@@ -431,10 +438,10 @@ pub fn should_exit_early(
     if have_mise_env_vars_been_modified() {
         return false;
     }
-    if skipped_include_readable()
-        || deps_sources_changed()
-        || flake_changed()
-        || deps_reminder_due()
+    if skipped_include_readable(&PREV_SESSION)
+        || deps_sources_changed(&PREV_SESSION)
+        || flake_changed(&PREV_SESSION)
+        || deps_reminder_due(&PREV_SESSION)
     {
         return false;
     }
@@ -515,8 +522,8 @@ fn have_files_been_modified(watch_files: BTreeSet<PathBuf>) -> bool {
 
 /// Whether an include that safe mode skipped can be read now, also through a link that was
 /// changed.
-fn skipped_include_readable() -> bool {
-    PREV_SESSION
+fn skipped_include_readable(session: &HookEnvSession) -> bool {
+    session
         .missing_includes
         .iter()
         .any(|path| crate::config::include_is_readable_now(path))
@@ -526,8 +533,8 @@ fn skipped_include_readable() -> bool {
 /// one was edited, added or removed. They are fingerprinted rather than
 /// compared with `latest_update`, so a source dated in the future cannot
 /// hide a later edit to a config file.
-fn deps_sources_changed() -> bool {
-    let Some(deps) = &PREV_SESSION.deps_sources else {
+fn deps_sources_changed(session: &HookEnvSession) -> bool {
+    let Some(deps) = &session.deps_sources else {
         return false;
     };
     let changed = crate::deps::source_fingerprint(&deps.paths, &deps.patterns) != deps.fingerprint;
@@ -539,11 +546,8 @@ fn deps_sources_changed() -> bool {
 
 /// Whether the project's flake shell was prepared again, or a file it was made
 /// from changed. Compares file stamps only.
-fn flake_changed() -> bool {
-    let changed = PREV_SESSION
-        .flake
-        .as_ref()
-        .is_some_and(|flake| flake.changed());
+fn flake_changed(session: &HookEnvSession) -> bool {
+    let changed = session.flake.as_ref().is_some_and(|flake| flake.changed());
     if changed {
         trace!("flake shell changed");
     }
@@ -552,20 +556,20 @@ fn flake_changed() -> bool {
 
 /// Whether it is time to repeat the stale deps warning, which takes a full run
 /// to check that a provider is still stale.
-fn deps_reminder_due() -> bool {
-    PREV_SESSION
+fn deps_reminder_due(session: &HookEnvSession) -> bool {
+    session
         .deps_reminder_at
         .is_some_and(|at| mtime_to_millis(SystemTime::now()) >= at)
 }
 
-fn have_trust_state_dirs_been_modified() -> bool {
+fn have_trust_state_dirs_been_modified(session: &HookEnvSession) -> bool {
     for path in [&*dirs::TRUSTED_CONFIGS, &*dirs::IGNORED_CONFIGS] {
-        if PREV_SESSION.watch_files.iter().any(|p| p == path) {
+        if session.watch_files.iter().any(|p| p == path) {
             continue;
         }
         if let Ok(metadata) = path.metadata()
             && let Ok(modified) = metadata.modified()
-            && mtime_to_millis(modified) > PREV_SESSION.latest_update
+            && mtime_to_millis(modified) > session.latest_update
         {
             trace!("trust state dir modified: {:?}", path);
             return true;
@@ -638,6 +642,9 @@ pub struct HookEnvSession {
     dir: Option<PathBuf>,
     env_var_hash: String,
     latest_update: u128,
+    /// Whether `hook-env --env-only` wrote it, which sets up no aliases and runs no hooks.
+    #[serde(default)]
+    pub env_only: bool,
     /// Whether the full run that wrote this session found `hook_env.chpwd_only`
     /// off and `hook_env.cache_ttl` unset, which lets the fast path skip
     /// loading settings. False in sessions from older mise versions.
@@ -996,6 +1003,7 @@ pub async fn build_session(
         loaded_tools,
         config_paths,
         latest_update: mtime_to_millis(max_modtime),
+        env_only: false,
         hook_env_shortcuts_unset: !settings.hook_env.chpwd_only && cache_ttl_ms == 0,
     })
 }
@@ -1050,6 +1058,7 @@ fn get_mise_env_vars_hashed() -> String {
     let certificates = cfg!(target_os = "macos").then(|| {
         (
             certificates::only_system_file(),
+            certificates::has_nixpkgs_list(),
             certificates::CHOSEN_BY.map(|key| env::PRISTINE_ENV.get(key)),
         )
     });

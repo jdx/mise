@@ -6,12 +6,13 @@ use std::{
 
 use crate::args::ToolArg;
 use crate::config::Config;
+use crate::config::env_name_matches;
 use crate::env_diff::EnvMap;
 use crate::github::oauth::{EXPORT_MARKER_ENV, is_export_marker};
 use crate::shell::{ShellType, get_shell};
-use crate::toolset::{InstallOptions, Toolset, ToolsetBuilder};
-use crate::wildcard::wildcard_match;
+use crate::toolset::{InstallOptions, ResolveOptions, Toolset, ToolsetBuilder};
 use indexmap::IndexSet;
+use mise_util::env::env_key_eq;
 
 /// Print the environment for the current configuration
 ///
@@ -100,10 +101,14 @@ impl Env {
         let mut config = Config::get().await?;
         let mut ts = ToolsetBuilder::new()
             .with_args(&self.tool)
+            .with_resolve_options(ResolveOptions::without_lockfile_warnings())
             .with_deferred_lazy_resolution()
             .with_enclosing_task_tools()
             .build(&config)
             .await?;
+        // The output of `mise env` is evaluated by a shell, a script or an editor that then
+        // runs commands, so a tool left out here has the same effect as in `mise x`.
+        ts.require_lock_entries(&config, |_| true)?;
         let (_, missing) = ts
             .install_missing_versions(&mut config, &InstallOptions::default())
             .await?;
@@ -165,7 +170,7 @@ impl Env {
                 // A tools-aware assignment overrides a config-level exclusion, as a task
                 // assignment does in the task context builder.
                 for key in tools_env_results.env.keys() {
-                    exclusions.remove(key);
+                    crate::config::env_directive::remove_name(&mut exclusions, key);
                 }
                 exclusions.extend(tools_env_results.redaction_exclusions.iter().cloned());
             }
@@ -395,11 +400,11 @@ struct RedactedKeys {
 
 impl RedactedKeys {
     fn matches(&self, key: &str) -> bool {
-        !self.exclusions.contains(key)
+        !self.exclusions.iter().any(|name| env_key_eq(name, key))
             && self
                 .patterns
                 .iter()
-                .any(|pattern| wildcard_match(key, pattern))
+                .any(|pattern| env_name_matches(key, pattern))
     }
 
     /// Reduces `env` to the selected variables. A GitHub OAuth token mise exported keeps the

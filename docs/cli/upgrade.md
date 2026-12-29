@@ -86,7 +86,7 @@ because later commands never prompt for a password; pass `--prune` or run
 - **`--raw`** — Connect the install commands' stdin, stdout, and stderr to the terminal
 
   Implies `--jobs=1`.
-- **`--pr`** — Commit the upgrade to a branch and open a GitHub pull request for it
+- **`--pr`** — Commit the upgrade to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
   Upgrades as usual, then commits what changed in the project's config files and lockfiles to the `mise/upgrade` branch (`--pr-branch`), pushes it to the `origin` remote, and opens a pull request against the current branch (`--pr-base`). The description lists each tool's old and new version, a link to the release notes where the backend knows one, and the advisories `mise audit` reports for the old version but not the new.
 
@@ -96,7 +96,7 @@ because later commands never prompt for a password; pass `--prune` or run
 
   With `[upgrade_prs]` in mise.toml, each group there gets a pull request of its own on its own branch, and the tools and packages to upgrade, `--bump` and the release age come from the groups; see <https://mise.jdx.dev/dev-tools/upgrade-prs.html#split-updates-into-groups>. A group that fails is reported and the others still run.
 
-  Needs a clean working tree and a GitHub token (see <https://mise.jdx.dev/dev-tools/github-tokens.html>). Experimental.
+  Needs a clean working tree and a GitHub token (see <https://mise.jdx.dev/dev-tools/github-tokens.html>), or for a project on GitLab, Forgejo or Gitea one of that server (see <https://mise.jdx.dev/dev-tools/upgrade-prs.html>). Experimental.
 - **`--group <GLOB>`** — With --pr, run only the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them (repeatable)
 - **`--json`** — With --pr --dry-run, print the `[upgrade_prs]` groups' pull requests as JSON
 
@@ -167,13 +167,13 @@ Upgrade claude within the global config's request, leaving project config alone
 mise upgrade --global claude
 ```
 
-Open GitHub pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
+Open pull requests that upgrade the project's tools, dependencies, GitHub Actions and Docker images
 
 ```
 mise upgrade --pr
 ```
 
-Open a GitHub pull request that upgrades every tool and relocks mise.lock
+Open a pull request that upgrades every tool and relocks mise.lock
 
 ```
 mise upgrade --bump --pr
