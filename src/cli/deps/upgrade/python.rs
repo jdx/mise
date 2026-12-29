@@ -179,6 +179,11 @@ pub(super) fn target<'a>(versions: impl IntoIterator<Item = &'a str>) -> Option<
     }
 }
 
+/// The release that `version` is a prerelease or a local build of.
+fn release_of(version: &Version) -> Version {
+    version.only_release().with_epoch(version.epoch())
+}
+
 /// Those of `versions` that are not older than `floor` allows.
 fn not_older<'a>(floor: &str, syntax: Syntax, versions: &[&'a str]) -> Vec<&'a str> {
     let is_older = |version: &str| {
@@ -187,7 +192,7 @@ fn not_older<'a>(floor: &str, syntax: Syntax, versions: &[&'a str]) -> Vec<&'a s
         };
         // A specifier takes no prerelease that it does not name.
         let version = match version.any_prerelease() {
-            true => version.only_release(),
+            true => release_of(&version),
             false => version.without_local(),
         };
         Target::new(&version.to_string()).is_some_and(|version| !syntax.accepts(floor, &version))
@@ -278,9 +283,11 @@ impl Found {
     /// for some environment. A lockfile does not say which release took the place of
     /// which, so each needs one in the other that is no breaking update away.
     fn is_any_breaking(&self, old: &[&str], new: &[&str]) -> bool {
+        // As in `targets`, an older one is for an environment that this is not for.
+        let old = not_older(&self.without_ceiling(), self.syntax, old);
         // A prerelease counts as the release it is for.
         let old = old.iter().filter_map(|version| {
-            let version = Version::from_str(version).ok()?.only_release();
+            let version = release_of(&Version::from_str(version).ok()?);
             Target::new(&version.to_string())
         });
         let old = old.collect_vec();
