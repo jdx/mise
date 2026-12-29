@@ -413,11 +413,14 @@ Show each setting in `[bootstrap.settings]` and its current value
 \fBbootstrap ssh\fR
 Manage SSH trust from `[bootstrap.ssh]`
 .TP
+\fBbootstrap ssh agent\fR
+Serve this machine's TPM keys to ssh
+.TP
 \fBbootstrap ssh apply\fR
-Write the configured authorized keys and ~/.ssh/config Host entries
+Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys
 .TP
 \fBbootstrap ssh status\fR
-Show the state of the configured authorized keys and ~/.ssh/config Host entries
+Show the state of the configured authorized keys, ~/.ssh/config Host entries, and hardware keys
 .TP
 \fBbootstrap status\fR
 Show the state of every configured bootstrap part
@@ -4624,6 +4627,9 @@ declared keys and keeps the others; `mode = "exact"` removes every key the
 config does not declare, after saving the old file next to it.
 `[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
 `~/.ssh/config` and leaves the rest of the file alone.
+`[bootstrap.ssh.hardware_keys.<user>]` creates a key for a user in the
+Mac's Secure Enclave or in the TPM on Linux, unless it exists, and prints
+its public half.
 
 Over SSH, or under sudo, an exact entry for the user you log in as is
 refused when none of its keys is authorized now (or, when sshd exposes it,
@@ -4656,8 +4662,38 @@ Apply without a prompt
 .RS 4
 mise bootstrap ssh apply \-\-yes
 .RE
+.SH "MISE BOOTSTRAP SSH AGENT"
+Serve this machine's TPM keys to ssh
+
+ssh can only use a key that a TPM holds through an agent. This one serves
+every key in your `~/.ssh` that `[bootstrap.ssh.hardware_keys]` created on
+Linux, until you stop it. Point ssh at its socket with
+`identity_agent = "~/.ssh/tpm\-agent.sock"` in `[bootstrap.ssh.config]`.
+
+It reads the keys anew for each request, so a key that is added later needs
+no restart. It holds no secrets and refuses to add or remove keys.
+
+On macOS ssh reaches the Secure Enclave without an agent.
+.PP
+\fBUsage:\fR mise bootstrap ssh agent [OPTIONS]
+.PP
+\fBOptions:\fR
+.PP
+.TP
+\fB\-\-socket\fR \fI<PATH>\fR
+The socket to listen on, ~/.ssh/tpm\-agent.sock by default
+.TP
+\fB\-h, \-\-help\fR
+Print help
+\fBExamples:\fR
+.PP
+Listen on ~/.ssh/tpm\-agent.sock until stopped
+.PP
+.RS 4
+mise bootstrap ssh agent
+.RE
 .SH "MISE BOOTSTRAP SSH APPLY"
-Write the configured authorized keys and ~/.ssh/config Host entries
+Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys
 .PP
 \fBUsage:\fR mise bootstrap ssh apply [OPTIONS]
 .PP
@@ -4674,7 +4710,7 @@ Skip the confirmation prompt
 Apply an exact authorized_keys entry even when it could lock you out
 .TP
 \fB\-\-authorized\-keys\fR
-Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries
+Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries or hardware keys
 .TP
 \fB\-\-except\-user\fR \fI<USER>\fR
 Leave this user's authorized keys as they are; repeat for more
@@ -4695,7 +4731,7 @@ Apply SSH changes without prompting
 mise bootstrap ssh apply \-\-yes
 .RE
 .SH "MISE BOOTSTRAP SSH STATUS"
-Show the state of the configured authorized keys and ~/.ssh/config Host entries
+Show the state of the configured authorized keys, ~/.ssh/config Host entries, and hardware keys
 .PP
 \fBUsage:\fR mise bootstrap ssh status [OPTIONS]
 .PP

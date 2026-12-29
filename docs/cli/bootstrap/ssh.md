@@ -17,6 +17,9 @@ declared keys and keeps the others; `mode = "exact"` removes every key the
 config does not declare, after saving the old file next to it.
 `[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
 `~/.ssh/config` and leaves the rest of the file alone.
+`[bootstrap.ssh.hardware_keys.<user>]` creates a key for a user in the
+Mac's Secure Enclave or in the TPM on Linux, unless it exists, and prints
+its public half.
 
 Over SSH, or under sudo, an exact entry for the user you log in as is
 refused when none of its keys is authorized now (or, when sshd exposes it,
@@ -48,6 +51,7 @@ mise bootstrap ssh apply --yes
 
 ## Subcommands
 
+- [`mise bootstrap ssh agent [--socket <PATH>]`](/cli/bootstrap/ssh/agent.html)
 - [`mise bootstrap ssh apply [FLAGS]`](/cli/bootstrap/ssh/apply.html)
 - [`mise bootstrap ssh status [-J --json] [--missing]`](/cli/bootstrap/ssh/status.html)
 
