@@ -1,6 +1,8 @@
 use crate::args::BackendArg;
 use crate::config::config_file::{is_ignored, is_project_dir_trusted, project_dir_trust_hint};
-use crate::config::env_directive::venv::{PythonVenvOptions, Venv, create_python_venv, load_venv};
+use crate::config::env_directive::venv::{
+    PythonVenvOptions, Venv, create_python_venv, load_venv, note_venv,
+};
 use crate::config::settings::SettingsExt;
 use crate::config::{Config, Settings};
 use crate::env_diff::EnvMap;
@@ -43,9 +45,14 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
                     )
                     .await
                     {
-                        Ok(true) => {}                // venv created successfully, fall through to load it
-                        Ok(false) => return Ok(None), // uv not available, venv not created
+                        Ok(true) => {} // venv created successfully, fall through to load it
+                        Ok(false) => {
+                            // uv not available, venv not created
+                            note_venv(&venv_path, false);
+                            return Ok(None);
+                        }
                         Err(err) => {
+                            note_venv(&venv_path, false);
                             warn_once!(
                                 "uv venv creation failed at: {p}\n\n{err}",
                                 p = display_path(&venv_path)
@@ -54,6 +61,7 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
                         }
                     }
                 } else {
+                    note_venv(&venv_path, false);
                     if !deps_uv_enabled(config, &uv_root)? {
                         warn_once!(
                             "uv venv not found at: {p}\n\n\
@@ -66,6 +74,7 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
                 }
             }
 
+            note_venv(&venv_path, true);
             let mut extra_env = HashMap::new();
             // Set UV_PYTHON for legacy behavior
             if uv_auto.is_legacy_true()
@@ -79,7 +88,8 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
         .await
 }
 
-fn uv_root() -> Option<PathBuf> {
+/// The nearest directory with a `uv.lock`.
+pub(crate) fn uv_root() -> Option<PathBuf> {
     file::find_up(dirs::CWD.as_ref()?, &["uv.lock"]).map(|p| p.parent().unwrap().to_path_buf())
 }
 
@@ -94,8 +104,11 @@ fn uv_root() -> Option<PathBuf> {
 pub(crate) fn uv_project(config: &Config) -> Option<(PathBuf, PathBuf)> {
     let root = uv_root()?;
     let venv = uv_venv_path(config, &root);
-    let needs_trust = venv.starts_with(&root) || !venv.exists();
+    let exists = venv.exists();
+    let needs_trust = venv.starts_with(&root) || !exists;
     if needs_trust && !is_project_dir_trusted(config, &root) {
+        // One outside the project is activated without trust once it exists.
+        note_venv(&venv, exists);
         if Settings::safe_mode() || is_ignored(&root) {
             debug!(
                 "uv project {} not activated: it is not trusted",

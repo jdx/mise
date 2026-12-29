@@ -45,6 +45,15 @@ pub struct BootstrapHookTable {
     pub run_windows: Option<BootstrapHookRun>,
     /// what `mise bootstrap` prints instead of the command; `--verbose` and `--dry-run` print the command
     pub description: Option<String>,
+    /// account the hook runs as when root runs `mise bootstrap`; without it, the hook runs as root there
+    pub run_as: Option<BootstrapHookRunAs>,
+}
+
+#[derive(JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum BootstrapHookRunAs {
+    /// the account that pull mode acts for (`mise bootstrap pull install --user`); a run by that account itself needs no switch
+    BootstrapUser,
 }
 
 #[derive(JsonSchema)]

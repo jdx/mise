@@ -298,9 +298,8 @@ pub(super) fn materialize<R: Read>(
             root.path().join(".mise-package"),
             receipt_path.as_os_str().as_encoded_bytes(),
         )?;
-        let jdix_lib::group::Local::Nix(reports) = installed.local else {
-            eyre::bail!("expected Nix installation reports");
-        };
+        // The only kind, as mise leaves out jdix-lib's Homebrew and Conda support.
+        let jdix_lib::group::Local::Nix(reports) = installed.local;
         let objects = reports
             .iter()
             .map(|report| {

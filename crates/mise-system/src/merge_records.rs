@@ -54,7 +54,8 @@ pub(crate) fn record_path(target: &Path, id: &str, config: &Path) -> PathBuf {
 /// What names a config file from one run to the next: its path, except that
 /// `mise bootstrap remote` runs from a new staging directory each time, which
 /// is left out, and that a dry run for an account reads a temporary copy of the
-/// configuration instead of the one a real run keeps in the account's state.
+/// configuration, `.config-*/config`, instead of the `config` a real run keeps
+/// in the account's state.
 pub(crate) fn config_identity(config: &Path) -> PathBuf {
     let account = dirs::STATE.join("bootstrap-user");
     let is_account =
@@ -65,7 +66,7 @@ pub(crate) fn config_identity(config: &Path) -> PathBuf {
             && is_account(parent)
             && let Ok(rest) = config.strip_prefix(dir)
         {
-            return parent.join("config").join(rest);
+            return parent.join(rest);
         }
         let staging = dir
             .file_name()
@@ -318,10 +319,10 @@ mod tests {
     fn a_dry_run_for_an_account_reads_the_records_of_a_real_one() {
         let account = dirs::STATE.join("bootstrap-user");
         let kept = account.join("config/sub/mise.toml");
-        let staged = account.join(".config-a1/sub/mise.toml");
+        let staged = account.join(".config-a1/config/sub/mise.toml");
         assert_eq!(config_identity(&staged), kept);
         assert_eq!(config_identity(&kept), kept);
-        let elsewhere = Path::new("/home/me/bootstrap-user/.config-a1/mise.toml");
+        let elsewhere = Path::new("/home/me/bootstrap-user/.config-a1/config/mise.toml");
         assert_eq!(config_identity(elsewhere), elsewhere);
     }
 

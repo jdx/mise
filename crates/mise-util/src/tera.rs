@@ -41,9 +41,18 @@ fn track_tera_file(path: &Path) {
 
 /// Take all tracked files, clearing the global list.
 pub fn take_tera_accessed_files() -> Vec<PathBuf> {
+    sorted_accessed_files(std::mem::take)
+}
+
+/// The files tracked so far, which stay on the list.
+pub fn tera_accessed_files() -> Vec<PathBuf> {
+    sorted_accessed_files(|files| files.clone())
+}
+
+fn sorted_accessed_files(read: impl Fn(&mut Vec<PathBuf>) -> Vec<PathBuf>) -> Vec<PathBuf> {
     let mut files = TERA_ACCESSED_FILES
         .lock()
-        .map(|mut f| std::mem::take(&mut *f))
+        .map(|mut files| read(&mut files))
         .unwrap_or_default();
     files.sort();
     files.dedup();
