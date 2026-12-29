@@ -200,6 +200,9 @@ pub struct Watch {
     fingerprint: String,
     /// Digests of the notices the shell has seen.
     notices: Vec<String>,
+    /// The shell was left out because its warnings were hidden.
+    #[serde(default)]
+    left_out: bool,
 }
 
 impl Watch {
@@ -212,6 +215,19 @@ impl Watch {
         };
         watch.fingerprint = watch.current();
         watch
+    }
+
+    /// For a shell that is left out because its warnings are hidden.
+    #[cfg_attr(not(nix_store), allow(dead_code))]
+    pub(crate) fn without_shell(mut self) -> Self {
+        self.left_out = true;
+        self
+    }
+
+    /// Whether the shell was left out because its warnings were hidden. The
+    /// files do not tell whether they still are.
+    pub(crate) fn left_out(&self) -> bool {
+        self.left_out
     }
 
     fn current(&self) -> String {
@@ -266,6 +282,15 @@ pub fn activation(config: &Config, can_warn: bool) -> Activation {
         ))],
         ..Default::default()
     }
+}
+
+/// Whether the last prompt left the shell out because warnings were hidden, and
+/// this one shows them. `can_warn` is as for [activation].
+pub fn can_load_now(can_warn: bool) -> bool {
+    #[cfg(nix_store)]
+    let can_warn = can_warn && crate::backend::nix_flake::can_warn();
+    let last = crate::hook_env::PREV_SESSION.flake.as_ref();
+    can_warn && last.is_some_and(Watch::left_out)
 }
 
 /// Whether the activated shell that started this process already printed

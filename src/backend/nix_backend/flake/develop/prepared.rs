@@ -498,17 +498,21 @@ impl Prepared {
     }
 
     /// Tells the session of an activated terminal that `warning` was shown. It
-    /// is for this shell and this lock in the terminal of the Unix session
-    /// `session`: another terminal can inherit the variable that has the mark,
-    /// and a project can set that variable.
+    /// is for this shell and `flake.lock` as it is now, in the terminal of the
+    /// Unix session `session`: another terminal can inherit the variable that
+    /// has the mark, and a project can set that variable.
     fn mark(&self, warning: &str, session: i32) -> String {
-        let is_current = self
-            .lock_file()
-            .is_some_and(|lock| lock.is_current(&self.root));
+        let lock = match fs::read(self.dir.join("flake.lock")) {
+            Ok(contents) => hex::encode(Sha256::digest(contents)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            // It can be any lock, so no mark is like another one.
+            Err(_) => new_secret(),
+        };
         let mut sha = Sha256::new();
         sha.update(self.secret.as_bytes());
         sha.update(session.to_le_bytes());
-        sha.update([u8::from(is_current)]);
+        sha.update(lock.as_bytes());
+        sha.update([0]);
         sha.update(warning.as_bytes());
         hex::encode(&sha.finalize()[..16])
     }
@@ -682,7 +686,7 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     if !prepared.separate.is_empty() && !can_warn {
         return Ok(Activation {
             notices: vec![not_shown(&shell).into()],
-            watch,
+            watch: watch.map(Watch::without_shell),
             ..Default::default()
         });
     }
@@ -1032,7 +1036,15 @@ mod tests {
         assert_eq!(install("a.drv").mark("pin", 1), mark);
 
         lock("{ \"nodes\": { } }");
-        assert_ne!(first.mark("pin", 1), mark);
+        let edited = first.mark("pin", 1);
+        assert_ne!(edited, mark);
+        assert_eq!(first.mark("pin", 1), edited);
+        // Edited again before the shell is prepared again.
+        lock("{ \"nodes\": { }, \"version\": 7 }");
+        assert!(![&mark, &edited].contains(&&first.mark("pin", 1)));
+        fs::remove_file(dir.join("flake.lock")).unwrap();
+        assert!(![&mark, &edited].contains(&&first.mark("pin", 1)));
+        lock("{ \"nodes\": { } }");
         let changed = install("a.drv").mark("pin", 1);
         assert_ne!(changed, mark);
         assert_ne!(install("b.drv").mark("pin", 1), changed);

@@ -126,7 +126,9 @@ impl HookEnv {
             // Activation forces its first run, which skips should_exit_early, but that
             // run is still the shell's entry into the current directory.
             hook_env::schedule_dir_change_hooks();
-        } else if hook_env::should_exit_early(slow_path_watch_files, self.reason) {
+        } else if hook_env::should_exit_early(slow_path_watch_files, self.reason)
+            && !crate::flake::can_load_now(!self.quiet)
+        {
             trace!("should_exit_early true");
             return Ok(());
         }
