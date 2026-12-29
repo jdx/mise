@@ -681,8 +681,99 @@ pub fn first_existing_file(candidates: Vec<PathBuf>, fallback: PathBuf) -> PathB
         .unwrap_or(fallback)
 }
 
+/// `server`, a URL or a host with or without a port, which https is for.
+pub fn server_url(server: &str) -> Option<url::Url> {
+    let url = match server.contains("://") {
+        true => server.to_string(),
+        false => format!("https://{server}"),
+    };
+    url::Url::parse(&url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+}
+
+/// Whether token environment variables, which name no server, are for `server`:
+/// it is the one `named` in the environment, or the `public` one when that
+/// names none.
+pub fn env_tokens_are_for(named: Option<&url::Url>, public: &str, server: &url::Url) -> bool {
+    match named {
+        Some(named) => named.origin() == server.origin(),
+        None => server.origin().ascii_serialization() == format!("https://{public}"),
+    }
+}
+
+/// Whether anyone on the way to `server` could read a token: it has plain http,
+/// is not on this computer, and is not `named` as such in the environment.
+pub fn sent_in_the_clear(named: Option<&url::Url>, server: &url::Url) -> bool {
+    let local = match server.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    server.scheme() != "https"
+        && !local
+        && named.is_none_or(|named| named.origin() != server.origin())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn env_tokens_go_only_to_the_server_they_are_for() {
+        let url = |url: &str| url::Url::parse(url).unwrap();
+        let named = |server: &str| super::server_url(server).unwrap();
+        for (env, server, expected) in [
+            (None, "https://gitlab.com", true),
+            (None, "http://gitlab.com", false),
+            (None, "https://gitlab.com:443", true),
+            (None, "https://gitlab.com:8443", false),
+            (None, "https://git.example.com", false),
+            (Some("git.example.com"), "https://git.example.com", true),
+            (Some("git.example.com"), "https://gitlab.com", false),
+            // Neither in the clear nor to another port of the host.
+            (Some("git.example.com"), "http://git.example.com", false),
+            (
+                Some("git.example.com"),
+                "https://git.example.com:8443",
+                false,
+            ),
+            (
+                Some("git.example.com:8443"),
+                "https://git.example.com:8443",
+                true,
+            ),
+            (Some("http://127.0.0.1:80"), "http://127.0.0.1", true),
+        ] {
+            let env = env.map(named);
+            assert_eq!(
+                super::env_tokens_are_for(env.as_ref(), "gitlab.com", &url(server)),
+                expected,
+                "{env:?} {server}"
+            );
+        }
+        assert!(super::server_url("ssh://git.example.com").is_none());
+        for (env, server, expected) in [
+            (None, "https://git.example.com", false),
+            (None, "http://git.example.com", true),
+            (Some("git.example.com"), "http://git.example.com", true),
+            (
+                Some("http://git.example.com"),
+                "http://git.example.com",
+                false,
+            ),
+            (None, "http://127.0.0.1:8080", false),
+            (None, "http://[::1]", false),
+            (None, "http://localhost:3000", false),
+        ] {
+            let env = env.map(named);
+            assert_eq!(
+                super::sent_in_the_clear(env.as_ref(), &url(server)),
+                expected,
+                "{env:?} {server}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_helper_that_outlives_its_deadline_is_stopped() {
