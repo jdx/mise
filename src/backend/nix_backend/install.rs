@@ -489,12 +489,30 @@ pub(super) fn installs_of(slot: &Path) -> Result<PathBuf> {
 
 /// The innermost of the folders `known` that `slot` is in, or else the one that contains it.
 fn one_of(known: impl Iterator<Item = PathBuf>, slot: &Path) -> Result<PathBuf> {
-    let known = known.filter_map(|dir| dir.canonicalize().ok());
+    // One whose disk is missing counts too, or a folder around it would seem to be the one.
+    let known = known.map(|dir| target(&dir, 40));
     let known = known.filter(|dir| slot != dir && slot.starts_with(dir));
     let parent = slot.parent().map(Path::to_path_buf);
     (known.max_by_key(|dir| dir.components().count()))
         .or(parent)
         .ok_or_else(|| err!("unexpected installation folder {}", slot.display()))
+}
+
+/// Where `path` leads through at most `links` links to something missing. What is missing itself
+/// stays as written.
+fn target(path: &Path, links: usize) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    let parent = target(parent, links);
+    let path = parent.join(name);
+    match path.read_link() {
+        Ok(link) if links > 0 => target(&parent.join(link), links - 1),
+        _ => path,
+    }
 }
 
 /// Where an installed signed package has its cache metadata.
@@ -693,6 +711,28 @@ pub(super) mod tests {
         assert_eq!(of(dirs[0])?, base.join("installs"));
         assert_eq!(of(dirs[1])?, base.join("disk/i"));
         assert_eq!(of(dirs[2])?, base.join("opt"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_folder_of_tools_is_the_one_of_its_own_tools_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        fs::create_dir_all(base.join("installs/sample"))?;
+        // Written directly, and through links to folders that are missing now.
+        symlink(base.join("installs"), base.join("alias"))?;
+        symlink("alias/disk/i", base.join("store"))?;
+        symlink("loop", base.join("loop"))?;
+        let known = ["installs", "installs/shared", "store", "missing", "loop"];
+        let of = |slot: &str| one_of(known.iter().map(|dir| base.join(dir)), &base.join(slot));
+        for (slot, dir) in [
+            ("installs/shared/sample/1.0", "installs/shared"),
+            ("installs/disk/i/sample-abcdefgh", "installs/disk/i"),
+            ("installs/sample/1.0", "installs"),
+            ("installs/shared-tool/1.0", "installs"),
+        ] {
+            assert_eq!(of(slot)?, base.join(dir), "{slot}");
+        }
         Ok(())
     }
 
