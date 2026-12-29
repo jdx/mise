@@ -907,6 +907,9 @@ Runs `mise self-update`, then runs this bootstrap again in a new process, so eve
     cmd __read-authorized-keys hide=#true effect=read {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
+    cmd __ssh-hardware-key hide=#true effect=write {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     cmd __install-command-line-tools hide=#true effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
@@ -3146,6 +3149,9 @@ declared keys and keeps the others; `mode = "exact"` removes every key the
 config does not declare, after saving the old file next to it.
 `[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
 `~/.ssh/config` and leaves the rest of the file alone.
+`[bootstrap.ssh.hardware_keys.<user>]` creates a key for a user in the
+Mac's Secure Enclave or in the TPM on Linux, unless it exists, and prints
+its public half.
 
 Over SSH, or under sudo, an exact entry for the user you log in as is
 refused when none of its keys is authorized now (or, when sshd exposes it,
@@ -3153,11 +3159,32 @@ when the key this session used is not declared), since applying it could
 lock you out. `--force` applies it anyway.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Write the configured authorized keys and ~/.ssh/config Host entries" effect=destructive {
+        cmd agent help="Serve this machine's TPM keys to ssh" effect=write {
+            long_help #"""
+Serve this machine's TPM keys to ssh
+
+ssh can only use a key that a TPM holds through an agent. This one serves
+every key in your `~/.ssh` that `[bootstrap.ssh.hardware_keys]` created on
+Linux, until you stop it. Point ssh at its socket with
+`identity_agent = "~/.ssh/tpm-agent.sock"` in `[bootstrap.ssh.config]`.
+
+It reads the keys anew for each request, so a key that is added later needs
+no restart. It holds no secrets and refuses to add or remove keys.
+
+On macOS ssh reaches the Secure Enclave without an agent.
+"""#
+            flag --socket help="The socket to listen on, ~/.ssh/tpm-agent.sock by default" {
+                arg <PATH>
+            }
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap ssh agent" help="Listen on ~/.ssh/tpm-agent.sock until stopped"
+            complete path type=path
+        }
+        cmd apply help="Write the configured authorized keys and ~/.ssh/config Host entries, and create missing hardware keys" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag --force help="Apply an exact authorized_keys entry even when it could lock you out"
-            flag --authorized-keys help="Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries"
+            flag --authorized-keys help="Apply only `[bootstrap.ssh.authorized_keys]`, not the ~/.ssh/config Host entries or hardware keys"
             flag --except-user help="Leave this user's authorized keys as they are; repeat for more" var=#true {
                 arg <USER>
             }
@@ -3165,7 +3192,7 @@ lock you out. `--force` applies it anyway.
             example "mise bootstrap ssh apply --dry-run" help="Preview SSH authorized_keys and config changes"
             example "mise bootstrap ssh apply --yes" help="Apply SSH changes without prompting"
         }
-        cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" effect=read {
+        cmd status help="Show the state of the configured authorized keys, ~/.ssh/config Host entries, and hardware keys" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any entry differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -7542,6 +7569,8 @@ Select nuget explicitly to update the NuGet packages in project files,
 Directory.Packages.props, global.json and .NET tool manifests. A
 packages.lock.json is refreshed with `dotnet restore`. Add --bump for new
 major versions.
+Select maven explicitly to update dependencies, BOMs, plugins and parents
+in pom.xml files. Maven is not run. Add --bump for new major versions.
 Select docker explicitly to pin the container images in Dockerfiles,
 Compose files and GitHub workflows. Add --bump for numeric tags.
 Select kubernetes explicitly to do the same in Kubernetes manifests, which
@@ -7580,17 +7609,17 @@ Raise requirements and Terraform constraints, advance Docker tags or allow major
 Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 """#
         }
-        flag --package help="Select packages for Bundler, Cargo, Go, Composer, NuGet, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
+        flag --package help="Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
-        flag --exclude-path help="Skip this project-relative file or directory with nuget, docker, kubernetes, helm or terraform (repeatable)" var=#true {
+        flag --exclude-path help="Skip this project-relative file or directory with nuget, maven, docker, kubernetes, helm or terraform (repeatable)" var=#true {
             arg <PATH>
         }
         flag --exclude-package help="Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)" var=#true {
             long_help #"""
 Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-A glob for Cargo, npm, Go, Bundler, Composer, NuGet and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 """#
             arg <NAME>
         }
@@ -7602,7 +7631,7 @@ NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well 
 """#
             arg "<NAME=RANGE>"
         }
-        flag --age-exclude help="Exempt a crate, npm, Composer or NuGet package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)" var=#true {
+        flag --age-exclude help="Exempt a crate, npm, Composer, NuGet or Maven package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)" var=#true {
             arg <NAME>
         }
         flag --json help="Print proposed changes with --dry-run for a planner or --bump"
@@ -7611,7 +7640,7 @@ NAME is a glob, and RANGE is what Cargo or npm calls one. Limits --bump as well 
             long_help #"""
 Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
 
-Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, composer.lock, the files nuget, docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
+Works with every provider, and with --bump and --package where the provider accepts them (a custom provider with a `run` command takes neither). Commits only the files the update is allowed to change (lockfiles and the files a custom provider declares, plus the manifests --bump edits, composer.lock, the files nuget, maven, docker, kubernetes, helm, github-actions and terraform edit, flake.lock, or the commits git-submodule records) to the `mise/deps-<provider>` branch, or `mise/deps` without a provider (`--pr-branch`), pushes it to the `origin` remote, and opens or updates a pull request against the current branch (`--pr-base`). A change to any other tracked file stops the pull request, and new files it does not own are left out. The package managers and commands it runs do not see the token variables of GitHub or of the service the project is on, except for the git commands of git-submodule itself. GitLab's `CI_JOB_TOKEN` stays, as its package registries need it. The checkout is left as it was.
 
 A later run force-pushes the branch and updates the pull request. A run that changes nothing closes the pull request mise opened once every file its commit changed is the same on the base branch, unless the pull request also carries commits the base lacks. A branch whose tip is not mise's own commit, such as an amend with changed files, is left alone until it is deleted. An amend that changes only the message is replaced.
 
