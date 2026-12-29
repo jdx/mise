@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+
+# A flake can depend on its whole folder or its Git revision, so each command
+# evaluates it again. If that gives the shell that was prepared before, mise uses
+# it as it is. Anything that changes the shell prepares it again.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64 | macos-arm64) ;;
+  *) exit 0 ;;
+esac
+if [[ $MISE_PLATFORM_OS == linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: a flake shell needs a working Bubblewrap sandbox"
+  exit 0
+fi
+export MISE_EXPERIMENTAL=1
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'chmod -R u+w "$MISE_NIX_ROOT" && rm -rf "$MISE_NIX_ROOT"' EXIT
+chmod 700 "$MISE_DATA_DIR"
+mkdir project
+cd project
+# shellcheck source=e2e/fixtures/nix_flake_workflow.sh
+source "${TEST_ROOT}/fixtures/nix_flake_workflow.sh"
+python3 - <<'PY'
+from pathlib import Path
+flake = Path("flake.nix")
+text = flake.read_text()
+start = "default = pkgs.mkShell {\n"
+assert text.count(start) == 1
+text = text.replace(start, """default = pkgs.mkShell {
+          # Depends on one file, but reads the folder to find it.
+          LABEL = builtins.path {
+            path = ./.;
+            name = "label";
+            filter = path: type: baseNameOf path == "label";
+          };
+          PROJ = "${self.packages.${pkgs.stdenv.hostPlatform.system}.proj}";
+          # All of the project, which every edit changes.
+          passthru.unused = self;
+        };
+        whole = pkgs.mkShell {
+          SELF = "${self}";
+          REVISION = self.rev or self.dirtyRev;
+        };
+        hooked = pkgs.mkShell {
+          shellHook = "echo hook of $(cat ${self}/notes)";
+        };
+        old = pkgs.mkShell {
+""")
+flake.write_text(text)
+PY
+echo one >label
+echo first >notes
+git add .
+commit() { git -c user.name=e2e -c user.email=e2e@example.invalid commit -qam "$1"; }
+commit project
+cat >mise.toml <<'TOML'
+[flake]
+shell = "default"
+TOML
+project=$PWD
+export MISE_TRUSTED_CONFIG_PATHS="$project"
+use() { MISE_DEBUG=1 mise x -- "$@" 2>../log || fail "$(<../log)"; }
+reused() { grep -q "is the one prepared before" ../log || fail "prepared again: $(<../log)"; }
+prepared() { ! grep -q "is the one prepared before" ../log || fail "not prepared again: $(<../log)"; }
+records() { cat "$MISE_NIX_ROOT"/runtime/shells/*.json; }
+
+assert_contains "mise install 2>&1" "building 1 in the sandbox"
+builds() { find "$MISE_NIX_ROOT/runtime/local" -mindepth 1 -maxdepth 1 | wc -l; }
+[[ $(builds) == 1 ]] || fail "there are $(builds) builds"
+
+# Commands without an edit, and edits that the shell doesn't depend on.
+use sh -c 'cat $LABEL/label'
+reused
+echo second >notes
+assert "mise x -- sh -c 'cat \$LABEL/label; command -v jq >/dev/null'" "one"
+use proj
+reused
+echo " " >>flake.nix
+use true
+reused
+echo '# x' >>flake.lock
+git checkout -q flake.lock
+touch untracked
+git add untracked
+use true
+reused
+commit edits
+use true
+reused
+assert "mise x --flake=. -- sh -c 'cat \$LABEL/label'" "one"
+[[ $(builds) == 1 ]] || fail "there are $(builds) builds"
+# The prompt knows the last evaluation, not the first.
+assert_not_contains "mise hook-env -s bash 2>&1" "out of date"
+
+# An edit that it does depend on.
+echo two >label
+use sh -c 'cat $LABEL/label >../label'
+prepared
+assert "cat ../label" "two"
+echo one >label
+
+# What is from the project itself is always that of now. Its path has the hash of all files.
+shell='sh -c "cat \$SELF/notes; echo \$REVISION"'
+assert_contains "MISE_FLAKE='$project#whole' mise x -- $shell" "second"
+echo third >notes
+assert_contains "MISE_FLAKE='$project#whole' mise x -- $shell" "third"
+assert_contains "MISE_FLAKE='$project#whole' mise x -- $shell" "-dirty"
+echo one >label
+commit third
+assert "MISE_FLAKE='$project#whole' mise x -- $shell" "third
+$(git rev-parse HEAD)"
+assert_contains "mise x --flake=.#hooked --hook -- true" "hook of third"
+echo fourth >notes
+assert_contains "mise x --flake=.#hooked --hook -- true" "hook of fourth"
+
+# Reuse doesn't get around what forbids the shell.
+use true
+use true
+reused
+assert_fail "MISE_SAFE=1 mise x -- true"
+assert_fail "MISE_EXPERIMENTAL=0 mise x -- true"
+assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_TRUSTED_CONFIG_PATHS=/nonexistent mise x -- true </dev/null" "not trusted"
+echo fifth >notes
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise x -- true" "nix.local_builds"
+
+# A record that can't be read, is from another mise or lacks its files is not used.
+use true
+for change in 's/"mise":"[^"]*"/"mise":"2026.1.0"/' 's/"conditions":"[^"]*"/"conditions":"0"/' 's/"conditions":"[^"]*",//' 's/^{/[/'; do
+  sed -i.bak "$change" "$MISE_NIX_ROOT"/runtime/shells/*.json
+  rm "$MISE_NIX_ROOT"/runtime/shells/*.bak
+  use true
+  prepared
+  use true
+  reused
+done
+
+# mise install checks the packages. Otherwise only the shell they are for does.
+file=$(mise x -- sh -c 'command -v proj')
+file=$(readlink -f "$file")
+chmod u+w "$(dirname "$file")" "$file"
+echo 'echo damaged' >>"$file"
+use true
+reused
+assert_succeed "mise install"
+assert "mise x -- proj" "proj"

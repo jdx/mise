@@ -363,6 +363,23 @@ impl Origin {
         Some((serde_json::from_slice(&bytes).ok()?, meta.modified().ok()?))
     }
 
+    /// Note that the build in `generations` is used, without opening it. Only once a day,
+    /// as this can be before every command.
+    pub(super) fn note_use(generations: &Path) -> io::Result<()> {
+        let file = File::options()
+            .write(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(generations.join(Self::FILE))?;
+        let meta = file.metadata()?;
+        // The age of a time in the future is an error. Such a build stays anyway.
+        let is_old = (meta.modified()?.elapsed())
+            .is_ok_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60));
+        if meta.is_file() && is_old {
+            file.set_modified(SystemTime::now())?;
+        }
+        Ok(())
+    }
+
     // Replacing the file also notes the use.
     pub(super) fn write(&self, generations: &Path) -> Result<()> {
         let temp = tempfile::NamedTempFile::new_in(generations)?;

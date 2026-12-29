@@ -67,6 +67,9 @@ pub struct Prepare {
     pub selection: crate::flake::Selection,
     /// Leave a record of the shell for `mise activate` and later commands.
     pub record: bool,
+    /// Use the shell as it was last prepared, without checking its packages, if the
+    /// evaluation gives the same one.
+    pub reuse: bool,
 }
 
 /// A layer from the record of an earlier [prepare_layer].
@@ -99,6 +102,7 @@ pub fn last_layer(
         return Ok(Err(missing()));
     };
     prepared::note_use(&path);
+    record.note_build(root.path());
     let notices = record
         .changed()
         .map(|changed| prepared::out_of_date(&shell, changed));
@@ -127,6 +131,26 @@ pub fn last_layer(
     }))
 }
 
+/// What the shells that [prepare_layer] makes depend on besides their derivation. A
+/// record with other conditions is not used for them.
+fn conditions(
+    system: &str,
+    build_local: bool,
+    go: Option<&go::Approvals>,
+) -> serde_json::Result<String> {
+    use sha2::{Digest, Sha256};
+    let conditions = (
+        env!("CARGO_PKG_VERSION"),
+        jdix_relocate::TRANSFORM_VERSION,
+        system,
+        build_local,
+        go.map(go::Approvals::key),
+    );
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(
+        &conditions,
+    )?)))
+}
+
 /// Evaluate the selected shell, realize its inputs as `mise nix dev`
 /// does, keep them in place on the host and capture the environment setup
 /// leaves. Every step fails closed. Offline, only recorded inputs are used.
@@ -135,6 +159,10 @@ pub fn last_layer(
 /// every variable.
 /// Otherwise the layer is data only, and variables that carry code are left
 /// out and reported.
+///
+/// With [Prepare::reuse], a shell that was prepared before is used as it is if the
+/// evaluation gives the same one again, as after an edit it does not depend on. Its
+/// packages are not checked then, as for a shell of [last_layer].
 pub async fn prepare_layer(
     config: Arc<Config>,
     request: Request,
@@ -144,6 +172,7 @@ pub async fn prepare_layer(
         hook,
         selection: selected,
         record,
+        reuse,
     } = prepare;
     let started = std::time::SystemTime::now();
     let build_local = request.downloads;
@@ -154,7 +183,7 @@ pub async fn prepare_layer(
         Target::DevShell,
         Vec::new(),
         move |root| go::Approvals::for_develop(root, &approvals),
-        move |selection, _, project, snapshot, (fetched, cache), go| {
+        move |selection, system, project, snapshot, (fetched, cache), go| {
             let reads = match &selection {
                 Selection::Plain(_, reads) => reads.clone(),
                 // What it read is not known, so it is never taken as unchanged.
@@ -164,8 +193,73 @@ pub async fn prepare_layer(
                 },
             };
             let resolved = selection.into_resolved();
+            let closure = &resolved.closure;
+            let name = selected
+                .reference
+                .split_once('#')
+                .map_or("", |(_, name)| name);
+            let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
+            let conditions = conditions(system, build_local, go.as_ref())?;
+            // The same shell as before, if it can be used without preparing it.
+            let last = |root: &Path| {
+                prepared::Prepared::load_for(&shell.record(root), &shell).filter(|last| {
+                    let conditions = &conditions;
+                    reuse && !hook && last.is_of(&closure.drv_path, &closure.attribute, conditions)
+                })
+            };
+            // Before the cleanup, which removes what nothing used. It in turn needs a root
+            // that this process does not hold yet.
+            let peeked = NixRoot::peek()?;
+            if let Some(last) = last(&peeked) {
+                last.note_build(&peeked);
+            }
             super::super::output::builds::clean(Some(snapshot.nar_hash()));
             let root = NixRoot::for_project(&project.root)?;
+            let path = shell.record(root.path());
+            let source = |reads| -> Result<prepared::Source> {
+                let source = snapshot.source()?;
+                Ok(prepared::Source {
+                    project,
+                    snapshot: source
+                        .entries()
+                        .map(|(path, _)| PathBuf::from(OsStr::from_bytes(path)))
+                        .collect(),
+                    reads,
+                    started,
+                })
+            };
+            if let Some(last) = last(root.path())
+                && let Some(hold) = slots::hold(root.path(), last.slot(), &closure.drv_path)
+            {
+                debug!(
+                    "flake shell {} is the one prepared before",
+                    closure.attribute
+                );
+                if let Some(left_out) = prepared::left_out(&closure.attribute, last.variables())
+                    && !crate::flake::already_shown(&left_out)
+                {
+                    warn!("{left_out}");
+                }
+                if last.is_unchanged(&shell) && last.has_reads(&shell, &reads) {
+                    prepared::note_use(&path);
+                } else if record {
+                    last.read_again(&shell, &source(reads)?)
+                        .save(&path, &shell)
+                        .wrap_err("recording the flake development shell")?;
+                }
+                let dir = last.dir().to_owned();
+                let position = prepared::position(&dir, &selected);
+                return Ok(FlakeLayer {
+                    env: Arc::new(last.env(position)),
+                    hook: None,
+                    functions: String::new(),
+                    function_names: Vec::new(),
+                    attribute: closure.attribute.clone(),
+                    dir,
+                    hold,
+                    _root: root,
+                });
+            }
             let client = Client::default();
             let session = Session {
                 #[cfg(target_os = "linux")]
@@ -184,7 +278,6 @@ pub async fn prepare_layer(
                     ..Default::default()
                 },
             };
-            let closure = &resolved.closure;
             // An installed shell asks the cache for nothing.
             let fetched = AtomicBool::new(false);
             let signed = signed_transport(closure, build_local);
@@ -225,28 +318,14 @@ pub async fn prepare_layer(
             );
             let dir = project.root.join(&project.flake_dir);
             if record {
-                let name = selected
-                    .reference
-                    .split_once('#')
-                    .map_or("", |(_, name)| name);
-                let shell = prepared::Shell::new(project.location(), project.explicit_path, name);
-                let source = snapshot.source()?;
-                let source = prepared::Source {
-                    project,
-                    snapshot: source
-                        .entries()
-                        .map(|(path, _)| PathBuf::from(OsStr::from_bytes(path)))
-                        .collect(),
-                    reads,
-                    started,
-                };
                 prepared::Prepared::new(
                     &shell,
-                    &source,
+                    &source(reads)?,
                     (&closure.drv_path, &closure.attribute, hold.slot()),
                     &env.variables,
                 )
-                .save(&shell.record(root.path()), &shell)
+                .made_with(conditions, session.local_build()?)
+                .save(&path, &shell)
                 .wrap_err("recording the flake development shell")?;
             }
             let position = prepared::position(&dir, &selected);

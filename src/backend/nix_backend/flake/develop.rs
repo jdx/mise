@@ -459,6 +459,14 @@ impl Session<'_> {
         .into())
     }
 
+    /// The name of the folder with this shell's local build, if it has one.
+    fn local_build(&self) -> Result<Option<String>> {
+        Ok(match self.local_pinned() {
+            true => Some(hex::encode(self.local_key()?)),
+            false => None,
+        })
+    }
+
     /// The shell that its local builds are of, whatever the sources.
     fn origin(&self) -> Result<super::generation::Origin> {
         super::generation::Origin::new(

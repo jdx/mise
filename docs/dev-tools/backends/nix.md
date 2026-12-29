@@ -562,14 +562,33 @@ mise shell --unset --flake  # back to what the project selects
   used it for 30 days. If you prepare more shells than mise has room for, the
   ones that were prepared earlier can need another `mise install`.
 - Some flakes read or list a whole directory, such as `src = ./.`, or read their
-  own Git revision. Commands check those again on every run, and the prompt can
-  miss changes there. It also does not notice files you add to or remove from
-  the Git index.
+  own Git revision. Commands evaluate those again on every run, and the prompt
+  can miss changes there. It also does not notice files you add to or remove
+  from the Git index.
 - A task with `sources` does not run again just because the shell changed, as
   with a tool that `mise.lock` updates. Add `flake.nix` and `flake.lock` to its
   `sources` if its outputs depend on the shell.
 - Commands and tasks with [sandbox](/sandboxing.html) restrictions run without
   the shell, with a warning.
+
+**What is checked when.** mise verifies every package of the shell when it
+downloads or builds it, and all of them again on each `mise install`. Other
+commands don't check the package files:
+
+| Command                                | Evaluates the flake                                                                    | Checks the package files        |
+| -------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------- |
+| Prompt of `mise activate`              | Never                                                                                  | Never                           |
+| `mise exec`, `mise run`, `mise env`    | If something it read changed, or it reads whole directories or its own Git revision    | Only if the shell is another one |
+| `mise install`                         | If something it read changed                                                           | Always                          |
+
+If a program of the shell stopped working, for example after a disk error, run
+`mise install`: it finds files that changed and replaces them.
+
+An edit that doesn't change the shell, such as one in a README, doesn't prepare
+it again. The shell is the same if the evaluation gives the same derivation, so
+this also covers everything that the shell takes from the project. `mise install`
+after such an edit does prepare it again, and also builds the packages again that
+are not in the cache.
 
 ### Add a flake dev shell to one command {#flake-layer}
 
