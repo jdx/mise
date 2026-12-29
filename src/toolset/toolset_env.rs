@@ -740,12 +740,14 @@ impl Toolset {
             // left to the caller are not in the cached env.
             let mut values = cached.env.clone();
             for (name, value) in config.base_env() {
+                // An assignment, in any spelling, replaces the caller's value.
                 if cached
                     .caller_env_keys
                     .iter()
                     .any(|key| env_key_eq(key, &name))
+                    && !cached.env.keys().any(|key| env_key_eq(key, &name))
                 {
-                    values.entry(name).or_insert(value);
+                    values.insert(name, value);
                 }
             }
             config.add_redactions_excluding(
