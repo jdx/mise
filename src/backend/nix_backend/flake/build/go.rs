@@ -12,7 +12,7 @@ use jdix_nix_build::{
 };
 #[cfg(target_os = "linux")]
 use jdix_nix_build::{FlakeClosure, GoVendorPackage};
-use jdx_err::{Result, ensure, err};
+use jdx_err::{Report, Result, ensure, err};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -21,6 +21,23 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::io::{StreamReader, SyncIoBridge};
+
+/// What jdix says, too, about a module that nobody approved.
+const UNAPPROVED: &str = "public Go proxy fetch requires host approval";
+
+/// `error` with how to approve Go modules, if it is that they are not approved. A shell
+/// from `[flake]` or `--flake` has no options for that.
+pub(in super::super) fn explain_layer(error: Report) -> Report {
+    let unapproved = (error.chain()).any(|cause| cause.to_string().contains(UNAPPROVED));
+    if !unapproved {
+        return error;
+    }
+    error.wrap_err(
+        "the flake's shell needs Go modules that no cache has. [flake] and --flake can't \
+         approve them yet. Use `mise nix dev --public-go-module <MODULE>@<VERSION> -- <COMMAND>` \
+         for modules whose names may be sent to proxy.golang.org",
+    )
+}
 
 /// Explicit --public-go-module approvals on one command line.
 const MAX_MODULES: usize = 128;
@@ -128,9 +145,10 @@ impl Approvals {
 
     /// Which of the requested modules the public proxy may be asked for.
     fn choose(&self, requests: &[GoProxyRequest]) -> Result<PublicGoProxy, BuildError> {
-        let settings = self.settings.as_ref().ok_or_else(|| {
-            BuildError::Unsupported("public Go proxy fetch requires host approval".into())
-        })?;
+        let settings = self
+            .settings
+            .as_ref()
+            .ok_or_else(|| BuildError::Unsupported(UNAPPROVED.into()))?;
         settings
             .approve(requests, |_, _| false)
             .map_err(|refusal| BuildError::Unsupported(explain(&refusal)))
