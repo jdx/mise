@@ -136,7 +136,7 @@ impl RemoteTaskGit {
         let _lock = match Self::lock_checkout(&checkout) {
             Ok(lock) => lock,
             // A sandbox may only let mise read the cache. Only the lock holder may clone.
-            Err(err) => return Self::read_unlocked(&checkout, &path, err),
+            Err(err) => return Self::read_unlocked(&checkout, &repo_structure.path, err),
         };
         if path.symlink_metadata().is_err() {
             if Self::commit_lacks_path(repo_structure, &checkout) {
@@ -153,12 +153,20 @@ impl RemoteTaskGit {
     }
 
     /// Fails with `lock_err` when the file is not there, as it takes the lock to fetch it.
-    fn read_unlocked(checkout: &Path, path: &Path, lock_err: jdx_err::Report) -> Result<String> {
+    fn read_unlocked(checkout: &Path, path: &str, lock_err: jdx_err::Report) -> Result<String> {
         debug!(
-            "reading {} without a lock: {lock_err:#}",
-            display_path(path)
+            "reading {path} in {} without a lock: {lock_err:#}",
+            display_path(checkout)
         );
-        match retry_not_found(|| Self::read_from_checkout(checkout, path)) {
+        // Only the lock holder may put back what an interrupted replacement moved aside.
+        let old = old_checkout_path(checkout);
+        let read = || match Self::read_from_checkout(checkout, &checkout.join(path)) {
+            Err(err) if is_not_found(&err) && !checkout.exists() => {
+                Self::read_from_checkout(&old, &old.join(path))
+            }
+            result => result,
+        };
+        match retry_not_found(read) {
             Err(err) if is_not_found(&err) => Err(lock_err),
             result => result,
         }
@@ -599,13 +607,24 @@ mod tests {
     }
 
     #[test]
-    fn a_file_missing_without_the_lock_fails_with_the_lock_error() {
+    fn an_unlocked_read_uses_the_checkout_or_the_one_moved_aside() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("base.toml");
-        let read = || RemoteTaskGit::read_unlocked(dir.path(), &path, jdx_err::err!("no lock"));
-        assert_eq!(read().unwrap_err().to_string(), "no lock");
-        std::fs::write(&path, "[tools]\n").unwrap();
-        assert_eq!(read().unwrap(), "[tools]\n");
+        let checkout = dir.path().join("checkout");
+        let old = old_checkout_path(&checkout);
+        let read = || {
+            RemoteTaskGit::read_unlocked(&checkout, "base.toml", jdx_err::err!("no lock"))
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(read(), Err("no lock".to_string()));
+
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("base.toml"), "old").unwrap();
+        assert_eq!(read(), Ok("old".to_string()));
+        assert!(old.is_dir(), "only the lock holder may move it");
+
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(checkout.join("base.toml"), "new").unwrap();
+        assert_eq!(read(), Ok("new".to_string()));
     }
 
     #[test]

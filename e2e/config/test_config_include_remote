@@ -171,9 +171,11 @@ assert_contains "MISE_DEBUG=1 mise -C linked ls 2>&1" "cloning https://example.t
 rm -r linked
 # a clone whose lock cannot be taken is still read
 rm -r "$MISE_CACHE_DIR/config-includes"
-chmod -R a-w "$MISE_CACHE_DIR/lockfiles"
+rm -r "$MISE_CACHE_DIR/lockfiles"
+touch "$MISE_CACHE_DIR/lockfiles" # not a directory, which stops root too
+assert_contains "MISE_DEBUG=1 mise ls 2>&1" "without a lock"
 assert "version_of tiny" "3"
-chmod -R u+w "$MISE_CACHE_DIR/lockfiles"
+rm "$MISE_CACHE_DIR/lockfiles"
 assert "version_of tiny" "3"
 cat >mise.toml <<TOML
 include = [
