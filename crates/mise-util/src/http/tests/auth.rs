@@ -173,6 +173,10 @@ async fn test_github_forbidden_report_includes_body_and_auth_state() {
     assert!(msg.contains(r#"{"message":"secondary rate limit","docs":"url"}"#));
     assert!(is_refused(&err));
     assert!(!is_refused(&GithubRateLimited(msg).into()));
+
+    let url = "https://api.github.com/users/team404/packages";
+    assert_eq!(error_code(&GithubRefused(url.into()).into()), None);
+    assert_eq!(error_code(&GithubRateLimited(url.into()).into()), None);
 }
 
 #[tokio::test(flavor = "current_thread")]
