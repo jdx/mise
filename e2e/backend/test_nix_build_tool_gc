@@ -103,6 +103,7 @@ want 4.0
 assert_succeed "mise install"
 want 5.0
 assert_succeed "mise install"
+gc >/dev/null # What only building them needed.
 
 # The build of an uninstalled tool goes after a week, that of an installed one stays.
 assert_succeed "mise uninstall nix:sample@5.0"
