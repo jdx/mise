@@ -845,6 +845,7 @@ human commit -qam "merge main and resolve multi.lock"
 human push -q -f origin "multi:$branch"
 git config merge.ours.driver "echo resolved >%A"
 assert_contains "$multi" "commits mise did not make"
+assert_contains "GIT_CONFIG=/dev/null $multi" "commits mise did not make"
 git config --unset merge.ours.driver
 rm .git/info/attributes
 human switch -q -C other origin/main

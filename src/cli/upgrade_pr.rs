@@ -3236,7 +3236,10 @@ impl GitRepo {
     fn cmd(&self) -> Command {
         let mut cmd = Command::new("git");
         crate::git::sanitize_git_command(&mut cmd);
+        // GIT_CONFIG changes what `git config` reads and no other command, so
+        // it would hide config the others use.
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env_remove("GIT_CONFIG")
             .arg("-C")
             .arg(&self.root);
         // Never let the publisher run a hook installed by a resolver.
