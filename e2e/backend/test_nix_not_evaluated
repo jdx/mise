@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# mise cannot always evaluate a nix: tool for another platform than its own. An install works
+# anyway, and the lockfile does not say that the platform is unsupported.
+detect_platform
+case $MISE_PLATFORM in
+  linux-x64*) other=macos-arm64 system=aarch64-darwin ;;
+  linux-arm64*) other=linux-x64 system=x86_64-linux ;;
+  macos-arm64) other=linux-x64 system=x86_64-linux ;;
+  *) exit 0 ;;
+esac
+export MISE_EXPERIMENTAL=1 MISE_LOCKFILE=1 MISE_LOCKFILE_MODE=generate MISE_NIX_INDEX=nixpkgs
+export MISE_LOCKFILE_PLATFORMS="$MISE_PLATFORM,$other"
+# Nothing here needs a network.
+export HTTPS_PROXY="http://127.0.0.1:1" https_proxy="http://127.0.0.1:1"
+unset NO_PROXY no_proxy
+# The sandbox name is part of the path, which must be short on macOS.
+MISE_NIX_ROOT=$(dirname "$HOME")/n
+export MISE_NIX_ROOT
+
+# nixpkgs VERSION OTHER: `sample` has VERSION, and the Nix expression OTHER on the other platform.
+nixpkgs() {
+  export MISE_NIXPKGS_NAR="$PWD/$1-${#2}.nar"
+  MISE_NIXPKGS_NAR_HASH="$(
+    python3 - "$MISE_NIXPKGS_NAR" "$system" "$1" "$2" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+path, other, version, expression = sys.argv[1:]
+module = f"""{{ system, ... }}: {{
+  sample = derivation {{
+    inherit system;
+    name = "sample";
+    builder = "/unused";
+  }} // {{
+    version = if system == "{other}" then {expression} else "{version}";
+    meta.mainProgram = "sample";
+  }};
+}}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(path).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+  )"
+  export MISE_NIXPKGS_NAR_HASH
+}
+failing='"4" + 0'
+
+# installed VERSION: make up an installation of it, since a real one would have to be downloaded.
+installed() {
+  local slot="$MISE_DATA_DIR/installs/nix-sample/$1"
+  mkdir locking
+  printf '[tools]\n"nix:sample" = "%s"\n' "$1" >locking/mise.toml
+  (cd locking && MISE_LOCKFILE_PLATFORMS="$MISE_PLATFORM" mise lock --platform "$MISE_PLATFORM") || fail "cannot lock $1"
+  rm -rf "$slot"
+  mkdir -p "$slot/bin" "$slot/.mise-nix"
+  printf '%s\n%s' "$(sed -n 's/^nix_record = "\(.*\)"/\1/p' locking/mise.lock)" \
+    "$(sed -n 's/^checksum = "\(.*\)"/\1/p' locking/mise.lock)" >"$slot/.mise-nix-record"
+  rm -r locking
+}
+only_own() {
+  assert "grep -c '^nix_record = ' mise.lock" "1"
+  assert_contains "cat mise.lock" "platforms.$MISE_PLATFORM\"]"
+  assert_contains "cat mise.lock" "version = \"$1\""
+  assert_not_contains "cat mise.lock" "$other"
+  assert_not_contains "cat mise.lock" "unsupported_platforms"
+}
+# mise only warns that it did not lock the other platform, once.
+left_out() {
+  assert_succeed "$1 >out 2>&1"
+  assert "grep -c 'mise could not find out whether nixpkgs has it for $other' out" "1"
+  assert_contains "cat out" "leave that out with the tool's \`os\` option"
+  assert_not_contains "cat out" "not available"
+}
+
+nixpkgs 1.0 "$failing"
+installed 1.0
+for mode in generate merge; do
+  : >mise.toml
+  : >mise.lock
+  left_out "MISE_LOCKFILE_MODE=$mode mise use nix:sample@latest"
+  only_own 1.0
+done
+rm mise.lock
+touch mise.lock
+left_out "mise install"
+assert_contains "cat out" "nix:sample@1.0 is not in the lockfile for $other: mise could not find out"
+only_own 1.0
+cp mise.lock own.lock
+left_out "mise install"
+assert_succeed "cmp own.lock mise.lock"
+# What an older mise recorded for the other platform goes away too.
+awk '{ print } /^version = /{ print "unsupported_platforms = [\"'"$other"'\"]" }' own.lock >mise.lock
+assert_contains "cat mise.lock" "unsupported_platforms = [\"$other\"]"
+left_out "mise install"
+only_own 1.0
+# There is nothing to install there.
+case $other in
+  linux-x64) there="MISE_OS=linux MISE_ARCH=x64" ;;
+  macos-arm64) there="MISE_OS=macos MISE_ARCH=arm64" ;;
+esac
+assert_fail_contains "$there MISE_LOCKFILE_PLATFORMS= mise install --locked nix:sample" "missing Nix lock entry"
+# `mise lock` has to find out, and fails.
+assert_fail_contains "mise lock" "mise could not find out whether nixpkgs has it for $other"
+assert_succeed "cmp own.lock mise.lock"
+
+# An entry of the same version stays.
+{
+  cat own.lock
+  echo
+  sed -n "/^\[tools.*platforms.$MISE_PLATFORM\"\]/,/^\$/p" own.lock | sed "s/platforms.$MISE_PLATFORM/platforms.$other/"
+} >mise.lock
+assert_succeed "mise lock --check"
+cp mise.lock both.lock
+left_out "mise install"
+assert_contains "cat out" "kept the lockfile entry of nix:sample@1.0 for $other unchecked"
+assert_contains "cat mise.lock" "platforms.$other\"]"
+assert "grep '^nix_record' mise.lock | sort" "$(grep '^nix_record' both.lock | sort)"
+
+# An upgrade to a version that mise cannot evaluate there does not keep the old one for it.
+nixpkgs 1.0 '"1.0"'
+assert_succeed "mise lock"
+assert "grep -c '^nix_record = ' mise.lock" "2"
+cp mise.lock old.lock
+nixpkgs 2.0 "$failing"
+installed 2.0
+for platforms in "$MISE_LOCKFILE_PLATFORMS" ""; do
+  cp old.lock mise.lock
+  left_out "MISE_LOCKFILE_PLATFORMS=$platforms mise upgrade nix:sample"
+  only_own 2.0
+done
+
+# If nixpkgs does not have it there, the lockfile says so, as before.
+nixpkgs 2.0 'throw "unsupported system"'
+installed 2.0
+: >mise.lock
+assert_contains "mise install 2>&1" "nix:sample@2.0 is not available for $other: pinned nixpkgs does not provide it there"
+assert_contains "cat mise.lock" "unsupported_platforms = [\"$other\"]"
+
+# For the platform that mise runs on, it is an error.
+nixpkgs 2.0 "$failing"
+: >mise.lock
+assert_fail_contains "$there MISE_LOCKFILE_PLATFORMS=$other mise use nix:sample@latest" "cannot evaluate nixpkgs"

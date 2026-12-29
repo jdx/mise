@@ -7527,6 +7527,7 @@ pub(crate) async fn auto_lock_new_versions(
         // Defer provenance errors until after saving so unaffected tools' entries aren't lost.
         let mut provenance_errors: Vec<String> = Vec::new();
         let mut unwritten = None;
+        let mut not_known = BTreeSet::new();
         let mut update = write::LockfileUpdate::merging(&lockfile);
         while let Some(result) = jset.join_next().await {
             match result {
@@ -7553,6 +7554,10 @@ pub(crate) async fn auto_lock_new_versions(
                                 .then_some(&resolution.5),
                         ) {
                             provenance_errors.push(err);
+                        } else if resolution.7 == LockResolutionStatus::NotKnown
+                            && not_known.insert((short.clone(), version.clone()))
+                        {
+                            warn!("{msg}");
                         } else {
                             debug!("auto-lock: {msg}");
                         }
@@ -7686,6 +7691,8 @@ pub enum LockResolutionStatus {
     Unsupported,
     /// The source could not be asked, see [`crate::errors::Unreachable`].
     Unreachable,
+    /// The answer of the source could not be used, see [`crate::errors::NotKnown`].
+    NotKnown,
 }
 
 /// Tools with no build for a platform the user asked for by name
@@ -7961,10 +7968,12 @@ pub async fn resolve_tool_lock_info(
                 (Err(e.to_string()), options, BTreeMap::new())
             }
             Err(e) => {
-                if e.is::<crate::errors::Unreachable>()
-                    && error_is_fatal == LockResolutionStatus::Optional
-                {
-                    error_is_fatal = LockResolutionStatus::Unreachable;
+                if error_is_fatal == LockResolutionStatus::Optional {
+                    if e.is::<crate::errors::Unreachable>() {
+                        error_is_fatal = LockResolutionStatus::Unreachable;
+                    } else if e.is::<crate::errors::NotKnown>() {
+                        error_is_fatal = LockResolutionStatus::NotKnown;
+                    }
                 }
                 // `:#` keeps the causes: "lock-time provenance verification failed"
                 // alone hides that the download ran out of space (#16968).

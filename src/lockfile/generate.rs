@@ -1227,7 +1227,13 @@ pub struct Retained<'a> {
     /// Output that is not redrawn then has one line in total, not one per target. What
     /// can't be checked without a network is a warning (see [`Unchecked`]).
     pub after_install: bool,
+    /// Where to say which platforms the lockfile lacks, since their lookup after an install
+    /// did not tell whether they have the version
+    pub not_known: Option<&'a NotKnown>,
 }
+
+/// The tool, version and platform of each [`LockResolutionStatus::NotKnown`].
+pub type NotKnown = Mutex<BTreeSet<(String, String, String)>>;
 
 static NONE_WITHHELD: BTreeSet<String> = BTreeSet::new();
 
@@ -1241,6 +1247,7 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            not_known: None,
         }
     }
 
@@ -1253,6 +1260,7 @@ impl Retained<'static> {
             lockfile_version: None,
             config: None,
             after_install: false,
+            not_known: None,
         }
     }
 }
@@ -1270,10 +1278,14 @@ impl Retained<'_> {
     }
 }
 
-/// What an update after an install could not check, since its source can't be reached. The
-/// tools are installed by then, so this doesn't fail the command, as it does `mise lock`.
+/// What an update after an install could not check, since its source can't be reached or did
+/// not tell. The tools are installed by then, so this doesn't fail the command, as it does
+/// `mise lock`.
 #[derive(Default)]
 struct Unchecked {
+    /// Platforms for which mise can't tell whether they have the version, whether an entry
+    /// was kept for them, and the first error
+    not_known: BTreeMap<(String, bool), (Vec<String>, String)>,
     /// Platforms whose entry stays as it was
     kept: BTreeMap<String, Vec<String>>,
     /// Platforms that have no entry yet
@@ -1297,6 +1309,17 @@ impl Unchecked {
             .cloned()
     }
 
+    fn not_known(&mut self, short: &str, version: &str, platform: &str, kept: bool, error: &str) {
+        let error = error
+            .strip_prefix(&format!("failed to resolve {short} for {platform}: "))
+            .unwrap_or(error);
+        self.not_known
+            .entry((format!("{short}@{version}"), kept))
+            .or_insert_with(|| (Vec::new(), error.to_owned()))
+            .0
+            .push(platform.to_owned());
+    }
+
     fn messages(&self) -> Vec<String> {
         let list = |tools: &BTreeMap<String, Vec<String>>| {
             tools
@@ -1305,6 +1328,14 @@ impl Unchecked {
                 .join(", ")
         };
         let mut messages = Vec::new();
+        for ((tool, kept), (platforms, error)) in &self.not_known {
+            let platforms = platforms.join(", ");
+            messages.push(if *kept {
+                format!("kept the lockfile entry of {tool} for {platforms} unchecked: {error}")
+            } else {
+                format!("{tool} is not in the lockfile for {platforms}: {error}")
+            });
+        }
         if !self.kept.is_empty() {
             messages.push(format!(
                 "kept lockfile entries without checking them, as their source can't be reached: {}",
@@ -1766,7 +1797,7 @@ pub async fn generate(
     let mut not_unsupported = vec![];
     for (_, request, resolution) in resolved {
         let specifier = request.version();
-        let (short, version, backend, platform, info, options, conda, status) = resolution;
+        let (short, version, backend, platform, mut info, options, conda, status) = resolution;
         if status == LockResolutionStatus::Unsupported {
             unsupported.record(&short, &version, &platform.to_key());
             candidate.set_unsupported_platform(
@@ -1778,6 +1809,34 @@ pub async fn generate(
             );
             candidate.bind_request(&short, &specifier, &version, &options);
             continue;
+        }
+        if retained.after_install
+            && status == LockResolutionStatus::NotKnown
+            && let Err(error) = &info
+        {
+            let key = platform.to_key();
+            let old = previous
+                .tools_for(&short)
+                .into_iter()
+                .flatten()
+                .find(|old| {
+                    old.version == version
+                        && old.options == options
+                        && old.backend.as_deref() == Some(backend.as_str())
+                })
+                .and_then(|old| old.platforms.get(&key));
+            let tv = ToolVersion::new(request.clone(), version.clone());
+            let kept = Unchecked::keep(&tv, &key, old);
+            unchecked.not_known(&short, &version, &key, kept.is_some(), error);
+            let Some(kept) = kept else {
+                if let Some(not_known) = retained.not_known {
+                    let platform = (short.clone(), version.clone(), key.clone());
+                    not_known.lock().unwrap().insert(platform);
+                }
+                not_unsupported.push((short, version, options, key));
+                continue;
+            };
+            info = Ok(kept);
         }
         if retained.after_install && status == LockResolutionStatus::Unreachable {
             let key = platform.to_key();
@@ -3724,6 +3783,7 @@ mod tests {
                 lockfile_version: None,
                 config: None,
                 after_install: false,
+                not_known: None,
             },
             PlatformSelection::Default,
             1,
@@ -5331,6 +5391,7 @@ mod tests {
                     lockfile_version: None,
                     config: None,
                     after_install: false,
+                    not_known: None,
                 },
                 selection,
                 1,

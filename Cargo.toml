@@ -329,6 +329,7 @@ mimalloc = { version = "0.1", features = ["no_thp"] }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 jdix-index = { version = "1", optional = true }
 jdix-nix-build = { version = "1.10", optional = true, default-features = false }
+jdix-nix-eval = { version = "1.10", optional = true }
 jdix-relocate = { version = "1.9", optional = true }
 jdix-store = { version = "1.5", optional = true }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
@@ -417,6 +418,7 @@ nix = [
   "jdix-lib/nix-eval",
   "dep:jdix-index",
   "dep:jdix-nix-build",
+  "dep:jdix-nix-eval",
   "dep:jdix-relocate",
   "dep:jdix-store",
 ]

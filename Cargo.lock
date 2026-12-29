@@ -7310,6 +7310,7 @@ dependencies = [
  "jdix-index",
  "jdix-lib",
  "jdix-nix-build",
+ "jdix-nix-eval",
  "jdix-relocate",
  "jdix-store",
  "jdx-err",
