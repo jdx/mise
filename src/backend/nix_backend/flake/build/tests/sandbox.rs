@@ -189,6 +189,7 @@ impl Fixture {
             snapshot: &self.flake,
             trees: None,
             project: self.project.path(),
+            flake_dir: b"",
             data: self.data.path(),
             go,
             fetched: crate::backend::nix_backend::flake::fetches::none(),

@@ -5,6 +5,13 @@
 export MISE_EXPERIMENTAL=1 MISE_HTTP_RETRIES=0
 require_cmd jq
 
+# The settings of the Maven on PATH count before those of MAVEN_HOME, and GitHub's runners
+# have one with settings. This one has none, so what the machine has makes no difference.
+mkdir -p no-settings/bin
+printf '#!/bin/sh\nexit 1\n' >no-settings/bin/mvn
+chmod +x no-settings/bin/mvn
+export PATH="$PWD/no-settings/bin:$PATH"
+
 export REQUESTS="$PWD/requests"
 touch "$REQUESTS"
 start_http_server --handler - <<'PY'

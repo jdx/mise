@@ -159,6 +159,10 @@ pub(super) struct DepsUpgrade {
     #[usage(skip)]
     keep_tags: bool,
 
+    /// Take only the releases that fix an advisory, as `--pr-security` does.
+    #[usage(skip)]
+    security: bool,
+
     /// Exempt a crate, npm, Composer, NuGet, Maven or Gradle package, Go module, GitHub Actions repository, Docker image, Helm chart, git submodule, or Terraform provider or module from --minimum-release-age (repeatable)
     #[usage(long, value_name = "NAME")]
     age_exclude: Vec<String>,
@@ -299,6 +303,8 @@ impl DepsUpgrade {
             retire: false,
             carries: vec![],
             updates: vec![],
+            resolved: false,
+            label: None,
             unplanned: false,
             group: None,
             rebase: None,
@@ -485,6 +491,8 @@ pub(in crate::cli) struct ProjectLock {
     /// The releases that need not be older than `cutoff`.
     fixes: std::sync::Arc<advisories::Fixes>,
     cutoff: Option<jiff::Timestamp>,
+    /// The packages it updates when it is only for ones with an advisory.
+    security: Option<BTreeSet<String>>,
     /// The packages it leaves alone, and the releases it may take of others.
     limits: std::sync::Arc<Limits>,
     /// The Go modules to update, or none for all of them.
@@ -504,7 +512,12 @@ pub(in crate::cli) struct ProjectLock {
 /// than refresh every package.
 fn install_instead_of_update(cmd: &mut DepsCommand) {
     cmd.args[1] = "install".into();
-    cmd.args.retain(|arg| arg != "--no-save");
+    // Without the packages an update names, which an install would add.
+    let mut at = 0;
+    cmd.args.retain(|arg| {
+        at += 1;
+        arg != "--no-save" && (at <= 2 || arg.starts_with('-'))
+    });
     cmd.description = cmd
         .description
         .replace("aube update", "aube install")
@@ -588,7 +601,8 @@ impl ProjectLock {
         Ok(())
     }
 
-    /// Updates only `packages`, for a provider that `refreshes_by_name`.
+    /// Updates only `packages`, for a provider that `refreshes_by_name`, or for npm
+    /// the ones with an advisory.
     fn select(&mut self, packages: Vec<String>) -> Result<()> {
         let cmd = &mut self.command;
         if self.provider == "go" {
@@ -614,8 +628,20 @@ impl ProjectLock {
             return Ok(());
         }
         // Bundler also updates what the named gems share with others.
-        let conservative = self.provider == "bundler" && !self.limits.is_empty();
+        let conservative =
+            self.provider == "bundler" && (self.security.is_some() || !self.limits.is_empty());
         for package in packages {
+            if self.provider == "npm" {
+                if package.is_empty()
+                    || package.starts_with(['-', '.'])
+                    || package.contains(|c: char| c.is_whitespace() || c == '=')
+                {
+                    bail!("invalid package name {package:?}");
+                }
+                describe(&mut cmd.description, &format!(" {package}"));
+                cmd.args.push(package);
+                continue;
+            }
             if self.provider == "go" {
                 if package.starts_with('-')
                     || matches!(package.as_str(), "all" | "std" | "cmd" | "go" | "toolchain")
@@ -824,6 +850,11 @@ impl ProjectLock {
         project: &Path,
         members: &[PathBuf],
     ) -> Result<DepsCommand> {
+        if self.security.is_some() {
+            bail!(
+                "a workspace whose projects have a lockfile each cannot update only the packages with an advisory"
+            );
+        }
         let base = workspace.canonicalize()?;
         let mut args = vec![
             "install".to_string(),
@@ -1410,6 +1441,7 @@ pub(in crate::cli) async fn discover(only: Option<&str>, age: Option<&str>) -> R
             age_exclude: BTreeSet::new(),
             fixes: Default::default(),
             limits: Default::default(),
+            security: None,
             selected: vec![],
             within_major: false,
             majors: None,
@@ -1523,6 +1555,9 @@ pub(in crate::cli) async fn run_all(
         if let Some(lock) = lock.without_gone_gems()? {
             run_updates(&[lock], &[], pr).await?;
         }
+    }
+    for lock in &upgrades.locks {
+        lock.report_left()?;
     }
     Ok(verified)
 }
@@ -1666,7 +1701,7 @@ pub(in crate::cli) async fn run_updates(
             if kept != updated && std::fs::read_to_string(&lock.lockfile)? == updated {
                 crate::file::write_atomic(&lock.lockfile, &kept)?;
             }
-        } else if lock.provider == "npm" && !lock.limits.is_empty() {
+        } else if lock.provider == "npm" && (lock.security.is_some() || !lock.limits.is_empty()) {
             lock.update_npm(cmd, &env, &remove, execute).await?;
         } else if lock.provider == "uv" {
             lock.update_uv(&cmd, execute).await?;
@@ -1737,5 +1772,54 @@ mod tests {
         );
         // An empty one means no exceptions, also to aube.
         assert_eq!(own(&[(AGE_EXCEPTIONS, ""), lower]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn an_update_for_advisories_names_its_packages() {
+        let lock = |provider, args: &[&str]| ProjectLock {
+            manifest: "manifest".into(),
+            lockfile: "lockfile".into(),
+            provider,
+            age_exclude: Default::default(),
+            fixes: Default::default(),
+            security: Some(Default::default()),
+            selected: vec![],
+            within_major: false,
+            majors: None,
+            limits: Default::default(),
+            cutoff: None,
+            command: DepsCommand {
+                inline: false,
+                program: provider.into(),
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                env: Default::default(),
+                cwd: None,
+                description: args.join(" "),
+            },
+        };
+        let select = |mut lock: ProjectLock, packages: &[&str]| {
+            let packages = packages.iter().map(|p| p.to_string()).collect();
+            lock.select(packages).map(|()| lock.command)
+        };
+        let uv = select(lock("uv", &["lock", "--upgrade"]), &["a", "b"]).unwrap();
+        assert_eq!(
+            uv.args,
+            ["lock", "--upgrade-package=a", "--upgrade-package=b"]
+        );
+        assert_eq!(uv.description, uv.args.join(" "));
+
+        let update = ["aube", "update", "--no-save", "--lockfile-only"];
+        let mut npm = select(lock("npm", &update), &["@acme/a", "b"]).unwrap();
+        assert_eq!(
+            npm.args[2..],
+            ["--no-save", "--lockfile-only", "@acme/a", "b"]
+        );
+        // An install would add the packages it names.
+        install_instead_of_update(&mut npm);
+        assert_eq!(npm.args, ["aube", "install", "--lockfile-only"]);
+
+        for name in ["", "-g", "./a", "a b", "a=1"] {
+            assert!(select(lock("npm", &update), &[name]).is_err(), "{name:?}");
+        }
     }
 }

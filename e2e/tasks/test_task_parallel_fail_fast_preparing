@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# A task whose command is still being prepared when another task fails is stopped too,
+# although it has no process yet for the failure to reach. `fail` waits for the other
+# task to get that far, so a slow machine cannot change the order.
+
+cat <<'TOML' >mise.toml
+[tasks.fail]
+run = "until test -e preparing-began; do sleep 0.1; done; exit 1"
+
+[tasks.preparing]
+env = { SLOW = "{{ exec(command='touch preparing-began; sleep 2') }}" }
+run = "touch preparing-ran; sleep 30"
+TOML
+
+SECONDS=0
+assert_fail "mise run --report-file report.json --jobs 2 fail ::: preparing" "task failed"
+[ "$SECONDS" -lt 20 ] || fail "the run waited ${SECONDS}s for a task that should not have started"
+assert_fail "test -e preparing-ran"
+assert "jq -r '.tasks | sort_by(.name)[] | .name + \" \" + .status' report.json" \
+  $'fail failed\npreparing cancelled'
+
+# The same between two entries of a task's `run`: the first one outlives the SIGTERM.
+cat <<'TOML' >mise.toml
+[tasks.fail]
+run = "until test -e first-began; do sleep 0.1; done; exit 1"
+
+[tasks.sequence]
+run = ["trap '' TERM; touch first-began; sleep 2; touch first-ran", "touch second-ran; sleep 30"]
+TOML
+
+SECONDS=0
+assert_fail "mise run --jobs 2 fail ::: sequence" "task failed"
+[ "$SECONDS" -lt 20 ] || fail "the run waited ${SECONDS}s for an entry that should not have started"
+assert "test -e first-ran"
+assert_fail "test -e second-ran"
+
+# Cleanup owed to a task that ran still starts after another task has failed.
+cat <<'TOML' >mise.toml
+[tasks.fail]
+run = "until test -e work-began; do sleep 0.1; done; exit 1"
+
+[tasks.work]
+run = "touch work-began; sleep 30"
+depends_post = ["cleanup"]
+
+[tasks.cleanup]
+env = { SLOW = "{{ exec(command='sleep 1') }}" }
+run = "touch cleanup-ran"
+
+[tasks.goes_on]
+run = ["sleep 1", "touch goes-on-ran"]
+TOML
+
+assert_fail "mise run --jobs 2 fail ::: work" "task failed"
+assert "test -e cleanup-ran"
+
+# `--continue-on-error` lets the other tasks finish.
+assert_fail "mise run --continue-on-error --jobs 2 fail ::: goes_on" "task failed"
+assert "test -e goes-on-ran"

@@ -8,8 +8,9 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock as Lazy, Mutex};
 
 use itertools::Itertools;
-use jdx_err::Result;
+use jdx_err::{Result, WrapErr, bail};
 use regex::Regex;
+use semver::{Version, VersionReq};
 
 use super::{ProjectLock, group::planning_env};
 use crate::audit::{self, Advisory, OsvPackage, Release};
@@ -34,6 +35,8 @@ pub(super) struct Fixes {
     pub affected: BTreeSet<(String, String)>,
     /// The ones of those that an older version may be better than.
     pub worse: BTreeSet<(String, String)>,
+    /// Whether every public package was looked up.
+    pub is_complete: bool,
 }
 
 impl Fixes {
@@ -63,12 +66,13 @@ type Locked = (OsvPackage, String);
 
 /// The versions the lockfile at `path` holds of packages from public
 /// registries, whose names OSV can be asked about. Only the packages `wanted`
-/// names, if it names any.
+/// names, if it names any. Also whether that is all of them: false when nothing said
+/// whether some are public.
 async fn locked(
     path: &Path,
     contents: &str,
     wanted: Option<&BTreeSet<String>>,
-) -> Result<BTreeSet<(String, String, &'static str)>> {
+) -> Result<(BTreeSet<(String, String, &'static str)>, bool)> {
     let packages = public_packages(path, contents)?
         .into_iter()
         .filter(|(name, ..)| wanted.is_none_or(|wanted| wanted.contains(name)))
@@ -84,12 +88,13 @@ async fn locked(
         false => None,
     };
     let private = private.and_then(|patterns| module_globs(&patterns));
+    let knows_modules = !has(Source::Go) || private.is_some();
     let npm = packages
         .iter()
         .filter(|(.., source)| *source == Source::Npm);
     let npm: BTreeSet<_> = npm.map(|(name, ..)| name.clone()).collect();
-    let npm = match npm.is_empty() {
-        true => npm,
+    let (npm, knows_npm) = match npm.is_empty() {
+        true => (npm, true),
         false => public_npm_names(&env, &removed, path, npm).await?,
     };
     let ecosystem = |name: &str, source| match source {
@@ -106,13 +111,11 @@ async fn locked(
         Source::Npm => npm.contains(name).then_some("npm"),
         Source::GitHub => None,
     };
-    Ok(packages
-        .into_iter()
-        .filter_map(|(name, version, source)| {
-            let ecosystem = ecosystem(&name, source)?;
-            Some((name, version, ecosystem))
-        })
-        .collect())
+    let packages = packages.into_iter().filter_map(|(name, version, source)| {
+        let ecosystem = ecosystem(&name, source)?;
+        Some((name, version, ecosystem))
+    });
+    Ok((packages.collect(), knows_modules && knows_npm))
 }
 
 /// How many elements of a module's path a pattern is for, and what they match.
@@ -219,8 +222,8 @@ pub(in crate::cli) async fn fixed(path: &Path, before: &str, after: &str) -> Res
     let new: BTreeSet<_> = public_packages(path, after)?.into_iter().collect();
     let moved = old.symmetric_difference(&new);
     let moved = moved.map(|(name, ..)| name.clone()).collect();
-    let old = locked(path, before, Some(&moved)).await?;
-    let new = locked(path, after, Some(&moved)).await?;
+    let (old, _) = locked(path, before, Some(&moved)).await?;
+    let (new, _) = locked(path, after, Some(&moved)).await?;
     // One that now comes from elsewhere cannot be looked up, so nothing says that
     // it does not have the advisory too.
     let known: BTreeSet<_> = new
@@ -312,6 +315,192 @@ impl ProjectLock {
         }
     }
 
+    /// Has the update move only packages with an advisory. Unlike for the release
+    /// age, a failed lookup is an error: nothing says there are none.
+    pub(super) async fn only_vulnerable(&mut self) -> Result<()> {
+        if offline() {
+            bail!("mise is offline, so it cannot look up advisories");
+        }
+        self.fixes = self
+            .look_up_fixes()
+            .await
+            .wrap_err_with(|| format!("looking up advisories for {}", self.lockfile.display()))?;
+        self.security = Some(BTreeSet::new());
+        Ok(())
+    }
+
+    /// The names of the packages with an advisory.
+    pub(super) fn vulnerable(&self) -> BTreeSet<String> {
+        let affected = self.fixes.affected.iter();
+        affected.map(|(name, _)| name.clone()).collect()
+    }
+
+    /// The releases of `name` that fix an advisory.
+    pub(super) fn fixes_of(&self, name: &str) -> impl Iterator<Item = &Release> {
+        self.fixes.releases.get(name).into_iter().flatten()
+    }
+
+    /// Whether a bump may raise the requirement `current` of `name` to `version`. An
+    /// update for advisories raises only one that a version with an advisory is
+    /// locked for, to a fix later than that version or past it, and stays with the
+    /// version's own line when that has one. With several such versions, one that needs
+    /// another line is enough to leave it. What else is locked, for other packages, says
+    /// nothing about it.
+    pub(super) fn may_bump_to(&self, name: &str, current: &str, version: &str) -> bool {
+        if self.security.is_none() {
+            return true;
+        }
+        let is_for = |version: &str| {
+            let Ok(Version {
+                major,
+                minor,
+                patch,
+                ..
+            }) = Version::parse(version)
+            else {
+                return false;
+            };
+            // `1.2.3` is only that version for npm, and `^1.2.3` for Cargo.
+            if self.provider == "npm" {
+                nodejs_semver::Range::parse(current)
+                    .is_ok_and(|range| range.satisfies(&(major, minor, patch).into()))
+            } else {
+                VersionReq::parse(current)
+                    .is_ok_and(|range| range.matches(&Version::new(major, minor, patch)))
+            }
+        };
+        let Some(version) = self.release(version) else {
+            return false;
+        };
+        let has_fix = |locked: &Release| {
+            // An older fix is one for another locked version.
+            let later = || self.fixes_of(name).filter(|fix| *fix > locked);
+            let is_near = later().any(|fix| fix.is_same_line(locked));
+            later().any(|fix| *fix <= version) && (!is_near || version.is_same_line(locked))
+        };
+        let affected = self.fixes.affected.iter();
+        let mut affected = affected
+            .filter(|(n, locked)| n == name && is_for(locked))
+            .filter_map(|(_, version)| self.release(version));
+        affected.any(|locked| has_fix(&locked))
+    }
+
+    /// Has an update for advisories, which Cargo or embedded aube makes, not move
+    /// `names` to a release that has one itself. They would take the newest that the
+    /// requirement lets in, also past the fix.
+    pub(super) async fn refuse_vulnerable(&mut self, names: &[String]) -> Result<()> {
+        let (env, removed) = planning_env().await?;
+        let registry_root = self.dependencies()?.registry_root;
+        let mut releases = vec![];
+        for name in names {
+            let locked = self.fixes.affected.iter().filter(|(n, _)| n == name);
+            let Some(oldest) = locked.filter_map(|(_, v)| self.release(v)).min() else {
+                continue;
+            };
+            let versions = self
+                .eligible_versions(name, &env, &removed, &registry_root)
+                .await?;
+            // A fix was checked: what it has, if anything, the locked version has too.
+            let later = versions.into_iter().filter(|version| {
+                !self.is_fix(name, version) && self.release(version).is_some_and(|v| v > oldest)
+            });
+            let package = OsvPackage::new(self.ecosystem(), name.clone());
+            releases.extend(later.map(|version| (package.clone(), version)));
+        }
+        let ids = audit::advisory_ids(&releases).await?;
+        let vulnerable = releases.into_iter().zip(ids);
+        let vulnerable = vulnerable.filter(|(_, ids)| !ids.is_empty());
+        Arc::make_mut(&mut self.limits)
+            .refuse(vulnerable.map(|((package, version), _)| (package.name, version)));
+        Ok(())
+    }
+
+    /// Whether every version of `name` in `contents`, a later version of its
+    /// lockfile, is a fix or has no advisory.
+    pub(super) async fn is_fixed_in(&self, name: &str, contents: &str) -> Result<bool> {
+        let Some(others) = self.others_in(name, contents) else {
+            return Ok(false);
+        };
+        if others.is_empty() {
+            return Ok(true);
+        }
+        // They can have an advisory that no version in the checkout has.
+        let wanted = BTreeSet::from([name.to_string()]);
+        let (known, _) = locked(self.listing(), contents, Some(&wanted)).await?;
+        let known = osv(known).into_iter().filter(|(_, v)| others.contains(v));
+        let known = known.collect_vec();
+        // One that is not public cannot be looked up.
+        let is_public = |version: &String| known.iter().any(|(_, v)| v == version);
+        if !others.iter().all(is_public) {
+            return Ok(false);
+        }
+        let ids = audit::advisory_ids(&known).await?;
+        Ok(ids.iter().all(Vec::is_empty))
+    }
+
+    /// The versions of `name` in `contents` that are not known to be fixes. None
+    /// when one is known to have an advisory, or it cannot be read.
+    pub(super) fn others_in(&self, name: &str, contents: &str) -> Option<BTreeSet<String>> {
+        let packages = all_packages(self.listing(), contents).ok()?;
+        let versions = packages.iter().filter(|(package, _)| package == name);
+        let versions = versions.map(|(_, version)| version).collect_vec();
+        if versions.iter().any(|v| self.is_vulnerable(name, v)) {
+            return None;
+        }
+        // Another registry can have a version that is not the release with the fix.
+        let public = public_packages(self.listing(), contents).ok()?;
+        let is_public = |version: &str| {
+            let mut public = public.iter();
+            public.any(|(package, v, _)| package == name && v == version)
+        };
+        let others = versions
+            .into_iter()
+            .filter(|v| !(self.is_fix(name, v) && is_public(v)));
+        let others = others.map(|v| osv_version(self.ecosystem(), v).to_string());
+        Some(others.collect())
+    }
+
+    fn is_vulnerable(&self, name: &str, version: &str) -> bool {
+        let version = osv_version(self.ecosystem(), version);
+        self.fixes
+            .affected
+            .contains(&(name.to_string(), version.to_string()))
+    }
+
+    /// Warns about the fixes that an update for advisories could not take.
+    pub(super) fn report_left(&self) -> Result<()> {
+        let Some(names) = &self.security else {
+            return Ok(());
+        };
+        let path = self.listing();
+        for (name, version) in all_packages(path, &std::fs::read_to_string(path)?)? {
+            if !names.contains(&name) || !self.is_vulnerable(&name, &version) {
+                continue;
+            }
+            let locked = self.release(&version);
+            let fix = self
+                .fixes_of(&name)
+                .find(|fix| Some(*fix) > locked.as_ref());
+            if let Some(fix) = fix {
+                warn!(
+                    "{name} {version} has an advisory that {fix} fixes, but a requirement or the release age holds that back"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Why the limits hold back every fix of `name`, if they do.
+    pub(super) fn limited(&self, name: &str) -> Option<&'static str> {
+        if self.limits.excludes(name) {
+            return Some("exclude_packages leaves it out");
+        }
+        let mut fixes = self.fixes_of(name).peekable();
+        let is_limited =
+            fixes.peek().is_some() && !fixes.any(|fix| self.limits.allows_from(name, fix));
+        is_limited.then_some("allowed_versions does not take that release")
+    }
+
     async fn look_up_fixes(&self) -> Result<Arc<Fixes>> {
         // Planning a group reads the same lockfile for each of its pull requests.
         static FOUND: Lazy<Mutex<HashMap<String, Arc<Fixes>>>> = Lazy::new(Default::default);
@@ -321,7 +510,8 @@ impl ProjectLock {
         if let Some(fixes) = FOUND.lock().unwrap().get(&key) {
             return Ok(fixes.clone());
         }
-        let locked = osv(locked(path, &contents, None).await?);
+        let (locked, is_complete) = locked(path, &contents, None).await?;
+        let locked = osv(locked);
         let ids = audit::advisory_ids(&locked).await?;
         let known = details(&ids).await?;
         let held = |ids: &Vec<String>| -> Vec<Advisory> {
@@ -389,6 +579,7 @@ impl ProjectLock {
             kept,
             affected,
             worse,
+            is_complete,
             ..Default::default()
         };
         for _ in 0..MAX_ROUNDS {
@@ -572,7 +763,7 @@ fn first_fix(
 }
 
 /// OSV's name for the ecosystem of actions.
-const ACTIONS: &str = "GitHub Actions";
+pub(super) const ACTIONS: &str = "GitHub Actions";
 
 /// What OSV knows about actions. It does not match their versions itself, so
 /// this holds every advisory there is, which also tells it no action's name.
@@ -630,6 +821,18 @@ impl ActionAdvisories {
             None => advisory.affects(package, &first),
         };
         self.0.iter().filter(affects).cloned().collect()
+    }
+
+    /// Whether it cannot be told if an action at `version`, such as a commit without a
+    /// comment, has one of the advisories there are for it.
+    pub(super) fn is_unknown(&self, name: &str, version: &str) -> bool {
+        let package = action_package(name);
+        Release::parse(ACTIONS, version).is_none() && self.0.iter().any(|a| a.is_about(&package))
+    }
+
+    /// Whether `version` of the action `name` has an advisory.
+    pub(super) fn is_affected(&self, name: &str, version: &str) -> bool {
+        !self.affecting(&action_package(name), version).is_empty()
     }
 
     /// What [`fixed_actions`] tells.
@@ -919,6 +1122,10 @@ mod tests {
         // GitHub ignores the case of a name, and advisories are for repositories.
         assert_eq!(fix("Acme/Scan/init", "v3.27.0"), "Acme/Scan@3.28.3");
         assert_eq!(fix("acme/files", "main"), "");
+        assert!(known.is_unknown("Acme/files", "main"));
+        assert!(!known.is_unknown("acme/files", "v45"));
+        // There is nothing to know about one without advisories.
+        assert!(!known.is_unknown("acme/other", "main"));
         // The fix has an advisory of its own.
         assert_eq!(fix("acme/bad", "v1.0.0"), "");
         // So it has for an older version in use, however that one spells the name.
@@ -965,6 +1172,7 @@ mod tests {
                 ..Default::default()
             }),
             cutoff: None,
+            security: None,
             limits: Default::default(),
             selected: vec![],
             within_major: false,
