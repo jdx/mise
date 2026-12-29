@@ -5183,7 +5183,8 @@ With --upgrade-pr, the workflow instead runs `mise upgrade --pr` every Monday
 and on manual dispatch, through jdx/mise-action/upgrade. That opens pull requests for the project's tools, each
 package manager's dependencies, GitHub Actions and Docker images, or for the
 `[upgrade_prs]` groups when mise.toml has some, and --daily-group runs some
-groups on the other days too. With --task, for a mise.toml without groups,
+groups on the other days too. --daily-security adds a daily run that only
+updates packages with a known vulnerability. With --task, for a mise.toml without groups,
 it keeps one pull request open with the newest versions of the tools
 instead, and of the dependencies with --deps, which the task must pass
 before it is opened or updated.
@@ -5221,6 +5222,13 @@ GitHub starts no workflows for pull requests opened with the workflow's own GITH
         }
         flag --daily-group help="Also run the `[upgrade_prs]` groups whose names match this glob, or a comma-separated list of them, on the other days of the week (repeatable)" var=#true requires=--upgrade-pr {
             arg <GLOB>
+        }
+        flag --daily-security help="Also run every day for packages with a known vulnerability only, which get pull requests of their own" requires=--upgrade-pr {
+            long_help #"""
+Also run every day for packages with a known vulnerability only, which get pull requests of their own
+
+That run is `mise upgrade --pr --pr-security`.
+"""#
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise generate github-action" help="Print a workflow that runs the ci task"
@@ -6425,6 +6433,11 @@ or moved yourself does not. Outputs built by earlier mise versions are
 never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
 MISE_NIX_ROOT is never cleaned.
 
+It also removes the sources and tools it kept of local builds that
+nothing used for seven days, once a build of the same package from other
+sources was used later or the project's folder is gone. An --out-link to
+its output keeps them.
+
 An older mise sharing the root does not record what it links or reuses.
 Before cleanup runs again, repeat those builds with --out-link using this
 version, or set MISE_NIX_AUTO_GC=0.
@@ -6678,15 +6691,20 @@ substitute and record a fresh receipt.
 [experimental] Reclaim unreferenced signed objects in mise-managed Nix stores
 
 Only dedicated stores mise created. Requires a reliable clock and
-exclusive use by registry-aware clients. Does not remove installed tools
-or flake data. A first observation starts seven days of grace. Each run
+exclusive use by registry-aware clients. Does not remove installed tools.
+A first observation starts seven days of grace. Each run
 removes up to 32 objects per store. Use --dry-run to count unowned
 objects before grace and batch limits, without advancing the timer.
 
+Also removes and lists the sources and tools that mise kept of old local
+flake builds. They are old if nothing used them for seven days, and a build
+of the same package or shell from other sources was used later or the
+project's folder is gone. An --out-link to the output keeps them.
+
 After Nix installs and tool removals, mise also checks eligible stores
-it created, removing up to eight objects per store per day. After
-`mise nix build`, it likewise removes unused build outputs. Set
-MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
+it created, removing up to eight objects per store per day. Then, and
+after `mise nix build`, it likewise removes unused build outputs and old
+local builds. Set MISE_NIX_AUTO_GC=0 to disable automatic cleanup.
 """#
             flag "-n --dry-run" help="Count unowned objects without removing anything or advancing the timer"
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -7613,10 +7631,10 @@ Uses uv and embedded aube's age policies. Checks new Cargo.lock entries against 
             long_help #"""
 Raise requirements and Terraform constraints, advance Docker tags or allow major GitHub Actions and submodule updates
 
-Requires an explicit provider. Keeps bare Cargo requirements that already accept the new release. Skips path, git and, except for Terraform, complex ranges. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
+Requires an explicit provider. Keeps bare Cargo requirements, and any in pyproject.toml and a Gemfile, that already accept the new release. Skips path, git and, except for Bundler, Terraform and uv, complex ranges. Bundler runs the Gemfile to find the releases, and uv can run the build code of a package that has no wheel, also with --dry-run. Moves Go modules to new major versions, which have paths of their own, and changes the imports to match.
 """#
         }
-        flag --package help="Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
+        flag --package help="Select packages for Bundler, Cargo, Go, Composer, NuGet, Maven, Gradle, uv, submodules, Nix inputs, Terraform, planners or --bump (repeatable)" var=#true {
             arg <NAME>
         }
         flag --exclude-path help="Skip this project-relative file or directory with nuget, maven, gradle, docker, kubernetes, helm or terraform (repeatable)" var=#true {
@@ -7626,7 +7644,7 @@ Requires an explicit provider. Keeps bare Cargo requirements that already accept
             long_help #"""
 Leave a package, GitHub Action, Docker image, Helm chart, git submodule, Nix flake input, or Terraform provider or module as it is (repeatable)
 
-A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. uv and custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
+A glob for Cargo, npm, Go, Bundler, Composer, NuGet, Maven, Gradle, uv and planners, such as `aws-*`, and an exact name for github-actions, docker, kubernetes, helm, git-submodule, nix and terraform. An update that would still move the package, because another one needs a newer release of it, fails and leaves the lockfile alone. Custom `run` commands cannot leave a package out. Cargo needs 1.97 or newer.
 """#
             arg <NAME>
         }
@@ -10672,6 +10690,14 @@ With --pr, only redo open pull requests that have merge conflicts
 
 Update pull requests can change the same files, so merging one can leave another with conflicts. This redoes those from the checkout and leaves every other pull request as it is. It opens none. As in any run, a branch with commits mise did not make is left alone. The workflow `mise generate github-action --upgrade-pr` writes runs this after each push to the default branch.
 """#
+    }
+    flag --pr-security help="With --pr, only update packages that have a known vulnerability" requires=--pr {
+        long_help #"""
+With --pr, only update packages that have a known vulnerability
+
+Each group opens a pull request with the packages that an advisory on OSV.dev affects and a release fixes, on a branch of its own that ends in `--security`, or in `--security--<provider>/<package>` for a breaking update that the group separates. The group's regular pull requests stay as they are, and an update one of them has already is left out. The group's settings apply, and a fix that one of them holds back is reported. Only cargo, npm, uv, bundler, go and github-actions packages are looked up; for tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr --daily-security` writes runs this every day.
+"""#
+        conflicts "--pr-rebase" "--pr-conflicts"
     }
     flag --pr-base help="Branch the pull request targets [default: the current branch]" requires=--pr {
         arg <BRANCH>

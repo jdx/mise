@@ -2,11 +2,13 @@
 //! A Cargo workspace and its members may be siblings inside the same repository.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use jdx_err::{Result, WrapErr, bail};
+use regex::{Captures, Regex};
 use toml::Value;
 
-use super::ProjectLock;
+use super::{ProjectLock, submodules};
 
 impl ProjectLock {
     pub(in crate::cli) fn manifests(&self, repo: &Path) -> Result<Vec<PathBuf>> {
@@ -109,6 +111,100 @@ impl ProjectLock {
         }
         Ok(files)
     }
+
+    /// Fails when git does not have a file that updating this project reads. A
+    /// bump runs the package manager before the pull request looks at that, and
+    /// Bundler runs the Gemfiles.
+    pub(super) fn check_committed(&self) -> Result<()> {
+        let dir = self.manifest.parent().expect("absolute manifest path");
+        let run = |dir: &Path, args: &[&str], paths: &[&Path]| {
+            let mut cmd = submodules::git(dir);
+            cmd.args(args).args(paths);
+            let output = submodules::output(&mut cmd)?;
+            submodules::text(&mut cmd, output)
+        };
+        let repo = run(dir, &["rev-parse", "--show-toplevel"], &[])?;
+        let repo = dunce::canonicalize(repo)?;
+        let mut files = BTreeSet::new();
+        let mut inputs = self.manifests(&repo)?;
+        match self.provider {
+            "bundler" => {
+                let project = dunce::canonicalize(dir)?;
+                let is_ruby = |path: &&PathBuf| !path.ends_with(".bundle/config");
+                let named = inputs.iter().filter(is_ruby);
+                let named = named.map(|path| {
+                    let dir = dunce::canonicalize(path.parent().expect("absolute Gemfile path"))?;
+                    ruby_files(&dir.join(path.file_name().expect("a file")), &project)
+                });
+                let named = named.collect::<Result<Vec<_>>>()?.concat();
+                for path in &named {
+                    check_input_path(path, &repo)?;
+                }
+                inputs.extend(named);
+            }
+            "uv" => {
+                let names = [".python-version", ".python-versions"].iter();
+                let project = dunce::canonicalize(dir)?;
+                let paths = names.map(|name| project.join(name));
+                for path in paths.filter(|path| path.is_file()) {
+                    check_input_path(&path, &repo)?;
+                    inputs.push(path);
+                }
+            }
+            _ => {}
+        }
+        // The bump starts from what it has.
+        if self.lockfile.exists() {
+            inputs.push(self.lockfile.clone());
+        }
+        for file in inputs {
+            // A checkout needs the links on the way, too.
+            links(&file, &repo, &mut files)?;
+            let real = dunce::canonicalize(&file)
+                .wrap_err_with(|| format!("reading {}", file.display()))?;
+            let path = real.strip_prefix(&repo);
+            let path =
+                path.wrap_err_with(|| format!("{} is outside the repository", file.display()))?;
+            files.insert(path.to_owned());
+        }
+        for file in &files {
+            let args = [
+                "--literal-pathspecs",
+                "ls-files",
+                "--recurse-submodules",
+                "--",
+            ];
+            // One that is only staged is not in a commit yet.
+            let staged = [
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=A",
+                "HEAD",
+                "--",
+            ];
+            // Nor is one that `git add -N` only announced.
+            let announced = [
+                "--literal-pathspecs",
+                "diff",
+                "--name-only",
+                "--diff-filter=A",
+                "--",
+            ];
+            if run(&repo, &args, &[file])?.is_empty()
+                || !run(&repo, &staged, &[file])?.is_empty()
+                || !run(&repo, &announced, &[file])?.is_empty()
+            {
+                bail!(
+                    "commit {} before updating {} in a pull request",
+                    file.display(),
+                    self.lockfile.display()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn read(path: &Path) -> Result<toml::Table> {
@@ -117,6 +213,27 @@ fn read(path: &Path) -> Result<toml::Table> {
         .wrap_err_with(|| format!("reading {}", path.display()))?
         .parse()
         .map_err(|_| jdx_err::err!("failed to parse {}", path.display()))
+}
+
+/// Adds the symlinks in `repo` that `path` leads through, from its root.
+fn links(path: &Path, repo: &Path, found: &mut BTreeSet<PathBuf>) -> Result<()> {
+    for part in path.ancestors() {
+        let (Some(name), Some(dir)) = (part.file_name(), part.parent()) else {
+            continue;
+        };
+        if !part.is_symlink() {
+            continue;
+        }
+        let dir = dunce::canonicalize(dir)?;
+        let link = dir.join(name);
+        // One outside, such as the way to the repository, is not the project's.
+        if let Ok(relative) = link.strip_prefix(repo)
+            && found.insert(relative.to_owned())
+        {
+            links(&dir.join(std::fs::read_link(&link)?), repo, found)?;
+        }
+    }
+    Ok(())
 }
 
 // Git must be able to recreate the name the resolver actually opens.
@@ -131,13 +248,76 @@ fn check_input_path(path: &Path, repo: &Path) -> Result<()> {
     Ok(())
 }
 
+// Strings without Ruby in them, and comments.
+static INERT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"'((?:[^'\\]|\\.)*)'|"((?:[^"\\#]|\\.|#[^{"])*)"|#.*$"#).unwrap()
+});
+// What can start a literal that only Ruby can tell from code. A quote in that,
+// or Ruby in a string, makes it unclear what else on the line is a string.
+static UNCLEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["'`/%?]"#).unwrap());
+
+// Literals that end on their line, and comments.
+static CLOSED: LazyLock<Regex> = LazyLock::new(|| {
+    // Any punctuation can be around one with a percent sign.
+    let same = r##"!"#$%&'*+,-./:;?@^_`|~"##.chars().map(|mark| {
+        let mark = format!(r"\x{:02x}", mark as u32);
+        format!("|%[a-zA-Z]?{mark}[^{mark}]*{mark}")
+    });
+    // Without a letter, that is an assignment.
+    let same: String = same.chain(["|%[a-zA-Z]=[^=]*=".to_string()]).collect();
+    let brackets = concat!(
+        r#"'(?:[^'\\]|\\.)*'|"(?:#\{[^{}]*\}|[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`"#,
+        r"|%[a-zA-Z]?(?:\[[^\[\]]*\]|\([^()]*\)|\{[^{}]*\}|<[^<>]*>)",
+    );
+    let others = r"|/[^\s/\\](?:[^/\\]|\\.)*/|#.*$";
+    Regex::new(&format!("{brackets}{same}{others}")).unwrap()
+});
+static HEREDOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<<[~-]?['\w]").unwrap());
+// What starts a literal, where those that end on the line are gone.
+static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["'`]|%(?:[a-zA-Z]=|[a-zA-Z]?[^\w\s=])|(?:^|[\s(,=~])/(?:\S|$)"#).unwrap()
+});
+
+// The lines of a Ruby file, each with where it starts, without its block comments and
+// what follows the code.
+// After a literal that goes on over several lines, these can be part of it, and then
+// all lines count.
+pub(super) fn ruby_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut lines = vec![];
+    let (mut in_comment, mut in_string) = (false, false);
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let at = start;
+        start += line.len();
+        let line = line.trim_end_matches(['\n', '\r']);
+        if in_comment {
+            in_comment = !line.starts_with("=end");
+            continue;
+        }
+        if !in_string && line == "__END__" {
+            break;
+        }
+        if !in_string && line.starts_with("=begin") {
+            in_comment = true;
+            continue;
+        }
+        let code = CLOSED.replace_all(line, "''");
+        in_string |= HEREDOC.is_match(&code) || OPEN.is_match(&code.replace("''", ""));
+        lines.push((at, line));
+    }
+    lines
+}
+
 // Follow literal includes without evaluating project Ruby during discovery.
 fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
-    static INCLUDE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"^eval_gemfile\s*\(?\s*(?:'([^'\\]+)'|"([^"\\#]+)")\s*\)?\s*(?:#.*)?$"#)
+    static INCLUDE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^eval_gemfile\s*\(?\s*(?:'([^'\\]+)'|"([^"\\#]+)")\s*\)?\s*(?:#.*)?$"#)
             .unwrap()
     });
-    for line in std::fs::read_to_string(path)?.lines().map(str::trim) {
+    for line in ruby_lines(&std::fs::read_to_string(path)?)
+        .into_iter()
+        .map(|(_, line)| line.trim())
+    {
         if !line
             .strip_prefix("eval_gemfile")
             .is_some_and(|rest| rest.starts_with('(') || rest.starts_with(char::is_whitespace))
@@ -160,6 +340,78 @@ fn gemfiles(path: &Path, files: &mut Vec<PathBuf>, repo: &Path) -> Result<()> {
         files.push(included);
     }
     Ok(())
+}
+
+// The files with a Ruby version that a Gemfile names. Bundler has them next to it,
+// and before 2.5 next to the project's own, in `root`. Which release runs is not
+// known here, so both count. Fails for a name that has to be computed, and for an
+// include that `gemfiles` does not see.
+fn ruby_files(path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
+    static INCLUDE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\beval_gemfile\b").unwrap());
+    static MAYBE_RUBY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bruby[\s({].*(?:\bfile\b|[,\\]\s*$)").unwrap());
+    // The arguments can go on over several lines. Strings are numbers here.
+    static RUBY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)(?:^|[^\w:.@$])ruby[\s({*\\]+(?:[^;\n,]*,[\s{*\\]*)*(?:file:|:file\s*=>)\s*(?:<(\d+)>[ \t]*(?:[,;)}]|$|if\b|unless\b|end\b))?",
+        )
+        .unwrap()
+    });
+    // Arguments that are computed can have a file in them.
+    static COMPUTED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)(?:^|[^\w:.@$])ruby(?:[ \t]*\([\s\\]*|[ \t]+)(?:[^;\n,]*,[\s\\]*)*[\s({*\\]*\*\s*[\w(@$:]").unwrap()
+    });
+    let mut strings = vec![];
+    let mut code = String::new();
+    for (_, line) in ruby_lines(&std::fs::read_to_string(path)?) {
+        let read = INERT.replace_all(line, |found: &Captures| {
+            let Some(string) = found.get(1).or_else(|| found.get(2)) else {
+                return String::new();
+            };
+            strings.push(string.as_str().to_string());
+            format!("<{}>", strings.len() - 1)
+        });
+        let unclear = UNCLEAR.is_match(&read);
+        let mut includes = INCLUDE.find_iter(if unclear { line.trim() } else { read.trim() });
+        if includes.any(|found| found.start() > 0) {
+            bail!(
+                "expected eval_gemfile at the start of a line in {}",
+                path.display()
+            );
+        }
+        if unclear && MAYBE_RUBY.is_match(line) {
+            bail!(
+                "could not tell which file ruby reads from this line in {}: {}",
+                path.display(),
+                line.trim()
+            );
+        }
+        code.push_str(&read);
+        code.push('\n');
+    }
+    if COMPUTED.is_match(&code) {
+        bail!(
+            "expected ruby without computed arguments in {}",
+            path.display()
+        );
+    }
+    let mut files = vec![];
+    for found in RUBY.captures_iter(&code) {
+        let name = found
+            .get(1)
+            .and_then(|at| at.as_str().parse::<usize>().ok());
+        let name = name.and_then(|at| strings.get(at));
+        let Some(name) = name.filter(|name| !name.contains('\\')) else {
+            bail!(
+                "expected ruby with the literal name of a file in {}",
+                path.display()
+            );
+        };
+        let paths = path.parent().into_iter().chain([root]);
+        let paths = paths.map(|dir| dir.join(name));
+        files.extend(paths.filter(|path| path.is_file()));
+    }
+    Ok(files)
 }
 
 // Bundler records local sources in PATH sections. The Gemfile is Ruby,
@@ -540,5 +792,133 @@ fn uv_local_source(path: PathBuf, files: &mut Vec<PathBuf>) {
                 .into_iter()
                 .filter(|file| file.is_file()),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_links_that_lead_to_a_file_count() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("app/real")).unwrap();
+        std::fs::write(repo.join("app/real/pyproject.toml"), "").unwrap();
+        symlink("../second", repo.join("app/alias")).unwrap();
+        symlink("app/real", repo.join("second")).unwrap();
+        symlink(&repo, root.join("outside")).unwrap();
+        let found = |path: PathBuf| {
+            let mut found = BTreeSet::new();
+            links(&path, &repo, &mut found).unwrap();
+            found.into_iter().collect::<Vec<_>>()
+        };
+        let aliases = [PathBuf::from("app/alias"), "second".into()];
+        assert_eq!(found(repo.join("app/alias/pyproject.toml")), aliases);
+        assert_eq!(
+            found(root.join("outside/app/../app/alias/pyproject.toml")),
+            aliases
+        );
+        assert!(found(root.join("outside/app/real/pyproject.toml")).is_empty());
+    }
+
+    #[test]
+    fn a_gemfile_names_the_other_files_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let version = nested.join("version.txt");
+        std::fs::write(&version, "3.4.1").unwrap();
+        let gemfile = nested.join("Gemfile");
+        let read = |text: &str| {
+            std::fs::write(&gemfile, text).unwrap();
+            ruby_files(&gemfile, dir.path())
+        };
+        for text in [
+            "ruby file: 'version.txt'",
+            "  ruby(:file => \"version.txt\")",
+            "eval_gemfile 'other'\nruby file: \"version.txt\"",
+            "ruby(\n  file: \"version.txt\" # not '3.4'\n)",
+            "ruby '3.4.1',\n  engine: 'ruby',\n  file: 'version.txt'",
+            "if true; ruby file: 'version.txt'; end",
+            "ruby(engine('ruby'), file: 'version.txt') if true",
+            "ruby '3.4.1', { file: 'version.txt' }",
+            "ruby(**{file: 'version.txt'})",
+            "ruby \\\n  file: 'version.txt'",
+            "ruby engine('ruby'), \\\n  file: 'version.txt'",
+        ] {
+            assert_eq!(
+                read(text).unwrap(),
+                std::slice::from_ref(&version),
+                "{text}"
+            );
+        }
+        assert!(
+            read("ruby '3.4.1'\n# if true; eval_gemfile 'x'; end")
+                .unwrap()
+                .is_empty()
+        );
+        for text in [
+            "gem 'rake' # not from eval_gemfile",
+            "puts 'eval_gemfile'",
+            "puts 'ruby file: name'",
+            r#"puts "an \"eval_gemfile\" #1""#,
+            "gem 'ruby', file: name",
+            "=begin\nruby file: name\nputs; eval_gemfile 'x'\n=end",
+            "gem 'rake'\n__END__\nruby file: name",
+            r##"source "https://#{ENV.fetch("HOST")}/a"
+gems = []
+gems << (name.empty? ? %w[a b] : 4 / 2) if name =~ /'/
+gems << %q-it's- if name =~ %r/"/ && 5 % 2 == 1
+=begin
+ruby file: name
+=end
+__END__
+ruby file: name"##,
+            "#{eval_gemfile 'x'}",
+            "gem 'a' if /'/ =~ name",
+            r##"ruby "~> #{File.read('.ruby-version')}""##,
+        ] {
+            assert!(read(text).unwrap().is_empty(), "{text}");
+        }
+        for text in [
+            "if true; eval_gemfile 'x'; end",
+            r##"puts "#{eval_gemfile 'x'}""##,
+            "puts(/'/); eval_gemfile 'x'",
+            "puts ?'; eval_gemfile 'x'",
+            "puts(/'/); ruby file: 'version.txt'",
+            r##"ruby "3.#{minor}", file: 'version.txt'"##,
+            "ruby file: 'version' + '.txt'",
+            "ruby file: name",
+            "ruby file: <0>",
+            "=begin\n=end\nruby file: name",
+            "a = <<~TEXT\n=begin\nTEXT\nruby file: name",
+            "a = <<TEXT\n__END__\nTEXT\nif true; eval_gemfile 'x'; end",
+            "a = \"\n__END__\n\"\nruby file: name",
+            "a = %w[\n__END__\n]\nruby file: name",
+            "a = %r/\n__END__\n/\nruby file: name",
+            "a = %q-\n__END__\n-\nruby file: name",
+            "a = %q=\n__END__\n=\nruby file: name",
+            "a = <<'A'\n__END__\nA\nruby file: name",
+            "ruby(\n  file: File.join('a', 'b')\n)",
+            "opts = {file: 'version.txt'}\nruby(**opts)",
+            "ruby '3.4', **opts",
+            "ruby(\n  '3.4',\n  **opts\n)",
+            "ruby(*args)",
+            "ruby(**{engine: 'ruby', **opts})",
+            "ruby \\\n  **opts",
+        ] {
+            assert!(read(text).is_err(), "{text}");
+        }
+        // Those of another call do not count.
+        let other = read("ruby '3.4'\ngem 'a', **opts\nplatform(:ruby) { gem 'b', *args }");
+        assert_eq!(other.unwrap(), Vec::<PathBuf>::new());
+        // Older releases of Bundler have the file next to the project's Gemfile.
+        let own = dir.path().join("version.txt");
+        std::fs::write(&own, "3.4.1").unwrap();
+        assert_eq!(read("ruby file: 'version.txt'").unwrap(), [version, own]);
     }
 }
