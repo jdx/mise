@@ -175,6 +175,20 @@ fn run_foreground(
             dir.path.display()
         )
     })?;
+    // A process that closed what it inherited, as the ones that Python starts do, doesn't show
+    // in the pipe of `workers`. The program can have left one when the signal ended it.
+    #[cfg(target_os = "macos")]
+    if mise_util::wind_down::termination_signal().is_some() {
+        warn!(
+            "mise can't check on macOS whether everything that this program started has ended. \
+             So its files stay in {}, and mise doesn't clean up the Nix store as long as the \
+             file below exists. Once nothing of the program runs any more, delete it, or restart \
+             the computer:\n  rm {}",
+            dir.path.display(),
+            shell_words::quote(&running.path().to_string_lossy())
+        );
+        return launched(status);
+    }
     if let Err(err) = workers.finish(deadline) {
         #[cfg(target_os = "linux")]
         if deadline.is_none()

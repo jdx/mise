@@ -334,6 +334,11 @@ impl Running<'_> {
         Ok(running)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(in super::super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     // Only after confirmed exit or a definite spawn failure. Refuse to
     // remove a different invocation's marker after a path substitution.
     pub(in super::super) fn finish(self) -> Result<()> {

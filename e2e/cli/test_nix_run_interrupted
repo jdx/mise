@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 
 # SIGTERM and SIGHUP end the program of `mise nix run` in order: it gets the signal once, mise
-# waits for it, and nothing is left that stops `mise nix store gc`. Needs a network for the
-# static BusyBox that nixpkgs starts from (89 kB).
+# waits for it, and on Linux nothing is left that stops `mise nix store gc`. On macOS mise can't
+# be sure that nothing still runs, so its marker and the files of the program stay. Needs a
+# network for the static BusyBox that nixpkgs starts from (89 kB).
 detect_platform
 case "$MISE_PLATFORM" in
   linux-x64) linux=1 system=x86_64-linux shell="/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox sh" ;;
@@ -25,7 +26,7 @@ mkdir -m 700 "$HOME" "$MISE_DATA_DIR"
 store="$HOME/.mpkg/runtime/store"
 
 # This BusyBox has no chmod, but its tar unpacks a program with its mode.
-python3 - "$token" "$shell" <<'PY'
+python3 - "$token" "$shell" "$PWD" <<'PY'
 import io, sys, tarfile
 program = f"""#!{sys.argv[2]}
 # Takes a few seconds, without a sleep or arithmetic, which this shell has not.
@@ -41,6 +42,21 @@ case $1 in
   deaf) trap 'echo got TERM' TERM ;;
   end) exit 0 ;;
   background) (trap '' TERM HUP; while :; do :; done) & ;;
+  closed)
+    # As Python does it for each process that it starts. Later this one needs its files.
+    (
+      trap '' TERM HUP
+      cd "{sys.argv[3]}"
+      exec </dev/null >closed.log 2>&1
+      for a in "" 1 2 3 4 5 6 7 8 9; do for b in 0 1 2 3 4 5 6 7 8 9; do
+        case $a$b in 0 | 1 | 2) ;; *) eval "exec $a$b>&-" ;; esac
+      done; done
+      echo closed
+      while [ ! -e ask ]; do sleep 0.1; done
+      cat "$0" >found.new && mv found.new found
+    ) &
+    while ! grep -q closed "{sys.argv[3]}/closed.log" 2>/dev/null; do sleep 0.1; done
+    ;;
 esac
 echo READY
 while :; do :; done
@@ -115,6 +131,22 @@ nothing_left() {
   done
   fail "[$*] left $(markers) markers and $(pgrep -af "$token" || true): $(<log)"
 }
+# After a signal, which also tells on macOS what to delete, unless the terminal is closed.
+ended() {
+  if [[ $linux ]]; then
+    nothing_left "$@"
+    return
+  fi
+  for _ in {1..50}; do
+    [[ $(processes) == 0 ]] && break
+    sleep 0.1
+  done
+  [[ $(processes) == 0 && $(markers) == 1 ]] ||
+    fail "[$*] left $(markers) markers and $(pgrep -fl "$token" || true): $(<log)"
+  [[ $1 == closed* ]] || grep -qF "rm $store/.mise-running-" log ||
+    fail "[$*] didn't say what to delete: $(<log)"
+  rm "$store"/.mise-running-*
+}
 # As if the markers were from before a restart of the computer.
 restart() {
   python3 - "$store" <<'PY'
@@ -152,19 +184,19 @@ stop() {
 
 for sandbox in "" ${linux:+--sandbox}; do
   stop mise SIGTERM prompt "-15 fast" "got TERM" "$sandbox"
-  nothing_left "TERM to mise $sandbox"
+  ended "TERM to mise $sandbox"
   stop group SIGTERM prompt "-15 fast" "got TERM" "$sandbox"
-  nothing_left "TERM to the group $sandbox"
+  ended "TERM to the group $sandbox"
   stop mise SIGHUP prompt "-1 fast" "got HUP" "$sandbox"
-  nothing_left "HUP to mise $sandbox"
+  ended "HUP to mise $sandbox"
   # Nothing handles the signal.
   stop mise SIGHUP slow "-1 fast" "" "$sandbox"
-  nothing_left "HUP without a handler $sandbox"
+  ended "HUP without a handler $sandbox"
   # mise waits as long as the program needs.
   stop mise SIGTERM slow "-15 slow" "got TERM done" "$sandbox"
-  nothing_left "TERM to a slow program $sandbox"
+  ended "TERM to a slow program $sandbox"
   stop terminal - prompt "closed fast" "got HUP" "$sandbox"
-  nothing_left "closed terminal $sandbox"
+  ended "closed terminal $sandbox"
 
   # A program that goes on isn't killed. A second signal ends mise, which then can't know
   # whether anything is left.
@@ -196,6 +228,23 @@ else
   # Nobody waits for it there.
   rm "$store"/.mise-running-*
 fi
+
+# Not even the pipe that mise watches on macOS shows this one.
+if [[ ! $linux ]]; then
+  stop mise SIGTERM closed "-15 fast" ""
+  [[ $(markers) == 1 && $(processes) != 0 ]] || fail "$(markers) markers, $(processes) processes"
+  touch ask
+  for _ in {1..50}; do
+    [[ -e found ]] && break
+    sleep 0.1
+  done
+  cmp found program || fail "what still runs lost its files: $(<closed.log)"
+  rm "$store"/.mise-running-*
+fi
+
+# A program that ends by itself leaves nothing.
+assert_succeed "mise nix run -- end"
+nothing_left "normal end"
 
 # The automatic cleanup tells about an old marker, but only once a day.
 rm "$HOME/.mpkg/runtime/.last-marker-check"
