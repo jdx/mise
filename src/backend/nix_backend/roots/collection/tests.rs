@@ -69,6 +69,16 @@ impl Fixture {
 }
 
 #[test]
+fn an_error_of_the_builds_and_one_of_the_store_are_both_returned() {
+    let text = |result: Result<()>| result.unwrap_err().to_string();
+    let (builds, store) = (|| Err(err!("builds")), || Err(err!("store")));
+    assert_eq!(text(both(builds(), store())), "builds\nstore");
+    assert_eq!(text(both(builds(), Ok(()))), "builds");
+    assert_eq!(text(both(Ok(()), store())), "store");
+    assert!(both(Ok(()), Ok(())).is_ok());
+}
+
+#[test]
 fn preview_is_read_only_and_late_use_restarts_grace() -> Result<()> {
     let f = Fixture::new()?;
     let stores = f.lock()?;

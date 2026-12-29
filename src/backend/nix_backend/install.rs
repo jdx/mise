@@ -603,6 +603,9 @@ pub(super) fn uninstall(slot: &Path) -> Result<()> {
         if let Some(root) = prefix.parent() {
             roots::automatic::after_change(root);
         }
+    } else if slot.join(super::BUILT_LINK).is_symlink() {
+        // The link still keeps the build of this tool, as `mise install --force` needs it next.
+        super::flake::clean_local_builds(None);
     }
     Ok(())
 }
