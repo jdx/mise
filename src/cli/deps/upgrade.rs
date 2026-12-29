@@ -161,7 +161,7 @@ pub(super) struct DepsUpgrade {
     #[usage(long, short = 'n')]
     pub(super) dry_run: bool,
 
-    /// Commit the update to a branch and open a GitHub pull request or GitLab merge request for it
+    /// Commit the update to a branch and open a pull request for it on GitHub, GitLab, Forgejo or Gitea
     ///
     /// Works with every provider, and with --bump and --package where the
     /// provider accepts them (a custom provider with a `run` command takes
@@ -187,8 +187,8 @@ pub(super) struct DepsUpgrade {
     /// alone until it is deleted. An amend that changes only the message is
     /// replaced.
     ///
-    /// Needs a clean working tree and a GitHub or GitLab token, as
-    /// `mise upgrade --pr` does. Experimental.
+    /// Needs a clean working tree and a token for the service the project is
+    /// on, as `mise upgrade --pr` does. Experimental.
     #[usage(long, conflicts = ["dry_run", "json"])]
     pr: bool,
 
@@ -245,6 +245,9 @@ impl DepsUpgrade {
         // the flag conflict, so check again before anything runs.
         if pr.is_some() && dry_run {
             bail!("--pr cannot be combined with --dry-run");
+        }
+        if pr.is_some() {
+            crate::cli::upgrade_pr::check_job_token()?;
         }
         // Planning runs tools the project picks, such as arbitre. Keep
         // them from reading the token from this process's environment.

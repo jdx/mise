@@ -8,23 +8,25 @@ Start with one update that you understand. Keep your current scheduler in
 place while you compare local previews. Turn off overlapping rules before
 letting mise publish.
 
-Update PRs are experimental and publishing requires GitHub or GitLab. The
+Update PRs are experimental and publishing requires GitHub, GitLab, Forgejo
+or Gitea. The
 [generated workflow](/dev-tools/upgrade-prs.html#generated-workflow)
 runs on GitHub.com. GitHub Enterprise Server needs its own workflow. On GitLab,
-use [its pipeline](/dev-tools/upgrade-prs.html#gitlab-ci) wherever the steps below
-name the workflow or Actions.
+use [its pipeline](/dev-tools/upgrade-prs.html#gitlab-ci), and on Forgejo or Gitea
+[their workflow](/dev-tools/upgrade-prs.html#forgejo-workflow), wherever the steps
+below name the generated one.
 
 ## Decide what to hand over
 
-| What you rely on today                        | What to check before switching                                                                                                                                                    |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                                                |
-| Shared presets                                | Translate the preset once into a [shared file](#shared-presets) that every repository extends.                                                                                    |
-| Custom extraction rules                       | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                                           |
-| A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.                                 |
-| PRs outside GitHub and GitLab                 | Keep a service for these. The JSON preview reports groups locally. For GitLab, see [the setup](/dev-tools/upgrade-prs.html#gitlab).                                               |
-| Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for fixes apply when the workflow runs, or every day with `--daily-security`. |
-| Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                                            |
+| What you rely on today                        | What to check before switching                                                                                                                                                                 |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Runtime pins, package manifests and lockfiles | Compare the [supported groups](/dev-tools/upgrade-prs.html#decide-what-to-update) with the files and directories your bot updates.                                                             |
+| Shared presets                                | Translate the preset once into a [shared file](#shared-presets) that every repository extends.                                                                                                 |
+| Custom extraction rules                       | Translate the resulting policy by hand. A [custom provider](/dev-tools/deps.html#upgrade) needs its own implementation.                                                                        |
+| A dashboard                                   | Turn on the [dependency dashboard](/dev-tools/update-automation.html#dependency-dashboard). It reports, but has no checkboxes that start updates.                                              |
+| PRs on other services, such as Bitbucket      | Keep a service for these. The JSON preview reports groups locally. See the setup for [GitLab](/dev-tools/upgrade-prs.html#gitlab) and [Forgejo or Gitea](/dev-tools/upgrade-prs.html#forgejo). |
+| Security alerts                               | Keep the alerts you rely on. [Release-age exceptions](/dev-tools/update-groups.html#security-fixes) for fixes apply when the workflow runs, or every day with `--daily-security`.              |
+| Automatic merging                             | Start with manual review. Check [required checks and merge behavior](/dev-tools/update-automation.html#auto-merge) before enabling it.                                                         |
 
 ## Try one group without publishing {#pilot}
 

@@ -33,6 +33,7 @@ mod api;
 mod closed;
 pub(super) mod dashboard;
 mod forge;
+mod forgejo;
 mod github;
 mod gitlab;
 pub(super) mod links;
@@ -1253,9 +1254,20 @@ where
             "{} has commits mise did not make, so it was left alone; keep what you need from it, then {undo} to let mise update it again",
             target.branch
         );
-        if opts.rebasable() {
+        if opts.rebasable() || repo.keeps_auto_merge() {
             match repo.open_target_pull(target, opts.only).await {
-                Ok(Some(pull)) => repo.offer_rebase(&pull, &target.base, &[]).await,
+                Ok(Some(pull)) => {
+                    // It was turned on for mise's commit alone.
+                    if repo.keeps_auto_merge()
+                        && pull.is_mise()
+                        && let Err(err) = repo.disable_auto_merge(&pull).await
+                    {
+                        warn!("{err:#}");
+                    }
+                    if opts.rebasable() {
+                        repo.offer_rebase(&pull, &target.base, &[]).await;
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => warn!(
                     "could not look for the pull request of {}: {err:#}",
@@ -2105,18 +2117,25 @@ fn shown(cmd: &Command) -> String {
     words.map(|word| format!("{word:?}")).join(" ")
 }
 
+/// Checks, before anything else of a run that publishes is read or planned, that
+/// it would not send GitHub a token of another service.
+pub(super) fn check_job_token() -> Result<()> {
+    forgejo::check_job_token()
+}
+
 /// The environment variables that can hold the token pull requests are
 /// published with, besides the ones for GitHub: those of the service that
 /// hosts this checkout's repository.
 pub(super) fn token_vars() -> &'static [&'static str] {
-    static VARS: std::sync::OnceLock<&[&str]> = std::sync::OnceLock::new();
+    static VARS: std::sync::OnceLock<Vec<&str>> = std::sync::OnceLock::new();
     VARS.get_or_init(|| {
         let find = || -> Result<_> {
             let git = GitRepo::new(crate::git::Git::get_root()?, false)?;
-            Ok(forge::from_remote_url(&git.remote_url(REMOTE)?)?.token_vars())
+            let repo = forge::from_remote_url(&git.remote_url(REMOTE)?)?;
+            Ok(repo.token_vars().to_vec())
         };
         // Without a repository to publish to, any of them may be the one.
-        find().unwrap_or(gitlab::TOKEN_VARS)
+        find().unwrap_or_else(|_| [gitlab::TOKEN_VARS, forgejo::TOKEN_VARS].concat())
     })
 }
 

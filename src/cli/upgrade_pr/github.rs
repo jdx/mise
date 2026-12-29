@@ -6,7 +6,7 @@ use std::process::Command;
 use async_trait::async_trait;
 use eyre::{Result, WrapErr, bail, eyre};
 use itertools::Itertools;
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -243,7 +243,11 @@ impl GithubRepo {
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            bail!("GitHub answered {status} to {method} {url}: {text}");
+            let other = match status {
+                StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND => other_server(&self.host),
+                _ => "",
+            };
+            bail!("GitHub answered {status} to {method} {url}: {text}{other}");
         }
         Ok(response.json::<T>().await?)
     }
