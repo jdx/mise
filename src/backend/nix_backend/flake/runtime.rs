@@ -10,16 +10,18 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod boot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg_attr(target_os = "macos", path = "runtime/interrupt_macos.rs")]
 pub(super) mod interrupt;
 mod lease;
 
 pub(super) use lease::Lease;
-#[cfg(target_os = "linux")]
-pub(super) use lease::Running;
 pub(in super::super) use lease::check_no_markers;
+#[cfg(target_os = "linux")]
+pub(super) use lease::{Running, program_left};
 pub use lease::{close_system_store, reopen_system_store, system_store_closed};
+pub(super) use lease::{old_markers, remove_ended};
 
 pub(super) use super::super::install::transport;
 

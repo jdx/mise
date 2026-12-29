@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+
+# SIGTERM and SIGHUP end the program of `mise nix run` in order: it gets the signal once, mise
+# waits for it, and on Linux nothing is left that stops `mise nix store gc`. On macOS mise can't
+# be sure that nothing still runs, so its marker and the files of the program stay. Needs a
+# network for the static BusyBox that nixpkgs starts from (89 kB).
+detect_platform
+case "$MISE_PLATFORM" in
+  linux-x64) linux=1 system=x86_64-linux shell="/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox sh" ;;
+  macos-arm64) linux="" system=aarch64-darwin shell=/bin/sh ;;
+  macos-x64) linux="" system=x86_64-darwin shell=/bin/sh ;;
+  *) exit 0 ;;
+esac
+if [[ $linux ]] && ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
+nix_tmp=$(cd -P /tmp && mktemp -d "$PWD/mn.XXXXXX")
+token="mise-e2e-${nix_tmp##*.}"
+trap 'pkill -KILL -f "$token" || true; chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+unset MISE_NIX_ROOT
+export HOME="$nix_tmp/h" MISE_DATA_DIR="$nix_tmp/h/data"
+mkdir -m 700 "$HOME" "$MISE_DATA_DIR"
+store="$HOME/.mpkg/runtime/store"
+
+# This BusyBox has no chmod, but its tar unpacks a program with its mode.
+python3 - "$token" "$shell" "$PWD" <<'PY'
+import io, sys, tarfile
+program = f"""#!{sys.argv[2]}
+# Takes a few seconds, without a sleep or arithmetic, which this shell has not.
+work() {{
+  d="0 1 2 3 4 5 6 7 8 9"
+  for a in $d $d; do for b in $d; do for c in $d; do for e in $d; do for f in $d; do
+    for g in $d; do for h in $d; do :; done; done
+  done; done; done; done; done
+}}
+case $1 in
+  prompt) trap 'echo got TERM; exit 0' TERM; trap 'echo got HUP; exit 0' HUP ;;
+  slow) trap 'echo got TERM; work; echo done; exit 0' TERM ;;
+  deaf) trap 'echo got TERM' TERM ;;
+  end) exit 0 ;;
+  background) (trap '' TERM HUP; while :; do :; done) & ;;
+  closed)
+    # As Python does it for each process that it starts. Later this one needs its files.
+    (
+      trap '' TERM HUP
+      cd "{sys.argv[3]}"
+      exec </dev/null >closed.log 2>&1
+      for a in "" 1 2 3 4 5 6 7 8 9; do for b in 0 1 2 3 4 5 6 7 8 9; do
+        case $a$b in 0 | 1 | 2) ;; *) eval "exec $a$b>&-" ;; esac
+      done; done
+      echo closed
+      while [ ! -e ask ]; do sleep 0.1; done
+      cat "$0" >found.new && mv found.new found
+    ) &
+    while ! grep -q closed "{sys.argv[3]}/closed.log" 2>/dev/null; do sleep 0.1; done
+    ;;
+esac
+echo READY
+while :; do :; done
+""".encode()
+with tarfile.open("program.tar", "w") as tar:
+    info = tarfile.TarInfo(sys.argv[1])
+    info.mode, info.size = 0o755, len(program)
+    tar.addfile(info, io.BytesIO(program))
+open("program", "wb").write(program)
+PY
+# The sandbox of macOS has nothing that can make a file executable.
+if [[ ! $linux ]]; then
+  cc -o install -x c - <<'C'
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  char path[1024], data[65536];
+  mkdir(argv[2], 0755);
+  snprintf(path, sizeof path, "%s/bin", argv[2]);
+  mkdir(path, 0755);
+  snprintf(path, sizeof path, "%s/bin/%s", argv[2], argv[3]);
+  ssize_t size = read(open(argv[1], O_RDONLY), data, sizeof data);
+  int out = open(path, O_WRONLY | O_CREAT, 0755);
+  return size <= 0 || write(out, data, size) != size || fchmod(out, 0755);
+}
+C
+fi
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }:
+    let
+      system = "SYSTEM";
+      linux = system == "x86_64-linux";
+      busybox = derivation {
+        inherit system;
+        name = "busybox";
+        builder = "/unused";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+      };
+      make = name: script: extra: derivation ({
+        inherit system name;
+        builder = if linux then busybox else "/bin/sh";
+        args = (if linux then [ "sh" ] else [ ]) ++ [ "-c" script ];
+      } // extra);
+    in {
+      packages.${system}.default = make "mise-e2e-program" (if linux then ''
+        ${busybox} mkdir -p $out/bin
+        ${busybox} tar xf ${./program.tar} -C $out/bin
+      '' else "${./install} ${./program} $out TOKEN") { stdenv = make "mise-e2e-stdenv" "echo > $out" { shell = busybox; }; }
+      // { meta.mainProgram = "TOKEN"; };
+    };
+}
+NIX
+perl -pi -e "s/TOKEN/$token/g; s/SYSTEM/$system/" flake.nix
+assert_succeed "mise nix build"
+
+processes() {
+  { pgrep -f "$token" || true; } | wc -l | tr -d ' '
+}
+markers() {
+  find "$store" -maxdepth 1 -name '.mise-running-*' | wc -l | tr -d ' '
+}
+# Wait until the program is gone and has left nothing.
+nothing_left() {
+  for _ in {1..50}; do
+    [[ $(processes) == 0 && $(markers) == 0 ]] && return
+    sleep 0.1
+  done
+  fail "[$*] left $(markers) markers and $(pgrep -af "$token" || true): $(<log)"
+}
+# After a signal, which also tells on macOS what to delete, unless the terminal is closed.
+ended() {
+  if [[ $linux ]]; then
+    nothing_left "$@"
+    return
+  fi
+  for _ in {1..50}; do
+    [[ $(processes) == 0 ]] && break
+    sleep 0.1
+  done
+  [[ $(processes) == 0 && $(markers) == 1 ]] ||
+    fail "[$*] left $(markers) markers and $(pgrep -fl "$token" || true): $(<log)"
+  [[ $1 == closed* ]] || grep -qF "rm $store/.mise-running-" log ||
+    fail "[$*] didn't say what to delete: $(<log)"
+  rm "$store"/.mise-running-*
+}
+# As if the markers were from before a restart of the computer.
+restart() {
+  python3 - "$store" <<'PY'
+import glob, os, subprocess, sys
+name = "user.mise.boot"
+for marker in glob.glob(sys.argv[1] + "/.mise-running-*"):
+    # Python can't do this on macOS.
+    def xattr(*args):
+        return subprocess.run(["/usr/bin/xattr", *args, marker], capture_output=True, text=True).stdout
+    linux = hasattr(os, "getxattr")
+    try:
+        saved = (os.getxattr(marker, name).decode() if linux else xattr("-p", name)).split()
+    except OSError:
+        saved = []
+    if len(saved) != 3:
+        sys.exit(0)
+    saved = " ".join([saved[0], "2f0c8d1e-6a51-4d0b-9c3e-0a7be4d15f62", saved[2]])
+    if linux:
+        os.setxattr(marker, name, saved.encode())
+    else:
+        subprocess.run(["/usr/bin/xattr", "-w", name, saved, marker], check=True)
+print("yes")
+PY
+}
+# HOW SIGNAL MODE STATUS WHAT-IT-SAYS [--sandbox]
+stop() {
+  local status said
+  status=$(python3 "$TEST_ROOT/fixtures/interrupt_program.py" "$1" "$2" -- run ${6:+"$6"} -- "$3") ||
+    fail "[$*] failed: $status"
+  [[ $status == "$4" ]] || fail "[$*] ended with $status: $(<log)"
+  said=$({ grep -E '^(got|done)' log || true; } | xargs)
+  [[ $said == "$5" ]] || fail "[$*] said '$said': $(<log)"
+  ! grep -qi error log || fail "[$*] showed an error: $(<log)"
+}
+
+for sandbox in "" ${linux:+--sandbox}; do
+  stop mise SIGTERM prompt "-15 fast" "got TERM" "$sandbox"
+  ended "TERM to mise $sandbox"
+  stop group SIGTERM prompt "-15 fast" "got TERM" "$sandbox"
+  ended "TERM to the group $sandbox"
+  stop mise SIGHUP prompt "-1 fast" "got HUP" "$sandbox"
+  ended "HUP to mise $sandbox"
+  # Nothing handles the signal.
+  stop mise SIGHUP slow "-1 fast" "" "$sandbox"
+  ended "HUP without a handler $sandbox"
+  # mise waits as long as the program needs.
+  stop mise SIGTERM slow "-15 slow" "got TERM done" "$sandbox"
+  ended "TERM to a slow program $sandbox"
+  stop terminal - prompt "closed fast" "got HUP" "$sandbox"
+  ended "closed terminal $sandbox"
+
+  # A program that goes on isn't killed. A second signal ends mise, which then can't know
+  # whether anything is left.
+  stop twice SIGTERM deaf "-15 fast" "got TERM" "$sandbox"
+  [[ $(markers) == 1 ]] || fail "there are $(markers) markers after a second signal"
+  assert_contains "mise nix store gc 2>&1 || true" "rm $store/.mise-running-"
+  pkill -KILL -f "$token" || true
+  # After a restart of the computer it stops nothing. mise saves which boot it is where that
+  # is certain, which is not so in most containers.
+  if [[ $(restart) == yes ]]; then
+    # A dry run only lists it.
+    assert_contains "mise nix store gc --dry-run 2>&1" "[dryrun] $store/.mise-running-"
+    [[ $(markers) == 1 ]] || fail "a dry run removed a marker"
+    assert_contains "mise nix store gc 2>&1" "removing $store/.mise-running-"
+    [[ $(markers) == 0 ]] || fail "a marker from before a restart is still there"
+  else
+    rm "$store"/.mise-running-*
+  fi
+done
+
+# What the program leaves in the background goes on, and the marker stays until it ends.
+stop mise SIGTERM background "-15 fast" ""
+[[ $(markers) == 1 && $(processes) != 0 ]] || fail "$(markers) markers, $(processes) processes"
+# Not what watches it for mise, which has the same arguments.
+pkill -KILL -f "^[^[].*$token"
+if [[ $linux ]]; then
+  nothing_left "background"
+else
+  # Nobody waits for it there.
+  rm "$store"/.mise-running-*
+fi
+
+# Not even the pipe that mise watches on macOS shows this one.
+if [[ ! $linux ]]; then
+  stop mise SIGTERM closed "-15 fast" ""
+  [[ $(markers) == 1 && $(processes) != 0 ]] || fail "$(markers) markers, $(processes) processes"
+  touch ask
+  for _ in {1..50}; do
+    [[ -e found ]] && break
+    sleep 0.1
+  done
+  cmp found program || fail "what still runs lost its files: $(<closed.log)"
+  rm "$store"/.mise-running-*
+fi
+
+# A program that ends by itself leaves nothing.
+assert_succeed "mise nix run -- end"
+nothing_left "normal end"
+
+# The automatic cleanup tells about an old marker, but only once a day.
+rm "$HOME/.mpkg/runtime/.last-marker-check"
+touch -t 202601010000 "$store/.mise-running-0123456789abcdef"
+command="mise nix run -- end 2>&1"
+assert_contains "$command" "rm $store/.mise-running-0123456789abcdef"
+assert_not_contains "$command" ".mise-running-"

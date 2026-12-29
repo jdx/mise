@@ -1,24 +1,9 @@
 #!/usr/bin/env bash
 # Once a nix: tool that mise built works, mise deletes what only its build needed. That
-# needs mise's own store, so this has a home directory with a short path.
+# needs mise's own store. `mise nix store gc` has a test of its own.
 # shellcheck source=e2e/fixtures/nix_build_tool.sh
 source "$ROOT/e2e/fixtures/nix_build_tool.sh"
-home="$nix_tmp/h"
-unset MISE_NIX_ROOT
-export HOME="$home" MISE_DATA_DIR="$home/data"
-mkdir -m 700 "$home" "$MISE_DATA_DIR"
-local_builds="$home/.mpkg/runtime/local"
-records="$home/.mpkg/runtime/builds"
-slot="$MISE_DATA_DIR/installs/nix-sample"
-
-# Everything that only builds need, in all generations.
-inputs() {
-  find "$local_builds" -path '*/store/*' -o -path '*/builds/*' | wc -l
-}
-want() {
-  nixpkgs "$1"
-  tool sample ", build = true" "$1"
-}
+own_store
 # Let the cleanup of unused builds run again, and find everything unused for a week.
 age() {
   find "$records" -type f -exec touch -d "9 days ago" {} +
@@ -46,6 +31,15 @@ assert_contains "$slot/1.0/bin/sample" "sample 1.0"
 assert_succeed "mise uninstall nix:sample@2.0"
 assert_succeed "MISE_OFFLINE=1 mise install"
 assert_contains "mise x -- sample" "sample 2.0"
+
+# Removing a tool cleans up too, and leaves the finished build.
+want 5.0
+assert_succeed "MISE_NIX_AUTO_GC=0 mise install"
+[[ $(inputs) != 0 ]] || fail "MISE_NIX_AUTO_GC=0 did not keep the inputs"
+assert_succeed "mise uninstall nix:sample@5.0"
+[[ $(inputs) == 0 ]] || fail "removing the tool left the inputs"
+assert_succeed "MISE_OFFLINE=1 mise install"
+assert_succeed "mise uninstall nix:sample@5.0"
 
 # An installed tool stays, however old its build is. An uninstalled one goes after a week.
 want 1.0

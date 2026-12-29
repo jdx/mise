@@ -420,7 +420,7 @@ impl Local<'_> {
         let mut vendor = vendor.map(|vendor| vendor.with_inputs(inputs.as_ref()));
 
         // Until the last statement, so that an interrupted mise also cleans up.
-        let _build = super::super::runtime::interrupt::build();
+        let _build = super::super::runtime::interrupt::build()?;
         let (mut work, store, builds) = entry.stage()?;
         let missing = jdix_lib::narinfo_path(&closure.outputs()[name])
             .ok_or_else(|| err!("invalid output path"))?;

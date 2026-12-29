@@ -69,6 +69,16 @@ impl Fixture {
 }
 
 #[test]
+fn an_error_of_the_builds_and_one_of_the_store_are_both_returned() {
+    let text = |result: Result<()>| result.unwrap_err().to_string();
+    let (builds, store) = (|| Err(err!("builds")), || Err(err!("store")));
+    assert_eq!(text(both(builds(), store())), "builds\nstore");
+    assert_eq!(text(both(builds(), Ok(()))), "builds");
+    assert_eq!(text(both(Ok(()), store())), "store");
+    assert!(both(Ok(()), Ok(())).is_ok());
+}
+
+#[test]
 fn preview_is_read_only_and_late_use_restarts_grace() -> Result<()> {
     let f = Fixture::new()?;
     let stores = f.lock()?;
@@ -344,6 +354,31 @@ fn automatic_requires_fresh_enrollment_and_the_same_registry() -> Result<()> {
 }
 
 #[test]
+fn automatic_goes_on_after_a_restart_changed_the_device_number() -> Result<()> {
+    let f = Fixture::new()?;
+    let created = f.enroll()?;
+    let marker = f.short.join(automatic::MARKER);
+    let original = fs::read(&marker)?;
+    // Pairs of a device and an inode number.
+    let write = |at: usize| -> Result<()> {
+        let mut bytes = original.clone();
+        for pair in bytes.chunks_mut(16) {
+            pair[at] ^= 1;
+        }
+        fs::write(&marker, bytes)?;
+        Ok(File::open(&marker)?.set_modified(created)?)
+    };
+    write(8)?;
+    let error = f.automatic(created + DAY).unwrap_err().to_string();
+    assert_eq!(error, "Nix store identity changed");
+    write(0)?;
+    assert_eq!(f.automatic(created + DAY)?, 0);
+    assert_eq!(f.automatic(created + DAY * 8)?, 1);
+    assert!(!f.payload.exists());
+    Ok(())
+}
+
+#[test]
 fn automatic_skips_busy_stores_and_protects_intervening_leases() -> Result<()> {
     let f = Fixture::new()?;
     let created = f.enroll()?;
@@ -578,23 +613,72 @@ fn a_cleanup_says_why_unused_objects_are_still_there() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn cleanup_on_an_unsupported_file_system_names_the_supported_ones() -> Result<()> {
-    // Usually a tmpfs.
-    let Ok(tmp) = tempfile::tempdir_in("/dev/shm") else {
-        return Ok(());
-    };
-    let parent = File::open(tmp.path())?;
-    if nix::sys::statfs::fstatfs(&parent)?.filesystem_type() != nix::sys::statfs::TMPFS_MAGIC {
-        return Ok(());
+fn cleans_up_on_file_systems_that_keep_inode_numbers() {
+    use nix::sys::statfs::{BTRFS_SUPER_MAGIC, FsType, OVERLAYFS_SUPER_MAGIC};
+    let persistent = FilesystemSupport::PersistentInodes;
+    assert!(is_cleanable(persistent, BTRFS_SUPER_MAGIC));
+    assert!(is_cleanable(FilesystemSupport::Ephemeral, FsType(0)));
+    let bcachefs = FsType(0xCA45_1A4E_u32 as _);
+    assert!(!is_cleanable(persistent, bcachefs));
+    let overlay = FilesystemSupport::Overlay;
+    assert!(!is_cleanable(overlay, OVERLAYFS_SUPER_MAGIC));
+    assert!(!is_cleanable(FilesystemSupport::Unknown, FsType(0)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_refused_file_system_is_named_with_those_that_work() -> Result<()> {
+    if let Ok(tmp) = tempfile::tempdir_in("/dev/shm") {
+        check_volume(tmp.path(), &File::open(tmp.path())?)?;
     }
-    let error = check_volume(tmp.path(), &parent).unwrap_err().to_string();
+    let path = Path::new("/proc/tty");
+    let error = check_volume(path, &File::open(path)?)
+        .unwrap_err()
+        .to_string();
+    for part in ["in /proc/tty, as it is on proc,", "Btrfs", "mise implode"] {
+        assert!(error.contains(part), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn now_removes_everything_unused_at_once_and_nothing_else() -> Result<()> {
+    let f = Fixture::new()?;
+    for letter in "abcdfghijklmnpqrsvwxyz123456789".chars() {
+        f.add(letter, &[])?;
+    }
+    let lease = f.registry.lease(&f.object)?;
+    let list = |f: &Fixture| -> Result<Vec<(String, u64)>> {
+        let stores = f.lock()?;
+        let store = &stores.managed[0];
+        let found = store.preview(&f.client, 1)?;
+        let list = store.unused(&f.client, 1, &found);
+        assert_eq!(list.len(), found.objects);
+        assert_eq!(
+            list.iter().map(|entry| entry.1).sum::<u64>(),
+            found.nar_bytes
+        );
+        Ok(list)
+    };
+    let all = |f: &Fixture| f.lock()?.managed[0].reclaim_all(&f.client, 1);
+    let listed = list(&f)?;
+    assert!(listed.len() > BATCH - 3);
     assert!(
-        error.contains(&format!(
-            "only clean up a Nix store on ext4, XFS or APFS. {} is on another file system",
-            tmp.path().display()
-        )),
-        "{error}"
+        listed
+            .iter()
+            .all(|(name, size)| name == "extra" && *size > 0)
     );
+    // The list has not started any timer.
+    assert_eq!(f.collect(1)?, 0);
+    assert_eq!(all(&f)?.objects, listed.len());
+    assert_eq!(fs::read(&f.payload)?, b"data");
+    assert_eq!(all(&f)?.objects, 0);
+    // No other mise may run.
+    let reader = open_root(&f.short, &f.data, false)?;
+    assert!(f.lock().is_err());
+    drop((reader, lease));
+    assert_eq!(all(&f)?.objects, 1);
+    assert!(!f.payload.exists());
     Ok(())
 }
 

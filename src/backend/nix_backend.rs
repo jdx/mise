@@ -489,7 +489,11 @@ impl Backend for NixBackend {
                 for (name, value) in tv.install_env() {
                     env.insert(name, value.into_string().unwrap_or_default());
                 }
-                install::install_built(&output, &path, env).await?;
+                if let Err(err) = install::install_built(&output, &path, env).await {
+                    // Don't report a failure that is only the end of mise.
+                    mise_util::wind_down::wait_for_exit().await;
+                    return Err(err);
+                }
                 tv.lock_platforms.insert(platform, lock);
                 return Ok(tv);
             }

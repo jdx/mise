@@ -4,6 +4,7 @@
 //! jdix kills the group and removes the folders of the build in /tmp. A process can have
 //! left the group, and then nothing connects it with the build. So the marker of the build
 //! stays, see [super::lease].
+use jdx_err::{Result, ensure};
 use mise_util::wind_down;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,15 +31,18 @@ fn builds() -> MutexGuard<'static, Builds> {
 #[must_use]
 pub(in super::super) struct Build(#[allow(dead_code)] wind_down::Guard);
 
-pub(in super::super) fn build() -> Build {
+/// It is an error if mise already exits, as it no longer waits for a build then.
+pub(in super::super) fn build() -> Result<Build> {
     let guard = wind_down::guard();
+    // Not before there is a guard: from then on an exiting mise waits.
+    ensure!(!wind_down::ending(), "mise was interrupted");
     let mut builds = builds();
     builds.count += 1;
     if !builds.watched {
         // Without the thread a signal still ends mise, and the builder goes on.
         builds.watched = std::thread::Builder::new().spawn(watch).is_ok();
     }
-    Build(guard)
+    Ok(Build(guard))
 }
 
 impl Drop for Build {

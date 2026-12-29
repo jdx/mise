@@ -23,6 +23,7 @@ pub(super) use runtime::check_no_markers;
 mod shallow;
 
 pub use super::certificates::update as update_certificates;
+pub(super) use build::keep_tool;
 pub(super) use build::tool::{Package, build as build_tool};
 pub use build::{
     BuildOptions, build, clean_builds, keep_build, link_location, local_builds_enabled,

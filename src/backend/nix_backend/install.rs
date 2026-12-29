@@ -117,16 +117,42 @@ pub(super) fn body(response: reqwest::Response) -> impl Read + Send {
     )))
 }
 
+/// `stream`, or an error after a part of it once [check_wanted] fails.
 fn until_unwanted<T>(
     stream: impl Stream<Item = io::Result<T>> + Send + 'static,
 ) -> std::pin::Pin<Box<dyn Stream<Item = io::Result<T>> + Send>>
 where
     T: Send + 'static,
 {
-    // An error rather than an end, so that nothing takes the part for the whole.
-    let interrupted = stream::once(async { check_wanted() })
-        .filter_map(|wanted| std::future::ready(wanted.err().map(Err)));
-    Box::pin(stream.take_until(Box::pin(unwanted())).chain(interrupted))
+    cut_off(stream, unwanted())
+}
+
+/// `stream` until `stop`, which then always ends it with an error rather than an end, so that
+/// nothing takes the part for the whole.
+fn cut_off<T>(
+    stream: impl Stream<Item = io::Result<T>> + Send + 'static,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> std::pin::Pin<Box<dyn Stream<Item = io::Result<T>> + Send>>
+where
+    T: Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Not [check_wanted] again: the last build can have ended since, and it would say yes.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop = {
+        let stopped = stopped.clone();
+        async move {
+            stop.await;
+            stopped.store(true, Ordering::SeqCst);
+        }
+    };
+    let interrupted = stream::once(async move { stopped.load(Ordering::SeqCst) })
+        .filter_map(|stopped| std::future::ready(stopped.then(|| Err(interrupted()))));
+    Box::pin(stream.take_until(Box::pin(stop)).chain(interrupted))
+}
+
+fn interrupted() -> io::Error {
+    io::Error::other("interrupted")
 }
 
 /// Wait for a part of a download, but not once [check_wanted] fails.
@@ -134,7 +160,7 @@ pub(super) fn wait<T>(download: impl Future<Output = T>) -> io::Result<T> {
     Handle::current().block_on(async {
         tokio::select! {
             done = download => Ok(done),
-            () = unwanted() => Err(io::Error::other("interrupted")),
+            () = unwanted() => Err(interrupted()),
         }
     })
 }
@@ -250,7 +276,7 @@ impl<R: Read> Read for Limited<R> {
 pub(super) fn check_wanted() -> io::Result<()> {
     use mise_util::wind_down;
     if wind_down::active() && wind_down::requested() {
-        return Err(io::Error::other("interrupted"));
+        return Err(interrupted());
     }
     Ok(())
 }
@@ -429,24 +455,64 @@ pub(super) async fn install_built(
     let built = super::flake::build_tool(package, env)
         .await
         .wrap_err_with(|| format!("building {name}"))?;
-    let path = built.path.as_path();
-    check_program(path, &record.main_program).wrap_err_with(|| format!("checking {name}"))?;
+    let linked = link_built(output, slot, &built.path, (&name, &record.main_program));
+    // Also after an error: another try needs only the finished build.
+    built.finish();
+    linked
+}
+
+fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &str)) -> Result<()> {
+    check_program(path, main).wrap_err_with(|| format!("checking {name}"))?;
     let prefix = path
         .ancestors()
         .nth(2)
         .ok_or_else(|| err!("unexpected Nix build at {}", path.display()))?;
     fs::create_dir_all(slot)?;
-    let link = slot.canonicalize()?.join(super::BUILT_LINK);
+    let slot = &slot.canonicalize()?;
+    let link = slot.join(super::BUILT_LINK);
     // Recorded first: cleanup would remove a build whose link it does not know.
-    super::flake::keep_build(path, Some(&link))?;
+    super::flake::keep_tool(path, &link, &installs_of(slot)?)?;
     symlink(prefix, &link)?;
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;
     link_siblings(path, slot)?;
     symlink(path.join("bin"), slot.join("bin"))?;
-    gc::sync_dir(slot)?;
-    built.finish();
-    Ok(())
+    gc::sync_dir(slot)
+}
+
+/// The folder with all tools that `slot` is in. It can be on a disk of its own.
+pub(super) fn installs_of(slot: &Path) -> Result<PathBuf> {
+    let known = [*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE].map(Path::to_path_buf);
+    let known = known.into_iter().chain(crate::env::shared_install_dirs());
+    one_of(known, slot)
+}
+
+/// The innermost of the folders `known` that `slot` is in, or else the one that contains it.
+fn one_of(known: impl Iterator<Item = PathBuf>, slot: &Path) -> Result<PathBuf> {
+    // One whose disk is missing counts too, or a folder around it would seem to be the one.
+    let known = known.map(|dir| target(&dir, 40));
+    let known = known.filter(|dir| slot != dir && slot.starts_with(dir));
+    let parent = slot.parent().map(Path::to_path_buf);
+    (known.max_by_key(|dir| dir.components().count()))
+        .or(parent)
+        .ok_or_else(|| err!("unexpected installation folder {}", slot.display()))
+}
+
+/// Where `path` leads through at most `links` links to something missing. What is missing itself
+/// stays as written.
+fn target(path: &Path, links: usize) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    let parent = target(parent, links);
+    let path = parent.join(name);
+    match path.read_link() {
+        Ok(link) if links > 0 => target(&parent.join(link), links - 1),
+        _ => path,
+    }
 }
 
 /// Where an installed signed package has its cache metadata.
@@ -573,6 +639,9 @@ pub(super) fn uninstall(slot: &Path) -> Result<()> {
         if let Some(root) = prefix.parent() {
             roots::automatic::after_change(root);
         }
+    } else if slot.join(super::BUILT_LINK).is_symlink() {
+        // The link still keeps the build of this tool, as `mise install --force` needs it next.
+        super::flake::clean_local_builds(None);
     }
     Ok(())
 }
@@ -622,6 +691,50 @@ fn check_prefix(root: &Path, prefix: &Path, slot: &Path) -> Result<()> {
 pub(super) mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_tool_is_in_the_folder_that_is_missing_without_its_disk() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let dirs = [
+            "installs/sample/1.0",
+            "disk/i/sample-abcdefgh",
+            "opt/sample",
+        ];
+        for dir in dirs {
+            fs::create_dir_all(base.join(dir))?;
+        }
+        symlink(base.join("disk/i"), base.join("store"))?;
+        // The store can also be spelled another way, and need not be there.
+        let known = ["installs", "store", "missing"].map(|dir| base.join(dir));
+        let of = |slot: &str| one_of(known.clone().into_iter(), &base.join(slot));
+        assert_eq!(of(dirs[0])?, base.join("installs"));
+        assert_eq!(of(dirs[1])?, base.join("disk/i"));
+        assert_eq!(of(dirs[2])?, base.join("opt"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_folder_of_tools_is_the_one_of_its_own_tools_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        fs::create_dir_all(base.join("installs/sample"))?;
+        // Written directly, and through links to folders that are missing now.
+        symlink(base.join("installs"), base.join("alias"))?;
+        symlink("alias/disk/i", base.join("store"))?;
+        symlink("loop", base.join("loop"))?;
+        let known = ["installs", "installs/shared", "store", "missing", "loop"];
+        let of = |slot: &str| one_of(known.iter().map(|dir| base.join(dir)), &base.join(slot));
+        for (slot, dir) in [
+            ("installs/shared/sample/1.0", "installs/shared"),
+            ("installs/disk/i/sample-abcdefgh", "installs/disk/i"),
+            ("installs/sample/1.0", "installs"),
+            ("installs/shared-tool/1.0", "installs"),
+        ] {
+            assert_eq!(of(slot)?, base.join(dir), "{slot}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_a_definite_miss_is_a_reason_to_build() {
@@ -696,7 +809,22 @@ pub(super) mod tests {
             assert_eq!(body.read(&mut read).unwrap_err().to_string(), "interrupted");
             assert_eq!(head.join().unwrap().unwrap_err().to_string(), "interrupted");
         });
-        drop(guard);
+        // The last build ends right after the download was stopped.
+        let stop = async move {
+            unwanted().await;
+            drop(guard);
+        };
+        let mut body = SyncIoBridge::new(StreamReader::new(cut_off(part(), stop)));
+        let err = body.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.to_string(), "interrupted");
+        assert!(check_wanted().is_ok());
+        // Without a stop, the whole body ends as usual.
+        let whole = stream::iter([Ok(&b"whole"[..])]);
+        let mut read = String::new();
+        SyncIoBridge::new(StreamReader::new(until_unwanted(whole)))
+            .read_to_string(&mut read)
+            .unwrap();
+        assert_eq!(read, "whole");
     }
 
     #[test]
