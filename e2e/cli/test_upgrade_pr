@@ -186,6 +186,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.record()
         number = int(self.path.rsplit("/", 1)[1])
         if self.path.startswith(ISSUES + "comments/"):
+            if os.path.exists(LOG + ".no-edits"):
+                return self.send(403, {"message": "Resource not accessible"})
             COMMENTS[number - 1].update(body)
             return self.send(200, COMMENTS[number - 1])
         PULLS[number - 1].update(body)
@@ -318,7 +320,7 @@ assert "git -C $REMOTE log -1 --format=%s mise/upgrade" "chore(deps): upgrade to
 assert "grep -c '\"POST\"' $API_LOG.box" "1"
 # The rebase box mise commented on a pull request, and ticking it.
 cat >../box.py <<BOX
-import json, sys, urllib.request
+import json, sys, time, urllib.request
 api = "http://127.0.0.1:$HTTP_PORT/api/v3/repos/acme/app/issues"
 number, action = sys.argv[1], sys.argv[2]
 comments = json.load(urllib.request.urlopen(api + "/" + number + "/comments"))
@@ -334,7 +336,7 @@ else:
 change = {"body": body}
 if action == "touch":
     # Only the edit time moves, as after unticking and ticking again.
-    change = {"updated_at": "2030-01-01T00:00:00Z"}
+    change = {"updated_at": str(time.time_ns())}
 req = urllib.request.Request(api + "/comments/" + str(comment["id"]), json.dumps(change).encode(), method="PATCH")
 urllib.request.urlopen(req)
 BOX
@@ -380,6 +382,8 @@ run = "python3 \"$PWD/../close.py\""
 run = "python3 \"$PWD/../box.py\" 1 edit && exit 1"
 [tasks.touch]
 run = "python3 \"$PWD/../box.py\" 1 touch && exit 1"
+[tasks.retick]
+run = "python3 \"$PWD/../box.py\" 1 touch"
 EOF
 cat >../close.py <<EOF
 import json, sys, urllib.request
@@ -405,6 +409,16 @@ assert "grep -c '\"POST\"' $API_LOG" "$posts_before"
 rm "$REMOTE/hooks/post-receive"
 git -C "$REMOTE" update-ref refs/heads/mise/upgrade "$someone"
 python3 ../close.py open
+# A box that cannot be unticked would ask again later, so nothing is replaced.
+tick 1
+touch "$API_LOG.no-edits"
+assert_fail_contains "mise upgrade --bump --pr --pr-rebase 1" "could not untick the rebase box of pull request #1, so it was not rebased"
+rm "$API_LOG.no-edits"
+assert "git -C $REMOTE rev-parse mise/upgrade" "$someone"
+# Nor when someone ticks it anew during the run, which asks for another run.
+assert_fail_contains "mise upgrade --bump --pr --pr-verify retick --pr-rebase 1" "the rebase box of pull request #1 changed during the run, so it was not rebased"
+assert "git -C $REMOTE rev-parse mise/upgrade" "$someone"
+assert_contains "python3 ../box.py 1 show" '- [x] <!-- mise rebase -->'
 # ...and a ticked box replaces those commits with mise's, from the latest main.
 # The run unticks the box.
 tick 1

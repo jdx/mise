@@ -573,9 +573,9 @@ mod tests {
         .unwrap();
         // Keys may not be in order, so just check we got all versions
         assert_eq!(versions.len(), 3);
-        assert!(versions.contains(&"0.1.0".to_string()));
-        assert!(versions.contains(&"0.2.0".to_string()));
-        assert!(versions.contains(&"1.0.0".to_string()));
+        assert!(versions.iter().any(|i| i == "0.1.0"));
+        assert!(versions.iter().any(|i| i == "0.2.0"));
+        assert!(versions.iter().any(|i| i == "1.0.0"));
     }
 
     #[test]

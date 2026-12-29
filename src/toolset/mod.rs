@@ -55,6 +55,7 @@ pub use tool_version_options::{
     redact_tool_options, scalar_value_to_string, try_parse_tool_options,
 };
 pub(crate) use tool_version_options::{fill_registry_defaults, without_credential_opts};
+pub(crate) use toolset_env::FullEnv;
 pub use toolset_env::SplitEnv;
 pub(crate) use toolset_env::path_without_tools;
 
@@ -882,12 +883,19 @@ impl Toolset {
         self.tera_ctx
             .get_or_try_init(async || {
                 let env = self.full_env(config).await?;
-                let mut ctx = config.tera_ctx.clone();
+                let mut ctx = self.tera_ctx_without_env(config);
                 ctx.insert("env", &env);
-                ctx.insert("tools", &self.build_tools_tera_map(config));
                 Ok(ctx)
             })
             .await
+    }
+
+    /// [`Self::tera_ctx`] for a caller that has the env the templates read. Building one here
+    /// would evaluate the `tools = true` entries of `[env]` once more.
+    pub(crate) fn tera_ctx_without_env(&self, config: &Arc<Config>) -> tera::Context {
+        let mut ctx = config.tera_ctx.clone();
+        ctx.insert("tools", &self.build_tools_tera_map(config));
+        ctx
     }
 
     /// Sort installed tools so that tools with `overrides` in the registry

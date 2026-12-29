@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+
+# [bootstrap.ssh.hardware_keys] creates a key in the TPM (Linux) or the Secure
+# Enclave (macOS). Neither is here, so this starts from a file shaped like a
+# real TPM key, with nothing sealed in it. The unit tests of mise-system create
+# and sign with a stand-in TPM. On macOS only the parts that create nothing run.
+
+ME="$(id -un)"
+name=id_hardware
+key="$HOME/.ssh/$name"
+PUB="ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBDF8ui0ORl/Abze/g20BYijE4hFFtXr6pII+T5NyQBsfwp8cemP10sSOp7+a7r4mAMDMRX74VnzU+QD5x+Nv1tU="
+
+# --- what the config accepts ------------------------------------------------
+
+# schema: invalid
+cat <<EOF >mise.toml
+[bootstrap.ssh.hardware_keys.$ME]
+name = "../id_rsa"
+EOF
+assert_fail_contains "mise bootstrap ssh status" "must be a file name"
+
+cat <<EOF >mise.toml
+[bootstrap.ssh.hardware_keys.no-such-user-here]
+EOF
+assert_fail_contains "mise bootstrap ssh status" "user 'no-such-user-here' does not exist"
+
+cat <<EOF >mise.toml
+[bootstrap.ssh.config.build]
+identity_file = "~/.ssh/$name"
+security_key_provider = "/usr/lib/ssh-keychain.dylib"
+EOF
+assert_succeed "mise bootstrap ssh apply --yes"
+assert_contains "cat '$HOME/.ssh/config'" "SecurityKeyProvider /usr/lib/ssh-keychain.dylib"
+rm "$HOME/.ssh/config"
+
+if [[ "$(uname -s)" != "Linux" ]]; then
+  exit 0
+fi
+
+# --- create -----------------------------------------------------------------
+
+cat <<EOF >mise.toml
+[bootstrap.ssh.hardware_keys.$ME]
+EOF
+rm -rf "$HOME/.ssh"
+
+assert_contains "mise bootstrap ssh status" "ssh-hardware-key:$ME"
+assert_contains "mise bootstrap ssh status" "absent"
+assert_fail "mise bootstrap ssh status --missing"
+assert_contains "mise bootstrap ssh apply --dry-run" "would create a hardware-held SSH key for $ME, $key.pub"
+assert_not_contains "mise bootstrap ssh apply --dry-run 2>&1" "already converged"
+assert_fail "test -e '$HOME/.ssh'"
+
+assert_contains "mise bootstrap --dry-run ssh agent" "would serve the TPM keys in $HOME/.ssh on $HOME/.ssh/tpm-agent.sock"
+assert_fail "test -e '$HOME/.ssh'"
+
+# never a key on disk instead, and nothing left behind
+if [[ ! -e /dev/tpmrm0 ]]; then
+  assert_contains "mise bootstrap ssh status" "absent; this machine has no TPM 2.0"
+  assert_fail_contains "mise bootstrap ssh apply --yes" "mise does not fall back to a key on disk"
+  assert_empty "ls -A '$HOME/.ssh'"
+  assert_fail_contains "mise bootstrap ssh agent" "this machine has no TPM 2.0"
+fi
+
+# --- a lost public half is written again, from the same key -----------------
+
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+(
+  umask 077
+  echo "-----BEGIN TSS2 PRIVATE KEY-----"
+  {
+    # the kind of key, no password, the parent, and the public half
+    printf '\x30\x77\x06\x06\x67\x81\x05\x0a\x01\x03\xa0\x03\x01\x01\xff\x02\x04\x40\x00\x00\x01'
+    printf '\x04\x58\x00\x56\x00\x23\x00\x0b\x00\x04\x04\x72\x00\x00\x00\x10\x00\x10\x00\x03\x00\x10'
+    point="$(cut -d' ' -f2 <<<"$PUB" | base64 -d | tail -c 64 | base64 -w0)"
+    printf '\x00\x20'
+    base64 -d <<<"$point" | head -c 32
+    printf '\x00\x20'
+    base64 -d <<<"$point" | tail -c 32
+    # what the TPM would have encrypted
+    printf '\x04\x08\x00\x06sealed'
+  } | base64
+  echo "-----END TSS2 PRIVATE KEY-----"
+) >"$key.tpm"
+assert_contains "mise bootstrap ssh apply --dry-run" "would restore $key.pub"
+assert_contains "mise bootstrap ssh apply --yes" "$PUB $ME@"
+assert_contains "cat '$key.pub'" "$PUB $ME@"
+assert "stat -c %a '$HOME/.ssh' '$key.pub'" "700
+644"
+# nothing is left of the directory the file was made in
+assert "ls -A '$HOME/.ssh'" "$name.pub
+$name.tpm"
+
+# --- a second run changes nothing -------------------------------------------
+
+before="$(cat "$key.tpm" "$key.pub")"
+assert_succeed "mise bootstrap ssh status --missing"
+assert_contains "mise bootstrap ssh status" "SHA256:"
+assert_contains "mise bootstrap ssh apply --yes 2>&1" "ssh: already converged"
+assert_succeed "mise bootstrap --only ssh --yes"
+assert "cat '$key.tpm' '$key.pub'" "$before"
+
+# --- what is in the way stays there -----------------------------------------
+
+echo "an ordinary private key" >"$key"
+assert_contains "mise bootstrap ssh status" "ssh would use it instead"
+assert_contains "mise bootstrap ssh apply --dry-run 2>&1" "ssh would use it instead"
+assert_fail_contains "mise bootstrap ssh apply --yes" "ssh would use it instead"
+assert "cat '$key'" "an ordinary private key"
+rm "$key"
+
+echo "not a TPM key" >"$key.tpm"
+assert_fail_contains "mise bootstrap ssh apply --yes" "is not a TPM key"
+assert "cat '$key.tpm'" "not a TPM key"
+
+# --authorized-keys leaves keys alone
+assert_contains "mise bootstrap ssh apply --authorized-keys --yes 2>&1" "no [bootstrap.ssh] entries configured"

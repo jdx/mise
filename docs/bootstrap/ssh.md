@@ -1,6 +1,6 @@
 ---
-description: "Declare which public keys may log in as each user, and keep SSH client Host entries in ~/.ssh/config, with mise bootstrap."
-socialDescription: "Declare authorized keys and SSH client Host entries."
+description: "Declare which public keys may log in as each user, create SSH keys held by the Secure Enclave or TPM, and keep SSH client Host entries in ~/.ssh/config, with mise bootstrap."
+socialDescription: "Declare authorized keys, hardware-held SSH keys, and SSH client Host entries."
 ---
 
 # SSH keys and agents
@@ -10,16 +10,17 @@ over SSH:
 
 - [`[bootstrap.ssh.authorized_keys.<user>]`](#authorized-keys) sets the public
   keys that may log in as a user.
+- [`[bootstrap.ssh.hardware_keys.<user>]`](#hardware-keys) creates an SSH key
+  for a user that this machine's hardware holds: the Secure Enclave on a Mac,
+  the TPM on Linux.
 - [`[bootstrap.ssh.config]`](#client-host-entries) keeps `Host` entries in a
   marked region of your `~/.ssh/config`, such as the agent socket that holds
   your keys.
 
-mise manages public keys and points ssh at agents. It is not a key agent, and
-it never creates, reads, or copies a private key. Keep private keys in
-hardware, behind an agent such as
-[Secretive](https://github.com/maxgoedjen/secretive) (the Mac's Secure Enclave),
-[ssh-tpm-agent](https://github.com/Foxboron/ssh-tpm-agent) (a Linux TPM), or a
-security key, and give mise only their `.pub` lines.
+mise never creates or copies a private key that could leave the machine. Keep
+private keys in hardware: in a key that mise creates there, in an app such as
+[Secretive](https://github.com/maxgoedjen/secretive), or in a security key.
+Other machines only need its `.pub` line.
 
 These sections work on Linux and macOS.
 
@@ -80,7 +81,7 @@ identities_only = true
 
 `IdentityFile` names the `.pub` file, which tells ssh which of the agent's keys
 to offer; the private half never leaves the TPM. See
-[Run ssh-tpm-agent](#run-ssh-tpm-agent) for the agent itself.
+[Run the TPM agent](#tpm-agent) for the agent itself.
 
 ## Authorized keys {#authorized-keys}
 
@@ -185,6 +186,121 @@ Reading another user's file to compare it also uses sudo. The user must exist;
 to create one, see [Linux users and groups](/bootstrap/accounts.html), which
 `mise bootstrap` applies first.
 
+## Hardware keys {#hardware-keys}
+
+Each table under `[bootstrap.ssh.hardware_keys]` is named after a local user and
+gives that user one SSH key that cannot leave the machine:
+
+```toml
+[bootstrap.ssh.hardware_keys.deploy]
+```
+
+`mise bootstrap` creates the key when it is missing and prints its public half,
+which you add to [`authorized_keys`](#authorized-keys) on the machines it may
+log in to:
+
+```text
+mise ssh: created the hardware key of deploy, /home/deploy/.ssh/id_hardware.pub; add its public key, printed here too, to authorized_keys on the machines it may log in to
+ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBDF8ui0ORl/Abze/g20BYijE4hFFtXr6pII+T5NyQBsfwp8cemP10sSOp7+a7r4mAMDMRX74VnzU+QD5x+Nv1tU= deploy@build-1
+```
+
+Read it again later from `~deploy/.ssh/id_hardware.pub`, or compare the
+fingerprint that `mise bootstrap ssh status` shows.
+
+| Key    | Meaning                                                                                                                |
+| ------ | ---------------------------------------------------------------------------------------------------------------------- |
+| `name` | the key's file name in the user's `~/.ssh`, `"id_hardware"` by default; the public key is this name with `.pub`        |
+| `os`   | OS or OS/arch selectors, as for [system files](/bootstrap/files.html#choose-platforms); the entry is skipped elsewhere |
+
+|                     | macOS                                              | Linux                                                                 |
+| ------------------- | -------------------------------------------------- | --------------------------------------------------------------------- |
+| Held by             | the Secure Enclave                                 | the TPM 2.0                                                           |
+| Created with        | `sc_auth`, part of macOS                           | mise                                                                  |
+| Key type            | `sk-ecdsa-sha2-nistp256@openssh.com`               | `ecdsa-sha2-nistp256`                                                 |
+| `~/.ssh/<name>`     | a reference to the key, useless on another machine | does not exist                                                        |
+| `~/.ssh/<name>.tpm` | does not exist                                     | the private key, encrypted so that only this machine's TPM can use it |
+| Used by ssh         | directly, through `security_key_provider`          | through [mise's agent](#tpm-agent), with `identity_agent`             |
+
+The key has no passphrase and asks for no touch, so that scripts and services
+can use it. Anyone who can run commands as the user can log in with it while
+they are on the machine, but nobody can take it with them.
+
+mise only adds. It never replaces or deletes a key, in hardware or in
+`~/.ssh`. When a file with the key's name is something else, such as an
+ordinary private key, or a key copied from another Mac, status shows what is
+in the way and apply stops. A machine without a Secure Enclave or TPM is an
+error too: mise does not fall back to a key on disk. When only the files are
+gone and the Secure Enclave still holds the key, mise writes them again.
+
+An existing key works too. If `~/.ssh/id_ecdsa_tpm.tpm` and
+`~/.ssh/id_ecdsa_tpm.pub` are there already, set `name = "id_ecdsa_tpm"` and
+mise finds it.
+
+The key belongs to the declared user. For a user other than the one running
+mise, as in [pull mode](/bootstrap/pull.html), mise uses root only to become
+that user, and does the rest as them.
+
+### Use the key
+
+One Host entry covers both systems, because each ignores the other's option:
+
+```toml
+[bootstrap.ssh.config."*.example.com"]
+identity_file = "~/.ssh/id_hardware"
+identities_only = true
+security_key_provider = "/usr/lib/ssh-keychain.dylib" # macOS
+identity_agent = "~/.ssh/tpm-agent.sock"              # Linux
+```
+
+If the same hosts also use a FIDO security key on Linux, give each system its
+own entry with `os`, since `security_key_provider` applies to those keys.
+
+`[bootstrap.ssh.config]` writes the `~/.ssh/config` of the user running mise.
+In pull mode that is root, so write the account's file with
+[`[dotfiles]`](/dotfiles.html) there.
+
+### On a Mac {#secure-enclave}
+
+The user must be logged in at the Mac's screen, both to create the key and to
+use it. The screen may be locked. After a restart or a logout the key does not
+work until the user logs in there again, because that login opens the keychain
+that protects it. An SSH login does not, not even with a password.
+
+While the user is logged out, `mise bootstrap` fails to create a key and says
+why. A key that exists still shows as unchanged, and a server accepts its
+public half, but signing fails and ssh reports `device not found`.
+
+On a Mac nobody sits at, turn on automatic login and stay logged in. A key
+that has to work with nobody logged in cannot be held this way. That includes
+a service account that never logs in, and root.
+
+`sc_auth list-ctk-identities` lists the key as `mise-<name>` with a date two
+years ahead and `Valid: NO`. Both are about a certificate that macOS makes
+with the key and ssh does not use. The key still logs in after that date.
+
+To remove a key, find its hash with `sc_auth list-ctk-identities`, run
+`sc_auth delete-ctk-identity -h <hash>` as the user, and delete the two files.
+
+This needs a macOS whose `sc_auth` has `create-ctk-identity`. It was tested on
+macOS 15 and 27.
+
+### On Linux {#tpm}
+
+The user needs access to `/dev/tpmrm0`, which most distributions give to the
+group `tss`, and nothing else: mise talks to the TPM itself. It creates the key
+with the groups the account database lists, so a membership that the same run
+has just added counts, even though it does not reach sessions that are already
+open.
+
+ssh reaches the key through [mise's agent](#tpm-agent), which has to be running.
+
+The `.tpm` file is in the TPM 2.0 key file format, which
+[ssh-tpm-agent](https://github.com/Foxboron/ssh-tpm-agent) uses too. Its
+P-256 keys without a PIN work here, and mise's keys work there. Clearing the
+TPM, in the firmware settings for example, makes every such key useless.
+
+To remove a key, delete its two files.
+
 ## Client Host entries {#client-host-entries}
 
 `[bootstrap.ssh.config]` writes `Host` entries into your `~/.ssh/config`. Each
@@ -200,15 +316,16 @@ hostname = "203.0.113.10"
 identity_agent = "1password"
 ```
 
-| Key               | ssh_config option | Value                                                                          |
-| ----------------- | ----------------- | ------------------------------------------------------------------------------ |
-| `hostname`        | `HostName`        | the real host name or address                                                  |
-| `user`            | `User`            | the user to log in as                                                          |
-| `port`            | `Port`            | the port                                                                       |
-| `identity_agent`  | `IdentityAgent`   | an agent socket path, `"none"`, `"SSH_AUTH_SOCK"`, or an [agent name](#agents) |
-| `identity_file`   | `IdentityFile`    | the key to offer; for an agent's key, its `.pub` file                          |
-| `identities_only` | `IdentitiesOnly`  | `true` to offer only the configured identity                                   |
-| `os`              | none              | OS or OS/arch selectors; the entry is skipped elsewhere                        |
+| Key                     | ssh_config option     | Value                                                                                                                |
+| ----------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `hostname`              | `HostName`            | the real host name or address                                                                                        |
+| `user`                  | `User`                | the user to log in as                                                                                                |
+| `port`                  | `Port`                | the port                                                                                                             |
+| `identity_agent`        | `IdentityAgent`       | an agent socket path, `"none"`, `"SSH_AUTH_SOCK"`, or an [agent name](#agents)                                       |
+| `identity_file`         | `IdentityFile`        | the key to offer; for an agent's key, its `.pub` file                                                                |
+| `identities_only`       | `IdentitiesOnly`      | `true` to offer only the configured identity                                                                         |
+| `security_key_provider` | `SecurityKeyProvider` | the library that reaches a security key; `/usr/lib/ssh-keychain.dylib` is the Mac's [Secure Enclave](#hardware-keys) |
+| `os`                    | none                  | OS or OS/arch selectors; the entry is skipped elsewhere                                                              |
 
 mise keeps the entries between two marker comments and leaves the rest of the
 file alone:
@@ -273,57 +390,77 @@ Secretive is a GUI app; to install it with mise, add its cask to
 "brew-cask:secretive" = "latest"
 ```
 
-### Run ssh-tpm-agent {#run-ssh-tpm-agent}
+### Run the TPM agent {#tpm-agent}
 
-mise has no built-in support for ssh-tpm-agent yet, but the existing sections
-cover it. On `bamboo` the agent runs as a system unit for one user, with access
-to the TPM through the `tss` group:
+<a id="run-ssh-tpm-agent"></a>
+
+On Linux, ssh reaches a key in the TPM through an agent, and mise has one:
+
+```sh
+mise bootstrap ssh agent
+```
+
+It listens on `~/.ssh/tpm-agent.sock` until you stop it, and serves every `.tpm`
+key in `~/.ssh`. Keys added later need no restart. Only the user who started it
+can connect, and it refuses to add, remove or lock keys.
+
+This creates the key for the user `deploy` on Debian or Ubuntu, and runs the
+agent as a system unit, so that it is there without a login:
 
 ```toml
-# where your distribution packages ssh-tpm-agent
-[bootstrap.packages]
-"apt:ssh-tpm-agent" = "latest"
+# may open the TPM; declared here because the package that creates it comes later
+[bootstrap.groups.tss]
+system = true
 
-# add jdx to tss; other groups and fields of the account stay as they are
-[bootstrap.users.jdx]
-group = "jdx"
+# other groups and fields of an existing account stay as they are
+[bootstrap.groups.deploy]
+[bootstrap.users.deploy]
+group = "deploy"
 groups = ["tss"]
 
-[bootstrap.files."/etc/systemd/system/ssh-tpm-agent-jdx.service"]
+[bootstrap.packages]
+"apt:tpm-udev" = "latest" # gives /dev/tpmrm0 to the group tss
+
+[bootstrap.files."/etc/systemd/system/mise-ssh-agent-deploy.service"]
 content = """
 [Unit]
-Description=ssh-tpm-agent for jdx
+Description=SSH agent for the TPM keys of deploy
 
 [Service]
-User=jdx
-SupplementaryGroups=tss
-ExecStart=/usr/bin/ssh-tpm-agent -l /home/jdx/.ssh/tpm-agent.sock
+User=deploy
+ExecStart=/usr/local/bin/mise bootstrap ssh agent
 Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
 """
-notify = ["ssh-tpm-agent-jdx"]
+notify = ["mise-ssh-agent-deploy"]
 
-[bootstrap.services.ssh-tpm-agent-jdx]
+[bootstrap.ssh.hardware_keys.deploy]
+
+[bootstrap.services.mise-ssh-agent-deploy]
 state = "running"
 ```
 
-Create the TPM-sealed key once with `ssh-tpm-keygen`, which writes the sealed
-private key and its `.pub` file; never copy the sealed file to another machine.
-Then add the `.pub` line to the `authorized_keys` entry of every host it should
-reach.
+Put the path of your mise in `ExecStart`. The user must be able to run it, so a
+mise in another user's home does not work. Bootstrap applies these
+[in the order shown](/bootstrap.html#how-it-runs).
+
+For keys with a PIN or RSA keys, which mise's agent does not serve, run
+`ssh-tpm-agent -l ~/.ssh/tpm-agent.sock` instead. It loads keys only when it
+starts, so restart it after adding one.
 
 ## Preview and apply
 
 ```sh
-mise bootstrap ssh status            # one row per user and one for ~/.ssh/config
+mise bootstrap ssh status            # one row per user and key, and one for ~/.ssh/config
 mise bootstrap ssh status --json     # the same, with origin details
 mise bootstrap ssh status --missing  # exit 1 if anything would change
 mise bootstrap ssh apply --dry-run   # list removed keys, the diff, and each write
 mise bootstrap ssh apply             # apply after a confirmation prompt
 mise bootstrap ssh apply --yes       # apply without prompting
-mise bootstrap ssh apply --authorized-keys  # only authorized_keys, no Host entries
+mise bootstrap ssh apply --authorized-keys  # only authorized_keys, no Host entries or hardware keys
 ```
 
 `mise bootstrap` applies `ssh` after [system files](/bootstrap/files.html) and
