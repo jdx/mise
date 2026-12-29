@@ -11,7 +11,7 @@
 //! again. One without a record, from a mise that made none, stays too, and so does one with
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
-use super::{GRACE, Pass, REMOVING, Records, TRANSFORM, older, points_into, prefix_id};
+use super::{GRACE, Pass, REMOVING, Records, TRANSFORM, older, prefix_id, unused};
 use crate::backend::nix_backend::{gc, roots};
 use eyre::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,6 +100,15 @@ impl Selection {
             return false;
         }
         !records.is_some_and(|records| matches!(records.read(id), Ok(Some(_))))
+    }
+
+    /// Whether this goes together with one of `outputs`, as it is all that is left of it.
+    fn goes_with(&self, outputs: &BTreeSet<String>) -> bool {
+        generation::is_only_result(&self.dir)
+            && fs::read(self.pin.with_extension("build")).is_ok_and(|bytes| {
+                let mut ids = outputs.iter();
+                ids.any(|id| bytes.starts_with(id.as_bytes()))
+            })
     }
 
     /// Remove what refers to this build. The next one of these sources starts anew.
@@ -230,7 +239,7 @@ fn linked(root: &Path, records: &Records) -> Result<BTreeSet<String>> {
         if let Some(id) = prefix_id(&path)
             && let Some(record) = records.read(id)?
             && !is_missing(&root.join(id))
-            && (record.links.iter()).any(|link| points_into(Path::new(link), &root.join(id)))
+            && record.is_linked(&root.join(id))
         {
             linked.insert(record.logical);
         }
@@ -333,6 +342,12 @@ pub(super) fn collect(
     if pass == Pass::Automatic {
         doomed.truncate(BATCH);
     }
+    // A dry run left the outputs that a real one has removed by now.
+    let outputs = match &records {
+        Some(records) if dry_run => unused(root, records, now)?.0,
+        _ => Vec::new(),
+    };
+    let outputs = outputs.into_iter().map(|(id, _)| id).collect();
     let mut removed = 0;
     let selections = selections(root, data, now)?;
     for (selection, reason, trees) in
@@ -342,6 +357,9 @@ pub(super) fn collect(
             break;
         }
         let finished = !matches!(reason, Reason::Unpinned);
+        if dry_run && finished && selection.goes_with(&outputs) {
+            continue;
+        }
         removed += 1;
         pass.log(root, selection.describe(&reason));
         if dry_run {

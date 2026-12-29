@@ -388,7 +388,7 @@ fn link_built(output: &Output, slot: &Path, path: &Path, (name, main): (&str, &s
     fs::create_dir_all(slot)?;
     let link = slot.canonicalize()?.join(super::BUILT_LINK);
     // Recorded first: cleanup would remove a build whose link it does not know.
-    super::flake::keep_build(path, Some(&link))?;
+    super::flake::keep_tool(path, &link, &crate::dirs::INSTALLS.canonicalize()?)?;
     symlink(prefix, &link)?;
     File::create_new(slot.join(".mise-nix-record"))?
         .write_all(super::catalog::receipt(&output.lock())?.as_bytes())?;

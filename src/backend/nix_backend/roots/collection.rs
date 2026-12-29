@@ -37,7 +37,20 @@ impl NixRoot {
             "cannot collect a custom MISE_NIX_ROOT"
         );
         // First, as this works on every file system.
-        let builds = super::super::flake::collect_local_builds(dry_run)?;
+        let builds = super::super::flake::collect_local_builds(dry_run);
+        // An error there is no reason to keep the unused objects of a store.
+        let store = Self::prune_objects(dry_run, *builds.as_ref().unwrap_or(&true));
+        match (builds, store) {
+            (Err(err), Err(last)) => {
+                warn!("{err:#}");
+                Err(last)
+            }
+            (builds, store) => builds.and(store),
+        }
+    }
+
+    /// With `builds`, there are local builds, so a missing store is nothing to mention.
+    fn prune_objects(dry_run: bool, builds: bool) -> Result<()> {
         let client = Client::default();
         let purpose = Purpose::Cleanup(check_volume);
         let stores = Stores::lock(&dirs::DATA, &short_root()?, &client, purpose)?;
