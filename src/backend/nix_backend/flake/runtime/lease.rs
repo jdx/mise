@@ -541,9 +541,15 @@ mod tests {
             "removed without the lock"
         );
         drop(lock);
-        assert_eq!(remove_ended(&store, true)?, std::slice::from_ref(&earlier_path));
+        assert_eq!(
+            remove_ended(&store, true)?,
+            std::slice::from_ref(&earlier_path)
+        );
         assert!(earlier_path.exists(), "a check or dry run removed it");
-        assert_eq!(remove_ended(&store, false)?, std::slice::from_ref(&earlier_path));
+        assert_eq!(
+            remove_ended(&store, false)?,
+            std::slice::from_ref(&earlier_path)
+        );
         assert!(!earlier_path.exists());
         let lock = File::open(&store)?;
         lock.try_lock()?;
