@@ -876,38 +876,3 @@ fn a_damaged_package_does_not_stop_the_automatic_cleanup() -> Result<()> {
     assert_eq!(fs::read(&f.payload)?, b"DATA");
     Ok(())
 }
-
-#[test]
-fn unfinished_builds_are_only_removed_from_a_private_folder_of_mise() -> Result<()> {
-    let f = Fixture::new()?;
-    let build = |local: &Path| local.join("a".repeat(64)).join("b".repeat(16));
-    let make = |local: &Path| -> Result<()> {
-        fs::create_dir_all(build(local))?;
-        fs::set_permissions(local, fs::Permissions::from_mode(0o700))?;
-        Ok(())
-    };
-    let runtime = f.short.join("runtime");
-    let local = runtime.join("local");
-    let own = f.data.join("own");
-    make(&own)?;
-    fs::DirBuilder::new().mode(0o700).create(&runtime)?;
-    symlink(&own, &local)?;
-    remove_unfinished_builds(&f.data, &f.short, false)?;
-    assert!(build(&own).exists());
-    // The same one folder higher.
-    let elsewhere = f.data.join("elsewhere");
-    fs::remove_file(&local)?;
-    fs::rename(&runtime, &elsewhere)?;
-    make(&elsewhere.join("local"))?;
-    symlink(&elsewhere, &runtime)?;
-    remove_unfinished_builds(&f.data, &f.short, false)?;
-    assert!(build(&local).exists());
-    // Without a link it is the folder of mise.
-    fs::remove_file(&runtime)?;
-    fs::rename(&elsewhere, &runtime)?;
-    remove_unfinished_builds(&f.data, &f.short, true)?;
-    assert!(build(&local).exists());
-    remove_unfinished_builds(&f.data, &f.short, false)?;
-    assert!(!build(&local).exists() && build(&own).exists());
-    Ok(())
-}

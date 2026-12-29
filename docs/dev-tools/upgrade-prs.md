@@ -213,6 +213,10 @@ name each group instead.
 mise generate github-action --upgrade-pr --daily-group 'aube,cargo-jdx' --token-secret UPGRADE_TOKEN --write
 ```
 
+Pass `--daily-security` to also look for
+[security fixes every day](/dev-tools/update-automation.html#security-only), in
+pull requests of their own.
+
 ### If the first run surprises you
 
 - **No PR appeared.** Compare the unfiltered JSON preview with the workflow
@@ -401,7 +405,7 @@ only does this and is a collaborator of the repository with write access. Give i
 these scopes:
 
 - `write:repository` for the push over HTTPS, the pull requests and auto-merge
-- `write:issue` for comments and the dashboard
+- `write:issue` for comments, the dashboard and the label of security fixes
 - `read:user`, so that mise knows which comments are its own
 
 Store it as an Actions secret named `MISE_FORGEJO_TOKEN`. The token a job has by
@@ -525,7 +529,8 @@ with `FORGEJO_SERVER_URL` in place of `GITLAB_HOST`. A server under a path, such
 | Whose rebase box or dashboard counts  | The pull request's author; owners, members, collaborators | The merge request's author; members with the Developer role or higher                     | The pull request's author; the repository's owner and collaborators                                          |
 | Release notes comment                 | From GitHub releases                                      | From GitHub releases, with a GitHub token                                                 | From GitHub releases, with a GitHub token                                                                    |
 | Dependency dashboard                  | An issue                                                  | An issue                                                                                  | An issue                                                                                                     |
-| Labels, reviewers, assignees          | No                                                        | No                                                                                        | No                                                                                                           |
+| Label for security fixes              | `security`                                                | `security`                                                                                | `security`                                                                                                   |
+| Other labels, reviewers, assignees    | No                                                        | No                                                                                        | No                                                                                                           |
 | Generated CI configuration            | `mise generate github-action --upgrade-pr`                | Copy the [job above](#gitlab-ci)                                                          | Copy the [workflow above](#forgejo-workflow)                                                                 |
 
 ## Split updates into groups {#split-updates-into-groups}
@@ -796,7 +801,8 @@ Run `mise upgrade --pr` only in trusted projects and in a dedicated checkout:
 - It opens pull requests on GitHub (`github.com` or GitHub Enterprise Server)
   and on Forgejo or Gitea (`codeberg.org` or self-hosted), and merge requests on
   GitLab (`gitlab.com` or self-managed). Bitbucket and others are not supported.
-- It sets no labels, reviewers or assignees, and does not sign its commits.
+- It sets no reviewers or assignees, and no label but `security` on
+  [security fixes](/dev-tools/update-automation.html#security-only), and does not sign its commits.
 - `mise generate github-action --upgrade-pr` writes a workflow for GitHub only.
 - On GitLab, it does not start a pipeline when a rebase box is ticked by itself;
   [set that up](#gitlab-rebase-box). It cannot open merge requests with

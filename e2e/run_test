@@ -67,6 +67,11 @@ setup_isolated_env() {
   MISE_CONFIG_DIR="$TEST_HOME/.config/mise"
   MISE_STATE_DIR="$TEST_HOME/.local/state/mise"
 
+  # Where sudo needs no password, `mise bootstrap` keeps its last-applied record
+  # in a root-owned directory of the machine, which every test would share. This
+  # stands in for that directory; see create_isolated_env.
+  BOOTSTRAP_RECORD_DIR="$TEST_ISOLATED_DIR/bootstrap-record"
+
   # Set default values
   : "${CARGO_HOME:=$HOME/.cargo}"
   : "${RUSTUP_HOME:=$HOME/.rustup}"
@@ -75,6 +80,11 @@ setup_isolated_env() {
 create_isolated_env() {
   # Create the required directories
   mkdir -p "$TEST_HOME/bin" "$TEST_WORKDIR" "$TEST_TMPDIR" "$MISE_SYSTEM_DIR" "$MISE_DATA_DIR" "$MISE_STATE_DIR" "$MISE_CACHE_DIR" "$MISE_CONFIG_DIR"
+
+  # A link to nothing: it reads as no record, and mise's root helper refuses to
+  # replace it, so the record goes to MISE_STATE_DIR instead. In a real directory
+  # the helper would leave files of root's that remove_isolated_env cannot remove.
+  ln -s "$TEST_ISOLATED_DIR/no-such-directory" "$BOOTSTRAP_RECORD_DIR"
 
   # The dummy and needs-dummy plugins are required for some tests
   mkdir -p "$MISE_DATA_DIR/plugins"
@@ -125,6 +135,7 @@ within_isolated_env() {
       exec env \
         -i \
         - \
+        __MISE_BOOTSTRAP_LAST_APPLIED_SYSTEM_DIR="$BOOTSTRAP_RECORD_DIR" \
         CARGO_HOME="$CARGO_HOME" \
         CARGO_LLVM_COV="${CARGO_LLVM_COV:-}" \
         CARGO_LLVM_COV_SHOW_ENV="${CARGO_LLVM_COV_SHOW_ENV:-}" \

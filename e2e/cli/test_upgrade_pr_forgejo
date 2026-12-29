@@ -39,6 +39,8 @@ STRANGER = {"id": 9, "login": "stranger", "full_name": "", "email": ""}
 COLLABORATORS = ["mise-bot"]
 PULLS = []
 NOTES = []
+# More than a page of them.
+LABELS = [{"id": 1, "name": "bug"}, {"id": 2, "name": "docs"}]
 # Anyone can open an issue that looks like the dashboard.
 ISSUES = [
     {"id": 100, "number": 101, "title": "Dependency dashboard", "state": "open", "user": STRANGER,
@@ -151,6 +153,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length)) if length else {}
         method = self.command
+        # OSV.dev: demo 1.0.0 has an advisory that 1.0.1 fixes.
+        if path == "/osv/v1/querybatch":
+            assert "Authorization" not in self.headers
+            affected = [q["package"]["name"] == "demo" and q["version"] == "1.0.0" for q in body["queries"]]
+            return self.send(200, {"results": [{"vulns": [{"id": "GHSA-demo"}]} if a else {} for a in affected]})
+        if path == "/osv/v1/vulns/GHSA-demo":
+            ranges = [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.1"}]}]
+            demo = {"package": {"ecosystem": "PyPI", "name": "demo"}, "ranges": ranges}
+            return self.send(200, {"id": "GHSA-demo", "summary": "It is bad", "affected": [demo]})
         # What the test itself asks for or changes, as someone else would.
         if path == "/test/state":
             return self.send(200, {"pulls": PULLS, "notes": NOTES, "issues": ISSUES})
@@ -217,6 +228,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             case ("PATCH", "issues", number):
                 ISSUES[int(number) - 101].update(body)
                 return self.send(201, ISSUES[int(number) - 101])
+            case ("GET", "labels"):
+                return page(LABELS)
+            case ("POST", "labels"):
+                LABELS.append({"id": len(LABELS) + 1, "name": body["name"], "color": body["color"]})
+                return self.send(201, LABELS[-1])
+            case ("POST", "issues", number, "labels"):
+                # It only takes labels it has.
+                PULLS[int(number) - 1]["labels"] = [LABELS[id - 1]["name"] for id in body["labels"]]
+                return self.send(200, [])
             case ("GET", "issues", number, "timeline"):
                 return page([{"id": 1, "type": kind} for kind in PULLS[int(number) - 1]["events"]])
             case ("GET", "issues", number, "comments"):
@@ -587,3 +607,39 @@ assert_fail "mise upgrade --pr --group hex"
 assert "row hex" "- Open: #4
 - The last run failed. The output of that run says why."
 assert "state '.issues | length'" "2"
+
+# With --pr-security, a pull request takes only what has an advisory, and gets a
+# label, which mise creates. One that has the fix already is enough, and one closes once the base has it.
+mkdir ../uv-bin
+export PATH="${PWD%/*}/uv-bin:$PATH" MISE_URL_REPLACEMENTS="{\"https://api.osv.dev\": \"$SERVER/osv\", \"https://pypi.org/pypi\": \"$SERVER/pypi\"}"
+cat >../uv-bin/uv <<'SH'
+#!/bin/sh
+[ "$*" != "workspace dir" ] || exec pwd
+sed "s/1\.0\.0/1.0.1/" uv.lock >uv.new && mv uv.new uv.lock
+SH
+chmod +x ../uv-bin/uv
+printf '[upgrade_prs]\nminimum_release_age = "0s"\n\n[upgrade_prs.groups.python]\nuv = ["*"]\n' >mise.toml
+printf '[project]\nname = "app"\nversion = "1.0.0"\n' >pyproject.toml
+printf '[[package]]\nname = "demo"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n' >uv.lock
+git add -A
+git commit -qm python
+git push -q "$REMOTE" HEAD:main
+mise upgrade --pr
+assert "state '.pulls[4] | .branch, .state, .labels'" "mise/upgrade-python
+open
+null"
+assert_contains "MISE_LOG_LEVEL=info mise upgrade --pr --pr-security 2>&1" "pull request #5 already moves demo to a version without the advisory"
+assert "state '.pulls | length'" "5"
+change pull 5 '{"state": "closed"}'
+mise upgrade --pr --pr-security
+assert "state '.pulls[5] | .branch, .state, .labels[]'" "mise/upgrade-python--security
+open
+security"
+# Not the same file as the pull request has, which would be another reason.
+sed -i.bak 's/1\.0\.0/1.0.2/' uv.lock
+rm uv.lock.bak
+git commit -qam "fix demo"
+git push -q "$REMOTE" HEAD:main
+mise upgrade --pr --pr-security
+assert "state '.pulls[5].state'" "closed"
+assert_contains "state '.notes[-1].body'" "None of the packages this group may update has a known vulnerability"
