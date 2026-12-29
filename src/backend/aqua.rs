@@ -763,8 +763,10 @@ impl Backend for AquaBackend {
                         }
                     }
                     Err(err) => {
-                        let (url, url_api, _, digest) =
-                            self.get_url(&pkg, &v).await.map_err(|e| err.wrap_err(e))?;
+                        let (url, url_api, _, digest) = self
+                            .get_url(&pkg, &v)
+                            .await
+                            .map_err(|e| both_tags_failed(err, e))?;
                         (url, url_api, v, digest)
                     }
                 }
@@ -1290,6 +1292,7 @@ impl Backend for AquaBackend {
                 // A release that has the asset, but under a download URL naming another file,
                 // is refused like at install, unless another tag spelling has the asset.
                 let mut refused = None;
+                let mut failed: Option<eyre::Report> = None;
                 for candidate in &candidates {
                     let asset_strs = pkg.asset_strs(candidate, target_os, target_arch)?;
                     match self
@@ -1311,13 +1314,20 @@ impl Backend for AquaBackend {
                                 target.to_key(),
                                 e
                             );
+                            let e = no_build_for_target(e);
+                            failed = Some(match failed {
+                                Some(prefixed) => both_tags_failed(prefixed, e),
+                                None => e,
+                            });
                         }
                     }
                 }
-                match (result, refused) {
-                    (Some(result), _) => result,
-                    (None, Some(e)) => return Err(e),
-                    (None, None) => (None, None, None),
+                match (result, refused, failed) {
+                    (Some(result), ..) => result,
+                    (None, Some(e), _) => return Err(e),
+                    // Recorded as a platform without a build, unlike a lookup that failed.
+                    (None, None, Some(e)) if says_no_build(&e) => return Err(e),
+                    (None, None, _) => (None, None, None),
                 }
             }
             AquaPackageType::GithubArchive => (
@@ -3512,7 +3522,7 @@ impl AquaBackend {
         let asset_strs = pkg.asset_strs(v, os().as_ref(), arch().as_ref())?;
         self.github_release_asset_for_target(pkg, v, asset_strs, &target)
             .await
-            .map_err(no_host_build)
+            .map_err(no_build_for_target)
     }
 
     /// Resolve a GitHub release asset to `(canonical_url, transport_url)`.
@@ -6543,20 +6553,42 @@ fn is_aqua_linux_libc_replacement(replacement: &str) -> bool {
 }
 
 /// A release that was read and has none of the assets looked for.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Default, thiserror::Error)]
 #[error("no asset found: {expected}\nAvailable assets:\n{available}")]
 struct NoReleaseAsset {
     expected: String,
     available: String,
 }
 
-/// Report a release without the package's own asset for this host as one that has
+/// Report a release without the package's own asset for a platform as one that has
 /// no build for it. Not for the other files of a release, such as its checksums.
-fn no_host_build(err: eyre::Report) -> eyre::Report {
+fn no_build_for_target(err: eyre::Report) -> eyre::Report {
     if err.is::<NoReleaseAsset>() {
         crate::errors::Error::UnsupportedTarget(err.to_string()).into()
     } else {
         err
+    }
+}
+
+fn says_no_build(err: &eyre::Report) -> bool {
+    matches!(
+        err.downcast_ref(),
+        Some(crate::errors::Error::UnsupportedTarget(_))
+    )
+}
+
+/// The error of a lookup that found nothing under either spelling of the tag.
+/// It says the release has no build for the platform only when nothing else went
+/// wrong: the other spelling has no build either, or names no release.
+fn both_tags_failed(prefixed: eyre::Report, plain: eyre::Report) -> eyre::Report {
+    let no_release = crate::versions_host::is_not_found;
+    match (says_no_build(&prefixed), says_no_build(&plain)) {
+        (true, true) => prefixed.wrap_err(plain),
+        (true, false) if no_release(&plain) => prefixed.wrap_err(plain),
+        // The error kept as the cause is the one callers can tell the kind of.
+        (true, false) => plain.wrap_err(prefixed),
+        (false, true) if no_release(&prefixed) => plain.wrap_err(prefixed),
+        (false, _) => prefixed.wrap_err(plain),
     }
 }
 

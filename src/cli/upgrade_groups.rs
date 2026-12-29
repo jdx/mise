@@ -2898,6 +2898,7 @@ mod tests {
             version: "2.0".into(),
             platform: platform.into(),
             locked: vec!["1.0".into()],
+            no_build: true,
         };
         let err: eyre::Report = LostPlatforms(vec![
             lost("lychee", "macos-arm64"),

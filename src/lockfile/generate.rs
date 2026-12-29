@@ -138,12 +138,18 @@ pub(super) fn forget_install_failure() {
     *INSTALL_FAILURE_DETAIL.lock().unwrap() = None;
 }
 
+/// No lockfile is written because an install failed earlier in the run.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}previous lockfiles were preserved")]
+pub struct LockfilesPreserved(String);
+
 pub(crate) fn ensure_install_succeeded() -> Result<()> {
     if INSTALL_FAILED.load(Ordering::Relaxed) {
-        if let Some(detail) = INSTALL_FAILURE_DETAIL.lock().unwrap().as_ref() {
-            bail!("{detail}\nprevious lockfiles were preserved");
-        }
-        bail!("installation failed; previous lockfiles were preserved");
+        let why = match INSTALL_FAILURE_DETAIL.lock().unwrap().as_ref() {
+            Some(detail) => format!("{detail}\n"),
+            None => "installation failed; ".to_string(),
+        };
+        return Err(LockfilesPreserved(why).into());
     }
     Ok(())
 }

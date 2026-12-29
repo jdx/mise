@@ -22,7 +22,7 @@ use crate::toolset::{
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{cli::args::ToolArg, config::Settings};
 use console::style;
-use eyre::{Result, WrapErr, bail};
+use eyre::{Result, WrapErr, bail, eyre};
 use jiff::Timestamp;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -1080,10 +1080,14 @@ pub(super) struct LostPlatform {
     pub platform: String,
     /// The locked versions that have the platform.
     pub locked: Vec<String>,
+    /// The release is known to have no build for the platform, as opposed to a
+    /// lookup that found none, which can hide another error.
+    pub no_build: bool,
 }
 
-/// Why a lockfile was left as it was, when lost platforms are the only reason:
-/// without the updates of these tools, the others can be locked.
+/// Why a lockfile was left as it was, when releases without a build for a locked
+/// platform are the only reason: without the updates of these tools, the others can
+/// be locked.
 #[derive(Debug, thiserror::Error)]
 #[error("{}", .0.iter().join("\n"))]
 pub(super) struct LostPlatforms(pub Vec<LostPlatform>);
@@ -1622,7 +1626,9 @@ impl Lock {
             bail!("{}", regressions.chain(resolution_errors).join("\n"));
         }
         if !platform_regressions.is_empty() {
-            return Err(LostPlatforms(platform_regressions).into());
+            let known = platform_regressions.iter().all(|lost| lost.no_build);
+            let lost = LostPlatforms(platform_regressions);
+            return Err(if known { lost.into() } else { eyre!("{lost}") });
         }
 
         // Format upgrades are committed as a batch only after every target has
@@ -3532,11 +3538,15 @@ impl Lock {
                 if lost_versions.is_empty() {
                     return None;
                 }
+                let no_build = locked_tools.iter().any(|tool| {
+                    result.locks(tool) && tool.unsupported_platforms.contains(&result.platform)
+                });
                 Some(LostPlatform {
                     short: result.short.clone(),
                     version: result.version.clone(),
                     platform: result.platform.clone(),
                     locked: lost_versions,
+                    no_build,
                 })
             })
             .collect::<BTreeSet<_>>()
@@ -3646,11 +3656,21 @@ impl Lock {
                     .into_iter()
                     .collect::<Vec<_>>();
                 if !lost_versions.is_empty() {
+                    let no_build = lacking.iter().all(|variant| {
+                        generated.tools_for(short).is_some_and(|entries| {
+                            entries.iter().any(|new| {
+                                new.version == *version
+                                    && is_variant(new, variant)
+                                    && new.unsupported_platforms.contains(&key)
+                            })
+                        })
+                    });
                     errors.push(LostPlatform {
                         short: short.clone(),
                         version: version.clone(),
                         platform: key,
                         locked: lost_versions,
+                        no_build,
                     });
                 }
             }
@@ -5753,6 +5773,11 @@ mod tests {
                     errors.iter().any(|error| error
                         .to_string()
                         .contains("refusing to replace locked version(s) 1.0.0")),
+                    "{backends:?} {platform} {unsupported}: {errors:?}"
+                );
+                // Only a platform the backend said it has no build for.
+                assert!(
+                    errors.iter().all(|error| error.no_build == unsupported),
                     "{backends:?} {platform} {unsupported}: {errors:?}"
                 );
             }

@@ -16,6 +16,7 @@ use crate::install_before::{
     resolve_cli_minimum_release_age,
 };
 use crate::install_context::install_dependency_declarations;
+use crate::lockfile::generate::LockfilesPreserved;
 use crate::lockfile::{self, LockResolutionStatus, LockfileTool};
 use crate::platform::Platform;
 use crate::semver::split_version_prefix;
@@ -2510,15 +2511,22 @@ impl Upgrade {
         }
 
         if !lost_builds.is_empty() {
-            // The group starts over without these tools, so it meets any other
-            // error here again unless the failed installs caused it.
-            if let Err(post) = post_install_result {
-                match post.downcast() {
-                    Ok(LostPlatforms(lost)) => lost_builds.extend(lost),
-                    Err(post) => debug!("error after installing, before starting over: {post:#}"),
-                }
+            // The failed installs also keep the lockfiles from being written. Any
+            // other error is reported with them: the run without these tools may
+            // not get this far again.
+            let only_lost_builds = match &post_install_result {
+                Ok(()) => true,
+                Err(post) => match post.downcast_ref() {
+                    Some(LostPlatforms(lost)) => {
+                        lost_builds.extend(lost.iter().cloned());
+                        true
+                    }
+                    None => post.chain().any(|e| e.is::<LockfilesPreserved>()),
+                },
+            };
+            if only_lost_builds {
+                return Err(LostPlatforms(lost_builds).into());
             }
-            return Err(LostPlatforms(lost_builds).into());
         }
 
         match (install_error, post_install_result) {
@@ -2818,6 +2826,7 @@ async fn missing_builds(
             version: o.latest.clone(),
             platform: key,
             locked,
+            no_build: true,
         });
     }
     Some(lost)

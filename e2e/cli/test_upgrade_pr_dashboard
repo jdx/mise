@@ -512,7 +512,7 @@ if out=$(MISE_LOCKFILE_MODE=merge mise upgrade --pr --group held 2>&1); then
 fi
 [[ $out == *"filtered by matching=\"$host\""* && $out != *"found no build"* ]] || fail "wrong error: $out"
 
-# An aqua package whose release lacks the asset for this platform waits as well.
+# An aqua package whose release lacks the asset for a locked platform waits as well.
 mkdir recipe registry
 cat >registry/registry.yaml <<'YAML'
 packages:
@@ -547,12 +547,15 @@ mise trust -q recipe
 recipe mise -C recipe install
 recipe mise -C recipe lock
 assert_contains "cat recipe/mise.lock" "tool-$host"
+assert_contains "cat recipe/mise.lock" "tool-$other"
 git add -A
 git commit -qm "a tool from a recipe"
 git push -q "$REMOTE" HEAD:main
-for mode in merge generate; do
+for case in "merge $host" "generate $host" "generate $other"; do
+  read -r mode lost <<<"$case"
+  echo "$lost" >"$API_LOG.lost"
   out=$(MISE_LOCKFILE_MODE=$mode recipe mise upgrade --pr --group recipe 2>&1) || fail "the group failed: $out"
-  [[ $out == *"upgrade group recipe leaves aqua:acme/partial as it is: mise found no build of 1.1.0 for $host, which the lockfile has"* ]] ||
+  [[ $out == *"upgrade group recipe leaves aqua:acme/partial as it is: mise found no build of 1.1.0 for $lost, which the lockfile has"* ]] ||
     fail "no warning: $out"
   assert_contains "git -C $REMOTE show mise/upgrade-recipe:recipe/mise.toml" '"aqua:acme/partial" = "1.0.0"'
   assert_contains "git -C $REMOTE show mise/upgrade-recipe:recipe/mise.toml" '"github:acme/tool" = { version = "1.1.0"'
