@@ -510,16 +510,21 @@ impl TaskExecutor {
         } else {
             (program, args.to_vec())
         };
-        // A retry decided before another task failed starts no command once the run is
-        // stopping for that failure. It fails like the attempt before it, not as an
-        // interruption: the task ran, and its cleanup and history still apply. A failure
-        // between this check and the spawn is caught once the command is registered, and
-        // the command is stopped as the failure's sweep stops the others.
-        let stop_waiting = self.run_failing(allow_during_interruption);
+        // Another task can fail while this one prepares its command. The sweep that stops
+        // running tasks finds nothing of this one then, so it is held back here instead, and
+        // counts as cancelled like a task the sweep stopped. A retry fails like the attempt
+        // before it: the task ran, and its cleanup and history still apply. A failure
+        // between this check and the spawn is caught once the command is registered.
         let run_failing = self.run_failing(allow_during_interruption);
-        let retry_stopped = move || retry && run_failing();
-        if retry_stopped() {
-            bail!("not retried: the run is stopping because another task failed");
+        if run_failing() {
+            if retry {
+                bail!("not retried: the run is stopping because another task failed");
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                mise_util::errors::StoppedBeforeStart,
+            )
+            .into());
         }
         if let Some(on_spawn) = on_spawn {
             on_spawn();
@@ -919,10 +924,7 @@ impl TaskExecutor {
         let result = cmd
             // Cleanup the run owes keeps running when another task fails.
             .spare_from_failure_kill(allow_during_interruption)
-            .stop_once_registered_if(retry_stopped)
-            // A first attempt is left to start unless a failure's sweep has run since the
-            // runner was made, but not after waiting for its file.
-            .stop_waiting_if(stop_waiting)
+            .stop_once_registered_if(run_failing)
             .with_on_spawn(move || spawned_log.mark_spawned(logs_output))
             .execute_async_with_cancel_check(|| {
                 !allow_during_interruption && crate::ui::ctrlc::is_cancelled()
