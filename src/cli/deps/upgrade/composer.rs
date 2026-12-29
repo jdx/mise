@@ -953,12 +953,26 @@ impl Update<'_> {
         let own = raises.iter();
         let own = own.filter(|raise| insecure.contains(&raise.from.name));
         let own = own.cloned().collect_vec();
+        let total = raises.len();
         let raises = match fits(raises, &all)? {
             true => raises,
             false if own.len() < raises.len() && fits(&own, &all)? => &own,
             // What fails without them too is not about them.
             false => return Ok(BTreeSet::new()),
         };
+        // Often a single one is in the way of the rest, which can need each other.
+        // Without some of the raises, it can also be none.
+        if raises.len() < total && fits(raises, held)? {
+            return Ok(BTreeSet::new());
+        }
+        if insecure.len() > 2 {
+            for name in &insecure {
+                let one = BTreeSet::from([name.clone()]);
+                if fits(raises, &(held | &one))? {
+                    return Ok(one);
+                }
+            }
+        }
         let mut kept = all;
         for name in &insecure {
             kept.remove(name);

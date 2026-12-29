@@ -308,10 +308,13 @@ if os.path.exists(os.path.join(home, "config.json")):
 path = os.environ["COMPOSER"][:-4] + "lock"
 lock = json.load(open(path))
 if "audit" in args:
-    print(json.dumps({"advisories": {"acme/bad": [{}], "acme/stuck": [{}]}}))
+    pair = {"acme/fine": [{}]} if "COMPOSER_PAIR" in os.environ else {}
+    print(json.dumps({"advisories": {"acme/bad": [{}], "acme/stuck": [{}], **pair}}))
     sys.exit(1)
 names = args[args.index("--") + 1 :] if "--" in args else [p["name"] for p in lock["packages"]]
-if "acme/stuck" in names:
+# These two can need each other's new version.
+is_apart = "COMPOSER_PAIR" in os.environ and len({"acme/bad", "acme/fine"} & set(names)) == 1
+if "acme/stuck" in names or is_apart:
     # Composer refuses to install any version with an advisory.
     print("Your requirements could not be resolved to an installable set of packages.")
     sys.exit(2)
@@ -359,7 +362,14 @@ rm "$API_LOG.down"
 reset_php
 sed 's|corp/secret|acme/stuck|' composer.json >new.json && mv new.json composer.json
 sed 's|corp/secret|acme/stuck|' composer.lock >new.lock && mv new.lock composer.lock
+cp composer.lock before.lock
 assert_contains "$upgrade composer 2>&1" "keeping acme/stuck 1.0.0, which has an advisory"
+assert "$php" '["1.0.1","1.0.0","1.0.0"]'
+# Also when two others can only move together.
+cp before.lock composer.lock
+COMPOSER_PAIR=1 $upgrade composer >../out 2>&1 || fail "the update failed: $(cat ../out)"
+assert_contains "cat ../out" "keeping acme/stuck 1.0.0, which has an advisory"
+assert_not_contains "cat ../out" "keeping acme/bad"
 assert "$php" '["1.0.1","1.0.0","1.0.0"]'
 
 # So do NuGet packages, but for a fix that has an advisory of its own.

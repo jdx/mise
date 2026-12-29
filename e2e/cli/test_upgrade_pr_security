@@ -497,7 +497,8 @@ assert_contains "git -C $REMOTE show mise/upgrade-net--security:app.csproj" "<Sh
 assert_not_contains "git -C $REMOTE show mise/upgrade-net--security:app.csproj" 'Version="1.0.1"'
 bodies="jq -r 'select(.body.title // \"\" | test(\"acme\"; \"i\")) | .body.body' $API_LOG"
 assert_contains "$bodies" "GHSA-acme+bad"
-assert_contains "$bodies" "GHSA-Acme.Bad"
+assert_contains "$bodies" "[GHSA-Acme.Bad]"
+assert_not_contains "$bodies" "GHSA-Acme.Bad-later"
 assert_contains "$bodies" "https://www.nuget.org/packages/Acme.Bad/1.0.1"
 
 # A regular pull request with the fixes leaves nothing for another one.

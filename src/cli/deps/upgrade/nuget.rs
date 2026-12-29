@@ -98,8 +98,13 @@ impl Planner for NuGet {
             std::fs::write(&path, text).wrap_err_with(|| format!("writing {}", path.display()))?;
         }
         let names = BTreeSet::from([name.to_string()]);
-        let versions = versions_in(&Project::read(copy.path(), exclude)?, &names);
+        let copied = Project::read(copy.path(), exclude)?;
+        let versions = versions_in(&copied, &names);
         let current = versions_in(&project, &names);
+        // The sources below are those of the project as it is now.
+        if !copied.sources.is_empty() || has_other_config(root, &project, read)? {
+            return Ok(None);
+        }
         // Without one, it can still be there in a way mise does not read.
         if versions.is_empty() {
             return Ok(None);
@@ -124,6 +129,24 @@ impl Planner for NuGet {
     async fn names(&self, root: &Path, opts: &DepsUpgrade) -> Result<BTreeSet<String>> {
         Ok(Project::read(root, &opts.exclude_path)?.names())
     }
+}
+
+/// Whether a nuget.config for the files of `project` differs from what `read` has.
+fn has_other_config(root: &Path, project: &Project, read: ReadAt) -> Result<bool> {
+    let dirs = project
+        .files
+        .keys()
+        .flat_map(|path| path.ancestors().skip(1));
+    for dir in dirs.unique() {
+        for name in config::NAMES {
+            let path = root.join(dir).join(name);
+            let current = path.exists().then(|| std::fs::read_to_string(&path));
+            if current.transpose()? != read(&path) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// OSV's name for nuget.org.
@@ -474,6 +497,23 @@ async fn late(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_source_makes_a_snapshot_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        std::fs::write(dir.path().join("lib/a.csproj"), "<Project />").unwrap();
+        let project = Project::read(dir.path(), &[]).unwrap();
+        let differs = |at: &str, text: Option<&str>| {
+            let at = dir.path().join(at);
+            let read = |path: &Path| text.filter(|_| path == at).map(String::from);
+            has_other_config(dir.path(), &project, &read).unwrap()
+        };
+        assert!(!differs("nuget.config", None));
+        assert!(differs("nuget.config", Some("a")));
+        assert!(differs("lib/NuGet.Config", Some("a")));
+        assert!(!differs("other/nuget.config", Some("a")));
+    }
 
     #[test]
     fn a_change_moves_what_shares_its_version() {
