@@ -522,12 +522,12 @@ fn redact_output_with(redactor: &Redactor, text: &str, whitespace_ends_url: bool
 /// [`redact_output`] for a text whose end was cut off, maybe within a secret. What is
 /// left of that secret is not recognized any more, so the end is dropped too: as much
 /// as the longest registered secret plus `margin` bytes, and a URL that may have
-/// credentials.
-pub fn redact_cut_output(text: &str, margin: usize) -> String {
+/// credentials. Also says how many bytes of `text` are kept.
+pub fn redact_cut_output(text: &str, margin: usize) -> (String, usize) {
     redact_cut_output_with(&GLOBAL_REDACTOR.lock().unwrap(), text, margin)
 }
 
-fn redact_cut_output_with(redactor: &Redactor, text: &str, margin: usize) -> String {
+fn redact_cut_output_with(redactor: &Redactor, text: &str, margin: usize) -> (String, usize) {
     let mut spans = redactor.match_spans(text.as_bytes());
     // The `@` makes the start of `user:password@` a credential.
     let ended = format!("{text}@");
@@ -544,7 +544,7 @@ fn redact_cut_output_with(redactor: &Redactor, text: &str, margin: usize) -> Str
         }
     }
     spans.retain(|&(_, end)| end <= kept);
-    replace_spans(&text[..kept], spans)
+    (replace_spans(&text[..kept], spans), kept)
 }
 
 /// `value` with every string in it, keys included, redacted the way the
@@ -1138,7 +1138,7 @@ mod tests {
     fn test_redact_cut_output_drops_what_may_be_left_of_a_secret() {
         // "c" is a secret within the others.
         let redactor = Redactor::new(["secret-value".to_string(), "c".to_string()]);
-        let cut = |text: &str| redact_cut_output_with(&redactor, text, 0);
+        let cut = |text: &str| redact_cut_output_with(&redactor, text, 0).0;
         assert_eq!(cut("0123456789abdefg"), "0123");
         for left in 1.."secret-value".len() {
             let text = format!("{}{}", "é-".repeat(20), &"secret-value"[..left]);
@@ -1159,7 +1159,13 @@ mod tests {
         assert_eq!(cut("short"), "");
         assert_eq!(cut(""), "");
         let none = Redactor::default();
-        assert_eq!(redact_cut_output_with(&none, "abcdef", 2), "abcd");
+        assert_eq!(
+            redact_cut_output_with(&none, "abcdef", 2),
+            ("abcd".into(), 4)
+        );
+        // In bytes of the text as it was.
+        let kept = redact_cut_output_with(&redactor, "ab secret-value 0123456789ab", 0).1;
+        assert_eq!(kept, "ab secret-value ".len());
     }
 
     #[test]
