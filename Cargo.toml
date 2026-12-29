@@ -257,6 +257,7 @@ rops = { version = "0.1", default-features = false, features = [
   "toml",
   "age",
 ] }
+roxmltree = "0.21"
 # Not used directly. age renders its error messages through fluent, and
 # rust-embed only bakes the translations into the binary for release builds
 # unless `debug-embed` is on. Without it a debug mise that formats an age error

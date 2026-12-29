@@ -59,6 +59,8 @@ Otherwise, mise considers the following groups when their inputs exist.
 | `mise/upgrade-tools`          | Every tool in `mise.toml`, to its newest version, and the project's [`[skills]`](/agents.html), even with no tools                                      |
 | `mise/upgrade-<manager>`      | Dependencies of `cargo`, `npm`, `bundler`, `poetry` and `uv`, including new major versions, when a manifest and lockfile exist in the project directory |
 | `mise/upgrade-go`             | Dependencies in `go.mod` and `go.sum`, including [new major versions](/dev-tools/deps.html#go-major-versions)                                           |
+| `mise/upgrade-composer`       | [PHP packages](/dev-tools/deps.html#composer) in `composer.lock` and `composer.json`, including new major versions                                      |
+| `mise/upgrade-nuget`          | [NuGet packages](/dev-tools/deps.html#nuget) in project files and the files they share, including new major versions                                    |
 | `mise/upgrade-<name>`         | Each [`[deps.<name>.upgrade]`](/dev-tools/deps.html#upgrade) provider of the project                                                                    |
 | `mise/upgrade-github-actions` | Actions in workflows, when you publish with [a token of your own](#tokens-and-permissions)                                                              |
 | `mise/upgrade-docker`         | Images in Dockerfiles, Compose files and workflows, by digest or numeric tag                                                                            |
@@ -120,10 +122,10 @@ A tools update on `mise/upgrade-tools` opens a pull request titled
 `chore(deps): upgrade 2 tools (node, ruff)` with a description like:
 
 ```md
-| Tool | From    | To      | Release notes                                                   |
-| ---- | ------- | ------- | --------------------------------------------------------------- |
+| Tool | From | To | Release notes |
+| --- | --- | --- | --- |
 | node | 24.10.0 | 24.11.0 | [24.11.0](https://github.com/nodejs/node/releases/tag/v24.11.0) |
-| ruff | 0.14.0  | 0.14.2  | [0.14.2](https://github.com/astral-sh/ruff/releases/tag/0.14.2) |
+| ruff | 0.14.0 | 0.14.2 | [0.14.2](https://github.com/astral-sh/ruff/releases/tag/0.14.2) |
 
 ### Files
 
