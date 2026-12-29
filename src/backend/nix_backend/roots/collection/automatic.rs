@@ -118,7 +118,7 @@ fn same_inodes(saved: &[u8], now: &[u8]) -> bool {
     let inodes = |bytes: &[u8]| -> Vec<Vec<u8>> {
         (bytes.chunks(16)).map(|pair| pair[8..].to_vec()).collect()
     };
-    saved.len() == now.len() && now.len() % 16 == 0 && inodes(saved) == inodes(now)
+    saved.len() == now.len() && now.len().is_multiple_of(16) && inodes(saved) == inodes(now)
 }
 
 pub(in crate::backend::nix_backend) fn after_change(root: &Path) {
