@@ -2129,7 +2129,7 @@ fn install_app_in(
     let stage_name = std::ffi::OsString::from(format!(".mise-tmp-{name_hash}"));
     remove_all_at(&parent.fd, &stage_name)?;
     let stage = create_stage_dir_at(&parent.fd, &stage_name)?;
-    ditto_into(&source, &stage, &name)?;
+    ditto_into(&source, &stage, &name, manager)?;
     if defer_if_running && app_is_running(&logical_target) {
         remove_all_at(&parent.fd, &stage_name)?;
         file::remove_all(&caskroom_app)?;
@@ -3932,7 +3932,12 @@ fn run_in_trusted_dir<Fd: std::os::fd::AsFd>(
 /// A racing creation of `name` surfaces as `EEXIST` and fails closed rather than
 /// being followed.
 #[cfg(unix)]
-fn ditto_into<Fd: std::os::fd::AsFd>(from: &Path, dir: Fd, name: &std::ffi::OsStr) -> Result<()> {
+fn ditto_into<Fd: std::os::fd::AsFd>(
+    from: &Path,
+    dir: Fd,
+    name: &std::ffi::OsStr,
+    manager: CaskManager,
+) -> Result<()> {
     nix::sys::stat::mkdirat(&dir, name, nix::sys::stat::Mode::S_IRWXU).wrap_err_with(|| {
         format!(
             "brew-cask: cannot create staging directory {}",
@@ -3970,6 +3975,18 @@ fn ditto_into<Fd: std::os::fd::AsFd>(from: &Path, dir: Fd, name: &std::ffi::OsSt
             metadata.permissions().mode() as nix::libc::mode_t
         );
         nix::sys::stat::fchmod(&destination, mode)?;
+    }
+    // Homebrew makes the bundle owner-writable when propagating quarantine.
+    // Even with no attribute present, a cask's postflight `xattr -dr` fails
+    // on read-only files. Stay inside the private copy and skip symlinks.
+    if manager == CaskManager::BrewCask {
+        let args = ["-R", "-P", "u+w", "."].map(std::ffi::OsStr::new);
+        if !run_in_trusted_dir("/bin/chmod", &args, &destination)?.success() {
+            bail!(
+                "brew-cask: failed to make {} owner-writable",
+                Path::new(name).display()
+            );
+        }
     }
     Ok(())
 }
