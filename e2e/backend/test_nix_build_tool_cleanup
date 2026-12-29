@@ -122,6 +122,8 @@ outputs() {
 used() {
   find "$records" -type f -exec touch -d "$1 days ago" {} +
 }
+# The builds killed above left these. Only a person may say that nothing of them runs.
+rm "$home/.mpkg/runtime/store/.mise-running-"*
 want 5.0
 assert_succeed "mise install"
 [[ $(inputs) != 0 ]] || fail "MISE_NIX_AUTO_GC=0 did not keep the inputs"
