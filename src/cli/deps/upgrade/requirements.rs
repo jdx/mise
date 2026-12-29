@@ -879,11 +879,11 @@ impl Project {
         if selected.is_empty() && !run.selected.is_empty() {
             return Ok(());
         }
-        let raised = manifests.with_ceiling(&selected, &run.limits)?;
+        let mut raised = manifests.with_ceiling(&selected, &run.limits)?;
         if raised.is_empty() {
             return Ok(());
         }
-        let (versions, environment) = self.resolve_set(set, &raised, run)?;
+        let (versions, environment) = self.resolve_set(set, &mut raised, run)?;
         let raised = raised.into_iter().map(str::to_string).collect_vec();
         // pip can install a package for another one where the marker of its pin
         // leaves it out.
@@ -935,12 +935,12 @@ impl Project {
     /// when the pins of `raised` are lower bounds. Each file that no other one
     /// includes is installed by itself, also one that mise does not edit. When two
     /// of them get a different version from a pin they share, both have to do with
-    /// the older one. Each is with whether a requirement asks for the package,
-    /// rather than only another package.
+    /// the older one. A package for which pip picks a prerelease leaves `raised`, and
+    /// the others have to do with its pin.
     fn resolve_set(
         &self,
         set: &BTreeSet<PathBuf>,
-        raised: &BTreeSet<&str>,
+        raised: &mut BTreeSet<&str>,
         run: &Run,
     ) -> Result<Installed> {
         let included: BTreeSet<_> = set.iter().flat_map(|path| self.reads(path)).collect();
@@ -962,6 +962,25 @@ impl Project {
                         versions.entry(name).or_default().insert(version);
                     }
                 }
+            }
+            let count = raised.len();
+            raised.retain(|name| {
+                let Some(versions) = versions.get(*name) else {
+                    return true;
+                };
+                let is_release = python::target(versions.iter().map(String::as_str)).is_some();
+                if !is_release {
+                    let versions = versions.iter().join(" and ");
+                    info!("leaving {name} as it is: mise does not raise a pin to {versions}");
+                }
+                is_release
+            });
+            if raised.is_empty() {
+                return Ok((BTreeMap::new(), environment));
+            }
+            if raised.len() < count {
+                fixed.clear();
+                continue;
             }
             let several = versions.iter().filter(|(_, versions)| versions.len() > 1);
             let several = several.map(|(name, versions)| {

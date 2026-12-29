@@ -14,6 +14,8 @@ cat >index.json <<JSON
     "helper": {"1.0": {}, "1.5": {}, "2.0": {}},
     "needs-helper": {"1.0": {"requires": ["helper>=1"]}, "2.0": {"requires": ["helper>=1.5"]}},
     "wants-helper": {"1.0": {"requires": ["helper>=1"]}, "1.1": {"requires": ["helper>=2"]}},
+    "early": {"1.0": {}, "2.0rc1": {}},
+    "needs-early": {"1.0": {}, "1.5": {"requires": ["early>=1"]}, "2.0": {"requires": ["early>=2.0rc1"]}},
     "numpy": {"1.26": {}, "2.3": {}},
     "pytest": {"7.4.4": {}, "9.2.0": {}},
     "internal": {"1.0": {}, "2.0": {}}
@@ -266,3 +268,11 @@ printf '%s\n' "--index-url $AUTH" "django==4.2 --config-settings=a=b" "internal=
 mise deps upgrade pip
 assert "tail -2 requirements.txt" "django==6.1.2 --config-settings=a=b
 internal==2.0 -C a=b"
+
+# mise raises no pin to a prerelease, so what needs one is not raised that far.
+mkdir "$HOME/early"
+cd "$HOME/early" || exit 1
+printf '%s\n' "--index-url $AUTH" "--pre" "early==1.0" "needs-early==1.0" >requirements.txt
+assert_contains "mise deps upgrade pip 2>&1" "leaving early as it is: mise does not raise a pin to 2.0rc1"
+assert "tail -2 requirements.txt" "early==1.0
+needs-early==1.5"
