@@ -600,6 +600,16 @@ async fn older_build(tool: Arc<Tool>, platform: &'static str) -> Result<Option<(
     .await?
 }
 
+/// What to say if the attribute names an output that is not the installed one.
+pub(super) fn ignored_output(tool: &Tool) -> Option<String> {
+    let asked = tool.ignored_output()?;
+    let selected = tool.output().record();
+    Some(format!(
+        "nix:{} names the output `{asked}`, but mise installs `{}`, the output with the programs",
+        selected.attr, selected.output
+    ))
+}
+
 fn from_tool(
     tool: Arc<Tool>,
     platform: &'static str,
@@ -718,6 +728,35 @@ mod tests {
         let again = tools.select(&source, "x86_64-linux", "d")?;
         assert!(!Arc::ptr_eq(&first, &again));
         assert_eq!(first.record(), again.record());
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_output_that_is_not_installed_is_reported() -> Result<()> {
+        let bytes = jdix_store::source::nar_from_files([(
+            "default.nix",
+            br#"{ system, ... }: let
+              d = derivation {
+                inherit system; name = "sample"; builder = "/unused"; outputs = [ "bin" "dev" ];
+              };
+              named = output: output // { version = "1"; };
+            in { sample = named d // { bin = named d.bin; dev = named d.dev; }; }"#
+                .as_slice(),
+            false,
+        )])?;
+        let source = LargeSource::verify(&bytes, &jdix_store::source::nar_hash(&bytes))?;
+        let message = |attr: &str| -> Result<_> {
+            Ok(ignored_output(&select_tool(&source, "x86_64-linux", attr)?))
+        };
+        assert_eq!(message("sample")?, None);
+        assert_eq!(message("sample.bin")?, None);
+        assert_eq!(
+            message("sample.dev")?.as_deref(),
+            Some(
+                "nix:sample.dev names the output `dev`, but mise installs `bin`, the output with \
+                 the programs"
+            )
+        );
         Ok(())
     }
 

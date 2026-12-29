@@ -607,6 +607,17 @@ impl Output {
         Ok(())
     }
 
+    /// Say that the name of a new selection asks for another output than the one that mise
+    /// installs, as `openssl.dev` does.
+    #[cfg(nix_store)]
+    pub(super) fn warn_ignored_output(&self) {
+        if let Record::Native(tool) = &self.record
+            && let Some(message) = native::ignored_output(tool)
+        {
+            warn_once!("{message}");
+        }
+    }
+
     pub(super) fn lock(&self) -> PlatformInfo {
         PlatformInfo {
             url: self.url.clone(),

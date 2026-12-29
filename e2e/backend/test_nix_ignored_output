@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# nix:sample.dev names an output without programs. mise installs the tool all the same, and says
+# so when it selects it. A lockfile entry says what is installed, so it is quiet.
+detect_platform
+if [[ $MISE_PLATFORM != linux-x64 && $MISE_PLATFORM != linux-arm64* && $MISE_PLATFORM != macos-arm64 ]]; then
+  exit 0
+fi
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_OFFLINE=1 MISE_NIX_INDEX=nixpkgs MISE_LOCKFILE=1
+# The directory of this test is too long for a store under macOS /private/tmp.
+MISE_NIX_ROOT=$(mktemp -d /tmp/mn.XXXXXX)
+MISE_NIX_ROOT=$(cd "$MISE_NIX_ROOT" && pwd -P)
+export MISE_NIX_ROOT
+trap 'rm -rf "$MISE_NIX_ROOT"' EXIT
+export MISE_NIXPKGS_NAR="$PWD/source.nar"
+MISE_NIXPKGS_NAR_HASH="$(
+  python3 - "$MISE_NIXPKGS_NAR" <<'PY'
+import base64, hashlib, sys
+from pathlib import Path
+
+module = """{ system, ... }:
+let
+  d = derivation {
+    name = "sample";
+    inherit system;
+    builder = "/unused";
+    outputs = [ "bin" "dev" ];
+  };
+  named = output: output // { version = "2.3"; meta.mainProgram = "sample"; };
+in {
+  sample = named d // { bin = named d.bin; dev = named d.dev; };
+}"""
+nar = bytearray()
+for token in ["nix-archive-1", "(", "type", "directory", "entry", "(", "name",
+              "default.nix", "node", "(", "type", "regular", "contents", module, ")", ")", ")"]:
+    data = token.encode()
+    nar += len(data).to_bytes(8, "little") + data + bytes(-len(data) % 8)
+Path(sys.argv[1]).write_bytes(nar)
+print("sha256-" + base64.b64encode(hashlib.sha256(nar).digest()).decode())
+PY
+)"
+export MISE_NIXPKGS_NAR_HASH
+
+lock="mise lock --platform linux-x64,macos-arm64"
+warning="nix:sample.dev names the output \`dev\`, but mise installs \`bin\`"
+printf '[tools]\n"nix:sample.dev" = "2.3"\n' >mise.toml
+assert_not_contains "mise ls-remote nix:sample.dev 2>&1" "names the output"
+assert_contains "mise install --dry-run 2>&1" "$warning"
+assert "$lock 2>&1 | grep -c 'names the output'" "1"
+cp mise.lock first.lock
+assert_not_contains "$lock 2>&1" "names the output"
+assert_not_contains "mise install --locked --dry-run 2>&1" "names the output"
+assert "cat mise.lock" "$(cat first.lock)"
+
+rm mise.lock
+for name in sample sample.bin; do
+  printf '[tools]\n"nix:%s" = "2.3"\n' "$name" >mise.toml
+  assert_not_contains "$lock 2>&1" "names the output"
+  rm mise.lock
+done

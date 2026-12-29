@@ -398,6 +398,10 @@ impl Backend for NixBackend {
                 (output.choose_man(root.as_deref()).await).map_err(unreachable)?
             }
         };
+        #[cfg(nix_store)]
+        if pinned.is_none() {
+            output.warn_ignored_output();
+        }
         Ok(output.lock())
     }
 
@@ -462,6 +466,10 @@ impl Backend for NixBackend {
                 }
             }
         };
+        #[cfg(nix_store)]
+        if locked.is_none() {
+            output.warn_ignored_output();
+        }
         let mut tv = tv;
         #[cfg(nix_store)]
         if output.is_build() && !catalog::is_build(tv.lock_platforms.get(&platform)) {
