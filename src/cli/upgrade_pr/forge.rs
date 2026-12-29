@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Settings;
 
+use super::forgejo::{self, ForgejoRepo};
 use super::github::GithubRepo;
 use super::gitlab::{self, GitlabRepo};
 use super::{
@@ -41,6 +42,7 @@ pub(super) fn missing_identity(name: &str, email: &str) -> Identity {
 pub(super) fn from_remote_url(remote: &str) -> Result<Box<dyn Forge>> {
     let address = Address::parse(remote);
     Ok(match address.as_ref().map(service).transpose()? {
+        Some(Service::Forgejo) => Box::new(ForgejoRepo::from_remote_url(remote)?),
         Some(Service::GitLab) => Box::new(GitlabRepo::from_remote_url(remote)?),
         // It says what is wrong with a URL that names no repository.
         Some(Service::GitHub) | None => Box::new(GithubRepo::from_remote_url(remote)?),
@@ -52,11 +54,13 @@ pub(super) fn from_remote_url(remote: &str) -> Result<Box<dyn Forge>> {
 enum Service {
     GitHub,
     GitLab,
+    /// Forgejo or Gitea.
+    Forgejo,
 }
 
 /// The service at `address`. The public ones are what they are; any other
-/// server is what `upgrade.pr_forge` says, or a GitLab server mise knows of,
-/// or else a GitHub Enterprise Server.
+/// server is what `upgrade.pr_forge` says, or a GitLab, Forgejo or Gitea server
+/// mise knows of, or else a GitHub Enterprise Server.
 fn service(address: &Address) -> Result<Service> {
     let host = address.host.as_str();
     if host == "github.com" || host.ends_with(".ghe.com") {
@@ -65,6 +69,9 @@ fn service(address: &Address) -> Result<Service> {
     if host == "gitlab.com" {
         return Ok(Service::GitLab);
     }
+    if host == "codeberg.org" {
+        return Ok(Service::Forgejo);
+    }
     let server = url::Url::parse(&address.server)?;
     // An ssh remote does not say the port of the web server.
     let any_port = !address.web;
@@ -72,15 +79,21 @@ fn service(address: &Address) -> Result<Service> {
     let chosen = settings.upgrade.pr_forge.as_deref();
     if chosen.is_none() {
         // It may have been meant to name this server.
-        gitlab::check_env_server().wrap_err_with(|| {
-            format!("cannot tell which service {host} is; if you know, set upgrade.pr_forge")
-        })?;
+        gitlab::check_env_server()
+            .and_then(|()| forgejo::check_env_server())
+            .wrap_err_with(|| {
+                format!("cannot tell which service {host} is; if you know, set upgrade.pr_forge")
+            })?;
     }
     match chosen {
         Some("github") => Ok(Service::GitHub),
         Some("gitlab") => Ok(Service::GitLab),
-        Some(other) => bail!("upgrade.pr_forge is `{other}`, not `github` or `gitlab`"),
+        Some("forgejo") => Ok(Service::Forgejo),
+        Some(other) => {
+            bail!("upgrade.pr_forge is `{other}`, not `github`, `gitlab` or `forgejo`")
+        }
         None if crate::gitlab::is_known_server(&server, any_port) => Ok(Service::GitLab),
+        None if crate::forgejo::is_known_server(&server, any_port) => Ok(Service::Forgejo),
         None => Ok(Service::GitHub),
     }
 }
@@ -238,6 +251,12 @@ pub(super) trait Forge: std::fmt::Debug {
 
     /// Turns off auto-merge for `pull`, if it is on.
     async fn disable_auto_merge(&self, pull: &PullRequest) -> Result<()>;
+
+    /// Whether the service leaves auto-merge on when someone else pushes to the
+    /// branch, so that mise has to turn it off.
+    fn keeps_auto_merge(&self) -> bool {
+        false
+    }
 
     async fn pull(&self, number: u64) -> Result<PullRequest>;
 
