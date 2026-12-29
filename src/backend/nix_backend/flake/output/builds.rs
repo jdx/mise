@@ -227,6 +227,7 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
         Err(err) => return debug!("Skipping cleanup of Nix builds: {err:#}"),
     };
     for root in roots {
+        tell_old_markers(&root, now);
         let pass = Pass::Automatic;
         // If one of them fails, the others still run.
         let removed = [
@@ -242,6 +243,24 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
                 root.display()
             );
         }
+    }
+}
+
+/// Tell the user if something stops the automatic cleanup that only they can remove.
+fn tell_old_markers(root: &Path, now: SystemTime) {
+    let runtime = root.join("runtime");
+    let private = runtime.join("store");
+    let mut stores = vec![private.as_path()];
+    if matches!(
+        jdix_store::system::status(),
+        jdix_store::system::Status::Healthy
+    ) {
+        stores.push(Path::new(jdix_store::system::STORE));
+    }
+    match super::super::runtime::old_markers(&runtime, &stores, now) {
+        Ok(Some(message)) => warn!("{message}"),
+        Ok(None) => (),
+        Err(err) => debug!("Can't look for markers in {}: {err:#}", runtime.display()),
     }
 }
 

@@ -7,11 +7,15 @@
 //! mise, and the first process of a sandbox always is a descendant of mise. If the whole
 //! process table has no living descendant of mise, no sandbox is left.
 //!
+//! A program that the user started in a sandbox is not killed: SIGTERM and SIGHUP are passed
+//! on to it, and mise waits until it has ended.
+//!
 //! macOS has neither of the two. A process there can leave its process group and its
 //! parent, and then nothing connects it with the build. So the marker stays there.
+use eyre::{Result, ensure};
 use mise_util::wind_down;
 use nix::libc;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -22,13 +26,19 @@ const TICK: Duration = Duration::from_millis(50);
 
 static BUILDS: Mutex<Builds> = Mutex::new(Builds {
     count: 0,
+    programs: 0,
+    kill_programs: false,
     watched: false,
     subreaper: Subreaper::Off,
 });
 static CHANGED: Condvar = Condvar::new();
 
 struct Builds {
+    /// Of builds and programs.
     count: usize,
+    programs: usize,
+    /// Whether Ctrl-C ends a program with its sandbox.
+    kill_programs: bool,
     watched: bool,
     subreaper: Subreaper,
 }
@@ -49,12 +59,32 @@ fn builds() -> MutexGuard<'static, Builds> {
 /// A build with sandboxes. Make it before the first one starts, and drop it after what the
 /// build leaves behind is cleaned up: an interrupted mise waits for that.
 #[must_use]
-pub(in super::super) struct Build(#[allow(dead_code)] wind_down::Guard);
+pub(in super::super) struct Build {
+    program: bool,
+    _guard: wind_down::Guard,
+}
 
-pub(in super::super) fn build() -> Build {
-    let guard = wind_down::guard();
+/// It is an error if mise already exits, as it no longer waits for a build then.
+pub(in super::super) fn build() -> Result<Build> {
+    start(wind_down::guard(), None)
+}
+
+/// As [build], for a program or shell of the user in a sandbox. Whether `kill` is set or
+/// not, SIGTERM and SIGHUP go to the program, once for each sandbox. With `kill`, Ctrl-C
+/// ends the sandbox. Without, the caller handles it.
+pub(in super::super) fn program(kill: bool) -> Result<Build> {
+    start(wind_down::program(), Some(kill))
+}
+
+fn start(guard: wind_down::Guard, program: Option<bool>) -> Result<Build> {
+    // Not before there is a guard: from then on an exiting mise waits.
+    ensure!(!wind_down::ending(), "mise was interrupted");
     let mut builds = builds();
     builds.count += 1;
+    if let Some(kill) = program {
+        builds.programs += 1;
+        builds.kill_programs = kill;
+    }
     if builds.count == 1 {
         builds.subreaper = match nix::sys::prctl::get_child_subreaper() {
             Ok(true) => Subreaper::Kept,
@@ -66,13 +96,17 @@ pub(in super::super) fn build() -> Build {
         // Without the thread a signal still ends mise, and the marker stays.
         builds.watched = std::thread::Builder::new().spawn(watch).is_ok();
     }
-    Build(guard)
+    Ok(Build {
+        program: program.is_some(),
+        _guard: guard,
+    })
 }
 
 impl Drop for Build {
     fn drop(&mut self) {
         let mut builds = builds();
         builds.count -= 1;
+        builds.programs -= usize::from(self.program);
         if builds.count == 0 {
             if builds.subreaper == Subreaper::Ours {
                 let _ = nix::sys::prctl::set_child_subreaper(false);
@@ -83,10 +117,11 @@ impl Drop for Build {
     }
 }
 
-/// Runs while there is a build. Once a signal asks mise to stop, it ends every sandbox,
-/// also those that jdix still starts before it notices.
+/// Runs while there is a build or program. Once a signal asks mise to stop, it ends every
+/// sandbox of a build, also those that jdix still starts before it notices.
 fn watch() {
     let mut asked = None;
+    let mut told = BTreeSet::new();
     let mut reaper = Reaper::new();
     loop {
         let (mut builds, _) = CHANGED
@@ -100,10 +135,29 @@ fn watch() {
             }
             return;
         }
+        let program = builds.programs == builds.count;
+        let kill = builds.kill_programs;
         drop(builds);
         if !wind_down::requested() {
             asked = None;
-            reaper.run();
+            // A shell can be open for days, and little is left behind meanwhile.
+            if !program {
+                reaper.run();
+            }
+            continue;
+        }
+        if program {
+            let Ok(processes) = Processes::read() else {
+                continue;
+            };
+            // Ctrl-C can follow a signal that the program ignores.
+            if mise_util::cancel::is_cancelled() {
+                if kill {
+                    processes.end_sandboxes();
+                }
+            } else if let Some(signal) = wind_down::termination_signal() {
+                processes.tell_programs(signal, &mut told);
+            }
             continue;
         }
         let asked = *asked.get_or_insert_with(Instant::now);
@@ -194,13 +248,24 @@ fn is_gone(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
 }
 
+/// The numbers of a process in the PID namespaces it is in, from that of `/proc` inwards.
+fn numbers(pid: i32) -> Option<Vec<i32>> {
+    let status = fs::read(format!("/proc/{pid}/status")).ok()?;
+    let status = String::from_utf8_lossy(&status);
+    let pids = status.lines().find_map(|l| l.strip_prefix("NSpid:"))?;
+    pids.split_ascii_whitespace()
+        .map(|n| n.parse().ok())
+        .collect()
+}
+
 /// How many PID namespaces a process is in, counted from the one of `/proc`.
 fn namespaces(pid: i32) -> Option<usize> {
-    let status = fs::read(format!("/proc/{pid}/status")).ok()?;
-    String::from_utf8_lossy(&status)
-        .lines()
-        .find_map(|line| line.strip_prefix("NSpid:"))
-        .map(|pids| pids.split_ascii_whitespace().count())
+    Some(numbers(pid)?.len())
+}
+
+/// The number of a process in its own PID namespace.
+fn inner_pid(pid: i32) -> Option<i32> {
+    numbers(pid)?.last().copied()
 }
 
 struct Processes {
@@ -277,20 +342,42 @@ impl Processes {
         }
     }
 
-    /// Kill the first process of each sandbox that Bubblewrap made for this mise. Its
-    /// outer process then ends with a failure, as if the builder had failed.
-    fn end_sandboxes(&self) {
+    /// The first process of each sandbox that Bubblewrap made for this mise.
+    fn sandboxes(&self) -> Vec<(i32, &Process)> {
         let Some(outside) = namespaces(self.own) else {
-            return;
+            return Vec::new();
         };
-        for (pid, process) in &self.all {
-            if process.name == "bwrap"
-                && self.descends(*pid) == Some(true)
-                && !process.is_dead(*pid)
-                && namespaces(*pid) == Some(outside + 1)
+        let sandboxes = self.all.iter().filter(|(pid, process)| {
+            process.name == "bwrap"
+                && self.descends(**pid) == Some(true)
+                && !process.is_dead(**pid)
+                && namespaces(**pid) == Some(outside + 1)
                 && namespaces(process.parent) == Some(outside)
-            {
-                let _ = kill(*pid, process);
+        });
+        sandboxes.map(|(pid, process)| (*pid, process)).collect()
+    }
+
+    /// Kill the first process of each sandbox. Bubblewrap's outer process then ends with a
+    /// failure, as if the builder had failed.
+    fn end_sandboxes(&self) {
+        for (pid, process) in self.sandboxes() {
+            let _ = send(pid, process, libc::SIGKILL);
+        }
+    }
+
+    /// Send `signal` to the program of each sandbox, which is the second process in it,
+    /// unless it is in `told`. Like a signal that somebody sends to one process, this
+    /// doesn't reach what the program started.
+    fn tell_programs(&self, signal: i32, told: &mut BTreeSet<(i32, u64)>) {
+        for (sandbox, _) in self.sandboxes() {
+            for (pid, process) in &self.all {
+                if process.parent == sandbox
+                    && inner_pid(*pid) == Some(2)
+                    && !told.contains(&(*pid, process.started))
+                    && send(*pid, process, signal).is_ok()
+                {
+                    told.insert((*pid, process.started));
+                }
             }
         }
     }
@@ -305,8 +392,8 @@ fn hides_processes(mountinfo: &str) -> bool {
         .any(|line| line.contains("hidepid=") && !line.contains("hidepid=off"))
 }
 
-/// Kill exactly the process that was read, not one that got its number since.
-fn kill(pid: i32, expected: &Process) -> io::Result<()> {
+/// Signal exactly the process that was read, not one that got its number since.
+fn send(pid: i32, expected: &Process, signal: i32) -> io::Result<()> {
     // SAFETY: a new descriptor that nothing else owns.
     let process = unsafe {
         let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
@@ -323,7 +410,7 @@ fn kill(pid: i32, expected: &Process) -> io::Result<()> {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
             process.as_raw_fd(),
-            libc::SIGKILL,
+            signal,
             std::ptr::null::<libc::siginfo_t>(),
             0,
         )
@@ -469,7 +556,7 @@ mod tests {
         }
         // Before a build, nothing would show that it detached itself.
         assert!(confirm_gone().is_err());
-        let build = build();
+        let build = build().unwrap();
         confirm_gone().unwrap();
         let script = "setsid sh -c 'trap \"\" TERM INT HUP; echo $$; exec sleep 0.2' &";
         let output = std::process::Command::new("sh")

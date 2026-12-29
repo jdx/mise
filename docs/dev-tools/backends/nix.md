@@ -812,7 +812,13 @@ can't know whether parts of it still run and use the store. Cleanup then stops u
 the file that the error names. Before you do, close every program that mise started from the Nix
 store and let other mise commands finish, or restart the computer. On Linux, Ctrl+C, `SIGTERM`
 and `SIGHUP` end a build in order, so they leave no such file. A second Ctrl+C exits without
-waiting for that.
+waiting for that. While such a file is older than a day, mise warns about it at most once a day.
+
+`mise nix run` passes `SIGTERM` and `SIGHUP` on to the program and waits until it has ended,
+however long that takes. So does `mise nix dev` on Linux. If the program ignores the signal, send
+it again to make mise exit without waiting. The file then stays, as it does if the program leaves
+something running in the background, until that has ended too. Closing the terminal ends both in
+order as well. On macOS, `mise nix dev` with your own `/nix/store` can still leave the file.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to

@@ -5,29 +5,48 @@
 //! [`requested`]. The one who made the guard then ends its work and drops it, and mise
 //! exits as it always does for that signal. It waits for no longer than [`LIMIT`], and a
 //! second signal ends it at once.
+//!
+//! After SIGTERM or SIGHUP it waits longer for a program that the user started, see
+//! [`program`]: the program gets the signal too, and only the user knows how long it needs.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// How long an interrupted mise waits for the guards.
 pub const LIMIT: Duration = Duration::from_secs(10);
 
 static GUARDS: AtomicUsize = AtomicUsize::new(0);
+/// The guards that [`program`] made.
+static PROGRAMS: AtomicUsize = AtomicUsize::new(0);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// mise exits once the guards are gone, and [`leave`] was called for that.
 static ENDING: AtomicBool = AtomicBool::new(false);
 static LEFT: AtomicBool = AtomicBool::new(false);
 /// The SIGTERM or SIGHUP that arrived while a guard lived, or 0.
 static TERMINATION: AtomicI32 = AtomicI32::new(0);
+/// When it arrived, in milliseconds of the monotonic clock.
+static TERMINATED_AT: AtomicI64 = AtomicI64::new(0);
 
 #[must_use]
-pub struct Guard(());
+pub struct Guard {
+    program: bool,
+}
 
 /// Work that must end in order starts now.
 pub fn guard() -> Guard {
+    start(false)
+}
+
+/// A program of the user starts now. Whoever makes this passes SIGTERM and SIGHUP on to it.
+pub fn program() -> Guard {
+    start(true)
+}
+
+fn start(program: bool) -> Guard {
+    PROGRAMS.fetch_add(program.into(), Ordering::SeqCst);
     GUARDS.fetch_add(1, Ordering::SeqCst);
     termination::watch();
-    Guard(())
+    Guard { program }
 }
 
 impl Drop for Guard {
@@ -37,6 +56,7 @@ impl Drop for Guard {
             INTERRUPTED.store(true, Ordering::SeqCst);
         }
         GUARDS.fetch_sub(1, Ordering::SeqCst);
+        PROGRAMS.fetch_sub(self.program.into(), Ordering::SeqCst);
         termination::unwatch();
         // The caller would now report that its work failed. Let `main` drop what would show
         // that first. If Ctrl-C only stops what a command runs, nothing exits, so go on soon.
@@ -71,9 +91,20 @@ pub fn requested() -> bool {
     crate::cancel::is_cancelled() || termination_signal().is_some()
 }
 
+/// Whether mise exits once the guarded work has ended. Ctrl-C can also only stop what a
+/// command runs, and then this stays false.
+pub fn ending() -> bool {
+    ENDING.load(Ordering::SeqCst)
+}
+
 /// Whether [`requested`] ended guarded work. What that work reports is then no failure.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// Whether mise waits for a program that got the signal too.
+fn awaits_program() -> bool {
+    PROGRAMS.load(Ordering::SeqCst) != 0 && termination_signal().is_some()
 }
 
 /// Before mise exits, wait until no guard is left, up to [`LIMIT`]. Returns whether that is so.
@@ -83,6 +114,16 @@ pub async fn finished() -> bool {
     let mut told = false;
     while active() {
         let elapsed = started.elapsed();
+        if awaits_program() {
+            if !told && elapsed >= Duration::from_secs(1) {
+                told = true;
+                info!(
+                    "waiting for the program to end. Send the signal again to exit without waiting for it"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
         if elapsed >= LIMIT {
             return false;
         }
@@ -114,7 +155,7 @@ pub fn exit_if_terminated() {
 }
 
 mod termination {
-    use super::{Ordering, TERMINATION};
+    use super::{Ordering, TERMINATED_AT, TERMINATION};
     use nix::libc;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -128,9 +169,31 @@ mod termination {
     /// How many guards there are, and which of [`SIGNALS`] this module handles for them.
     static WATCHED: Mutex<(usize, [bool; 2])> = Mutex::new((0, [false; 2]));
 
+    /// A closed terminal sends SIGHUP up to three times: from the kernel, from the shell and
+    /// when the shell ends. A service manager can send one right after SIGTERM.
+    const ONE_HANGUP: i64 = 1000;
+
+    fn now() -> i64 {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: async-signal-safe, and `now` is writable.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        #[allow(clippy::unnecessary_cast)]
+        let (secs, nanos) = (now.tv_sec as i64, now.tv_nsec as i64);
+        secs * 1000 + nanos / 1_000_000
+    }
+
     /// Only makes calls that are safe in a signal handler.
     extern "C" fn note(signal: libc::c_int) {
-        if TERMINATION.swap(signal, Ordering::SeqCst) != 0 {
+        // The time first, as another thread can get the next signal meanwhile.
+        let _ = TERMINATED_AT.compare_exchange(0, now(), Ordering::SeqCst, Ordering::SeqCst);
+        let first = TERMINATION.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+        if first.is_ok() {
+            return;
+        }
+        if signal != libc::SIGHUP || now() - TERMINATED_AT.load(Ordering::SeqCst) >= ONE_HANGUP {
             // The second one. It is blocked until this returns, and then ends mise.
             // SAFETY: all calls are async-signal-safe.
             unsafe {
@@ -243,10 +306,20 @@ mod tests {
         // SAFETY: the handler above is installed.
         unsafe { libc::raise(libc::SIGTERM) };
         assert_eq!(termination_signal(), Some(libc::SIGTERM));
-        assert!(requested());
+        assert!(requested() && !ending());
+        // One right after it isn't a second request.
+        // SAFETY: as above.
+        unsafe { libc::raise(libc::SIGHUP) };
+        assert_eq!(termination_signal(), Some(libc::SIGTERM));
+        assert!(!awaits_program());
+        let started = program();
+        assert!(awaits_program());
+        drop(started);
+        assert!(!awaits_program());
         drop(second);
         assert!(!active() && interrupted() && default_action(libc::SIGTERM));
         TERMINATION.store(0, Ordering::SeqCst);
+        TERMINATED_AT.store(0, Ordering::SeqCst);
         INTERRUPTED.store(false, Ordering::SeqCst);
     }
 }

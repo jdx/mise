@@ -1,18 +1,105 @@
 //! A private subreaper, never the mise process. Only this process owns the
 //! status pipe. Its first message is the app's raw wait status. A second
 //! message certifies that even detached, double-forked children are gone.
+//!
+//! It is in the process group of mise and the app. So it sees whether SIGTERM or SIGHUP
+//! reached the whole group, and passes on only what reached mise alone, see [Passed].
 use super::workers::Workers;
 use nix::{libc, sys::prctl};
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::os::unix::{ffi::OsStrExt, process::ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 pub(super) const NAME: &str = "[mise-flake-supervisor]";
 pub(super) const DONE: u8 = 1;
+
+/// The signals that mise passes on to the app.
+const PASSED: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
+
+fn blocked() -> libc::sigset_t {
+    // SAFETY: async-signal-safe calls on a set that sigemptyset initializes.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in PASSED.into_iter().chain([libc::SIGCHLD]) {
+            libc::sigaddset(&mut set, signal);
+        }
+        set
+    }
+}
+
+/// Before the supervisor is executed: keep these signals for it, so that they neither end it
+/// nor get lost while it starts. Safe between fork and exec.
+pub(super) fn block_signals() -> io::Result<()> {
+    mask_signals(libc::SIG_BLOCK)
+}
+
+fn mask_signals(how: libc::c_int) -> io::Result<()> {
+    // SAFETY: async-signal-safe, with an initialized set.
+    match unsafe { libc::pthread_sigmask(how, &blocked(), std::ptr::null_mut()) } {
+        0 => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code)),
+    }
+}
+
+/// Ask the supervisor to pass `signal` on to the app, unless the app got it already.
+/// `child` must not have been reaped.
+pub(super) fn pass(child: u32, signal: libc::c_int) {
+    let value = libc::sigval {
+        sival_ptr: std::ptr::null_mut(),
+    };
+    // SAFETY: no memory is involved.
+    if unsafe { libc::sigqueue(child as libc::pid_t, signal, value) } != 0 {
+        warn!(
+            "could not pass a signal on to the program: {}",
+            io::Error::last_os_error()
+        );
+    }
+}
+
+/// Which signals the app has got. mise asks with sigqueue, nobody else does.
+struct Passed {
+    mise: libc::pid_t,
+    seen: Vec<libc::c_int>,
+}
+
+impl Passed {
+    /// Whether the app still needs the signal `info`.
+    fn take(&mut self, info: &libc::siginfo_t) -> bool {
+        let new = !self.seen.contains(&info.si_signo);
+        self.seen.push(info.si_signo);
+        // SAFETY: the kernel fills in the sender for this code.
+        new && info.si_code == libc::SI_QUEUE && unsafe { info.si_pid() } == self.mise
+    }
+}
+
+/// The next of the [blocked] signals. With `wait`, there always is one.
+fn next_signal(wait: bool) -> Option<libc::siginfo_t> {
+    let now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let timeout = if wait {
+        std::ptr::null()
+    } else {
+        &raw const now
+    };
+    loop {
+        // SAFETY: both structures are valid for the call, and the timeout may be null.
+        let mut info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sigtimedwait(&blocked(), &mut info, timeout) } > 0 {
+            return Some(info);
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return None;
+        }
+    }
+}
 
 extern "C" fn interrupt(_: libc::c_int) {
     mise_util::cancel::note_signal();
@@ -53,6 +140,21 @@ pub(super) fn supervise(mut args: std::env::ArgsOs) -> io::Result<()> {
     let mut command = Command::new(program);
     command.args(args);
     super::guard_foreground_exec(&mut command);
+    // The app would inherit the blocked signals. One that came before there is an app counts
+    // as if it had ended the app.
+    block_signals()?;
+    // SAFETY: only async-signal-safe calls.
+    unsafe { command.pre_exec(|| mask_signals(libc::SIG_UNBLOCK)) };
+    let mut passed = Passed {
+        mise: nix::unistd::getppid().as_raw(),
+        seen: Vec::new(),
+    };
+    while let Some(info) = next_signal(false) {
+        if PASSED.contains(&info.si_signo) {
+            report.write_all(&info.si_signo.to_ne_bytes())?;
+            return report.write_all(&[DONE]);
+        }
+    }
     let mut app = match command.spawn() {
         Ok(app) => app,
         Err(e) => {
@@ -67,7 +169,27 @@ pub(super) fn supervise(mut args: std::env::ArgsOs) -> io::Result<()> {
     nix::unistd::dup2_stdout(&null)?;
     nix::unistd::dup2_stderr(&null)?;
     std::env::set_current_dir("/")?;
-    let status = app.wait()?;
+    // One that comes right at the start may have missed the app, which can't have asked for
+    // it yet. So it either ends the app, or the app gets it now for the first time.
+    let mut early = true;
+    let status = loop {
+        if let Some(status) = app.try_wait()? {
+            break status;
+        }
+        let info = match next_signal(!early) {
+            Some(info) => info,
+            None if early => {
+                early = false;
+                continue;
+            }
+            None => return Err(io::Error::last_os_error()),
+        };
+        if PASSED.contains(&info.si_signo) && (passed.take(&info) || early) {
+            // The app was not reaped, so the number is still its own.
+            // SAFETY: no memory is involved.
+            unsafe { libc::kill(app.id() as libc::pid_t, info.si_signo) };
+        }
+    };
     report.write_all(&status.into_raw().to_ne_bytes())?;
     loop {
         // SAFETY: no status pointer. __WALL includes clone children with
@@ -105,10 +227,16 @@ impl Workers {
         // Keep the monitor registered during the normal 100 ms wait so
         // the existing foreground dispatcher can reach adopted children.
         let mut reported = None;
+        let mut passed = false;
+        let supervisor = child.id();
         crate::cmd::RunningPidGuard::wait_reported(
             child,
             super::interrupt_grace(),
             || {
+                if !passed && let Some(signal) = mise_util::wind_down::termination_signal() {
+                    passed = true;
+                    pass(supervisor, signal);
+                }
                 if reported.is_none() && self.ready()? {
                     let mut raw = [0; 4];
                     (&self.reader).read_exact(&mut raw)?;

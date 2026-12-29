@@ -1,0 +1,81 @@
+"""Start `mise nix ...` with a program that prints READY, then stop it in one way.
+
+  interrupt_program.py HOW SIGNAL -- ARGUMENTS OF mise nix
+
+HOW is `mise` (the signal goes to mise alone), `group` (to its process group), `twice` (to
+mise alone, and again after two seconds) or `terminal` (an interactive Bash starts mise, and
+its terminal is closed; the signal is ignored). Prints the status of mise, how long it took
+and what the program wrote after READY goes to the file `log`.
+"""
+import os, pty, signal, subprocess, sys, time
+
+how, name, _, *command = sys.argv[1:]
+command = ["mise", "nix", *command]
+log = "log"
+open(log, "wb").close()
+
+
+def defaults():
+    for one in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(one, signal.SIG_DFL)
+
+
+def wait_for(text, limit=90):
+    deadline = time.monotonic() + limit
+    while text not in open(log, "rb").read():
+        if time.monotonic() > deadline:
+            sys.exit(f"no {text}: " + open(log).read())
+        time.sleep(0.01)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+if how == "terminal":
+    shell, terminal = pty.fork()
+    if shell == 0:
+        defaults()
+        os.environ["PS1"] = "$ "
+        os.execvp("bash", ["bash", "--norc", "--noprofile", "-i"])
+    # The program ends with its output in a file, as nobody reads a closed terminal.
+    words = " ".join("'" + word.replace("'", "'\\''") + "'" for word in command)
+    os.write(terminal, f"sh -c 'echo $$ >pid; exec \"$@\"' sh {words} >{log}\n".encode())
+    os.set_blocking(terminal, False)
+    wait_for(b"READY")
+    mise = int(open("pid").read())
+    started = time.monotonic()
+    os.close(terminal)
+    os.waitpid(shell, 0)
+    while alive(mise):
+        if time.monotonic() - started > 20:
+            os.kill(mise, signal.SIGKILL)
+            sys.exit("mise did not end")
+        time.sleep(0.01)
+    status = "closed"
+else:
+    number = getattr(signal, name)
+    mise = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=open(log, "wb"),
+                            stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=defaults)
+    while b"READY" not in open(log, "rb").read():
+        if mise.poll() is not None:
+            sys.exit("mise ended early: " + open(log).read())
+        time.sleep(0.01)
+    started = time.monotonic()
+    (os.killpg if how == "group" else os.kill)(mise.pid, number)
+    if how == "twice":
+        time.sleep(2)
+        if mise.poll() is not None:
+            sys.exit("mise did not wait for the program: " + open(log).read())
+        started = time.monotonic()
+        os.kill(mise.pid, number)
+    try:
+        status = mise.wait(20)
+    except subprocess.TimeoutExpired:
+        mise.kill()
+        sys.exit("mise did not end")
+print(status, "fast" if time.monotonic() - started < 1.5 else "slow")

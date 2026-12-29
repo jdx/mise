@@ -11,7 +11,10 @@ use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
 pub(super) fn run(lease: &Lease, spawn: impl FnOnce() -> Result<Child>) -> Result<ExitStatus> {
+    // SIGTERM and SIGHUP go to the app. Ctrl-C does too, but `wait` sees to that.
+    let program = super::runtime::interrupt::program(false)?;
     let result = wait(lease, spawn);
+    drop(program);
     if mise_util::cancel::is_cancelled() {
         return Err(crate::request_exit(130));
     }
@@ -49,6 +52,9 @@ fn wait(lease: &Lease, spawn: impl FnOnce() -> Result<Child>) -> Result<ExitStat
     drop(delivery);
     let confirmed = match (shutdown, pinned) {
         (Some(start), Some(pair)) => exited(&pair, start + Duration::from_millis(900)),
+        _ if mise_util::wind_down::termination_signal().is_some() => {
+            !super::runtime::program_left(status)
+        }
         _ => status.signal() != Some(nix::libc::SIGKILL),
     };
     if confirmed {

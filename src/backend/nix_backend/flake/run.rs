@@ -55,6 +55,8 @@ pub async fn run(
                 )?;
                 return launch_sandboxed(program, lease, args);
             }
+            // Dropped after the app's files, so that an interrupted mise also removes them.
+            let _program;
             let mut app = stage(
                 resolved,
                 root,
@@ -64,6 +66,8 @@ pub async fn run(
                 runtime::transport(),
             )?;
             super::super::certificates::update();
+            // Whoever waits for the app passes SIGTERM and SIGHUP on to it.
+            _program = mise_util::wind_down::program();
             run_app(app.command(args), &mut app.dir, guard).wrap_err("running verified flake app")
         },
     )
@@ -105,7 +109,7 @@ fn guard_foreground_exec(command: &mut Command) {
             if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
                 return Err(io::Error::last_os_error());
             }
-            if mise_util::cancel::is_cancelled() {
+            if mise_util::wind_down::requested() {
                 return Err(io::Error::from_raw_os_error(libc::ECANCELED));
             }
             Ok(())
@@ -138,6 +142,10 @@ fn run_foreground(
     let prefix = cleanup::pin(&dir.path);
     guard_foreground_exec(&mut command);
     let workers = workers::Workers::track(&mut command)?;
+    // It no longer waits for an app then.
+    if mise_util::wind_down::ending() {
+        return Err(crate::request_exit(130));
+    }
     #[cfg(target_os = "macos")]
     let watch = crate::cmd::ForegroundWatch::arm();
     let running = dir.lease.before_launch()?;

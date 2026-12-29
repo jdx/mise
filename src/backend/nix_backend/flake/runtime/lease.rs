@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Left in the user's own /nix/store by `mise nix store teardown`, under the
 /// store's exclusive lock, once no workload holds or marks it. Every later
@@ -30,6 +31,21 @@ pub fn close_system_store() -> Result<()> {
 /// Fail with `refusal` if a workload marks `store`. Whether it still runs is not provable
 /// here, so only a person can clear a marker that a killed mise left behind.
 pub(in super::super::super) fn check_no_markers(store: &Path, refusal: &str) -> Result<()> {
+    let markers = markers(store)?;
+    ensure!(
+        markers.is_empty(),
+        "{refusal}: {}. Then delete what marks it, and try again:\n  rm {}",
+        LEFT,
+        quoted(markers)
+    );
+    Ok(())
+}
+
+const LEFT: &str = "mise was stopped while a Nix build, program or shell ran, and parts of it \
+     may still be running. Close every program that mise started from the Nix store, and \
+     let other mise commands finish. After a restart of the computer nothing of it is left";
+
+fn markers(store: &Path) -> io::Result<Vec<PathBuf>> {
     let mut markers = Vec::new();
     for entry in fs::read_dir(store)? {
         let path = entry?.path();
@@ -37,19 +53,75 @@ pub(in super::super::super) fn check_no_markers(store: &Path, refusal: &str) -> 
             .file_name()
             .is_some_and(|name| name.as_encoded_bytes().starts_with(b".mise-running-"))
         {
-            markers.push(shell_words::quote(&path.to_string_lossy()).into_owned());
+            markers.push(path);
         }
     }
     markers.sort();
-    ensure!(
-        markers.is_empty(),
-        "{refusal}: mise was stopped while a Nix build, program or shell ran, and parts of it \
-         may still be running. Close every program that mise started from the Nix store, and \
-         let other mise commands finish. After a restart of the computer nothing of it is left. \
-         Then delete what marks it, and try again:\n  rm {}",
-        markers.join(" ")
-    );
-    Ok(())
+    Ok(markers)
+}
+
+fn quoted(markers: Vec<PathBuf>) -> String {
+    let quote = |path: PathBuf| shell_words::quote(&path.to_string_lossy()).into_owned();
+    markers.into_iter().map(quote).collect::<Vec<_>>().join(" ")
+}
+
+/// How old a marker is before [old_markers] tells about it, and how often it does.
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// In the runtime directory. Its time says when [old_markers] last looked.
+const TOLD: &str = ".last-marker-check";
+
+/// What to tell the user if the automatic cleanup of `runtime` can do nothing since more than
+/// a day, as markers in one of the `stores` stop it. At most once a day. `None` while a
+/// command uses the store, as its marker is one of them.
+pub(in super::super) fn old_markers(
+    runtime: &Path,
+    stores: &[&Path],
+    now: SystemTime,
+) -> Result<Option<String>> {
+    let old = |path: &Path| -> io::Result<bool> {
+        let modified = path.symlink_metadata()?.modified()?;
+        Ok(now.duration_since(modified).is_ok_and(|age| age >= DAY))
+    };
+    let told = runtime.join(TOLD);
+    match old(&told) {
+        Ok(false) => return Ok(None),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+        _ => (),
+    }
+    let mut found = Vec::new();
+    for store in stores {
+        let directory = match File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(store)
+        {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        if directory.try_lock().is_err() {
+            return Ok(None);
+        }
+        for marker in markers(store)? {
+            if old(&marker)? {
+                found.push(marker);
+            }
+        }
+    }
+    File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(told)?
+        .set_modified(now)?;
+    Ok((!found.is_empty()).then(|| {
+        format!(
+            "mise no longer cleans up the Nix store: {LEFT}. Then delete what marks it:\n  rm {}",
+            quoted(found)
+        )
+    }))
 }
 
 fn close(store: &Path) -> Result<()> {
@@ -254,6 +326,21 @@ impl Running<'_> {
     }
 }
 
+/// Whether the program that `status` is of may still run, in part. As for a build, a signal
+/// can end the process that jdix waits for before the sandbox behind it is gone.
+#[cfg(target_os = "linux")]
+pub(in super::super) fn program_left(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    if status.signal().is_none() && !mise_util::wind_down::requested() {
+        return false;
+    }
+    super::interrupt::confirm_gone()
+        .inspect_err(|err| {
+            warn!("could not confirm that a stopped Nix program is gone: {err}. Cleanup of the Nix store waits until you say so")
+        })
+        .is_err()
+}
+
 /// A signal can end the process that jdix waits for before the sandbox behind it is gone.
 /// So look for the sandbox itself then. Without that proof the marker stays.
 #[cfg(target_os = "linux")]
@@ -336,6 +423,33 @@ mod tests {
         check_open(&store)?;
         // With no store directory, nothing can be using it.
         close(&tmp.path().join("missing"))
+    }
+
+    #[test]
+    fn tells_once_a_day_about_an_old_marker_that_nobody_holds() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::open(root.path(), "shell:test")?;
+        let store = runtime.store.clone();
+        let running = runtime.lease.before_launch()?;
+        let marker = running.path.clone();
+        let look = |days: u32| {
+            let now = SystemTime::now() + DAY * days;
+            old_markers(&root.path().join("runtime"), &[&store], now)
+        };
+        // Its command still runs.
+        assert!(look(2)?.is_none());
+        std::mem::forget(running);
+        drop(runtime);
+        // It is new. That was today's look.
+        assert!(look(0)?.is_none());
+        assert!(look(0)?.is_none());
+        let said = look(2)?.unwrap();
+        assert!(said.contains(&format!("rm {}", marker.display())), "{said}");
+        assert!(look(2)?.is_none());
+        assert!(look(3)?.is_some());
+        fs::remove_file(marker)?;
+        assert!(look(5)?.is_none());
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+
+# SIGTERM and SIGHUP end the program of `mise nix run` in order: it gets the signal once, mise
+# waits for it, and nothing is left that stops `mise nix store gc`. Needs a network for the
+# static BusyBox that nixpkgs starts from (89 kB).
+detect_platform
+[[ $MISE_PLATFORM == linux-x64 ]] || exit 0
+if ! bwrap --ro-bind / / --dev /dev --proc /proc --unshare-all true 2>/dev/null; then
+  echo "skipping: local Nix builds need a working Bubblewrap sandbox"
+  exit 0
+fi
+require_cmd python3
+export MISE_EXPERIMENTAL=1 MISE_TRUSTED_CONFIG_PATHS="$PWD"
+nix_tmp=$(mktemp -d /tmp/mn.XXXXXX)
+token="mise-e2e-${nix_tmp##*.}"
+trap 'pkill -KILL -f "$token" || true; chmod -R u+w "$nix_tmp" && rm -rf "$nix_tmp"' EXIT
+unset MISE_NIX_ROOT
+export HOME="$nix_tmp/h" MISE_DATA_DIR="$nix_tmp/h/data"
+mkdir -m 700 "$HOME" "$MISE_DATA_DIR"
+store="$HOME/.mpkg/runtime/store"
+
+# This BusyBox has no chmod, but its tar unpacks a program with its mode.
+python3 - "$token" <<'PY'
+import io, sys, tarfile
+program = f"""#!/nix/store/p9wzypb84a60ymqnhqza17ws0dvlyprg-busybox sh
+# Takes a few seconds, without a sleep or arithmetic, which this shell has not.
+work() {{
+  d="0 1 2 3 4 5 6 7 8 9"
+  for a in $d $d; do for b in $d; do for c in $d; do for e in $d; do for f in $d; do
+    for g in $d; do for h in $d; do :; done; done
+  done; done; done; done; done
+}}
+case $1 in
+  prompt) trap 'echo got TERM; exit 0' TERM; trap 'echo got HUP; exit 0' HUP ;;
+  slow) trap 'echo got TERM; work; echo done; exit 0' TERM ;;
+  deaf) trap 'echo got TERM' TERM ;;
+  background) (trap '' TERM HUP; while :; do :; done) & ;;
+esac
+echo READY
+while :; do :; done
+""".encode()
+with tarfile.open("program.tar", "w") as tar:
+    info = tarfile.TarInfo(sys.argv[1])
+    info.mode, info.size = 0o755, len(program)
+    tar.addfile(info, io.BytesIO(program))
+PY
+cat >flake.nix <<'NIX'
+{
+  outputs = { self }:
+    let
+      system = "x86_64-linux";
+      busybox = derivation {
+        inherit system;
+        name = "busybox";
+        builder = "/unused";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "1m08r8mq0k8fv7nccf3f7x4116dd4appcs2zm4zmccy10jfw9d22";
+      };
+      make = name: script: extra: derivation ({
+        inherit system name;
+        builder = busybox;
+        args = [ "sh" "-c" script ];
+      } // extra);
+    in {
+      packages.${system}.default = make "mise-e2e-program" ''
+        ${busybox} mkdir -p $out/bin
+        ${busybox} tar xf ${./program.tar} -C $out/bin
+      '' { stdenv = make "mise-e2e-stdenv" "echo > $out" { shell = busybox; }; }
+      // { meta.mainProgram = "TOKEN"; };
+    };
+}
+NIX
+sed -i "s/TOKEN/$token/" flake.nix
+assert_succeed "mise nix build"
+
+processes() {
+  { pgrep -f "$token" || true; } | wc -l
+}
+markers() {
+  find "$store" -maxdepth 1 -name '.mise-running-*' | wc -l
+}
+# Wait until the program is gone and has left nothing.
+nothing_left() {
+  for _ in {1..50}; do
+    [[ $(processes) == 0 && $(markers) == 0 ]] && return
+    sleep 0.1
+  done
+  fail "[$*] left $(markers) markers and $(pgrep -af "$token" || true): $(<log)"
+}
+# HOW SIGNAL MODE STATUS WHAT-IT-SAYS [--sandbox]
+stop() {
+  local status said
+  status=$(python3 "$TEST_ROOT/fixtures/interrupt_program.py" "$1" "$2" -- run ${6:+"$6"} -- "$3") ||
+    fail "[$*] failed: $status"
+  [[ $status == "$4" ]] || fail "[$*] ended with $status: $(<log)"
+  said=$({ grep -E '^(got|done)' log || true; } | xargs)
+  [[ $said == "$5" ]] || fail "[$*] said '$said': $(<log)"
+  [[ $(<log) != *Error* ]] || fail "[$*] showed an error: $(<log)"
+}
+
+for sandbox in "" --sandbox; do
+  stop mise SIGTERM prompt "-15 fast" "got TERM" $sandbox
+  nothing_left "TERM to mise $sandbox"
+  stop group SIGTERM prompt "-15 fast" "got TERM" $sandbox
+  nothing_left "TERM to the group $sandbox"
+  stop mise SIGHUP prompt "-1 fast" "got HUP" $sandbox
+  nothing_left "HUP to mise $sandbox"
+  # Nothing handles the signal.
+  stop mise SIGHUP slow "-1 fast" "" $sandbox
+  nothing_left "HUP without a handler $sandbox"
+  # mise waits as long as the program needs.
+  stop mise SIGTERM slow "-15 slow" "got TERM done" $sandbox
+  nothing_left "TERM to a slow program $sandbox"
+  stop terminal - prompt "closed fast" "got HUP" $sandbox
+  nothing_left "closed terminal $sandbox"
+
+  # A program that goes on isn't killed. A second signal ends mise, which then can't know
+  # whether anything is left.
+  stop twice SIGTERM deaf "-15 fast" "got TERM" $sandbox
+  [[ $(markers) == 1 ]] || fail "there are $(markers) markers after a second signal"
+  assert_contains "mise nix store gc 2>&1 || true" "rm $store/.mise-running-"
+  pkill -KILL -f "$token" || true
+  rm "$store"/.mise-running-*
+done
+
+# What the program leaves in the background goes on, and the marker stays until it ends.
+stop mise SIGTERM background "-15 fast" ""
+[[ $(markers) == 1 && $(processes) != 0 ]] || fail "$(markers) markers, $(processes) processes"
+# Not what watches it for mise, which has the same arguments.
+pkill -KILL -f "busybox sh .*$token"
+nothing_left "background"
+
+# The automatic cleanup tells about an old marker, but only once a day.
+rm "$HOME/.mpkg/runtime/.last-marker-check"
+touch -d "2 days ago" "$store/.mise-running-0123456789abcdef"
+assert_contains "mise nix build 2>&1" "rm $store/.mise-running-0123456789abcdef"
+assert_not_contains "mise nix build 2>&1" ".mise-running-"
