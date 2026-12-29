@@ -1,5 +1,6 @@
 use crate::Result;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jdx_err::WrapErr;
@@ -101,6 +102,24 @@ pub(crate) fn read_cached_git_file(source: RemoteGitSource) -> Result<String> {
     provider.read_shared_file(&source.into())
 }
 
+/// Tries `read` again for a moment while the file is missing, as it is while another process
+/// puts a new checkout in place of the old one.
+fn retry_not_found(mut read: impl FnMut() -> Result<String>) -> Result<String> {
+    for _ in 0..5 {
+        match read() {
+            Err(err)
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+    read()
+}
+
 impl RemoteTaskGit {
     /// Unlike a task, the file is only read, so it is not made executable. Others may be using
     /// the checkout, so a path that is no good here never removes it.
@@ -109,19 +128,23 @@ impl RemoteTaskGit {
         let path = checkout.join(&repo_structure.path);
         // Held until the file is read, as another process may replace the checkout.
         let _lock = match Self::lock_checkout(&checkout) {
-            Ok(lock) => Some(lock),
-            // A sandbox may only let mise read the cache.
+            Ok(lock) => lock,
+            // A sandbox may only let mise read the cache. Only the lock holder may clone.
             Err(err) if path.exists() => {
                 debug!("reading {} without a lock: {err:#}", display_path(&path));
-                None
+                return retry_not_found(|| Self::read_from_checkout(&checkout, &path));
             }
             Err(err) => return Err(err),
         };
         if path.symlink_metadata().is_err() {
             Self::clone_into_cache(repo_structure, &checkout)?;
         }
-        validate_remote_git_path(&checkout, &path)?;
-        file::read_to_string(&path)
+        Self::read_from_checkout(&checkout, &path)
+    }
+
+    fn read_from_checkout(checkout: &Path, path: &Path) -> Result<String> {
+        validate_remote_git_path(checkout, path)?;
+        file::read_to_string(path)
     }
 
     fn lock_checkout(checkout: &Path) -> Result<fslock::LockFile> {
@@ -502,6 +525,31 @@ mod tests {
         assert!(read("link.toml").is_err());
         assert!(read("missing.toml").is_err());
         assert_eq!(read("base.toml").unwrap(), "[tools]\n");
+    }
+
+    #[test]
+    fn an_unlocked_read_waits_for_a_file_that_is_being_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.toml");
+        let mut reads = 0;
+        let body = retry_not_found(|| {
+            reads += 1;
+            if reads == 3 {
+                std::fs::write(&path, "[tools]\n")?;
+            }
+            RemoteTaskGit::read_from_checkout(dir.path(), &path)
+        });
+        assert_eq!(body.unwrap(), "[tools]\n");
+        assert_eq!(reads, 3);
+
+        // any other problem is reported at once
+        let mut reads = 0;
+        let result = retry_not_found(|| {
+            reads += 1;
+            jdx_err::bail!("not a regular file")
+        });
+        assert!(result.is_err());
+        assert_eq!(reads, 1);
     }
 
     #[test]
