@@ -232,26 +232,28 @@ fn linked(root: &Path, records: &Records) -> Result<BTreeSet<String>> {
     Ok(linked)
 }
 
-/// Whether `selection` is what the output of an `--out-link` can be relocated from again. Of
-/// several with the same output, as after a change that it doesn't depend on, the last is enough.
-fn is_needed(
-    selection: &Selection,
+/// The builds that the outputs of an `--out-link` can be relocated from again. Of several with
+/// the same output, as after a change that it doesn't depend on, the last is enough.
+fn needed<'a>(
     linked: &BTreeSet<String>,
-    all: &[Selection],
+    selections: &'a [Selection],
     now: SystemTime,
-) -> bool {
-    let output = |selection: &Selection| {
-        let (origin, used) = selection.used.as_ref()?;
-        Some((origin.output.clone()?, *used))
-    };
-    let Some((name, used)) = output(selection) else {
-        return false;
-    };
-    let is_later = |other: &Selection| {
-        let later = |(other, at)| other == name && at > used && at <= now;
-        other.is_finished() && output(other).is_some_and(later)
-    };
-    linked.contains(&name) && !all.iter().any(is_later)
+) -> BTreeSet<&'a Path> {
+    let mut last = BTreeMap::new();
+    for selection in selections {
+        if let Some((origin, used)) = &selection.used
+            && let Some(output) = &origin.output
+            && linked.contains(output)
+            && *used <= now
+            && selection.is_finished()
+        {
+            // The folder decides between two of the same time.
+            let build = (*used, &*selection.dir);
+            let last = last.entry(output).or_insert(build);
+            *last = build.max(*last);
+        }
+    }
+    last.into_values().map(|(_, dir)| dir).collect()
 }
 
 /// What an interrupted removal left in the folder `records`.
@@ -317,14 +319,14 @@ pub(super) fn collect(
     }
     let mut removed = 0;
     let selections = selections(root, data, now)?;
+    let needed = needed(&linked, &selections, now);
     for (selection, reason, trees) in due(&selections, now, using)? {
         if pass == Pass::Automatic && doomed.len() >= BATCH {
             break;
         }
         let finished = !matches!(reason, Reason::Unfinished);
         if finished
-            && (selection.may_be_linked(root, records.as_ref())
-                || is_needed(selection, &linked, &selections, now))
+            && (selection.may_be_linked(root, records.as_ref()) || needed.contains(&*selection.dir))
         {
             continue;
         }
