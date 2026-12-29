@@ -172,16 +172,24 @@ enum Reason {
 /// Why `selection` can go, and what of it.
 type Due<'a> = (&'a Selection, Reason, Vec<PathBuf>);
 
-/// One that can't be listed adds to `errors`. It only makes others look needed, as it could be
-/// the one that was used last.
+struct Selections {
+    list: Vec<Selection>,
+    /// Whether all of them are listed. Another one could be the one that was used last.
+    complete: bool,
+}
+
+/// One that can't be listed adds to `errors`.
 fn selections(
     root: &Path,
     data: &Path,
     now: SystemTime,
     errors: &mut Errors,
-) -> Result<Vec<Selection>> {
+) -> Result<Selections> {
     let pins = data.join("nix-local-pins");
-    let mut selections = Vec::new();
+    let mut selections = Selections {
+        list: Vec::new(),
+        complete: true,
+    };
     let local = root.join("runtime/local");
     if !local.is_dir() {
         return Ok(selections);
@@ -189,8 +197,12 @@ fn selections(
     // Not through a link, which could lead to files of the user.
     roots::private(&local)?;
     for entry in generation::entries(&local)? {
-        if let Some(entry) = errors.note(&local, entry.map_err(Into::into)) {
-            selections.extend(Selection::read(entry.path(), &pins, now));
+        match errors.note(&local, entry.map_err(Into::into)) {
+            Some(entry) => {
+                let selection = Selection::read(entry.path(), &pins, now);
+                selections.list.extend(selection);
+            }
+            None => selections.complete = false,
         }
     }
     Ok(selections)
@@ -199,7 +211,7 @@ fn selections(
 /// What can go, as far as the files show that belong to the builds. One that can't be read
 /// stays, and adds to `errors`.
 fn due<'a>(
-    selections: &'a [Selection],
+    selections: &'a Selections,
     data: &Path,
     now: SystemTime,
     using: Option<&str>,
@@ -207,7 +219,7 @@ fn due<'a>(
 ) -> Vec<Due<'a>> {
     // Of each package or shell, the finished build that was used last.
     let mut last: BTreeMap<&str, &(Origin, SystemTime)> = BTreeMap::new();
-    for used in (selections.iter())
+    for used in (selections.list.iter())
         .filter(|selection| selection.is_finished())
         .filter_map(|selection| selection.used.as_ref())
         // With a time in the future it can't be told which one was last.
@@ -225,7 +237,9 @@ fn due<'a>(
             return None;
         }
         let newest = last.get(origin.selection.as_str());
-        if newest.is_some_and(|(newer, later)| newer.source != origin.source && later > used) {
+        let is_replaced =
+            newest.is_some_and(|(newer, later)| newer.source != origin.source && later > used);
+        if selections.complete && is_replaced {
             return Some(Reason::Replaced);
         }
         if origin.is_tool(data) {
@@ -234,7 +248,7 @@ fn due<'a>(
         origin.is_gone().then_some(Reason::Gone)
     };
     let mut due = Vec::new();
-    for selection in selections {
+    for selection in &selections.list {
         let used = selection.used.as_ref();
         if let Some(reason) = used.filter(|_| selection.is_finished()).and_then(reason) {
             due.push((selection, reason, vec![selection.dir.clone()]));
@@ -330,7 +344,7 @@ fn needed<'a>(
 fn unneeded<'a>(
     (root, data): (&Path, &Path),
     records: Option<&Records>,
-    selections: &'a [Selection],
+    selections: &'a Selections,
     now: SystemTime,
     using: Option<&str>,
     errors: &mut Errors,
@@ -344,7 +358,7 @@ fn unneeded<'a>(
         None => Some(BTreeSet::new()),
     };
     // Without it, every finished build may be needed.
-    let needed = linked.map(|linked| needed(&linked, selections, now));
+    let needed = linked.map(|linked| needed(&linked, &selections.list, now));
     due.retain(|(selection, reason, _)| {
         matches!(reason, Reason::Unpinned)
             || needed.as_ref().is_some_and(|needed| {

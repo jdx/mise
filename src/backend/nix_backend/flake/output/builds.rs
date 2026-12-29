@@ -504,8 +504,10 @@ fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usiz
         Pass::OnDemand { .. } => Ok(match Records::existing(root)? {
             Some(records) => {
                 let mut errors = Errors::default();
+                let (outputs, stale) = unused(root, &records, now, &mut errors)?;
                 !generations::interrupted(&records.dir)?.is_empty()
-                    || !unused(root, &records, now, &mut errors)?.0.is_empty()
+                    || !outputs.is_empty()
+                    || (!pass.is_dry_run() && !stale.is_empty())
                     // The pass reports them.
                     || !errors.0.is_empty()
             }
@@ -1303,6 +1305,15 @@ mod tests {
         assert!(left.exists());
         assert_eq!(run(false)?, 0);
         assert!(!left.exists() && output.exists());
+        // Only the record of an output that is gone.
+        let record = fixture.root.join("runtime/builds");
+        let record = record.join(prefix_id(&output).unwrap());
+        fs::remove_dir_all(&output)?;
+        File::open(&record)?.set_modified(SystemTime::now() - GRACE * 2)?;
+        assert_eq!(run(true)?, 0);
+        assert!(record.exists());
+        assert_eq!(run(false)?, 0);
+        assert!(!record.exists());
         Ok(())
     }
 }
