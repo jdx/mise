@@ -173,7 +173,18 @@ fn git_request(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
 ) -> io::Result<reqwest::RequestBuilder> {
-    let invalid = || io::Error::other("expected a public GitHub upload-pack request");
+    let invalid = || {
+        // Only the host: the rest can have credentials.
+        let from = reqwest::Url::parse(url).ok();
+        let from = from.as_ref().and_then(reqwest::Url::host_str);
+        io::Error::other(match from {
+            Some(host) if host != "github.com" => format!(
+                "mise can use a flake's Git inputs only from public GitHub repositories, not from \
+                 {host}"
+            ),
+            _ => "expected a public GitHub upload-pack request".to_string(),
+        })
+    };
     let suffix = if body.is_some() {
         "/git-upload-pack"
     } else {
@@ -500,6 +511,13 @@ mod tests {
         assert!(git_request(&client, &refs, &[protocol], Some(packet)).is_err());
         assert!(git_request(&client, &upload, &[protocol], None).is_err());
         assert!(git_request(&client, &refs, &[("Authorization", "bad")], None).is_err());
+        let elsewhere = refs.replace("github.com", "user:secret@codeberg.org");
+        let error = git_request(&client, &elsewhere, &[protocol], None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "mise can use a flake's Git inputs only from public GitHub repositories, not from \
+             codeberg.org"
+        );
         for bad in [
             refs.replace("https:", "http:"),
             refs.replace("github.com", "github.com.evil.invalid"),
