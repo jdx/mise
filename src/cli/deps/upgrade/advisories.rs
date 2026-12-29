@@ -1216,6 +1216,7 @@ mod tests {
             selected: vec![],
             within_major: false,
             majors: None,
+            raised: None,
             command: crate::deps::DepsCommand {
                 program: "aube".into(),
                 args: vec![],
