@@ -10,9 +10,9 @@
 //! again. One without a record, from a mise that made none, stays too, and so does one with
 //! a time in the future, from a clock that was wrong.
 use super::super::super::generation::{self, Origin};
-use super::{GRACE, REMOVING, Records, TRANSFORM, older, open_dir, points_into, prefix_id};
+use super::{GRACE, Pass, REMOVING, Records, TRANSFORM, older, points_into, prefix_id};
 use crate::backend::nix_backend::{gc, roots};
-use eyre::{Result, ensure};
+use eyre::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -136,14 +136,6 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Pass {
-    /// Does a little, says nothing, and nothing at all while something uses the root.
-    Automatic,
-    /// Does everything and lists it.
-    OnDemand { dry_run: bool },
-}
-
 enum Reason {
     Replaced,
     Gone,
@@ -258,7 +250,7 @@ fn is_needed(
 }
 
 /// What an interrupted removal left in the folder `records`.
-fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn interrupted(records: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(records) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         other => other?,
@@ -281,28 +273,16 @@ pub(super) fn collect(
     using: Option<&str>,
     pass: Pass,
 ) -> Result<usize> {
-    let dry_run = pass == (Pass::OnDemand { dry_run: true });
+    let dry_run = pass.is_dry_run();
     // Without a lock, as there is nothing to do nearly every time.
     if interrupted(&root.join("runtime/builds"))?.is_empty()
         && due(&selections(root, data, now)?, now, using)?.is_empty()
     {
         return Ok(0);
     }
-    // Whoever builds, or uses a build here, holds the root shared until done.
-    let guard = open_dir(root)?;
-    if guard.try_lock().is_err() {
-        ensure!(
-            pass == Pass::Automatic,
-            "another mise command uses them. Try again when it is done"
-        );
+    let Some(guard) = pass.lock(root, data)? else {
         return Ok(0);
-    }
-    roots::check_locked_directory(&guard, root)?;
-    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
-    if pass != Pass::Automatic {
-        // For its error, which is about cleanup.
-        drop(roots::lock_runtime(root)?);
-    }
+    };
     // A command can outlive a mise that was killed. Then its marker is still there.
     let workloads = roots::lock_workloads(root)?;
     let records = match dry_run {
@@ -332,12 +312,9 @@ pub(super) fn collect(
             continue;
         }
         removed += 1;
-        if pass != Pass::Automatic {
-            let done = if dry_run { "[dryrun]" } else { "removing" };
-            info!("{} {done} {}", root.display(), selection.describe(&reason));
-            if dry_run {
-                continue;
-            }
+        pass.log(root, selection.describe(&reason));
+        if dry_run {
+            continue;
         }
         if finished {
             selection.forget()?;

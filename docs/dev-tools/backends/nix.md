@@ -802,7 +802,8 @@ unused packages stay on disk.
 
 [`mise nix store gc`](/cli/nix/store/gc.html) runs store cleanup on demand with
 the same 7-day grace period, removing up to 32 objects per store per run. It also removes and
-lists all old local builds that the automatic cleanup would remove over time.
+lists everything else that the automatic cleanup would remove over time: unused build outputs,
+old local builds and the inputs of [built tools](#build-tools).
 `--dry-run` only counts the objects and lists the builds, without deleting anything or advancing
 the grace timer. Set `MISE_NIX_AUTO_GC=0` to disable automatic cleanup.
 

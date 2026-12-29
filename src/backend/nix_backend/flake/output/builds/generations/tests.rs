@@ -519,7 +519,7 @@ fn a_build_without_its_inputs_goes_with_the_note_of_that() -> Result<()> {
     let old = fixture.build(1, "default", "one", 90)?;
     fixture.build(2, "default", "two", 0)?;
     generation::mark_spent(&old)?;
-    super::super::remove_inputs(&fixture.root, &fixture.data)?;
+    super::super::remove_inputs(&fixture.root, &fixture.data, Pass::Automatic)?;
     let id = "a".repeat(16);
     assert!(!old.join(&id).join("store").exists() && old.join(&id).join("receipt").exists());
     assert_eq!(fixture.removing()?, 0);
@@ -552,5 +552,28 @@ fn unfinished_builds_are_removed_at_once_but_not_through_a_link() -> Result<()> 
     assert!(killed.exists());
     assert_eq!(remove(false)?, 1);
     assert!(!killed.exists() && build.join("a".repeat(16)).exists());
+    Ok(())
+}
+
+#[test]
+fn on_demand_takes_the_inputs_of_a_tool_that_works() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let tool = fixture.finished(1)?;
+    generation::mark_spent(&tool)?;
+    // Its tool was not tried yet.
+    let other = fixture.finished(2)?;
+    let run = |dry_run| {
+        let pass = Pass::OnDemand { dry_run };
+        super::super::remove_inputs(&fixture.root, &fixture.data, pass)
+    };
+    let work = tool.join("a".repeat(16));
+    assert_eq!(run(true)?, 1);
+    assert!(work.join("store/pkg/file").exists() && generation::is_spent(&tool));
+    assert!(!fixture.root.join("runtime/builds").exists());
+    assert_eq!(run(false)?, 1);
+    assert!(!work.join("store").exists() && work.join("receipt").exists());
+    assert!(interrupted(&fixture.root.join("runtime/builds"))?.is_empty());
+    assert!(other.join("a".repeat(16)).join("store").exists());
+    assert_eq!(run(false)?, 0);
     Ok(())
 }

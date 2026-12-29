@@ -131,8 +131,9 @@ impl Store {
 /// removes up to 32 objects per store. Use --dry-run to count unowned
 /// objects before grace and batch limits, without advancing the timer.
 ///
-/// Also removes and lists the sources and tools that mise kept of old local
-/// flake builds. They are old if nothing used them for seven days, and a build
+/// Also removes and lists build outputs that nothing used for seven days, what
+/// only the build of an installed tool needed, and the sources and tools that
+/// mise kept of old local flake builds. Those are old if nothing used them for seven days, and a build
 /// of the same package or shell from other sources was used later or the
 /// project's folder is gone. An --out-link to the output keeps them.
 ///

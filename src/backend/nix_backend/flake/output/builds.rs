@@ -26,6 +26,51 @@ const MAX_HOPS: usize = 40;
 const STAMP: &str = ".last-gc";
 const REMOVING: &str = ".removing-";
 
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// Does a little, says nothing, and nothing at all while something uses the root.
+    Automatic,
+    /// Does everything and lists it.
+    OnDemand { dry_run: bool },
+}
+
+impl Pass {
+    fn is_dry_run(self) -> bool {
+        self == Pass::OnDemand { dry_run: true }
+    }
+
+    /// Lock `root` for a cleanup. Every build, and every program that `mise nix run` starts,
+    /// holds it shared until it is done, so nothing is being written or reused meanwhile.
+    /// `None` if that is so now, and a later pass can do it.
+    fn lock(self, root: &Path, data: &Path) -> Result<Option<File>> {
+        let guard = open_dir(root)?;
+        if guard.try_lock().is_err() {
+            ensure!(
+                self == Pass::Automatic,
+                "another mise command uses them. Try again when it is done"
+            );
+            return Ok(None);
+        }
+        roots::check_locked_directory(&guard, root)?;
+        // The path may by now be another installation's root, whose pins are not
+        // in `data`.
+        ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
+        if self != Pass::Automatic {
+            // For its error, which is about cleanup.
+            drop(roots::lock_runtime(root)?);
+        }
+        Ok(Some(guard))
+    }
+
+    /// Say what is removed from `root`, if someone asked for this pass.
+    fn log(self, root: &Path, what: impl std::fmt::Display) {
+        if let Pass::OnDemand { dry_run } = self {
+            let done = if dry_run { "[dryrun]" } else { "removing" };
+            info!("{} {done} {what}", root.display());
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record {
     logical: String,
@@ -182,12 +227,12 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
         Err(err) => return debug!("Skipping cleanup of Nix builds: {err:#}"),
     };
     for root in roots {
-        let pass = generations::Pass::Automatic;
+        let pass = Pass::Automatic;
         // If one of them fails, the others still run.
         let removed = [
             remove_unfinished(&root, false).map(drop),
-            remove_inputs(&root, &data),
-            (collect(&root, &data, now))
+            remove_inputs(&root, &data, pass).map(drop),
+            (collect(&root, &data, now, pass))
                 .and_then(|_| generations::collect((&root, &data), now, using, pass))
                 .map(drop),
         ];
@@ -200,8 +245,8 @@ pub(in super::super::super) fn clean(using: Option<&str>) {
     }
 }
 
-/// Remove, or with `dry_run` list, all local builds that nobody needs any more. Returns
-/// whether there is a root with local builds.
+/// Do on demand all that [clean] would do over time, or with `dry_run` only list it. Returns
+/// whether there is a root with builds.
 pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<bool> {
     let (data, roots) = roots::with_builds()?;
     let done = if dry_run { "[dryrun]" } else { "removed" };
@@ -213,13 +258,17 @@ pub(in super::super::super) fn collect_local_builds(dry_run: bool) -> Result<boo
         }
     }
     let mut found = false;
-    for root in roots
-        .iter()
-        .filter(|root| root.join("runtime/local").is_dir())
-    {
+    for root in &roots {
+        let has = |name| root.join("runtime").join(name).is_dir();
+        if !has("local") && !has("builds") {
+            continue;
+        }
         found = true;
-        let pass = generations::Pass::OnDemand { dry_run };
-        let count = generations::collect((root, &data), SystemTime::now(), None, pass)
+        let now = SystemTime::now();
+        let pass = Pass::OnDemand { dry_run };
+        let count = remove_inputs(root, &data, pass)
+            .and_then(|_| collect(root, &data, now, pass))
+            .and_then(|_| generations::collect((root, &data), now, None, pass))
             .wrap_err_with(|| format!("cannot clean up local Nix builds at {}", root.display()))?;
         info!("{} {done} {count} old local builds", root.display());
     }
@@ -243,9 +292,8 @@ fn remove_unfinished(root: &Path, dry_run: bool) -> Result<usize> {
     generation::remove_unfinished(&local, dry_run)
 }
 
-/// Remove the inputs of builds whose tool works. If something else uses the root now, a
-/// later pass does it.
-fn remove_inputs(root: &Path, data: &Path) -> Result<()> {
+/// Remove the inputs of builds whose tool works. Returns of how many.
+fn remove_inputs(root: &Path, data: &Path, pass: Pass) -> Result<usize> {
     let local = root.join("runtime/local");
     let spent = || -> io::Result<Vec<PathBuf>> {
         let entries = fs::read_dir(&local)?.map(|entry| Ok(entry?.path()));
@@ -254,28 +302,34 @@ fn remove_inputs(root: &Path, data: &Path) -> Result<()> {
         Ok(dirs)
     };
     match spent() {
-        Ok(dirs) if dirs.is_empty() => return Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(dirs) if dirs.is_empty() => return Ok(0),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         other => other?,
     };
-    // As in [collect]: every build and every program that `mise nix run` starts holds this.
-    let guard = open_dir(root)?;
-    if guard.try_lock().is_err() {
-        return Ok(());
+    let Some(guard) = pass.lock(root, data)? else {
+        return Ok(0);
+    };
+    let dirs = spent()?;
+    for dir in &dirs {
+        let built = generation::Origin::read(dir).and_then(|(origin, _)| origin.output);
+        let built = built.unwrap_or_else(|| dir.display().to_string());
+        pass.log(root, format!("what only the build of {built} needed"));
     }
-    roots::check_locked_directory(&guard, root)?;
-    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
+    if pass.is_dry_run() {
+        return Ok(dirs.len());
+    }
     let records = Records::open(root)?;
     let mut doomed = Vec::new();
-    for dir in spent()? {
+    for dir in &dirs {
         doomed.extend(generation::take_inputs(
             data,
-            &dir,
+            dir,
             (&records.dir, REMOVING),
         )?);
     }
     drop(records);
-    delete(&guard, doomed)
+    delete(&guard, doomed)?;
+    Ok(dirs.len())
 }
 
 /// Delete trees that no build can reach any more. That is slow and needs neither lock. The
@@ -309,46 +363,79 @@ fn is_due(root: &Path, now: SystemTime) -> Result<bool> {
     }
 }
 
-fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
-    if !is_due(root, now)? {
+/// Remove outputs that nothing used for [GRACE], and what an interrupted removal left.
+/// Returns how many outputs.
+fn collect(root: &Path, data: &Path, now: SystemTime, pass: Pass) -> Result<usize> {
+    let is_due = || match pass {
+        Pass::Automatic => is_due(root, now),
+        Pass::OnDemand { .. } => Ok(match Records::existing(root)? {
+            Some(records) => {
+                !generations::interrupted(&records.dir)?.is_empty()
+                    || !unused(root, &records, now)?.0.is_empty()
+            }
+            None => false,
+        }),
+    };
+    if !is_due()? {
         return Ok(0);
     }
-    // Every build holds the root shared until it is done, so nothing is
-    // being written or reused while this runs.
-    let guard = open_dir(root)?;
-    if guard.try_lock().is_err() {
+    let Some(guard) = pass.lock(root, data)? else {
         return Ok(0);
-    }
-    roots::check_locked_directory(&guard, root)?;
-    // The path may by now be another installation's root, whose pins are not
-    // in `data`.
-    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
-    let records = Records::open(root)?;
+    };
     // Another one may have done it since.
-    if !is_due(root, now)? {
+    if !is_due()? {
         return Ok(0);
     }
-    let stamp = records.dir.join(STAMP);
-    File::create(&stamp)?.set_modified(now)?;
+    let records = Records::open(root)?;
+    let mut doomed = generations::interrupted(&records.dir)?;
+    let (mut outputs, stale) = unused(root, &records, now)?;
+    if pass == Pass::Automatic {
+        File::create(records.dir.join(STAMP))?.set_modified(now)?;
+        doomed.truncate(BATCH);
+        outputs.truncate(BATCH - doomed.len());
+    }
+    if !doomed.is_empty() {
+        let count = doomed.len();
+        pass.log(
+            root,
+            format!("folders that an interrupted cleanup left: {count}"),
+        );
+    }
+    for (_, record) in &outputs {
+        let what = format!("{}, as nothing used it for 7 days", record.logical);
+        pass.log(root, what);
+    }
+    if pass.is_dry_run() {
+        return Ok(outputs.len());
+    }
+    for path in stale {
+        fs::remove_file(path)?;
+    }
+    for (id, record) in &outputs {
+        forget(root, data, id, &record.logical)?;
+        // Ids get reused, so the inode keeps leftovers from colliding.
+        let removing = records.dir.join(format!("{REMOVING}{id}-{}", record.ino));
+        fs::rename(root.join(id), &removing)?;
+        fs::remove_file(records.dir.join(id))?;
+        doomed.push(removing);
+    }
+    drop(records);
+    delete(&guard, doomed)?;
+    Ok(outputs.len())
+}
 
-    let mut doomed = Vec::new();
-    let mut removed = 0;
+/// An output and its id.
+type Output = (String, Record);
+
+/// The outputs that nothing used for [GRACE], and the records of those that are gone.
+fn unused(root: &Path, records: &Records, now: SystemTime) -> Result<(Vec<Output>, Vec<PathBuf>)> {
+    let (mut outputs, mut stale) = (Vec::new(), Vec::new());
     for entry in fs::read_dir(&records.dir)? {
         let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        // Left behind by an interrupted removal.
-        if name.starts_with(REMOVING) {
-            if doomed.len() < BATCH {
-                doomed.push(path);
-            }
-            continue;
-        }
         let Some(id) = prefix_id(&path) else {
             continue;
         };
-        if doomed.len() >= BATCH || !older(&path, now, GRACE)? {
+        if !older(&path, now, GRACE)? {
             continue;
         }
         let Some(record) = records.read(id)? else {
@@ -356,27 +443,12 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
         };
         let prefix = root.join(id);
         if !same_build(&prefix, &record)? {
-            fs::remove_file(&path)?;
-            continue;
+            stale.push(path);
+        } else if !(record.links.iter()).any(|link| points_into(Path::new(link), &prefix)) {
+            outputs.push((id.to_owned(), record));
         }
-        if record
-            .links
-            .iter()
-            .any(|link| points_into(Path::new(link), &prefix))
-        {
-            continue;
-        }
-        forget(root, data, id, &record.logical)?;
-        // Ids get reused, so the inode keeps leftovers from colliding.
-        let removing = records.dir.join(format!("{REMOVING}{id}-{}", record.ino));
-        fs::rename(&prefix, &removing)?;
-        fs::remove_file(&path)?;
-        doomed.push(removing);
-        removed += 1;
     }
-    drop(records);
-    delete(&guard, doomed)?;
-    Ok(removed)
+    Ok((outputs, stale))
 }
 
 fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
@@ -548,7 +620,8 @@ mod tests {
         }
 
         fn collect_after(&self, age: Duration) -> Result<usize> {
-            collect(&self.root, &self.data, SystemTime::now() + age)
+            let now = SystemTime::now() + age;
+            collect(&self.root, &self.data, now, Pass::Automatic)
         }
     }
 
@@ -778,6 +851,61 @@ mod tests {
         assert!(pins.join("key").exists());
         // Another root's build, whose prefix happens to have the same id.
         assert!(pins.join("elsewhere.build").exists());
+        Ok(())
+    }
+
+    /// All that is in `root`, with the times that say when it was used.
+    fn list(root: &Path) -> Vec<(PathBuf, SystemTime)> {
+        let entries = walkdir::WalkDir::new(root).sort_by_file_name().into_iter();
+        let entry = |entry: walkdir::DirEntry| {
+            let modified = entry.metadata().unwrap().modified().unwrap();
+            (entry.into_path(), modified)
+        };
+        entries.map(|found| entry(found.unwrap())).collect()
+    }
+
+    #[test]
+    fn on_demand_removes_all_unused_outputs_and_a_dry_run_nothing() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let run = |now, dry_run| {
+            let pass = Pass::OnDemand { dry_run };
+            collect(&fixture.root, &fixture.data, now, pass)
+        };
+        let now = SystemTime::now();
+        // Nothing to do creates nothing.
+        assert_eq!(run(now, false)?, 0);
+        assert!(!fixture.root.join("runtime").exists());
+        let outputs = (0..=BATCH).map(|_| fixture.build());
+        let outputs = outputs.collect::<Result<Vec<_>>>()?;
+        // The automatic one ran today.
+        assert_eq!(fixture.collect_after(Duration::ZERO)?, 0);
+        assert_eq!(run(now, false)?, 0);
+        let before = list(&fixture.root);
+        assert_eq!(run(now + LATER, true)?, BATCH + 1);
+        assert_eq!(list(&fixture.root), before);
+        // Something uses them. Whoever asked has to know.
+        let held = hold(&fixture.root)?;
+        assert!(run(now + LATER, false).is_err());
+        drop(held);
+        assert_eq!(run(now + LATER, false)?, BATCH + 1);
+        assert!(!outputs.iter().any(|output| output.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn on_demand_finishes_an_interrupted_removal() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let output = fixture.build()?;
+        let left = fixture.root.join("runtime/builds/.removing-a-store");
+        fs::create_dir(&left)?;
+        let run = |dry_run| {
+            let pass = Pass::OnDemand { dry_run };
+            collect(&fixture.root, &fixture.data, SystemTime::now(), pass)
+        };
+        assert_eq!(run(true)?, 0);
+        assert!(left.exists());
+        assert_eq!(run(false)?, 0);
+        assert!(!left.exists() && output.exists());
         Ok(())
     }
 }
