@@ -642,6 +642,9 @@ Packagist the date is when it got the release. A repository without such dates
 stops the update, unless `composer.json` sets `"require-published-time": false`
 for it.
 
+Composer 2.9 and newer refuse versions with a known advisory. If that leaves a
+package none it can have, mise warns, keeps that package and updates the others.
+
 A new major version of a package `composer.json` requires, or a new minor
 version before 1.0, counts as breaking. So does any new version of one below 0.1.
 
@@ -917,7 +920,7 @@ the flag, each package manager keeps its own defaults. For Cargo, npm and Go,
 `--age-exclude NAME` exempts a package.
 
 A release that fixes a known vulnerability in a locked version does not wait for
-Cargo, npm, uv, Bundler, Go and GitHub Actions. mise looks up what is locked on
+Cargo, npm, uv, Bundler, Go, Composer, NuGet and GitHub Actions. mise looks up what is locked on
 [OSV.dev](https://osv.dev) and lets the release an advisory names through. If the
 lookup fails, mise warns and every release waits. See
 [security fixes do not wait](/dev-tools/update-groups.html#security-fixes) for how

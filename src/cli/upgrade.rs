@@ -395,8 +395,8 @@ pub(crate) struct Upgrade {
     /// update that the group separates. The group's regular pull requests stay as they are, and an
     /// update one of them has already is left out. The group's settings apply,
     /// and a fix that one of them holds back is reported. Only cargo, npm, uv,
-    /// bundler, go and github-actions packages are looked up; for tools, see
-    /// `--vulnerable`. The workflow `mise generate github-action --upgrade-pr
+    /// bundler, go, composer, nuget and github-actions packages are looked up; for
+    /// tools, see `--vulnerable`. The workflow `mise generate github-action --upgrade-pr
     /// --daily-security` writes runs this every day.
     #[usage(long, requires = "pr", conflicts = ["pr_rebase", "pr_conflicts"])]
     pr_security: bool,

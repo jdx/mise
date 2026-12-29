@@ -657,7 +657,8 @@ them, the old and new versions:
   backend provides them, and any advisories [`mise audit`](/cli/audit.html)
   reports for the old version but not the new one.
 - Packages in a lockfile list the advisories from [OSV.dev](https://osv.dev)
-  that affect only the old version. GitHub Actions with a version do too.
+  that affect only the old version. NuGet packages from nuget.org and GitHub
+  Actions with a version do too.
 - Lockfile updates (`Cargo.lock`, `uv.lock`, `Gemfile.lock`, `go.mod`, and
   JavaScript lockfiles) include a table of packages whose versions moved, so an
   update touching only a lockfile still shows what changed.

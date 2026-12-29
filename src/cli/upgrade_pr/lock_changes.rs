@@ -10,6 +10,7 @@ use itertools::Itertools;
 use jdx_err::{Result, err};
 use serde::Deserialize;
 
+use super::deps_upgrade::composer;
 use super::deps_upgrade::group::go_unquote;
 use super::links::{self, Source};
 
@@ -79,6 +80,12 @@ pub(super) fn is_supported(path: &Path) -> bool {
             | "npm-shrinkwrap.json"
             | "package-lock.json"
     )
+}
+
+/// Whether this can read the packages at `path`. The updates of a composer.lock
+/// are listed as they were planned, so [`changes`] has none of it.
+pub(super) fn has_packages(path: &Path) -> bool {
+    is_supported(path) || file_name(path) == "composer.lock"
 }
 
 /// The directory of the lockfile among `lockfiles`, those the update reads, that
@@ -212,7 +219,7 @@ fn shown(version: &str) -> String {
 /// The versions the lockfile at `path` holds of packages that came from a
 /// public registry, with that registry.
 pub(in crate::cli) fn public_packages(path: &Path, contents: &str) -> Result<Vec<PublicPackage>> {
-    if !is_supported(path) {
+    if !has_packages(path) {
         return Ok(vec![]);
     }
     let packages = packages(file_name(path), contents)?.into_iter();
@@ -248,6 +255,7 @@ fn packages(file: &str, contents: &str) -> Result<Packages> {
         "Cargo.lock" | "uv.lock" => toml_packages(file, contents)?,
         "Gemfile.lock" => gem_packages(contents),
         "go.mod" => go_packages(contents),
+        "composer.lock" => composer::packages(contents)?,
         _ => js_packages(file, contents)?,
     };
     let mut packages = Packages::new();

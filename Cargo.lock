@@ -7082,6 +7082,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "lzma-sys"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7440,7 +7449,7 @@ dependencies = [
  "flate2",
  "hex",
  "jdx-tar",
- "lzma-rust2 0.26.1",
+ "lzma-rust2 0.27.0",
  "ruzstd",
  "serde",
  "serde_json",
