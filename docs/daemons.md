@@ -432,7 +432,9 @@ failing hook does not fail the start. Its output is discarded.
 ## Manage daemons {#manage-running-daemons}
 
 Daemon names in these commands can be short (`api`) or full IDs (`shop/api`).
-Other flags pass through to pitchfork.
+Other flags pass through to pitchfork. With [shell completions](/cli/completion.html)
+installed, pressing Tab after `start`, `stop`, `restart`, `status` or `logs`
+offers the project's daemon and [group](#groups) names.
 
 | Command                                                     | What it does                                                                                                                                                                                                                                            |
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -504,7 +504,16 @@ impl Commands {
                 | Self::Status(_)
                 | Self::Usage(_)
                 | Self::Version(_)
-        )
+        ) && !self.is_completion_query()
+    }
+
+    /// Whether a completer started this command to list candidates, so it must only read.
+    fn is_completion_query(&self) -> bool {
+        match self {
+            Self::Bootstrap(cmd) => cmd.is_completion_query(),
+            Self::Daemons(cmd) => cmd.is_completion_query(),
+            _ => false,
+        }
     }
 
     /// Who ran this command, as far as trust is concerned: a shell integration runs some without
@@ -526,6 +535,7 @@ impl Commands {
     /// loads the current directory's config, which `trust` and `untrust` are
     /// deciding about and so must not load. `lock --check` only reads the
     /// lockfile, so it must not uninstall tools either, and `status` only reads.
+    /// A completion query runs when the user presses Tab.
     fn allows_tool_purgatory_auto_prune(&self) -> bool {
         !matches!(
             self,
@@ -543,6 +553,7 @@ impl Commands {
                 | Self::Untrust(_)
         ) && !matches!(self, Self::Lock(cmd) if cmd.check)
             && !matches!(self, Self::Nix(cmd) if cmd.is_store_gc() || cmd.is_lock_check())
+            && !self.is_completion_query()
     }
 
     /// Whether running this command is the user's decision to run the project's code. Asking for
@@ -671,6 +682,7 @@ fn allows_cache_auto_prune(command: Option<&Commands>, dry_run_requested: bool) 
     !dry_run_requested
         && !matches!(command, Some(Commands::Cache(_) | Commands::Status(_)))
         && !matches!(command, Some(Commands::Nix(cmd)) if cmd.is_store_gc() || cmd.is_lock_check())
+        && !command.is_some_and(Commands::is_completion_query)
 }
 
 fn has_dry_run_flag(args: &[String], allow_short: bool) -> bool {
@@ -1451,8 +1463,11 @@ impl Cli {
         validate_cd_path(&cli.cd)?;
         let mut command_local = command_local_settings(&cli_settings)?;
         // `mise status` promises a summary without the network, from startup on: the registry
-        // refresh and version aliases read this, not only the toolset it resolves.
-        if matches!(&cli.command, Some(Commands::Status(_))) {
+        // refresh and version aliases read this, not only the toolset it resolves. Pressing Tab
+        // must not wait on the network either.
+        if cli.command.as_ref().is_some_and(|command| {
+            matches!(command, Commands::Status(_)) || command.is_completion_query()
+        }) {
             command_local.offline = Some(true);
         }
         measure!("add_cli_matches", {
@@ -2681,6 +2696,27 @@ mod tests {
                 .as_ref()
                 .is_some_and(Commands::allows_tool_purgatory_auto_prune)
         );
+    }
+
+    /// Completion starts these when the user presses Tab, so they must only read.
+    #[test]
+    fn completion_queries_skip_updates_and_pruning() {
+        for args in [
+            &["mise", "daemons", "ls"][..],
+            &["mise", "bootstrap", "packages", "status"],
+        ] {
+            let maintains = |args: &[&str]| {
+                let command = parse_cli(args).unwrap().command.unwrap();
+                [
+                    command.allows_auto_update(),
+                    command.allows_tool_purgatory_auto_prune(),
+                    allows_cache_auto_prune(Some(&command), false),
+                ]
+            };
+            assert_eq!(maintains(args), [true; 3], "{args:?}");
+            let query = [args, &["--complete"]].concat();
+            assert_eq!(maintains(&query), [false; 3], "{query:?}");
+        }
     }
 
     #[test]

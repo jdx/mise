@@ -3783,6 +3783,7 @@ With no subcommand, lists the project's daemons like `mise daemons ls`.
 See https://mise.jdx.dev/daemons.html
 """#
     flag --json help="Output in JSON format, including ports, URLs, and data directories"
+    flag --complete help="Print the daemon and group names other subcommands accept, for shell completions" hide=#true
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd providers help="[experimental] Manage shared servers from global `[daemon_providers]`" effect=read {
         long_help #"""
@@ -3858,6 +3859,7 @@ Select daemons by name (`api` or a qualified ID such as `shop/api`), by group wi
         example "mise daemons start" help="Start the default group, or every daemon"
         example "mise daemons start api" help="Start api and the daemons it depends on"
         example "mise daemons start --group backend" help="Start a group declared in [daemon_groups]"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd register help="[experimental] Register project daemons for on-demand startup" effect=write {
         long_help #"""
@@ -3879,6 +3881,7 @@ With no names, stops every daemon the project has registered, including daemons 
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[ARGS]…" help="Daemon names (short, such as `api`, or qualified, such as `shop/api`), `--group NAME`, and flags passed to pitchfork" required=#false double_dash=automatic var=#true
         example "mise daemons stop postgres" help="Stop one daemon"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd restart help="[experimental] Restart project daemons" unknown_flags=value {
         long_help #"""
@@ -3889,6 +3892,7 @@ Installs missing tools first and selects daemons as `mise daemons start` does: w
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[ARGS]…" help="Daemon names (short, such as `api`, or qualified, such as `shop/api`), `--group NAME`, and flags passed to pitchfork" required=#false double_dash=automatic var=#true
         example "mise daemons restart api" help="Restart api with its current declaration"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd ls help="[experimental] List project daemons" effect=read {
         alias list
@@ -3898,6 +3902,7 @@ Installs missing tools first and selects daemons as `mise daemons start` does: w
 Shows each daemon's ID, status, and source without starting a supervisor or registering configuration.
 """#
         flag --json help="Output in JSON format, including ports, URLs, and data directories"
+        flag --complete help="Print the daemon and group names other subcommands accept, for shell completions" hide=#true
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise daemons ls --json" help="Include ports, URLs, and data directories"
     }
@@ -3923,6 +3928,7 @@ Requires a running pitchfork supervisor. With no names, shows every daemon the p
         arg "[ARGS]…" help="Daemon names (short, such as `api`, or qualified, such as `shop/api`), `--group NAME`, and flags passed to pitchfork" required=#false double_dash=automatic var=#true
         example "mise daemons logs api -n 50" help="Show the last 50 lines of api's output"
         example "mise daemons logs --since 5min" help="Show the last five minutes of output"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd status help="[experimental] Show the status of project daemons" effect=read unknown_flags=value {
         long_help #"""
@@ -3933,6 +3939,7 @@ Prints pitchfork's status for each selected daemon. With no names, covers every 
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[ARGS]…" help="Daemon names (short, such as `api`, or qualified, such as `shop/api`), `--group NAME`, and flags passed to pitchfork" required=#false double_dash=automatic var=#true
         example "mise daemons status api" help="Show the status of api"
+        complete args run="mise __complete_word__ --candidates args --line={{ words | shell_join | shell_quote }}"
     }
     cmd tui help="[experimental] Open the pitchfork dashboard" unknown_flags=value {
         long_help #"""
