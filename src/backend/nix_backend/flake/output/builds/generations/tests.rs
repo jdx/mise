@@ -574,7 +574,13 @@ fn leaves_the_root_of_another_installation_alone() -> Result<()> {
 fn a_build_that_another_cleanup_took_is_no_error() -> Result<()> {
     let fixture = Fixture::new()?;
     let dir = fixture.finished(1)?;
-    let selection = selections(&fixture.root, &fixture.data, fixture.now)?.remove(0);
+    let selection = selections(
+        &fixture.root,
+        &fixture.data,
+        fixture.now,
+        &mut Errors::default(),
+    )?
+    .remove(0);
     fs::rename(&dir, fixture.root.join("taken"))?;
     assert!(
         selection
