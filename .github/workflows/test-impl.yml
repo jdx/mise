@@ -363,6 +363,12 @@ jobs:
           persist-credentials: false
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.head_ref }}
+      - name: Use a token from the pool
+        uses: $/.github/actions/fetch-token
+        with:
+          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
+          github-token: ${{ secrets.MISE_GH_TOKEN }}
+          export: "true"
       # The self-hosted Macs keep their mbx store and Cargo downloads between
       # jobs, so neither Namespace cache applies there.
       - name: Cache mbx objects on Namespace
@@ -470,6 +476,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Use a token from the pool
+        uses: $/.github/actions/fetch-token
+        with:
+          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
+          github-token: ${{ secrets.MISE_GH_TOKEN }}
+          export: "true"
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
@@ -513,6 +525,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Use a token from the pool
+        uses: $/.github/actions/fetch-token
+        with:
+          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
+          github-token: ${{ secrets.MISE_GH_TOKEN }}
+          export: "true"
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -781,6 +799,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Use a token from the pool
+        uses: $/.github/actions/fetch-token
+        # The tests can run without it, on the built-in token.
+        continue-on-error: true
+        with:
+          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
+          github-token: ${{ secrets.MISE_GH_TOKEN }}
+          export: "true"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ needs.classify-changes.outputs.windows-self-hosted != 'true' }}
         with:
@@ -866,6 +892,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Use a token from the pool
+        uses: $/.github/actions/fetch-token
+        with:
+          api-secret: ${{ secrets.MISE_VERSIONS_API_SECRET }}
+          github-token: ${{ secrets.MISE_GH_TOKEN }}
+          export: "true"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: mise-windows-latest

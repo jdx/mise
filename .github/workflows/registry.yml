@@ -23,8 +23,11 @@ jobs:
     uses: $/.github/workflows/registry-impl.yml
     with:
       trusted: true
+    # Pull requests run their own scripts, so an ordinary one doesn't get the tokens
+    # that only main and the release branch need. Every run gets the token pool:
+    # without it, busy hours run into GitHub's rate limits.
     secrets:
-      MISE_GH_TOKEN: ${{ secrets.MISE_GH_TOKEN }}
+      MISE_GH_TOKEN: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release' || github.head_ref == 'release') && secrets.MISE_GH_TOKEN || '' }}
       MISE_VERSIONS_API_SECRET: ${{ secrets.MISE_VERSIONS_API_SECRET }}
 
   untrusted:
