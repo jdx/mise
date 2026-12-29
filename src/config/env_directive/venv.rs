@@ -80,16 +80,21 @@ pub(crate) fn load_venv(
     }
 }
 
-/// Virtualenvs, and whether each was there.
-pub(crate) type SeenVenvs = BTreeMap<PathBuf, bool>;
+/// Virtualenvs, and whether each was there. `None` for one that appeared or went away during the
+/// run: the environment can hold either, so nothing made then is used again.
+pub(crate) type SeenVenvs = BTreeMap<PathBuf, Option<bool>>;
 
 /// The virtualenvs this run looked for.
 static SEEN_VENVS: Mutex<SeenVenvs> = Mutex::new(BTreeMap::new());
 
 /// Records that this run activated the virtualenv at `venv`, or did not because it was missing.
 pub(crate) fn note_venv(venv: &Path, exists: bool) {
-    let mut seen = SEEN_VENVS.lock().unwrap();
-    seen.insert(venv.to_path_buf(), exists);
+    SEEN_VENVS
+        .lock()
+        .unwrap()
+        .entry(venv.to_path_buf())
+        .and_modify(|seen| *seen = seen.filter(|seen| *seen == exists))
+        .or_insert(Some(exists));
 }
 
 pub(crate) fn seen_venvs() -> SeenVenvs {
@@ -98,9 +103,11 @@ pub(crate) fn seen_venvs() -> SeenVenvs {
 
 /// Whether a result that depends on `venvs` can be used again. If so, this run depends on them.
 pub(crate) fn reuse_venvs(venvs: &SeenVenvs) -> bool {
-    let current = venvs.iter().all(|(venv, was)| venv.exists() == *was);
+    let current = venvs.iter().all(|(venv, was)| Some(venv.exists()) == *was);
     if current {
-        SEEN_VENVS.lock().unwrap().extend(venvs.clone());
+        for (venv, was) in venvs {
+            note_venv(venv, was.unwrap_or_default());
+        }
     }
     current
 }
@@ -125,7 +132,7 @@ impl VenvState {
             let venv = crate::uv::uv_venv_path(config, root);
             let exists = venv.exists();
             // Not noted when the project is not trusted, and then as good as any other.
-            venvs.entry(venv).or_insert(exists);
+            venvs.entry(venv).or_insert(Some(exists));
         }
         Self {
             uv_auto,
@@ -430,6 +437,30 @@ mod tests {
     use crate::tera::BASE_CONTEXT;
     use crate::test::replace_path;
     use insta::assert_debug_snapshot;
+
+    #[test]
+    fn test_venv_seen_both_ways_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = |venv: &Path| BTreeMap::from([(venv.to_path_buf(), seen_venvs()[venv])]);
+
+        let steady = dir.path().join("steady");
+        note_venv(&steady, false);
+        note_venv(&steady, false);
+        assert!(reuse_venvs(&seen(&steady)));
+        std::fs::create_dir(&steady).unwrap();
+        assert!(!reuse_venvs(&seen(&steady)));
+
+        // One check missed it and a later one found it, so neither state fits the result.
+        let appeared = dir.path().join("appeared");
+        note_venv(&appeared, false);
+        std::fs::create_dir(&appeared).unwrap();
+        note_venv(&appeared, true);
+        assert!(!reuse_venvs(&seen(&appeared)));
+        std::fs::remove_dir(&appeared).unwrap();
+        assert!(!reuse_venvs(&seen(&appeared)));
+        note_venv(&appeared, false);
+        assert!(!reuse_venvs(&seen(&appeared)));
+    }
 
     #[tokio::test]
     async fn test_venv_path() {

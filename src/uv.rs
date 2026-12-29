@@ -32,7 +32,6 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
                 return Ok(None);
             };
             if !venv_path.exists() {
-                note_venv(&venv_path, false);
                 if uv_auto.should_create() {
                     match create_python_venv(
                         config,
@@ -46,9 +45,14 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
                     )
                     .await
                     {
-                        Ok(true) => {}                // venv created successfully, fall through to load it
-                        Ok(false) => return Ok(None), // uv not available, venv not created
+                        Ok(true) => {} // venv created successfully, fall through to load it
+                        Ok(false) => {
+                            // uv not available, venv not created
+                            note_venv(&venv_path, false);
+                            return Ok(None);
+                        }
                         Err(err) => {
+                            note_venv(&venv_path, false);
                             warn_once!(
                                 "uv venv creation failed at: {p}\n\n{err}",
                                 p = display_path(&venv_path)
@@ -57,6 +61,7 @@ pub(crate) async fn uv_venv(config: &Arc<Config>, ts: &Toolset) -> Result<&'stat
                         }
                     }
                 } else {
+                    note_venv(&venv_path, false);
                     if !deps_uv_enabled(config, &uv_root)? {
                         warn_once!(
                             "uv venv not found at: {p}\n\n\
