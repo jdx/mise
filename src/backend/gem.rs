@@ -614,19 +614,20 @@ async fn from_unconfigured_source(config: &Arc<Config>, tv: &ToolVersion) -> Res
         .resolve_tool_opts_with_overrides(tv.request.ba())
         .await?;
     let origin = resolved.source_for_key("source");
-    let configured = origin.is_some_and(|origin| origin != ToolOptionSource::InstallManifest)
-        && resolved
-            .effective()
-            .get("source")
-            .is_some_and(|source| !source.trim().is_empty());
+    // Installing treats a blank `source` as none.
+    let names_one = |source: &str| !source.trim().is_empty();
+    let effective = resolved.effective().get("source").is_some_and(names_one);
+    let from_record = origin == Some(ToolOptionSource::InstallManifest);
+    let configured = origin.is_some() && !from_record && effective;
     // A gem the config still names, without its `source`, does not carry the record.
     let recorded = || {
-        origin == Some(ToolOptionSource::InstallManifest)
+        (from_record && effective)
             || install_state::list_tools()
                 .get(&*install_state::state_short(&tv.ba().short))
-                .is_some_and(|tool| tool.opts.contains_key("source"))
+                .and_then(|tool| tool.opts.get("source")?.as_str())
+                .is_some_and(names_one)
             || crate::install_layout::resolver::recorded_options(&tv.install_path())
-                .is_some_and(|opts| opts.contains_key("source"))
+                .is_some_and(|opts| opts.get("source").is_some_and(|source| names_one(source)))
     };
     Ok(!configured && recorded())
 }

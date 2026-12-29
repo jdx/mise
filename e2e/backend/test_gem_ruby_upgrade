@@ -152,6 +152,7 @@ write_options_config() {
 ruby = "$1"
 "gem:private" = { version = "1.0.0"$2 }
 "gem:configured" = { version = "1.0.0", source = "https://gems.example.com/" }
+"gem:blank" = { version = "1.0.0", source = " " }
 "gem:hooked" = { version = "1.0.0", postinstall = "test ! -e '$HOME/fail-hook'" }
 EOF
 }
@@ -165,6 +166,7 @@ assert_contains_text "$output" "could not reinstall gem:private@1.0.0 for ruby 3
 assert "shebang_of private" "#!$installs/ruby/3.3/bin/ruby"
 assert_directory_exists "$installs/ruby/3.3.9"
 assert "shebang_of configured" "#!$installs/ruby/3.4/bin/ruby"
+assert "shebang_of blank" "#!$installs/ruby/3.4/bin/ruby"
 assert_contains_text "$output" "could not reinstall gem:hooked@1.0.0 for ruby 3.4.7, and it does not work until it is reinstalled"
 
 # With `always_keep_install` a failed install cannot be undone, so none is tried.
