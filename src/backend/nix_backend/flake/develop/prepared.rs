@@ -376,7 +376,11 @@ impl Prepared {
 
     /// Whether this is the shell that an evaluation gave now.
     pub(super) fn is_of(&self, drv: &str, attribute: &str, conditions: &str) -> bool {
-        self.drv == drv && self.attribute == attribute && self.conditions == conditions
+        self.drv == drv && self.attribute == attribute && self.is_made_with(conditions)
+    }
+
+    pub(super) fn is_made_with(&self, conditions: &str) -> bool {
+        self.conditions == conditions
     }
 
     /// Whether the record follows exactly what an evaluation of `shell` read now.

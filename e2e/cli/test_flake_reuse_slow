@@ -46,6 +46,10 @@ text = text.replace(start, """default = pkgs.mkShell {
         hooked = pkgs.mkShell {
           shellHook = "echo hook of ${self}";
         };
+        # Mise knows every file that these two depend on.
+        built = pkgs.mkShell {
+          BUILT = pkgs.runCommand "built" { } "echo built >$out";
+        };
         old = pkgs.mkShell {
 """)
 flake.write_text(text)
@@ -135,6 +139,30 @@ assert "MISE_EXPERIMENTAL=0 mise x -- sh -c 'echo \${LABEL-none}'" "none"
 assert_fail_contains "env -u CI -u GITHUB_ACTIONS -u GITHUB_ACTION MISE_YES=0 MISE_STATE_DIR='$PWD/../state' MISE_TRUSTED_CONFIG_PATHS=/nonexistent mise env </dev/null" "not trusted"
 echo fifth >notes
 assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise x -- true" "nix.local_builds"
+
+# Nor does a shell that mise doesn't even evaluate again.
+select_shell() { sed -i.bak "s/^shell = .*/shell = \"$1\"/" mise.toml && rm mise.toml.bak; }
+evaluated() { grep -q "flake shell .* uses inputs in" ../log || fail "not prepared: $(<../log)"; }
+as_it_is() { ! grep -q "uses inputs in\|is the one prepared before" ../log || fail "evaluated: $(<../log)"; }
+select_shell built
+use sh -c 'cat $BUILT >../out'
+evaluated
+assert "cat ../out" "built"
+use true
+as_it_is
+assert_fail_contains "MISE_NIX_LOCAL_BUILDS=0 mise x -- true" "nix.local_builds"
+use true
+as_it_is
+# One that needs no local build is prepared once with the new setting.
+select_shell old
+use true
+export MISE_NIX_LOCAL_BUILDS=0
+use true
+evaluated
+use true
+as_it_is
+unset MISE_NIX_LOCAL_BUILDS
+select_shell default
 
 # A record that can't be read, or was made by another mise or with other settings, is not used.
 use true
