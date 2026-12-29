@@ -195,12 +195,12 @@ pub(super) struct DepsUpgrade {
     /// was.
     ///
     /// A later run force-pushes the branch and updates the pull request. A run
-    /// that changes nothing closes the pull request mise opened once every
-    /// file its commit changed is the same on the base branch, unless the pull
-    /// request also carries commits the base lacks. A branch whose tip
-    /// is not mise's own commit, such as an amend with changed files, is left
-    /// alone until it is deleted. An amend that changes only the message is
-    /// replaced.
+    /// that changes nothing closes the pull request mise opened once merging it
+    /// would change nothing on the base branch, unless the pull request also
+    /// carries commits the base lacks. A branch with commits mise did not make,
+    /// such as an amend with changed files, is left alone until it is deleted.
+    /// An amend that changes only the message is replaced, and so is a clean
+    /// merge of the base branch, as GitHub's "Update branch" button makes.
     ///
     /// Needs a clean working tree and a token for the service the project is
     /// on, as `mise upgrade --pr` does. Experimental.

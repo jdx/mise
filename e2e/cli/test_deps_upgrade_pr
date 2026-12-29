@@ -772,3 +772,83 @@ assert "git -C $REMOTE show mise/deps-nix:flake.lock | jq -r .nodes.input.locked
 assert "git -C $REMOTE log -1 --format=%s mise/deps-nix" "Update Nix flake inputs"
 assert_contains "grep '\"POST\"' $API_LOG | tail -1" "| input | ${old:0:7} ("
 assert_empty "git status --porcelain"
+
+# "Update branch" on GitHub merges the base into the pull request. That adds
+# nothing of its own, so the next run still updates the branch.
+git fetch -q "$REMOTE" main
+git reset -q --hard FETCH_HEAD
+cat >>mise.toml <<'TOML'
+
+[deps.multi.upgrade]
+files = ["multi.lock"]
+run = 'new=$(sed "s/^first 1$/first ${FIRST:-2}/" multi.lock) && echo "$new" >multi.lock'
+TOML
+printf '%s\n' "first 1" b c d e f g "last 1" >multi.lock
+git add -A
+git commit -qm "add multi.lock"
+git push -q "$REMOTE" HEAD:main
+multi="mise deps upgrade multi --pr 2>&1"
+branch=mise/deps-multi
+assert_contains "$multi" "https://github.example/acme/app/pull/"
+on_main() {
+  git commit -qam "$1"
+  git push -q "$REMOTE" HEAD:main
+  git -C ../merger fetch -q origin
+}
+git clone -q "$REMOTE" ../merger
+human() { git -C ../merger -c user.name=Human -c user.email=human@example.com "$@"; }
+sed -i.bak "s/^last 1$/last 2/" multi.lock && rm multi.lock.bak
+on_main "move the last one"
+human switch -q -C multi "origin/$branch"
+human merge -q --no-edit origin/main
+human push -q origin "multi:$branch"
+assert "git -C $REMOTE rev-list --count --merges main..$branch" "1"
+assert_not_contains "$multi" "commits mise did not make"
+assert "git -C $REMOTE rev-parse $branch^" "$(git rev-parse HEAD)"
+assert "git -C $REMOTE show $branch:multi.lock | sed -n '1p;\$p'" "first 2
+last 2"
+
+# A merge that also changes something, or that brings in another branch, is
+# someone's work.
+own=$(git -C "$REMOTE" rev-parse "$branch")
+echo more >>README.md
+on_main "edit the readme"
+human switch -q -C multi "$own"
+human merge -q --no-commit --no-ff origin/main
+echo mine >>../merger/multi.lock
+human commit -qam "merge main and more"
+human push -q -f origin "multi:$branch"
+assert_contains "$multi" "commits mise did not make"
+human switch -q -C other origin/main
+echo other >../merger/other.txt
+human add other.txt
+human commit -qm "other work"
+human switch -q -C multi "$own"
+human merge -q --no-edit other
+human push -q -f origin "multi:$branch"
+theirs=$(git -C "$REMOTE" rev-parse "$branch")
+assert_contains "$multi" "commits mise did not make"
+assert "git -C $REMOTE rev-parse $branch" "$theirs"
+
+# Once the base has the update, the pull request is empty and the next run
+# closes it, though the base changed the same file since, and also from a
+# shallow checkout.
+human switch -q -C multi "$own"
+human merge -q --no-edit origin/main
+human push -q -f origin "multi:$branch"
+sed -i.bak "s/^last 2$/last 3/" multi.lock && rm multi.lock.bak
+on_main "move the last one again"
+assert_contains "FIRST=1 $multi" "still has updates that are not on main"
+# A merge driver that keeps the checkout's side does not make it look empty.
+echo "multi.lock merge=ours" >.git/info/attributes
+git config merge.ours.driver true
+assert_contains "FIRST=1 $multi" "still has updates that are not on main"
+git config --unset merge.ours.driver
+rm .git/info/attributes
+sed -i.bak "s/^first 1$/first 2/" multi.lock && rm multi.lock.bak
+on_main "take the update"
+git clone -q --depth 1 -b main "http://127.0.0.1:$HTTP_PORT/acme/app.git" ../shallow-multi
+assert "git -C ../shallow-multi rev-parse --is-shallow-repository" "true"
+mise trust -q ../shallow-multi
+assert_contains "mise --cd ../shallow-multi deps upgrade multi --pr 2>&1" "closing pull request #"
+assert_contains "tail -1 $API_LOG" "would change nothing on main"
