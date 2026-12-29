@@ -655,9 +655,9 @@ pub(crate) fn activate(config: &Config, selection: &Selection, can_warn: bool) -
             let path = selection.reference.split('#').next().unwrap_or_default();
             let dir = Path::new(path.strip_prefix("path:").unwrap_or(path));
             Activation {
-                env: None,
                 notices: vec![format!("flake shell {}: {err:#}", selection.reference).into()],
                 watch: Some(Watch::new(None, vec![dir.join("flake.nix")])),
+                ..Default::default()
             }
         }
     }
@@ -674,16 +674,16 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
         .filter(|prepared| slots::is_filled(&root, prepared.slot, &prepared.drv));
     let Some(prepared) = prepared else {
         return Ok(Activation {
-            env: None,
             notices: vec![not_prepared(&shell).into()],
             watch,
+            ..Default::default()
         });
     };
     if !prepared.separate.is_empty() && !can_warn {
         return Ok(Activation {
-            env: None,
             notices: vec![not_shown(&shell).into()],
             watch,
+            ..Default::default()
         });
     }
     let notices = prepared.notices(&shell);
@@ -691,6 +691,7 @@ fn last(config: &Config, selection: &Selection, can_warn: bool) -> Result<Activa
     Ok(Activation {
         env: Some(Arc::new(prepared.env(position))),
         notices,
+        needs_warning: !prepared.separate.is_empty(),
         watch,
     })
 }

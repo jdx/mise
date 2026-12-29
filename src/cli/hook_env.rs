@@ -352,6 +352,8 @@ impl HookEnv {
                     Some(hook_env::replay::NOT_CACHEABLE)
                 } else if !daemon_commands.is_empty() {
                     Some("it starts daemons")
+                } else if flake.needs_warning {
+                    Some("the flake shell needs a warning")
                 } else {
                     None
                 };

@@ -185,6 +185,8 @@ pub struct Activation {
     pub env: Option<Arc<FlakeEnv>>,
     /// What the user should know.
     pub notices: Vec<Notice>,
+    /// Whether `env` may only be used where one of the `notices` shows.
+    pub needs_warning: bool,
     pub watch: Option<Watch>,
 }
 
