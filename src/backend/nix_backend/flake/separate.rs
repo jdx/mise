@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// Whether the user sees the warnings of this process. `--quiet` and
 /// `log_level = "error"` hide them. A log file does not count.
-pub(super) fn can_warn() -> bool {
+pub(crate) fn can_warn() -> bool {
     shows_warnings(crate::env::term_log_level())
 }
 

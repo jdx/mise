@@ -503,8 +503,9 @@ repeat it. A new terminal, another shell, or a changed `flake.lock` warns again.
 
 Without the warning, mise does not use the pin: with `--quiet` or
 `log_level = "error"`, commands refuse the lock and
-[`mise activate`](#project-flake) leaves the shell out. If your own `flake.nix`
-has the `follows`, a lock that differs from it is always an error.
+[`mise activate`](#project-flake) leaves the shell out until a prompt can warn.
+If your own `flake.nix` has the `follows`, a lock that differs from it is always
+an error.
 
 mise does not save an evaluation with such a pin, so commands evaluate the flake
 again each time, except for a [`[flake]`](#project-flake) shell that has not changed.

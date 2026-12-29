@@ -37,6 +37,7 @@ pub use run::cleanup::maybe_reap_workers;
 pub use run::run;
 pub(in crate::backend::nix_backend) use runtime::system_store;
 pub use runtime::{close_system_store, forget_receipt, reopen_system_store, system_store_closed};
+pub(crate) use separate::can_warn;
 
 pub(super) fn fetch_pinned(lock: &str) -> Result<jdix_nix_build::FetchedSources> {
     let root = dirs::CACHE.join("nix-inputs");

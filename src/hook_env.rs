@@ -308,6 +308,15 @@ fn check_exit_early_fast() -> bool {
     if have_mise_env_vars_been_modified() {
         return false;
     }
+    // Can't exit early if the flake shell was left out where its warnings were hidden, such as
+    // by one `--quiet` run: the slow path knows whether this run shows them.
+    if PREV_SESSION
+        .flake
+        .as_ref()
+        .is_some_and(|flake| flake.left_out())
+    {
+        return false;
+    }
 
     // chpwd_only mode: skip on precmd if directory hasn't changed
     // This significantly reduces stat operations on slow filesystems like NFS
