@@ -2891,7 +2891,12 @@ mod tests {
 
         assert!(!results.env.contains_key("ASC_KEY_ID"));
         assert!(results.caller_env_keys.contains("ASC_KEY_ID"));
-        assert!(results.redactions.contains(&"ASC_KEY_ID".to_string()));
+        assert!(
+            results
+                .redactions
+                .iter()
+                .any(|i: &String| i == "ASC_KEY_ID")
+        );
         assert_eq!(
             results.redactable_env(&initial).get("ASC_KEY_ID"),
             Some(&"caller_key".to_string())
@@ -2988,7 +2993,12 @@ mod tests {
         .unwrap();
 
         assert!(results.redaction_exclusions.contains("ASC_KEY_ID"));
-        assert!(!results.redactions.contains(&"ASC_KEY_ID".to_string()));
+        assert!(
+            !results
+                .redactions
+                .iter()
+                .any(|i: &String| i == "ASC_KEY_ID")
+        );
     }
 
     /// A bare `required = true` with no `redact` of its own assigns nothing, so it expresses no
@@ -3167,7 +3177,7 @@ mod tests {
         if cfg!(windows) {
             assert!(!results.env.contains_key("Temp"));
             assert_eq!(results.env["COPY"].0, "shell");
-            assert!(results.redactions.contains(&"Temp".to_string()));
+            assert!(results.redactions.iter().any(|i: &String| i == "Temp"));
             assert!(results.caller_env_keys.contains("TEMP"));
         } else {
             assert_eq!(results.env["Temp"].0, "fallback");

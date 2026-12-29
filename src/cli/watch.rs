@@ -2467,12 +2467,12 @@ mod tests {
         let a = s(&["src/**/*.ts", "!src/**/*.test.ts"]);
         let b = s(&["src/**/*.test.ts"]);
         let (inc, exc) = merge_watch_patterns([a.as_slice(), b.as_slice()]);
-        assert!(inc.contains(&"src/**/*.ts".to_string()));
-        assert!(inc.contains(&"src/**/*.test.ts".to_string()));
+        assert!(inc.iter().any(|i: &String| i == "src/**/*.ts"));
+        assert!(inc.iter().any(|i: &String| i == "src/**/*.test.ts"));
         // `src/**/*.test.ts` is positively included by task B, so it must not
         // appear in the ignore list — even though task A asks to exclude it.
         assert!(
-            !exc.contains(&"src/**/*.test.ts".to_string()),
+            !exc.iter().any(|i: &String| i == "src/**/*.test.ts"),
             "exc should not contain a pattern that any task positively includes; got {exc:?}",
         );
     }

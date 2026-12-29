@@ -88,9 +88,9 @@ mod tests {
             emitted.push(id);
         }
         assert_eq!(emitted.len(), 3);
-        assert!(emitted.contains(&"npm".to_string()));
-        assert!(emitted.contains(&"pip".to_string()));
-        assert!(emitted.contains(&"go".to_string()));
+        assert!(emitted.iter().any(|i: &String| i == "npm"));
+        assert!(emitted.iter().any(|i: &String| i == "pip"));
+        assert!(emitted.iter().any(|i: &String| i == "go"));
     }
 
     #[test]
@@ -136,13 +136,13 @@ mod tests {
             initial.push(id);
         }
         assert_eq!(initial.len(), 2);
-        assert!(initial.contains(&"a".to_string()));
-        assert!(initial.contains(&"d".to_string()));
+        assert!(initial.iter().any(|i: &String| i == "a"));
+        assert!(initial.iter().any(|i: &String| i == "d"));
 
         deps.complete_failure("a");
         let blocked = deps.blocked_providers();
-        assert!(blocked.contains(&"b".to_string()));
-        assert!(blocked.contains(&"c".to_string()));
+        assert!(blocked.iter().any(|i| i == "b"));
+        assert!(blocked.iter().any(|i| i == "c"));
 
         deps.complete_success("d");
         let done = rx.try_recv().unwrap();
@@ -159,8 +159,8 @@ mod tests {
         let mut deps = DepsOrdering::new(&providers).unwrap();
 
         let blocked = deps.blocked_providers();
-        assert!(blocked.contains(&"a".to_string()));
-        assert!(blocked.contains(&"b".to_string()));
+        assert!(blocked.iter().any(|i| i == "a"));
+        assert!(blocked.iter().any(|i| i == "b"));
 
         let mut rx = deps.subscribe();
         let first = rx.try_recv().unwrap().unwrap();
@@ -200,8 +200,8 @@ mod tests {
             mid.push(id);
         }
         assert_eq!(mid.len(), 2);
-        assert!(mid.contains(&"b".to_string()));
-        assert!(mid.contains(&"c".to_string()));
+        assert!(mid.iter().any(|i: &String| i == "b"));
+        assert!(mid.iter().any(|i: &String| i == "c"));
 
         deps.complete_success("b");
         deps.complete_success("c");

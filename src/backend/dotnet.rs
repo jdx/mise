@@ -224,7 +224,7 @@ pub(crate) async fn search_tools(
     let feed_url = nuget_search_url().await?;
     let url = url::Url::parse_with_params(
         &feed_url,
-        &[
+        [
             ("q", query),
             ("packageType", "dotnettool"),
             ("take", &limit.to_string()),
