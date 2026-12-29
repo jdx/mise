@@ -469,7 +469,7 @@ pub(super) fn extract_archive_into(
     if cask.container.nested.is_some() || cask.container.kind.as_deref() != Some("naked") {
         extract_nested_cask_archives(extract_dir, pr)?;
     }
-    normalize_cask_permissions(extract_dir, cask.manager)?;
+    normalize_cask_permissions(extract_dir, cask)?;
     Ok(())
 }
 
@@ -629,9 +629,24 @@ fn extract_declared_nested_archive(
 /// write bits does not change a code signature. Symlinks are skipped: their
 /// mode is not used, and changing it would follow the link.
 #[cfg(unix)]
-pub(super) fn normalize_cask_permissions(root: &Path, manager: CaskManager) -> Result<()> {
+pub(super) fn normalize_cask_permissions(root: &Path, cask: &Cask) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
+    // Resolve the same sources as install_app: a cask may rename a directory
+    // without an .app suffix when installing it.
+    let apps = if cfg!(target_os = "macos")
+        && cask.manager == CaskManager::BrewCask
+        && !cask.artifacts.is_empty()
+    {
+        cask_artifacts(cask)?
+            .apps
+            .iter()
+            .filter_map(|app| find_app(root, &app.source))
+            .filter(|path| path.starts_with(root))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     for entry in walkdir::WalkDir::new(root).follow_links(false) {
         let entry = entry?;
         let metadata = entry.path().symlink_metadata()?;
@@ -643,14 +658,7 @@ pub(super) fn normalize_cask_permissions(root: &Path, manager: CaskManager) -> R
         // Homebrew adds owner write access when propagating quarantine. Even
         // without that attribute, a postflight xattr -dr fails on read-only
         // bundle entries. Do this before ditto copies their modes into the app.
-        if cfg!(target_os = "macos")
-            && manager == CaskManager::BrewCask
-            && mode & 0o200 == 0
-            && entry.path().strip_prefix(root)?.ancestors().any(|path| {
-                path.extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-            })
-        {
+        if mode & 0o200 == 0 && apps.iter().any(|app| entry.path().starts_with(app)) {
             normalized |= 0o200;
         }
         if normalized != mode {
@@ -667,7 +675,7 @@ pub(super) fn normalize_cask_permissions(root: &Path, manager: CaskManager) -> R
 }
 
 #[cfg(not(unix))]
-pub(super) fn normalize_cask_permissions(_root: &Path, _manager: CaskManager) -> Result<()> {
+pub(super) fn normalize_cask_permissions(_root: &Path, _cask: &Cask) -> Result<()> {
     Ok(())
 }
 

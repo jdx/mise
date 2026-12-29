@@ -12537,9 +12537,20 @@ fn extracted_cask_app_allows_recursive_quarantine_removal() -> Result<()> {
     }
 
     let mode = |path: &Path| -> Result<u32> { Ok(path.metadata()?.permissions().mode() & 0o777) };
-    normalize_cask_permissions(&root, CaskManager::MacosApp)?;
+    let renamed = root.join("payload");
+    file::create_dir_all(&renamed)?;
+    std::fs::set_permissions(&renamed, std::fs::Permissions::from_mode(0o555))?;
+    let mut cask = test_cask("example", "1");
+    cask.artifacts = vec![
+        serde_json::json!({"app": ["Example.app"]}),
+        serde_json::json!({"app": ["payload", {"target": "Renamed.app"}]}),
+    ];
+    cask.manager = CaskManager::MacosApp;
+    normalize_cask_permissions(&root, &cask)?;
     assert_eq!(mode(&helper)?, 0o555);
-    normalize_cask_permissions(&root, CaskManager::BrewCask)?;
+    cask.manager = CaskManager::BrewCask;
+    normalize_cask_permissions(&root, &cask)?;
+    assert_eq!(mode(&renamed)?, 0o755);
     assert_eq!(mode(&outside)?, 0o555);
     for path in [&helper, &contents, &app] {
         assert_eq!(mode(path)?, 0o755);
@@ -12590,7 +12601,7 @@ fn extracted_cask_entries_lose_shared_write_bits() -> Result<()> {
     set(&contents.join("Info.plist"), 0o664)?;
     set(&outside, 0o666)?;
 
-    normalize_cask_permissions(&root, CaskManager::BrewCask)?;
+    normalize_cask_permissions(&root, &test_cask("example", "1"))?;
 
     for entry in walkdir::WalkDir::new(&root) {
         let entry = entry?;
