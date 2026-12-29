@@ -128,6 +128,12 @@ assert "locked pytest" "9.2.0"
 assert_fail_contains "mise deps upgrade poetry --bump --package numpy" "several requirements"
 assert_fail_contains "mise deps upgrade poetry --bump --package lib" "no supported requirement"
 
+# Also a requirement that is only a ceiling.
+reset
+sed 's/>=4.2,<5/<5/' original.toml >pyproject.toml
+mise x -- poetry lock
+assert_json "mise deps upgrade poetry --bump --package django --dry-run --json" '[{"path":"pyproject.toml","name":"django","from":"<5","to":"<7","breaking":true}]'
+
 # Without --bump, only the lockfile changes.
 reset
 sed -i.bak 's/>=4.2,<5/==4.2/; s/"^1.0", source/"1.0", source/' pyproject.toml
