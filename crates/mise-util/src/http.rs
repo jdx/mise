@@ -420,6 +420,26 @@ impl std::fmt::Display for GithubRateLimited {
 
 impl std::error::Error for GithubRateLimited {}
 
+/// A GitHub 401, or a 403 that is not a rate limit: what the request asked for
+/// needs a token, or one that may do more. It carries the whole message, which
+/// has no `reqwest::Error` to read the status from.
+#[derive(Debug)]
+struct GithubRefused(String);
+
+impl std::fmt::Display for GithubRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GithubRefused {}
+
+/// Whether the server refused a request for want of a token, or of a permission
+/// the token does not have. Not for a rate limit.
+pub fn is_refused(err: &Report) -> bool {
+    err.downcast_ref::<GithubRefused>().is_some() || matches!(error_code(err), Some(401 | 403))
+}
+
 /// A response whose status is outside HTTP's 100–599 range.
 ///
 /// reqwest's `error_for_status` only flags 4xx and 5xx, so a status such as
@@ -3838,7 +3858,10 @@ fn github_unauthorized_report(
     } else {
         String::new()
     };
-    err!("{status_error}\ngithub auth: {auth}\ngithub response: {body}{hint}")
+    GithubRefused(format!(
+        "{status_error}\ngithub auth: {auth}\ngithub response: {body}{hint}"
+    ))
+    .into()
 }
 
 fn github_forbidden_report(
@@ -3858,7 +3881,7 @@ fn github_forbidden_report(
     if rate_limited {
         return GithubRateLimited(message).into();
     }
-    err!("{message}")
+    GithubRefused(message).into()
 }
 
 /// Whether a GitHub 403 is a rate limit rather than a refusal.

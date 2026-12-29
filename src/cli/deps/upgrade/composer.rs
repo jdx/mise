@@ -1271,6 +1271,7 @@ impl Update<'_> {
                 to: new.version.clone(),
                 breaking: self.is_breaking(name, old, new),
                 deferred: false,
+                undated: false,
                 shown: None,
                 release: new.release(),
             };
@@ -1312,6 +1313,7 @@ impl Update<'_> {
                 from,
                 breaking: false,
                 deferred: true,
+                undated: false,
                 shown: None,
                 release: None,
             });

@@ -171,6 +171,8 @@ async fn test_github_forbidden_report_includes_body_and_auth_state() {
     assert!(msg.contains("github auth: yes"));
     assert!(msg.contains("github rate limit: 42/5000 (core), resets at 1781337353"));
     assert!(msg.contains(r#"{"message":"secondary rate limit","docs":"url"}"#));
+    assert!(is_refused(&err));
+    assert!(!is_refused(&GithubRateLimited(msg).into()));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -195,6 +197,7 @@ async fn test_github_unauthorized_report_names_token_source() {
         msg.contains("github auth: yes (token from GITHUB_TOKEN)"),
         "{msg}"
     );
+    assert!(is_refused(&err));
     assert!(msg.contains("Bad credentials"), "{msg}");
     assert!(
         msg.contains("token in `GITHUB_TOKEN` was rejected by GitHub (401 Unauthorized)"),

@@ -159,6 +159,7 @@ fn plan(root: &Path, opts: &Options) -> Result<Plan> {
             to: to_commit,
             breaking: to.breaking,
             deferred,
+            undated: false,
             shown: Some(shown),
             release,
         });
