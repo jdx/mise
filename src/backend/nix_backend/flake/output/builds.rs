@@ -2,7 +2,7 @@
 //!
 //! Only a prefix recorded here when it was created is ever a candidate, so
 //! outputs built before this record existed, whose links mise never saw, stay.
-use super::super::generation::TRANSFORM;
+use super::super::generation::{self, TRANSFORM};
 use super::retained::MARKER;
 use crate::backend::nix_backend::{gc, roots};
 use eyre::{Result, ensure};
@@ -148,13 +148,20 @@ pub(in super::super) fn link_location(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Remove unused outputs. Never turns a finished build into a failure.
+/// Remove unused outputs, and what only building a tool needed. Never turns a finished
+/// build into a failure.
 pub(in super::super) fn auto_collect(root: &Path) {
     use roots::automatic;
     if !automatic::enabled() || !automatic::manages(root) {
         return;
     }
     let data = &crate::dirs::DATA;
+    if let Err(err) = remove_inputs(root, data) {
+        debug!(
+            "Skipping cleanup of Nix build inputs at {}: {err:#}",
+            root.display()
+        );
+    }
     if let Err(err) = collect(root, data, SystemTime::now()) {
         debug!(
             "Skipping cleanup of Nix build outputs at {}: {err:#}",
@@ -167,6 +174,54 @@ fn older(path: &Path, now: SystemTime, age: Duration) -> Result<bool> {
     Ok(now
         .duration_since(path.symlink_metadata()?.modified()?)
         .is_ok_and(|elapsed| elapsed >= age))
+}
+
+/// Remove the inputs of builds whose tool works. If something else uses the root now, a
+/// later pass does it.
+fn remove_inputs(root: &Path, data: &Path) -> Result<()> {
+    let local = root.join("runtime/local");
+    let spent = || -> io::Result<Vec<PathBuf>> {
+        let entries = fs::read_dir(&local)?.map(|entry| Ok(entry?.path()));
+        let mut dirs = entries.collect::<io::Result<Vec<_>>>()?;
+        dirs.retain(|dir| generation::is_spent(dir));
+        Ok(dirs)
+    };
+    match spent() {
+        Ok(dirs) if dirs.is_empty() => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    // As in [collect]: every build and every program that `mise nix run` starts holds this.
+    let guard = open_dir(root)?;
+    if guard.try_lock().is_err() {
+        return Ok(());
+    }
+    roots::check_locked_directory(&guard, root)?;
+    ensure!(roots::owned_by_mise(root, data), "unowned Nix root");
+    let records = Records::open(root)?;
+    let mut doomed = Vec::new();
+    for dir in spent()? {
+        doomed.extend(generation::take_inputs(
+            data,
+            &dir,
+            (&records.dir, REMOVING),
+        )?);
+    }
+    drop(records);
+    delete(&guard, doomed)
+}
+
+/// Delete trees that no build can reach any more. That is slow and needs neither lock. The
+/// root stays held shared, which lets builds run but not the root be removed. A later pass
+/// takes over if not.
+fn delete(guard: &File, doomed: Vec<PathBuf>) -> Result<()> {
+    guard.unlock()?;
+    if guard.try_lock_shared().is_ok() {
+        for path in doomed {
+            crate::file::remove_all(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
@@ -236,16 +291,8 @@ fn collect(root: &Path, data: &Path, now: SystemTime) -> Result<usize> {
         doomed.push(removing);
         removed += 1;
     }
-    // Deleting whole trees is slow and needs neither lock: what is left is
-    // out of every build's reach. The root stays held shared, which lets
-    // builds run but not the root be removed. A later pass takes over if not.
     drop(records);
-    guard.unlock()?;
-    if guard.try_lock_shared().is_ok() {
-        for path in doomed {
-            crate::file::remove_all(&path)?;
-        }
-    }
+    delete(&guard, doomed)?;
     Ok(removed)
 }
 
@@ -370,6 +417,8 @@ fn forget(root: &Path, data: &Path, id: &str, logical: &str) -> Result<()> {
             fs::remove_file(&path)?;
             // Without the pin it says nothing.
             let _ = fs::remove_file(path.with_extension(TRANSFORM));
+            // This was all that was left of it.
+            generation::forget_emptied(&path.with_extension(""), &runtime.join("local").join(key))?;
             gc::sync_dir(&pins)?;
         }
     }

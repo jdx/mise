@@ -16,6 +16,21 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 pub(super) const PREFIX: &str = "nixpkgs-v1-sha256:";
+/// The record of a package that the cache did not have, so that mise builds it. Older versions
+/// of mise refuse such an entry, and nobody can take it for one that the cache signed.
+pub(super) const BUILD_PREFIX: &str = "nixpkgs-build-v1-sha256:";
+
+/// The prefix of a record made by evaluating nixpkgs.
+fn record_prefix(record: &str) -> Option<&'static str> {
+    [PREFIX, BUILD_PREFIX]
+        .into_iter()
+        .find(|prefix| record.starts_with(prefix))
+}
+
+pub(in super::super) fn is_build(info: Option<&PlatformInfo>) -> bool {
+    info.and_then(|info| info.nix_record.as_deref())
+        .is_some_and(|record| record.starts_with(BUILD_PREFIX))
+}
 
 pub(super) fn checksum(hash: &str) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(nixpkgs::digest(hash)?)))
@@ -159,12 +174,8 @@ pub(super) fn replay(source: Source, info: Option<&PlatformInfo>) -> Result<bool
     let Some(info) = info else {
         return Ok(source == Source::Nixpkgs);
     };
-    if info
-        .nix_record
-        .as_deref()
-        .is_some_and(|s| s.starts_with(PREFIX))
-    {
-        check_pin(Some(info), PREFIX)?;
+    if let Some(prefix) = info.nix_record.as_deref().and_then(record_prefix) {
+        check_pin(Some(info), prefix)?;
         locked_source(info)?;
         Ok(true)
     } else {
@@ -503,10 +514,12 @@ pub(in super::super) async fn left_out(
 }
 
 /// What to say about `error`, from installing `output`: only the reason if the package has no
-/// program. If the cache has no build of it, the
-/// error says that and names an older release that the cache does have.
+/// program. If the cache has no build of it, the error says that and names an older release
+/// that the cache does have. With `build`, the user lets mise build the tool, but not the
+/// lockfile.
 pub(in super::super) async fn explain_not_built(
     output: &Output,
+    build: bool,
     error: eyre::Report,
 ) -> eyre::Report {
     let Record::Native(tool) = &output.record else {
@@ -534,12 +547,28 @@ pub(in super::super) async fn explain_not_built(
         });
     Refused(format!(
         "pinned nixpkgs has no prebuilt package of nix:{}@{} for {}, and mise does not build \
-         it. Use {instead}another backend for it",
+         it. Use {instead}another backend for it. {}",
         output.name(),
         output.version(),
         output.platform,
+        if build {
+            format!(
+                "mise.lock expects a prebuilt one. To build it, run `mise lock nix:{}` first",
+                output.name()
+            )
+        } else {
+            to_build(output.name(), output.version())
+        },
     ))
     .into()
+}
+
+/// How to let mise build a tool.
+pub(in super::super) fn to_build(name: &str, version: &str) -> String {
+    format!(
+        "To build it on this machine, set `\"nix:{name}\" = {{ version = \"{version}\", \
+         build = true }}`. A build can take long and needs several GB of disk space"
+    )
 }
 
 /// The attribute and version of an older release of `tool` that the cache has.
@@ -607,6 +636,7 @@ fn from_tool(
         identity: format!("{PREFIX}{}", hex::encode(hash)),
         url,
         platform,
+        build: false,
     })
 }
 
@@ -1040,9 +1070,9 @@ mod tests {
         let output = from_tool(tool, "linux-x64", None, None, None)?;
         let publish = |reason: &str| InstallError::from(std::io::Error::other(reason.to_owned()));
         let reason = "the package d has no program to run, so it can't be installed as a tool";
-        let error = explain_not_built(&output, publish(reason).into()).await;
+        let error = explain_not_built(&output, false, publish(reason).into()).await;
         assert_eq!(format!("{error:#}"), reason);
-        let error = explain_not_built(&output, publish("another problem").into()).await;
+        let error = explain_not_built(&output, false, publish("another problem").into()).await;
         assert!(error.is::<InstallError>());
         Ok(())
     }

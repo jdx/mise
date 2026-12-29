@@ -140,6 +140,16 @@ impl Local<'_> {
         Ok(key.into())
     }
 
+    /// Where a finished build of this package is, if mise built it.
+    pub(super) fn generations(
+        &self,
+        root: &Path,
+        package: (&ResolvedInstallable, &str),
+    ) -> Result<PathBuf> {
+        let key = hex::encode(self.key(root, package)?);
+        Ok(root.join("runtime/local").join(key))
+    }
+
     /// `no_answer`, the error of asking the cache, if there is a finished build to use
     /// instead. This does not check that build.
     pub(super) fn finished(
@@ -252,12 +262,14 @@ impl Local<'_> {
         if entry.existing()?.is_some()
             && let Some(found) = earlier_build(&entry, root, logical, store_name, &dir.lease)?
         {
-            if found.current {
+            // Without its inputs, relocating it again would mean to build it again.
+            if found.current || entry.is_emptied()? {
                 return Ok((found.dir, found.selected));
             }
             info!("relocating {logical} again, as another version of mise did it last");
             earlier = Some(found);
         }
+        entry.need_inputs(offline)?;
         let lease = std::sync::Arc::clone(&dir.lease);
         let prefix = dir.path.join("r");
         let made = self.with_package_entry(
@@ -325,6 +337,7 @@ impl Local<'_> {
         select: impl FnOnce(LocalPackage) -> Result<T>,
     ) -> Result<T> {
         let entry = self.entry(root, (selection.resolved, selection.name), offline)?;
+        entry.need_inputs(offline)?;
         self.with_package_entry(
             (entry, lease),
             selection,
@@ -472,12 +485,20 @@ impl Local<'_> {
         let vendored = vendor.is_some();
         #[cfg(not(target_os = "linux"))]
         let vendored = false;
-        let realized = recorded.realize_trusted_with_downloads(go::upstream(
-            self.go.filter(|_| !vendored),
-            &builds,
-            &mut modules,
-            super::super::runtime::download,
-        ));
+        let realized = match self.go.filter(|go| go.is_public()) {
+            Some(go) => go.realize_public(
+                recorded,
+                &builds,
+                &mut modules,
+                super::super::runtime::download,
+            ),
+            None => recorded.realize_trusted_with_downloads(go::upstream(
+                self.go.filter(|_| !vendored),
+                &builds,
+                &mut modules,
+                super::super::runtime::download,
+            )),
+        };
         if running.finish_if_stopped(&realized)? {
             work.disable_cleanup(false);
         }

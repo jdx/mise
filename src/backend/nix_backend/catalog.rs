@@ -44,7 +44,7 @@ mod native;
 #[cfg(all(test, nix_store))]
 pub(super) use native::fallback_error;
 #[cfg(nix_store)]
-pub(super) use native::{explain_not_built, left_out};
+pub(super) use native::{explain_not_built, is_build, left_out, to_build};
 
 enum Record {
     Indexed(Box<InstallRecord>),
@@ -63,6 +63,9 @@ pub(super) struct Output {
     url: Option<String>,
     platform: &'static str,
     identity: String,
+    /// The cache did not have it when it was selected, so mise may build it.
+    #[cfg(nix_store)]
+    build: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -145,7 +148,9 @@ pub(super) fn only_hosted() -> bool {
 /// [Output::lock] writes: locking downloads any other artifact without a strong checksum, and
 /// in safe mode nobody has reviewed the URLs of the entry.
 pub(super) fn unevaluated(info: &PlatformInfo) -> Option<PlatformInfo> {
-    check_pin(Some(info), "nixpkgs-v1-sha256:").ok()?;
+    ["nixpkgs-v1-sha256:", "nixpkgs-build-v1-sha256:"]
+        .into_iter()
+        .find(|prefix| check_pin(Some(info), prefix).is_ok())?;
     Some(PlatformInfo {
         url: info.url.clone(),
         checksum: info.checksum.clone(),
@@ -163,7 +168,7 @@ pub(super) fn receipt(info: &PlatformInfo) -> Result<String> {
         .as_deref()
         .ok_or_else(|| eyre!("missing Nix record"))?;
     #[cfg(nix_store)]
-    if identity.starts_with(native::PREFIX) {
+    if identity.starts_with(native::PREFIX) || is_build(Some(info)) {
         let checksum = info
             .checksum
             .as_deref()
@@ -222,7 +227,8 @@ impl Output {
         let source = Source::configured()?;
         #[cfg(nix_store)]
         if native::replay(source, locked)? {
-            return native::evaluate(name, platform, Some(version), locked, _suggest).await;
+            let output = native::evaluate(name, platform, Some(version), locked, _suggest).await?;
+            return Ok(output.with_build(is_build(locked)));
         }
         let automatic = source.allows_fallback(locked);
         let exact = version.to_owned();
@@ -359,7 +365,9 @@ impl Output {
         locked: Option<&PlatformInfo>,
     ) -> Result<Self> {
         let output = if native::replay(Source::configured()?, locked)? {
-            native::evaluate(name, platform, Some(version), locked, false).await?
+            native::evaluate(name, platform, Some(version), locked, false)
+                .await?
+                .with_build(is_build(locked))
         } else {
             let (platform, system) = target(name, platform)?;
             super::hosted::with_cached(name, system, |shard| {
@@ -405,6 +413,8 @@ impl Output {
             record: Record::Indexed(Box::new(record)),
             url: Some(format!("{CACHE}/{key}")),
             platform,
+            #[cfg(nix_store)]
+            build: false,
         })
     }
 
@@ -420,6 +430,50 @@ impl Output {
                 shard, &r.tool, &r.system, &r.attr, &r.version, &r.output, record,
             )?))
         })
+    }
+
+    /// Whether mise builds it if the cache still does not have it.
+    #[cfg(nix_store)]
+    pub(super) fn is_build(&self) -> bool {
+        self.build
+    }
+
+    /// What the hosted index has, the cache has, so only a package from nixpkgs changes.
+    #[cfg(nix_store)]
+    pub(super) fn with_build(mut self, build: bool) -> Self {
+        if let Record::Native(_) = self.record {
+            let prefix = if build {
+                native::BUILD_PREFIX
+            } else {
+                native::PREFIX
+            };
+            self.identity = format!("{prefix}{}", self.metadata_key());
+            self.build = build;
+        }
+        self
+    }
+
+    /// Ask the cache for the package, and select a build if it surely has none. Any other
+    /// answer than that is no reason to build.
+    #[cfg(nix_store)]
+    pub(super) async fn or_build(self) -> Result<Self> {
+        let Some(tool) = self.tool() else {
+            return Ok(self);
+        };
+        let path = tool.output().record().store_path.clone();
+        let fetch = super::install::transport();
+        let missing =
+            tokio::task::spawn_blocking(move || super::install::is_missing(fetch, &path)).await??;
+        Ok(self.with_build(missing))
+    }
+
+    /// The package, if it was selected by evaluating nixpkgs.
+    #[cfg(nix_store)]
+    pub(super) fn tool(&self) -> Option<&jdix_lib::nix::nixpkgs::Tool> {
+        match &self.record {
+            Record::Native(tool) => Some(tool),
+            Record::Indexed(_) => None,
+        }
     }
 
     pub(super) fn version(&self) -> &str {
@@ -452,7 +506,7 @@ impl Output {
     pub(super) fn metadata_key(&self) -> &str {
         match &self.record {
             Record::Indexed(record) => &record.narinfo_sha256,
-            Record::Native(_) => self.identity.strip_prefix(native::PREFIX).unwrap(),
+            Record::Native(_) => self.identity.rsplit(':').next().unwrap(),
         }
     }
 
