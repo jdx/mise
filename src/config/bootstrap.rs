@@ -69,7 +69,12 @@ impl Config {
         }
         for map in &mut config_mut.bootstrap_config_maps {
             let original_config_files = map.config_files.clone();
-            map.config_files.retain(|path, _| !removed.contains(path));
+            // roots are found by their real path, and a dotfile target keeps its links
+            map.config_files.retain(|path, _| {
+                !removed
+                    .iter()
+                    .any(|removed| crate::lockfile::same_file_path(removed, path))
+            });
             for (path, simulated) in &config_mut.config_files {
                 let belongs_to_map = match &map.config_root {
                     Some(root) => path.starts_with(root),
@@ -543,7 +548,8 @@ mod tests {
     }
 
     /// A config of a bootstrap root that the simulation removes no longer sets
-    /// the vars of that root, whether or not the main config held it.
+    /// the vars of that root, whether or not the main config held it, and
+    /// also when the entry names it through a symlinked directory.
     #[tokio::test]
     async fn test_dry_run_removes_a_config_from_its_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -551,7 +557,14 @@ mod tests {
         let shared = layer(&root, "mise.local.toml", "[vars]\nshared = \"1\"\n");
         let gone = layer(&root, ".mise.toml", "[vars]\ngone = \"1\"\n");
         let kept = layer(&root, "mise.toml", "[vars]\nkept = \"1\"\n");
-        let removed = HashSet::from_iter([shared.0.clone(), gone.0.clone()]);
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        let spelled = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, &spelled).unwrap();
+        #[cfg(not(unix))]
+        let spelled = root.clone();
+        let removed = HashSet::from_iter([shared.0.clone(), spelled.join(".mise.toml")]);
         let mut config = Config::get()
             .await
             .unwrap()
