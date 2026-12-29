@@ -198,13 +198,13 @@ start_hanging_reinstall
 rm -rf "$MISE_DATA_DIR/installs/baked"
 touch "$MISE_DATA_DIR/installs/baked"
 interrupt_reinstall
-assert_contains "cat '$TMPDIR/reinstall.log'" "but not completely"
+assert_contains "cat '$TMPDIR/reinstall.log'" "/$(basename "$dir"), but not completely; run \`mise install --force baked@1.0.0\`"
 assert_contains "cat '$TMPDIR/reinstall.log'" "could not restore its version links"
 assert "cat '$dir/prefix'" "$dir"
 assert "cat '$(receipt_of "$dir")'" "$receipt"
 no_leftovers
 rm "$MISE_DATA_DIR/installs/baked"
-mise install baked@1.0.0
+mise install --force baked@1.0.0
 assert "mise x baked@1.0.0 -- baked" "$dir"
 assert "readlink '$MISE_DATA_DIR/installs/baked/1.0.0'" "$link"
 
