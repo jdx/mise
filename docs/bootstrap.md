@@ -620,8 +620,7 @@ Compose values render the same way for `status`, `plan`, `--dry-run`, and
 `apply`, so mise leaves `exec()` out of them to keep those commands from running
 anything. File content templates do not have that protection: mise renders them
 to compare their output with the file on disk, and their `exec()` calls run
-then. `[vars]` and `[env]`, whose values all of these can read, are rendered
-when the config loads:
+then. `[vars]` and `[env]` are rendered when the config loads:
 
 | Template                     | Read-only commands that render it                                                         |
 | ---------------------------- | ----------------------------------------------------------------------------------------- |

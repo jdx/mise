@@ -2026,7 +2026,7 @@ pub enum DryRunRender {
 ///
 /// This never calls exec() and never substitutes made-up values. The config a
 /// dry run starts from is loaded as for any other command, exec() in its
-/// `[vars]` and `[env]` included, so those values are in `context`. Hooks, and
+/// `[vars]` and `[env]` included, so those vars are in `context`. Hooks, and
 /// vars of config the dry run only simulates, are rendered with the values it
 /// could compute; simulated vars that need exec() (directly or through another
 /// var) are left undefined. If that render succeeds, the preview shows it. If

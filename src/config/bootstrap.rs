@@ -39,22 +39,22 @@ impl Config {
         let mut main_config_files = config.config_files.clone();
         main_config_files
             .retain(|path, _| !bootstrap_roots.iter().any(|root| path.starts_with(root)));
-        let (vars, unresolved) = bootstrap_dry_run_vars(
+        let vars = bootstrap_dry_run_vars(
             Some(&self.config_files),
             self.vars_results_cached(),
             &main_config_files,
             DryRunVars::default(),
             false,
         )?;
-        let main_vars_changed = vars != self.vars;
+        let main_vars_changed = vars.values != self.vars;
         let config_mut = Arc::get_mut(&mut config).expect("new config Arc is uniquely owned");
-        config_mut.vars = vars.clone();
-        config_mut.tera_ctx.insert("vars", &vars);
-        config_mut.bootstrap_dry_run_unresolved_vars = unresolved.clone();
+        config_mut.vars = vars.values.clone();
+        config_mut.tera_ctx.insert("vars", &vars.values);
+        config_mut.bootstrap_dry_run_unresolved_vars = vars.unresolved.clone();
         if let Some(results) = self.vars_results_cached() {
             // the step after the tools simulates on top of this config
             let mut results = results.clone();
-            retain_dry_run_vars(&mut results, &vars);
+            results.vars = vars.with_sources();
             // config that is not on disk must not reach the env cache
             results.has_uncacheable = true;
             let _ = config_mut.vars_results.set(results);
@@ -75,21 +75,21 @@ impl Config {
                 }
             }
             if map.config_root.is_some() {
-                let (map_vars, map_unresolved) = bootstrap_dry_run_vars(
+                let map_vars = bootstrap_dry_run_vars(
                     Some(&original_config_files),
                     Some(&map.vars_results),
                     &map.config_files,
-                    (vars.clone(), unresolved.clone()),
+                    vars.clone(),
                     main_vars_changed,
                 )?;
-                map.tera_ctx.insert("vars", &map_vars);
-                map.dry_run_unresolved_vars = map_unresolved;
-                retain_dry_run_vars(&mut map.vars_results, &map_vars);
+                map.tera_ctx.insert("vars", &map_vars.values);
+                map.vars_results.vars = map_vars.with_sources();
+                map.dry_run_unresolved_vars = map_vars.unresolved;
             } else {
                 // The base map's context is the main config context. Re-folding its files
                 // would lose cached dynamic vars that the normal loader already resolved.
-                map.tera_ctx.insert("vars", &vars);
-                map.dry_run_unresolved_vars = unresolved.clone();
+                map.tera_ctx.insert("vars", &vars.values);
+                map.dry_run_unresolved_vars = vars.unresolved.clone();
             }
         }
         Ok(config)
@@ -277,23 +277,48 @@ pub(super) async fn load_bootstrap_config_maps(config: &Config) -> Result<Vec<Bo
     Ok(maps)
 }
 
-/// Drops the values of an earlier load that a dry run did not keep, so that a
-/// simulation on top of this one does not bring them back.
-fn retain_dry_run_vars(results: &mut EnvResults, vars: &IndexMap<String, String>) {
-    results
-        .vars
-        .retain(|key, (value, _)| vars.get(key) == Some(value));
-}
-
 /// The vars a bootstrap dry run resolved, and the names of those it left out
 /// because resolving them needs something a dry run must not do.
-type DryRunVars = (IndexMap<String, String>, IndexSet<String>);
+#[derive(Clone, Default)]
+struct DryRunVars {
+    values: IndexMap<String, String>,
+    /// the config file each of `values` comes from
+    sources: IndexMap<String, PathBuf>,
+    unresolved: IndexSet<String>,
+}
+
+impl DryRunVars {
+    fn resolve(&mut self, key: String, value: String, source: &Path) {
+        self.unresolved.shift_remove(&key);
+        self.sources.insert(key.clone(), source.to_path_buf());
+        self.values.insert(key, value);
+    }
+
+    fn leave_out(&mut self, key: String) {
+        self.remove(&key);
+        self.unresolved.insert(key);
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.values.shift_remove(key);
+        self.sources.shift_remove(key);
+        self.unresolved.shift_remove(key);
+    }
+
+    /// The values as [`EnvResults::vars`] holds them, for a simulation on top of this one.
+    fn with_sources(&self) -> IndexMap<String, (String, PathBuf)> {
+        self.sources
+            .iter()
+            .map(|(key, source)| (key.clone(), (self.values[key].clone(), source.clone())))
+            .collect()
+    }
+}
 
 fn bootstrap_dry_run_vars(
     original_config_files: Option<&ConfigMap>,
     existing_results: Option<&EnvResults>,
     config_files: &ConfigMap,
-    (mut vars, mut unresolved): DryRunVars,
+    mut vars: DryRunVars,
     mut preceding_layer_changed: bool,
 ) -> Result<DryRunVars> {
     for (source, config_file) in config_files.iter().rev() {
@@ -313,26 +338,17 @@ fn bootstrap_dry_run_vars(
             };
             match directive {
                 EnvDirective::Val(key, value, _) => {
-                    match bootstrap_dry_run_var(source, &value, &vars, &unresolved)
+                    match bootstrap_dry_run_var(source, &value, &vars)
                         .or_existing(|| existing(&key))
                     {
-                        DryRunVar::Resolved(value) => {
-                            unresolved.shift_remove(&key);
-                            vars.insert(key, value);
-                        }
-                        DryRunVar::NeedsRun => {
-                            vars.shift_remove(&key);
-                            unresolved.insert(key);
-                        }
-                        DryRunVar::Broken => {
-                            vars.shift_remove(&key);
-                            unresolved.shift_remove(&key);
-                        }
+                        DryRunVar::Resolved(value) => vars.resolve(key, value, source),
+                        DryRunVar::NeedsRun => vars.leave_out(key),
+                        DryRunVar::Broken => vars.remove(&key),
                     }
                 }
                 EnvDirective::Default(key, value, _) => {
-                    if unresolved.contains(&key)
-                        || vars.get(&key).is_some_and(|value| !value.is_empty())
+                    if vars.unresolved.contains(&key)
+                        || vars.values.get(&key).is_some_and(|value| !value.is_empty())
                     {
                         continue;
                     }
@@ -340,34 +356,24 @@ fn bootstrap_dry_run_vars(
                         .get(&key)
                         .filter(|value| !value.is_empty())
                     {
-                        vars.insert(key, value.clone());
+                        vars.resolve(key, value.clone(), source);
                         continue;
                     }
-                    match bootstrap_dry_run_var(source, &value, &vars, &unresolved)
+                    match bootstrap_dry_run_var(source, &value, &vars)
                         .or_existing(|| existing(&key))
                     {
-                        DryRunVar::Resolved(value) => {
-                            vars.insert(key, value);
-                        }
-                        DryRunVar::NeedsRun => {
-                            vars.shift_remove(&key);
-                            unresolved.insert(key);
-                        }
+                        DryRunVar::Resolved(value) => vars.resolve(key, value, source),
+                        DryRunVar::NeedsRun => vars.leave_out(key),
                         DryRunVar::Broken => {}
                     }
                 }
-                EnvDirective::Rm(key, _) => {
-                    vars.shift_remove(&key);
-                    unresolved.shift_remove(&key);
-                }
+                EnvDirective::Rm(key, _) => vars.remove(&key),
                 EnvDirective::Age { key, .. } => {
                     if let Some(value) = existing(&key) {
-                        unresolved.shift_remove(&key);
-                        vars.insert(key, value);
+                        vars.resolve(key, value, source);
                     } else {
                         // decrypting is left to a real run
-                        vars.shift_remove(&key);
-                        unresolved.insert(key);
+                        vars.leave_out(key);
                     }
                 }
                 EnvDirective::Required(..)
@@ -381,7 +387,7 @@ fn bootstrap_dry_run_vars(
         }
         preceding_layer_changed |= !unchanged;
     }
-    Ok((vars, unresolved))
+    Ok(vars)
 }
 
 /// How a bootstrap dry run resolves a var. See [`crate::tera::render_for_dry_run`].
@@ -404,17 +410,12 @@ impl DryRunVar {
     }
 }
 
-fn bootstrap_dry_run_var(
-    source: &Path,
-    value: &str,
-    vars: &IndexMap<String, String>,
-    unresolved: &IndexSet<String>,
-) -> DryRunVar {
+fn bootstrap_dry_run_var(source: &Path, value: &str, vars: &DryRunVars) -> DryRunVar {
     if !contains_template_syntax(value) {
         return DryRunVar::Resolved(value.to_string());
     }
     let mut context = BASE_CONTEXT.clone();
-    context.insert("vars", vars);
+    context.insert("vars", &vars.values);
     context.insert(
         "config_root",
         &config_file::config_root::config_root(source).to_string_lossy(),
@@ -423,7 +424,7 @@ fn bootstrap_dry_run_var(
         "config_source",
         &config_file::config_root::config_source(source),
     );
-    match crate::tera::render_for_dry_run(source.parent(), value, &context, unresolved) {
+    match crate::tera::render_for_dry_run(source.parent(), value, &context, &vars.unresolved) {
         DryRunRender::Rendered(value) => DryRunVar::Resolved(value),
         DryRunRender::Unrendered(err) => {
             debug!(
@@ -441,5 +442,60 @@ fn bootstrap_dry_run_var(
             );
             DryRunVar::Broken
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::config_file::mise_toml::MiseToml;
+
+    /// A var that another file set to the same value in between is not the one
+    /// that loading the config computed.
+    #[test]
+    fn test_dry_run_vars_keep_their_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = |name: &str, body: &str| -> (PathBuf, Arc<dyn ConfigFile>) {
+            let path = dir.path().join(name);
+            let file = MiseToml::from_str(body, &path).unwrap();
+            (path, Arc::new(file))
+        };
+        let low = layer("low.toml", "[vars]\nseed = \"old\"\n");
+        let mid = layer(
+            "mid.toml",
+            "[vars]\nx = \"{{ exec(command='exit 1') }}{{ vars.seed }}\"\n",
+        );
+        let high = layer("high.toml", "[vars]\n");
+        let fold = |before: &ConfigMap, vars, after: &ConfigMap| {
+            let results = EnvResults {
+                vars,
+                ..Default::default()
+            };
+            bootstrap_dry_run_vars(
+                Some(before),
+                Some(&results),
+                after,
+                DryRunVars::default(),
+                false,
+            )
+            .unwrap()
+        };
+
+        let loaded = ConfigMap::from_iter([high.clone(), mid.clone(), low]);
+        let computed = IndexMap::from_iter([("x".into(), ("old".into(), mid.0.clone()))]);
+        let same = fold(&loaded, computed.clone(), &loaded);
+        assert_eq!(same.values["x"], "old");
+        let again = fold(&loaded, same.with_sources(), &loaded);
+        assert_eq!(again.values["x"], "old");
+
+        let low = layer("low.toml", "[vars]\nseed = \"new\"\n");
+        let high_sets_x = layer("high.toml", "[vars]\nx = \"old\"\n");
+        let first = ConfigMap::from_iter([high_sets_x, mid.clone(), low.clone()]);
+        let vars = fold(&loaded, computed, &first);
+        assert_eq!(vars.values["x"], "old");
+        let second = ConfigMap::from_iter([high, mid, low]);
+        let vars = fold(&first, vars.with_sources(), &second);
+        assert!(!vars.values.contains_key("x"));
+        assert!(vars.unresolved.contains("x"));
     }
 }
