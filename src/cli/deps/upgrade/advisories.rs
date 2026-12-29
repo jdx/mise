@@ -348,12 +348,24 @@ impl ProjectLock {
         if self.security.is_none() {
             return true;
         }
-        let Ok(requirement) = VersionReq::parse(current) else {
-            return false;
-        };
         let is_for = |version: &str| {
-            Version::parse(version)
-                .is_ok_and(|v| requirement.matches(&Version::new(v.major, v.minor, v.patch)))
+            let Ok(Version {
+                major,
+                minor,
+                patch,
+                ..
+            }) = Version::parse(version)
+            else {
+                return false;
+            };
+            // `1.2.3` is only that version for npm, and `^1.2.3` for Cargo.
+            if self.provider == "npm" {
+                nodejs_semver::Range::parse(current)
+                    .is_ok_and(|range| range.satisfies(&(major, minor, patch).into()))
+            } else {
+                VersionReq::parse(current)
+                    .is_ok_and(|range| range.matches(&Version::new(major, minor, patch)))
+            }
         };
         let Some(version) = self.release(version) else {
             return false;

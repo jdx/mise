@@ -792,6 +792,18 @@ mod tests {
         assert!(!other.may_bump_to("a", "1", "3.0.0"));
         // No version with an advisory is locked for it.
         assert!(!other.may_bump_to("a", "2.4", "3.0.0"));
+        // A bare version is a caret range for Cargo, and only itself for npm.
+        assert!(other.may_bump_to("a", "2.1.0", "3.0.0"));
+        let mut fixes = crate::cli::deps::upgrade::advisories::Fixes::default();
+        fixes.affected.insert(("a".into(), "2.3.0".into()));
+        let fix = crate::audit::Release::parse("npm", "3.0.0").unwrap();
+        fixes.releases.entry("a".into()).or_default().insert(fix);
+        let mut npm = other.clone();
+        npm.provider = "npm";
+        npm.fixes = fixes.into();
+        assert!(!npm.may_bump_to("a", "2.1.0", "3.0.0"));
+        assert!(npm.may_bump_to("a", "2.3.0", "3.0.0"));
+        assert!(npm.may_bump_to("a", "^2.1.0", "3.0.0"));
 
         let entry = |version: &str| {
             format!(
