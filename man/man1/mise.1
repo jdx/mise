@@ -9688,9 +9688,10 @@ or moved yourself does not. Outputs built by earlier mise versions are
 never removed. Set MISE_NIX_AUTO_GC=0 to disable this. A custom
 MISE_NIX_ROOT is never cleaned.
 
-It also removes the sources and tools it kept of older local builds that
-nothing used for seven days, once the same package was built from newer
-sources or the project's folder is gone.
+It also removes the sources and tools it kept of local builds that
+nothing used for seven days, once a build of the same package from other
+sources was used later or the project's folder is gone. An \-\-out\-link to
+its output keeps them.
 
 An older mise sharing the root does not record what it links or reuses.
 Before cleanup runs again, repeat those builds with \-\-out\-link using this
@@ -10128,9 +10129,9 @@ local build that you want back is downloaded or built again. Use
 \-\-now \-\-dry\-run to list the names and sizes first.
 
 Also removes and lists the sources and tools that mise kept of old local
-flake builds. They are old if nothing used them for seven days, and the
-same package or shell was built from newer sources or the project's folder
-is gone.
+flake builds. They are old if nothing used them for seven days, and a build
+of the same package or shell from other sources was used later or the
+project's folder is gone. An \-\-out\-link to the output keeps them.
 
 After Nix installs and tool removals, mise also checks eligible stores
 it created, removing up to eight objects per store per day. Then, and

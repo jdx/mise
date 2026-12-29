@@ -181,7 +181,8 @@ impl Local<'_> {
             &package.0.closure.attribute,
             ("package", package.1),
         )?;
-        Ok(entry.with_origin(origin))
+        let output = package.0.closure.outputs()[package.1].clone();
+        Ok(entry.with_origin(origin.with_output(output)))
     }
 
     // Invalid approvals must stop an app even if its output is cached.

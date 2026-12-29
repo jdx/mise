@@ -130,7 +130,7 @@ pub(in crate::backend::nix_backend) fn after_change(root: &Path) {
         );
     }
     // Also someone who only installs tools gets the space of deleted projects back.
-    super::super::super::flake::clean_local_builds();
+    super::super::super::flake::clean_local_builds(None);
 }
 
 fn run_managed(root: &Path) -> Result<()> {
