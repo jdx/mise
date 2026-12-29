@@ -544,7 +544,8 @@ pub(in super::super) fn versions_in(name: &str, text: &str) -> Option<BTreeSet<S
 }
 
 /// Whether `text`, a workflow, uses `name` only at versions that fix what is in
-/// `vulnerable`, or that have no advisory, as `is_affected` tells.
+/// `vulnerable`, or that have no advisory, as `is_affected` tells. Not when it does
+/// not use it: another workflow may have it now.
 pub(in super::super) fn is_fixed_in(
     name: &str,
     vulnerable: &[Vulnerable],
@@ -567,7 +568,8 @@ pub(in super::super) fn is_fixed_in(
             || known().any(|v| v.version == version)
             || (is_affected(version) && !is_fix(version))
     };
-    versions_in(name, text).is_some_and(|versions| !versions.iter().any(|v| is_bad(v)))
+    versions_in(name, text)
+        .is_some_and(|versions| !versions.is_empty() && !versions.iter().any(|v| is_bad(v)))
 }
 
 async fn plan(root: &Path, opts: &DepsUpgrade) -> Result<Plan> {
@@ -1041,6 +1043,8 @@ mod tests {
         assert!(is_fixed(
             "      - uses: a/b@v1.0.1\n      - uses: a/c@v1.0.0\n"
         ));
+        // It may have moved to another workflow.
+        assert!(!is_fixed("      - uses: a/c@v1.0.0\n"));
         // GitHub ignores the case of a name.
         assert!(!is_fixed("      - uses: A/B@v1.0.0\n"));
         assert!(is_fixed("      - uses: A/B@v1.0.1\n"));
