@@ -158,6 +158,9 @@ assert_fail_contains "mise -C missing ls" "base/missing.toml does not exist in"
 assert_not_contains "MISE_DEBUG=1 mise -C missing ls 2>&1 || true" "cloning https://example.test"
 sed -i.bak 's#base/missing#outside/missing#' missing/mise.toml
 assert_fail_contains "mise -C missing ls" "outside/missing.toml does not exist in"
+# a clone that lacks another file is replaced once, not on each run
+rm "$MISE_CACHE_DIR"/remote-git-tasks-cache/*/base/other.toml
+assert_contains "MISE_DEBUG=1 mise -C missing ls 2>&1 || true" "cloning https://example.test"
 assert_not_contains "MISE_DEBUG=1 mise -C missing ls 2>&1 || true" "cloning https://example.test"
 rm -r missing
 rm -r "$MISE_CACHE_DIR/config-includes"

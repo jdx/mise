@@ -138,16 +138,18 @@ impl RemoteTaskGit {
             // A sandbox may only let mise read the cache. Only the lock holder may clone.
             Err(err) => return Self::read_unlocked(&checkout, &repo_structure.path, err),
         };
+        if path.symlink_metadata().is_err() && !Self::is_complete(&checkout) {
+            // The same commit has all that the old checkout had, so the new one is kept even
+            // without the path. The next read then finds it complete.
+            Self::clone_into_cache(repo_structure, &checkout, |_| Ok(()))?;
+        }
         if path.symlink_metadata().is_err() {
-            if Self::is_complete(&checkout) {
-                jdx_err::bail!(
-                    "{} does not exist in {} at {}",
-                    repo_structure.path,
-                    repo_structure.url_without_path,
-                    repo_structure.branch.as_deref().unwrap_or("HEAD")
-                );
-            }
-            Self::clone_into_cache(repo_structure, &checkout)?;
+            jdx_err::bail!(
+                "{} does not exist in {} at {}",
+                repo_structure.path,
+                repo_structure.url_without_path,
+                repo_structure.branch.as_deref().unwrap_or("HEAD")
+            );
         }
         Self::read_from_checkout(&checkout, &path)
     }
@@ -208,8 +210,12 @@ impl RemoteTaskGit {
     }
 
     /// Puts a fresh clone in place of `destination`, whose lock the caller holds. A clone that
-    /// lacks the wanted path replaces nothing, so what is there keeps working for others.
-    fn clone_into_cache(repo_structure: &GitRepoStructure, destination: &Path) -> Result<()> {
+    /// `check` refuses replaces nothing, so what is there keeps working for others.
+    fn clone_into_cache(
+        repo_structure: &GitRepoStructure,
+        destination: &Path,
+        check: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
         let mut tmp_destination = destination.as_os_str().to_os_string();
         tmp_destination.push(".clone-tmp");
         let tmp_destination = PathBuf::from(tmp_destination);
@@ -218,13 +224,7 @@ impl RemoteTaskGit {
         }
 
         let result = Self::clone_to(repo_structure, &tmp_destination).and_then(|()| {
-            let path = tmp_destination.join(&repo_structure.path);
-            validate_remote_git_path(&tmp_destination, &path).wrap_err_with(|| {
-                format!(
-                    "cannot use {} from {}",
-                    repo_structure.path, repo_structure.url_without_path
-                )
-            })?;
+            check(&tmp_destination)?;
             Self::replace_checkout(&tmp_destination, destination).wrap_err_with(|| {
                 format!(
                     "failed to move cloned repo into cache at {}",
@@ -351,7 +351,16 @@ impl RemoteTaskGit {
             return Ok(full_path);
         }
 
-        Self::clone_into_cache(repo_structure, destination)?;
+        Self::clone_into_cache(repo_structure, destination, |clone| {
+            validate_remote_git_path(clone, &clone.join(&repo_structure.path))
+                .map(|_| ())
+                .wrap_err_with(|| {
+                    format!(
+                        "cannot use {} from {}",
+                        repo_structure.path, repo_structure.url_without_path
+                    )
+                })
+        })?;
         Self::prepare_cached_path(destination, &full_path)?;
         Ok(full_path)
     }
