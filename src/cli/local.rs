@@ -3,9 +3,9 @@ use std::{
     sync::Arc,
 };
 
-use color_eyre::eyre::{ContextCompat, Result, eyre};
 use console::style;
 use itertools::Itertools;
+use jdx_err::{ContextCompat, Result, err};
 
 use crate::config::{Settings, config_file};
 use crate::env::{MISE_DEFAULT_CONFIG_FILENAME, MISE_DEFAULT_TOOL_VERSIONS_FILENAME};
@@ -124,7 +124,7 @@ pub(super) fn get_parent_path() -> Result<PathBuf> {
         filenames.push(MISE_DEFAULT_TOOL_VERSIONS_FILENAME.as_str());
     }
     let path = file::find_up(&env::current_dir()?, &filenames)
-        .wrap_err_with(|| eyre!("no {} file found", filenames.join(" or "),))?;
+        .wrap_err_with(|| err!("no {} file found", filenames.join(" or "),))?;
     // Only MISE_USE_TOML=0 lets `--parent` find a `.tool-versions` file.
     if path
         .file_name()

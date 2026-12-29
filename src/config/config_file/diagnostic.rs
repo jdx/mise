@@ -1,29 +1,27 @@
-#![allow(unused_assignments)] // Fields are read by miette's derive macros at runtime
-
 use crate::dirs;
 use crate::file;
 use crate::ui::style::display_path_escaped;
-use miette::{Diagnostic, NamedSource, SourceSpan};
+use jdx_err::{Diagnostic, Source, Span};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// A TOML parsing error with source location information for rich display.
 ///
-/// The message deliberately does not name the file. `src` already does, and miette prints it above
-/// the snippet, so repeating it here rendered the same path twice in two different forms -- raw
-/// from `Path::display` in the message, shortened by [`display_path_escaped`] in the snippet header. On
-/// Windows the duplicate was also the one that wrapped, mid drive letter. Every caller that shows
-/// this error without the snippet names the file itself.
+/// The message deliberately does not name the file. `src` already does, and the renderer prints it
+/// above the snippet, so repeating it here rendered the same path twice in two different forms --
+/// raw from `Path::display` in the message, shortened by [`display_path_escaped`] in the snippet
+/// header. On Windows the duplicate was also the one that wrapped, mid drive letter. Every caller
+/// that shows this error without the snippet names the file itself.
 #[derive(Debug, Error, Diagnostic)]
 #[error("Invalid TOML in config file")]
 #[diagnostic(code(mise::config::parse_error))]
 pub(crate) struct TomlParseError {
     #[source_code]
-    src: NamedSource<String>,
+    src: Source,
     #[label("{message}")]
-    span: SourceSpan,
-    message: String,
+    span: Span,
+    pub(crate) message: String,
     /// Rendered as a `help:` line, and only when set. See [`backslash_help`].
     #[help]
     help: Option<String>,
@@ -39,11 +37,11 @@ pub(crate) struct TomlParseError {
 /// Two conditions, deliberately: the wording comes from the `toml` crate and could be reworded,
 /// while a backslash on the failing line is a fact about the user's file. Requiring both means a
 /// reworded message costs the advice rather than misplacing it.
-fn backslash_help(source: &str, span: &SourceSpan, message: &str) -> Option<String> {
+fn backslash_help(source: &str, span: &Span, message: &str) -> Option<String> {
     if !(message.contains("escape") || message.contains("unicode")) {
         return None;
     }
-    if !failing_line(source, span.offset())?.contains('\\') {
+    if !failing_line(source, span.offset)?.contains('\\') {
         return None;
     }
     Some(
@@ -64,46 +62,6 @@ fn failing_line(source: &str, offset: usize) -> Option<&str> {
         .find('\n')
         .map_or(source.len(), |i| offset + i);
     source.get(start..end)
-}
-
-/// A diagnostic error that stores pre-rendered miette output.
-/// This allows miette's fancy formatting to be preserved when wrapped in eyre.
-#[derive(Debug)]
-pub struct MiseDiagnostic {
-    /// Short description for Display
-    message: String,
-    /// Pre-rendered miette output for rich display
-    rendered: String,
-    /// What is wrong with a TOML file, which `message` leaves to the snippet.
-    #[cfg(test)]
-    pub(super) detail: String,
-}
-
-impl fmt::Display for MiseDiagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for MiseDiagnostic {}
-
-impl MiseDiagnostic {
-    /// Create a new diagnostic from any miette Diagnostic
-    pub(crate) fn new<D: Diagnostic + Send + Sync + 'static>(diagnostic: D) -> Self {
-        let message = diagnostic.to_string();
-        let rendered = format!("{:?}", miette::Report::new(diagnostic));
-        MiseDiagnostic {
-            message,
-            rendered,
-            #[cfg(test)]
-            detail: String::new(),
-        }
-    }
-
-    /// Get the pre-rendered miette output
-    pub fn render(&self) -> &str {
-        &self.rendered
-    }
 }
 
 /// Whether a diagnostic about `path` may quote the text that was read from it.
@@ -301,7 +259,11 @@ impl<'a> Positions<'a> {
 /// For callers that report a `toml::de::Error` as is. Its `Display` quotes the
 /// failing line and its message can quote a value, so only the position is kept
 /// unless [`may_quote`] allows `path` to be quoted.
-pub(crate) fn hide_linked_source(err: toml::de::Error, source: &str, path: &Path) -> eyre::Report {
+pub(crate) fn hide_linked_source(
+    err: toml::de::Error,
+    source: &str,
+    path: &Path,
+) -> jdx_err::Report {
     hide_linked_source_below(err, source, path, path.parent().unwrap_or(path))
 }
 
@@ -311,14 +273,14 @@ pub(crate) fn hide_linked_source_below(
     source: &str,
     path: &Path,
     root: &Path,
-) -> eyre::Report {
+) -> jdx_err::Report {
     if may_quote_below(path, root) {
         return err.into();
     }
     let (line, column) = position(source, err.span().map_or(0, |r| r.start));
     // Not the parser's message either: a value error quotes the value
     // (`invalid type: string "…"`).
-    eyre::eyre!("TOML parse error at line {line}, column {column}: {LINKED_DETAILS_HIDDEN}")
+    jdx_err::err!("TOML parse error at line {line}, column {column}: {LINKED_DETAILS_HIDDEN}")
 }
 
 /// What a parse error about a linked file says in place of the parser's
@@ -359,25 +321,25 @@ const EXCERPT_MAX_LINES: usize = 20;
 /// more than [`EXCERPT_MAX_LINES`] lines. The span of a value of the wrong type
 /// is the whole value, which can be most of the file, and miette prints every
 /// line a label covers and formats the label again for each of them.
-fn bounded_span(source: &str, span: std::ops::Range<usize>) -> SourceSpan {
+fn bounded_span(source: &str, span: std::ops::Range<usize>) -> Span {
     let start = span.start;
     let value = source.get(span).unwrap_or_default();
     let len = match value.lines().nth(EXCERPT_MAX_LINES) {
         Some(_) => value.lines().next().map_or(0, str::len),
         None => value.len(),
     };
-    SourceSpan::from((start, len))
+    Span::new(start, len)
 }
 
-/// The size of what miette quotes for `span`: the lines it covers and the line
+/// The size of what the snippet quotes for `span`: the lines it covers and the line
 /// on either side of them.
-fn excerpt_len(source: &str, span: &SourceSpan) -> usize {
+fn excerpt_len(source: &str, span: &Span) -> usize {
     let source = source.as_bytes();
-    let start = span.offset().min(source.len());
-    let end = (start + span.len()).min(source.len());
+    let start = span.offset.min(source.len());
+    let end = (start + span.len).min(source.len());
     let before = source[..start].rsplit(|b| *b == b'\n').take(2);
     let after = source[end..].split(|b| *b == b'\n').take(2);
-    before.chain(after).map(<[u8]>::len).sum::<usize>() + span.len()
+    before.chain(after).map(<[u8]>::len).sum::<usize>() + span.len
 }
 
 /// The parser's message, cut to [`EXCERPT_MAX`] characters and
@@ -398,49 +360,46 @@ fn truncate_message(message: &str) -> String {
     format!("{}…", &message[..end])
 }
 
-/// Create an eyre error from a toml::de::Error with rich source context.
-pub(crate) fn toml_parse_error(err: &toml::de::Error, source: &str, path: &Path) -> eyre::Report {
+/// Create a `jdx_err::Report` from a `toml::de::Error` with rich source context.
+pub(crate) fn toml_parse_error(
+    err: &toml::de::Error,
+    source: &str,
+    path: &Path,
+) -> jdx_err::Report {
     let message = truncate_message(err.message());
 
     // Get the byte span from toml error
     let span = err
         .span()
         .map(|r| bounded_span(source, r))
-        .unwrap_or_else(|| SourceSpan::from((0, 0)));
+        .unwrap_or_else(|| Span::new(0, 0));
 
     if !may_quote(path) {
-        let (line, column) = position(source, span.offset());
-        return eyre::eyre!(
+        let (line, column) = position(source, span.offset);
+        return jdx_err::err!(
             "Invalid TOML in config file {}:{line}:{column}: {LINKED_DETAILS_HIDDEN}",
             display_path_escaped(path)
         );
     }
 
-    // Lines too long to read are not quoted either: miette would print all of
-    // them, and the marker under a line at the same width.
+    // Lines too long to read are not quoted either.
     if excerpt_len(source, &span) > EXCERPT_MAX {
-        let (line, column) = position(source, span.offset());
-        return eyre::eyre!(
+        let (line, column) = position(source, span.offset);
+        return jdx_err::err!(
             "Invalid TOML in config file {}:{line}:{column}: {message}",
             display_path_escaped(path)
         );
     }
 
     let help = backslash_help(source, &span, &message);
-    #[cfg(test)]
-    let detail = message.clone();
     let diagnostic = TomlParseError {
-        // miette prints this name above the snippet, so its control characters are escaped.
-        src: NamedSource::new(display_path_escaped(path), source.to_string()),
+        src: Source::new(display_path_escaped(path), source),
         span,
         message,
         help,
     };
 
-    let report = MiseDiagnostic::new(diagnostic);
-    #[cfg(test)]
-    let report = MiseDiagnostic { detail, ..report };
-    eyre::Report::new(report)
+    jdx_err::Report::diagnostic(diagnostic)
 }
 
 #[cfg(test)]
@@ -455,10 +414,9 @@ mod tests {
     fn reports(path: &Path) -> String {
         let err = toml::from_str::<toml::Value>(BODY).unwrap_err();
         let rich = toml_parse_error(&err, BODY, path);
-        let rich = match rich.downcast_ref::<MiseDiagnostic>() {
-            Some(diagnostic) => diagnostic.render().to_string(),
-            None => format!("{rich:?}"),
-        };
+        let rich = jdx_err::Renderer::new()
+            .color(jdx_err::ColorChoice::Never)
+            .render(&rich);
         format!("{rich}\n{:?}", hide_linked_source(err, BODY, path))
     }
 
@@ -547,9 +505,12 @@ mod tests {
         let err =
             toml::from_str::<std::collections::HashMap<String, Vec<String>>>(source).unwrap_err();
         let report = toml_parse_error(&err, source, Path::new("/project/.miserc.toml"));
-        match report.downcast_ref::<MiseDiagnostic>() {
-            Some(diagnostic) => diagnostic.render().to_string(),
-            None => format!("{report:#}"),
+        if report.labels().is_empty() {
+            format!("{report:#}")
+        } else {
+            jdx_err::Renderer::new()
+                .color(jdx_err::ColorChoice::Never)
+                .render(&report)
         }
     }
 

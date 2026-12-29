@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use eyre::{Context, Result, bail};
+use jdx_err::{Context, Result, bail};
 
 use super::{
     ProjectId, WorkspaceDiscoveryContext, WorkspaceProject, WorkspaceProvenance, WorkspaceProvider,
@@ -234,7 +234,7 @@ fn parse_go_mod(contents: &str) -> Result<GoMod> {
     }
 
     let module_path = module_path
-        .ok_or_else(|| eyre::eyre!("Go module metadata is missing a module directive"))?;
+        .ok_or_else(|| jdx_err::err!("Go module metadata is missing a module directive"))?;
     Ok(GoMod {
         module_path,
         requires,
@@ -251,7 +251,7 @@ pub fn local_replacements(contents: &str) -> Result<Vec<PathBuf>> {
             continue;
         };
         let path = required_module_path(target.trim())
-            .ok_or_else(|| eyre::eyre!("invalid Go replacement target"))?;
+            .ok_or_else(|| jdx_err::err!("invalid Go replacement target"))?;
         // Like Go's modfile.IsDirectoryPath, recognize Windows paths
         // even when preparing a PR on Unix. Drive-relative and rooted
         // replacements are not portable between checkouts.
@@ -350,7 +350,7 @@ fn unescape_go_string(value: &str) -> Result<String> {
         }
         let escape = characters
             .next()
-            .ok_or_else(|| eyre::eyre!("unterminated Go string escape"))?;
+            .ok_or_else(|| jdx_err::err!("unterminated Go string escape"))?;
         let escaped = match escape {
             'a' => '\u{0007}',
             'b' => '\u{0008}',
@@ -371,7 +371,7 @@ fn unescape_go_string(value: &str) -> Result<String> {
                     digits.push(
                         characters
                             .next()
-                            .ok_or_else(|| eyre::eyre!("incomplete octal Go string escape"))?,
+                            .ok_or_else(|| jdx_err::err!("incomplete octal Go string escape"))?,
                     );
                 }
                 decoded_character(&digits, 8)?
@@ -398,7 +398,7 @@ fn escape_character(
 fn decoded_character(digits: &str, radix: u32) -> Result<char> {
     let value = u32::from_str_radix(digits, radix)
         .wrap_err_with(|| format!("invalid Go string escape {digits:?}"))?;
-    char::from_u32(value).ok_or_else(|| eyre::eyre!("invalid Go character escape {digits:?}"))
+    char::from_u32(value).ok_or_else(|| jdx_err::err!("invalid Go character escape {digits:?}"))
 }
 
 fn strip_comment(line: &str) -> &str {

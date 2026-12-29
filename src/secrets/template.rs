@@ -356,8 +356,8 @@ pub(crate) enum TomlShape {
 fn each_string(
     value: &toml::Value,
     path: &str,
-    f: &mut dyn FnMut(&str, &str) -> eyre::Result<()>,
-) -> eyre::Result<()> {
+    f: &mut dyn FnMut(&str, &str) -> jdx_err::Result<()>,
+) -> jdx_err::Result<()> {
     match value {
         toml::Value::String(s) => f(path, s),
         toml::Value::Array(items) => {
@@ -392,10 +392,10 @@ pub(crate) fn check_toml_locations(
     shape: TomlShape,
     table: &toml::Table,
     file: &Path,
-) -> eyre::Result<()> {
-    let other = |path: &str, s: &str| -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
+    let other = |path: &str, s: &str| -> jdx_err::Result<()> {
         if has_secret_ref(s) {
-            eyre::bail!("{}", elsewhere_message(s, path, file));
+            jdx_err::bail!("{}", elsewhere_message(s, path, file));
         }
         Ok(())
     };
@@ -410,7 +410,7 @@ pub(crate) fn check_toml_locations(
                     }
                     ("env" | "vars", _) => each_string(value, key, &mut |_, s| {
                         if has_secret_ref(s) {
-                            eyre::bail!("{}", config_env_message(s, key, file));
+                            jdx_err::bail!("{}", config_env_message(s, key, file));
                         }
                         Ok(())
                     })?,
@@ -437,20 +437,20 @@ pub(crate) fn check_toml_locations(
 }
 
 /// One task's table (or its string and array shorthand).
-fn check_task(name: &str, task: &toml::Value, path: &str, file: &Path) -> eyre::Result<()> {
-    let in_run = |field: &str, value: &toml::Value| -> eyre::Result<()> {
+fn check_task(name: &str, task: &toml::Value, path: &str, file: &Path) -> jdx_err::Result<()> {
+    let in_run = |field: &str, value: &toml::Value| -> jdx_err::Result<()> {
         let field_path = format!("{path}.{field}");
         match value {
             toml::Value::Array(items) => {
                 for (i, item) in items.iter().enumerate() {
                     match item {
                         toml::Value::String(s) if has_secret_ref(s) => {
-                            eyre::bail!("{}", run_message(name, field, s))
+                            jdx_err::bail!("{}", run_message(name, field, s))
                         }
                         // `{ task = "b", env = { ... } }` and friends are not run text
                         other => each_string(other, &format!("{field_path}[{i}]"), &mut |p, s| {
                             if has_secret_ref(s) {
-                                eyre::bail!("{}", elsewhere_message(s, p, file));
+                                jdx_err::bail!("{}", elsewhere_message(s, p, file));
                             }
                             Ok(())
                         })?,
@@ -460,7 +460,7 @@ fn check_task(name: &str, task: &toml::Value, path: &str, file: &Path) -> eyre::
             }
             other => each_string(other, &field_path, &mut |_, s| {
                 if has_secret_ref(s) {
-                    eyre::bail!("{}", run_message(name, field, s));
+                    jdx_err::bail!("{}", run_message(name, field, s));
                 }
                 Ok(())
             }),
@@ -475,7 +475,7 @@ fn check_task(name: &str, task: &toml::Value, path: &str, file: &Path) -> eyre::
                     "env" => check_env(value, &format!("{path}.env"), file)?,
                     _ => each_string(value, &format!("{path}.{field}"), &mut |p, s| {
                         if has_secret_ref(s) {
-                            eyre::bail!("{}", elsewhere_message(s, p, file));
+                            jdx_err::bail!("{}", elsewhere_message(s, p, file));
                         }
                         Ok(())
                     })?,
@@ -488,10 +488,10 @@ fn check_task(name: &str, task: &toml::Value, path: &str, file: &Path) -> eyre::
 }
 
 /// A task's `env`: `K = "..."` and `K = { value = "..." }` are the legal places.
-fn check_env(env: &toml::Value, path: &str, file: &Path) -> eyre::Result<()> {
-    let strict = |p: &str, s: &str| -> eyre::Result<()> {
+fn check_env(env: &toml::Value, path: &str, file: &Path) -> jdx_err::Result<()> {
+    let strict = |p: &str, s: &str| -> jdx_err::Result<()> {
         if has_secret_ref(s) {
-            eyre::bail!("{}", elsewhere_message(s, p, file));
+            jdx_err::bail!("{}", elsewhere_message(s, p, file));
         }
         Ok(())
     };

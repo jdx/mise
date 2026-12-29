@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 
 use super::{display_arg, local_time};
 use crate::system::history::store::Trigger;
@@ -76,7 +76,7 @@ impl HistoryLs {
         }
         if let Some(trigger) = &self.trigger {
             let Some(trigger) = Trigger::parse(trigger) else {
-                eyre::bail!("unknown trigger {trigger:?}");
+                jdx_err::bail!("unknown trigger {trigger:?}");
             };
             entries.retain(|entry| entry.checkpoint.trigger == trigger);
         }

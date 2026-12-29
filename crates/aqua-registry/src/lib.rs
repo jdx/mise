@@ -34,7 +34,7 @@ pub enum AquaRegistryError {
     #[error("registry not available: {0}")]
     RegistryNotAvailable(String),
     #[error("template error: {0}")]
-    TemplateError(#[from] eyre::Error),
+    TemplateError(#[from] jdx_err::Error),
     #[error("yaml parse error: {0}")]
     YamlError(#[from] serde_saphyr::Error),
     #[error("io error: {0}")]

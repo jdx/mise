@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use eyre::{Result, WrapErr, ensure, eyre};
+use jdx_err::{Result, WrapErr, ensure, err};
 use mise_config::skills::SkillDecl;
 use mise_util::{yaml, yaml_merge};
 
@@ -39,7 +39,7 @@ pub(super) fn apply(skill_dir: &Path, decl: &SkillDecl) -> Result<()> {
 fn change(text: &str, decl: &SkillDecl) -> Result<String> {
     let (set, remove) = (&decl.frontmatter, &decl.frontmatter_remove);
     let (open, block, rest) = split(text)
-        .ok_or_else(|| eyre!("its SKILL.md does not start with a `---` frontmatter block"))?;
+        .ok_or_else(|| err!("its SKILL.md does not start with a `---` frontmatter block"))?;
     let crlf = open.ends_with("\r\n");
     let mut changed = block.replace("\r\n", "\n");
     // agents forgive some YAML that cannot be edited safely, such as an
@@ -50,7 +50,7 @@ fn change(text: &str, decl: &SkillDecl) -> Result<String> {
             true => "",
             false => "; change it with `patches` instead",
         };
-        eyre!("the frontmatter of its SKILL.md is not valid YAML{instead}: {e}")
+        err!("the frontmatter of its SKILL.md is not valid YAML{instead}: {e}")
     })?;
     if !set.is_empty() {
         let source = yaml::to_string(&to_yaml(&toml::Value::Table(set.clone())))?;
@@ -156,7 +156,7 @@ fn parse(text: &str) -> Result<yaml::Value> {
         return Ok(yaml::Value::Null);
     };
     yaml::from_str(&block.replace("\r\n", "\n"))
-        .map_err(|err| eyre!("could not parse its frontmatter: {err}"))
+        .map_err(|err| err!("could not parse its frontmatter: {err}"))
 }
 
 /// The opening `---` line, the YAML, and everything from the closing `---`.

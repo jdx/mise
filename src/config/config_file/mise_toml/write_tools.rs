@@ -603,7 +603,7 @@ fn is_tools_sorted(tools: &IndexMap<BackendArg, MiseTomlToolList>) -> bool {
 
 impl MiseToml {
     /// `ConfigFile::remove_tool` for a `mise.toml`: drops every key in `[tools]` that names `fa`.
-    pub(super) fn remove_tool_entry(&self, fa: &BackendArg) -> eyre::Result<()> {
+    pub(super) fn remove_tool_entry(&self, fa: &BackendArg) -> jdx_err::Result<()> {
         let mut tools = self.tools.lock().unwrap();
         tools.shift_remove(fa);
         let mut doc = self.doc_mut()?;
@@ -631,7 +631,7 @@ impl MiseToml {
         &self,
         ba: &BackendArg,
         mut versions: Vec<ToolRequest>,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         trace!("replacing versions {ba:?} {versions:?}");
         ensure_versions_are_not_templates(&self.path, ba, &versions)?;
         // A request only has its options rendered, whether it inherited them from a config entry

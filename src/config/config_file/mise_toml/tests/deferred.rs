@@ -97,7 +97,7 @@ fn test_trailing_brace_stays_apart_from_deferred_code() {
     ctx.insert("x", "a{");
     let mut backend_ctx = tera::Context::new();
     backend_ctx.insert("version", "1.2.3");
-    type Shield = fn(&str) -> eyre::Result<(String, Deferred)>;
+    type Shield = fn(&str) -> jdx_err::Result<(String, Deferred)>;
     for (input, shield, expected) in [
         (
             "{{ x }}{{ version | replace(from='.', to='_') }}",

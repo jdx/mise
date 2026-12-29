@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 fn main() -> Result<()> {
     codegen_daemon_presets()
@@ -26,7 +26,7 @@ fn codegen_daemon_presets() -> Result<()> {
         let value: toml::Value = toml::from_str(&content)?;
         for key in ["tool", "binary", "description"] {
             if value.get(key).and_then(toml::Value::as_str).is_none() {
-                return Err(eyre!("{}: missing {key}", path.display()));
+                return Err(err!("{}: missing {key}", path.display()));
             }
         }
         if value
@@ -39,7 +39,7 @@ fn codegen_daemon_presets() -> Result<()> {
                 .and_then(toml::Value::as_str)
                 .is_none()
         {
-            return Err(eyre!("{}: missing port or daemon.run", path.display()));
+            return Err(err!("{}: missing port or daemon.run", path.display()));
         }
         // Match the runtime Preset shape: a successful registry build must not
         // embed a preset that fails deserialization when first selected.
@@ -53,7 +53,7 @@ fn codegen_daemon_presets() -> Result<()> {
             .and_then(toml::Value::as_table)
             .is_some_and(|exports| exports.values().all(toml::Value::is_str));
         if !valid_port || !valid_options || !valid_exports {
-            return Err(eyre!(
+            return Err(err!(
                 "{}: invalid preset port, options, or exports",
                 path.display()
             ));
@@ -77,7 +77,7 @@ fn codegen_daemon_presets() -> Result<()> {
 /// detection, typed options, and initialization steps. A preset that passes here
 /// deserializes into the runtime `Preset` struct.
 fn validate_daemon_preset(path: &Path, value: &toml::Value) -> Result<()> {
-    let bad = |msg: &str| eyre!("{}: {msg}", path.display());
+    let bad = |msg: &str| err!("{}: {msg}", path.display());
     let version = value
         .get("version")
         .and_then(toml::Value::as_table)

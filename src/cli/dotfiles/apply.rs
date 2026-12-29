@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::Result;
 use indexmap::IndexMap;
+use jdx_err::Result;
 
 use crate::config::{Config, Settings};
 use crate::path::PathExt;
@@ -103,7 +103,7 @@ impl DotfilesApply {
         // orphans belong to no configured target, so a prune cannot be
         // narrowed to some; like `unapply --group`, it refuses targets
         if self.prune && !self.targets.is_empty() {
-            eyre::bail!(
+            jdx_err::bail!(
                 "--prune removes orphaned files of every group and cannot be combined with target arguments"
             );
         }

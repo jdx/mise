@@ -12,7 +12,7 @@
 
 use std::io::{Read, Write};
 
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 
 /// The TPM behind the kernel's resource manager, which several programs can
 /// use at once.
@@ -322,7 +322,7 @@ fn describe(code: u32) -> String {
 fn pad(bytes: &[u8], size: usize) -> Result<Vec<u8>> {
     let zeros = size
         .checked_sub(bytes.len())
-        .ok_or_else(|| eyre!("the TPM gave a number that is too long"))?;
+        .ok_or_else(|| err!("the TPM gave a number that is too long"))?;
     Ok([&vec![0; zeros], bytes].concat())
 }
 
@@ -367,7 +367,7 @@ impl<'a> Reader<'a> {
         let (bytes, rest) = self
             .0
             .split_at_checked(length)
-            .ok_or_else(|| eyre!("the TPM's answer ends too early"))?;
+            .ok_or_else(|| err!("the TPM's answer ends too early"))?;
         self.0 = rest;
         Ok(bytes)
     }

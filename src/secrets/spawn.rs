@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 
 use super::{SecretName, SecretValue};
 use crate::env_diff::EnvMap;
@@ -164,7 +164,7 @@ impl SpawnSecrets {
     pub(crate) fn ensure_settable(&self, who: &str) -> Result<()> {
         for (key, value) in &self.env {
             if value.expose().contains('\0') {
-                eyre::bail!(
+                jdx_err::bail!(
                     "{who}: {key} contains a NUL byte, which an environment variable cannot hold"
                 );
             }

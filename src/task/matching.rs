@@ -7,9 +7,9 @@ use super::task_sources::TaskOutputsExt;
 use crate::config;
 use crate::config::env_directive::{EnvDirective, Rendered};
 use crate::fuzzy::{FuzzyMatcher, FuzzyPattern};
-use eyre::{Result, bail, eyre};
 use globset::{GlobBuilder, GlobMatcher};
 use itertools::Itertools;
+use jdx_err::{Result, bail, err};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
@@ -279,7 +279,7 @@ pub(super) fn match_tasks_with_context(
             }
         }
 
-        return Err(eyre!(err_msg));
+        return Err(err!(err_msg));
     };
 
     Ok(matches)
@@ -402,10 +402,10 @@ where
             let project_matcher = GlobBuilder::new(project_pattern)
                 .literal_separator(false)
                 .build()
-                .map_err(|err| eyre!("invalid workspace task pattern {pat:?}: {err}"))?
+                .map_err(|err| err!("invalid workspace task pattern {pat:?}: {err}"))?
                 .compile_matcher();
             let task_matcher = task_name_glob(task_pattern)
-                .map_err(|err| eyre!("invalid workspace task pattern {pat:?}: {err}"))?;
+                .map_err(|err| err!("invalid workspace task pattern {pat:?}: {err}"))?;
             return Ok(self
                 .iter()
                 .filter(|(name, _)| {

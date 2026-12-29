@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 
 use super::identity::{DIGEST_CHARS, Digest, InstallIdentity, SHORT_CHARS};
 use super::label::label_for;
@@ -197,7 +197,7 @@ impl Catalog {
             }
             len += 2;
         }
-        eyre::bail!(
+        jdx_err::bail!(
             "could not allocate an install directory for {}",
             identity.backend
         )
@@ -534,7 +534,7 @@ pub(crate) fn read_receipt(install_dir: &Path) -> Option<Receipt> {
 /// Write the receipt for a finished (or in-progress) installation.
 pub(crate) fn write_receipt(install_dir: &Path, receipt: &Receipt) -> Result<()> {
     let path = receipt_path(install_dir)
-        .ok_or_else(|| eyre::eyre!("{} is not an installation", install_dir.display()))?;
+        .ok_or_else(|| jdx_err::err!("{} is not an installation", install_dir.display()))?;
     write_file(&path, toml::to_string_pretty(receipt)?)?;
     // An earlier mise's receipt of this installation would put itself on `PATH`
     // and take precedence. One naming another directory is not this one's to

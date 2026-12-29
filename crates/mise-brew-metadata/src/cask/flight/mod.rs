@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 use serde_json::Value;
 
 use super::{helpers::*, model::*, types::*};
@@ -22,7 +22,7 @@ pub(super) fn parse_flight_steps(
         return Ok(None);
     };
     let groups = metadata.as_array().ok_or_else(|| {
-        eyre!(
+        err!(
             "brew-cask:{}: unsupported {kind} metadata format",
             cask.token
         )
@@ -30,7 +30,7 @@ pub(super) fn parse_flight_steps(
     let mut steps = Vec::new();
     for group in groups {
         let group = group.as_object().ok_or_else(|| {
-            eyre!(
+            err!(
                 "brew-cask:{}: unsupported {kind} metadata format",
                 cask.token
             )
@@ -40,7 +40,7 @@ pub(super) fn parse_flight_steps(
             .get("steps")
             .and_then(Value::as_array)
             .ok_or_else(|| {
-                eyre!(
+                err!(
                     "brew-cask:{}: unsupported {kind} metadata format",
                     cask.token
                 )

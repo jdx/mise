@@ -5,8 +5,8 @@
 //! ordered. Any other tag is selected only by naming it in full, so no ordering
 //! is assumed of pre-release suffixes or names.
 
-use eyre::{Result, WrapErr, bail, eyre};
 use heck::ToKebabCase;
+use jdx_err::{Result, WrapErr, bail, err};
 
 use super::{
     PluginSource, PluginTable, git_plugin_drift, local_plugin_source_path,
@@ -158,7 +158,7 @@ fn parse_tags(listing: &str) -> Vec<Release> {
 /// The release `spec` selects from the repository now.
 pub async fn resolve(url: &str, spec: &PluginVersion) -> Result<Release> {
     select(&remote_tags(url).await?, spec).ok_or_else(|| {
-        eyre!(
+        err!(
             "no tag matches version {} with prefix {:?}",
             spec.version,
             spec.version_prefix.as_deref().unwrap_or_default()

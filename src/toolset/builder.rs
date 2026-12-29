@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::daemons::glue::DaemonSetExt;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 
 use crate::args::{BackendArg, ToolArg};
 use crate::config::config_file::EffectiveToolRequests;
@@ -260,7 +260,7 @@ impl ToolsetBuilder {
         }
     }
 
-    fn load_config_files(&self, config: &Arc<Config>, ts: &mut Toolset) -> eyre::Result<()> {
+    fn load_config_files(&self, config: &Arc<Config>, ts: &mut Toolset) -> jdx_err::Result<()> {
         let config_files = self.config_files.as_ref().unwrap_or(&config.config_files);
 
         // highest priority first, so only the requests that take effect count
@@ -349,7 +349,7 @@ impl ToolsetBuilder {
         Ok(())
     }
 
-    fn load_runtime_overrides(&self, ts: &mut Toolset, env: EnvMap) -> eyre::Result<()> {
+    fn load_runtime_overrides(&self, ts: &mut Toolset, env: EnvMap) -> jdx_err::Result<()> {
         measure!("toolset_builder::build::load_runtime_env", {
             self.load_runtime_env(ts, env)?;
         });
@@ -359,7 +359,7 @@ impl ToolsetBuilder {
         Ok(())
     }
 
-    fn load_runtime_env(&self, ts: &mut Toolset, env: EnvMap) -> eyre::Result<()> {
+    fn load_runtime_env(&self, ts: &mut Toolset, env: EnvMap) -> jdx_err::Result<()> {
         if self.scope == ConfigScope::LocalOnly || self.skip_runtime_env {
             // LocalOnly excludes env-based tool versions (MISE_*_VERSION).
             return Ok(());
@@ -523,7 +523,7 @@ impl ToolsetBuilder {
         }
     }
 
-    fn load_runtime_args(&self, ts: &mut Toolset) -> eyre::Result<()> {
+    fn load_runtime_args(&self, ts: &mut Toolset) -> jdx_err::Result<()> {
         for (_, args) in self.args.iter().into_group_map_by(|arg| arg.ba.clone()) {
             let mut arg_ts = Toolset::new(ToolSource::Argument);
             let configured = ts

@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eyre::{Result, bail};
 use itertools::Itertools;
+use jdx_err::{Result, bail};
 
 use crate::config::config_file::config_root::{config_root, nested_root_project};
 use crate::config::settings::SettingsExt;

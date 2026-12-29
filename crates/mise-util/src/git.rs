@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use duct::Expression;
-use eyre::{Result, WrapErr, eyre};
 use gix::{self};
+use jdx_err::{Result, WrapErr, err};
 use once_cell::sync::OnceCell;
 use path_absolutize::Absolutize;
 use xx::file;
@@ -93,7 +93,7 @@ impl Git {
             Some(gitref) => {
                 let remote_ref_kind = self.remote_ref_kind(&gitref)?;
                 if remote_ref_kind.is_none() && looks_like_abbreviated_sha(&gitref) {
-                    return Err(eyre!(
+                    return Err(err!(
                         "{gitref} is not a branch or tag on the remote, and abbreviated commit SHAs are not supported; use the full commit SHA"
                     ));
                 }
@@ -164,9 +164,9 @@ impl Git {
             .stdout_capture()
             .unchecked()
             .run()
-            .map_err(|err| eyre!("git failed: {cmd:?} {err:#}"))?;
+            .map_err(|err| err!("git failed: {cmd:?} {err:#}"))?;
         if !res.status.success() {
-            return Err(eyre!(
+            return Err(err!(
                 "git failed: {cmd:?} {}",
                 String::from_utf8_lossy(&res.stdout)
             ));
@@ -190,7 +190,7 @@ impl Git {
         }
         let head = self.current_sha()?;
         if !head.eq_ignore_ascii_case(gitref) {
-            return Err(eyre!(
+            return Err(err!(
                 "{gitref} is not a commit in {}: git checked out {head}",
                 self.dir.display()
             ));
@@ -210,13 +210,13 @@ impl Git {
                 if res.status.success() {
                     Ok(())
                 } else {
-                    Err(eyre!(
+                    Err(err!(
                         "git failed: {cmd:?} {}",
                         String::from_utf8_lossy(&res.stdout)
                     ))
                 }
             }
-            Err(err) => Err(eyre!("git failed: {cmd:?} {err:#}")),
+            Err(err) => Err(err!("git failed: {cmd:?} {err:#}")),
         };
         debug!("updating {} to {} with git", self.dir.display(), gitref);
 
@@ -427,13 +427,13 @@ impl Git {
                 if res.status.success() {
                     Ok(())
                 } else {
-                    Err(eyre!(
+                    Err(err!(
                         "git failed: {cmd:?} {}",
                         String::from_utf8_lossy(&res.stdout)
                     ))
                 }
             }
-            Err(err) => Err(eyre!("git failed: {cmd:?} {err:#}")),
+            Err(err) => Err(err!("git failed: {cmd:?} {err:#}")),
         };
 
         exec(
@@ -465,7 +465,7 @@ impl Git {
             let head = repo.head()?;
             let sha = head
                 .id()
-                .ok_or_else(|| eyre::eyre!("repository {} has no commit at HEAD", dir.display()))?
+                .ok_or_else(|| jdx_err::err!("repository {} has no commit at HEAD", dir.display()))?
                 .to_string();
             debug!("current sha for {dir:?}: {sha}");
             return Ok(sha);
@@ -479,9 +479,9 @@ impl Git {
         let dir = &self.dir;
         if let Ok(repo) = self.repo() {
             let head = repo.head()?;
-            let id = head
-                .id()
-                .ok_or_else(|| eyre::eyre!("repository {} has no commit at HEAD", dir.display()))?;
+            let id = head.id().ok_or_else(|| {
+                jdx_err::err!("repository {} has no commit at HEAD", dir.display())
+            })?;
             let sha = id.to_string()[..7].to_string();
             debug!("current sha for {dir:?}: {sha}");
             return Ok(sha);
@@ -559,10 +559,7 @@ impl Git {
             .unchecked();
         let res = cmd.run()?;
         if !res.status.success() {
-            return Err(eyre!(
-                "git failed: {}",
-                String::from_utf8_lossy(&res.stdout)
-            ));
+            return Err(err!("git failed: {}", String::from_utf8_lossy(&res.stdout)));
         }
         Ok(())
     }
@@ -618,7 +615,7 @@ impl Git {
         self.dir.join(".git").is_dir()
     }
 
-    pub fn get_root() -> eyre::Result<PathBuf> {
+    pub fn get_root() -> jdx_err::Result<PathBuf> {
         Ok(cmd!("git", "rev-parse", "--show-toplevel")
             .read()?
             .trim()
@@ -833,7 +830,7 @@ impl Git {
         )?))
     }
 
-    pub fn get_path<P: AsRef<Path>>(path: P) -> eyre::Result<PathBuf> {
+    pub fn get_path<P: AsRef<Path>>(path: P) -> jdx_err::Result<PathBuf> {
         let root = Self::get_root()?;
         let path = cmd!("git", "-C", &root, "rev-parse", "--git-path", path.as_ref()).read()?;
         let path = PathBuf::from(path.trim());
@@ -852,7 +849,7 @@ fn validate_revisions(base: &str, head: &str) -> Result<()> {
 
 fn validate_revision(name: &str, revision: &str) -> Result<()> {
     if revision.is_empty() || revision.starts_with('-') || revision.contains('\0') {
-        return Err(eyre!("invalid Git {name} revision {revision:?}"));
+        return Err(err!("invalid Git {name} revision {revision:?}"));
     }
     Ok(())
 }
@@ -2052,9 +2049,9 @@ impl GitPlumbing {
         let parent = self
             .git_dir
             .parent()
-            .ok_or_else(|| eyre!("a repository needs a parent directory"))?;
+            .ok_or_else(|| err!("a repository needs a parent directory"))?;
         if backup.exists() {
-            eyre::bail!("{} already exists", crate::file::display_path(backup));
+            jdx_err::bail!("{} already exists", crate::file::display_path(backup));
         }
         let staging = tempfile::tempdir_in(parent)?;
         let fresh = Self::new(staging.path().join("repo.git"));
@@ -2126,7 +2123,7 @@ impl GitPlumbing {
         let status = child.wait()?;
         read?;
         if !complete && !status.success() {
-            eyre::bail!("failed to inspect Git blob {oid}");
+            jdx_err::bail!("failed to inspect Git blob {oid}");
         }
         Ok(bytes == prefix)
     }
@@ -2162,7 +2159,7 @@ impl GitPlumbing {
     /// and aliases still cannot act on mise's repository because only
     /// plumbing runs here. Prompts are disabled when nobody is attending.
     pub fn network_output(&self, call: PlumbingCall<'_>) -> Result<std::process::Output> {
-        eyre::ensure!(
+        jdx_err::ensure!(
             call.work_tree.is_none()
                 && call.index_file.is_none()
                 && call.stdin.is_none()
@@ -2170,7 +2167,7 @@ impl GitPlumbing {
             "network Git calls do not accept a work tree, alternate index, stdin, or environment overrides"
         );
         let git =
-            plumbing_binary().ok_or_else(|| eyre!("no unattended git executable is available"))?;
+            plumbing_binary().ok_or_else(|| err!("no unattended git executable is available"))?;
         let mut cmd = std::process::Command::new(git);
         sanitize_git_command(&mut cmd);
         if !console::user_attended_stderr() {
@@ -2205,7 +2202,7 @@ impl GitPlumbing {
 
     fn base_command(&self) -> Result<std::process::Command> {
         let git =
-            plumbing_binary().ok_or_else(|| eyre!("no unattended git executable is available"))?;
+            plumbing_binary().ok_or_else(|| err!("no unattended git executable is available"))?;
         let mut cmd = std::process::Command::new(git);
         sanitize_git_command(&mut cmd);
         // Internal object and ref operations must not inherit configuration
@@ -2309,7 +2306,7 @@ fn run_plumbing(cmd: std::process::Command, stdin: Option<&[u8]>) -> Result<Vec<
     let output = spawn_plumbing(cmd, stdin)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(eyre!(
+        return Err(err!(
             "{describe} failed ({}): {}",
             output.status,
             stderr.trim()
@@ -2333,7 +2330,7 @@ fn sparse_patterns(path: &Path) -> Result<String> {
         let name = part
             .to_str()
             .filter(|s| !s.contains(['\r', '\n']))
-            .ok_or_else(|| eyre!("path cannot be represented by a sparse checkout pattern"))?;
+            .ok_or_else(|| err!("path cannot be represented by a sparse checkout pattern"))?;
         patterns.push_str(&prefix);
         patterns.push_str(".gitattributes\n");
         for ch in name.chars() {

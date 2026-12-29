@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 
 use std::collections::BTreeSet;
 
@@ -422,7 +422,7 @@ impl Store {
                 {
                     let carried = |index: usize| streams.carry.contains(&index);
                     if let Some(refusal) = home_state.refusal(repo, parent, &walk, &carried)? {
-                        eyre::bail!(refusal);
+                        jdx_err::bail!(refusal);
                     }
                 }
                 if parent_commit.is_none() {
@@ -621,7 +621,7 @@ impl Store {
                         kept_saved = kept;
                         let mut manifest = super::manifest::Manifest::read(repo, &composed)?
                             .ok_or_else(|| {
-                                eyre::eyre!("captured tree is missing enrollment metadata")
+                                jdx_err::err!("captured tree is missing enrollment metadata")
                             })?;
                         manifest.capture_permissions(&walk.entries, &modes)?;
                         let mut composed = manifest.write(repo, &composed)?;
@@ -1753,7 +1753,7 @@ fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverag
     unreadable.sort_unstable();
     unreadable.dedup();
     if !unreadable.is_empty() {
-        eyre::bail!(
+        jdx_err::bail!(
             "--rehome could not read {} in the new home; make {} readable and run it again",
             unreadable.join(", "),
             if unreadable.len() == 1 { "it" } else { "them" },
@@ -1769,7 +1769,7 @@ fn rehome_read_everything(walk: &super::tracked::Walk, coverage: &store::Coverag
     stopped.sort_unstable();
     stopped.dedup();
     if !stopped.is_empty() {
-        eyre::bail!(
+        jdx_err::bail!(
             "--rehome did not read all of {} in the new home; exclude what should not be saved (`mise dotfiles exclude`) and run it again",
             stopped.join(", "),
         );
@@ -1798,7 +1798,7 @@ fn rehome_kept_nothing_saved(kept: &[store::PathReason]) -> Result<()> {
     old.dedup();
     if !old.is_empty() {
         let them = if old.len() == 1 { "it" } else { "them" };
-        eyre::bail!(
+        jdx_err::bail!(
             "--rehome could not save {} from the new home and would keep the version saved from the old home; exclude {them} or make {them} saveable, and run it again",
             old.join(", "),
         );
@@ -1837,7 +1837,7 @@ fn rehome_keeps_everything(
     }
     if !missing.is_empty() {
         let them = if missing.len() == 1 { "it" } else { "them" };
-        eyre::bail!(
+        jdx_err::bail!(
             "--rehome would record {} as deleted: history saved {them} from the old home, and the new home does not have {them}; copy {them} into {} and run it again",
             missing.join(", "),
             super::sync::layout::Roots::current().home.display(),
@@ -1886,7 +1886,7 @@ fn retain_omitted(
             continue;
         }
         if entry.policy.encrypt && !repo.blob_starts_with(&file.oid, b"mise-encrypted-file-v1\n")? {
-            eyre::bail!(
+            jdx_err::bail!(
                 "cannot retain an unreadable plaintext version of newly encrypted {}",
                 display_path(path)
             );

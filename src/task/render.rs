@@ -11,9 +11,9 @@ use crate::config::Config;
 use crate::env_diff::EnvMap;
 use crate::task::task_script_parser::TaskScriptParser;
 use crate::tera::{TeraEngine, contains_template_syntax, get_tera, render_str};
-use eyre::{Result, eyre};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use jdx_err::{Result, err};
 use mise_config::task::{NamedLock, RunEntry, TaskDaemons, TaskLock, TaskToolValue};
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -165,7 +165,7 @@ impl Task {
                     .parse_usage_spec_with_vars(config, cwd.clone(), env, extras.clone())
                     .await
                     .map_err(|retry_err| {
-                        eyre!("{retry_err}\n\nthe task's usage spec also failed to load:\n{err}")
+                        err!("{retry_err}\n\nthe task's usage spec also failed to load:\n{err}")
                     })?;
                 warn!("{err}");
                 fallback
@@ -362,7 +362,7 @@ impl Task {
             for lock in names.iter() {
                 if contains_template_syntax(&lock.name) {
                     let rendered = render_str(&mut tera, &lock.name, &tera_ctx)?;
-                    TaskLock::validate_name(&rendered).map_err(|e| eyre!("{}: {e}", self.name))?;
+                    TaskLock::validate_name(&rendered).map_err(|e| err!("{}: {e}", self.name))?;
                     rendered_names.push(NamedLock {
                         name: rendered,
                         ..lock.clone()

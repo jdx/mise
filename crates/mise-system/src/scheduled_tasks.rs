@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use eyre::{Result, bail, eyre};
 use indexmap::IndexMap;
+use jdx_err::{Result, bail, err};
 
 const SCHTASKS_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -292,7 +292,7 @@ fn service_lock(name: &str) -> Result<fslock::LockFile> {
         .join(format!("{name}.lock"));
     mise_util::lock_file::LockFile::at(&path)
         .try_lock()?
-        .ok_or_else(|| eyre!("another command is changing user service '{name}'; retry shortly"))
+        .ok_or_else(|| err!("another command is changing user service '{name}'; retry shortly"))
 }
 
 /// One file per launch, named by its digest and never rewritten in place.
@@ -679,7 +679,7 @@ async fn query(task: &str) -> Result<Option<Query>> {
         .kill_on_drop(true);
     let output = tokio::time::timeout(SCHTASKS_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| eyre!("querying scheduled task {task} timed out"))??;
+        .map_err(|_| err!("querying scheduled task {task} timed out"))??;
     if !output.status.success() {
         bail!(
             "querying scheduled task {task} failed: {}",
@@ -729,7 +729,7 @@ async fn schtasks_output(args: &[String]) -> Result<(std::process::ExitStatus, S
         .kill_on_drop(true);
     let output = tokio::time::timeout(SCHTASKS_TIMEOUT, cmd.output())
         .await
-        .map_err(|_| eyre!("`schtasks {}` timed out", shell_words::join(args)))??;
+        .map_err(|_| err!("`schtasks {}` timed out", shell_words::join(args)))??;
     let printed = [
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),

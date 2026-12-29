@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr, bail, ensure};
 use itertools::Itertools;
+use jdx_err::{Result, WrapErr, bail, ensure};
 use serde::Deserialize;
 
 use super::super::DepsUpgrade;

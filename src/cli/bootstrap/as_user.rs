@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 
 use super::{BootstrapFollowUp, BootstrapPart, bootstrap_part_name};
 use crate::config::{Config, Settings};
@@ -575,11 +575,11 @@ pub(super) fn run_part_deferring(
     user: &BootstrapUser,
     part: BootstrapPart,
     flags: PartFlags,
-) -> Result<Option<eyre::Report>> {
+) -> Result<Option<jdx_err::Report>> {
     let name = bootstrap_part_name(&part);
     match run_part_status(user, part, flags)? {
         0 => Ok(None),
-        DEFERRED_EXIT_CODE => Ok(Some(eyre::eyre!(
+        DEFERRED_EXIT_CODE => Ok(Some(jdx_err::err!(
             "bootstrap {name} as {} left settings unapplied; see the errors above",
             user.name
         ))),
@@ -642,7 +642,7 @@ fn run_status(
     prepare(&mut command);
     let mut child = command.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::PermissionDenied {
-            eyre::eyre!(
+            jdx_err::err!(
                 "{} cannot run {}; install mise where every account can run it, such as /usr/local/bin/mise",
                 user.name,
                 std::env::current_exe()
@@ -650,7 +650,7 @@ fn run_status(
                     .unwrap_or_else(|_| "mise".to_string())
             )
         } else {
-            eyre::eyre!("running mise as {}: {err}", user.name)
+            jdx_err::err!("running mise as {}: {err}", user.name)
         }
     })?;
     let stdin = child.stdin.take().expect("stdin is piped");
@@ -664,7 +664,7 @@ fn run_status(
     let status = child.wait().wrap_err("running mise bootstrap")?;
     let written = writer
         .join()
-        .unwrap_or_else(|_| Err(eyre::eyre!("copying the configuration panicked")));
+        .unwrap_or_else(|_| Err(jdx_err::err!("copying the configuration panicked")));
     let code = status
         .code()
         .filter(|code| [0, DEFERRED_EXIT_CODE, WAITING_EXIT_CODE].contains(code));

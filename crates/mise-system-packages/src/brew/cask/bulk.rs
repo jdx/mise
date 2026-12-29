@@ -1,6 +1,6 @@
 //! Casks from the bulk index (`super::super::bulk`).
 
-use eyre::Result;
+use jdx_err::Result;
 
 use super::super::bulk;
 use super::Cask;

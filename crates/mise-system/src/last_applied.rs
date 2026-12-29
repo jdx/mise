@@ -15,8 +15,8 @@
 
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
+use jdx_err::{Result, WrapErr};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 

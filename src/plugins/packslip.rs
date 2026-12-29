@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 use std::sync::Arc;
 
-use eyre::{Result, WrapErr, bail, ensure};
+use jdx_err::{Result, WrapErr, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::args::BackendArg;
@@ -111,7 +111,7 @@ pub(crate) async fn install(
 ) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| eyre::eyre!("plugin path has no parent"))?;
+        .ok_or_else(|| jdx_err::err!("plugin path has no parent"))?;
     file::create_dir_all(parent)?;
     let staging = tempfile::Builder::new()
         .prefix(".packslip-")
@@ -397,7 +397,7 @@ mod tests {
                 std::fs::read_to_string(plugin.join("metadata.lua")).unwrap(),
                 "new"
             );
-            eyre::bail!("pin write failed")
+            jdx_err::bail!("pin write failed")
         });
         assert!(result.is_err());
         assert_eq!(

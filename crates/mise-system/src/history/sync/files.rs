@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
-use eyre::{Result, WrapErr, bail};
+use jdx_err::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{layout, reconcile::Object};
@@ -276,7 +276,7 @@ pub(crate) fn decrypt(
     interactive: bool,
 ) -> Result<Object> {
     let outer = envelope(repo, object, agecrypt::MAX_ENCRYPTED_BYTES)?
-        .ok_or_else(|| eyre::eyre!("missing encrypted file envelope: {path}"))?;
+        .ok_or_else(|| jdx_err::err!("missing encrypted file envelope: {path}"))?;
     if control_file(path) {
         bail!("setup configuration itself cannot be encrypted: {path}");
     }
@@ -398,7 +398,7 @@ fn parse_recipients(
         .iter()
         .map(|recipient| {
             agecrypt::parse_recipient_mode(recipient, interactive)?
-                .ok_or_else(|| eyre::eyre!("invalid age recipient: {recipient}"))
+                .ok_or_else(|| jdx_err::err!("invalid age recipient: {recipient}"))
         })
         .collect()
 }

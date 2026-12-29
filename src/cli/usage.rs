@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use eyre::Result;
+use jdx_err::Result;
 
 /// Generate a usage CLI spec
 ///

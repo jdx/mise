@@ -1,4 +1,4 @@
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 use regex::Regex;
 use std::sync::LazyLock as Lazy;
 

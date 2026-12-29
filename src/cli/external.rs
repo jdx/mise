@@ -1,4 +1,4 @@
-use eyre::Result;
+use jdx_err::Result;
 use std::collections::HashMap;
 use std::sync::LazyLock as Lazy;
 

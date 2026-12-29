@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 
-use eyre::{Result, bail};
 use indexmap::IndexSet;
+use jdx_err::{Result, bail};
 use petgraph::Direction;
 use petgraph::algo::is_cyclic_directed;
 use petgraph::stable_graph::{NodeIndex, StableGraph};

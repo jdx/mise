@@ -1,6 +1,6 @@
 //! Editing `[env]` in a `mise.toml`, as `mise set` and `mise unset` do.
 
-use eyre::{WrapErr, bail, eyre};
+use jdx_err::{WrapErr, bail, err};
 use serde::Deserialize;
 use std::path::Path;
 use toml_edit::{DocumentMut, Entry, InlineTable, Item, Key, TableLike, Value, table};
@@ -12,7 +12,7 @@ use super::edit::set_value_decor;
 use super::{EnvList, MiseToml};
 
 impl MiseToml {
-    pub fn update_env<V: Into<Value>>(&mut self, key: &str, value: V) -> eyre::Result<()> {
+    pub fn update_env<V: Into<Value>>(&mut self, key: &str, value: V) -> jdx_err::Result<()> {
         self.set_env_item(key, toml_edit::value(value))
     }
 
@@ -31,7 +31,7 @@ impl MiseToml {
     ///
     /// A `.` in `key` descends into a nested table, unless a group has an entry named exactly
     /// `key`. Fails, leaving the document as it was, when mise could not load the result.
-    fn set_env_item(&mut self, key: &str, item: Item) -> eyre::Result<()> {
+    fn set_env_item(&mut self, key: &str, item: Item) -> jdx_err::Result<()> {
         let path = &self.path;
         self.edit_doc(|doc| {
             let mut groups = env_tables_mut(doc, path)?;
@@ -58,7 +58,7 @@ impl MiseToml {
                 },
             };
             group.set(key, item).map_err(|part| {
-                eyre!(
+                err!(
                     "cannot set {key} in {}: `{part}` is not a table",
                     display_path(path)
                 )
@@ -80,7 +80,7 @@ impl MiseToml {
         key: &str,
         value: &str,
         format: Option<AgeFormat>,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         // Create the age inline table
         let mut outer_table = InlineTable::new();
 
@@ -111,7 +111,7 @@ impl MiseToml {
     ///
     /// Taking a key out of a nested table can leave something mise refuses to load, such as a
     /// variable with options and no value. That fails, leaving the document as it was.
-    pub fn remove_env(&mut self, key: &str) -> eyre::Result<()> {
+    pub fn remove_env(&mut self, key: &str) -> jdx_err::Result<()> {
         let path = &self.path;
         self.edit_doc(|doc| {
             let mut groups = env_tables_mut(doc, path)?;
@@ -298,7 +298,7 @@ fn last_value_decor(table: &mut dyn TableLike) -> Option<&mut toml_edit::Decor> 
 /// `env` is either one table (`[env]`, or `env = { .. }`) or a list of them (`[[env]]`, or
 /// `env = [{ .. }, { .. }]`), and is created as an empty `[env]` when the file has none. Any
 /// other shape is one mise would not have loaded, and is reported instead of edited.
-fn env_tables_mut<'a>(doc: &'a mut DocumentMut, path: &Path) -> eyre::Result<Vec<EnvTable<'a>>> {
+fn env_tables_mut<'a>(doc: &'a mut DocumentMut, path: &Path) -> jdx_err::Result<Vec<EnvTable<'a>>> {
     match doc.entry("env").or_insert_with(table) {
         Item::Table(table) => Ok(vec![EnvTable {
             table,

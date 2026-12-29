@@ -52,7 +52,7 @@ async fn preflight_system_deps_inner(
     versions: &[ToolRequest],
     opts: &InstallOptions,
     mode: SystemDepsMode,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     // Collect declared deps per tool, deduping backends (multiple versions of
     // one tool share a backend and its declarations).
     let mut seen_backends = IndexSet::new();

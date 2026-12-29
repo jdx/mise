@@ -130,7 +130,7 @@ pub(super) fn acquire<T>(
     root: &Path,
     identity: &str,
     mut fill: impl FnMut(&Path, Fill) -> Result<T, BuildError>,
-) -> eyre::Result<(Hold, T)> {
+) -> jdx_err::Result<(Hold, T)> {
     let dir = root.join(SLOTS);
     super::super::runtime::private_dir(&root.join("runtime"))?;
     super::super::runtime::private_dir(&dir)?;
@@ -218,7 +218,7 @@ pub(super) fn acquire<T>(
             break;
         }
     }
-    eyre::bail!(
+    jdx_err::bail!(
         "could not keep flake shell inputs in {}: every slot is in use",
         dir.display()
     )
@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_reuses_its_slot_and_others_never_replace_one_in_use() -> eyre::Result<()> {
+    fn a_shell_reuses_its_slot_and_others_never_replace_one_in_use() -> jdx_err::Result<()> {
         let root = root();
         let (a, first) = acquire(root.path(), "a", shell("a"))?;
         drop(a);
@@ -450,7 +450,7 @@ mod tests {
 
     /// As in a terminal whose files macOS labels.
     #[test]
-    fn a_shell_whose_inputs_can_not_be_verified_gets_new_ones() -> eyre::Result<()> {
+    fn a_shell_whose_inputs_can_not_be_verified_gets_new_ones() -> jdx_err::Result<()> {
         let root = root();
         let mut calls = Vec::new();
         let mut open = || {
@@ -497,7 +497,8 @@ mod tests {
     }
 
     #[test]
-    fn slots_are_replaced_least_recently_filled_first_beyond_the_kept_number() -> eyre::Result<()> {
+    fn slots_are_replaced_least_recently_filled_first_beyond_the_kept_number() -> jdx_err::Result<()>
+    {
         let root = root();
         let mut used = Vec::new();
         for name in ["a", "b", "c", "d"] {
@@ -511,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_whose_record_was_replaced_counts_as_filled_then() -> eyre::Result<()> {
+    fn a_slot_whose_record_was_replaced_counts_as_filled_then() -> jdx_err::Result<()> {
         let root = root();
         let mut used = Vec::new();
         for name in ["a", "b", "c", "d"] {
@@ -530,15 +531,15 @@ mod tests {
     }
 
     #[test]
-    fn idle_slots_beyond_the_kept_number_are_emptied() -> eyre::Result<()> {
+    fn idle_slots_beyond_the_kept_number_are_emptied() -> jdx_err::Result<()> {
         let root = root();
         let dir = root.path().join(SLOTS);
         // Six shells at once need six slots.
         let holds = ["a", "b", "c", "d", "e", "f"]
             .into_iter()
             .map(|name| acquire(root.path(), name, shell(name)))
-            .collect::<eyre::Result<Vec<_>>>()?;
-        let filled = |dir: &Path| -> eyre::Result<usize> {
+            .collect::<jdx_err::Result<Vec<_>>>()?;
+        let filled = |dir: &Path| -> jdx_err::Result<usize> {
             Ok(slots(dir)?
                 .into_iter()
                 .filter(|&n| Slot::new(dir, n).id.exists())
@@ -560,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_that_a_record_names_stays_until_no_other_is_left() -> eyre::Result<()> {
+    fn a_slot_that_a_record_names_stays_until_no_other_is_left() -> jdx_err::Result<()> {
         let root = root();
         let dir = root.path().join(SLOTS);
         for name in ["a", "b", "c", "d"] {
@@ -582,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn a_filled_slot_is_held_for_its_own_inputs_only() -> eyre::Result<()> {
+    fn a_filled_slot_is_held_for_its_own_inputs_only() -> jdx_err::Result<()> {
         let root = root();
         let (first, inputs) = acquire(root.path(), "a", shell("a"))?;
         let n = first.slot();
@@ -599,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_root_waits_for_no_slot_in_use() -> eyre::Result<()> {
+    fn removing_the_root_waits_for_no_slot_in_use() -> jdx_err::Result<()> {
         let root = root();
         assert!(lock_all(root.path())?.is_empty());
         let (held, inputs) = acquire(root.path(), "a", shell("a"))?;
@@ -619,13 +620,13 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_in_use_is_never_emptied() -> eyre::Result<()> {
+    fn a_slot_in_use_is_never_emptied() -> jdx_err::Result<()> {
         let root = root();
         let dir = root.path().join(SLOTS);
         let holds = ["a", "b", "c", "d", "e"]
             .into_iter()
             .map(|name| acquire(root.path(), name, shell(name)))
-            .collect::<eyre::Result<Vec<_>>>()?;
+            .collect::<jdx_err::Result<Vec<_>>>()?;
         let (_f, _) = acquire(root.path(), "f", shell("f"))?;
         for (_, inputs) in &holds {
             assert!(inputs.join("closure").exists());
@@ -635,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_that_fail_verification_are_filled_again() -> eyre::Result<()> {
+    fn inputs_that_fail_verification_are_filled_again() -> jdx_err::Result<()> {
         let root = root();
         let (hold, inputs) = acquire(root.path(), "a", shell("a"))?;
         drop(hold);
@@ -652,7 +653,7 @@ mod tests {
     const FHS_START: &str = include_str!("fhs-start.txt");
 
     #[test]
-    fn a_shell_with_an_old_fhs_program_gets_another_slot_once() -> eyre::Result<()> {
+    fn a_shell_with_an_old_fhs_program_gets_another_slot_once() -> jdx_err::Result<()> {
         let root = root();
         let path = root.path().canonicalize()?;
         let mut fills = 0;
@@ -688,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupted_fill_is_never_used() -> eyre::Result<()> {
+    fn an_interrupted_fill_is_never_used() -> jdx_err::Result<()> {
         let root = root();
         let failed = acquire(root.path(), "a", |inputs: &Path, _| {
             fs::write(inputs.join("partial"), "")?;

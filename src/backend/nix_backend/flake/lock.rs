@@ -5,10 +5,10 @@
 use super::{ensure_enabled, fetches, open_project, project::Project, quoted};
 use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
-use eyre::{Result, WrapErr, bail, ensure, eyre};
 use jdix_nix_build::{
     ClosureProfile, FlakeLocker, LocalFlake, LockChange, LockOutcome, LockTarget, printable_text,
 };
+use jdx_err::{Result, WrapErr, bail, ensure, err};
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -104,7 +104,7 @@ pub async fn relock(config: Arc<Config>, inputs: Vec<String>) -> Result<Relock> 
         let locker = FlakeLocker::new(&declared, Some(&before)).update_inputs(&inputs);
         let outcome = resolve(&locker, &source, LockMode::Preview)
             .wrap_err_with(|| cannot_lock(&dir))?
-            .ok_or_else(|| eyre!(outdated(&project, &dir, true)))?;
+            .ok_or_else(|| err!(outdated(&project, &dir, true)))?;
         for warning in outcome.warnings() {
             warn!("{}", shown(warning));
         }
@@ -252,8 +252,8 @@ fn resolve(
         Err(_) if refused.get() => Ok(None),
         Err(error) => {
             // With every cause, since a failed request names its URL there.
-            let text = format!("{:#}", eyre::Report::from(error));
-            Err(eyre!(shown(reason(&text))))
+            let text = format!("{:#}", jdx_err::Report::from(error));
+            Err(err!(shown(reason(&text))))
         }
         Ok(outcome) => Ok(Some(outcome)),
     }
@@ -323,7 +323,7 @@ fn flake_nix(project: &Project, source: &LocalFlake) -> Result<String> {
     let path = project.flake_dir.join("flake.nix");
     let path = path
         .to_str()
-        .ok_or_else(|| eyre!("the flake directory must be valid UTF-8"))?;
+        .ok_or_else(|| err!("the flake directory must be valid UTF-8"))?;
     let tree = source.source()?;
     let text = std::str::from_utf8(tree.file(path)?).wrap_err("flake.nix is not valid UTF-8")?;
     Ok(text.to_owned())
@@ -397,7 +397,7 @@ fn publish(
         Err(error) => return Err(error.into()),
     };
     ensure!(read(path)?.as_deref() == old, CHANGED);
-    let parent = path.parent().ok_or_else(|| eyre!("it has no directory"))?;
+    let parent = path.parent().ok_or_else(|| err!("it has no directory"))?;
     let mut temp = tempfile::Builder::new()
         .prefix(".flake.lock.")
         // Less the umask, as for any new file.

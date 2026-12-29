@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use mise_config::deps::{DepsDecl, DepsProviderDecl};

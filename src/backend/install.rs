@@ -12,7 +12,7 @@ use crate::install_tree::{self, InstalledTree};
 use crate::lockfile::ProvenanceType;
 use crate::toolset::{ToolVersion, install_state};
 use crate::{dirs, env, file};
-use eyre::{Result, bail, eyre};
+use jdx_err::{Result, bail, err};
 
 /// Whether the version `tv` names is still installed somewhere other than
 /// `install_path`: the user's own copy of a version also installed for the
@@ -73,7 +73,7 @@ pub(crate) fn removes_with_sudo(install_path: &Path) -> bool {
 pub(super) fn remove_system_install_with_sudo(
     tv: &ToolVersion,
     install_path: &Path,
-) -> eyre::Result<bool> {
+) -> jdx_err::Result<bool> {
     #[cfg(unix)]
     if removes_with_sudo(install_path) {
         let manual = format!("mise uninstall {}@{}", tv.ba().short, tv.version);
@@ -84,7 +84,7 @@ pub(super) fn remove_system_install_with_sudo(
     Ok(false)
 }
 
-pub(super) fn make_install_dirs(tv: &ToolVersion) -> eyre::Result<()> {
+pub(super) fn make_install_dirs(tv: &ToolVersion) -> jdx_err::Result<()> {
     let _ = remove_all_with_warning(tv.install_path());
     if !Settings::get().always_keep_download {
         let download_path = tv.download_path();
@@ -191,7 +191,7 @@ pub(crate) fn ensure_provenance_setting_enabled(
         return Ok(());
     };
     if is_disabled(provenance)? {
-        return Err(eyre!(
+        return Err(err!(
             "Lockfile requires {provenance} provenance for {tv} but the corresponding \
              verification setting is disabled. This may indicate a downgrade attack. \
              Enable the setting or update the lockfile."
@@ -216,7 +216,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     backend: &B,
     mut ctx: InstallContext,
     tv: ToolVersion,
-) -> eyre::Result<ToolVersion> {
+) -> jdx_err::Result<ToolVersion> {
     // Before anything is keyed by the version: it names the install directory, which plugin
     // hooks put into shell commands, and backends format it into download URLs.
     if tv.request.uses_resolved_version_as_pathname() {
@@ -695,7 +695,7 @@ pub(super) async fn install_version<B: Backend + ?Sized>(
     }
     // Everything below that can fail runs with the install already published,
     // so a failure withdraws it again instead of leaving a receipt behind.
-    let bookkeeping = (|| -> eyre::Result<()> {
+    let bookkeeping = (|| -> jdx_err::Result<()> {
         let mut update_install_state = false;
         if install_path.starts_with(*dirs::INSTALLS)
             || crate::install_layout::resolver::is_primary_install(&install_path)
@@ -799,7 +799,7 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
     ctx: &InstallContext,
     backend: &B,
     tv: &ToolVersion,
-) -> eyre::Result<()> {
+) -> jdx_err::Result<()> {
     use crate::backend::MISE_BINS_DIR;
     // A link's target must not depend on the directory it is read from.
     let absolute = |path: PathBuf| std::path::absolute(&path).unwrap_or(path);
@@ -844,7 +844,7 @@ async fn keep_receipt_off_path<B: Backend + ?Sized>(
                 let link = bins_dir.join(entry.file_name());
                 if std::fs::symlink_metadata(&link).is_err() {
                     super::mise_bins::link(&absolute(entry.path()), &link).map_err(|err| {
-                        eyre::eyre!(
+                        jdx_err::err!(
                             "could not link {} into {MISE_BINS_DIR}: {err:#}",
                             entry.file_name().to_string_lossy()
                         )

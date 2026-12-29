@@ -1,7 +1,7 @@
 //! Session-only GitHub access. Authorization is checked on the initiating machine;
 //! neither the remote transport nor its callers can request a credential.
 use crate::duration;
-use eyre::{Result, bail};
+use jdx_err::{Result, bail};
 
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
@@ -591,7 +591,7 @@ pub mod unix {
         }
         pub async fn start(scope: Scope, destination: &str) -> Result<Self> {
             let (token, _) = crate::github::resolve_token("github.com").ok_or_else(|| {
-                eyre::eyre!(
+                jdx_err::err!(
                     "no local GitHub credential found; sign in locally with `mise token github`"
                 )
             })?;
@@ -684,8 +684,8 @@ pub mod unix {
         let cancel = broker.cancel.clone();
         let result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(eyre::eyre!("session ended")),
-            result = tokio::time::timeout(audit.options.request_timeout, forward(broker, request)) => result.unwrap_or_else(|_| Err(eyre::eyre!("request timeout"))),
+            _ = cancel.cancelled() => Err(jdx_err::err!("session ended")),
+            result = tokio::time::timeout(audit.options.request_timeout, forward(broker, request)) => result.unwrap_or_else(|_| Err(jdx_err::err!("request timeout"))),
         };
         let status = result.as_ref().map(|r| r.status().as_u16()).unwrap_or(403);
         if status >= 400 {
@@ -765,7 +765,7 @@ pub mod unix {
             let location = response
                 .headers()
                 .get("location")
-                .ok_or_else(|| eyre::eyre!("missing redirect"))?
+                .ok_or_else(|| jdx_err::err!("missing redirect"))?
                 .to_str()?;
             let url = Url::parse(location)?;
             if target.git
@@ -901,12 +901,12 @@ pub mod unix {
                         let path = request
                             .uri()
                             .path_and_query()
-                            .ok_or_else(|| eyre::eyre!("missing path"))?
+                            .ok_or_else(|| jdx_err::err!("missing path"))?
                             .as_str();
                         let path = path
                             .strip_prefix('/')
                             .filter(|p| p.starts_with("git/"))
-                            .ok_or_else(|| eyre::eyre!("unsupported path"))?;
+                            .ok_or_else(|| jdx_err::err!("unsupported path"))?;
                         let url = format!("http://localhost/{path}");
                         let (parts, body) = request.into_parts();
                         let body =
@@ -973,7 +973,7 @@ pub mod unix {
         let mut paths = vec![
             executable
                 .parent()
-                .ok_or_else(|| eyre::eyre!("missing mise executable directory"))?
+                .ok_or_else(|| jdx_err::err!("missing mise executable directory"))?
                 .to_path_buf(),
         ];
         paths.extend(std::env::split_paths(
@@ -1158,7 +1158,8 @@ pub mod unix {
             .send()
             .await
             .map_err(|error| {
-                eyre::Report::new(error.without_url()).wrap_err("GitHub relay policy unavailable")
+                jdx_err::Report::new(error.without_url())
+                    .wrap_err("GitHub relay policy unavailable")
             })?;
         if response.status() != 204 {
             bail!("GitHub relay is not connected");
@@ -1166,7 +1167,7 @@ pub mod unix {
         let value = response
             .headers()
             .get("x-mise-relay-timeout")
-            .ok_or_else(|| eyre::eyre!("GitHub relay timeout policy missing"))?;
+            .ok_or_else(|| jdx_err::err!("GitHub relay timeout policy missing"))?;
         let timeout: Duration = serde_json::from_slice(value.as_bytes())?;
         if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
             bail!("invalid GitHub relay timeout policy");
@@ -1182,9 +1183,9 @@ pub mod unix {
     ) -> Result<reqwest::Response> {
         tokio::time::timeout(timeout, req.send())
             .await
-            .map_err(|_| eyre::eyre!("GitHub relay request setup timed out"))?
+            .map_err(|_| jdx_err::err!("GitHub relay request setup timed out"))?
             .map_err(|error| {
-                eyre::Report::new(error.without_url())
+                jdx_err::Report::new(error.without_url())
                     .wrap_err("GitHub relay disconnected or unavailable")
             })
     }

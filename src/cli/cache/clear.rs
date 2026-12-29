@@ -2,8 +2,8 @@ use crate::cache;
 use crate::dirs::CACHE;
 use crate::file::{display_path, remove_all_with_retry};
 use crate::toolset::env_cache::CachedEnv;
-use eyre::Result;
 use itertools::Itertools;
+use jdx_err::Result;
 use walkdir::WalkDir;
 
 /// Delete cached data
@@ -143,7 +143,7 @@ fn handle_remove_result(path: &std::path::Path, result: Result<()>) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use eyre::Context;
+    use jdx_err::Context;
 
     use super::*;
 

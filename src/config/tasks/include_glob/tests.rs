@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::is_task_path_excluded;
-use eyre::Result;
+use jdx_err::Result;
 use std::fs;
 use tempfile::TempDir;
 

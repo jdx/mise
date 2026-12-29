@@ -664,7 +664,7 @@ async fn test_buffer_body_refuses_a_declared_length_over_the_limit() {
     assert!(err.to_string().contains("is larger than 8 B"), "{err}");
     assert!(BodyTooLarge::is_cause_of(&err));
     assert!(BodyTooLarge::is_cause_of(&err.wrap_err("while asking")));
-    assert!(!BodyTooLarge::is_cause_of(&eyre::eyre!(
+    assert!(!BodyTooLarge::is_cause_of(&jdx_err::err!(
         "is larger than 8 B"
     )));
 }

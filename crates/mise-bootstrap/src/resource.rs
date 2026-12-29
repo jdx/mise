@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
-use eyre::Result;
+use jdx_err::Result;
 use serde::{Serialize, Serializer};
 
 use crate::state::ManagedFilePhase;

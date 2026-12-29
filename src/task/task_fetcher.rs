@@ -4,7 +4,7 @@ use crate::task::task_file_providers::{
     TaskFileArtifact, TaskFileProvider, TaskFileProviders, TaskFileProvidersBuilder,
 };
 use dashmap::DashMap;
-use eyre::{Result, WrapErr};
+use jdx_err::{Result, WrapErr};
 use std::{
     path::PathBuf,
     sync::{
@@ -294,7 +294,7 @@ impl TaskFetcher {
                 let original = t.clone();
                 let provider = task_file_providers
                     .get_provider(&source)
-                    .ok_or_else(|| eyre::eyre!("No provider found for file: {}", source))?;
+                    .ok_or_else(|| jdx_err::err!("No provider found for file: {}", source))?;
                 let artifact = if no_cache && self.share_snapshots {
                     // Reuse one snapshot when dependency resolution materializes
                     // the same task again, while keeping separate task definitions
@@ -386,7 +386,7 @@ impl TaskFetcher {
                 // Fetched headers are unavailable during lock discovery.
                 // Never activate a different group than the one we planned.
                 if remote.packages != original.packages {
-                    eyre::bail!(
+                    jdx_err::bail!(
                         "declare packages for remote task '{}' in its TOML configuration so mise can lock them",
                         original.name
                     );

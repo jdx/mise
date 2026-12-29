@@ -5,12 +5,12 @@ use super::build::go;
 use super::project::Project;
 use super::runtime::{self, Runtime};
 use super::{Config, Settings, SettingsExt, Target, evaluate_with_trees};
-use eyre::{Result, WrapErr, ensure};
 use jdix_lib::nix::Client;
 use jdix_nix_build::{
     BuildDirs, DevShellReceipt, FetchedSources, LocalFlake, PlanOptions, ResolvedInstallable,
     check_sandbox,
 };
+use jdx_err::{Result, WrapErr, ensure};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::ExitStatus;

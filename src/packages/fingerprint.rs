@@ -1,5 +1,5 @@
 use crate::hash;
-use eyre::{Result, ensure};
+use jdx_err::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;

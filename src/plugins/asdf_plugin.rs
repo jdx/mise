@@ -19,8 +19,8 @@ use crate::{backend, dirs, env, file, registry};
 use async_trait::async_trait;
 use console::style;
 use contracts::requires;
-use eyre::{Context, bail, eyre};
 use itertools::Itertools;
+use jdx_err::{Context, bail, err};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -56,14 +56,14 @@ impl AsdfPlugin {
         self.repo.lock().unwrap()
     }
 
-    fn get_repo_url(&self, config: &Config) -> eyre::Result<String> {
+    fn get_repo_url(&self, config: &Config) -> jdx_err::Result<String> {
         self.repo_url
             .lock()
             .unwrap()
             .clone()
             .or_else(|| self.repo().get_remote_url())
             .or_else(|| config.get_repo_url(&self.name))
-            .ok_or_else(|| eyre!("No repository found for plugin {}", self.name))
+            .ok_or_else(|| err!("No repository found for plugin {}", self.name))
     }
 
     fn exec_hook_post_plugin_update(
@@ -71,7 +71,7 @@ impl AsdfPlugin {
         pr: &dyn SingleReport,
         pre: String,
         post: String,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         if pre != post {
             let env = [
                 ("ASDF_PLUGIN_PREV_REF", pre.clone()),
@@ -87,7 +87,7 @@ impl AsdfPlugin {
         Ok(())
     }
 
-    fn exec_hook(&self, pr: &dyn SingleReport, hook: &str) -> eyre::Result<()> {
+    fn exec_hook(&self, pr: &dyn SingleReport, hook: &str) -> jdx_err::Result<()> {
         self.exec_hook_env(pr, hook, Default::default())
     }
     fn exec_hook_env(
@@ -95,7 +95,7 @@ impl AsdfPlugin {
         pr: &dyn SingleReport,
         hook: &str,
         env: HashMap<OsString, OsString>,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         let script = Script::Hook(hook.to_string());
         let mut sm = self.script_man.clone();
         sm.env.extend(env);
@@ -108,7 +108,7 @@ impl AsdfPlugin {
     pub(crate) async fn fetch_remote_versions(
         &self,
         script_man: &ScriptManager,
-    ) -> eyre::Result<Vec<String>> {
+    ) -> jdx_err::Result<Vec<String>> {
         Settings::ensure_not_safe("executing asdf plugin scripts")?;
         let script = script_man.get_script_path(&Script::ListAll);
         let timeout = Settings::get().fetch_remote_versions_timeout();
@@ -129,7 +129,7 @@ impl AsdfPlugin {
                     err
                 }
             })
-            .wrap_err_with(|| eyre!("Failed to run {}", display_path(&script)))?;
+            .wrap_err_with(|| err!("Failed to run {}", display_path(&script)))?;
         let stdout = String::from_utf8(result.stdout).unwrap();
         let stderr = String::from_utf8(result.stderr).unwrap().trim().to_string();
 
@@ -156,7 +156,7 @@ impl AsdfPlugin {
     pub(crate) fn fetch_latest_stable(
         &self,
         script_man: &ScriptManager,
-    ) -> eyre::Result<Option<String>> {
+    ) -> jdx_err::Result<Option<String>> {
         let latest_stable = script_man.read(&Script::LatestStable)?.trim().to_string();
         Ok(if latest_stable.is_empty() {
             None
@@ -165,7 +165,7 @@ impl AsdfPlugin {
         })
     }
 
-    pub(crate) fn fetch_idiomatic_filenames(&self) -> eyre::Result<Vec<String>> {
+    pub(crate) fn fetch_idiomatic_filenames(&self) -> jdx_err::Result<Vec<String>> {
         let stdout = self.script_man.read(&Script::ListIdiomaticFilenames)?;
         Ok(self.parse_idiomatic_filenames(&stdout))
     }
@@ -182,7 +182,7 @@ impl AsdfPlugin {
     pub(crate) fn has_latest_stable_script(&self) -> bool {
         self.script_man.script_exists(&Script::LatestStable)
     }
-    pub(crate) fn fetch_aliases(&self) -> eyre::Result<Vec<(String, String)>> {
+    pub(crate) fn fetch_aliases(&self) -> jdx_err::Result<Vec<(String, String)>> {
         let stdout = self.script_man.read(&Script::ListAliases)?;
         Ok(self.parse_aliases(&stdout))
     }
@@ -205,7 +205,7 @@ impl AsdfPlugin {
         &self,
         source: PluginSource,
         pr: &dyn SingleReport,
-    ) -> eyre::Result<()> {
+    ) -> jdx_err::Result<()> {
         match source {
             PluginSource::Zip { url } => {
                 self.install_from_zip(&url, pr).await?;
@@ -238,7 +238,7 @@ impl AsdfPlugin {
         }
     }
 
-    async fn install_from_zip(&self, url: &str, pr: &dyn SingleReport) -> eyre::Result<()> {
+    async fn install_from_zip(&self, url: &str, pr: &dyn SingleReport) -> jdx_err::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let temp_archive = temp_dir.path().join("archive.zip");
         HTTP.download_file(url, &temp_archive, Some(pr)).await?;
@@ -271,7 +271,7 @@ impl Plugin for AsdfPlugin {
         self.plugin_path.clone()
     }
 
-    fn get_remote_url(&self) -> eyre::Result<Option<String>> {
+    fn get_remote_url(&self) -> jdx_err::Result<Option<String>> {
         let url = self.repo().get_remote_url();
         Ok(url.or(self.repo_url.lock().unwrap().clone()))
     }
@@ -280,21 +280,21 @@ impl Plugin for AsdfPlugin {
         *self.repo_url.lock().unwrap() = Some(url);
     }
 
-    fn current_abbrev_ref(&self) -> eyre::Result<Option<String>> {
+    fn current_abbrev_ref(&self) -> jdx_err::Result<Option<String>> {
         if !self.is_installed() {
             return Ok(None);
         }
         self.repo().current_abbrev_ref().map(Some)
     }
 
-    fn current_sha_short(&self) -> eyre::Result<Option<String>> {
+    fn current_sha_short(&self) -> jdx_err::Result<Option<String>> {
         if !self.is_installed() {
             return Ok(None);
         }
         self.repo().current_sha_short().map(Some)
     }
 
-    fn remote_sha(&self) -> eyre::Result<Option<String>> {
+    fn remote_sha(&self) -> jdx_err::Result<Option<String>> {
         if !self.is_installed() {
             return Ok(None);
         }
@@ -306,11 +306,11 @@ impl Plugin for AsdfPlugin {
         self.plugin_path.exists()
     }
 
-    fn is_installed_err(&self) -> eyre::Result<()> {
+    fn is_installed_err(&self) -> jdx_err::Result<()> {
         if self.is_installed() {
             return Ok(());
         }
-        Err(eyre!("asdf plugin {} is not installed", self.name())
+        Err(err!("asdf plugin {} is not installed", self.name())
             .wrap_err("run with --yes to install plugin automatically"))
     }
 
@@ -436,7 +436,7 @@ impl Plugin for AsdfPlugin {
         Ok(())
     }
 
-    async fn install(&self, config: &Arc<Config>, pr: &dyn SingleReport) -> eyre::Result<()> {
+    async fn install(&self, config: &Arc<Config>, pr: &dyn SingleReport) -> jdx_err::Result<()> {
         Settings::ensure_not_safe("installing plugins")?;
         let repository = self.get_repo_url(config)?;
         let local_source = local_plugin_source_path(&repository);
@@ -467,7 +467,7 @@ impl Plugin for AsdfPlugin {
         result
     }
 
-    fn external_commands(&self) -> eyre::Result<Vec<super::ExternalCommand>> {
+    fn external_commands(&self) -> jdx_err::Result<Vec<super::ExternalCommand>> {
         let command_path = self.plugin_path.join("lib/commands");
         if !self.is_installed() || !command_path.exists() || self.name == "direnv" {
             // asdf-direnv is disabled since it conflicts with mise's built-in direnv functionality
@@ -500,7 +500,7 @@ impl Plugin for AsdfPlugin {
         Ok(vec![topic])
     }
 
-    fn execute_external_command(&self, command: &str, args: Vec<String>) -> eyre::Result<()> {
+    fn execute_external_command(&self, command: &str, args: Vec<String>) -> jdx_err::Result<()> {
         if !self.is_installed() {
             return Err(PluginNotInstalled(self.name.clone()).into());
         }

@@ -1,7 +1,7 @@
 use std::io::{BufRead, Write};
 
 /// Supply mise's GitHub token to Git's credential protocol.
-pub(crate) fn run(operation: &str) -> eyre::Result<()> {
+pub(crate) fn run(operation: &str) -> jdx_err::Result<()> {
     if operation != "get" {
         return Ok(());
     }

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eyre::{Result, eyre};
+use jdx_err::{Result, err};
 
 use crate::config::Config;
 use crate::system::package_plugin::PackagePluginManager;
@@ -80,7 +80,7 @@ async fn provision_ruby() -> Result<PathBuf> {
     )
     .await?;
     find_ruby_bin(&config, &ts).await?.ok_or_else(|| {
-        eyre!("failed to provision ruby for building from source (try `mise install ruby`)")
+        err!("failed to provision ruby for building from source (try `mise install ruby`)")
     })
 }
 
