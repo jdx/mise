@@ -57,7 +57,7 @@ openssl x509 -req -in proxy/csr -CA proxy/ca.pem -CAkey proxy/ca.key -CAcreatese
 echo 404 >proxy/status
 python3 "$TEST_ROOT/fixtures/nix_cache_proxy.py" proxy/cert proxy/key proxy &
 proxy=$!
-trap 'kill $proxy; rm -rf "$MISE_NIX_ROOT"' EXIT
+trap 'kill "$proxy" 2>/dev/null || true; rm -rf "$MISE_NIX_ROOT"' EXIT
 wait_for_file proxy/port "the proxy" 20 "$proxy"
 unset NO_PROXY no_proxy https_proxy ALL_PROXY all_proxy
 MISE_EXTRA_CA_CERTS="$PWD/proxy/ca.pem"
