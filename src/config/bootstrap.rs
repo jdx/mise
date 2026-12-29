@@ -6,7 +6,7 @@ use crate::{dirs, env};
 use eyre::{Result, bail};
 use indexmap::{IndexMap, IndexSet};
 use itertools::{Either, Itertools};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,9 +26,13 @@ impl Config {
     /// on disk yet. Literal vars are folded with normal config precedence; dynamic vars that
     /// loading `self` already resolved, as every command does, are retained only when their
     /// declaring config file is unchanged.
+    ///
+    /// `removed` names the files the simulation takes away. A bootstrap root has files that
+    /// `self.config_files` never held, so what `config_files` lacks does not tell.
     pub fn with_bootstrap_dry_run_config_files(
         &self,
         config_files: ConfigMap,
+        removed: &HashSet<PathBuf>,
     ) -> Result<Arc<Self>> {
         let mut config = self.with_config_files(config_files);
         let bootstrap_roots = self
@@ -49,7 +53,8 @@ impl Config {
             DryRunVars::default(),
             false,
         )?;
-        let main_vars_changed = vars.values != self.vars;
+        let main_vars_changed =
+            vars.values != self.vars || vars.unresolved != self.bootstrap_dry_run_unresolved_vars;
         let config_mut = Arc::get_mut(&mut config).expect("new config Arc is uniquely owned");
         config_mut.vars = vars.values.clone();
         config_mut.tera_ctx.insert("vars", &vars.values);
@@ -64,10 +69,7 @@ impl Config {
         }
         for map in &mut config_mut.bootstrap_config_maps {
             let original_config_files = map.config_files.clone();
-            // a file of a root that `self` does not hold is one the simulation knows nothing about
-            map.config_files.retain(|path, _| {
-                config_mut.config_files.contains_key(path) || !self.config_files.contains_key(path)
-            });
+            map.config_files.retain(|path, _| !removed.contains(path));
             for (path, simulated) in &config_mut.config_files {
                 let belongs_to_map = match &map.config_root {
                     Some(root) => path.starts_with(root),
@@ -541,30 +543,83 @@ mod tests {
     }
 
     /// A config of a bootstrap root that the simulation removes no longer sets
-    /// the vars of that root; one it does not know stays.
+    /// the vars of that root, whether or not the main config held it.
     #[tokio::test]
     async fn test_dry_run_removes_a_config_from_its_root() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
-        let known = layer(&root, "mise.local.toml", "[vars]\nknown = \"1\"\n");
-        let unknown = layer(&root, "mise.toml", "[vars]\nunknown = \"1\"\n");
+        let shared = layer(&root, "mise.local.toml", "[vars]\nshared = \"1\"\n");
+        let gone = layer(&root, ".mise.toml", "[vars]\ngone = \"1\"\n");
+        let kept = layer(&root, "mise.toml", "[vars]\nkept = \"1\"\n");
+        let removed = HashSet::from_iter([shared.0.clone(), gone.0.clone()]);
         let mut config = Config::get()
             .await
             .unwrap()
-            .with_config_files(ConfigMap::from_iter([known.clone()]));
+            .with_config_files(ConfigMap::from_iter([shared.clone()]));
         Arc::get_mut(&mut config).unwrap().bootstrap_config_maps = vec![BootstrapConfigMap {
-            config_files: ConfigMap::from_iter([known, unknown.clone()]),
+            config_files: ConfigMap::from_iter([shared, gone, kept.clone()]),
             tera_ctx: BASE_CONTEXT.clone(),
             config_root: Some(root),
             vars_results: Default::default(),
             dry_run_unresolved_vars: Default::default(),
         }];
         let config = config
-            .with_bootstrap_dry_run_config_files(ConfigMap::new())
+            .with_bootstrap_dry_run_config_files(ConfigMap::new(), &removed)
             .unwrap();
         let map = &config.bootstrap_config_maps[0];
-        assert_eq!(map.config_files.keys().collect_vec(), [&unknown.0]);
+        assert_eq!(map.config_files.keys().collect_vec(), [&kept.0]);
         let vars = map.vars_results.vars.keys().collect_vec();
-        assert_eq!(vars, ["unknown"]);
+        assert_eq!(vars, ["kept"]);
+    }
+
+    /// A root var that reads the main vars is computed again when one of them
+    /// needs a command, even if none of their values changed.
+    #[tokio::test]
+    async fn test_dry_run_root_vars_after_an_unresolved_main_var() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let main = layer(dir.path(), "main.toml", "[vars]\nother = \"1\"\n");
+        let own = layer(
+            &root,
+            "mise.toml",
+            "[vars]\nx = \"{{ exec(command='exit 1') }}{{ vars.seed | default(value='') }}\"\n",
+        );
+        let mut config = Config::get()
+            .await
+            .unwrap()
+            .with_config_files(ConfigMap::from_iter([main.clone()]));
+        let config_mut = Arc::get_mut(&mut config).unwrap();
+        config_mut.vars = IndexMap::from_iter([("other".into(), "1".into())]);
+        config_mut.bootstrap_config_maps = vec![BootstrapConfigMap {
+            config_files: ConfigMap::from_iter([own.clone()]),
+            tera_ctx: BASE_CONTEXT.clone(),
+            config_root: Some(root),
+            vars_results: EnvResults {
+                vars: IndexMap::from_iter([("x".into(), ("old".into(), own.0))]),
+                ..Default::default()
+            },
+            dry_run_unresolved_vars: Default::default(),
+        }];
+        let simulate = |config_files| {
+            let mut config = config
+                .with_bootstrap_dry_run_config_files(config_files, &HashSet::new())
+                .unwrap();
+            Arc::get_mut(&mut config)
+                .unwrap()
+                .bootstrap_config_maps
+                .remove(0)
+        };
+
+        let map = simulate(config.config_files.clone());
+        assert_eq!(map.vars_results.vars["x"].0, "old");
+
+        let changed = layer(
+            dir.path(),
+            "main.toml",
+            "[vars]\nother = \"1\"\nseed = \"{{ exec(command='exit 1') }}\"\n",
+        );
+        let map = simulate(ConfigMap::from_iter([changed]));
+        assert!(!map.vars_results.vars.contains_key("x"));
+        assert!(map.dry_run_unresolved_vars.contains("x"));
     }
 }

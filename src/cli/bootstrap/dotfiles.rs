@@ -18,26 +18,19 @@ use crate::system::history::OperationScope;
 use crate::system::history::store::Summary;
 use crate::system::hooks::{BootstrapHook, BootstrapHookPhase, check_accounts};
 
-fn config_files_after_dotfiles_dry_run(
-    config: &Config,
-    files: &[FileRequest],
-    edits: &[system::edits::EditRequest],
-) -> Result<config::ConfigMap> {
-    simulate_dotfiles_dry_run(config, files, edits, &mut DryRunTexts::default())
-}
-
 /// What a dry-run simulation knows about each config target: the text it
-/// would write, and the targets whose text is not known because a template
-/// would have to be rendered.
+/// would write, the targets whose text is not known because a template would
+/// have to be rendered, and the targets the simulated config leaves out.
 #[derive(Default)]
 pub(super) struct DryRunTexts {
     bodies: indexmap::IndexMap<PathBuf, String>,
     unavailable: HashSet<PathBuf>,
+    pub(super) removed: HashSet<PathBuf>,
 }
 
-/// Like `config_files_after_dotfiles_dry_run`, with the simulated text of each
-/// config target kept in `bodies`, so a later pass edits what an earlier one
-/// would have written rather than the file on disk.
+/// The config files after a dotfiles pass. `texts` keeps the simulated text of
+/// each config target, so a later pass edits what an earlier one would have
+/// written rather than the file on disk.
 pub(super) fn simulate_dotfiles_dry_run(
     config: &Config,
     files: &[FileRequest],
@@ -48,6 +41,7 @@ pub(super) fn simulate_dotfiles_dry_run(
     let DryRunTexts {
         bodies,
         unavailable: unavailable_bodies,
+        removed,
     } = texts;
     for file in files {
         if !is_simulated_config_target(config, &file.target) {
@@ -56,6 +50,7 @@ pub(super) fn simulate_dotfiles_dry_run(
         if file.mode == FileMode::Absent {
             // removed by the apply; a later edit starts from an empty file
             config_files.shift_remove(&file.target);
+            removed.insert(file.target.clone());
             unavailable_bodies.remove(&file.target);
             bodies.insert(file.target.clone(), String::new());
             continue;
@@ -73,6 +68,7 @@ pub(super) fn simulate_dotfiles_dry_run(
                 Ok(body) => Some(body),
                 Err(err) => {
                     config_files.shift_remove(&file.target);
+                    removed.insert(file.target.clone());
                     unavailable_bodies.insert(file.target.clone());
                     debug!(
                         "bootstrap: template config target {} not rendered in dry-run config \
@@ -97,6 +93,7 @@ pub(super) fn simulate_dotfiles_dry_run(
                 Ok(cf) => {
                     unavailable_bodies.remove(&file.target);
                     bodies.insert(file.target.clone(), body);
+                    removed.remove(&file.target);
                     config_files.insert(file.target.clone(), cf);
                 }
                 Err(err) => {
@@ -147,6 +144,7 @@ pub(super) fn simulate_dotfiles_dry_run(
             Ok(Some(body)) => match parse_mise_config_body(&edit.path, &body) {
                 Ok(cf) => {
                     bodies.insert(edit.path.clone(), body);
+                    removed.remove(&edit.path);
                     config_files.insert(edit.path.clone(), cf);
                 }
                 Err(err) => {
@@ -275,8 +273,9 @@ pub(crate) async fn run_dotfiles_apply(cmd: DotfilesApply) -> Result<()> {
         let apply_config = if dry_run {
             let (files, edits) = cmd.requests(&config)?;
             first_pass_files = files.clone();
-            let config_files = config_files_after_dotfiles_dry_run(&config, &files, &edits)?;
-            config.with_bootstrap_dry_run_config_files(config_files)?
+            let mut texts = DryRunTexts::default();
+            let config_files = simulate_dotfiles_dry_run(&config, &files, &edits, &mut texts)?;
+            config.with_bootstrap_dry_run_config_files(config_files, &texts.removed)?
         } else {
             Config::reset().await?
         };
@@ -288,9 +287,10 @@ pub(crate) async fn run_dotfiles_apply(cmd: DotfilesApply) -> Result<()> {
             // the files the first pass would write count too, even when the
             // new config no longer lists them
             first_pass_files.extend(files);
+            let mut texts = DryRunTexts::default();
             let config_files =
-                config_files_after_dotfiles_dry_run(&config, &first_pass_files, &edits)?;
-            config = config.with_bootstrap_dry_run_config_files(config_files)?;
+                simulate_dotfiles_dry_run(&config, &first_pass_files, &edits, &mut texts)?;
+            config = config.with_bootstrap_dry_run_config_files(config_files, &texts.removed)?;
             system::hooks_from_config(&config)
         } else {
             config = Config::reset().await?;
