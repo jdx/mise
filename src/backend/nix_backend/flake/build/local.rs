@@ -1,5 +1,5 @@
 use super::super::asked;
-use super::super::generation::{Entry, OFFLINE_MISS, RetainedBuild, from_scratch};
+use super::super::generation::{Entry, OFFLINE_MISS, Origin, RetainedBuild, from_scratch};
 use super::super::inputs;
 use super::super::runtime::Lease;
 use super::go;
@@ -178,13 +178,20 @@ impl Local<'_> {
         package: (&ResolvedInstallable, &str),
         offline: bool,
     ) -> Result<Entry> {
-        Entry::lock(
+        let entry = Entry::lock(
             self.data,
             self.project,
             root,
             self.key(root, package)?,
             offline.then_some(OFFLINE_MISS),
-        )
+        )?;
+        let origin = Origin::new(
+            (self.project, self.flake_dir),
+            self.snapshot.nar_hash(),
+            &package.0.closure.attribute,
+            ("package", package.1),
+        )?;
+        Ok(entry.with_origin(origin))
     }
 
     // Invalid approvals must stop an app even if its output is cached.

@@ -2,7 +2,7 @@
 //! setup, dependency builders and arbitrary download URLs stay disabled.
 use super::super::roots::NixRoot;
 use super::fetches::Fetches;
-use super::generation::Entry;
+use super::generation::{Entry, Origin};
 use super::runtime::Runtime;
 use super::{Settings, SettingsExt, dirs, output, runtime};
 use eyre::{Result, ensure, eyre};
@@ -17,7 +17,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 pub(super) fn realize(
-    project: &Path,
+    (project, flake_dir): (&Path, &[u8]),
     snapshot: &LocalFlake,
     approvals: &[String],
     producer: &FlakeClosure,
@@ -32,7 +32,7 @@ pub(super) fn realize(
         let granted = Generator::approve(producer, approvals, trees)?;
         let root = NixRoot::for_project(project)?;
         granted.load(
-            project,
+            (project, flake_dir),
             snapshot,
             (&dirs::DATA, root.path()),
             (&Client::default(), fetched, inputs),
@@ -80,7 +80,7 @@ impl<'a> Generator<'a> {
 
     fn load<R: Read>(
         &self,
-        project: &Path,
+        (project, flake_dir): (&Path, &[u8]),
         snapshot: &LocalFlake,
         (data, path): (&Path, &Path),
         (client, fetched, inputs): (&Client, &Fetches<'_>, &FetchedSources),
@@ -113,6 +113,17 @@ impl<'a> Generator<'a> {
             key.into(),
             offline.then_some(missing.as_str()),
         )?;
+        // Its hash changes with what the generator is made of, its name doesn't.
+        let generator = request
+            .split_once('-')
+            .map_or(request.as_str(), |(_, name)| name);
+        let origin = Origin::new(
+            (project, flake_dir),
+            snapshot.nar_hash(),
+            generator,
+            "import",
+        )?;
+        let entry = entry.with_origin(origin);
 
         if let Some((receipt, store, builds)) = entry.existing()? {
             ensure!(

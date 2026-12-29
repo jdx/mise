@@ -4,10 +4,14 @@ use super::super::{gc, roots};
 use super::runtime;
 use eyre::{Result, WrapErr, ensure};
 use jdix_nix_build::LocalBuildReceipt;
+use serde::{Deserialize, Serialize};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const ID: usize = 16;
 /// The longest file name that supported filesystems allow.
@@ -131,7 +135,7 @@ pub(super) fn take_inputs(
 /// Remove what builds in `local` left behind because mise was killed, which can be gigabytes,
 /// and return how many there were. The lock of [Entry] shows which builds still have a mise.
 /// The caller has checked that `local` itself is a private folder and no link.
-pub(in super::super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
+pub(super) fn remove_unfinished(local: &Path, dry_run: bool) -> Result<usize> {
     let entries = match fs::read_dir(local) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         other => other?,
@@ -252,10 +256,118 @@ impl Drop for Staged {
     }
 }
 
+/// Whether `name` is one of a generation.
+pub(super) fn is_id(name: &str) -> bool {
+    name.len() == ID && name.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// The generation that `pin` names, if there is a pin.
+pub(super) fn pinned_generation(pin: &Path) -> Result<Option<String>> {
+    Ok(read_pin(pin)?.map(|(id, _)| id))
+}
+
+/// What a local build was made from, for its cleanup only. The time of the file is that of
+/// the last use. See [super::output::builds]. It has a path of this computer, so nothing
+/// else may take it over, such as a lock or a receipt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Origin {
+    /// The same for every build of one package or shell in one project.
+    pub(super) selection: String,
+    /// The project's sources, of which every edit makes others.
+    pub(super) source: String,
+    /// The folder of the project. An OsString, unlike a path, is stored even if not UTF-8.
+    project: OsString,
+    /// The disk it is on, if known.
+    device: Option<u64>,
+    /// The folder of the flake below `project`.
+    flake: OsString,
+    /// What people call this package or shell.
+    name: String,
+}
+
+impl Origin {
+    const FILE: &str = ".origin.json";
+
+    /// `selection` tells this package or shell from others of the flake in the folder
+    /// `flake_dir` of `project`. `name` is its part that people know.
+    pub(super) fn new(
+        (project, flake_dir): (&Path, &[u8]),
+        source: &str,
+        name: &str,
+        selection: impl Serialize,
+    ) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let path = project.as_os_str().as_encoded_bytes();
+        let selection = Sha256::digest(serde_json::to_vec(&(path, flake_dir, name, selection))?);
+        Ok(Self {
+            selection: hex::encode(selection),
+            source: source.to_owned(),
+            project: project.as_os_str().to_owned(),
+            device: project.metadata().ok().map(|meta| meta.dev()),
+            flake: OsStr::from_bytes(flake_dir).to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
+    /// Whether the project's folder was deleted, moved or renamed. If its disk may only be
+    /// missing for now, it is not.
+    pub(super) fn is_gone(&self) -> bool {
+        let project = Path::new(&self.project);
+        let (true, Some(parent)) = (project.is_absolute(), project.parent()) else {
+            return false;
+        };
+        // Any other error doesn't say so.
+        if !(project.symlink_metadata()).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+            return false;
+        }
+        // Without its disk, the folder above is gone too, or an empty mount point. The number
+        // of a disk can change with a restart, so another number alone says nothing.
+        parent.metadata().is_ok_and(|meta| {
+            meta.is_dir()
+                && (Some(meta.dev()) == self.device
+                    || fs::read_dir(parent).is_ok_and(|mut entries| entries.next().is_some()))
+        })
+    }
+
+    /// `None` without a record that this version can read.
+    pub(super) fn read(generations: &Path) -> Option<(Self, SystemTime)> {
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(generations.join(Self::FILE))
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&mut file).take(64 * 1024).read_to_end(&mut bytes).ok()?;
+        Some((serde_json::from_slice(&bytes).ok()?, meta.modified().ok()?))
+    }
+
+    // Replacing the file also notes the use.
+    pub(super) fn write(&self, generations: &Path) -> Result<()> {
+        let temp = tempfile::NamedTempFile::new_in(generations)?;
+        serde_json::to_writer(&temp, self)?;
+        temp.persist(generations.join(Self::FILE))?;
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let flake = Path::new(&self.project).join(&self.flake);
+        // Without the slash that joining an empty path adds.
+        let flake = flake.components().collect::<PathBuf>();
+        write!(f, "{}#{}", flake.display(), self.name)
+    }
+}
+
 pub(super) struct Entry {
     _lock: File,
     generations: PathBuf,
     pin: PathBuf,
+    origin: Option<Origin>,
 }
 
 /// A build prefix kept for reuse by later builds of the same output.
@@ -326,7 +438,26 @@ impl Entry {
             _lock: lock,
             generations,
             pin: pins.join(key),
+            origin: None,
         })
+    }
+
+    /// Let cleanup remove this build once one from other sources replaced it.
+    pub(super) fn with_origin(mut self, origin: Origin) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// Note that this build is used now. Without a record it is merely never cleaned up.
+    fn note_use(&self) {
+        if let Some(origin) = &self.origin
+            && let Err(err) = origin.write(&self.generations)
+        {
+            debug!(
+                "not recording use of {}: {err:#}",
+                self.generations.display()
+            );
+        }
     }
 
     /// Whether this installation pinned a local build for `digest`. A
@@ -346,6 +477,7 @@ impl Entry {
         };
         // A previous commit may have made the pin visible before its sync failed.
         gc::sync_dir(self.pin.parent().unwrap())?;
+        self.note_use();
         let work = self.generations.join(id);
         self.open(&work, pin).map(Some).map_err(|err| {
             let hint = from_scratch(&self.pin, &err);
@@ -406,6 +538,7 @@ impl Entry {
     }
 
     pub(super) fn publish(&self, work: &Path, receipt: &LocalBuildReceipt) -> Result<()> {
+        self.note_use();
         let pin = receipt.publish(&work.join("receipt"))?;
         gc::sync_dir(&self.generations)?;
         let parent = self.pin.parent().unwrap();
@@ -646,6 +779,7 @@ mod tests {
             _lock: File::open(&dir)?,
             generations: dir.clone(),
             pin: dir.join("key"),
+            origin: None,
         };
         let pin = |bytes: &[u8]| -> Result<()> {
             fs::write(&entry.pin, bytes)?;
@@ -715,6 +849,7 @@ mod tests {
             _lock: File::open(dir.path())?,
             generations: dir.path().join("generations"),
             pin: dir.path().join("key"),
+            origin: None,
         };
         assert_eq!(entry.retained_build()?, None);
         let build = |alias: Option<&str>| RetainedBuild {
