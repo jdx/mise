@@ -13,6 +13,7 @@ cat >index.json <<JSON
     "packaging": {"23.0": {}, "26.4": {}, "27.0": {"time": "$YOUNG"}},
     "helper": {"1.0": {}, "1.5": {}, "2.0": {}},
     "needs-helper": {"1.0": {"requires": ["helper>=1"]}, "2.0": {"requires": ["helper>=1.5"]}},
+    "old-helper": {"1.0": {"requires": ["helper<2"]}},
     "wants-helper": {"1.0": {"requires": ["helper>=1"]}, "1.1": {"requires": ["helper>=2"]}},
     "early": {"1.0": {}, "2.0rc1": {}},
     "needs-early": {"1.0": {}, "1.5": {"requires": ["early>=1"]}, "2.0": {"requires": ["early>=2.0rc1"]}},
@@ -134,6 +135,23 @@ printf 'helper==1.0 ; python_version >= "3"\nnumpy==1.26 ; python_version < "3"\
 mise deps upgrade pip
 assert "cat constraints.txt" 'helper==2.0 ; python_version >= "3"
 numpy==1.26 ; python_version < "3"'
+
+# Two files share one, and only the first has a pin of helper. The other can get a
+# later version of it.
+mkdir ../shared
+cd ../shared || exit 1
+echo "needs-helper==1.0" >base-requirements.txt
+printf -- '-r base-requirements.txt\nhelper==1.0\nold-helper==1.0\n' >requirements.txt
+printf -- '-r base-requirements.txt\nhelper>=1\n' >dev-requirements.txt
+mise deps upgrade pip
+assert "cat requirements.txt" "-r base-requirements.txt
+helper==1.5
+old-helper==1.0"
+assert "cat base-requirements.txt" "needs-helper==2.0"
+# With a pin in both, they have to do with the older one.
+printf -- '-r base-requirements.txt\nhelper==1.0\n' >dev-requirements.txt
+mise deps upgrade pip
+assert_contains "cat dev-requirements.txt" "helper==1.5"
 
 # The tool that wrote a file writes it again, and names the same command in it.
 mkdir ../compiled

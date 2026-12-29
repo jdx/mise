@@ -198,6 +198,21 @@ impl File {
         let [clause] = <[_; 1]>::try_from(clauses).ok()?;
         (clause.op == "==" && !clause.version.ends_with(".*")).then_some(clause)
     }
+
+    /// The marker of the requirement at `text`, without line breaks.
+    fn marker(&self, text: &Range<usize>) -> String {
+        let marker = self.text[text.clone()].split_once(';');
+        let marker = marker.map_or("", |(_, marker)| marker);
+        marker.replace("\\\n", "").replace("\\\r\n", "")
+    }
+}
+
+/// Whether `marker` is for `environment`. Not when either is unknown.
+fn applies(marker: &str, environment: Option<&MarkerEnvironment>) -> bool {
+    let marker = MarkerTree::from_str(marker.trim()).ok();
+    marker
+        .zip(environment)
+        .is_some_and(|(marker, environment)| marker.evaluate(environment, &[]))
 }
 
 /// What the logical line `line`, which starts `at` bytes into its file, has, and
@@ -714,6 +729,30 @@ impl Project {
         seen
     }
 
+    /// The packages that the pins mise edits are for in the file at `path` and those it
+    /// includes, where `environment` is the one of pip.
+    fn pinned(&self, path: &Path, environment: Option<&MarkerEnvironment>) -> BTreeSet<&str> {
+        let mut paths = self.reads(path);
+        paths.insert(path.to_owned());
+        let edited = paths.iter().filter(|path| self.is_edited(path));
+        let files = edited.map(|path| &self.files[path]);
+        let lines = files.flat_map(|file| file.lines.iter().map(move |line| (file, line)));
+        let names = lines.filter_map(|(file, line)| match line {
+            Line::Requirement {
+                name,
+                text,
+                specifier,
+                has_marker,
+                ..
+            } => {
+                let is_here = !has_marker || applies(&file.marker(text), environment);
+                (is_here && file.pin(specifier).is_some()).then_some(name.as_str())
+            }
+            _ => None,
+        });
+        names.collect()
+    }
+
     /// Whether mise edits the pins in the file at `path`.
     fn is_edited(&self, path: &Path) -> bool {
         self.files.contains_key(path)
@@ -843,10 +882,7 @@ impl Project {
                     continue;
                 };
                 if *has_marker {
-                    let marker = file.text[text.clone()].split_once(';');
-                    let marker = marker.map_or("", |(_, marker)| marker);
-                    let marker = marker.replace("\\\n", "").replace("\\\r\n", "");
-                    markers.insert((run.root.join(path), specifier.start), marker);
+                    markers.insert((run.root.join(path), specifier.start), file.marker(text));
                 }
                 let clauses = vec![clause];
                 if !clauses::is_supported(&clauses) {
@@ -889,14 +925,7 @@ impl Project {
         // leaves it out.
         manifests.found.retain(|found| {
             let marker = markers.get(&(found.path.clone(), found.specifier.start));
-            let applies = |marker: &String| {
-                let marker = MarkerTree::from_str(marker.trim()).ok();
-                let environment = environment.as_ref();
-                marker
-                    .zip(environment)
-                    .is_some_and(|(marker, environment)| marker.evaluate(environment, &[]))
-            };
-            marker.is_none_or(applies)
+            marker.is_none_or(|marker| applies(marker, environment.as_ref()))
         });
         let raised: BTreeSet<_> = raised.iter().map(String::as_str).collect();
         let is_here = |name: &str| {
@@ -957,8 +986,10 @@ impl Project {
             for top in &tops {
                 let (installed, markers) = self.resolve(top, raised, &fixed, run)?;
                 environment = markers;
+                // Without a pin of the package, this one can have another version.
+                let pinned = self.pinned(top, environment.as_ref());
                 for (name, version) in installed {
-                    if raised.contains(name.as_str()) {
+                    if raised.contains(name.as_str()) && pinned.contains(name.as_str()) {
                         versions.entry(name).or_default().insert(version);
                     }
                 }
