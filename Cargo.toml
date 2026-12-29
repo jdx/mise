@@ -294,7 +294,7 @@ aqua-registry = { path = "crates/aqua-registry" }
 mise-interactive-config = { path = "crates/mise-interactive-config", version = "2026" }
 walkdir = "3"
 which = "8"
-xx = { version = "2", default-features = false, features = ["glob"] }
+xx = { version = "3", default-features = false, features = ["glob"] }
 yaml-edit = "0.3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 zstd = "0.14"

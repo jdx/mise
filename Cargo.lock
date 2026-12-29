@@ -687,7 +687,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "usage-rs",
- "xx",
+ "xx 2.7.1",
  "yaml_serde",
 ]
 
@@ -728,7 +728,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
- "xx",
+ "xx 2.7.1",
 ]
 
 [[package]]
@@ -854,7 +854,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "xx",
+ "xx 2.7.1",
  "zip",
 ]
 
@@ -916,7 +916,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
- "xx",
+ "xx 2.7.1",
  "zstd",
 ]
 
@@ -7413,7 +7413,7 @@ dependencies = [
  "which",
  "winapi",
  "windows-sys 0.101.0",
- "xx",
+ "xx 3.0.0",
  "yaml-edit",
  "zip",
  "zipsign-api",
@@ -7577,7 +7577,7 @@ dependencies = [
  "tokio",
  "toml_edit 0.25.22+spec-1.1.0",
  "unicode-width 0.2.3",
- "xx",
+ "xx 3.0.0",
 ]
 
 [[package]]
@@ -7822,7 +7822,7 @@ dependencies = [
  "termcolor",
  "tokio",
  "windows-sys 0.101.0",
- "xx",
+ "xx 3.0.0",
 ]
 
 [[package]]
@@ -7924,7 +7924,7 @@ dependencies = [
  "which",
  "windows-sys 0.101.0",
  "xattr",
- "xx",
+ "xx 3.0.0",
  "xz2",
  "yaml-edit",
  "zip",
@@ -13277,7 +13277,7 @@ dependencies = [
  "url",
  "usage-rs",
  "wiremock",
- "xx",
+ "xx 3.0.0",
  "xz2",
  "zip",
 ]
@@ -14194,18 +14194,37 @@ version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c21e14c57d35fc68378fd08deb273d2854bfcbf198dacd580f7a2cdf6a435f16"
 dependencies = [
+ "duct",
+ "filetime",
+ "fslock",
+ "getrandom 0.4.4",
+ "homedir",
+ "libc",
+ "log",
+ "miette",
+ "rand 0.10.5",
+ "regex",
+ "sha2 0.11.3",
+ "strsim",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "xx"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e9730badcb7aef15f6fa020f634ed9eda5d292e21accce3de8731a4c29b74da"
+dependencies = [
  "bzip2",
  "duct",
  "filetime",
  "flate2",
- "fslock",
  "getrandom 0.4.4",
  "globwalk",
  "homedir",
- "libc",
+ "jdx-err",
  "log",
  "md-5",
- "miette",
  "rand 0.10.5",
  "regex",
  "reqwest",

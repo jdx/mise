@@ -61,7 +61,7 @@ tokio = { version = "1", features = [
 url = "2"
 xz2 = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-xx = { version = "2", default-features = false, features = [
+xx = { version = "3", default-features = false, features = [
   "archive",
   "hash",
   "hash_sha1",
