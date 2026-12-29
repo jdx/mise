@@ -911,10 +911,11 @@ order as well. If the program leaves something running in the background on Linu
 the file once that has ended too.
 
 On macOS, the file always stays after such a signal or a closed terminal, because mise can't be sure
-there that everything the program started has ended. So do the files of the program. This is the
-case for `mise nix run`, and for `mise nix dev` with your own `/nix/store`. `mise nix run` prints
-the command that deletes the file, and `mise nix store gc` prints it too. After a restart, mise
-removes the file by itself as described above.
+there that everything the program started has ended. This is the case for `mise nix run`, and for
+`mise nix dev` with your own `/nix/store`. `mise nix run` prints the command that deletes the file,
+and `mise nix store gc` prints it too. After a restart, mise removes the file by itself as described
+above. The copy of the program that `mise nix run` made stays as well, in the folder that it names.
+mise doesn't remove that folder later, so delete it when nothing uses it any more.
 
 A damaged package doesn't stop the cleanup. It stays with everything it needs, the rest is
 removed as usual, and a warning names it and says [what to do](#repair). The same happens to
