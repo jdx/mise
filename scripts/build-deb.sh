@@ -53,6 +53,8 @@ cd ../..
 
 cd dist/deb/dists/stable
 "$GITHUB_WORKSPACE/packaging/deb/generate-release.sh" >Release
-gpg -u 8B81C9D17413A06D -abs <Release >Release.gpg
-gpg -u 8B81C9D17413A06D -abs --clearsign <Release >InRelease
+if [[ ${DRY_RUN:-0} != 1 ]]; then
+	gpg -u 8B81C9D17413A06D -abs <Release >Release.gpg
+	gpg -u 8B81C9D17413A06D -abs --clearsign <Release >InRelease
+fi
 cd "$GITHUB_WORKSPACE"

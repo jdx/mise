@@ -23,8 +23,6 @@ on:
         required: false
         default: ""
     secrets:
-      MISE_GH_TOKEN:
-        required: false
       SIGNPATH_API_TOKEN:
         required: false
 
@@ -39,9 +37,6 @@ env:
   CARGO_TERM_COLOR: always
   DRY_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && '0' || '1' }}
   RUST_BACKTRACE: 1
-  GITHUB_API_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-  GITHUB_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
-  GH_TOKEN: ${{ secrets.MISE_GH_TOKEN || secrets.GITHUB_TOKEN }}
 
 jobs:
   build-tarball-windows:
