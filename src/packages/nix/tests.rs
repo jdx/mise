@@ -65,7 +65,8 @@ fn interrupted(root: &Path, journal: &Path) -> Result<()> {
     let meta = root.symlink_metadata()?;
     record["group"] = serde_json::json!({
         "journal": journal,
-        "device": meta.dev(),
+        // Btrfs and ZFS have another one after a restart, so it must not matter.
+        "device": meta.dev() + 1,
         "inode": meta.ino(),
         "state": "Registered",
     });

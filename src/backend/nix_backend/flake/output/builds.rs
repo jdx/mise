@@ -29,7 +29,8 @@ const REMOVING: &str = ".removing-";
 #[derive(Serialize, Deserialize)]
 struct Record {
     logical: String,
-    /// The prefix directory, as ids are short and get reused.
+    /// The prefix directory, as ids are short and get reused. Only older versions of mise
+    /// compare `dev`, which Btrfs, ZFS and others change each time they are mounted.
     dev: u64,
     ino: u64,
     /// `--out-link` paths. The output stays while any still points into it.
@@ -310,7 +311,7 @@ fn same_build(prefix: &Path, record: &Record) -> Result<bool> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(err.into()),
     };
-    if !meta.is_dir() || (meta.dev(), meta.ino()) != (record.dev, record.ino) {
+    if !meta.is_dir() || meta.ino() != record.ino {
         return Ok(false);
     }
     Ok(fs::read(prefix.join(MARKER)).is_ok_and(|bytes| bytes == record.logical.as_bytes()))
@@ -485,6 +486,26 @@ mod tests {
         assert!(prefix.exists());
         assert_eq!(fixture.collect_after(LATER)?, 1);
         assert!(!prefix.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_device_number_after_a_restart_does_not_matter() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let build = |dev: u64, ino: u64| -> Result<PathBuf> {
+            let prefix = fixture.build()?;
+            let records = Records::open(&fixture.root)?;
+            let id = prefix_id(&prefix).unwrap();
+            let mut record = records.read(id)?.unwrap();
+            record.dev += dev;
+            record.ino += ino;
+            records.write(id, &record)?;
+            Ok(prefix)
+        };
+        let (renumbered, replaced) = (build(1, 0)?, build(0, 1)?);
+        assert_eq!(fixture.collect_after(LATER)?, 1);
+        assert!(!renumbered.exists());
+        assert!(replaced.exists());
         Ok(())
     }
 

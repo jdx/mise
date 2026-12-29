@@ -343,6 +343,31 @@ fn automatic_requires_fresh_enrollment_and_the_same_registry() -> Result<()> {
 }
 
 #[test]
+fn automatic_goes_on_after_a_restart_changed_the_device_number() -> Result<()> {
+    let f = Fixture::new()?;
+    let created = f.enroll()?;
+    let marker = f.short.join(automatic::MARKER);
+    let original = fs::read(&marker)?;
+    // Pairs of a device and an inode number.
+    let write = |at: usize| -> Result<()> {
+        let mut bytes = original.clone();
+        for pair in bytes.chunks_mut(16) {
+            pair[at] ^= 1;
+        }
+        fs::write(&marker, bytes)?;
+        Ok(File::open(&marker)?.set_modified(created)?)
+    };
+    write(8)?;
+    let error = f.automatic(created + DAY).unwrap_err().to_string();
+    assert_eq!(error, "Nix store identity changed");
+    write(0)?;
+    assert_eq!(f.automatic(created + DAY)?, 0);
+    assert_eq!(f.automatic(created + DAY * 8)?, 1);
+    assert!(!f.payload.exists());
+    Ok(())
+}
+
+#[test]
 fn automatic_skips_busy_stores_and_protects_intervening_leases() -> Result<()> {
     let f = Fixture::new()?;
     let created = f.enroll()?;
