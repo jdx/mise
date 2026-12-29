@@ -519,6 +519,34 @@ fn redact_output_with(redactor: &Redactor, text: &str, whitespace_ends_url: bool
     replace_spans(text, spans)
 }
 
+/// [`redact_output`] for a text whose end was cut off, maybe within a secret. What is
+/// left of that secret is not recognized any more, so the end is dropped too: as much
+/// as the longest registered secret plus `margin` bytes, and a URL that may have
+/// credentials.
+pub fn redact_cut_output(text: &str, margin: usize) -> String {
+    redact_cut_output_with(&GLOBAL_REDACTOR.lock().unwrap(), text, margin)
+}
+
+fn redact_cut_output_with(redactor: &Redactor, text: &str, margin: usize) -> String {
+    let mut spans = redactor.match_spans(text.as_bytes());
+    // The `@` makes the start of `user:password@` a credential.
+    let ended = format!("{text}@");
+    spans.extend(url_credential_spans(&ended, true));
+    let kept = text
+        .len()
+        .saturating_sub(redactor.longest_pattern() + margin);
+    let mut kept = text.floor_char_boundary(kept);
+    // From the back, so that one pass finds each span that the new end would split.
+    spans.sort_unstable_by_key(|&(_, end)| std::cmp::Reverse(end));
+    for &(start, end) in &spans {
+        if start < kept && kept < end {
+            kept = start;
+        }
+    }
+    spans.retain(|&(_, end)| end <= kept);
+    replace_spans(&text[..kept], spans)
+}
+
 /// `value` with every string in it, keys included, redacted the way the
 /// logger redacts a record ([`redact_output`]), for JSON that mise prints.
 /// Redacting the strings rather than the serialized text keeps the JSON valid
@@ -1104,6 +1132,34 @@ mod tests {
             redact_output_with(&Redactor::default(), "https://u:p@host/t?token=TOKEN", true),
             "https://[redacted]@host/t?token=[redacted]"
         );
+    }
+
+    #[test]
+    fn test_redact_cut_output_drops_what_may_be_left_of_a_secret() {
+        // "c" is a secret within the others.
+        let redactor = Redactor::new(["secret-value".to_string(), "c".to_string()]);
+        let cut = |text: &str| redact_cut_output_with(&redactor, text, 0);
+        assert_eq!(cut("0123456789abdefg"), "0123");
+        for left in 1.."secret-value".len() {
+            let text = format!("{}{}", "é-".repeat(20), &"secret-value"[..left]);
+            let out = cut(&text);
+            assert!(out.starts_with("é-é-é-") && !out.contains('s'), "{out}");
+        }
+        // One that is complete, and crosses the new end.
+        assert_eq!(cut("ab secret-value 12345"), "ab ");
+        assert_eq!(cut("ab secret-value 0123456789ab"), "ab [redacted] ");
+        // Also a URL whose `@` is missing, however long it is.
+        let long = "x".repeat(50);
+        assert_eq!(cut(&format!("get https://me:{long}")), "get https://");
+        let query = format!("get https://host/?token={long}");
+        assert_eq!(cut(&query), "get https://host/?token=");
+        let url = format!("https://u:p@host/{long}");
+        let kept = format!("https://[redacted]@host/{}", &long[..38]);
+        assert_eq!(cut(&url), kept);
+        assert_eq!(cut("short"), "");
+        assert_eq!(cut(""), "");
+        let none = Redactor::default();
+        assert_eq!(redact_cut_output_with(&none, "abcdef", 2), "abcd");
     }
 
     #[test]
