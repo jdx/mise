@@ -86,8 +86,8 @@ pub struct MiseToml {
     unknown_field: Option<String>,
     include: Vec<String>,
     /// The cache files of the remote `include` fragments merged into this
-    /// config, so `hook-env` notices when one is refreshed.
-    included_paths: Vec<PathBuf>,
+    /// config, so `hook-env` notices when one is refreshed, and their text.
+    included: Vec<(PathBuf, Arc<String>)>,
     env_file: Vec<String>,
     dotenv: Vec<String>,
     env: EnvList,
@@ -602,7 +602,14 @@ impl ConfigFile for MiseToml {
     }
 
     fn included_paths(&self) -> Vec<PathBuf> {
-        self.included_paths.clone()
+        self.included.iter().map(|(path, _)| path.clone()).collect()
+    }
+
+    fn included_texts(&self) -> Vec<(&Path, &str)> {
+        self.included
+            .iter()
+            .map(|(path, text)| (path.as_path(), text.as_str()))
+            .collect()
     }
 
     fn task_config_includes(&self) -> eyre::Result<Option<Vec<String>>> {
@@ -908,7 +915,7 @@ impl Clone for MiseToml {
             loaded_text: self.loaded_text.clone(),
             unknown_field: self.unknown_field.clone(),
             include: self.include.clone(),
-            included_paths: self.included_paths.clone(),
+            included: self.included.clone(),
             env_file: self.env_file.clone(),
             dotenv: self.dotenv.clone(),
             env: self.env.clone(),

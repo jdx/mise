@@ -132,7 +132,10 @@ mise install dummy@1.1.0
 assert_contains "mise ls --installed dummy" "1.0.0"
 assert_contains "mise ls --installed dummy" "1.1.0"
 # upgrade should report the newer release outside the configured range
-assert_contains "mise up 2>&1" "dummy 1.1.0 → 2.0.0"
+output=$(MISE_VERBOSE=0 mise up 2>&1)
+assert_contains_text "$output" "1 update outside configured version ranges (mise outdated --bump)"
+assert_not_contains_text "$output" "dummy 1.1.0 → 2.0.0"
+assert_contains "mise up --verbose 2>&1" "dummy 1.1.0 → 2.0.0"
 
 # Test: upgrade with lockfile should update the lockfile to the new version
 cat <<EOF >mise.toml
