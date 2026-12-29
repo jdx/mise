@@ -246,6 +246,10 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
     if let Some((token, source)) =
         resolve_token_inner(url.host_str().unwrap_or("codeberg.org"), Some(&url))
     {
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            tokens::bearer_header("Forgejo", &token)?,
+        );
         if let Some(server) = deprecated_destination(&source, &url) {
             tokens::warn_sent_in_the_clear(
                 "forgejo-token-over-http",
@@ -255,10 +259,6 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
                 &server,
             );
         }
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            tokens::bearer_header("Forgejo", &token)?,
-        );
     }
 
     Ok(headers)

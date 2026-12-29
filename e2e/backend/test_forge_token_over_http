@@ -91,6 +91,11 @@ check() {
   assert_not_contains "$(list "$1" "http://$host")" "deprecated"
   assert "cat $AUTH_LOG" "$host None"
 
+  # Nor when the token cannot be sent, as it is no valid header.
+  : >"$AUTH_LOG"
+  assert_not_contains "$(list "$1" "http://$host" "$3=\$'one\ntwo'") || true" "deprecated"
+  assert_empty "cat $AUTH_LOG"
+
   # On this computer. The server answers without being asked as a proxy, too.
   : >"$AUTH_LOG"
   assert_not_contains "$(list "$1" "http://127.0.0.1:$HTTP_PORT" "no_proxy=127.0.0.1 $3=$token")" "deprecated"

@@ -422,6 +422,10 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
     let lookup_host = url.host_str().unwrap_or("gitlab.com");
 
     if let Some((token, source)) = resolve_token_inner(lookup_host, Some(&url)) {
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            tokens::bearer_header("GitLab", &token)?,
+        );
         if let Some(server) = deprecated_destination(&source, &url) {
             tokens::warn_sent_in_the_clear(
                 "gitlab-token-over-http",
@@ -431,10 +435,6 @@ pub fn get_headers<U: IntoUrl>(url: U, api_url: &str) -> Result<HeaderMap> {
                 &server,
             );
         }
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            tokens::bearer_header("GitLab", &token)?,
-        );
     }
 
     Ok(headers)

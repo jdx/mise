@@ -68,6 +68,10 @@ fn a_token_goes_where_a_replacement_on_its_server_leads() {
             "http://moved.example.com".to_string(),
             "http://moved.example.com:8080".to_string(),
         ),
+        (
+            "https://down.example.com".to_string(),
+            "http://down.example.com".to_string(),
+        ),
     ]);
     with_test_settings(replacements, || {
         let destination = |url: &str| {
@@ -81,6 +85,8 @@ fn a_token_goes_where_a_replacement_on_its_server_leads() {
             // Another host or port gets no token.
             ("http://old.example.com/a", None),
             ("http://moved.example.com/a", None),
+            // The client refuses to send a token over this one.
+            ("https://down.example.com/a", None),
             (
                 "http://other.example.com/a",
                 Some("http://other.example.com/a"),
