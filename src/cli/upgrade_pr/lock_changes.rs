@@ -13,6 +13,7 @@ use serde::Deserialize;
 use super::deps_upgrade::composer;
 use super::deps_upgrade::group::go_unquote;
 use super::links::{self, Source};
+use crate::backend::pipx::normalize_package_name as normalize;
 
 /// Rows beyond this are only counted.
 const MAX_ROWS: usize = 100;
@@ -71,6 +72,7 @@ pub(super) fn is_supported(path: &Path) -> bool {
         file_name(path),
         "Cargo.lock"
             | "uv.lock"
+            | "poetry.lock"
             | "Gemfile.lock"
             | "go.mod"
             | "aube-lock.yaml"
@@ -130,7 +132,7 @@ pub(super) fn locks(lock: &Path, manifest: &Path) -> bool {
             is_supported(lock)
                 && !matches!(
                     file_name(lock),
-                    "Cargo.lock" | "uv.lock" | "Gemfile.lock" | "go.mod"
+                    "Cargo.lock" | "uv.lock" | "poetry.lock" | "Gemfile.lock" | "go.mod"
                 )
         }
         _ => false,
@@ -252,7 +254,7 @@ type PublicPackage = (String, String, Source);
 
 fn packages(file: &str, contents: &str) -> Result<Packages> {
     let locked = match file {
-        "Cargo.lock" | "uv.lock" => toml_packages(file, contents)?,
+        "Cargo.lock" | "uv.lock" | "poetry.lock" => toml_packages(file, contents)?,
         "Gemfile.lock" => gem_packages(contents),
         "go.mod" => go_packages(contents),
         "composer.lock" => composer::packages(contents)?,
@@ -260,6 +262,11 @@ fn packages(file: &str, contents: &str) -> Result<Packages> {
     };
     let mut packages = Packages::new();
     for (name, version, source) in locked {
+        // Poetry can write a name as its package does.
+        let name = match file {
+            "poetry.lock" => normalize(&name),
+            _ => name,
+        };
         // One that is also from elsewhere does not count as public.
         let versions = packages.entry(name).or_default();
         let known = versions.get(&version).is_none_or(Option::is_some);
@@ -295,6 +302,8 @@ fn toml_packages(file: &str, contents: &str) -> Result<Vec<Locked>> {
                     Some(Source::CratesIo)
                 }
                 (_, Some("https://pypi.org/simple")) => Some(Source::PyPi),
+                // Poetry names only the others.
+                _ if file == "poetry.lock" && p.source.is_none() => Some(Source::PyPi),
                 _ => None,
             };
             // Cargo writes `git+<url>#<commit>`, and uv `{ git = "<url>#<commit>" }`.
@@ -305,7 +314,11 @@ fn toml_packages(file: &str, contents: &str) -> Result<Vec<Locked>> {
             let version = p.version?;
             let version = match git.and_then(|git| git.rsplit_once('#')) {
                 Some((_, commit)) => at_commit(&version, commit),
-                None => version,
+                // Poetry has the commit in a key of its own.
+                None => match text("resolved_reference") {
+                    Some(commit) => at_commit(&version, commit),
+                    None => version,
+                },
             };
             Some((p.name, version, source))
         })
@@ -598,6 +611,12 @@ mod tests {
                  source = {{ git = \"https://example.com/dep?rev=main#{commit}\" }}\n"
             )
         };
+        let poetry = |commit: &str| {
+            format!(
+                "[[package]]\nname = \"dep\"\nversion = \"1.0.0\"\n[package.source]\ntype = \"git\"\n\
+                 url = \"https://example.com/dep\"\nresolved_reference = \"{commit}\"\n"
+            )
+        };
         let gems = |commit: &str| {
             format!(
                 "GIT\n  remote: https://example.com/dep\n  revision: {commit}\n  specs:\n    dep (1.0.0)\n\n\
@@ -607,6 +626,7 @@ mod tests {
         for table in [
             table("Cargo.lock", &cargo(&old), &cargo(&new)),
             table("uv.lock", &uv(&old), &uv(&new)),
+            table("poetry.lock", &poetry(&old), &poetry(&new)),
             table("Gemfile.lock", &gems(&old), &gems(&new)),
         ] {
             assert!(
@@ -649,6 +669,22 @@ mod tests {
                 Some(page) => format!("[`1.1.0`]({page})"),
                 None => "`1.1.0`".to_string(),
             };
+            assert!(table.contains(&format!("| `1.0.0` | {to} |")), "{table}");
+        }
+        // Poetry names a source only when it is another one.
+        let poetry = |version: &str, source: &str| {
+            format!("[[package]]\nname = \"dep\"\nversion = \"{version}\"\n{source}")
+        };
+        let private = "[package.source]\ntype = \"legacy\"\nurl = \"https://example.com/simple\"\n";
+        for (source, to) in [
+            ("", "[`1.1.0`](https://pypi.org/project/dep/1.1.0/)"),
+            (private, "`1.1.0`"),
+        ] {
+            let table = table(
+                "poetry.lock",
+                &poetry("1.0.0", source),
+                &poetry("1.1.0", source),
+            );
             assert!(table.contains(&format!("| `1.0.0` | {to} |")), "{table}");
         }
     }
