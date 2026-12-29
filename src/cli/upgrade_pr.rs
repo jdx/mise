@@ -3751,7 +3751,7 @@ impl GitRepo {
     /// Whether merging `tip`, whose changes started from `start`, leaves `base`
     /// as it is.
     fn merges_to_nothing(&self, start: &str, base: &str, tip: &str) -> Result<bool> {
-        let tree = self.git(&["rev-parse", "--verify", &format!("{base}^{{tree}}")])?;
+        let tree = self.git(&["rev-parse", "--verify", &format!("{base}:")])?;
         self.merges_to(start, base, tip, &tree)
     }
 
