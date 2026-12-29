@@ -162,6 +162,10 @@ a tool without an entry in `mise.lock` gets them only if they are already in the
 To add them to a tool that an earlier mise installed, run `mise install --force nix:<tool>`. An
 entry in `mise.lock` does not gain man pages, so first remove the tool's entry and run `mise lock`.
 
+If you share `mise.lock`, everyone who uses it needs a mise with this feature. In an older one, a plain
+`mise install` removes the man pages from the lock file for everybody, and a newer mise does not add
+them back. `mise install --locked` leaves the file as it is.
+
 ### Prefer nix for registry tools {#prefer-nix}
 
 <span id="prefer-nix-for-registry-tools"></span>
